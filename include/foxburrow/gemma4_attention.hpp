@@ -25,6 +25,7 @@
 
 #include <torch/torch.h>
 
+#include <array>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -49,20 +50,29 @@ struct AttentionStep {
     torch::Tensor global_tiles, sliding_tiles;
     // Rows reading prompt tokens whose global keys 0 .. count - 1 a global
     // layer forms once into a scratch (count past the row's last token in
-    // the step), at most kPromptKeysMax keys in all, each row once. Other
-    // rows' tiles form their own. Empty: every tile forms its own.
+    // the step), each row once, at most `prompt_keys_max` keys in all (the
+    // context: one prompt at its end). Other rows' tiles form their own.
+    // Empty: every tile forms its own. `key_rows` (attach_prompt_keys):
+    // int32 [2, rows], each row's first key in the scratch (-1: none) and
+    // its count.
     struct PromptKeys {
         int row;
         std::int64_t count;
     };
     std::vector<PromptKeys> prompt_keys;
+    std::int64_t prompt_keys_max = 0;
+    torch::Tensor key_rows;
 };
 
-// The keys a global layer forms ahead in one step, at most: one prompt at
-// the 64K context (2 KiB a key: 128 MiB of scratch, part of a step's working
-// set).
-inline constexpr std::int64_t kPromptKeysMax = 65536;
+// A global key formed ahead: 2 KV heads of 512, bf16 (the scratch is a
+// step's working set: context x this).
 inline constexpr std::int64_t kPromptKeyBytes = 2 * 512 * 2;
+
+// Sets step.prompt_keys (sorted by the work forming ahead saves) within
+// `max_keys`, and step.key_rows for them on `device`. `candidates`: (row,
+// keys, query tokens), a row once.
+void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t, 3>> candidates, std::int64_t max_keys,
+                        std::int64_t rows, const torch::Device& device);
 
 // Each run (first token, count) of one sequence's consecutive tokens cut into
 // tiles of at most `per_tile` tokens, flattened as (first, count) pairs.

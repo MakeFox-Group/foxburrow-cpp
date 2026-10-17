@@ -747,6 +747,7 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
     for (const auto* t : {&s.sliding_tiles, &s.global_tiles})
         if (t->defined() && (t->scalar_type() != torch::kInt32 || t->dim() != 2 || t->size(1) != 2 || !t->is_contiguous()))
             throw std::invalid_argument("gemma4 attention: query tiles must be contiguous int32 [n, 2]");
+    if (s.prompt_keys.empty()) return;
     std::int64_t keys = 0;
     std::vector<bool> seen(static_cast<std::size_t>(s.page_tables.size(1)), false);
     for (const auto& pk : s.prompt_keys) {
@@ -756,7 +757,11 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
         seen[static_cast<std::size_t>(pk.row)] = true;
         keys += pk.count;
     }
-    if (keys > kPromptKeysMax) throw std::invalid_argument("gemma4 attention: more prompt keys than a step forms ahead");
+    if (keys > s.prompt_keys_max) throw std::invalid_argument("gemma4 attention: more prompt keys than the step allows");
+    const auto& r = s.key_rows;   // (attach_prompt_keys builds it from prompt_keys)
+    if (!r.defined() || r.scalar_type() != torch::kInt32 || r.dim() != 2 || r.size(0) != 2
+        || r.size(1) != s.page_tables.size(1) || !r.is_contiguous() || r.device() != s.page_tables.device())
+        throw std::invalid_argument("gemma4 attention: prompt keys need their key_rows (attach_prompt_keys)");
 }
 
 void check_pool(const torch::Tensor& pool) {
@@ -835,32 +840,25 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     a.device = q.device().index();
     a.splits = splits_for(n * KV);
     // A global prompt step forms its prompt rows' keys once (form_keys_kernel)
-    // for the tiles to copy: each row's from `first` keys into the scratch, at
-    // key_rows [0][row], with its count at [1][row] (-1 and 0 for the rest).
-    torch::Tensor keys, key_rows;
+    // for the tiles to copy: each row's after those before it in the list
+    // (step.key_rows holds the same offsets and the counts, for the kernel).
+    torch::Tensor keys;
     if (kGlobal && tiles.defined() && !step.prompt_keys.empty()) {
-        const auto rows = static_cast<std::size_t>(a.table_rows);
-        std::vector<std::int32_t> host(2 * rows, 0);
-        std::fill(host.begin(), host.begin() + static_cast<std::ptrdiff_t>(rows), -1);
         std::int64_t total = 0;
-        for (const auto& pk : step.prompt_keys) {   // (check_step: rows once, within the table, within kPromptKeysMax)
-            host[static_cast<std::size_t>(pk.row)] = static_cast<std::int32_t>(total);
-            host[rows + static_cast<std::size_t>(pk.row)] = static_cast<std::int32_t>(pk.count);
-            total += pk.count;
-        }
+        for (const auto& pk : step.prompt_keys) total += pk.count;   // (check_step: within prompt_keys_max)
         keys = torch::empty({total, kGlobalKv, kGlobalD}, q.options());
+        std::int64_t first = 0;
         for (const auto& pk : step.prompt_keys) {
             form_keys_kernel<<<dim3(static_cast<unsigned>(pk.count), kGlobalKv), kGlobalD / 2, 0,
                                at::cuda::getCurrentCUDAStream()>>>(
                 a.pool, slot, a.tables + static_cast<long long>(pk.row) * a.table_pages, a.k_norm, a.inv_freq,
-                bf_mut(keys) + static_cast<long long>(host[static_cast<std::size_t>(pk.row)]) * kGlobalKv * kGlobalD);
+                bf_mut(keys) + first * kGlobalKv * kGlobalD);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
+            first += pk.count;
         }
-        // (from pageable memory: staged before the call returns)
-        key_rows = torch::from_blob(host.data(), {2, static_cast<std::int64_t>(rows)}, torch::kInt32).to(q.device(), true);
         a.keys = bf(keys);
-        a.key_offsets = key_rows.data_ptr<int>();
-        a.key_counts = a.key_offsets + rows;
+        a.key_offsets = step.key_rows.data_ptr<int>();
+        a.key_counts = a.key_offsets + a.table_rows;
     }
     torch::Tensor part_o, part_lse;
     if (a.splits > 1) {
@@ -943,6 +941,37 @@ bool attention_tensor_cores_supported(const torch::Device& device) {
     if (!device.is_cuda()) return false;
     const auto* props = at::cuda::getDeviceProperties(device.index());
     return props->major >= 8 && props->sharedMemPerBlockOptin >= static_cast<std::size_t>(kMaxSmem);
+}
+
+void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t, 3>> candidates, std::int64_t max_keys,
+                        std::int64_t rows, const torch::Device& device) {
+    static_assert(kPromptKeyBytes == kGlobalKv * kGlobalD * 2, "a formed key is 2 heads of 512 bf16");
+    // Only a row of two query tiles or more gains (one tile forms its keys
+    // once either way); the most work saved first, (tiles - 1) x keys, so a
+    // short part deep in a long conversation never crowds out a long one.
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                    [](const auto& c) { return c[2] <= kGlobalTileTokens; }),
+                     candidates.end());
+    const auto saved = [](const std::array<std::int64_t, 3>& c) {
+        return ((c[2] + kGlobalTileTokens - 1) / kGlobalTileTokens - 1) * c[1];
+    };
+    std::stable_sort(candidates.begin(), candidates.end(), [&](const auto& x, const auto& y) { return saved(x) > saved(y); });
+    step.prompt_keys.clear();
+    step.prompt_keys_max = max_keys;
+    step.key_rows = torch::Tensor();
+    std::vector<std::int32_t> host(static_cast<std::size_t>(2 * rows), 0);
+    std::fill(host.begin(), host.begin() + rows, -1);
+    std::int64_t total = 0;
+    for (const auto& [row, keys, tokens] : candidates) {
+        if (row < 0 || row >= rows || total + keys > max_keys) continue;
+        host[static_cast<std::size_t>(row)] = static_cast<std::int32_t>(total);
+        host[static_cast<std::size_t>(rows + row)] = static_cast<std::int32_t>(keys);
+        step.prompt_keys.push_back({static_cast<int>(row), keys});
+        total += keys;
+    }
+    // (from pageable memory: staged before the call returns)
+    if (!step.prompt_keys.empty())
+        step.key_rows = torch::from_blob(host.data(), {2, rows}, torch::kInt32).to(device, true);
 }
 
 std::vector<std::int32_t> attention_tiles(const std::vector<std::pair<std::int32_t, std::int32_t>>& runs, int per_tile) {

@@ -802,7 +802,18 @@ thinking (reasoning_content plus the answer). Single stream: first token
   every step as written (`__fmul_rn`, `__fsub_rn`, `__fadd_rn`), so no
   call site can fuse a multiply-add another does not: attention check
   identical again; engine check the same greedy agreement (case 2's
-  chosen-token gap to the reference 0.0180 → 0.0175 on average).
+  chosen-token gap to the reference 0.0180 → 0.0175 on average). Decode
+  forms its keys with the same function, so from 4d132344 on a global
+  layer's output differs from earlier builds' in the last bits: the
+  "byte-identical to the verified run" notes above held for their builds.
+- Audit of that: the cap was a fixed 65,536 keys, so with a context set
+  past 64K a deep prompt chunk never formed ahead (silently); it was
+  filled in step order, so a short part deep in a long conversation could
+  crowd out a long chunk; the rows' offsets went up once a global layer.
+  Now `attach_prompt_keys` (the engine and the attention check both use
+  it) takes the parts that gain most first ((tiles - 1) x keys), up to the
+  configured context's keys (the service sets that much aside), and
+  uploads the offsets and counts once a step.
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

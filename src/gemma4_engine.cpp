@@ -247,15 +247,19 @@ void Engine::loop() {
     // device query otherwise probes for a context this thread does not have.
     C10_CUDA_CHECK(cudaSetDevice(device.index()));
     const c10::cuda::CUDAGuard guard(device);
-    const auto stream = c10::cuda::getStreamFromPool(true, device.index());
-    const c10::cuda::CUDAStreamGuard stream_guard(stream);
-    expert_stream_ = c10::cuda::getStreamFromPool(true, device.index());
-    expert_fork_.clear();
-    expert_join_.clear();
-    for (std::size_t l = 0; l < w_.layers.size(); ++l) {
-        expert_fork_.emplace_back(cudaEventDisableTiming);
-        expert_join_.emplace_back(cudaEventDisableTiming);
-    }
+    auto make_lane = [&](Lane& lane, bool high) {
+        lane.main = c10::cuda::getStreamFromPool(high, device.index());
+        lane.experts = c10::cuda::getStreamFromPool(high, device.index());
+        lane.fork.clear();
+        lane.join.clear();
+        for (std::size_t l = 0; l < w_.layers.size(); ++l) {
+            lane.fork.emplace_back(cudaEventDisableTiming);
+            lane.join.emplace_back(cudaEventDisableTiming);
+        }
+    };
+    make_lane(decode_lane_, true);
+    make_lane(prompt_lane_, false);
+    const c10::cuda::CUDAStreamGuard stream_guard(*decode_lane_.main);
     torch::NoGradGuard no_grad;
     try {
         capture_graphs();
@@ -285,8 +289,10 @@ void Engine::loop() {
                 cv_.wait_for(lock, std::chrono::milliseconds(1));
             }
         } catch (const std::exception& e) {
-            // A failed step fails every sequence in it; the card stays up.
+            // A failed step fails every sequence in it; the card stays up. (A
+            // chunk in flight ends first: its pages are the card's till then.)
             spdlog::error("gemma4 engine: step failed: {}", e.what());
+            settle_chunk();
             for (auto& s : running_) {
                 GenerationEvent event;
                 event.kind = GenerationEvent::Kind::Failed;
@@ -300,66 +306,120 @@ void Engine::loop() {
             running_.clear();
         }
     }
+    settle_chunk();
     for (auto& s : running_) kv_.release(s->slot);
     running_.clear();
 }
 
+bool Engine::in_chunk(const Sequence* s) const {
+    if (!chunk_) return false;
+    return std::any_of(chunk_->parts.begin(), chunk_->parts.end(), [&](const Part& p) { return p.s == s; });
+}
+
+void Engine::settle_chunk() {
+    if (!chunk_) return;
+    try {
+        chunk_->done.synchronize();
+    } catch (const std::exception& e) {
+        // (the card's error, sticky: nothing more will run on it to write the pages)
+        spdlog::error("gemma4 engine: the prompt chunk in flight failed: {}", e.what());
+    }
+    chunk_.reset();
+}
+
+void Engine::launch_chunk(std::vector<Part> parts) {
+    const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
+    // (The pages it reads that other steps wrote were committed only after
+    // their steps' draws had synced them.)
+    Chunk chunk{std::move(parts), torch::Tensor(), at::cuda::CUDAEvent(cudaEventDisableTiming)};
+    chunk.logits = forward(build_batch(chunk.parts), prompt_lane_);
+    chunk.done.record(*prompt_lane_.main);
+    chunk_ = std::move(chunk);
+}
+
+void Engine::finish_chunk() {
+    const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
+    auto chunk = std::move(*chunk_);
+    chunk_.reset();
+    sample(chunk.parts, chunk.logits);
+}
+
 bool Engine::step() {
-    // Clients that left: free their sequences now.
+    // Clients that left: free their sequences now (one whose prompt chunk is
+    // in flight once the chunk is done: the card still writes its pages).
     std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
-        if (!s->stream->cancelled()) return false;
+        if (!s->stream->cancelled() || in_chunk(s.get())) return false;
         kv_.release(s->slot);
         return true;
     });
     if (running_.empty()) return false;
 
-    std::vector<Part> parts;
-    std::int64_t budget = config_.step_tokens;
-    // Every decode first: one token each, so prompt reads never stall them.
+    bool worked = false;
+    // The chunk in flight, done: its tokens in, its last chunks' first tokens out.
+    if (chunk_ && chunk_->done.query()) {
+        finish_chunk();
+        worked = true;
+    }
+
+    // Every decode on the decode lane (high priority), one token each: a
+    // prompt chunk in flight beside it slows the step, never holds it.
+    // Captured graphs up to the largest bucket, eagerly beyond.
+    std::vector<Part> decodes;
     for (auto& s : running_) {
-        if (s->computed < s->prompt_len) continue;
+        if (s->computed < s->prompt_len || s->stream->cancelled()) continue;
         const auto from = s->computed;
         if (!kv_.prepare(s->slot, from, from + 1)) continue;
-        parts.push_back({s.get(), from, from + 1, true});
-        --budget;
+        decodes.push_back({s.get(), from, from + 1, true});
     }
-    // Then prompt chunks in admission order, never splitting an image.
-    for (auto& s : running_) {
-        if (s->computed >= s->prompt_len || budget <= 0) continue;
-        const auto from = s->computed;
-        auto to = std::min(s->prompt_len, from + budget);
-        for (const auto& image : s->images) {
-            const auto a = image.start, b = image.start + image.length;
-            if (to > a && to < b) to = (a > from) ? a : b;
-        }
-        while (to > from && !kv_.prepare(s->slot, from, to)) {
-            auto shorter = from + (to - from) / 2;
+    if (!decodes.empty()) {
+        const bool graphed = !graphs_.empty() && static_cast<std::int64_t>(decodes.size()) <= kGemvMaxTokens;
+        const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
+        sample(decodes, logits);
+        worked = true;
+    }
+
+    // A new prompt chunk when none is in flight: prompt reads in admission
+    // order within the step budget, never splitting an image.
+    if (!chunk_) {
+        std::vector<Part> chunks;
+        std::int64_t budget = config_.step_tokens;
+        for (auto& s : running_) {
+            if (s->computed >= s->prompt_len || s->stream->cancelled() || budget <= 0) continue;
+            const auto from = s->computed;
+            auto to = std::min(s->prompt_len, from + budget);
             for (const auto& image : s->images) {
                 const auto a = image.start, b = image.start + image.length;
-                if (shorter > a && shorter < b) shorter = (a > from) ? a : from;
+                if (to > a && to < b) to = (a > from) ? a : b;
             }
-            to = shorter;
+            while (to > from && !kv_.prepare(s->slot, from, to)) {
+                auto shorter = from + (to - from) / 2;
+                for (const auto& image : s->images) {
+                    const auto a = image.start, b = image.start + image.length;
+                    if (shorter > a && shorter < b) shorter = (a > from) ? a : from;
+                }
+                to = shorter;
+            }
+            if (to <= from) continue;
+            chunks.push_back({s.get(), from, to, to == s->prompt_len});
+            budget -= to - from;
         }
-        if (to <= from) continue;
-        parts.push_back({s.get(), from, to, to == s->prompt_len});
-        budget -= to - from;
+        if (!chunks.empty()) {
+            launch_chunk(std::move(chunks));
+            worked = true;
+        }
     }
-    if (parts.empty()) return false;
+    // Nothing to decode while a chunk runs: wait for it rather than spin.
+    if (!worked && chunk_) {
+        chunk_->done.synchronize();
+        return true;
+    }
+    return worked;
+}
 
-    // Decodes replay a captured graph; prompt chunks (and decodes beyond the
-    // largest bucket) run eagerly beside them in the same step.
-    std::vector<Part> decodes, chunks;
-    for (const auto& p : parts) (p.from >= p.s->prompt_len ? decodes : chunks).push_back(p);
-    if (graphs_.empty() || static_cast<std::int64_t>(decodes.size()) > kGemvMaxTokens) {
-        chunks.insert(chunks.begin(), decodes.begin(), decodes.end());
-        decodes.clear();
-    }
-    torch::Tensor decode_logits, chunk_logits;
-    if (!decodes.empty()) decode_logits = replay(decodes);
-    if (!chunks.empty()) chunk_logits = forward(build_batch(chunks));
-    // The card is running the step: compute the grammar masks meanwhile, then
-    // send all of them to the card in one copy. A grammar that fails fails its
-    // own sequence only.
+void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits) {
+    // The card may still be running the parts: compute the grammar masks
+    // meanwhile, then send all of them to the card in one copy. A grammar
+    // that fails fails its own sequence only.
     std::vector<Sequence*> masked;
     for (const auto& p : parts) {
         if (!p.sample) continue;
@@ -386,17 +446,13 @@ bool Engine::step() {
     }
 
     std::vector<Pending> pending;
-    auto finish_parts = [&](const std::vector<Part>& done, const torch::Tensor& logits) {
-        std::int64_t sampled = 0;
-        for (const auto& p : done) {
-            auto& s = *p.s;
-            s.computed = p.to;
-            kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
-            if (p.sample) pending.push_back(Pending{&s, logits[sampled++]});
-        }
-    };
-    finish_parts(decodes, decode_logits);
-    finish_parts(chunks, chunk_logits);
+    std::int64_t sampled = 0;
+    for (const auto& p : parts) {
+        auto& s = *p.s;
+        s.computed = p.to;
+        kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
+        if (p.sample) pending.push_back(Pending{&s, logits[sampled++]});
+    }
     // (the host buffers the pending rows point into, alive until every emit)
     const auto drawn = draw_all(pending, allowed);
     std::vector<Sequence*> finished;
@@ -406,7 +462,6 @@ bool Engine::step() {
     std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
         return std::find(finished.begin(), finished.end(), s.get()) != finished.end();
     });
-    return true;
 }
 
 Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
@@ -569,7 +624,7 @@ void Engine::capture_graphs() {
         b.sample_rows = g_sample_.narrow(0, 0, B);
         // Run once first: lazily created library handles must not be made
         // inside the capture.
-        forward(b);
+        forward(b, decode_lane_);
         at::cuda::getCurrentCUDAStream().synchronize();
         auto graph = std::make_unique<DecodeGraph>();
         graph->batch = B;
@@ -587,7 +642,7 @@ void Engine::capture_graphs() {
             try {
                 // Thread-local capture: the burrow's other cards keep working meanwhile.
                 graph->graph.capture_begin(pool, cudaStreamCaptureModeThreadLocal);
-                graph->logits = forward(b);
+                graph->logits = forward(b, decode_lane_);
                 graph->graph.capture_end();
                 captured = true;
             } catch (...) {
@@ -635,7 +690,7 @@ static bool tail_routes(const Weights& w, const torch::Tensor& x) {
     return true;
 }
 
-torch::Tensor Engine::forward(const StepBatch& b) {
+torch::Tensor Engine::forward(const StepBatch& b, Lane& lane) {
     const auto& c = w_.config;
     const auto T = b.tokens.size(0);
     auto x = ops::embed(w_, b.tokens);
@@ -693,19 +748,20 @@ torch::Tensor Engine::forward(const StepBatch& b) {
         if (fused) {
             const auto a = attention_tail(x.contiguous(), o.contiguous(), L.post_attention_norm, L.pre_ffw_norm,
                                           L.pre_ffw_norm_2, c.rms_eps, routes ? L.router_scale : torch::Tensor());
-            // The experts on their own stream while the dense MLP runs on this
-            // one (see expert_stream_). What keeps the caching allocator safe:
+            // The experts on the lane's second stream while the dense MLP runs
+            // on this one (see Lane). What keeps the caching allocator safe:
             // the inputs the experts read (a.x, a.u) are this stream's and are
             // freed only after the join; the experts' own blocks (their output
             // included, freed here after the feed-forward tail reads it) go back
             // to the expert stream, whose next allocation comes after the next
             // fork, which waits for everything this stream has queued. Expert
-            // work that does not start with a fork would break that.
+            // work that does not start with a fork would break that (each lane
+            // has its own expert stream and events).
             torch::Tensor dense, experts;
-            if (expert_stream_ && l < expert_fork_.size()) {
+            if (lane.experts && l < lane.fork.size()) {
                 const auto main = at::cuda::getCurrentCUDAStream();
-                expert_fork_[l].record(main);
-                expert_fork_[l].block(*expert_stream_);
+                lane.fork[l].record(main);
+                lane.fork[l].block(*lane.experts);
                 // Joined explicitly below, where a failure throws; joined on the
                 // way out too if a step throws first (a capture with an
                 // unjoined stream cannot end cleanly), errors then dropped
@@ -726,9 +782,9 @@ torch::Tensor Engine::forward(const StepBatch& b) {
                         } catch (...) {
                         }
                     }
-                } join{expert_join_[l], *expert_stream_, main};
+                } join{lane.join[l], *lane.experts, main};
                 {
-                    const c10::cuda::CUDAStreamGuard on_experts(*expert_stream_);
+                    const c10::cuda::CUDAStreamGuard on_experts(*lane.experts);
                     experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r);
                 }
                 dense = ops::dense_mlp(L, a.m, true);

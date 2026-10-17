@@ -143,12 +143,19 @@ private:
     torch::Tensor sliding_inv_freq_, global_inv_freq_;
     std::array<LayerSlot, 30> slots_;
 
-    // The dense MLP and the routed experts read the same inputs and are
-    // summed after, so each layer runs the experts on a second stream while
-    // the MLP runs on the step's own, forked and joined by these events (in
-    // the captured graphs too). Made on the engine thread (loop).
-    std::optional<c10::cuda::CUDAStream> expert_stream_;
-    std::vector<at::cuda::CUDAEvent> expert_fork_, expert_join_;
+    // A lane a forward runs on: its stream, and a second one for the routed
+    // experts (the dense MLP and the experts read the same inputs and are
+    // summed after, so each layer runs the experts there while the MLP runs
+    // on the lane's own, forked and joined by these events, in the captured
+    // graphs too). Decode steps run on a high-priority lane, prompt chunks on
+    // a low-priority one beside them: a decode step in a prompt chunk's step
+    // waited for the whole chunk (three conversations at 107 tok/s fell to
+    // 3.8 while a 30K prompt was read). Made on the engine thread (loop).
+    struct Lane {
+        std::optional<c10::cuda::CUDAStream> main, experts;
+        std::vector<at::cuda::CUDAEvent> fork, join;
+    };
+    Lane decode_lane_, prompt_lane_;
 
     // Decode steps of up to kGemvMaxTokens sequences replay a CUDA graph
     // captured per batch bucket at startup, over these static inputs. Row
@@ -182,14 +189,35 @@ private:
         std::int64_t k = 0;
     };
 
+    // The prompt chunk in flight on the prompt lane, at most one: its parts,
+    // its sampled rows' logits, its end on the card. Its sequences' pages are
+    // the card's until it ends: a sequence that left waits for it.
+    struct Chunk {
+        std::vector<Part> parts;
+        torch::Tensor logits;
+        at::cuda::CUDAEvent done;
+    };
+    std::optional<Chunk> chunk_;
+    bool in_chunk(const Sequence* s) const;
+
     // Admission and the sequence built for an admitted request (out stays
     // empty on a refusal); submit() and submit_all() hand it to the loop.
     Submitted admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out);
     void loop();
     bool step();
+    // A chunk of prompt reads launched on the prompt lane; its end handled
+    // (its tokens committed, its last chunks' first tokens drawn) once the
+    // card is done with it.
+    void launch_chunk(std::vector<Part> parts);
+    void finish_chunk();
+    // Parts the current stream just ran: their tokens committed, the sampled
+    // ones' next tokens drawn and delivered, finished sequences released.
+    void sample(const std::vector<Part>& parts, const torch::Tensor& logits);
+    // The card done with the chunk in flight, if any (before its pages go back).
+    void settle_chunk();
     StepBatch build_batch(const std::vector<Part>& parts);
     torch::Tensor replay(const std::vector<Part>& decodes);
-    torch::Tensor forward(const StepBatch& batch);
+    torch::Tensor forward(const StepBatch& batch, Lane& lane);
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.
     static void fill_mask(Sequence& s);

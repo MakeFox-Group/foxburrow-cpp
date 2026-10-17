@@ -850,6 +850,27 @@ thinking (reasoning_content plus the answer). Single stream: first token
   rate is over its whole length (its edges in the longest silence), and an
   ended or failed stream is named. Re-measured: before 105 tok/s, during
   3.8 (longest silence 0.59 s), after 104.7, first token 7.39 s.
+- **Prompt chunks beside the decode steps** (§5.1's stall-free reading, as
+  POD-Attention's co-scheduling, coarsely): decode steps run on a
+  high-priority lane (stream, expert stream, fork and join events), prompt
+  chunks on a low-priority one, at most one chunk in flight. Each loop
+  pass finishes the chunk if the card is done with it (its tokens
+  committed, its last chunks' first tokens drawn), runs every decode
+  (captured graphs; eagerly past the largest bucket) and launches the next
+  chunk if none is in flight; with nothing to decode it waits on the
+  chunk. A sequence whose chunk is in flight keeps its pages until the
+  chunk ends, even if its client left, and a failing step or the engine's
+  end waits for the chunk before any page goes back. Decodes no longer
+  share the step budget with the chunk. With three conversations decoding
+  at 20K and a fourth arriving with an uncached 30K prompt: **3.8 → 35.9
+  tok/s each during the read** (longest silence 0.59 → 0.14 s), the new
+  prompt's first token 7.39 → 9.22 s (the read shares the card). A read
+  with nothing else decoding is unchanged (6.77 s for 30K), as is
+  four-way decode (4 x 30K 101.3 tok/s each in the engine bench, 97.8-99.4
+  over HTTP). Engine check: greedy agreement unchanged, alone and 3 at
+  once the same tokens; case 2 (read while cases 0 and 1 decode) now reads
+  in full 2,048-token chunks rather than the budget less the decodes, so
+  its rounding moved (gap to the reference 0.0175 → 0.0150, deterministic).
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

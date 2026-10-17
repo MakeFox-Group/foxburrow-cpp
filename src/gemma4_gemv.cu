@@ -19,17 +19,38 @@ namespace foxburrow::gemma4 {
 namespace {
 
 constexpr int kWarps = 4;   // output rows per block
+// Weight words a lane loads before using any. One a loop pass made a lane's
+// loads one DRAM round trip after another: a word in flight a lane, about
+// 4 KB an SM, 600 GB/s at most. The sums keep their order.
+constexpr int kAhead = 4;
+
+// q - 8 as a float, exactly, for the nibble q at bit B of w: q ORed into the
+// mantissa (bits 0-22) of 2^23 is the float 2^23 + q 2^B, which one fused
+// multiply-add scales by 2^-B and offsets, its result exact. The nibble must
+// end below bit 23, the exponent's first. An int-to-float conversion per
+// nibble (with the shift, mask and subtraction around it) made the GEMVs
+// bound by the integer pipe.
+template <int B>
+__device__ __forceinline__ float nibble_minus_8(std::uint32_t w) {
+    static_assert(B >= 0 && B % 4 == 0 && B + 4 <= 23, "the nibble must sit inside the mantissa");
+    const float m = __uint_as_float((w & (0xFu << B)) | 0x4B000000u);
+    if constexpr (B == 0) return __fsub_rn(m, 8388616.f);
+    else return __fmaf_rn(m, 1.f / static_cast<float>(1 << B), -(static_cast<float>(1 << (23 - B)) + 8.f));
+}
 
 // The 8 int4 weights of one packed int32 (nibble n at bits 4n, stored q+8)
 // against 8 bf16 activations.
 __device__ __forceinline__ float dot8(std::uint32_t w, const uint4 xv) {
     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const std::uint32_t hi = w >> 16;   // nibbles 4-7, at bits 0-12
+    const float q[8] = {nibble_minus_8<0>(w),  nibble_minus_8<4>(w),  nibble_minus_8<8>(w),  nibble_minus_8<12>(w),
+                        nibble_minus_8<0>(hi), nibble_minus_8<4>(hi), nibble_minus_8<8>(hi), nibble_minus_8<12>(hi)};
     float s = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float2 xf = __bfloat1622float2(x2[j]);
-        s += static_cast<float>(static_cast<int>((w >> (8 * j)) & 0xF) - 8) * xf.x;
-        s += static_cast<float>(static_cast<int>((w >> (8 * j + 4)) & 0xF) - 8) * xf.y;
+        s += q[2 * j] * xf.x;
+        s += q[2 * j + 1] * xf.y;
     }
     return s;
 }
@@ -53,8 +74,10 @@ struct GemvOut {
     int parts;
 };
 
-// y[m, n] = sum_k x[m, k] W[n, k], one warp per n, every m at once.
-template <typename Out>
+// y[m, n] = sum_k x[m, k] W[n, k], one warp per n, every m < M <= MT at
+// once. MT bounds the accumulators a thread holds: the 16 of the widest made
+// a one-token launch 72 registers a thread, too few warps an SM.
+template <typename Out, int MT>
 __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint32_t* __restrict__ packed,
                             const __nv_bfloat16* __restrict__ scales, const GemvOut<Out> out,
                             int M, int N, int K) {
@@ -64,17 +87,34 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
     const int words = K / 8;
     const std::uint32_t* wrow = packed + static_cast<long long>(n) * words;
     const __nv_bfloat16* srow = scales + static_cast<long long>(n) * (K / 32);
-    float acc[kGemvMaxTokens];
+    float acc[MT];
 #pragma unroll
-    for (int m = 0; m < kGemvMaxTokens; ++m) acc[m] = 0.f;
-    for (int i = lane; i < words; i += 32) {
-        const std::uint32_t w = wrow[i];
-        const float s = __bfloat162float(srow[i >> 2]);
+    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+    for (int i0 = lane; i0 < words; i0 += 32 * kAhead) {
+        // (the first token's activations load with the weights: loaded at
+        // their use, each waited on its own)
+        std::uint32_t w[kAhead];
+        float s[kAhead];
+        uint4 x0[kAhead];
 #pragma unroll
-        for (int m = 0; m < kGemvMaxTokens; ++m) {
-            if (m >= M) break;
-            const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<long long>(m) * K + 8 * i);
-            acc[m] += s * dot8(w, xv);
+        for (int u = 0; u < kAhead; ++u) {
+            const int i = i0 + 32 * u;
+            const bool in = i < words;
+            w[u] = in ? wrow[i] : 0u;
+            s[u] = in ? __bfloat162float(srow[i >> 2]) : 0.f;
+            x0[u] = in ? *reinterpret_cast<const uint4*>(x + 8 * i) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) {
+            const int i = i0 + 32 * u;
+            if (i >= words) break;
+            acc[0] += s[u] * dot8(w[u], x0[u]);
+#pragma unroll
+            for (int m = 1; m < MT; ++m) {
+                if (m >= M) break;
+                const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<long long>(m) * K + 8 * i);
+                acc[m] += s[u] * dot8(w[u], xv);
+            }
         }
     }
     // The row's part, chosen by constant indices only: indexing the
@@ -95,11 +135,24 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
     }
     const long long width = end - first, col = n - first;
 #pragma unroll
-    for (int m = 0; m < kGemvMaxTokens; ++m) {
+    for (int m = 0; m < MT; ++m) {
         if (m >= M) break;
         const float v = warp_sum(acc[m]);
         if (lane == 0) store(y, static_cast<long long>(m) * width + col, v);
     }
+}
+
+// gemv_kernel for M tokens with the fewest accumulators that hold them.
+template <typename Out>
+void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv_bfloat16* scales,
+                 const GemvOut<Out>& out, int M, int N, int K, cudaStream_t stream) {
+    static_assert(kGemvMaxTokens == 16, "launch_gemv's widths end at kGemvMaxTokens");
+    const dim3 grid(static_cast<unsigned>((N + kWarps - 1) / kWarps)), block(32 * kWarps);
+    if (M <= 1) gemv_kernel<Out, 1><<<grid, block, 0, stream>>>(x, packed, scales, out, M, N, K);
+    else if (M <= 2) gemv_kernel<Out, 2><<<grid, block, 0, stream>>>(x, packed, scales, out, M, N, K);
+    else if (M <= 4) gemv_kernel<Out, 4><<<grid, block, 0, stream>>>(x, packed, scales, out, M, N, K);
+    else if (M <= 8) gemv_kernel<Out, 8><<<grid, block, 0, stream>>>(x, packed, scales, out, M, N, K);
+    else gemv_kernel<Out, 16><<<grid, block, 0, stream>>>(x, packed, scales, out, M, N, K);
 }
 
 // torch::gelu(gate, "tanh") * up on bf16, its arithmetic step for step: the
@@ -129,9 +182,22 @@ __device__ __forceinline__ float expert_row_sum(const std::uint32_t* __restrict_
                                                 const __nv_bfloat16* __restrict__ srow,
                                                 const __nv_bfloat16* __restrict__ xrow, int words, int lane) {
     float acc = 0.f;
-    for (int i = lane; i < words; i += 32) {
-        const uint4 xv = *reinterpret_cast<const uint4*>(xrow + 8 * i);
-        acc += __bfloat162float(srow[i >> 2]) * dot8(wrow[i], xv);
+    for (int i0 = lane; i0 < words; i0 += 32 * kAhead) {
+        std::uint32_t w[kAhead];
+        float s[kAhead];
+        uint4 xv[kAhead];
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) {
+            const int i = i0 + 32 * u;
+            w[u] = i < words ? wrow[i] : 0u;
+            s[u] = i < words ? __bfloat162float(srow[i >> 2]) : 0.f;
+            xv[u] = i < words ? *reinterpret_cast<const uint4*>(xrow + 8 * i) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) {
+            if (i0 + 32 * u >= words) break;
+            acc += s[u] * dot8(w[u], xv[u]);
+        }
     }
     return warp_sum(acc);
 }
@@ -600,16 +666,15 @@ torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, con
             && scales.sizes() == torch::IntArrayRef({N, K / 32}), "scales must be contiguous bf16 [N, K/32]");
     auto y = torch::empty({M, N}, x.options().dtype(fp32_out ? torch::kFloat32 : torch::kBFloat16));
     const c10::cuda::CUDAGuard guard(x.device());
-    const dim3 grid(static_cast<unsigned>((N + kWarps - 1) / kWarps));
     const auto stream = at::cuda::getCurrentCUDAStream();
     if (fp32_out) {
         const GemvOut<float> out{{y.data_ptr<float>()}, {0, static_cast<int>(N)}, 1};
-        gemv_kernel<float><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), out,
-            static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+        launch_gemv(bf(x), u32(packed), bf(scales), out, static_cast<int>(M), static_cast<int>(N),
+                    static_cast<int>(K), stream);
     } else {
         const GemvOut<__nv_bfloat16> out{{bf_mut(y)}, {0, static_cast<int>(N)}, 1};
-        gemv_kernel<__nv_bfloat16><<<grid, 32 * kWarps, 0, stream>>>(bf(x), u32(packed), bf(scales), out,
-            static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+        launch_gemv(bf(x), u32(packed), bf(scales), out, static_cast<int>(M), static_cast<int>(N),
+                    static_cast<int>(K), stream);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
@@ -646,9 +711,8 @@ std::vector<torch::Tensor> int4_gemv_split(const torch::Tensor& x, const torch::
     }
     for (std::size_t p = sizes.size(); p <= kGemvMaxParts; ++p) out.start[p] = static_cast<int>(N);
     const c10::cuda::CUDAGuard guard(x.device());
-    gemv_kernel<__nv_bfloat16><<<static_cast<unsigned>((N + kWarps - 1) / kWarps), 32 * kWarps, 0,
-                                 at::cuda::getCurrentCUDAStream()>>>(bf(x), u32(packed), bf(scales), out,
-        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
+    launch_gemv(bf(x), u32(packed), bf(scales), out, static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                at::cuda::getCurrentCUDAStream());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return parts;
 }

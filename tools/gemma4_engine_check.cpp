@@ -65,6 +65,32 @@ int main(int argc, char** argv) {
                   << ", embedding " << (embed_ok ? "identical" : "DIFFER") << "\n";
         if (!stack_ok || !embed_ok) return 1;
 
+        // The GEMVs' own dequantisation, value for value: a one-hot input row
+        // makes each output one weight times one, so token m one-hot at
+        // column k_m must give the dequantised column k_m exactly. Every
+        // nibble position of a word, both ends of the row, 1 to 16 tokens
+        // (each accumulator width), and the fp32 output of the LM head.
+        {
+            const std::int64_t H = weights.config.hidden;
+            const auto rp = gp[0].narrow(0, 0, 1024).contiguous(), rs = gs[0].narrow(0, 0, 1024).contiguous();
+            const auto W = dequantize_int4(rp, rs);
+            bool gemv_ok = true;
+            for (const std::int64_t M : {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}, std::int64_t{5},
+                                         std::int64_t{9}, std::int64_t{16}}) {
+                for (const std::int64_t first : {std::int64_t{0}, std::int64_t{8}, H - 16}) {
+                    auto x = torch::zeros({M, H}, torch::TensorOptions().device(device).dtype(torch::kBFloat16));
+                    for (std::int64_t m = 0; m < M; ++m) x[m][first + m] = 1.0;
+                    const auto y = int4_gemv(x, rp, rs);
+                    const auto y32 = int4_gemv(x, rp, rs, true).to(torch::kBFloat16);
+                    for (std::int64_t m = 0; m < M; ++m)
+                        gemv_ok = gemv_ok && torch::equal(y[m], W.select(1, first + m))
+                               && torch::equal(y32[m], W.select(1, first + m));
+                }
+            }
+            std::cout << "int4 GEMV vs dequantise kernel, one-hot inputs: " << (gemv_ok ? "identical" : "DIFFER") << "\n";
+            if (!gemv_ok) return 1;
+        }
+
         // The grouped prompt-read experts against the per-pair kernels, on a
         // 300-token chunk routed at random (some experts get no token).
         torch::manual_seed(11);

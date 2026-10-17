@@ -481,6 +481,30 @@ thinking (reasoning_content plus the answer). Single stream: first token
   registers, eight rows a warp. Bit for bit the many-token GEMV, but 168
   registers a thread: decode **205 → 182 tok/s** short, 187 → 166 at a 10.2K
   prompt.
+- `gemma4_gemv_bench` (new): the decode GEMVs at the model's shapes on random
+  weights, graph-replayed, cycling copies past L2. A plain read of the same
+  bytes (a scratch kernel, any access pattern) takes 15 µs for o_proj's
+  global 11.5 MB where the GEMV took 22: the extra was the GEMV's own
+  instruction chain, not its access pattern. Nsight Compute: a lane's loop
+  pass loaded one weight word and its activations, then waited on both
+  before the next (long-scoreboard stalls three quarters of a warp's time).
+- **GEMV loads ahead**: a lane loads four weight words, their scales and the
+  first token's activations before using any; the kernel is templated on its
+  token capacity (1, 2, 4, 8, 16), so a one-token launch holds one
+  accumulator (40 registers, not 72); each nibble's q - 8 is made exactly by
+  the float trick (the nibble ORed into 2^23's mantissa, one FMA), not an
+  integer-to-float conversion. Sums in the same order: bit for bit (log-
+  probabilities identical to every digit; a new engine-check step, one-hot
+  inputs, requires every GEMV output to be the dequantised weight exactly,
+  every nibble position, 1 to 16 tokens, both output types). qkv 21.4 → 18.6
+  µs, o 11.7 → 10.2 (global 22.1 → 18.4), LM head 571 → 518.
+- A bug on the way, caught by the engine check before any commit: the first
+  float trick took a nibble at bit 20, whose top bit is the exponent's first
+  (the mantissa is bits 0-22): weights of 8 and up there were wrong.
+- **The layer tails read every input first**: the norm weights were loaded
+  after each block sum's barrier, a cold DRAM round trip a phase. Same
+  arithmetic (engine check). With the GEMVs: decode **205 → 213 tok/s**
+  short, **187 → 195 tok/s** at a 10.2K prompt.
 
 ## Client text that spells special tokens (2026-10-16)
 

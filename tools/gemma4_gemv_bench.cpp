@@ -1,0 +1,139 @@
+// gemma4_gemv_bench — the decode GEMVs' time and bandwidth on random int4
+// weights at the model's shapes, replayed from a CUDA graph as a decode step
+// runs them. Each shape cycles through enough weight copies that no launch
+// finds its weights in L2. A device copy's rate (bytes read and written) is
+// printed first, as the card's practical ceiling.
+//
+//   gemma4_gemv_bench [cuda index] [shape name: only that one, for a profiler]
+
+#include "foxburrow/gemma4_gemv.hpp"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+using namespace foxburrow::gemma4;
+
+namespace {
+
+constexpr std::int64_t kCycleBytes = 512ll << 20;   // weights a shape cycles through: well past L2
+constexpr int kLaunches = 24;                       // launches a graph
+constexpr int kReplays = 40;
+std::string only;                                   // a shape name given: that shape alone
+
+struct Weights {
+    torch::Tensor packed, scales;
+};
+
+Weights random_weights(std::int64_t rows, std::int64_t K, const torch::Device& dev) {
+    auto opts = torch::TensorOptions().device(dev);
+    Weights w;
+    w.packed = torch::randint(std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max(),
+                              {rows, K / 8}, opts.dtype(torch::kInt32));
+    w.scales = (torch::rand({rows, K / 32}, opts.dtype(torch::kFloat32)) * 0.02 + 0.001).to(torch::kBFloat16);
+    return w;
+}
+
+// Mean microseconds a launch of `launch(i)` over kLaunches launches a graph.
+template <typename F>
+double time_graph(F&& launch) {
+    C10_CUDA_CHECK(cudaDeviceSynchronize());   // the inputs, made on the default stream
+    auto stream = at::cuda::getStreamFromPool();
+    at::cuda::CUDAStreamGuard guard(stream);
+    for (int i = 0; i < kLaunches; ++i) launch(i);   // warm: allocations, attributes
+    stream.synchronize();
+    at::cuda::CUDAGraph graph;
+    graph.capture_begin();
+    for (int i = 0; i < kLaunches; ++i) launch(i);
+    graph.capture_end();
+    graph.replay();
+    stream.synchronize();
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    cudaEventRecord(a, stream.stream());
+    for (int r = 0; r < kReplays; ++r) graph.replay();
+    cudaEventRecord(b, stream.stream());
+    cudaEventSynchronize(b);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return 1000.0 * ms / (kReplays * kLaunches);
+}
+
+void dense(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, const torch::Device& dev) {
+    if (!only.empty() && only != name) return;
+    const std::int64_t bytes = N * K / 2 + N * (K / 32) * 2;
+    const int copies = static_cast<int>(std::max<std::int64_t>(2, kCycleBytes / bytes));
+    std::vector<Weights> w;
+    for (int c = 0; c < copies; ++c) w.push_back(random_weights(N, K, dev));
+    const auto x = torch::randn({M, K}, torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
+    const double us = time_graph([&](int i) { (void)int4_gemv(x, w[i % copies].packed, w[i % copies].scales); });
+    std::printf("%-22s M=%-2lld N=%-6lld K=%-5lld %8.2f us  %6.0f GB/s\n", name, static_cast<long long>(M),
+                static_cast<long long>(N), static_cast<long long>(K), us, static_cast<double>(bytes) / us / 1e3);
+}
+
+void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_k, std::int64_t H, std::int64_t I,
+             const torch::Device& dev) {
+    if (!only.empty() && only != name) return;
+    const Weights gu =random_weights(E * 2 * I, H, dev), dn = random_weights(E * H, I, dev);
+    const auto gu_p = gu.packed.view({E, 2 * I, H / 8}), gu_s = gu.scales.view({E, 2 * I, H / 32});
+    const auto dn_p = dn.packed.view({E, H, I / 8}), dn_s = dn.scales.view({E, H, I / 32});
+    const auto x = torch::randn({M, H}, torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
+    std::vector<torch::Tensor> picks;
+    for (int i = 0; i < kLaunches; ++i)
+        picks.push_back(torch::randperm(E, torch::TensorOptions().device(dev).dtype(torch::kInt64))
+                            .slice(0, 0, M * top_k)
+                            .view({M, top_k})
+                            .contiguous());
+    const auto weights = torch::full({M, top_k}, 1.0f / static_cast<float>(top_k),
+                                     torch::TensorOptions().device(dev).dtype(torch::kFloat32));
+    const double us = time_graph([&](int i) { (void)int4_experts(x, picks[i], weights, gu_p, gu_s, dn_p, dn_s); });
+    const std::int64_t bytes = M * top_k * (3 * H * I / 2 + 3 * H * I / 32 * 2);
+    std::printf("%-22s M=%-2lld %lld of %lld experts  %8.2f us  %6.0f GB/s\n", name, static_cast<long long>(M),
+                static_cast<long long>(top_k), static_cast<long long>(E), us, static_cast<double>(bytes) / us / 1e3);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int index = argc > 1 ? std::stoi(argv[1]) : 0;
+    if (argc > 2) only = argv[2];
+    const torch::Device dev(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
+    c10::cuda::CUDAGuard device_guard(dev);
+    torch::manual_seed(1);
+    torch::NoGradGuard no_grad;
+
+    if (only.empty()) {
+        // A device copy's bytes read and written: the card's practical rate.
+        const auto src = torch::empty({kCycleBytes}, torch::TensorOptions().device(dev).dtype(torch::kUInt8));
+        const auto dst = torch::empty_like(src);
+        const std::int64_t len = kCycleBytes / kLaunches;
+        const double us = time_graph([&](int i) {
+            C10_CUDA_CHECK(cudaMemcpyAsync(dst.data_ptr<std::uint8_t>() + i * len, src.data_ptr<std::uint8_t>() + i * len,
+                                           static_cast<std::size_t>(len), cudaMemcpyDeviceToDevice,
+                                           at::cuda::getCurrentCUDAStream()));
+        });
+        std::printf("%-22s %lld MB a launch   %8.2f us  %6.0f GB/s\n", "copy (ceiling)",
+                    static_cast<long long>(len / 1000000), us, 2.0 * static_cast<double>(len) / us / 1e3);
+    }
+    // Gemma 4 26B-A4B: hidden 2816; sliding q/k/v 16/8/8 heads of 256, global
+    // 16/2 heads of 512 (k = v); dense MLP 2112; 128 experts of 704, top 8.
+    dense("qkv sliding", 1, 8192, 2816, dev);
+    dense("qkv global", 1, 9216, 2816, dev);
+    dense("o sliding", 1, 2816, 4096, dev);
+    dense("o global", 1, 2816, 8192, dev);
+    dense("gate_up dense", 1, 4224, 2816, dev);
+    dense("down dense", 1, 2816, 2112, dev);
+    dense("lm head", 1, 262144, 2816, dev);
+    experts("experts", 1, 128, 8, 2816, 704, dev);
+    dense("qkv sliding", 2, 8192, 2816, dev);
+    dense("lm head", 2, 262144, 2816, dev);
+    experts("experts", 2, 128, 8, 2816, 704, dev);
+    return 0;
+}

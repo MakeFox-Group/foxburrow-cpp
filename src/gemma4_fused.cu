@@ -50,8 +50,10 @@ __device__ __forceinline__ float scale_of(const float (&v)[kPerThread], int H, f
     return rsqrtf(block_sum(ss, red) / static_cast<float>(H) + eps);
 }
 
-__device__ __forceinline__ float weight(const __nv_bfloat16* __restrict__ w, int c) { return __bfloat162float(w[c]); }
-
+// Every input of a tail, its norm weights too, is read before the first block
+// sum: a load the compiler leaves after a barrier waited a DRAM round trip of
+// its own, one a phase (the weights are cold: a step streams the whole model
+// through L2).
 __global__ void __launch_bounds__(kThreads) attention_tail_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ o,
     const __nv_bfloat16* __restrict__ post_attention_norm, const __nv_bfloat16* __restrict__ pre_ffw_norm,
@@ -60,14 +62,18 @@ __global__ void __launch_bounds__(kThreads) attention_tail_kernel(
     __nv_bfloat16* __restrict__ u_out, __nv_bfloat16* __restrict__ r_out, int H, float eps) {
     __shared__ float red[2][kThreads / 32];
     const long long base = static_cast<long long>(blockIdx.x) * H;
-    float ov[kPerThread], xv[kPerThread];
+    float ov[kPerThread], xv[kPerThread], w_post[kPerThread], w_m[kPerThread], w_u[kPerThread], w_r[kPerThread];
     load(o + base, H, ov);
     load(x + base, H, xv);
+    load(post_attention_norm, H, w_post);
+    load(pre_ffw_norm, H, w_m);
+    load(pre_ffw_norm_2, H, w_u);
+    if (r_out != nullptr) load(router_scale, H, w_r);
     const float inv_o = scale_of(ov, H, eps, red[0]);
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
         const int c = threadIdx.x + i * kThreads;
-        xv[i] = c < H ? rnd(xv[i] + rnd(ov[i] * inv_o * weight(post_attention_norm, c))) : 0.f;
+        xv[i] = c < H ? rnd(xv[i] + rnd(ov[i] * inv_o * w_post[i])) : 0.f;
     }
     const float inv = scale_of(xv, H, eps, red[1]);
 #pragma unroll
@@ -75,14 +81,14 @@ __global__ void __launch_bounds__(kThreads) attention_tail_kernel(
         const int c = threadIdx.x + i * kThreads;
         if (c >= H) break;
         x_out[base + c] = __float2bfloat16(xv[i]);
-        m_out[base + c] = __float2bfloat16(xv[i] * inv * weight(pre_ffw_norm, c));
-        u_out[base + c] = __float2bfloat16(xv[i] * inv * weight(pre_ffw_norm_2, c));
+        m_out[base + c] = __float2bfloat16(xv[i] * inv * w_m[i]);
+        u_out[base + c] = __float2bfloat16(xv[i] * inv * w_u[i]);
         // The router's input, its kernel's steps (router_logits_kernel): the
         // weightless norm (this same scale), times router_scale, times
         // 1/sqrt(hidden), each rounded to bf16.
         if (r_out != nullptr) {
             const float n = rnd(xv[i] * inv);
-            const float s = rnd(n * weight(router_scale, c));
+            const float s = rnd(n * w_r[i]);
             r_out[base + c] = __float2bfloat16(s * inv_sqrt_hidden);
         }
     }
@@ -96,26 +102,30 @@ __global__ void __launch_bounds__(kThreads) feed_forward_tail_kernel(
     __nv_bfloat16* __restrict__ h_out, int H, float eps) {
     __shared__ float red[4][kThreads / 32];
     const long long base = static_cast<long long>(blockIdx.x) * H;
-    float dv[kPerThread], ev[kPerThread];
+    float dv[kPerThread], ev[kPerThread], xv[kPerThread];
+    float w_d[kPerThread], w_e[kPerThread], w_m[kPerThread], w_next[kPerThread];
     load(dense + base, H, dv);
     load(experts + base, H, ev);
+    load(x + base, H, xv);
+    load(post_ffw_norm_1, H, w_d);
+    load(post_ffw_norm_2, H, w_e);
+    load(post_ffw_norm, H, w_m);
+    if (next_input_norm != nullptr) load(next_input_norm, H, w_next);
     const float inv_d = scale_of(dv, H, eps, red[0]);
     const float inv_e = scale_of(ev, H, eps, red[1]);
     // mixed = norm(dense) + norm(experts), into dv
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
         const int c = threadIdx.x + i * kThreads;
-        dv[i] = c < H ? rnd(rnd(dv[i] * inv_d * weight(post_ffw_norm_1, c)) + rnd(ev[i] * inv_e * weight(post_ffw_norm_2, c)))
-                      : 0.f;
+        dv[i] = c < H ? rnd(rnd(dv[i] * inv_d * w_d[i]) + rnd(ev[i] * inv_e * w_e[i])) : 0.f;
     }
     const float inv_m = scale_of(dv, H, eps, red[2]);
     // x2 = (x + norm(mixed)) * layer_scalar
-    float xv[kPerThread], x2[kPerThread];
-    load(x + base, H, xv);
+    float x2[kPerThread];
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
         const int c = threadIdx.x + i * kThreads;
-        x2[i] = c < H ? rnd(rnd(xv[i] + rnd(dv[i] * inv_m * weight(post_ffw_norm, c))) * layer_scalar) : 0.f;
+        x2[i] = c < H ? rnd(rnd(xv[i] + rnd(dv[i] * inv_m * w_m[i])) * layer_scalar) : 0.f;
     }
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
@@ -129,7 +139,7 @@ __global__ void __launch_bounds__(kThreads) feed_forward_tail_kernel(
     for (int i = 0; i < kPerThread; ++i) {
         const int c = threadIdx.x + i * kThreads;
         if (c >= H) break;
-        h_out[base + c] = __float2bfloat16(x2[i] * inv * weight(next_input_norm, c));
+        h_out[base + c] = __float2bfloat16(x2[i] * inv * w_next[i]);
     }
 }
 

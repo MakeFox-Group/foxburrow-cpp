@@ -476,12 +476,25 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
     batch.attention.rows = to_device(rows, torch::kInt32);
     batch.attention.visible_end = to_device(visible, torch::kInt32);
     batch.attention.page_tables = torch::from_blob(tables.data(), {kGroups, config_.slots, max_pages}, torch::kInt32).to(device, true);
-    // Decodes alone run one token per tile; prompt tokens share tiles.
+    // Decodes alone run one token per tile; prompt tokens share tiles. A
+    // global layer forms each prompt part's keys (its sequence's, up to the
+    // part's end) once for its tiles to copy: formed in each tile, a key was
+    // formed again for every 4 tokens that read it (a 2,048-token chunk at
+    // 28,672: 72.0 → 52.2 ms a global layer).
     if (prompt_part) {
         auto global_tiles = attention_tiles(runs, kGlobalTileTokens);
         auto sliding_tiles = attention_tiles(runs, kSlidingTileTokens);
         batch.attention.global_tiles = to_device(global_tiles, torch::kInt32).view({-1, 2});
         batch.attention.sliding_tiles = to_device(sliding_tiles, torch::kInt32).view({-1, 2});
+        std::vector<std::int32_t> key_offsets(static_cast<std::size_t>(config_.slots), -1);
+        std::int64_t first = 0;
+        for (const auto& p : parts) {
+            if (p.to - p.from <= 1) continue;
+            batch.attention.prompt_keys.push_back({p.s->slot, first, p.to});
+            key_offsets[static_cast<std::size_t>(p.s->slot)] = static_cast<std::int32_t>(first);
+            first += p.to;
+        }
+        batch.attention.key_offsets = to_device(key_offsets, torch::kInt32);
     }
     batch.sample_rows = to_device(sample_rows, torch::kInt64);
     if (!image_rows.empty()) {

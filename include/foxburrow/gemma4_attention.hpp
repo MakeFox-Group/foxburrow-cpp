@@ -47,6 +47,16 @@ struct AttentionStep {
     // consecutive tokens (attention_tiles). Undefined: every token is its own
     // tile, as in a decode step.
     torch::Tensor global_tiles, sliding_tiles;
+    // A prompt step's sequences reading prompt tokens: each row's keys 0 ..
+    // count - 1, which a global layer forms once into a scratch at `first`
+    // keys in (key_offsets, int32 [rows]: a row's first, -1 for the rest,
+    // whose tiles form their own). Empty: every tile forms its own.
+    struct PromptKeys {
+        int row;
+        std::int64_t first, count;
+    };
+    std::vector<PromptKeys> prompt_keys;
+    torch::Tensor key_offsets;
 };
 
 // Each run (first token, count) of one sequence's consecutive tokens cut into

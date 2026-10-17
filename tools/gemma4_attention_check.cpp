@@ -44,7 +44,10 @@ struct Step {
     }
 };
 
-AttentionStep upload(const Step& s, const torch::Tensor& tables) {
+// The step on the card; a prompt step's prompt runs get their global keys
+// formed ahead, as the engine's do, unless `form_keys` is false (each tile
+// forms its own).
+AttentionStep upload(const Step& s, const torch::Tensor& tables, bool form_keys = true) {
     const auto dev = tables.device();
     auto put = [&](const std::vector<std::int32_t>& v) {
         return torch::tensor(std::vector<std::int32_t>(v), torch::kInt32).to(dev);
@@ -57,6 +60,19 @@ AttentionStep upload(const Step& s, const torch::Tensor& tables) {
     if (s.prompt) {
         a.global_tiles = put(attention_tiles(s.runs, kGlobalTileTokens)).view({-1, 2});
         a.sliding_tiles = put(attention_tiles(s.runs, kSlidingTileTokens)).view({-1, 2});
+        if (form_keys) {
+            std::vector<std::int32_t> offsets(static_cast<std::size_t>(tables.size(1)), -1);
+            std::int64_t first = 0;
+            for (const auto& [at, count] : s.runs) {
+                if (count <= 1) continue;
+                const int row = s.rows[static_cast<std::size_t>(at)];
+                const std::int64_t keys = s.positions[static_cast<std::size_t>(at + count - 1)] + 1;
+                a.prompt_keys.push_back({row, first, keys});
+                offsets[static_cast<std::size_t>(row)] = static_cast<std::int32_t>(first);
+                first += keys;
+            }
+            a.key_offsets = put(offsets);
+        }
     }
     return a;
 }
@@ -158,10 +174,18 @@ void run_case(const Fixture& f, const std::string& name, const Step& s, double q
             attention_sliding(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow),
             attention_sliding_reference(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow),
             emulate(f, s, qs, false));
-    compare(name + " global",
-            attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step),
-            attention_global_reference(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step),
+    const auto global = attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step);
+    compare(name + " global", global, attention_global_reference(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step),
             emulate(f, s, qg, true));
+    if (s.prompt) {
+        // Keys formed ahead (form_keys_kernel) against each tile forming its
+        // own: the same keys, so the same output, bit for bit.
+        const auto own = attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, upload(s, f.tables, false));
+        const bool same = torch::equal(global, own);
+        if (!same) ++failures;
+        std::printf("%-36s %s\n", (name + " global, keys formed ahead").c_str(),
+                    same ? "identical to each tile forming its own" : "DIFFER from each tile forming its own");
+    }
 }
 
 template <typename Fn>
@@ -213,6 +237,11 @@ void time_case(const Fixture& f, const std::string& name, const Step& s, int rep
     std::printf("%-30s sliding %8.3f ms (reference %8.3f, %5.1fx%s)   global %8.3f ms (reference %8.3f, %5.1fx%s)\n",
                 name.c_str(), s_new, s_ref, s_ref / s_new, rate(s_bytes, s_new).c_str(), g_new, g_ref, g_ref / g_new,
                 rate(g_bytes, g_new).c_str());
+    if (s.prompt) {
+        const auto own = upload(s, f.tables, false);
+        const double g_own = time_ms([&] { (void)attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, own); }, reps);
+        std::printf("%-30s global with each tile forming its own keys %8.3f ms\n", "", g_own);
+    }
 }
 
 }  // namespace
@@ -341,6 +370,11 @@ int main(int argc, char** argv) {
         Step s;
         s.add_run(5, 6144, 2048);
         time_case(f, "prompt 2048 at 6144", s, 10);
+    }
+    {
+        Step s;   // a 30K prompt's last chunk
+        s.add_run(6, 28672, 2048);
+        time_case(f, "prompt 2048 at 28672", s, 10);
     }
     std::printf("\n%s\n", failures ? "FAILED" : "all agree");
     return failures ? 1 : 0;

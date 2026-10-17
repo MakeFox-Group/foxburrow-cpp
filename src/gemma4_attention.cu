@@ -194,6 +194,48 @@ __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
 }
 
+// A global key's pair (d, d + 256) at position `pos`: K = RoPE(n * k_norm),
+// rotate_half pairing; a pair whose frequency is 0 does not rotate
+// (proportional RoPE). The one formation every tensor-core kernel uses, so
+// a key formed ahead of the flash kernel is the key it would form.
+__device__ __forceinline__ void form_key_pair(__nv_bfloat16 n_lo, __nv_bfloat16 n_hi, float kn_lo, float kn_hi, float freq,
+                                              float pos, __nv_bfloat16& k_lo, __nv_bfloat16& k_hi) {
+    const float x = __bfloat162float(n_lo) * kn_lo;
+    const float y = __bfloat162float(n_hi) * kn_hi;
+    float kx = x, ky = y;
+    if (freq != 0.f) {
+        float s, c;
+        sincosf(pos * freq, &s, &c);
+        kx = x * c - y * s;
+        ky = y * c + x * s;
+    }
+    k_lo = __float2bfloat16(kx);
+    k_hi = __float2bfloat16(ky);
+}
+
+// A prompt step's global keys formed once: keys 0 .. gridDim.x - 1 of the
+// page-table row `table` points at, [key][KV head][D], a block a (key, KV
+// head), a thread a pair. A key without a page is zeros (the flash kernel
+// masks it). Formed in the flash kernel instead, every key was formed again
+// for every 4-token query tile that read it.
+__global__ void __launch_bounds__(kGlobalD / 2) form_keys_kernel(const __nv_bfloat16* __restrict__ pool, int slot,
+                                                                  const int* __restrict__ table,
+                                                                  const __nv_bfloat16* __restrict__ k_norm,
+                                                                  const float* __restrict__ inv_freq,
+                                                                  __nv_bfloat16* __restrict__ keys) {
+    const int key = blockIdx.x, kvh = blockIdx.y, p = threadIdx.x;
+    __nv_bfloat16* dst = keys + (static_cast<long long>(key) * kGlobalKv + kvh) * kGlobalD;
+    const int page = table[key / kGlobalPage];
+    if (page < 0) {
+        dst[p] = dst[p + kGlobalD / 2] = __float2bfloat16(0.f);
+        return;
+    }
+    const __nv_bfloat16* n = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion
+                           + (static_cast<long long>(kvh) * kGlobalPage + key % kGlobalPage) * kGlobalD;
+    form_key_pair(n[p], n[p + kGlobalD / 2], __bfloat162float(k_norm[p]), __bfloat162float(k_norm[p + kGlobalD / 2]),
+                  inv_freq[p], static_cast<float>(key), dst[p], dst[p + kGlobalD / 2]);
+}
+
 // Element offset in a [rows][D] bf16 tile whose 16-byte chunks are XOR-swizzled
 // by row, so ldmatrix's eight row reads land in eight different bank groups.
 template <int D>
@@ -250,6 +292,11 @@ struct FlashArgs {
     const int* tiles;              // [n, 2] (first token, count); null: one token per tile
     const __nv_bfloat16* k_norm;   // global layers
     const float* inv_freq;         // global layers
+    // A global prompt step's keys formed ahead (form_keys_kernel): a row's
+    // first in `keys` at key_offsets[row], -1 for a row whose tiles form
+    // their own; null: every tile forms its own.
+    const __nv_bfloat16* keys;
+    const int* key_offsets;
     int T, group, slot, table_rows, table_pages, window, splits;
     int device;                    // host side: the card the launch runs on
 };
@@ -348,6 +395,9 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     }
 
     const __nv_bfloat16* region = a.pool + static_cast<long long>(a.slot) * kRegion;
+    // A global tile whose sequence's keys were formed ahead copies them as it
+    // copies V (the tile's tokens share one sequence); else it forms them.
+    [[maybe_unused]] const int koff = kGlobal && a.keys ? a.key_offsets[a.rows[t0]] : -1;
     for (int kt = kb; kt < ke; ++kt) {
         const int key0 = kt * N;
         // Keys outside the tile's range are zero, never read: a page there
@@ -368,6 +418,11 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
                 auto* dst = sv + swz<D>(j, ch * 8);
                 if (page >= 0) cp_async16(dst, region + src);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                if (koff >= 0) {
+                    auto* kd = sk + swz<D>(j, ch * 8);
+                    if (page >= 0) cp_async16(kd, a.keys + (static_cast<long long>(koff + key) * F::KV + kvh) * D + ch * 8);
+                    else *reinterpret_cast<uint4*>(kd) = make_uint4(0, 0, 0, 0);
+                }
             } else {
                 auto* kd = sk + swz<D>(j, ch * 8);
                 auto* vd = sv + swz<D>(j, ch * 8);
@@ -383,37 +438,29 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
         cp_async_wait_all();
         __syncthreads();
         if constexpr (kGlobal) {
-            // K = RoPE(n * k_norm), rotate_half pairing d with d + 256; V is n itself.
-            // Only the first pairs rotate (proportional RoPE): pair-fastest gave
-            // them, all 16 keys' sines, to the first two warps alone while six
-            // waited (Nsight Compute: 8x the sliding kernel's instructions, 57
-            // us a layer). Here a warp takes 8 keys (the swizzle's 8 distinct
-            // rows: no bank conflict) by 4 consecutive pairs (never split
-            // between rotating and not), and every thread meets both kinds:
-            // element e = tid + THREADS (8 g + r) is key 8 g + tid % 8, pair
-            // tid / 8 + (THREADS / 8) r. Each element is computed as before. (The prompt
-            // kernel's four key groups stay a loop: unrolled, its eight
-            // sincosf sites a group spilled; the decode kernel's two unroll.)
+            if (koff < 0) {
+                // K = RoPE(n * k_norm), rotate_half pairing d with d + 256; V is n itself.
+                // Only the first pairs rotate (proportional RoPE): pair-fastest gave
+                // them, all 16 keys' sines, to the first two warps alone while six
+                // waited (Nsight Compute: 8x the sliding kernel's instructions, 57
+                // us a layer). Here a warp takes 8 keys (the swizzle's 8 distinct
+                // rows: no bank conflict) by 4 consecutive pairs (never split
+                // between rotating and not), and every thread meets both kinds:
+                // element e = tid + THREADS (8 g + r) is key 8 g + tid % 8, pair
+                // tid / 8 + (THREADS / 8) r. Each element is computed as before. (The prompt
+                // kernel's four key groups stay a loop: unrolled, its eight
+                // sincosf sites a group spilled; the decode kernel's two unroll.)
 #pragma unroll(N / 8 <= 2 ? N / 8 : 1)
-            for (int g = 0; g < N / 8; ++g) {
-                const float pos = static_cast<float>(key0 + 8 * g + tid % 8);
+                for (int g = 0; g < N / 8; ++g) {
+                    const float pos = static_cast<float>(key0 + 8 * g + tid % 8);
 #pragma unroll
-                for (int r = 0; r < kPairs; ++r) {
-                    const int o = pair_off[r] + 8 * g * D;
-                    const float x = __bfloat162float(sv[o]) * kn_lo[r];
-                    const float y = __bfloat162float(sv[o + D / 2]) * kn_hi[r];
-                    float kx = x, ky = y;
-                    if (freq[r] != 0.f) {
-                        float s, c;
-                        sincosf(pos * freq[r], &s, &c);
-                        kx = x * c - y * s;
-                        ky = y * c + x * s;
+                    for (int r = 0; r < kPairs; ++r) {
+                        const int o = pair_off[r] + 8 * g * D;
+                        form_key_pair(sv[o], sv[o + D / 2], kn_lo[r], kn_hi[r], freq[r], pos, sk[o], sk[o + D / 2]);
                     }
-                    sk[o] = __float2bfloat16(kx);
-                    sk[o + D / 2] = __float2bfloat16(ky);
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
 
         // S = Q K^T, held in registers until every warp is done with K.
@@ -695,6 +742,16 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
     for (const auto* t : {&s.sliding_tiles, &s.global_tiles})
         if (t->defined() && (t->scalar_type() != torch::kInt32 || t->dim() != 2 || t->size(1) != 2 || !t->is_contiguous()))
             throw std::invalid_argument("gemma4 attention: query tiles must be contiguous int32 [n, 2]");
+    if (!s.prompt_keys.empty()) {
+        const auto& o = s.key_offsets;
+        if (!o.defined() || o.scalar_type() != torch::kInt32 || o.dim() != 1 || o.size(0) != s.page_tables.size(1)
+            || !o.is_contiguous() || o.device() != s.page_tables.device())
+            throw std::invalid_argument("gemma4 attention: prompt keys need contiguous int32 key_offsets [rows] on the card");
+        for (const auto& pk : s.prompt_keys)
+            if (pk.row < 0 || pk.row >= s.page_tables.size(1) || pk.first < 0 || pk.count < 0
+                || pk.count > s.page_tables.size(2) * kGlobalPage)
+                throw std::invalid_argument("gemma4 attention: a prompt row's keys outside its table");
+    }
 }
 
 void check_pool(const torch::Tensor& pool) {
@@ -772,6 +829,26 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     a.window = window;
     a.device = q.device().index();
     a.splits = splits_for(n * KV);
+    // A global prompt step forms its prompt rows' keys once (form_keys_kernel)
+    // for the tiles to copy.
+    torch::Tensor keys;
+    if (kGlobal && tiles.defined() && !step.prompt_keys.empty()) {
+        std::int64_t total = 0;
+        for (const auto& pk : step.prompt_keys) total = std::max(total, pk.first + pk.count);
+        keys = torch::empty({total, kGlobalKv, kGlobalD}, q.options());
+        for (const auto& pk : step.prompt_keys) {
+            if (pk.count <= 0) continue;
+            if (pk.count > std::numeric_limits<int>::max())
+                throw std::invalid_argument("gemma4 attention: a prompt row's keys past the grid's reach");
+            form_keys_kernel<<<dim3(static_cast<unsigned>(pk.count), kGlobalKv), kGlobalD / 2, 0,
+                               at::cuda::getCurrentCUDAStream()>>>(
+                a.pool, slot, a.tables + static_cast<long long>(pk.row) * a.table_pages, a.k_norm, a.inv_freq,
+                bf_mut(keys) + pk.first * kGlobalKv * kGlobalD);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        a.keys = bf(keys);
+        a.key_offsets = step.key_offsets.data_ptr<int>();
+    }
     torch::Tensor part_o, part_lse;
     if (a.splits > 1) {
         part_o = torch::empty({a.splits, T, kHeads, D}, q.options().dtype(torch::kFloat32));

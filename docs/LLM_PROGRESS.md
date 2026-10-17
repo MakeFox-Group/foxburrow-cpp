@@ -767,6 +767,30 @@ thinking (reasoning_content plus the answer). Single stream: first token
   chunks included (the end line is written once they went out). The engine
   bench's prompt-read mode (0 decode tokens) ends its capture on every
   way out.
+- Audit of that: a refused submit in the bench left by `std::exit`, past
+  the capture's end (now it returns); a client gone before the first
+  chunk, and a whole reply whose write failed, had no end line or a clean
+  one (now "client left", the whole reply logged once written).
+- **The prompt read, profiled** (`gemma4_engine_bench` with 0 decode tokens
+  captures and times the reads): a 30K prompt 7.48 s once warm (4,010
+  tok/s), the card busy nearly all of it: global attention 2.62 s (about
+  28 TFLOPS), the experts' grouped GEMMs 1.98 s (gate/up, about 29) and
+  0.70 s (down, about 41), the dense bf16 GEMMs 1.45 s (about 65), the
+  rest about 0.7 s. In the global layers' prompt kernel the tensor pipe
+  was busy 17% of the time: every block formed its KV tile's keys (K =
+  RoPE(n · k_norm), a sincosf a rotating pair), so each key was formed
+  again for every 4-token query tile that read it.
+- **A global layer forms a prompt step's keys once** (`form_keys_kernel`,
+  for each prompt part's sequence up to the part's end, into a scratch the
+  tiles copy K from; decode tiles in the step form their own). The one
+  formation function both use, so the keys and the output are bit for bit
+  the same (attention check: every prompt case identical to the tiles
+  forming their own; engine check unchanged). A global layer's 2,048-token
+  chunk at 6,144: 17.2 → 12.8 ms, at 28,672: 72.0 → 52.2 ms (about 38
+  TFLOPS). A 30K prompt **7.48 → 6.78 s, 4,420 tok/s**. The kernel still
+  loads a KV tile and waits on it before computing, one block an SM (a
+  query tile of 4 tokens x 8 heads at D = 512 fills shared memory): the
+  next step for the prompt read.
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

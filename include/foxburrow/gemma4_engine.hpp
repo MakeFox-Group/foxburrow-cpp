@@ -247,6 +247,9 @@ private:
     // (sliding pages leave as sequences read on: room with none ended), or
     // nothing runs (admission hashes nothing: entries carry their hashes).
     static constexpr auto kWaitRetry = std::chrono::milliseconds(50);
+    // Decode steps a reply may skip in a row for want of growth, waiting for
+    // newer replies to read themselves back, before it parks itself instead.
+    static constexpr int kMaxDeferredSteps = 64;
     std::uint64_t ended_ = 0, tried_ended_ = 0, tried_enqueued_ = 0;
     std::chrono::steady_clock::time_point tried_at_{};
     // The engine thread: every waiting entry that fits now, in order, into

@@ -82,6 +82,7 @@ struct Engine::Sequence {
     std::uint64_t order = 0;            // admission order: the newest is parked first
     bool may_wait = false;              // came by submit_or_wait (parked before one that did not)
     bool resumed = false;               // admitted again after a park (not parked again while it reads itself back)
+    int deferred_steps = 0;             // decode steps skipped in a row for want of growth (see reserve_decodes)
     std::vector<Digest> hashes;         // chain hashes of its tokens as of its admission (extended at a park)
     std::vector<ImageSpan> images;
     std::vector<std::int64_t> image_row;   // each image's first row in image_embeddings; -1: by reference
@@ -507,34 +508,43 @@ void Engine::reserve_decodes() {
     for (auto* s : live) {
         if (is_parked(s) || s->computed < s->read_to || s->computed + 1 <= s->reserved_to) continue;
         const auto target = std::min(s->prompt_len + s->sampling.max_tokens, s->computed + 1 + config_.reply_reserve);
-        bool deferred = false;
+        // Which of two goes first: the one that came to wait (the bot's
+        // last), then the newer.
+        const auto parks_before = [](const Sequence* a, const Sequence* b) {
+            return a->may_wait != b->may_wait ? a->may_wait : a->order > b->order;
+        };
+        bool deferred = false, parked_for_it = false;
         while (!kv_.grow(s->slot, target)) {
-            // The newest that came to wait (else the newest), never one whose
-            // chunk the card is reading, nor one reading itself back after a
-            // resume (parked again before it decodes, it would be read again
-            // without end); the sequence itself at worst (it decodes: no
-            // chunk of its is in flight).
+            // The first to park by that order, never one whose chunk the card
+            // is reading, nor one reading itself back after a resume (parked
+            // again before it decodes, it would be read again without end);
+            // the sequence itself at worst (it decodes: no chunk of its is in
+            // flight).
             Sequence* victim = nullptr;
-            bool rereading_newer = false;
+            bool rereading_first = false;   // one reading itself back that would park before it
             for (auto* c : live) {
                 if (is_parked(c)) continue;
                 // (one reading itself back counts whether or not its chunk
                 // is the one in flight)
                 if (c->resumed && c->computed < c->read_to) {
-                    rereading_newer = rereading_newer || c->order > s->order;
+                    rereading_first = rereading_first || parks_before(c, s);
                     continue;
                 }
                 if (in_chunk(c)) continue;
-                if (!victim || (c->may_wait != victim->may_wait ? c->may_wait : c->order > victim->order)) victim = c;
+                if (!victim || parks_before(c, victim)) victim = c;
             }
             if (!victim) victim = s;
-            // Only itself to park while newer ones read themselves back: it
-            // skips this step's decode instead (they are read in a few steps,
-            // then parkable): the newest is parked first, not the oldest.
-            if (victim == s && rereading_newer) {
+            // Only itself to park while ones that would park before it read
+            // themselves back: it skips this step's decode instead (they are
+            // read in a few steps, then parkable), unless others were parked
+            // for it already this pass (their room is its) or it has waited
+            // kMaxDeferredSteps (a read that cannot go on must not hold it).
+            if (victim == s && rereading_first && !parked_for_it && s->deferred_steps < kMaxDeferredSteps) {
                 deferred = true;
+                ++s->deferred_steps;
                 break;
             }
+            parked_for_it = true;
             // Its hashes brought up to its tokens before anything is let go
             // (what throws past this point leaves it running, its slot held).
             extend_chain_hashes(victim->hashes, victim->tokens, victim->images);
@@ -553,7 +563,10 @@ void Engine::reserve_decodes() {
             parked.push_back(victim);
             if (victim == s) break;
         }
-        if (!is_parked(s) && !deferred) s->reserved_to = target;
+        if (!is_parked(s) && !deferred) {
+            s->reserved_to = target;
+            s->deferred_steps = 0;
+        }
     }
     if (parked.empty()) return;
     // Out of the running (the room reserved; should anything still throw,

@@ -1041,6 +1041,13 @@ sessions that only need an 8k context ... run them all in parallel". So:
   already moved out (the rest are the step's failure path's), each failure
   best-effort so one cannot drop the others; a reply a failed park let go
   of is counted as ended once.
+- Fixed from that commit's audit (3c1c6e03): the skip counts only replies
+  reading themselves back that would park before it (the one that came to
+  wait first, the bot's last, then the newer: the order victims are taken
+  in, so "the newest parked first" holds within each kind); it is not
+  taken when others were parked for it already that pass (their room is
+  its), nor after 64 steps skipped in a row (a read that cannot go on must
+  not hold it: it parks itself, as before).
 - **Engine check, parking**: two greedy replies to the last case's prompt
   (reserve 64 tokens a time), with room and in a pool where both start but
   cannot grow: the newer parks 66 tokens in (one park; none with room) and

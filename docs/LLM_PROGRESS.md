@@ -760,9 +760,13 @@ thinking (reasoning_content plus the answer). Single stream: first token
   call's place.
 - Audit of that: a stop token's log-probability (end of turn, EOS) went
   out only when the engine held text back with it, as an extra entry and
-  a chunk with nothing else: now never (stop tokens are not output). A
-  client that left while the reply's end went out was not logged: now it
-  is.
+  a chunk with nothing else: now never (stop tokens are not output, as in
+  OpenAI's API; `completion_tokens` still counts them, as sampled, so a
+  reply ended by one has one log-probability fewer). A client that left
+  while the reply's end went out was not logged: now it is, the final
+  chunks included (the end line is written once they went out). The engine
+  bench's prompt-read mode (0 decode tokens) ends its capture on every
+  way out.
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

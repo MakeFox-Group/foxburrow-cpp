@@ -784,14 +784,12 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             // Token by token, so content, thinking and calls keep their order.
             // A token's log-probability goes with it, none after a stop string:
             // the token that brought it is the last kept. (The engine sends a
-            // token an event, with its log-probability; were an event's counts
-            // to differ, all of them would go with its last token.)
+            // token an event with its log-probability, and an event without a
+            // token only with text held back at a stop token, which this side
+            // decodes from the tokens itself. Were an event's counts to differ,
+            // all of them would go with its last token.)
             const bool paired = event->logprobs.size() == event->ids.size();
             bool delivered = true;
-            if (event->ids.empty()) {
-                if (!stops.hit) logprobs.insert(logprobs.end(), event->logprobs.begin(), event->logprobs.end());
-                delivered = deliver({}, &event->logprobs);
-            }
             for (std::size_t k = 0; k < event->ids.size() && delivered; ++k) {
                 std::vector<gemma4::TokenLogprob> lp;
                 if (paired) lp.push_back(event->logprobs[k]);
@@ -836,16 +834,19 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         std::string finish = event->finish_reason;
         if (!calls.empty()) finish = "tool_calls";
         else if (finish == "tool_calls") finish = "stop";
-        log_end(finish, event->cached_tokens, event->completion_tokens);
         const auto usage = usage_json(*event, reasoning_tokens);
         if (sse) {
-            if (!chunk(Json::object(), finish, nullptr)) return false;
+            // (logged once the last writes went out, or as the client leaving)
+            if (!chunk(Json::object(), finish, nullptr)) return left();
             if (req.include_usage
                 && !sse->event({{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", req.model},
                                 {"choices", Json::array()}, {"usage", usage}}))
-                return false;
-            return sse->done();
+                return left();
+            if (!sse->done()) return left();
+            log_end(finish, event->cached_tokens, event->completion_tokens);
+            return true;
         }
+        log_end(finish, event->cached_tokens, event->completion_tokens);
         Json message = {{"role", "assistant"}, {"content", content.empty() && !calls.empty() ? Json() : Json(content)}};
         if (!reasoning.empty()) {
             message["reasoning_content"] = reasoning;

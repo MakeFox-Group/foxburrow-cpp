@@ -4,7 +4,9 @@
 // forward. The prompts are read (and cached) first; the timed part, and the
 // part a profiler captures (nsys --capture-range=cudaProfilerApi), is the
 // decode that follows with every conversation decoding together. With 0
-// decode tokens the prompt reads are the part captured, each timed.
+// decode tokens the prompt reads are the part captured, each timed (with
+// its first sampled token and the 1 ms polling; the first read also carries
+// the process's warm-up: the later ones are the steady rate).
 //
 //   gemma4_engine_bench <model dir> <cuda index> <conversations> <prompt tokens> <decode tokens> <text file>...
 
@@ -116,7 +118,20 @@ int main(int argc, char** argv) {
     };
 
     // Read every prompt once, one after another, so the timed run starts cached.
-    if (decode == 0) cudaProfilerStart();
+    // (The capture, once started, ends on every way out.)
+    struct Capture {
+        bool on = false;
+        void start() {
+            cudaProfilerStart();
+            on = true;
+        }
+        void stop() {
+            if (on) cudaProfilerStop();
+            on = false;
+        }
+        ~Capture() { stop(); }
+    } capture;
+    if (decode == 0) capture.start();
     const auto read0 = Clock::now();
     for (const auto& p : prompts) {
         const auto t0 = Clock::now();
@@ -129,15 +144,13 @@ int main(int argc, char** argv) {
         }
         if (decode == 0) {
             const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-            std::printf("prompt of %zu tokens read in %.2f s: %.0f tok/s\n", p.size(), s, static_cast<double>(p.size()) / s);
+            std::printf("prompt of %zu tokens read (and a token sampled) in %.2f s: %.0f tok/s\n", p.size(), s,
+                        static_cast<double>(p.size()) / s);
         }
     }
     std::printf("%d prompts of %lld tokens read in %.1f s\n", n, static_cast<long long>(prompt_tokens),
                 std::chrono::duration<double>(Clock::now() - read0).count());
-    if (decode == 0) {
-        cudaProfilerStop();
-        return 0;
-    }
+    if (decode == 0) return 0;   // (the capture ends with `capture`)
 
     // All together: wait for every conversation to be decoding, then time
     // until the first one finishes (after that, fewer than n decode a step).
@@ -166,7 +179,7 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     at_start = got;
-    cudaProfilerStart();
+    capture.start();
     const auto t0 = Clock::now();
     while (std::find(done.begin(), done.end(), true) == done.end()) {
         if (!drain(streams, got, done)) {
@@ -176,7 +189,7 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
-    cudaProfilerStop();
+    capture.stop();
     const auto first = static_cast<std::size_t>(std::find(done.begin(), done.end(), true) - done.begin());
     const std::int64_t tokens = n * (got[first] - at_start[first]);
     stop_all();

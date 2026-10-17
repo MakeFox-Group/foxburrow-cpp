@@ -714,7 +714,22 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             drain = pick(nullptr, false);
             fresh = drain != nullptr;
         }
-        if (!drain) continue;
+        // (a hold that lapses keeps its entry as -1 - card, so it is said once)
+        const auto lapse = [&](bool loud) {
+            const auto was = video_hold_card_.find(key);
+            if (was == video_hold_card_.end() || was->second < 0) return;
+            if (loud)
+                spdlog::info("[video-drain] job={} attempt={} has no drain card: releases cuda:{}",
+                             job->id(), job->attempt_id(), was->second);
+            else
+                spdlog::debug("[video-drain] job={} attempt={} no longer holds cuda:{}",
+                              job->id(), job->attempt_id(), was->second);
+            was->second = -1 - was->second;
+        };
+        if (!drain) {
+            lapse(true);
+            continue;
+        }
         video_drain_card_[key] = drain->cuda_index();
         ++assigned[drain->cuda_index()];
         // A drain on a card that runs the DiT only by a gated stream, before
@@ -735,14 +750,15 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         // Said once per held card and job (a hold may lapse and return as the
         // job's text encode waits for a card and gets one); its end in debug.
         if (held) {
-            const auto [it, fresh_hold] = video_hold_card_.try_emplace(key, held->cuda_index());
-            if (fresh_hold || it->second != held->cuda_index()) {
-                it->second = held->cuda_index();
+            const int cuda = held->cuda_index();
+            const auto [it, fresh_hold] = video_hold_card_.try_emplace(key, cuda);
+            const bool said = !fresh_hold && (it->second == cuda || it->second == -1 - cuda);
+            it->second = cuda;
+            if (!said)
                 spdlog::info("[video-drain] job={} attempt={} holds cuda:{} until cuda:{} has its stream verdict",
-                             job->id(), job->attempt_id(), held->cuda_index(), drain->cuda_index());
-            }
-        } else if (const auto was = video_hold_card_.find(key); was != video_hold_card_.end()) {
-            spdlog::debug("[video-drain] job={} attempt={} no longer holds cuda:{}", job->id(), job->attempt_id(), was->second);
+                             job->id(), job->attempt_id(), cuda, drain->cuda_index());
+        } else {
+            lapse(false);
         }
     }
     std::erase_if(video_drain_card_, [&](const auto& item) {

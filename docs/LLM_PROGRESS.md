@@ -363,8 +363,24 @@ thinking (reasoning_content plus the answer). Single stream: first token
   differs from vLLM's the same way). Greedy parity and the chosen-token
   log-probability gaps are unchanged. Decode **122 → 133 tok/s** at short
   context, **113 → 125 tok/s** at 7.7K.
-- Next: the FFN's three output norms, sum and residual as one kernel; the
-  pre-norms folded into the GEMVs.
+- Audit of those two commits: the router's top-k chose no expert for a NaN
+  row and wrote index INT_MAX (read out of bounds after); a NaN now ranks
+  above every number, as in torch.topk, so k experts in range are chosen and
+  the NaN reaches the weights. Range and device checks added; the block sum
+  is one shared header, so the bit-for-bit claim is structural; the engine
+  check now requires every token without a near-tie to pick the same experts
+  and a NaN row to stay contained.
+- **The layer tails, two launches a layer** (`gemma4_fused.cu`): after
+  attention, the post-attention norm, the residual add and both feed-forward
+  input norms; after the feed-forward part, its three output norms, their
+  sum, the residual add, the layer scalar and the next layer's input norm.
+  About eleven launches a layer become two. Bit for bit the op chain
+  (checked at the start of `gemma4_engine_check` on every layer's weights,
+  one row and 37); greedy parity unchanged. Decode **133 → 160 tok/s** at
+  short context (vLLM about 146), **139.6 tok/s at a 10.2K prompt** (first
+  token 2.14 s); the endpoint smoke test passes (40).
+- Next: the pre-norms folded into the GEMVs; the dense MLP's gate/up and
+  down as one launch each over the batch.
 
 ## Client text that spells special tokens (2026-10-16)
 

@@ -1,6 +1,7 @@
 #include "foxburrow/gemma4_engine.hpp"
 
 #include "foxburrow/gemma4_attention.hpp"
+#include "foxburrow/gemma4_fused.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/vmm_space.hpp"
@@ -539,18 +540,34 @@ void Engine::capture_graphs() {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
+// Whether every layer's norm weights are as the fused tails take them: bf16,
+// contiguous, on x's card.
+static bool tail_norms_fit(const Weights& w, const torch::Tensor& x) {
+    for (const auto& L : w.layers)
+        for (const auto* n : {&L.input_norm, &L.post_attention_norm, &L.pre_ffw_norm, &L.pre_ffw_norm_2,
+                              &L.post_ffw_norm_1, &L.post_ffw_norm_2, &L.post_ffw_norm})
+            if (!n->defined() || n->scalar_type() != torch::kBFloat16 || !n->is_contiguous() || n->device() != x.device())
+                return false;
+    return true;
+}
+
 torch::Tensor Engine::forward(const StepBatch& b) {
     const auto& c = w_.config;
     const auto T = b.tokens.size(0);
     auto x = ops::embed(w_, b.tokens);
     if (b.image_rows.defined()) x.index_copy_(0, b.image_rows, b.image_embeds.to(x.scalar_type()));
+    // The norms and residual adds between the layers' matrix work, two
+    // launches a layer (gemma4_fused.hpp), bit for bit the op chain below;
+    // the feed-forward tail also makes the next layer's input norm.
+    const bool fused = fused_tails_fit(x) && tail_norms_fit(w_, x);
+    torch::Tensor next_h;
     for (std::size_t l = 0; l < w_.layers.size(); ++l) {
         const auto& L = w_.layers[l];
         const auto slot = slots_[l];
         const std::int64_t D = L.global ? c.global_head_dim : c.sliding_head_dim;
         const std::int64_t kvh = L.global ? c.global_kv_heads : c.sliding_kv_heads;
         const auto& inv = L.global ? global_inv_freq_ : sliding_inv_freq_;
-        const auto h = ops::rms_norm(x, L.input_norm, c.rms_eps);
+        const auto h = next_h.defined() ? next_h : ops::rms_norm(x, L.input_norm, c.rms_eps);
         const auto q = norm_rope(ops::linear(h, L.q, true).view({T, c.heads, D}), L.q_norm, b.positions64, inv, c.rms_eps);
         const auto t = ops::linear(h, L.k, true).view({T, kvh, D});
         torch::Tensor attn;
@@ -564,8 +581,22 @@ torch::Tensor Engine::forward(const StepBatch& b) {
             kv_write_sliding(pool_, slot.group, slot.slot, k, v, b.attention);
             attn = attention_sliding(q, pool_, slot.group, slot.slot, b.attention, c.window);
         }
-        x = x + ops::rms_norm(ops::linear(attn.reshape({T, c.heads * D}), L.o, true), L.post_attention_norm, c.rms_eps);
-        x = (x + ops::feed_forward(w_, L, x, true)) * static_cast<double>(L.layer_scalar);
+        const auto o = ops::linear(attn.reshape({T, c.heads * D}), L.o, true);
+        if (fused) {
+            const auto a = attention_tail(x.contiguous(), o.contiguous(), L.post_attention_norm, L.pre_ffw_norm,
+                                          L.pre_ffw_norm_2, c.rms_eps);
+            const auto dense = ops::dense_mlp(L, a.m, true);
+            const auto experts = ops::routed_experts(w_, L, a.x, a.u, true);
+            const bool last = l + 1 == w_.layers.size();
+            auto f = feed_forward_tail(a.x, dense.contiguous(), experts.contiguous(), L.post_ffw_norm_1,
+                                       L.post_ffw_norm_2, L.post_ffw_norm, L.layer_scalar,
+                                       last ? torch::Tensor() : w_.layers[l + 1].input_norm, c.rms_eps);
+            x = std::move(f.x);
+            next_h = std::move(f.h);
+        } else {
+            x = x + ops::rms_norm(o, L.post_attention_norm, c.rms_eps);
+            x = (x + ops::feed_forward(w_, L, x, true)) * static_cast<double>(L.layer_scalar);
+        }
     }
     const auto hidden = ops::rms_norm(x.index_select(0, b.sample_rows), w_.final_norm, c.rms_eps);
     return ops::logits(w_, hidden);

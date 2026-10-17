@@ -10,6 +10,7 @@
 
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_engine.hpp"
+#include "foxburrow/gemma4_fused.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_ops.hpp"
@@ -98,6 +99,37 @@ int main(int argc, char** argv) {
         }
         std::cout << "norm + RoPE kernel vs op chain: " << (rope_ok ? "identical" : "DIFFER") << "\n";
         if (!rope_ok) return 1;
+
+        // The fused layer tails against the op chain they replace, bit for
+        // bit, on every layer's norm weights: one token (decode), a chunk,
+        // with and without the next layer's input norm.
+        bool tails_ok = true;
+        for (std::size_t l = 0; l < weights.layers.size(); ++l) {
+            const auto& Ll = weights.layers[l];
+            const auto& c = weights.config;
+            for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{37}}) {
+                const auto x = (torch::randn({rows, c.hidden}, opts) * 2.0).to(torch::kBFloat16);
+                const auto o = (torch::randn({rows, c.hidden}, opts) * 0.5).to(torch::kBFloat16);
+                const auto dense = (torch::randn({rows, c.hidden}, opts) * 0.7).to(torch::kBFloat16);
+                const auto experts = (torch::randn({rows, c.hidden}, opts) * 1.3).to(torch::kBFloat16);
+                const auto x1 = x + ops::rms_norm(o, Ll.post_attention_norm, c.rms_eps);
+                const auto a = attention_tail(x, o, Ll.post_attention_norm, Ll.pre_ffw_norm, Ll.pre_ffw_norm_2, c.rms_eps);
+                tails_ok = tails_ok && torch::equal(a.x, x1)
+                        && torch::equal(a.m, ops::rms_norm(x1, Ll.pre_ffw_norm, c.rms_eps))
+                        && torch::equal(a.u, ops::rms_norm(x1, Ll.pre_ffw_norm_2, c.rms_eps));
+                const auto mixed = ops::rms_norm(dense, Ll.post_ffw_norm_1, c.rms_eps)
+                                 + ops::rms_norm(experts, Ll.post_ffw_norm_2, c.rms_eps);
+                const auto x2 = (x1 + ops::rms_norm(mixed, Ll.post_ffw_norm, c.rms_eps)) * static_cast<double>(Ll.layer_scalar);
+                const bool last = l + 1 == weights.layers.size();
+                const auto next = last ? torch::Tensor() : weights.layers[l + 1].input_norm;
+                const auto f = feed_forward_tail(x1, dense, experts, Ll.post_ffw_norm_1, Ll.post_ffw_norm_2, Ll.post_ffw_norm,
+                                                 Ll.layer_scalar, next, c.rms_eps);
+                tails_ok = tails_ok && torch::equal(f.x, x2)
+                        && (last ? !f.h.defined() : torch::equal(f.h, ops::rms_norm(x2, next, c.rms_eps)));
+            }
+        }
+        std::cout << "fused layer tails vs op chain: " << (tails_ok ? "identical" : "DIFFER") << "\n";
+        if (!tails_ok) return 1;
 
         // The few-token router against the op chain, on every layer's router
         // and 16 residual rows. Its fp32 sums round to bf16 in another order

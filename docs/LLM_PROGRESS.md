@@ -402,6 +402,16 @@ thinking (reasoning_content plus the answer). Single stream: first token
   frame per thread, `cuobjdump -res-usage`) and slowed single-stream decode
   to about 130 tok/s. Constant indices only; STACK:0 again. Check a GEMV
   change's stack frame before measuring.
+- Nsight Compute on the decode GEMVs (2 in flight, `sudo ncu`): the expert
+  GEMVs reach 74-83% of DRAM bandwidth; the dense ones 44-65%, latency-bound
+  (two thirds of warp time a load stall), the 2,816-row matrices filling
+  0.84 of a wave with one warp a row.
+- Tried and reverted: splitting K across 4 warps a row (partial sums in
+  shared memory), everywhere and then only below a wave of rows (o and
+  down). Measured 156-158 and 165 tok/s against 167: no gain end to end, and
+  the summation order then depends on a matrix's height (the stacked and
+  per-projection GEMVs differ). The profiler's per-kernel picture did not
+  carry over to the graph-launched step.
 - The engine check's 4-in-flight run composes its steps by thread timing
   (prompts arrive while steps run), so a faster engine can group tokens
   differently and flip a near-tie (seen once: case 3 15/64); two reruns of

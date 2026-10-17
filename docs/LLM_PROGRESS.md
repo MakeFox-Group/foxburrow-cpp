@@ -889,6 +889,25 @@ thinking (reasoning_content plus the answer). Single stream: first token
   nibble trick and a bf16 multiply (bit for bit the same, about half the
   instructions): gate/up 1.98 → 1.97 s and down 0.70 → 0.70 s of a 30K
   prompt, so its instructions are not what bounds it.
+- **What bounds it: the grid's order.** Nsight Compute on a gate/up launch
+  of a 2,048-token chunk: DRAM 67% busy, 2.65 GB read for 254 MB of
+  weights, the tensor pipe 26%. The row tiles ran fastest, so each 64-row
+  tile of inputs (360 KB at K = 2,816) came from DRAM again for every one
+  of its 11 column tiles, long after L2 had let it go. With the column
+  tiles fastest a row tile's blocks run together (its inputs from L2 after
+  the first) and so do an expert's next row tiles (its weights). The same
+  arithmetic block for block: the engine check's grouped-experts line and
+  every log-probability unchanged. A 30K prompt **6.78 → 5.92 s, 5,070
+  tok/s**; beside three decoding conversations its first token 9.22 →
+  8.52 s, theirs 36.0 → 38.9 tok/s.
+- Audit of the lanes' ordering (87882bd9): the eager decode's comment
+  claimed shared memory it does not have (a stream's freed blocks stay
+  its own; on this card the allocator is torch's, which frees every
+  stream's cached blocks and retries before it reports a card out of
+  memory: said so now, with the cost: past 16 decodes, chunks and decodes
+  alternate without the overlap); the idle wait polled every millisecond
+  (now a host function queued after the chunk wakes the engine thread);
+  a sticky error was logged once a stream (now once).
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

@@ -318,6 +318,7 @@ bool Engine::in_chunk(const Sequence* s) const {
 }
 
 void Engine::settle_lanes() {
+    std::string failed;   // (a sticky error fails every stream alike: said once)
     for (const auto* lane : {&decode_lane_, &prompt_lane_})
         for (const auto& stream : {lane->main, lane->experts}) {
             if (!stream) continue;
@@ -325,9 +326,10 @@ void Engine::settle_lanes() {
                 stream->synchronize();
             } catch (const std::exception& e) {
                 // (the card's error, sticky: nothing more runs on it to write the pages)
-                spdlog::error("gemma4 engine: a lane failed: {}", e.what());
+                if (failed.empty()) failed = e.what();
             }
         }
+    if (!failed.empty()) spdlog::error("gemma4 engine: a lane failed: {}", failed);
     chunk_.reset();
 }
 
@@ -341,6 +343,24 @@ void Engine::launch_chunk(std::vector<Part> parts) {
     Chunk chunk{std::move(parts), torch::Tensor(), at::cuda::CUDAEvent(cudaEventDisableTiming)};
     chunk.logits = forward(build_batch(chunk.parts), prompt_lane_);
     chunk.done.record(*prompt_lane_.main);
+    {
+        std::lock_guard lock(mu_);
+        chunk_landed_ = false;
+    }
+    // Wakes the engine thread once the card is through the chunk (a host
+    // function: no CUDA call in it; the lanes are settled before the engine
+    // goes, so none outlives it).
+    C10_CUDA_CHECK(cudaLaunchHostFunc(
+        prompt_lane_.main->stream(),
+        [](void* engine) {
+            auto* self = static_cast<Engine*>(engine);
+            {
+                std::lock_guard lock(self->mu_);
+                self->chunk_landed_ = true;
+            }
+            self->cv_.notify_all();
+        },
+        this));
     chunk_ = std::move(chunk);
 }
 
@@ -381,7 +401,12 @@ bool Engine::step() {
     if (!decodes.empty()) {
         const bool graphed = !graphs_.empty() && static_cast<std::int64_t>(decodes.size()) <= kGemvMaxTokens;
         // An eager decode's working set is a step's, as a chunk's is: the
-        // two never run at once (the KV pool leaves room for one).
+        // two never run at once (the KV pool leaves room for one step's).
+        // The chunk's freed blocks stay cached for its own stream, but on
+        // this card the allocator is torch's own, which releases every
+        // stream's cached blocks and tries again before it reports a card
+        // out of memory. The cost: past 16 decodes, chunks and decodes
+        // alternate as they did in one step, without the lanes' overlap.
         if (!graphed && chunk_) {
             chunk_->done.synchronize();
             finish_chunk();
@@ -422,15 +447,15 @@ bool Engine::step() {
             worked = true;
         }
     }
-    // Nothing to decode while a chunk runs: wait for it rather than spin,
-    // looking up every millisecond for the engine's end or a new request (a
-    // deep chunk takes hundreds of milliseconds).
+    // Nothing to decode while a chunk runs: sleep until it lands (the host
+    // function launch_chunk queued after it wakes this thread), the engine
+    // ends or a request arrives (a deep chunk takes hundreds of
+    // milliseconds). (Polled every millisecond, a 30K read's 15 chunks each
+    // started up to a millisecond late.)
     if (!worked && chunk_) {
-        while (!chunk_->done.query()) {
-            std::unique_lock lock(mu_);
-            if (stopping_ || !incoming_.empty()) break;
-            cv_.wait_for(lock, std::chrono::milliseconds(1));
-        }
+        std::unique_lock lock(mu_);
+        cv_.wait_for(lock, std::chrono::milliseconds(100),
+                     [&] { return stopping_ || !incoming_.empty() || chunk_landed_; });
         return true;
     }
     return worked;

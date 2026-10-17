@@ -202,6 +202,7 @@ private:
         at::cuda::CUDAEvent done;
     };
     std::optional<Chunk> chunk_;
+    bool chunk_landed_ = false;   // (under mu_) set by the host function queued after the chunk
     bool in_chunk(const Sequence* s) const;
 
     // Admission and the sequence built for an admitted request (out stays

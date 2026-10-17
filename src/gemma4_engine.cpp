@@ -975,6 +975,9 @@ bool Engine::emit(const Pending& row, const torch::Tensor& allowed) {
     s.tokens.push_back(token);
     ++s.generated;
     GenerationEvent delta;
+    delta.prompt_tokens = s.prompt_len;
+    delta.cached_tokens = s.cached;
+    delta.completion_tokens = s.generated;
     auto finish = [&](std::string reason) {
         delta.text += s.held + s.decoder.finish();
         s.held.clear();

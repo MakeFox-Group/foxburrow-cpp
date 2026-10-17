@@ -695,7 +695,7 @@ thinking (reasoning_content plus the answer). Single stream: first token
   parity unchanged; alone and 3 at once the same tokens. The prompt read
   (the grouped GEMM shares the mma helper) unchanged: 4 x 30K in 30.2 s.
 - 4 x 30K **10.22 → 9.74 ms a step, 102.7 tok/s each** (411 in total).
-  The daemon over HTTP (`bench_parallel.py`, four conversations of 24-33K
+  The daemon over HTTP (`tools/llm/bench_parallel.py`, four conversations of 24-33K
   from the prefix cache): 98.7-101.0 tok/s each (86-88 before this
   session's decode work).
 - Audit of that commit: no defect in the kernel. The check's tolerance was
@@ -704,6 +704,15 @@ thinking (reasoning_content plus the answer). Single stream: first token
   at 12 tokens too (two 8-token halves); two comments corrected. The
   daemon's end line divided every token by the time since the first (a
   one-token reply logged 90,000 tok/s): now the tokens after the first.
+- Audit of the fixes found an older defect: **a reply ended by a client
+  stop string reported 0 prompt, 0 cached and 0 completion tokens** (in its
+  usage and the log), the API layer turning the engine's last Delta, which
+  carried no counts, into the Finished. Every engine event now carries the
+  prompt, its cached part and the tokens so far; the error paths log the
+  cached count too. The smoke test's stream rate had the same off-by-one
+  and timed from the first content (thinking first inflated it): now from
+  the first output of any kind. A NaN error no longer slips past the
+  tensor-core check's maximum.
 
 ## Client text that spells special tokens (2026-10-16)
 

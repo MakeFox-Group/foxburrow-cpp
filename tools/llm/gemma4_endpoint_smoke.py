@@ -99,17 +99,21 @@ def main():
             if event.get("usage"):
                 usage = event["usage"]
             for choice in event.get("choices", []):
-                piece = choice.get("delta", {}).get("content")
+                delta = choice.get("delta", {})
+                # The first token: the first chunk with any output (thinking
+                # comes before content and counts in completion_tokens).
+                if first is None and (delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls")):
+                    first = time.time() - t0
+                piece = delta.get("content")
                 if piece:
-                    if first is None:
-                        first = time.time() - t0
                     text += piece
                     chunks += 1
     dt = time.time() - t0
     check(status == 200 and text and usage, f"stream: first token {first and round(first, 2)} s, {chunks} chunks")
     if usage:
         gen = usage["completion_tokens"]
-        print(f"     {gen} tokens in {dt:.1f} s = {gen / max(dt - (first or 0), 1e-9):.1f} tok/s after the first")
+        # The tokens after the first over the time after it.
+        print(f"     {gen} tokens in {dt:.1f} s = {max(gen - 1, 0) / max(dt - (first or 0), 1e-9):.1f} tok/s after the first")
         print("     " + text[:160].replace("\n", " | "))
 
     tools = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city.",

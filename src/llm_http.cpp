@@ -629,7 +629,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     // One line when the request starts, one when it ends, every request.
     const auto admitted = Clock::now();
     std::optional<Clock::time_point> first_token;
-    std::int64_t generated = 0;
+    std::int64_t generated = 0, prompt_cached = 0;   // (prompt_cached: the engine's count, from its events)
     spdlog::info("llm[{}] start: prompt {} tokens, {} image(s) ({} encoded in {:.2f} s), thinking {} (budget {}), "
                  "{} tool(s), format {}, max_tokens {}, temperature {}, {}", id, req.prompt.size(), req.images.size(),
                  req.encoded, req.encode_seconds, req.thinking ? "on" : "off", req.sampling.thinking_budget, req.tools,
@@ -640,6 +640,8 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         const double ttft = first_token ? std::chrono::duration<double>(*first_token - admitted).count() : -1.0;
         // The decode rate: the tokens after the first over the time since it
         // (counting the first too, a one-token reply logged 90,000 tok/s).
+        // `completion` holds a stop token when one ended the reply: sampled
+        // after the first token, it belongs in the rate.
         const double decode = first_token ? std::chrono::duration<double>(now - *first_token).count() : 0.0;
         const double rate = completion > 1 && decode > 0 ? static_cast<double>(completion - 1) / decode : 0.0;
         spdlog::info("llm[{}] end: {}; prompt {} ({} cached), completion {} ({} reasoning), content {} chars, "
@@ -694,21 +696,21 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         if (!event) {
             if (Clock::now() - last_event > kStall) {
                 stream->cancel();
-                log_end("stalled", 0, generated);
+                log_end("stalled", prompt_cached, generated);
                 if (sse) { chunk(Json::object(), "error", nullptr); return false; }
                 return write_response(socket, version, false, http::status::gateway_timeout,
                                       error_body("the engine stopped producing output", "server_error", "stalled"));
             }
             if (sse && !sse->comment()) {
                 stream->cancel();
-                log_end("client left", 0, generated);
+                log_end("client left", prompt_cached, generated);
                 return false;
             }
             continue;
         }
         last_event = Clock::now();
         if (event->kind == gemma4::GenerationEvent::Kind::Failed) {
-            log_end("failed: " + event->error, 0, generated);
+            log_end("failed: " + event->error, prompt_cached, generated);
             if (sse) { chunk(Json::object(), "error", nullptr); return false; }
             return write_response(socket, version, keep_alive, http::status::internal_server_error,
                                   error_body(event->error, "server_error", "engine_failed"));
@@ -716,6 +718,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         if (event->kind == gemma4::GenerationEvent::Kind::Delta) {
             if (!event->ids.empty() && !first_token) first_token = Clock::now();
             generated += static_cast<std::int64_t>(event->ids.size());
+            prompt_cached = event->cached_tokens;
             for (const auto token : event->ids) {
                 if (in_reasoning) ++reasoning_tokens;
                 if (token == gemma4::kChannel) in_reasoning = true;
@@ -731,11 +734,13 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             logprobs.insert(logprobs.end(), event->logprobs.begin(), event->logprobs.end());
             if (!deliver(d, &event->logprobs)) {
                 stream->cancel();
-                log_end("client left", 0, generated);
+                log_end("client left", prompt_cached, generated);
                 return false;
             }
             if (stops.hit) {
-                // A stop string ends the reply here; the engine frees the sequence.
+                // A stop string ends the reply here; the engine frees the
+                // sequence. The Delta's counts stand for the reply's (a Delta
+                // without them reported a stopped reply as 0 tokens of 0).
                 stream->cancel();
                 event->kind = gemma4::GenerationEvent::Kind::Finished;
                 event->finish_reason = "stop";

@@ -126,7 +126,12 @@ int main(int argc, char** argv) {
             const auto f32 = torch::TensorOptions().device(device).dtype(torch::kFloat32);
             const Linear* shapes[] = {&L.qkv, &L.o, &L.gate_up, &L.down};
             double worst_tc = 0, worst_one = 0;
-            bool invariant = true;
+            bool invariant = true, nan_free = true;
+            auto fold = [&](double& worst, const torch::Tensor& err) {
+                const double e = err.max().item<double>();   // (a NaN element makes the max NaN)
+                nan_free = nan_free && std::isfinite(e);
+                worst = std::max(worst, e);
+            };
             auto measure = [&](const torch::Tensor& packed, const torch::Tensor& scales) {
                 const std::int64_t K = packed.size(1) * 8;
                 const auto shifts = torch::arange(0, 32, 4, torch::TensorOptions().device(device).dtype(torch::kInt32));
@@ -143,14 +148,11 @@ int main(int argc, char** argv) {
                 for (std::int64_t M = 2; M <= 16; ++M) {
                     const auto y = int4_gemv(xb.narrow(0, 0, M).contiguous(), packed, scales, true);
                     invariant = invariant && torch::equal(y, y16.narrow(0, 0, M));
-                    worst_tc = std::max(worst_tc,
-                                        ((y.to(torch::kFloat64) - ref.narrow(0, 0, M)).abs() / envelope.narrow(0, 0, M))
-                                            .max().item<double>());
+                    fold(worst_tc, (y.to(torch::kFloat64) - ref.narrow(0, 0, M)).abs() / envelope.narrow(0, 0, M));
                 }
                 for (std::int64_t m = 0; m < 16; ++m) {
                     const auto y = int4_gemv(xb.narrow(0, m, 1).contiguous(), packed, scales, true);
-                    worst_one = std::max(worst_one, ((y.to(torch::kFloat64) - ref.narrow(0, m, 1)).abs()
-                                                     / envelope.narrow(0, m, 1)).max().item<double>());
+                    fold(worst_one, (y.to(torch::kFloat64) - ref.narrow(0, m, 1)).abs() / envelope.narrow(0, m, 1));
                 }
             };
             for (const auto* lin : shapes) measure(lin->packed, lin->scales);
@@ -172,12 +174,13 @@ int main(int argc, char** argv) {
                 for (std::int64_t r = 0; r < rows; r += 16384) same(r, std::min<std::int64_t>(16384, rows - r));
                 for (const std::int64_t n : {std::int64_t{16389}, std::int64_t{65541}}) same(0, n);
             }
-            const bool tc_ok = invariant && tiles_same && worst_tc <= 4 * worst_one;
+            // (std::max passes over a NaN: one anywhere fails the check here.)
+            const bool tc_ok = nan_free && invariant && tiles_same && worst_tc <= 4 * worst_one;
             std::cout << "tensor-core GEMV vs fp64: worst error " << worst_tc << " of the terms' magnitude (one token, "
                       << "scalar: " << worst_one << "), a token's output "
                       << (invariant ? "the same for 2 to 16 tokens" : "DEPENDS on the tokens with it") << ", wide and "
-                      << "part-tile launches " << (tiles_same ? "the same as one tile a block" : "DIFFERENT") << ": "
-                      << (tc_ok ? "agree" : "DIFFER") << "\n";
+                      << "part-tile launches " << (tiles_same ? "the same as one tile a block" : "DIFFERENT")
+                      << (nan_free ? "" : ", a NaN error") << ": " << (tc_ok ? "agree" : "DIFFER") << "\n";
             if (!tc_ok) return 1;
         }
 

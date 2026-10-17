@@ -917,7 +917,7 @@ thinking (reasoning_content plus the answer). Single stream: first token
   (the host function after a chunk) of the chunk before could set the
   "landed" flag for the next one, and the idle wait then spun until that
   chunk was done. Now two counts under the engine's lock, chunks launched
-  and the count as of the last landing: equal exactly when the chunk in
+  and the count as of the last landing or settle_lanes: equal exactly when the chunk in
   flight has landed. A landing carries its chunk's launch number and
   counts only while that chunk is the latest launched. The launch is
   counted before its landing is queued; settle_lanes makes the counts
@@ -933,6 +933,27 @@ thinking (reasoning_content plus the answer). Single stream: first token
   chunk at 28,672, global 52.0 → 53.6 ms, sliding 0.848 → 0.877 ms. The
   kernel (about 38 TFLOPS there, one 97 KB block an SM) is not held by
   the MMAs' dependency.
+- Decode profile, 4 x 30K (nsys, graph nodes, 198 steps, about 10.5 ms a
+  step under the profiler): expert gate/up 2.51 ms, global attention 1.69
+  (5 layers, about 730 GB/s), expert down 1.33, the dense int4 GEMVs 1.92,
+  sliding attention 1.09 (25 layers, about 770 GB/s), LM head 0.60,
+  cuBLAS bf16 GEMMs 0.53 (10 of 37.5 µs, 2 of 75.6), the small kernels
+  about 0.9. Every large part reads at 75-85% of DRAM; no one part holds
+  more than about 0.6 ms of slack.
+- **Against vLLM on the same card** (`bench_interference.py` against both,
+  the same client; vLLM 0.21 `serve-gemma26b-w4.sh`: the same int4
+  weights, bf16 KV, 32K context, the configuration the bot used):
+  - vLLM's KV cache is 3.31 GiB, **45,476 tokens: 1.39 conversations at
+    32K**. Four conversations at 27K: it ran two at a time, about 187 tok/s
+    together (93 each), the others waiting; one of the four was refused
+    (its prompt and 3,000 tokens past 32K). foxburrow: **all four at once,
+    97 tok/s each, 388 together** (2.1x), with 64K of context.
+  - A new 28K prompt beside them: vLLM's first token **43.7 s** (queued
+    behind the conversations); foxburrow **6.07 s**, the four still at
+    39 tok/s while it is read.
+  - A 28K prompt alone: vLLM 4.48 s, foxburrow 4.13 s.
+  - One conversation at short context (measured before): vLLM about 146
+    tok/s, foxburrow 213.
 
 ## Client text that spells special tokens (2026-10-16)
 

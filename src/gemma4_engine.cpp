@@ -101,19 +101,22 @@ constexpr std::int64_t kGraphBuckets[] = {1, 2, 4, 8, 16};
 float inverse(double temperature) { return 1.f / static_cast<float>(temperature); }
 
 // The engines a chunk's landing (a host function, launch_chunk) may name, by
-// an id never reused, while their loops run. settle_lanes waits for every
-// landing queued but one already running when a sticky error struck, which
-// may outlive its engine: it looks the engine up here, holding this lock,
-// which the loop's end takes too, so it finds a live engine or none.
+// id, while their loops run. settle_lanes waits for every landing queued but
+// one already running when a sticky error struck, which may outlive its
+// engine: it looks the engine up here, holding this lock, which the loop's
+// end takes too, so it finds a live engine or none.
 std::mutex g_landing_mu;
 std::unordered_map<std::uintptr_t, Engine*> g_landing_engines;
 std::uintptr_t g_landing_next = 1;   // under g_landing_mu
 
 // A landing's argument: its engine's id above, its chunk's launch number
-// below (an id an engine's start: far fewer than 2^24 of them; 2^40
-// chunks an engine).
+// below. Ids run 1 to 2^24 - 1 and wrap past the live ones (an engine's
+// start each: an id comes back only after 16 million starts). A launch
+// number is compared modulo 2^40: a late landing passes only 2^40 launches
+// behind.
 constexpr int kLandingChunkBits = 40;
 constexpr std::uint64_t kLandingChunkMask = (std::uint64_t{1} << kLandingChunkBits) - 1;
+constexpr std::uintptr_t kLandingIds = std::uintptr_t{1} << (64 - kLandingChunkBits);
 static_assert(sizeof(std::uintptr_t) == 8, "a landing's argument packs 64 bits");
 }
 
@@ -293,7 +296,10 @@ void Engine::loop() {
     // it has settled the lanes at its end.
     {
         std::lock_guard live(g_landing_mu);
-        landing_id_ = g_landing_next++;
+        do {
+            landing_id_ = g_landing_next;
+            g_landing_next = g_landing_next % (kLandingIds - 1) + 1;
+        } while (g_landing_engines.count(landing_id_) != 0);
         g_landing_engines.emplace(landing_id_, this);
     }
     struct Unregister {

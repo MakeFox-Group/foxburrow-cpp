@@ -6,8 +6,14 @@ a long conversation. Tokens are counted exactly (each streamed chunk's
 log-probabilities, one a token); a window is the time span itself, its edges
 included in the silences. A stream that ended or failed inside a window is
 said so. The key comes from the INI's [llm] api_key and is never printed.
+Another server's OpenAI chat endpoint and the file holding its key measure
+it the same way (vLLM serving the same model, for comparison); the model
+name is still the INI's. The streams ask for 3,000 tokens (a server with a
+32K context takes them beside a 29K prompt). No streams: the new prompt's
+first-token time alone.
 
-    bench_interference.py <base url> <ini> <repo dir> <streams> <stream prompt tokens> <new prompt tokens>"""
+    bench_interference.py <base url> <ini> <repo dir> <streams> <stream prompt tokens> <new prompt tokens>
+                          [<chat completions url> <key file>]"""
 import configparser
 import glob
 import json
@@ -22,6 +28,9 @@ streams, stream_tokens, new_tokens = int(sys.argv[4]), int(sys.argv[5]), int(sys
 cfg = configparser.ConfigParser(strict=False, interpolation=None)
 cfg.read(ini)
 key, model = cfg["llm"]["api_key"], cfg["llm"]["name"]
+url = base + "/api/v1/llm/chat/completions"
+if len(sys.argv) > 8:
+    url, key = sys.argv[7], pathlib.Path(sys.argv[8]).read_text(encoding="utf-8").strip()
 
 files = sorted(glob.glob(repo + "/docs/*.md")) + sorted(glob.glob(repo + "/src/*.cpp")) + sorted(glob.glob(repo + "/src/*.cu"))
 corpus = "".join(pathlib.Path(f).read_text(encoding="utf-8", errors="replace") for f in files)
@@ -43,7 +52,7 @@ def request(content, max_tokens, stream):
             "temperature": 0}
     if stream:
         body.update({"stream": True, "logprobs": True})
-    return urllib.request.Request(base + "/api/v1/llm/chat/completions", data=json.dumps(body).encode(),
+    return urllib.request.Request(url, data=json.dumps(body).encode(),
                                   headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
 
 
@@ -58,7 +67,7 @@ ended = [None] * streams                # (time, why) once a stream stops
 
 def stream_one(i):
     try:
-        with urllib.request.urlopen(request(prompts[i], 4000, True), timeout=1800) as r:
+        with urllib.request.urlopen(request(prompts[i], 3000, True), timeout=1800) as r:
             for raw in r:
                 line = raw.decode().strip()
                 if not line.startswith("data: ") or line[6:] == "[DONE]":

@@ -49,19 +49,22 @@ struct AttentionStep {
     // tile, as in a decode step.
     torch::Tensor global_tiles, sliding_tiles;
     // Rows reading prompt tokens whose global keys 0 .. count - 1 a global
-    // layer forms once into a scratch (count past the row's last token in
-    // the step), each row once, at most `prompt_keys_max` keys in all (the
-    // context: one prompt at its end). Other rows' tiles form their own.
-    // Empty: every tile forms its own. `key_rows` (attach_prompt_keys):
-    // int32 [2, rows], each row's first key in the scratch (-1: none) and
-    // its count.
+    // layer forms once into a scratch at `first` (count past the row's last
+    // token in the step), each row once, at most `prompt_keys_max` keys in
+    // all (the context's: one prompt at its end; rows past that form their
+    // own, as every other row's tiles do). Empty: every tile forms its own.
+    // Set only by attach_prompt_keys, with `key_rows` (int32 [2, rows]: each
+    // row's first key, -1 for none, and its count) uploaded on the stream
+    // current then (the one the step runs on) and `key_rows_of`, the list's
+    // fingerprint the step checks.
     struct PromptKeys {
         int row;
-        std::int64_t count;
+        std::int64_t first, count;
     };
     std::vector<PromptKeys> prompt_keys;
     std::int64_t prompt_keys_max = 0;
     torch::Tensor key_rows;
+    std::uint64_t key_rows_of = 0;
 };
 
 // A global key formed ahead: 2 KV heads of 512, bf16 (the scratch is a

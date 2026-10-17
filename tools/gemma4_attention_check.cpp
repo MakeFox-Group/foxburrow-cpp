@@ -45,9 +45,10 @@ struct Step {
 };
 
 // The step on the card; a prompt step's prompt runs get their global keys
-// formed ahead, as the engine's do, unless `form_keys` is false (each tile
-// forms its own).
-AttentionStep upload(const Step& s, const torch::Tensor& tables, bool form_keys = true) {
+// formed ahead, as the engine's do, up to `max_keys` (the fixture's
+// context), unless `form_keys` is false (each tile forms its own).
+AttentionStep upload(const Step& s, const torch::Tensor& tables, bool form_keys = true,
+                     std::int64_t max_keys = kMaxPages * 16) {
     const auto dev = tables.device();
     auto put = [&](const std::vector<std::int32_t>& v) {
         return torch::tensor(std::vector<std::int32_t>(v), torch::kInt32).to(dev);
@@ -67,7 +68,7 @@ AttentionStep upload(const Step& s, const torch::Tensor& tables, bool form_keys 
                     candidates.push_back({s.rows[static_cast<std::size_t>(at)],
                                           static_cast<std::int64_t>(s.positions[static_cast<std::size_t>(at + count - 1)]) + 1,
                                           count});
-            attach_prompt_keys(a, std::move(candidates), 65536, tables.size(1), dev);
+            attach_prompt_keys(a, std::move(candidates), max_keys, tables.size(1), dev);
         }
     }
     return a;
@@ -175,12 +176,16 @@ void run_case(const Fixture& f, const std::string& name, const Step& s, double q
             emulate(f, s, qg, true));
     if (s.prompt) {
         // Keys formed ahead (form_keys_kernel) against each tile forming its
-        // own: the same keys, so the same output, bit for bit.
+        // own: the same keys, so the same output, bit for bit. Again with a
+        // cap of 3,000 keys, which leaves some rows forming their own.
         const auto own = attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, upload(s, f.tables, false));
-        const bool same = torch::equal(global, own);
+        const auto capped = upload(s, f.tables, true, 3000);
+        const bool same = torch::equal(global, own)
+                       && torch::equal(attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, capped), own);
         if (!same) ++failures;
-        std::printf("%-36s %s\n", (name + " global, keys formed ahead").c_str(),
-                    same ? "identical to each tile forming its own" : "DIFFER from each tile forming its own");
+        std::printf("%-36s %s (capped: %zu rows formed ahead)\n", (name + " global, keys formed ahead").c_str(),
+                    same ? "identical to each tile forming its own" : "DIFFER from each tile forming its own",
+                    capped.prompt_keys.size());
     }
 }
 

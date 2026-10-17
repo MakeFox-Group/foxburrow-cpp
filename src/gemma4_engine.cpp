@@ -488,8 +488,9 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
         batch.attention.sliding_tiles = to_device(sliding_tiles, torch::kInt32).view({-1, 2});
         // At most a context's keys in all (the scratch the service sets
         // aside): many short parts deep into long conversations would
-        // otherwise form whole contexts each. (A sequence is one part of a
-        // step.)
+        // otherwise form whole contexts each. attach_prompt_keys keeps the
+        // parts of two query tiles or more, those that gain most first. (A
+        // sequence is one part of a step.)
         std::vector<std::array<std::int64_t, 3>> candidates;
         for (const auto& p : parts)
             if (p.to - p.from > 1) candidates.push_back({p.s->slot, p.to, p.to - p.from});

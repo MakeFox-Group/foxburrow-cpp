@@ -814,6 +814,26 @@ thinking (reasoning_content plus the answer). Single stream: first token
   it) takes the parts that gain most first ((tiles - 1) x keys), up to the
   configured context's keys (the service sets that much aside), and
   uploads the offsets and counts once a step.
+- Audit of that: nothing tied the uploaded offsets to the list the scratch
+  was formed from. Each entry now carries its offset, and the step keeps
+  the list's fingerprint from when the offsets went up: a list reordered
+  or changed since fails the step's checks. The service's out-of-memory
+  message names the context's share of the working set; the attention
+  check also runs its prompt cases under a 3,000-key cap (some rows then
+  form their own: the output identical still).
+- **Decode beside a prompt read, measured** (`tools/llm/bench_interference.py`:
+  three conversations decoding at 20K, a fourth arriving with an
+  uncached 30K prompt). With the prompt's chunks in the same steps as the
+  decodes, the three fell from 107 to 3.6 tok/s for the 7.3 s of the read
+  (0.59 s between tokens). Smaller chunks do not cure it (the step's fixed
+  costs, every expert's weights and the whole context's attention, stay):
+  step budget 1,024: 4.7 tok/s, first token 9.1 s; 512: 5.5 tok/s, 12.5 s.
+  What does: a decode-like step (30 layers of 4-token GEMVs and experts)
+  on a high-priority stream took 6.1 ms alone and 12 ms while a
+  low-priority stream kept the card busy with 4096³ bf16 GEMMs
+  (`gemma4_gemv_bench 0 overlap`): the block scheduler slips the small
+  kernels in between the big ones' blocks. Next: the engine reads prompt
+  chunks on a low-priority stream beside the decode steps.
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

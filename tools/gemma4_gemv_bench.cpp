@@ -4,7 +4,8 @@
 // finds its weights in L2. A device copy's rate (bytes read and written) is
 // printed first, as the card's practical ceiling.
 //
-//   gemma4_gemv_bench [cuda index] [shape name, or "name M=4": only that, for a profiler; "" for all]
+//   gemma4_gemv_bench [cuda index] [shape name, or "name M=4": only that, for a profiler; "" for all;
+//                     "overlap": a decode-like step under a prompt read's GEMMs]
 //                     [L2 fetch granularity in bytes]
 
 #include "foxburrow/gemma4_gemv.hpp"
@@ -111,6 +112,85 @@ void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_
                 static_cast<long long>(top_k), static_cast<long long>(E), us, static_cast<double>(bytes) / us / 1e3);
 }
 
+// "overlap" (asked for by name only): a decode-like step (30 layers of the
+// 4-token dense GEMVs and experts) on a high-priority stream, timed alone and
+// then while a low-priority stream keeps the card busy with large bf16 GEMMs
+// (a prompt read's arithmetic): whether its small kernels slip in between
+// the big ones' blocks, or wait behind them.
+void overlap(const torch::Device& dev) {
+    if (only != "overlap") return;
+    auto opts = torch::TensorOptions().device(dev);
+    const Weights qkv = random_weights(8192, 2816, dev), o = random_weights(2816, 4096, dev),
+                  gate_up = random_weights(4224, 2816, dev), down = random_weights(2816, 2112, dev);
+    const Weights gu = random_weights(128 * 2 * 704, 2816, dev), dn = random_weights(128 * 2816, 704, dev);
+    const auto gu_p = gu.packed.view({128, 2 * 704, 2816 / 8}), gu_s = gu.scales.view({128, 2 * 704, 2816 / 32});
+    const auto dn_p = dn.packed.view({128, 2816, 704 / 8}), dn_s = dn.scales.view({128, 2816, 704 / 32});
+    const auto x = torch::randn({4, 2816}, opts.dtype(torch::kBFloat16)), xo = torch::randn({4, 4096}, opts.dtype(torch::kBFloat16)),
+               xd = torch::randn({4, 2112}, opts.dtype(torch::kBFloat16));
+    const auto picks = torch::randperm(128, opts.dtype(torch::kInt64)).slice(0, 0, 32).view({4, 8}).contiguous();
+    const auto wts = torch::full({4, 8}, 0.125f, opts.dtype(torch::kFloat32));
+    const auto a = torch::randn({4096, 4096}, opts.dtype(torch::kBFloat16)), b = torch::randn({4096, 4096}, opts.dtype(torch::kBFloat16));
+    C10_CUDA_CHECK(cudaDeviceSynchronize());
+
+    auto high = at::cuda::getStreamFromPool(true), low = at::cuda::getStreamFromPool(false);
+    at::cuda::CUDAGraph graph;
+    {
+        at::cuda::CUDAStreamGuard guard(high);
+        auto layer = [&] {
+            (void)int4_gemv(x, qkv.packed, qkv.scales);
+            (void)int4_gemv(xo, o.packed, o.scales);
+            (void)int4_gemv(x, gate_up.packed, gate_up.scales);
+            (void)int4_gemv(xd, down.packed, down.scales);
+            (void)int4_experts(x, picks, wts, gu_p, gu_s, dn_p, dn_s);
+        };
+        for (int l = 0; l < 30; ++l) layer();   // warm
+        high.synchronize();
+        graph.capture_begin();
+        for (int l = 0; l < 30; ++l) layer();
+        graph.capture_end();
+        graph.replay();
+        high.synchronize();
+    }
+    auto time_steps = [&](int steps) {
+        at::cuda::CUDAStreamGuard guard(high);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventRecord(e0, high.stream());
+        for (int s = 0; s < steps; ++s) graph.replay();
+        cudaEventRecord(e1, high.stream());
+        cudaEventSynchronize(e1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        return ms / steps;
+    };
+    const double alone = time_steps(20);
+    double gemm_ms = 0;
+    {
+        at::cuda::CUDAStreamGuard guard(low);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventRecord(e0, low.stream());
+        for (int i = 0; i < 20; ++i) (void)torch::matmul(a, b);
+        cudaEventRecord(e1, low.stream());
+        cudaEventSynchronize(e1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        gemm_ms = ms / 20;
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        // A second of them queued, then the step timed beneath them.
+        for (int i = 0; i < static_cast<int>(1000.0 / gemm_ms); ++i) (void)torch::matmul(a, b);
+    }
+    const double loaded = time_steps(20);
+    low.synchronize();
+    std::printf("a decode-like step: alone %.2f ms; on a high-priority stream under 4096^3 bf16 GEMMs (%.2f ms each, "
+                "low priority) %.2f ms\n", alone, gemm_ms, loaded);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -167,5 +247,6 @@ int main(int argc, char** argv) {
     dense("lm head", 4, 262144, 2816, dev);
     dense("lm head", 16, 262144, 2816, dev);
     experts("experts", 4, 128, 8, 2816, 704, dev);
+    overlap(dev);
     return 0;
 }

@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <future>
+#include <string>
 
 namespace foxburrow {
 
@@ -69,7 +70,10 @@ void LlmService::load() {
         const std::size_t working = std::max<std::size_t>(std::size_t{3} << 30, free / 6)
                                   + static_cast<std::size_t>(settings_.context * gemma4::kPromptKeyBytes);
         if (free <= working + static_cast<std::size_t>(page_bytes) * 256)
-            throw std::runtime_error("not enough memory left for a KV pool");
+            throw std::runtime_error("not enough memory left for a KV pool (the step's working set holds " +
+                                     std::to_string(working >> 20) + " MiB, " +
+                                     std::to_string((settings_.context * gemma4::kPromptKeyBytes) >> 20) +
+                                     " MiB of it the context's prompt keys)");
         gemma4::EngineConfig config;
         config.slots = settings_.slots;
         config.context = settings_.context;

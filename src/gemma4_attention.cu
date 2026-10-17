@@ -737,6 +737,24 @@ __global__ void __launch_bounds__(kCombineCols) combine_kernel(__nv_bfloat16* ou
     out[(static_cast<long long>(i) * kHeads + h) * D + d] = __float2bfloat16(den > 0.f ? num / den : 0.f);
 }
 
+// The prompt-key list as attach_prompt_keys left it (FNV-1a over each row,
+// first and count): key_rows was built from that list.
+std::uint64_t prompt_keys_fingerprint(const std::vector<AttentionStep::PromptKeys>& keys) {
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&](std::uint64_t v) {
+        for (int b = 0; b < 8; ++b) {
+            h ^= (v >> (8 * b)) & 0xffu;
+            h *= 1099511628211ull;
+        }
+    };
+    for (const auto& pk : keys) {
+        mix(static_cast<std::uint64_t>(pk.row));
+        mix(static_cast<std::uint64_t>(pk.first));
+        mix(static_cast<std::uint64_t>(pk.count));
+    }
+    return h;
+}
+
 void check_step(const AttentionStep& s, std::int64_t tokens) {
     for (const auto* t : {&s.positions, &s.rows, &s.visible_end})
         if (t->scalar_type() != torch::kInt32 || t->dim() != 1 || t->size(0) != tokens || !t->is_contiguous())
@@ -754,14 +772,17 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
         if (pk.row < 0 || pk.row >= s.page_tables.size(1) || pk.count < 1 || pk.count > s.page_tables.size(2) * kGlobalPage)
             throw std::invalid_argument("gemma4 attention: a prompt row's keys outside its table");
         if (seen[static_cast<std::size_t>(pk.row)]) throw std::invalid_argument("gemma4 attention: a prompt row twice");
+        if (pk.first != keys) throw std::invalid_argument("gemma4 attention: prompt keys out of their scratch order");
         seen[static_cast<std::size_t>(pk.row)] = true;
         keys += pk.count;
     }
     if (keys > s.prompt_keys_max) throw std::invalid_argument("gemma4 attention: more prompt keys than the step allows");
-    const auto& r = s.key_rows;   // (attach_prompt_keys builds it from prompt_keys)
+    // key_rows holds what attach_prompt_keys set for this very list.
+    const auto& r = s.key_rows;
     if (!r.defined() || r.scalar_type() != torch::kInt32 || r.dim() != 2 || r.size(0) != 2
-        || r.size(1) != s.page_tables.size(1) || !r.is_contiguous() || r.device() != s.page_tables.device())
-        throw std::invalid_argument("gemma4 attention: prompt keys need their key_rows (attach_prompt_keys)");
+        || r.size(1) != s.page_tables.size(1) || !r.is_contiguous() || r.device() != s.page_tables.device()
+        || s.key_rows_of != prompt_keys_fingerprint(s.prompt_keys))
+        throw std::invalid_argument("gemma4 attention: prompt keys changed since attach_prompt_keys set key_rows");
 }
 
 void check_pool(const torch::Tensor& pool) {
@@ -840,21 +861,18 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     a.device = q.device().index();
     a.splits = splits_for(n * KV);
     // A global prompt step forms its prompt rows' keys once (form_keys_kernel)
-    // for the tiles to copy: each row's after those before it in the list
-    // (step.key_rows holds the same offsets and the counts, for the kernel).
+    // for the tiles to copy, each row's at its `first` (step.key_rows holds
+    // the same offsets and the counts, for the kernel: check_step).
     torch::Tensor keys;
     if (kGlobal && tiles.defined() && !step.prompt_keys.empty()) {
-        std::int64_t total = 0;
-        for (const auto& pk : step.prompt_keys) total += pk.count;   // (check_step: within prompt_keys_max)
-        keys = torch::empty({total, kGlobalKv, kGlobalD}, q.options());
-        std::int64_t first = 0;
+        const auto& last = step.prompt_keys.back();
+        keys = torch::empty({last.first + last.count, kGlobalKv, kGlobalD}, q.options());
         for (const auto& pk : step.prompt_keys) {
             form_keys_kernel<<<dim3(static_cast<unsigned>(pk.count), kGlobalKv), kGlobalD / 2, 0,
                                at::cuda::getCurrentCUDAStream()>>>(
                 a.pool, slot, a.tables + static_cast<long long>(pk.row) * a.table_pages, a.k_norm, a.inv_freq,
-                bf_mut(keys) + first * kGlobalKv * kGlobalD);
+                bf_mut(keys) + pk.first * kGlobalKv * kGlobalD);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
-            first += pk.count;
         }
         a.keys = bf(keys);
         a.key_offsets = step.key_rows.data_ptr<int>();
@@ -966,10 +984,12 @@ void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t
         if (row < 0 || row >= rows || total + keys > max_keys) continue;
         host[static_cast<std::size_t>(row)] = static_cast<std::int32_t>(total);
         host[static_cast<std::size_t>(rows + row)] = static_cast<std::int32_t>(keys);
-        step.prompt_keys.push_back({static_cast<int>(row), keys});
+        step.prompt_keys.push_back({static_cast<int>(row), total, keys});
         total += keys;
     }
-    // (from pageable memory: staged before the call returns)
+    step.key_rows_of = prompt_keys_fingerprint(step.prompt_keys);
+    // (from pageable memory: staged before the call returns; on the current
+    // stream, the step's)
     if (!step.prompt_keys.empty())
         step.key_rows = torch::from_blob(host.data(), {2, rows}, torch::kInt32).to(device, true);
 }

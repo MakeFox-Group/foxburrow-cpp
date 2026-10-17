@@ -5271,6 +5271,10 @@ std::pair<std::filesystem::path, std::size_t> write_trained_lora(const TrainJob&
         {"ss_output_name", params.output_name},
         {"ss_steps", std::to_string(state.step)},
         {"ss_dataset_sha256", params.dataset_sha256},
+        // The values kohya's trainers write. The A1111 family (Forge,
+        // reForge) reads a file with metadata but without an "sdxl_" one as
+        // SD1, and hides it from its LoRA page while an SDXL model is loaded.
+        {"ss_base_model_version", params.family == ModelFamily::SDXL ? "sdxl_base_v1-0" : "anima"},
         {"modelspec.architecture", params.family == ModelFamily::SDXL
             ? "stable-diffusion-xl-v1-base/lora" : "anima/lora"},
     };

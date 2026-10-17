@@ -275,6 +275,10 @@ private:
     // this map prevents image admission from reopening during decomposition,
     // CPU preparation, or a transient placement refusal before that claim.
     std::unordered_map<std::string, int> video_drain_card_;
+    // Video attempt -> the card that runs its DiT resident, held while its
+    // drain card (one that only streams the DiT) has no verdict yet. For the
+    // log: the hold itself is recomputed every tick.
+    std::unordered_map<std::string, int> video_hold_card_;
     std::unordered_map<std::string, int> embed_hold_card_;   // exclusive EMBED attempt -> card held for it
 
     // Event subscriptions held so we can unsubscribe at shutdown.

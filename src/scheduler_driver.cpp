@@ -502,6 +502,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     const auto jobs = wq.list_jobs();
     std::unordered_set<std::string> live;
     std::unordered_map<int, std::size_t> assigned;
+    std::unordered_set<int> held_cards;   // held for a stream verdict (see below)
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -620,15 +621,25 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     && dispatcher->gpu_config(lane).stream_when_best.count(defining) > 0) return true;
             return false;
         };
-        // Whether that card's verdict on the job's next DiT stage is still to
-        // come: the stage is not running and not yet Ready with a plan there.
+        // Whether the job's DiT is its next GPU operation and that card's
+        // verdict on it is still to come: the DiT stage is Ready with no plan
+        // there yet, or Pending behind only work that has its card (its text
+        // encode, say: Assigned or Running). A DiT behind a stage still Ready,
+        // waiting for a card (a job queued behind another video), is not next,
+        // and holds nothing.
         const auto dit_unpriced = [&](const Gpu& card) {
-            for (const auto& stage : wq.stages_of(job->id())) {
+            const auto stages = wq.stages_of(job->id());
+            for (const auto& stage : stages) {
                 if (!stage || stage->op_tag() != defining) continue;
                 const auto s = stage->state();
                 if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled) continue;
-                if (s == StageState::Running) return false;
-                return s != StageState::Ready || !plan_built(stage->id(), card.cuda_index());
+                if (s == StageState::Ready) return !plan_built(stage->id(), card.cuda_index());
+                if (s != StageState::Pending) return false;
+                return std::ranges::none_of(stages, [&](const auto& other) {
+                    if (!other || other == stage || other->role() == StageRole::Prep) return false;
+                    const auto o = other->state();
+                    return o == StageState::Ready;
+                });
             }
             return false;
         };
@@ -700,7 +711,11 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             drain = pick(nullptr, false);
             fresh = drain != nullptr;
         }
-        if (!drain) continue;
+        if (!drain) {
+            if (video_hold_card_.erase(key) > 0)
+                spdlog::info("[video-drain] job={} attempt={} releases its held card", job->id(), job->attempt_id());
+            continue;
+        }
         video_drain_card_[key] = drain->cuda_index();
         ++assigned[drain->cuda_index()];
         // A drain on a card that runs the DiT only by a gated stream, before
@@ -708,22 +723,37 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         // stream is not clearly best the video goes there, and that card has
         // started nothing new meanwhile (owner, 2026-10-16: yield to video as
         // fast as possible). Dropped as soon as the verdict is in.
+        // (apart from `assigned`: a hold is not a drain other jobs should
+        // spread away from)
         Gpu* held = nullptr;
         if (streams_on(*drain) && dit_unpriced(*drain)) {
             held = pick(drain, true);
-            if (held) ++assigned[held->cuda_index()];
+            if (held) held_cards.insert(held->cuda_index());
         }
         if (fresh)
-            spdlog::info("[video-drain] job={} attempt={} family={} cuda={}{}",
-                         job->id(), job->attempt_id(), family_to_string(job->family()), drain->cuda_index(),
-                         held ? " (until its stream verdict, also holding cuda:" + std::to_string(held->cuda_index()) + ")"
-                              : std::string{});
+            spdlog::info("[video-drain] job={} attempt={} family={} cuda={}",
+                         job->id(), job->attempt_id(), family_to_string(job->family()), drain->cuda_index());
+        const int held_index = held ? held->cuda_index() : -1;
+        const auto was = video_hold_card_.find(key);
+        const int was_index = was != video_hold_card_.end() ? was->second : -1;
+        if (held_index != was_index) {
+            if (held_index >= 0)
+                spdlog::info("[video-drain] job={} attempt={} holds cuda:{} until cuda:{} has its stream verdict",
+                             job->id(), job->attempt_id(), held_index, drain->cuda_index());
+            else
+                spdlog::info("[video-drain] job={} attempt={} releases cuda:{}", job->id(), job->attempt_id(), was_index);
+        }
+        if (held_index >= 0) video_hold_card_[key] = held_index;
+        else if (was != video_hold_card_.end()) video_hold_card_.erase(was);
     }
     std::erase_if(video_drain_card_, [&](const auto& item) {
         return !live.count(item.first);
     });
+    std::erase_if(video_hold_card_, [&](const auto& item) {
+        return !live.count(item.first);
+    });
     for (auto* card : gpus.all())
-        card->set_video_demanded(assigned[card->cuda_index()] > 0);
+        card->set_video_demanded(assigned[card->cuda_index()] > 0 || held_cards.count(card->cuda_index()) > 0);
 }
 
 // Designates one card to every live training job and withdraws the designation

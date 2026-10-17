@@ -14,6 +14,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -340,18 +341,23 @@ bool Engine::step() {
                       .flatten(1).narrow(1, 0, kVocabSize).to(torch::kBool);
     }
 
-    std::vector<Sequence*> finished;
+    std::vector<Pending> pending;
     auto finish_parts = [&](const std::vector<Part>& done, const torch::Tensor& logits) {
         std::int64_t sampled = 0;
         for (const auto& p : done) {
             auto& s = *p.s;
             s.computed = p.to;
             kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
-            if (p.sample && emit(s, logits[sampled++], allowed)) finished.push_back(&s);
+            if (p.sample) pending.push_back(Pending{&s, logits[sampled++]});
         }
     };
     finish_parts(decodes, decode_logits);
     finish_parts(chunks, chunk_logits);
+    // (the host buffers the pending rows point into, alive until every emit)
+    const auto drawn = draw_all(pending, allowed);
+    std::vector<Sequence*> finished;
+    for (const auto& row : pending)
+        if (emit(row, allowed)) finished.push_back(row.s);
     for (auto* s : finished) kv_.release(s->slot);
     std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
         return std::find(finished.begin(), finished.end(), s.get()) != finished.end();
@@ -721,7 +727,81 @@ void Engine::fill_mask(Sequence& s) {
         s.mask[kChannel / 32] = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.mask[kChannel / 32]) | (1u << (kChannel % 32)));
 }
 
-bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row, const torch::Tensor& allowed) {
+// Every sampled row of the step drawn together: one argmax over the greedy
+// rows, one top-k over the sampling rows (each scaled by its temperature),
+// both copied to pinned host memory and waited on once. A row at a time, each
+// sequence's .item() and copies waited on the card in turn: it sat idle 0.8 ms
+// between decode steps at four conversations. Rows that want
+// log-probabilities, sample without a top-k, or have failed their grammar are
+// left to emit()'s own path.
+std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed) {
+    std::vector<torch::Tensor> host;
+    std::vector<std::int64_t> greedy, sampled;   // indices into rows
+    std::vector<float> temperature;
+    std::int64_t kmax = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& s = *rows[i].s;
+        const auto& p = s.sampling;
+        if (!s.grammar_error.empty() || p.logprobs) continue;
+        if (p.temperature <= 0.0) {
+            greedy.push_back(static_cast<std::int64_t>(i));
+        } else if (p.top_k > 0) {
+            sampled.push_back(static_cast<std::int64_t>(i));
+            temperature.push_back(static_cast<float>(p.temperature));
+            kmax = std::max<std::int64_t>(kmax, std::min<std::int64_t>(p.top_k, rows[i].row.size(0)));
+        }
+    }
+    if (greedy.empty() && sampled.empty()) return host;
+    const auto device = rows.front().row.device();
+    // The chosen rows as one matrix, each grammar-masked row by its mask.
+    auto gather = [&](const std::vector<std::int64_t>& which) {
+        std::vector<torch::Tensor> list;
+        std::vector<std::int64_t> at, mask_rows;
+        for (std::size_t j = 0; j < which.size(); ++j) {
+            const auto& row = rows[static_cast<std::size_t>(which[j])];
+            list.push_back(row.row);
+            if (row.s->masked) {
+                at.push_back(static_cast<std::int64_t>(j));
+                mask_rows.push_back(row.s->mask_row);
+            }
+        }
+        auto m = torch::stack(list);
+        if (!at.empty()) {
+            const auto ia = torch::tensor(at, torch::kInt64).to(device), im = torch::tensor(mask_rows, torch::kInt64).to(device);
+            m.index_put_({ia}, m.index_select(0, ia).masked_fill(allowed.index_select(0, im).logical_not(),
+                                                               -std::numeric_limits<float>::infinity()));
+        }
+        return m;
+    };
+    auto to_host = [&](const torch::Tensor& t) {
+        auto h = torch::empty(t.sizes(), t.options().device(torch::kCPU).pinned_memory(true));
+        h.copy_(t, true);
+        host.push_back(h);
+        return h;
+    };
+    torch::Tensor tokens, values, indices;
+    if (!greedy.empty()) tokens = to_host(gather(greedy).argmax(-1));
+    if (!sampled.empty()) {
+        const auto t = torch::tensor(temperature, torch::kFloat32).to(device).unsqueeze(1);
+        const auto [v, ix] = torch::topk(gather(sampled) / t, kmax);   // sorted, largest first
+        values = to_host(v.contiguous());
+        indices = to_host(ix.contiguous());
+    }
+    at::cuda::getCurrentCUDAStream().synchronize();
+    for (std::size_t j = 0; j < greedy.size(); ++j)
+        rows[static_cast<std::size_t>(greedy[j])].token = static_cast<std::int32_t>(tokens.data_ptr<std::int64_t>()[j]);
+    for (std::size_t j = 0; j < sampled.size(); ++j) {
+        auto& row = rows[static_cast<std::size_t>(sampled[j])];
+        row.values = values.data_ptr<float>() + j * static_cast<std::size_t>(kmax);
+        row.indices = indices.data_ptr<std::int64_t>() + j * static_cast<std::size_t>(kmax);
+        row.k = std::min<std::int64_t>(row.s->sampling.top_k, row.row.size(0));
+    }
+    return host;
+}
+
+bool Engine::emit(const Pending& row, const torch::Tensor& allowed) {
+    auto& s = *row.s;
+    const auto& unmasked_row = row.row;
     auto fail = [&](std::string error) {
         GenerationEvent failed;
         failed.kind = GenerationEvent::Kind::Failed;
@@ -740,36 +820,55 @@ bool Engine::emit(Sequence& s, const torch::Tensor& unmasked_row, const torch::T
     if (s.masked) {
         if (std::all_of(s.mask.begin(), s.mask.end(), [](std::int32_t w) { return w == 0; }))
             return fail("structured output: the grammar allows no next token");
-        logits_row = unmasked_row.masked_fill(allowed[s.mask_row].logical_not(), -std::numeric_limits<float>::infinity());
+        // (a row the batched draw served was masked there)
+        if (row.token < 0 && !row.values)
+            logits_row = unmasked_row.masked_fill(allowed[s.mask_row].logical_not(), -std::numeric_limits<float>::infinity());
     }
 
     std::int32_t token;
     if (p.temperature <= 0.0) {
-        token = static_cast<std::int32_t>(logits_row.argmax().item<std::int64_t>());
+        token = row.token >= 0 ? row.token : static_cast<std::int32_t>(logits_row.argmax().item<std::int64_t>());
     } else {
-        const auto scaled = logits_row / p.temperature;
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
         if (p.top_k > 0) {
+            // The top-k of the scaled row, largest first: from the batched
+            // draw, or drawn here.
             const auto k = std::min<std::int64_t>(p.top_k, logits_row.size(0));
-            const auto [values, indices] = torch::topk(scaled, k);   // sorted, largest first
-            const auto probs = torch::softmax(values, -1).to(torch::kCPU);
-            const auto idx = indices.to(torch::kCPU);
-            const auto* pr = probs.data_ptr<float>();
+            torch::Tensor own_values, own_indices;
+            const float* values = row.values;
+            const std::int64_t* indices = row.indices;
+            if (!values) {
+                const auto [v, ix] = torch::topk(logits_row / p.temperature, k);
+                own_values = v.to(torch::kCPU);
+                own_indices = ix.to(torch::kCPU);
+                values = own_values.data_ptr<float>();
+                indices = own_indices.data_ptr<std::int64_t>();
+            }
+            // Their softmax (a masked-out token, -inf, has probability 0).
+            std::vector<double> pr(static_cast<std::size_t>(k), 0.0);
+            double z = 0;
+            for (std::int64_t i = 0; i < k; ++i) {
+                if (values[i] == -std::numeric_limits<float>::infinity()) continue;
+                pr[static_cast<std::size_t>(i)] = std::exp(static_cast<double>(values[i]) - static_cast<double>(values[0]));
+                z += pr[static_cast<std::size_t>(i)];
+            }
+            for (auto& x : pr) x /= z;
             double kept = 0;
             std::int64_t n = 0;
-            while (n < k && (n == 0 || kept < p.top_p)) kept += pr[n++];
+            while (n < k && (n == 0 || kept < p.top_p)) kept += pr[static_cast<std::size_t>(n++)];
             double u = uniform(s.rng) * kept, acc = 0;
             // Should rounding carry u past the last bucket, the last token with
             // any probability is taken, never one the grammar masked out.
             std::int64_t pick = 0;
             for (std::int64_t i = 0; i < n; ++i) {
-                if (pr[i] <= 0) continue;
+                if (pr[static_cast<std::size_t>(i)] <= 0) continue;
                 pick = i;
-                acc += pr[i];
+                acc += pr[static_cast<std::size_t>(i)];
                 if (u < acc) break;
             }
-            token = static_cast<std::int32_t>(idx[pick].item<std::int64_t>());
+            token = static_cast<std::int32_t>(indices[pick]);
         } else {
+            const auto scaled = logits_row / p.temperature;
             const auto [sorted, order] = torch::sort(torch::softmax(scaled, -1), -1, true);
             const auto cumulative = sorted.cumsum(0);
             // Tokens with any probability: a prefix of the sorted order (the

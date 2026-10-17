@@ -430,5 +430,35 @@ int main(int argc, char** argv) {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     cudaProfilerStop();
     std::cout << generated << " tokens in " << seconds << " s with " << cases.size() << " in flight\n";
-    return all_ok ? 0 : 1;
+
+    // The batched draw (rows without log-probabilities) against the per-row
+    // draw (rows with them): the same tokens, greedy and seeded sampling.
+    // One case at a time, so both runs see the same batch and the same logits.
+    auto run_one = [&](const std::vector<std::int32_t>& ids, bool logprobs, double temperature) {
+        GenerationRequest r;
+        r.prompt = ids;
+        r.sampling.temperature = temperature;
+        r.sampling.top_k = 64;
+        r.sampling.top_p = 0.95;
+        r.sampling.seed = 7;
+        r.sampling.max_tokens = greedy;
+        r.sampling.logprobs = logprobs;
+        auto submitted = engine.submit(std::move(r));
+        std::vector<std::int32_t> got;
+        if (submitted.refusal != Refusal::None) return got;
+        for (;;) {
+            auto event = submitted.stream->next(std::chrono::steady_clock::now() + std::chrono::minutes(10));
+            if (!event || event->kind == GenerationEvent::Kind::Failed) return std::vector<std::int32_t>{-1};
+            got.insert(got.end(), event->ids.begin(), event->ids.end());
+            if (event->kind == GenerationEvent::Kind::Finished) return got;
+        }
+    };
+    bool draws_ok = true;
+    for (const auto& ids : cases)
+        for (const double temperature : {0.0, 0.8}) {
+            const auto with = run_one(ids, true, temperature), without = run_one(ids, false, temperature);
+            draws_ok = draws_ok && !with.empty() && with == without;
+        }
+    std::cout << "batched draw vs per-row draw, greedy and seeded: " << (draws_ok ? "the same tokens" : "DIFFER") << "\n";
+    return all_ok && draws_ok ? 0 : 1;
 }

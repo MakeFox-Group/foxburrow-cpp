@@ -618,6 +618,19 @@ thinking (reasoning_content plus the answer). Single stream: first token
   early, rejects zero decode tokens, counts the timed tokens from the first
   conversation to finish (every live one gets a token a step) and cancels
   its streams on every exit.
+- **A step's rows are drawn together**: nsys showed the card idle 0.8 ms
+  (median; p90 1.3) between decode steps at four conversations, where the
+  host sampled a row at a time (each sequence's argmax().item(), or its
+  top-k with two copies to the host, waited on the card in turn: about 11
+  stream synchronisations a step). Now one argmax over the greedy rows and
+  one top-k over the sampling rows (each scaled by its temperature), copied
+  to pinned memory and waited on once; the top-p pick stays on the host
+  from each sequence's own generator in the same order (its softmax now in
+  double, on the host, for both paths). Rows that want log-probabilities or
+  sample without a top-k keep the per-row path. New engine-check step: each
+  case alone, greedy and seeded sampling, with and without log-probabilities
+  (the two paths): the same tokens. 4 x 30K 10.99 → 10.77 ms a step (92.8
+  tok/s each).
 
 ## Client text that spells special tokens (2026-10-16)
 

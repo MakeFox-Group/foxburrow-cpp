@@ -162,6 +162,17 @@ private:
 
     // One sequence's share of a step: tokens [from, to), sampled after if `sample`.
     struct Part { Sequence* s; std::int64_t from, to; bool sample; };
+    // A sampled row of the step and what the batched draw left on the host for
+    // it: the greedy token, or the row's top-k (scaled by its temperature,
+    // largest first) for the top-p pick; neither: emit() draws from the row.
+    struct Pending {
+        Sequence* s;
+        torch::Tensor row;   // its logits, unmasked
+        std::int32_t token = -1;
+        const float* values = nullptr;
+        const std::int64_t* indices = nullptr;
+        std::int64_t k = 0;
+    };
 
     void loop();
     bool step();
@@ -171,10 +182,13 @@ private:
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.
     static void fill_mask(Sequence& s);
-    // Sample the sequence's next token from its logits row (masked by its row
-    // of `allowed` when it has a grammar mask this step) and deliver it; true
-    // when the sequence is finished.
-    bool emit(Sequence& s, const torch::Tensor& logits_row, const torch::Tensor& allowed);
+    // Every pending row's draw in a few batched launches and one copy to the
+    // host. The returned tensors are the pinned host buffers the rows point into.
+    std::vector<torch::Tensor> draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed);
+    // Sample the sequence's next token (from the batched draw, or else from its
+    // logits row, masked by its row of `allowed` when it has a grammar mask
+    // this step) and deliver it; true when the sequence is finished.
+    bool emit(const Pending& row, const torch::Tensor& allowed);
 };
 
 }  // namespace foxburrow::gemma4

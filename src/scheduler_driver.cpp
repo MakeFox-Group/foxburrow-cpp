@@ -547,7 +547,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             if (state == StageState::Ready) {
                 // The plans come from the plan workers (start_plan_builds),
                 // never from this thread. Until this card's replay has
-                // finished there is nothing to test, which rules no card out.
+                // finished there is nothing to test, which rules no card out;
+                // one given up there never places the stage there.
+                if (plan_given_up(stage->id(), card.cuda_index())) return false;
                 if (!plan_built(stage->id(), card.cuda_index())) return true;
                 try {
                     const auto inputs = stage->retained_inputs(bus_);
@@ -633,7 +635,8 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                 if (!stage || stage->op_tag() != defining) continue;
                 const auto s = stage->state();
                 if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled) continue;
-                if (s == StageState::Ready) return !plan_built(stage->id(), card.cuda_index());
+                if (s == StageState::Ready)
+                    return !plan_built(stage->id(), card.cuda_index()) && !plan_given_up(stage->id(), card.cuda_index());
                 if (s != StageState::Pending) return false;
                 return std::ranges::none_of(stages, [&](const auto& other) {
                     if (!other || other == stage || other->role() == StageRole::Prep) return false;
@@ -711,11 +714,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             drain = pick(nullptr, false);
             fresh = drain != nullptr;
         }
-        if (!drain) {
-            if (video_hold_card_.erase(key) > 0)
-                spdlog::info("[video-drain] job={} attempt={} releases its held card", job->id(), job->attempt_id());
-            continue;
-        }
+        if (!drain) continue;
         video_drain_card_[key] = drain->cuda_index();
         ++assigned[drain->cuda_index()];
         // A drain on a card that runs the DiT only by a gated stream, before
@@ -733,18 +732,18 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         if (fresh)
             spdlog::info("[video-drain] job={} attempt={} family={} cuda={}",
                          job->id(), job->attempt_id(), family_to_string(job->family()), drain->cuda_index());
-        const int held_index = held ? held->cuda_index() : -1;
-        const auto was = video_hold_card_.find(key);
-        const int was_index = was != video_hold_card_.end() ? was->second : -1;
-        if (held_index != was_index) {
-            if (held_index >= 0)
+        // Said once per held card and job (a hold may lapse and return as the
+        // job's text encode waits for a card and gets one); its end in debug.
+        if (held) {
+            const auto [it, fresh_hold] = video_hold_card_.try_emplace(key, held->cuda_index());
+            if (fresh_hold || it->second != held->cuda_index()) {
+                it->second = held->cuda_index();
                 spdlog::info("[video-drain] job={} attempt={} holds cuda:{} until cuda:{} has its stream verdict",
-                             job->id(), job->attempt_id(), held_index, drain->cuda_index());
-            else
-                spdlog::info("[video-drain] job={} attempt={} releases cuda:{}", job->id(), job->attempt_id(), was_index);
+                             job->id(), job->attempt_id(), held->cuda_index(), drain->cuda_index());
+            }
+        } else if (const auto was = video_hold_card_.find(key); was != video_hold_card_.end()) {
+            spdlog::debug("[video-drain] job={} attempt={} no longer holds cuda:{}", job->id(), job->attempt_id(), was->second);
         }
-        if (held_index >= 0) video_hold_card_[key] = held_index;
-        else if (was != video_hold_card_.end()) video_hold_card_.erase(was);
     }
     std::erase_if(video_drain_card_, [&](const auto& item) {
         return !live.count(item.first);
@@ -1638,6 +1637,12 @@ bool SchedulerDriver::plan_built(const StageId& stage, int cuda_index) {
     if (found == plan_builds_.end()) return false;
     const auto card = found->second.cards.find(cuda_index);
     return card != found->second.cards.end() && card->second;
+}
+
+bool SchedulerDriver::plan_given_up(const StageId& stage, int cuda_index) {
+    std::lock_guard lock(plan_mu_);
+    const auto found = plan_builds_.find(stage);
+    return found != plan_builds_.end() && found->second.given_up.count(cuda_index) > 0;
 }
 
 

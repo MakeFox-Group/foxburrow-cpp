@@ -268,6 +268,9 @@ private:
     void plan_worker();
     // Whether a plan worker has replayed this stage on this card.
     bool plan_built(const StageId& stage, int cuda_index);
+    // Whether that card's replay for the stage kept throwing and was given up
+    // (the stage is never placed there).
+    bool plan_given_up(const StageId& stage, int cuda_index);
     std::unordered_set<StageId> lane_full_logged_;   // tick thread only
     std::unordered_map<StageId, long> stale_logged_;  // tick thread only: last 20 s bucket a [starving] line covered
     // Pre-first-stage card ownership for queued video attempts. The durable
@@ -275,9 +278,9 @@ private:
     // this map prevents image admission from reopening during decomposition,
     // CPU preparation, or a transient placement refusal before that claim.
     std::unordered_map<std::string, int> video_drain_card_;
-    // Video attempt -> the card that runs its DiT resident, held while its
-    // drain card (one that only streams the DiT) has no verdict yet. For the
-    // log: the hold itself is recomputed every tick.
+    // Video attempt -> the last card held for it while its drain card (one
+    // that only streams the DiT) had no verdict yet. For the log only: the
+    // hold itself is recomputed every tick.
     std::unordered_map<std::string, int> video_hold_card_;
     std::unordered_map<std::string, int> embed_hold_card_;   // exclusive EMBED attempt -> card held for it
 

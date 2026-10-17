@@ -606,26 +606,12 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         // Once execution has established a durable reservation, it is the
         // authority. Follow migrations instead of leaving the old drain card
         // blocked while the job actually owns another card.
-        bool followed_reservation = false;
-        for (auto* card : gpus.all()) {
-            if (!card->has_job_reservation(job->id(), job->attempt_id())) continue;
-            if (!eligible(*card, *job)) continue;
-            video_drain_card_[key] = card->cuda_index();
-            ++assigned[card->cuda_index()];
-            followed_reservation = true;
-            break;
-        }
-        if (followed_reservation) continue;
         const auto* traits = FamilyRegistry::instance().find(job->family());
         const std::string defining = traits && traits->defining_stage
             ? traits->defining_stage : std::string(family_to_string(job->family())) + "_text_encode";
-        // A card that streams the DiT only when clearly best (stream_when_best,
-        // on a lane that may run it for this job) comes after every card that
-        // runs it resident, below an explicit placement preference: until its
-        // plan is priced it is eligible, and draining it first would leave the
-        // card that will run the video taking new work until the probe moved
-        // the drain there.
         const auto pin = job->pinned_gpu();
+        // Whether a card runs this job's DiT only by a stream gated by
+        // stream_when_best (on a lane that may run it for this job).
         const auto streams_on = [&](const Gpu& card) {
             auto* dispatcher = dispatcher_for_generate();
             if (!dispatcher) return false;
@@ -634,74 +620,104 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     && dispatcher->gpu_config(lane).stream_when_best.count(defining) > 0) return true;
             return false;
         };
-        auto existing = video_drain_card_.find(key);
-        if (existing != video_drain_card_.end()) {
-            auto& card = gpus.card(existing->second);
-            // (kept while eligible, except a stream-only card once a resident
-            // one is eligible too: the pick below then moves it)
-            const bool resident_now = streams_on(card) && std::ranges::any_of(gpus.all(), [&](Gpu* other) {
-                return other->cuda_index() != card.cuda_index() && !streams_on(*other) && eligible(*other, *job);
-            });
-            if (eligible(card, *job) && !resident_now) {
-                ++assigned[existing->second];
-                continue;
+        // Whether that card's verdict on the job's next DiT stage is still to
+        // come: the stage is not running and not yet Ready with a plan there.
+        const auto dit_unpriced = [&](const Gpu& card) {
+            for (const auto& stage : wq.stages_of(job->id())) {
+                if (!stage || stage->op_tag() != defining) continue;
+                const auto s = stage->state();
+                if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled) continue;
+                if (s == StageState::Running) return false;
+                return s != StageState::Ready || !plan_built(stage->id(), card.cuda_index());
             }
-            video_drain_card_.erase(existing);
-        }
-
-        Gpu* best = nullptr;
-        bool best_streams = true;
-        int best_preference = std::numeric_limits<int>::min();
-        std::size_t best_assigned = std::numeric_limits<std::size_t>::max();
-        int best_video_caps = std::numeric_limits<int>::max();
-        for (auto* card : gpus.all()) {
-            if (!eligible(*card, *job)) continue;
-            int preference = 0;
-            const bool streams = streams_on(*card);
-            if (auto* dispatcher = dispatcher_for_generate()) {
-                for (const int lane : card->lane_indices())
-                    preference = std::max(preference, gpu_placement_preference(
-                        dispatcher->gpu_config(lane), defining,
-                        std::string(family_to_string(job->family())),
-                        job->params().model));
-            }
-            int video_caps = 0;
-            for (const auto family : kVideoFamilies) {
-                const auto* family_traits = FamilyRegistry::instance().find(family);
-                if (!family_traits || !family_traits->defining_stage) continue;
-                for (const int lane : card->lane_indices()) {
-                    if (gpu_op_allowed(lane, family_traits->defining_stage)) {
-                        ++video_caps;
-                        break;
+            return false;
+        };
+        // The best eligible card: the highest placement preference, the fewest
+        // drains, the fewest video capabilities (LTX to its own cards, the H3
+        // cards kept for H3), the larger card. `resident_only`: none that only
+        // streams the DiT. `skip`: not that one.
+        const auto pick = [&](const Gpu* skip, bool resident_only) -> Gpu* {
+            Gpu* best = nullptr;
+            int best_preference = std::numeric_limits<int>::min();
+            std::size_t best_assigned = std::numeric_limits<std::size_t>::max();
+            int best_video_caps = std::numeric_limits<int>::max();
+            for (auto* card : gpus.all()) {
+                if (card == skip || (resident_only && streams_on(*card)) || !eligible(*card, *job)) continue;
+                int preference = 0;
+                if (auto* dispatcher = dispatcher_for_generate()) {
+                    for (const int lane : card->lane_indices())
+                        preference = std::max(preference, gpu_placement_preference(
+                            dispatcher->gpu_config(lane), defining,
+                            std::string(family_to_string(job->family())),
+                            job->params().model));
+                }
+                int video_caps = 0;
+                for (const auto family : kVideoFamilies) {
+                    const auto* family_traits = FamilyRegistry::instance().find(family);
+                    if (!family_traits || !family_traits->defining_stage) continue;
+                    for (const int lane : card->lane_indices()) {
+                        if (gpu_op_allowed(lane, family_traits->defining_stage)) {
+                            ++video_caps;
+                            break;
+                        }
                     }
                 }
+                const auto load = assigned[card->cuda_index()];
+                if (!best || preference > best_preference
+                    || (preference == best_preference && load < best_assigned)
+                    || (preference == best_preference && load == best_assigned
+                        && video_caps < best_video_caps)
+                    || (preference == best_preference && load == best_assigned
+                        && video_caps == best_video_caps
+                        && card->properties().multiProcessorCount
+                           > best->properties().multiProcessorCount)) {
+                    best = card;
+                    best_preference = preference;
+                    best_assigned = load;
+                    best_video_caps = video_caps;
+                }
             }
-            const auto load = assigned[card->cuda_index()];
-            const bool better = !best
-                || preference > best_preference
-                || (preference == best_preference
-                    && (streams != best_streams
-                            ? !streams
-                            : load < best_assigned
-                              || (load == best_assigned && video_caps < best_video_caps)
-                              || (load == best_assigned && video_caps == best_video_caps
-                                  && card->properties().multiProcessorCount
-                                     > best->properties().multiProcessorCount)));
-            if (better) {
-                best = card;
-                best_streams = streams;
-                best_preference = preference;
-                best_assigned = load;
-                best_video_caps = video_caps;
+            return best;
+        };
+
+        Gpu* drain = nullptr;
+        bool fresh = false;
+        for (auto* card : gpus.all()) {
+            if (!card->has_job_reservation(job->id(), job->attempt_id())) continue;
+            if (!eligible(*card, *job)) continue;
+            drain = card;
+            break;
+        }
+        if (!drain) {
+            auto existing = video_drain_card_.find(key);
+            if (existing != video_drain_card_.end()) {
+                auto& card = gpus.card(existing->second);
+                if (eligible(card, *job)) drain = &card;
+                else video_drain_card_.erase(existing);
             }
         }
-        if (best) {
-            video_drain_card_[key] = best->cuda_index();
-            ++assigned[best->cuda_index()];
-            spdlog::info("[video-drain] job={} attempt={} family={} cuda={} preference={} streams={}",
-                         job->id(), job->attempt_id(), family_to_string(job->family()),
-                         best->cuda_index(), best_preference, best_streams);
+        if (!drain) {
+            drain = pick(nullptr, false);
+            fresh = drain != nullptr;
         }
+        if (!drain) continue;
+        video_drain_card_[key] = drain->cuda_index();
+        ++assigned[drain->cuda_index()];
+        // A drain on a card that runs the DiT only by a gated stream, before
+        // its verdict, also holds the best card that runs it resident: if the
+        // stream is not clearly best the video goes there, and that card has
+        // started nothing new meanwhile (owner, 2026-10-16: yield to video as
+        // fast as possible). Dropped as soon as the verdict is in.
+        Gpu* held = nullptr;
+        if (streams_on(*drain) && dit_unpriced(*drain)) {
+            held = pick(drain, true);
+            if (held) ++assigned[held->cuda_index()];
+        }
+        if (fresh)
+            spdlog::info("[video-drain] job={} attempt={} family={} cuda={}{}",
+                         job->id(), job->attempt_id(), family_to_string(job->family()), drain->cuda_index(),
+                         held ? " (until its stream verdict, also holding cuda:" + std::to_string(held->cuda_index()) + ")"
+                              : std::string{});
     }
     std::erase_if(video_drain_card_, [&](const auto& item) {
         return !live.count(item.first);

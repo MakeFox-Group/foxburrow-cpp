@@ -99,27 +99,27 @@ __global__ void __launch_bounds__(kThreads) feed_forward_tail_kernel(
                       : 0.f;
     }
     const float inv_m = scale_of(dv, H, eps, red[2]);
-    // x2 = (x + norm(mixed)) * layer_scalar, into ev
-    float xv[kPerThread];
+    // x2 = (x + norm(mixed)) * layer_scalar
+    float xv[kPerThread], x2[kPerThread];
     load(x + base, H, xv);
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
         const int c = threadIdx.x + i * kThreads;
-        ev[i] = c < H ? rnd(rnd(xv[i] + rnd(dv[i] * inv_m * weight(post_ffw_norm, c))) * layer_scalar) : 0.f;
+        x2[i] = c < H ? rnd(rnd(xv[i] + rnd(dv[i] * inv_m * weight(post_ffw_norm, c))) * layer_scalar) : 0.f;
     }
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
         const int c = threadIdx.x + i * kThreads;
         if (c >= H) break;
-        x_out[base + c] = __float2bfloat16(ev[i]);
+        x_out[base + c] = __float2bfloat16(x2[i]);
     }
     if (next_input_norm == nullptr) return;
-    const float inv = scale_of(ev, H, eps, red[3]);
+    const float inv = scale_of(x2, H, eps, red[3]);
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
         const int c = threadIdx.x + i * kThreads;
         if (c >= H) break;
-        h_out[base + c] = __float2bfloat16(ev[i] * inv * weight(next_input_norm, c));
+        h_out[base + c] = __float2bfloat16(x2[i] * inv * weight(next_input_norm, c));
     }
 }
 

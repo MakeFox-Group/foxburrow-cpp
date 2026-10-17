@@ -128,6 +128,24 @@ int main(int argc, char** argv) {
                         && (last ? !f.h.defined() : torch::equal(f.h, ops::rms_norm(x2, next, c.rms_eps)));
             }
         }
+        // And at widths whose threads end part-way through a row (the
+        // narrowest and widest taken, and one between), on random weights.
+        for (const std::int64_t H : {std::int64_t{257}, std::int64_t{1000}, std::int64_t{4096}}) {
+            const auto eps = weights.config.rms_eps;
+            const auto row = [&](double s) { return (torch::randn({5, H}, opts) * s).to(torch::kBFloat16); };
+            const auto norm = [&]() { return (1.0 + 0.2 * torch::randn({H}, opts)).to(torch::kBFloat16); };
+            const auto x = row(2.0), o = row(0.5), dense = row(0.7), experts = row(1.3);
+            const auto n0 = norm(), n1 = norm(), n2 = norm(), n3 = norm(), n4 = norm(), n5 = norm(), n6 = norm();
+            const float scalar = 0.8125f;
+            const auto x1 = x + ops::rms_norm(o, n0, eps);
+            const auto a = attention_tail(x, o, n0, n1, n2, eps);
+            const auto mixed = ops::rms_norm(dense, n3, eps) + ops::rms_norm(experts, n4, eps);
+            const auto x2 = (x1 + ops::rms_norm(mixed, n5, eps)) * static_cast<double>(scalar);
+            const auto f = feed_forward_tail(x1, dense, experts, n3, n4, n5, scalar, n6, eps);
+            tails_ok = tails_ok && torch::equal(a.x, x1) && torch::equal(a.m, ops::rms_norm(x1, n1, eps))
+                    && torch::equal(a.u, ops::rms_norm(x1, n2, eps)) && torch::equal(f.x, x2)
+                    && torch::equal(f.h, ops::rms_norm(x2, n6, eps));
+        }
         std::cout << "fused layer tails vs op chain: " << (tails_ok ? "identical" : "DIFFER") << "\n";
         if (!tails_ok) return 1;
 

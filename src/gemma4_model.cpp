@@ -434,9 +434,7 @@ torch::Tensor embed(const Weights& w, const torch::Tensor& ids) {
     return rows * scale;
 }
 
-namespace {
-
-torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& residual, bool fast) {
+torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tensor& residual, const torch::Tensor& u, bool fast) {
     const auto& c = w.config;
     // Router, in the reference's dtypes: bf16 through the projection, fp32
     // from the softmax on (a flipped top-8 choice is the error that matters).
@@ -455,7 +453,6 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
         top_w = top_w * L.per_expert_scale.index_select(0, top_i.reshape(-1)).reshape(top_i.sizes()).to(torch::kFloat32);
     }
 
-    const auto u = rms_norm(residual, L.pre_ffw_norm_2, c.rms_eps);
     if (fast && residual.size(0) <= kGemvChunkTokens) {
         // Few tokens: every (token, slot) pair on the card, no host round trip.
         const auto uc = u.contiguous(), ic = top_i.contiguous(), wc = top_w.contiguous();
@@ -493,15 +490,17 @@ torch::Tensor experts(const Weights& w, const Layer& L, const torch::Tensor& res
     return out.to(residual.scalar_type());
 }
 
-}  // namespace
+torch::Tensor dense_mlp(const Layer& L, const torch::Tensor& m, bool fast) {
+    return linear(torch::gelu(linear(m, L.gate, fast), "tanh") * linear(m, L.up, fast), L.down, fast);
+}
 
 torch::Tensor feed_forward(const Weights& w, const Layer& L, const torch::Tensor& residual, bool fast) {
     const auto& c = w.config;
     const auto m = rms_norm(residual, L.pre_ffw_norm, c.rms_eps);
-    const auto dense = linear(torch::gelu(linear(m, L.gate, fast), "tanh") * linear(m, L.up, fast), L.down, fast);
+    const auto u = rms_norm(residual, L.pre_ffw_norm_2, c.rms_eps);
     // The dense MLP and the experts run side by side on the same residual.
-    const auto mixed = rms_norm(dense, L.post_ffw_norm_1, c.rms_eps)
-                     + rms_norm(experts(w, L, residual, fast), L.post_ffw_norm_2, c.rms_eps);
+    const auto mixed = rms_norm(dense_mlp(L, m, fast), L.post_ffw_norm_1, c.rms_eps)
+                     + rms_norm(routed_experts(w, L, residual, u, fast), L.post_ffw_norm_2, c.rms_eps);
     return rms_norm(mixed, L.post_ffw_norm, c.rms_eps);
 }
 

@@ -1,6 +1,7 @@
 // W4A16 kernels for few-token steps (see gemma4_gemv.hpp).
 
 #include "foxburrow/gemma4_gemv.hpp"
+#include "foxburrow/cuda_block_sum.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -312,20 +313,9 @@ __global__ void __launch_bounds__(128) grouped_gemm_kernel(
 
 // ---- The router for few tokens: two launches instead of about ten --------
 
-// The fused norm kernels' block sum (fused_norm.cu block_sum), so the norm's
-// scale is bit for bit the separate kernel's.
-__device__ __forceinline__ float norm_block_sum(float value, float* red) {
-    for (int o = 16; o > 0; o >>= 1) value += __shfl_down_sync(0xffffffffu, value, o);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = value;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float v = (threadIdx.x < blockDim.x / 32) ? red[threadIdx.x] : 0.f;
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-        if (threadIdx.x == 0) red[0] = v;
-    }
-    __syncthreads();
-    return red[0];
-}
+// (the norm's scale sums as the fused norm kernels do, cuda_block_sum.cuh, so
+// it is bit for bit the separate kernel's)
+using foxburrow::cuda::block_sum;
 
 // One token's router logits, 8 experts a block: x / rms(x), times
 // router_scale, times 1/sqrt(hidden), each step rounded to bf16 as the op
@@ -343,7 +333,7 @@ __global__ void __launch_bounds__(256) router_logits_kernel(const __nv_bfloat16*
         const float v = __bfloat162float(xr[c]);
         ss += v * v;
     }
-    const float inv = rsqrtf(norm_block_sum(ss, red) / static_cast<float>(H) + eps);
+    const float inv = rsqrtf(block_sum(ss, red) / static_cast<float>(H) + eps);
     for (int c = threadIdx.x; c < H; c += blockDim.x) {
         const float n = __bfloat162float(__float2bfloat16(__bfloat162float(xr[c]) * inv));
         const float s = __bfloat162float(__float2bfloat16(n * __bfloat162float(scale[c])));
@@ -372,8 +362,12 @@ __global__ void __launch_bounds__(256) router_logits_kernel(const __nv_bfloat16*
 
 // One token's top-k, one warp a token: softmax in fp32 over the bf16 logits,
 // the k largest probabilities in descending order (ties to the lower expert),
-// renormalised over the k, times each chosen expert's scale.
+// renormalised over the k, times each chosen expert's scale. A NaN
+// probability (a NaN or all -inf logits) ranks above every number, as in
+// torch.topk, so k in-range experts are always chosen and the NaN reaches the
+// weights as it would through the op chain.
 constexpr int kRouterMaxExperts = 128;
+constexpr int kRouterMaxTokens = 65535;   // router_logits_kernel's grid.y
 
 __global__ void router_topk_kernel(const __nv_bfloat16* __restrict__ logits, const __nv_bfloat16* __restrict__ expert_scale,
                                    int E, int k, std::int64_t* __restrict__ top_i, float* __restrict__ top_w) {
@@ -395,24 +389,33 @@ __global__ void router_topk_kernel(const __nv_bfloat16* __restrict__ logits, con
         sum += p[j];
     }
     sum = warp_sum(sum);
+    // rank: what the choice compares (NaN above every probability; -1 out of
+    // range or taken); p: the probability itself.
+    float rank[J];
 #pragma unroll
-    for (int j = 0; j < J; ++j) p[j] = lane + 32 * j < E ? p[j] / sum : -1.f;
+    for (int j = 0; j < J; ++j) {
+        const bool in = lane + 32 * j < E;
+        p[j] = in ? p[j] / sum : 0.f;
+        rank[j] = !in ? -1.f : isnan(p[j]) ? 2.f : p[j];
+    }
     float chosen_p = 0.f, chosen_sum = 0.f;
     int chosen_e = 0;
     for (int r = 0; r < k; ++r) {
-        float best = -1.f;
-        int best_e = INT_MAX;
+        // (k <= E: an untaken in-range expert always outranks -1)
+        float best = -1.f, best_p = 0.f;
+        int best_e = 0;
 #pragma unroll
         for (int j = 0; j < J; ++j)
-            if (p[j] > best) { best = p[j]; best_e = lane + 32 * j; }
+            if (rank[j] > best) { best = rank[j]; best_p = p[j]; best_e = lane + 32 * j; }
         for (int o = 16; o > 0; o >>= 1) {
             const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const float op = __shfl_xor_sync(0xffffffffu, best_p, o);
             const int oe = __shfl_xor_sync(0xffffffffu, best_e, o);
-            if (ob > best || (ob == best && oe < best_e)) { best = ob; best_e = oe; }
+            if (ob > best || (ob == best && oe < best_e)) { best = ob; best_p = op; best_e = oe; }
         }
-        if (best_e % 32 == lane) p[best_e / 32] = -1.f;   // taken
-        if (lane == r) { chosen_p = best; chosen_e = best_e; }
-        chosen_sum += best;
+        if (best_e % 32 == lane) rank[best_e / 32] = -1.f;   // taken
+        if (lane == r) { chosen_p = best_p; chosen_e = best_e; }
+        chosen_sum += best_p;
     }
     if (lane < k) {
         top_i[static_cast<long long>(t) * k + lane] = chosen_e;
@@ -517,9 +520,12 @@ std::pair<torch::Tensor, torch::Tensor> router_few(const torch::Tensor& x, const
                                                    const torch::Tensor& proj, const torch::Tensor& expert_scale,
                                                    int top_k, double eps) {
     require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 [T, hidden]");
+    require(x.is_cuda() && router_scale.device() == x.device() && proj.device() == x.device()
+            && expert_scale.device() == x.device(), "router tensors must be on one CUDA device");
     const auto T = x.size(0), H = x.size(1), E = proj.size(0);
-    require(proj.sizes() == torch::IntArrayRef({E, H}) && proj.scalar_type() == torch::kBFloat16 && proj.is_contiguous(),
-            "router projection must be contiguous bf16 [experts, hidden]");
+    require(T <= kRouterMaxTokens, "too many tokens for the router kernel");
+    require(proj.dim() == 2 && proj.sizes() == torch::IntArrayRef({E, H}) && proj.scalar_type() == torch::kBFloat16
+            && proj.is_contiguous(), "router projection must be contiguous bf16 [experts, hidden]");
     require(router_scale.numel() == H && router_scale.scalar_type() == torch::kBFloat16 && router_scale.is_contiguous()
             && expert_scale.numel() == E && expert_scale.scalar_type() == torch::kBFloat16 && expert_scale.is_contiguous(),
             "router scales must be contiguous bf16 [hidden] and [experts]");

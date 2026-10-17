@@ -38,6 +38,13 @@ torch::Tensor embed(const Weights& w, const torch::Tensor& ids);
 // residual add and the layer scalar.
 torch::Tensor feed_forward(const Weights& w, const Layer& layer, const torch::Tensor& residual, bool fast = false);
 
+// Its two halves, for a caller that computes the norms around them itself:
+// the dense MLP on m = rms_norm(residual, pre_ffw_norm), and the routed
+// experts (router on the residual) on u = rms_norm(residual, pre_ffw_norm_2).
+torch::Tensor dense_mlp(const Layer& layer, const torch::Tensor& m, bool fast = false);
+torch::Tensor routed_experts(const Weights& w, const Layer& layer, const torch::Tensor& residual, const torch::Tensor& u,
+                             bool fast = false);
+
 // Soft-capped fp32 logits for hidden states [T, hidden] after the final norm.
 torch::Tensor logits(const Weights& w, const torch::Tensor& hidden);
 

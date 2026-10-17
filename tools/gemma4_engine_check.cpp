@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
 
 using namespace foxburrow::gemma4;
@@ -104,7 +105,13 @@ int main(int argc, char** argv) {
         // a logit of 5): near-ties may swap. A sanity bound, not parity:
         // nearly every token picks the same set of experts, with weights
         // close; greedy parity below is the gate.
-        std::int64_t tokens = 0, same = 0;
+        // A token whose k-th probability is more than 10% above the next has
+        // no near-tie to swap (one bf16 step on each of the two logits moves
+        // their ratio by about 6%): every such token must pick the same
+        // experts. And a NaN row must still choose k experts in range (NaN
+        // weights), leaving the other rows' choices as they were.
+        std::int64_t tokens = 0, same = 0, clear = 0, clear_same = 0;
+        bool nan_ok = true;
         double weight_gap = 0;
         for (const auto& layer : weights.layers) {
             const auto& c = weights.config;
@@ -126,10 +133,23 @@ int main(int argc, char** argv) {
             same += rows.sum().item<std::int64_t>();
             if (rows.any().item<bool>())
                 weight_gap = std::max(weight_gap, ((gw - ww).abs() / ww.abs()).index({rows}).max().item<double>());
+            const auto next = std::get<0>(torch::topk(probs, c.top_k + 1, -1));
+            const auto apart = next.select(-1, c.top_k - 1) > next.select(-1, c.top_k) * 1.1;
+            clear += apart.sum().item<std::int64_t>();
+            clear_same += rows.logical_and(apart).sum().item<std::int64_t>();
+
+            auto poisoned = residual.clone();
+            poisoned[0][0] = std::numeric_limits<float>::quiet_NaN();
+            const auto [nan_i, nan_w] = router_few(poisoned, layer.router_scale, layer.router_proj, layer.per_expert_scale,
+                                                   static_cast<int>(c.top_k), c.rms_eps);
+            nan_ok = nan_ok && nan_i.ge(0).all().item<bool>() && nan_i.lt(c.experts).all().item<bool>()
+                  && nan_w[0].isnan().all().item<bool>()
+                  && torch::equal(nan_i.slice(0, 1), got_i.slice(0, 1)) && torch::equal(nan_w.slice(0, 1), got_w.slice(0, 1));
         }
-        const bool router_ok = same * 100 >= tokens * 95 && weight_gap < 0.05;
-        std::cout << "few-token router vs op chain: " << same << " of " << tokens << " tokens the same experts, weights within "
-                  << weight_gap * 100 << "% " << (router_ok ? "agree" : "DIFFER") << "\n";
+        const bool router_ok = same * 100 >= tokens * 95 && weight_gap < 0.05 && clear_same == clear && nan_ok;
+        std::cout << "few-token router vs op chain: " << same << " of " << tokens << " tokens the same experts ("
+                  << clear_same << " of " << clear << " without a near-tie), weights within " << weight_gap * 100
+                  << "%, NaN row " << (nan_ok ? "contained" : "NOT CONTAINED") << ": " << (router_ok ? "agree" : "DIFFER") << "\n";
         if (!router_ok) return 1;
     }
 

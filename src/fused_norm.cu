@@ -19,6 +19,7 @@
 // per operand on every call.
 
 #include "foxburrow/fused_norm.hpp"
+#include "foxburrow/cuda_block_sum.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -49,20 +50,7 @@ template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(flo
 template <> __device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half(v); }
 template <> __device__ __forceinline__ float from_f32<float>(float v) { return v; }
 
-// Sum over the block of one float per thread: each warp's lanes by a shuffle
-// tree, then the warp sums the same way. Every thread gets the result.
-__device__ __forceinline__ float block_sum(float value, float* red) {
-    for (int o = 16; o > 0; o >>= 1) value += __shfl_down_sync(0xffffffffu, value, o);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = value;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float v = (threadIdx.x < blockDim.x / 32) ? red[threadIdx.x] : 0.f;
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-        if (threadIdx.x == 0) red[0] = v;
-    }
-    __syncthreads();
-    return red[0];
-}
+using foxburrow::cuda::block_sum;
 
 template <typename T, typename W, bool kHasW>
 __global__ void rms_norm_w_kernel(const T* __restrict__ x,

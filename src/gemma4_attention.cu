@@ -23,6 +23,7 @@
 #include <atomic>
 #include <climits>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace foxburrow::gemma4 {
@@ -705,6 +706,12 @@ torch::Tensor norm_rope(const torch::Tensor& x, const torch::Tensor& weight, con
         throw std::invalid_argument("gemma4 norm_rope: positions int64 [T] and inv_freq fp32 [D/2] expected");
     if (weight.defined() && (weight.scalar_type() != torch::kBFloat16 || weight.numel() != D))
         throw std::invalid_argument("gemma4 norm_rope: weight must be bf16 [D]");
+    if (positions.device() != x.device() || inv_freq.device() != x.device()
+        || (weight.defined() && weight.device() != x.device()))
+        throw std::invalid_argument("gemma4 norm_rope: every tensor must be on x's card");
+    // (one block a row; gridDim.x holds 2^31 - 1)
+    if (T * H > std::numeric_limits<int>::max())
+        throw std::invalid_argument("gemma4 norm_rope: too many rows");
     const auto xc = x.contiguous(), pc = positions.contiguous(), fc = inv_freq.contiguous();
     const auto wc = weight.defined() ? weight.contiguous() : weight;
     auto out = torch::empty_like(xc);

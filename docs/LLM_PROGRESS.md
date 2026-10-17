@@ -379,8 +379,15 @@ thinking (reasoning_content plus the answer). Single stream: first token
   one row and 37); greedy parity unchanged. Decode **133 → 160 tok/s** at
   short context (vLLM about 146), **139.6 tok/s at a 10.2K prompt** (first
   token 2.14 s); the endpoint smoke test passes (40).
-- Next: the pre-norms folded into the GEMVs; the dense MLP's gate/up and
-  down as one launch each over the batch.
+- Profile after the tails (`gemma4_engine_check` under nsys, graph nodes
+  only, 131 decode steps): about **700 kernels a step** (2,001 this
+  morning), 6.8 ms of GPU a step under the profiler. Dense int4 GEMVs 2.41 ms
+  (about 194 launches, 12 µs each), expert GEMVs 1.51 ms (60), attention
+  0.99 ms (flash + combine), tails 0.56 ms, router 0.40 ms, the rest about
+  0.9 ms. The GEMVs are 57% of the step and their launches are small.
+- Next: q, k and v (q and k on the global layers) as one GEMV launch over
+  their stacked rows, and the dense MLP's gate and up likewise; then the
+  GEMV's bandwidth per launch.
 
 ## Client text that spells special tokens (2026-10-16)
 

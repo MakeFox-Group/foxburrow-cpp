@@ -507,6 +507,7 @@ void Engine::reserve_decodes() {
     for (auto* s : live) {
         if (is_parked(s) || s->computed < s->read_to || s->computed + 1 <= s->reserved_to) continue;
         const auto target = std::min(s->prompt_len + s->sampling.max_tokens, s->computed + 1 + config_.reply_reserve);
+        bool deferred = false;
         while (!kv_.grow(s->slot, target)) {
             // The newest that came to wait (else the newest), never one whose
             // chunk the card is reading, nor one reading itself back after a
@@ -514,11 +515,26 @@ void Engine::reserve_decodes() {
             // without end); the sequence itself at worst (it decodes: no
             // chunk of its is in flight).
             Sequence* victim = nullptr;
+            bool rereading_newer = false;
             for (auto* c : live) {
-                if (is_parked(c) || in_chunk(c) || (c->resumed && c->computed < c->read_to)) continue;
+                if (is_parked(c)) continue;
+                // (one reading itself back counts whether or not its chunk
+                // is the one in flight)
+                if (c->resumed && c->computed < c->read_to) {
+                    rereading_newer = rereading_newer || c->order > s->order;
+                    continue;
+                }
+                if (in_chunk(c)) continue;
                 if (!victim || (c->may_wait != victim->may_wait ? c->may_wait : c->order > victim->order)) victim = c;
             }
             if (!victim) victim = s;
+            // Only itself to park while newer ones read themselves back: it
+            // skips this step's decode instead (they are read in a few steps,
+            // then parkable): the newest is parked first, not the oldest.
+            if (victim == s && rereading_newer) {
+                deferred = true;
+                break;
+            }
             // Its hashes brought up to its tokens before anything is let go
             // (what throws past this point leaves it running, its slot held).
             extend_chain_hashes(victim->hashes, victim->tokens, victim->images);
@@ -537,28 +553,40 @@ void Engine::reserve_decodes() {
             parked.push_back(victim);
             if (victim == s) break;
         }
-        if (!is_parked(s)) s->reserved_to = target;
+        if (!is_parked(s) && !deferred) s->reserved_to = target;
     }
     if (parked.empty()) return;
-    // Out of the running (nothing here throws: the room is reserved).
+    // Out of the running (the room reserved; should anything still throw,
+    // the ones moved out so far are failed, the rest, still running with no
+    // slot, by the step's failure path).
     std::vector<Waiting> entries;
     entries.reserve(parked.size());
-    for (auto* p : parked) {
-        const auto found = std::find_if(running_.begin(), running_.end(),
-                                        [&](const std::unique_ptr<Sequence>& s) { return s.get() == p; });
-        auto owned = std::move(*found);
-        running_.erase(found);
-        parks_.fetch_add(1, std::memory_order_relaxed);
-        // (one admitted this pass and parked before it ran is not news)
-        if (owned->generated > 0)
-            spdlog::info("gemma4 engine: the KV pool is full: a reply parked at {} tokens until room frees",
-                         owned->tokens.size());
-        owned->stream->begin_wait();
-        Waiting w;
-        w.stream = owned->stream;
-        w.hashes = std::move(owned->hashes);
-        w.parked = std::move(owned);
-        entries.push_back(std::move(w));
+    try {
+        for (auto* p : parked) {
+            const auto found = std::find_if(running_.begin(), running_.end(),
+                                            [&](const std::unique_ptr<Sequence>& s) { return s.get() == p; });
+            Waiting w;
+            w.stream = (*found)->stream;
+            w.parked = std::move(*found);
+            running_.erase(found);
+            w.hashes = std::move(w.parked->hashes);
+            entries.push_back(std::move(w));
+            parks_.fetch_add(1, std::memory_order_relaxed);
+            // (one admitted this pass and parked before it ran is not news)
+            if (entries.back().parked->generated > 0)
+                spdlog::info("gemma4 engine: the KV pool is full: a reply parked at {} tokens until room frees",
+                             entries.back().parked->tokens.size());
+            entries.back().stream->begin_wait();
+        }
+    } catch (const std::exception& e) {
+        for (const auto& w : entries) {
+            try {
+                fail_waiter(w, std::string("parked and not queued: ") + e.what());
+            } catch (...) {
+                // (nothing more to tell it with)
+            }
+        }
+        throw;
     }
     // Into the queue, in front of the requests (oldest parked first): each
     // resumes from what the prefix cache keeps of it, with its sampling,
@@ -576,7 +604,11 @@ void Engine::reserve_decodes() {
             waiting_.insert(at, std::move(w));
             ++enqueued_;
         } catch (const std::exception& e) {
-            fail_stream(*stream, prompt, cached, generated, std::string("parked and not queued: ") + e.what());
+            try {
+                fail_stream(*stream, prompt, cached, generated, std::string("parked and not queued: ") + e.what());
+            } catch (...) {
+                // (nothing more to tell it with; the next entries still go)
+            }
         }
     }
     parking_ = false;
@@ -696,7 +728,8 @@ void Engine::loop() {
             // (one a failed park let go of holds no slot: slot -1)
             for (auto& s : running_) {
                 fail_stream(*s->stream, s->prompt_len, s->cached, s->generated, e.what());
-                if (s->slot >= 0) kv_.release(s->slot);
+                if (s->slot < 0) continue;   // (its end counted when it was let go)
+                kv_.release(s->slot);
                 ++ended_;
             }
             running_.clear();
@@ -816,7 +849,9 @@ bool Engine::step() {
     // Captured graphs up to the largest bucket, eagerly beyond.
     std::vector<Part> decodes;
     for (auto& s : running_) {
-        if (s->computed < s->read_to || s->stream->cancelled()) continue;
+        // (one whose next token is not reserved waits a step: deferred by
+        // reserve_decodes while newer replies read themselves back)
+        if (s->computed < s->read_to || s->stream->cancelled() || s->computed + 1 > s->reserved_to) continue;
         const auto from = s->computed;
         if (!kv_.prepare(s->slot, from, from + 1)) continue;
         decodes.push_back({s.get(), from, from + 1, true});

@@ -1031,7 +1031,16 @@ sessions that only need an 8k context ... run them all in parallel". So:
   the step's failure path skips a sequence a failed park let go of (slot
   -1); a parked reply with images by reference that can never resume says
   so; the first token's time counts from the request's hand-over to the
-  engine (its wait began there); only the first token's Delta is stamped.
+  engine (its wait began there; the logged first token now includes
+  admission's check and hashing); only the first token's Delta is stamped.
+- Fixed from that commit's audit (c1d0b349): with only itself to park while
+  newer replies read themselves back, a reply skips that step's decode
+  instead of parking (the newest is parked first, not the oldest: they are
+  read in a few steps, then parkable; the decode loop skips a sequence
+  whose next token is not reserved); a park that throws fails the replies
+  already moved out (the rest are the step's failure path's), each failure
+  best-effort so one cannot drop the others; a reply a failed park let go
+  of is counted as ended once.
 - **Engine check, parking**: two greedy replies to the last case's prompt
   (reserve 64 tokens a time), with room and in a pool where both start but
   cannot grow: the newer parks 66 tokens in (one park; none with room) and

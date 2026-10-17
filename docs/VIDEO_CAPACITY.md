@@ -51,4 +51,21 @@ then asked for it to be tested on glucose and the test bot that evening.
    plan there is used only when no waiting work needs that card (allowed on no
    other online card as large: training, say), and streaming beats waiting for
    a card that runs it resident by 1.25x. `[stream-decision]` log lines say
-   each verdict when it changes.
+   each verdict when it changes. The video drain still goes to the 5080 first
+   for LTX (small LTX fits it resident: 13.7 s for Small 5 s on glucose); while
+   its verdict on the job's next DiT is not in yet, the best card that runs the
+   DiT resident is held too (`[video-drain] ... holds cuda:N`), so a video the
+   gate sends there finds that card already draining (59b0da64..ffecfc84).
+
+## Tested on glucose, 2026-10-16 evening
+
+- Prices quoted and charged on the test bot match the formula (H3 Medium
+  3/5/10 s: 9/15/33; Large 3/5 s: 19/32; LTX Small 5/20 s: 2/5, Medium
+  5/10/20 s: 4/7/14, Large 5/20 s: 8/30; H3 Small unchanged).
+- H3 Medium 10 s rendered two-pass: 3 min 26 s of GPU (the one-pass curve
+  predicts about 320 s), full-resolution frames clean.
+- The stream gate: prod LTX got "wait" (streamed 121 s x 1.25 >= cuda:0 free
+  in 31-70 s); the test LTX Small 5 s got "stream" (33 s x 1.25 < 65 s) and
+  ran on the 5080 in 13.7 s.
+- Not tested live: shortest-video-first (one test account may queue one
+  request at a time) and an impossible job's refusal.

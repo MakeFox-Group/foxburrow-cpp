@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
     config.pages = static_cast<std::int64_t>((free - std::min<std::size_t>(free / 2, std::size_t{3} << 30)) / page_bytes);
     Engine engine(weights, tokenizer, config);
 
+    // The request's stream; null when refused (said here).
     auto submit = [&](const std::vector<std::int32_t>& p, std::int64_t max_tokens) {
         GenerationRequest r;
         r.prompt = p;
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
         auto s = engine.submit(std::move(r));
         if (s.refusal != Refusal::None) {
             std::fprintf(stderr, "refused: %s\n", to_string(s.refusal));
-            std::exit(1);
+            return std::shared_ptr<GenerationStream>();
         }
         return s.stream;
     };
@@ -135,7 +136,9 @@ int main(int argc, char** argv) {
     const auto read0 = Clock::now();
     for (const auto& p : prompts) {
         const auto t0 = Clock::now();
-        std::vector<std::shared_ptr<GenerationStream>> one{submit(p, 1)};
+        auto stream = submit(p, 1);
+        if (!stream) return 1;
+        std::vector<std::shared_ptr<GenerationStream>> one{stream};
         std::vector<std::int64_t> got(1, 0);
         std::vector<bool> done(1, false);
         while (!done[0]) {
@@ -157,10 +160,17 @@ int main(int argc, char** argv) {
     // Every live conversation gets one token a step, so the first to finish
     // counts the timed steps.
     std::vector<std::shared_ptr<GenerationStream>> streams;
-    for (const auto& p : prompts) streams.push_back(submit(p, kWarmTokens + decode));
     const auto stop_all = [&] {
         for (auto& s : streams) s->cancel();
     };
+    for (const auto& p : prompts) {
+        auto s = submit(p, kWarmTokens + decode);
+        if (!s) {
+            stop_all();
+            return 1;
+        }
+        streams.push_back(std::move(s));
+    }
     std::vector<std::int64_t> got(static_cast<std::size_t>(n), 0), at_start;
     std::vector<bool> done(static_cast<std::size_t>(n), false);
     while (*std::min_element(got.begin(), got.end()) < kWarmTokens) {

@@ -63,7 +63,10 @@ std::int64_t unix_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-bool write_response(tcp::socket& socket, unsigned version, bool keep_alive, http::status status, const Json& body) {
+// True when the connection can serve another request; `sent`, when given,
+// says whether the response went out at all.
+bool write_response(tcp::socket& socket, unsigned version, bool keep_alive, http::status status, const Json& body,
+                    bool* sent = nullptr) {
     http::response<http::string_body> res{status, version};
     res.set(http::field::server, "foxburrow-cpp/0.1");
     res.set(http::field::content_type, "application/json");
@@ -75,6 +78,7 @@ bool write_response(tcp::socket& socket, unsigned version, bool keep_alive, http
         SocketDeadline deadline(socket, kIoTimeout);
         http::write(socket, res, ec);
     }
+    if (sent) *sent = !ec;
     return !ec && keep_alive;
 }
 
@@ -673,7 +677,11 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     std::optional<SseWriter> sse;
     if (req.stream) {
         sse.emplace(socket, version);
-        if (!sse->ok()) { stream->cancel(); return false; }
+        if (!sse->ok()) {
+            stream->cancel();
+            log_end("client left", prompt_cached, 0);
+            return false;
+        }
     }
     auto chunk = [&](Json delta, Json finish, const std::vector<gemma4::TokenLogprob>* lps) {
         Json choice = {{"index", 0}, {"delta", std::move(delta)}, {"logprobs", lps && !lps->empty() ? logprobs_json(*lps, tok) : Json()},
@@ -681,7 +689,11 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         return sse->event({{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", req.model},
                            {"choices", Json::array({std::move(choice)})}});
     };
-    if (sse && !chunk({{"role", "assistant"}, {"content", ""}}, Json(), nullptr)) { stream->cancel(); return false; }
+    if (sse && !chunk({{"role", "assistant"}, {"content", ""}}, Json(), nullptr)) {
+        stream->cancel();
+        log_end("client left", prompt_cached, 0);
+        return false;
+    }
 
     // A stop string ends the reply where it begins: nothing after it reaches
     // the client (the parser's tail at the end included). A call is placed
@@ -846,7 +858,6 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             log_end(finish, event->cached_tokens, event->completion_tokens);
             return true;
         }
-        log_end(finish, event->cached_tokens, event->completion_tokens);
         Json message = {{"role", "assistant"}, {"content", content.empty() && !calls.empty() ? Json() : Json(content)}};
         if (!reasoning.empty()) {
             message["reasoning_content"] = reasoning;
@@ -863,9 +874,16 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         }
         Json choice = {{"index", 0}, {"message", std::move(message)},
                        {"logprobs", req.sampling.logprobs ? logprobs_json(logprobs, tok) : Json()}, {"finish_reason", finish}};
-        return write_response(socket, version, keep_alive, http::status::ok,
-                              {{"id", id}, {"object", "chat.completion"}, {"created", created}, {"model", req.model},
-                               {"choices", Json::array({std::move(choice)})}, {"usage", usage}});
+        // (logged once the reply went out, or as the client leaving)
+        bool sent = false;
+        const bool usable = write_response(socket, version, keep_alive, http::status::ok,
+                                           {{"id", id}, {"object", "chat.completion"}, {"created", created},
+                                            {"model", req.model}, {"choices", Json::array({std::move(choice)})},
+                                            {"usage", usage}},
+                                           &sent);
+        if (!sent) return left();
+        log_end(finish, event->cached_tokens, event->completion_tokens);
+        return usable;
     }
 }
 

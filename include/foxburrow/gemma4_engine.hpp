@@ -149,13 +149,17 @@ private:
     // on the lane's own, forked and joined by these events, in the captured
     // graphs too). Decode steps run on a high-priority lane, prompt chunks on
     // a low-priority one beside them: a decode step in a prompt chunk's step
-    // waited for the whole chunk (three conversations at 107 tok/s fell to
+    // waited for the whole chunk (three conversations at 105 tok/s fell to
     // 3.8 while a 30K prompt was read). Made on the engine thread (loop).
+    // The lanes meet on the card where pages change hands: a chunk starts
+    // after every decode step queued before it (decoded_, recorded after
+    // each), whose pages it may have been given or may share.
     struct Lane {
         std::optional<c10::cuda::CUDAStream> main, experts;
         std::vector<at::cuda::CUDAEvent> fork, join;
     };
     Lane decode_lane_, prompt_lane_;
+    at::cuda::CUDAEvent decoded_{cudaEventDisableTiming};
 
     // Decode steps of up to kGemvMaxTokens sequences replay a CUDA graph
     // captured per batch bucket at startup, over these static inputs. Row
@@ -213,8 +217,9 @@ private:
     // Parts the current stream just ran: their tokens committed, the sampled
     // ones' next tokens drawn and delivered, finished sequences released.
     void sample(const std::vector<Part>& parts, const torch::Tensor& logits);
-    // The card done with the chunk in flight, if any (before its pages go back).
-    void settle_chunk();
+    // The card done with both lanes (a failing step's or the engine's end,
+    // before any page goes back), the chunk in flight, if any, dropped.
+    void settle_lanes();
     StepBatch build_batch(const std::vector<Part>& parts);
     torch::Tensor replay(const std::vector<Part>& decodes);
     torch::Tensor forward(const StepBatch& batch, Lane& lane);

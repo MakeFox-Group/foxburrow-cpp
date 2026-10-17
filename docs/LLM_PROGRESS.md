@@ -871,6 +871,24 @@ thinking (reasoning_content plus the answer). Single stream: first token
   once the same tokens; case 2 (read while cases 0 and 1 decode) now reads
   in full 2,048-token chunks rather than the budget less the decodes, so
   its rounding moved (gap to the reference 0.0175 → 0.0150, deterministic).
+- Audit of that: the lanes were never ordered against each other on the
+  card. A failing step released pages while what either lane had queued
+  (a chunk half launched included) could still write them; a decode's
+  pages released, or committed and then shared into a new sequence by its
+  admission, could reach the next chunk with nothing making the chunk wait
+  for that decode (its draw does not always sync); and an eager decode
+  (past 16 sequences) could run beside a chunk, two steps' working sets at
+  once against a pool that leaves room for one. Now an event recorded
+  after every decode step is waited on by the prompt lane before each
+  chunk, a failing step and the engine's end synchronize all four lane
+  streams before any page goes back, an eager decode first finishes the
+  chunk in flight, and the idle wait for a chunk looks up every
+  millisecond for the engine's end or a new request. Unchanged: 36.0 tok/s
+  each during a 30K read.
+- Tried and dropped: the grouped GEMM's dequantisation through the bf16
+  nibble trick and a bf16 multiply (bit for bit the same, about half the
+  instructions): gate/up 1.98 → 1.97 s and down 0.70 → 0.70 s of a 30K
+  prompt, so its instructions are not what bounds it.
 - Tried and dropped: the experts' gate/up kernel with x held in registers
   and a warp walking 8 rows (the next row's weights loading under the
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against

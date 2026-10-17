@@ -289,10 +289,11 @@ void Engine::loop() {
                 cv_.wait_for(lock, std::chrono::milliseconds(1));
             }
         } catch (const std::exception& e) {
-            // A failed step fails every sequence in it; the card stays up. (A
-            // chunk in flight ends first: its pages are the card's till then.)
+            // A failed step fails every sequence in it; the card stays up.
+            // (Both lanes end first: what either queued, a chunk half
+            // launched included, still writes pages that go back here.)
             spdlog::error("gemma4 engine: step failed: {}", e.what());
-            settle_chunk();
+            settle_lanes();
             for (auto& s : running_) {
                 GenerationEvent event;
                 event.kind = GenerationEvent::Kind::Failed;
@@ -306,7 +307,7 @@ void Engine::loop() {
             running_.clear();
         }
     }
-    settle_chunk();
+    settle_lanes();
     for (auto& s : running_) kv_.release(s->slot);
     running_.clear();
 }
@@ -316,21 +317,27 @@ bool Engine::in_chunk(const Sequence* s) const {
     return std::any_of(chunk_->parts.begin(), chunk_->parts.end(), [&](const Part& p) { return p.s == s; });
 }
 
-void Engine::settle_chunk() {
-    if (!chunk_) return;
-    try {
-        chunk_->done.synchronize();
-    } catch (const std::exception& e) {
-        // (the card's error, sticky: nothing more will run on it to write the pages)
-        spdlog::error("gemma4 engine: the prompt chunk in flight failed: {}", e.what());
-    }
+void Engine::settle_lanes() {
+    for (const auto* lane : {&decode_lane_, &prompt_lane_})
+        for (const auto& stream : {lane->main, lane->experts}) {
+            if (!stream) continue;
+            try {
+                stream->synchronize();
+            } catch (const std::exception& e) {
+                // (the card's error, sticky: nothing more runs on it to write the pages)
+                spdlog::error("gemma4 engine: a lane failed: {}", e.what());
+            }
+        }
     chunk_.reset();
 }
 
 void Engine::launch_chunk(std::vector<Part> parts) {
     const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
-    // (The pages it reads that other steps wrote were committed only after
-    // their steps' draws had synced them.)
+    // After every decode step queued so far: a page a decode released this
+    // pass may be among the chunk's, and a page a decode committed (before
+    // its draw synced it, or with no draw syncing it) may be shared into
+    // the chunk's sequence by its admission.
+    decoded_.block(*prompt_lane_.main);
     Chunk chunk{std::move(parts), torch::Tensor(), at::cuda::CUDAEvent(cudaEventDisableTiming)};
     chunk.logits = forward(build_batch(chunk.parts), prompt_lane_);
     chunk.done.record(*prompt_lane_.main);
@@ -373,7 +380,14 @@ bool Engine::step() {
     }
     if (!decodes.empty()) {
         const bool graphed = !graphs_.empty() && static_cast<std::int64_t>(decodes.size()) <= kGemvMaxTokens;
+        // An eager decode's working set is a step's, as a chunk's is: the
+        // two never run at once (the KV pool leaves room for one).
+        if (!graphed && chunk_) {
+            chunk_->done.synchronize();
+            finish_chunk();
+        }
         const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
+        decoded_.record(*decode_lane_.main);
         sample(decodes, logits);
         worked = true;
     }
@@ -408,9 +422,15 @@ bool Engine::step() {
             worked = true;
         }
     }
-    // Nothing to decode while a chunk runs: wait for it rather than spin.
+    // Nothing to decode while a chunk runs: wait for it rather than spin,
+    // looking up every millisecond for the engine's end or a new request (a
+    // deep chunk takes hundreds of milliseconds).
     if (!worked && chunk_) {
-        chunk_->done.synchronize();
+        while (!chunk_->done.query()) {
+            std::unique_lock lock(mu_);
+            if (stopping_ || !incoming_.empty()) break;
+            cv_.wait_for(lock, std::chrono::milliseconds(1));
+        }
         return true;
     }
     return worked;

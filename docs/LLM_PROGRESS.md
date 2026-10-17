@@ -913,6 +913,19 @@ thinking (reasoning_content plus the answer). Single stream: first token
   sum). The same 80-82% of DRAM as a warp a row (4 tokens 141.8 µs against
   142.2; one token worse, 44.0 against 41.3; 165 registers): the limit is
   the experts' scattered rows, not the loop.
+- Audits of the chunk wake (7ef07f8b, 53b08160, 57f6f6fc): a landing
+  (the host function after a chunk) of the chunk before could set the
+  "landed" flag for the next one, and the idle wait then spun until that
+  chunk was done. Now two counts under the engine's lock, chunks launched
+  and landed: equal exactly when the chunk in flight has landed, and a
+  landing never takes landed past launched. The launch is counted before
+  its landing is queued; settle_lanes makes the counts agree (after a
+  sticky error a queued host function never runs). A landing already
+  running when a sticky error struck is not waited for by the stream
+  sync and could outlive its engine: it finds the engine by an id in a
+  table the engine's loop leaves under the same lock, so it finds a live
+  engine or none. Interference unchanged: three conversations 38.5 tok/s
+  during a 30K read, its first token 8.48 s.
 
 ## Client text that spells special tokens (2026-10-16)
 

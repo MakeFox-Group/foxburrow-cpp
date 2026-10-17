@@ -18,6 +18,7 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace foxburrow::gemma4 {
 
@@ -98,6 +99,15 @@ constexpr std::int64_t kGraphBuckets[] = {1, 2, 4, 8, 16};
 // A row's logits are scaled by this float reciprocal, the batched draw's and
 // the per-row draw's alike, so both paths compute the same values.
 float inverse(double temperature) { return 1.f / static_cast<float>(temperature); }
+
+// The engines a chunk's landing (a host function, launch_chunk) may name, by
+// an id never reused, while their loops run. settle_lanes waits for every
+// landing queued but one already running when a sticky error struck, which
+// may outlive its engine: it looks the engine up here, holding this lock,
+// which the loop's end takes too, so it finds a live engine or none.
+std::mutex g_landing_mu;
+std::unordered_map<std::uintptr_t, Engine*> g_landing_engines;
+std::uintptr_t g_landing_next = 1;   // under g_landing_mu
 }
 
 Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineConfig config)
@@ -272,6 +282,20 @@ void Engine::loop() {
         captured_ = true;
     }
     cv_.notify_all();
+    // Named to the chunks' landings while this loop can queue them, and until
+    // it has settled the lanes at its end.
+    {
+        std::lock_guard live(g_landing_mu);
+        landing_id_ = g_landing_next++;
+        g_landing_engines.emplace(landing_id_, this);
+    }
+    struct Unregister {
+        std::uintptr_t id;
+        ~Unregister() {
+            std::lock_guard live(g_landing_mu);
+            g_landing_engines.erase(id);
+        }
+    } const unregister{landing_id_};
     for (;;) {
         {
             std::unique_lock lock(mu_);
@@ -332,7 +356,8 @@ void Engine::settle_lanes() {
     if (!failed.empty()) spdlog::error("gemma4 engine: a lane failed: {}", failed);
     chunk_.reset();
     // Every landing queued has run by now, except after a sticky error,
-    // when none queued runs: the counts agree again either way.
+    // when none still queued runs (one already running may, and is held to
+    // the launches): the counts agree again either way.
     std::lock_guard lock(mu_);
     chunks_landed_ = chunks_launched_;
 }
@@ -348,27 +373,30 @@ void Engine::launch_chunk(std::vector<Part> parts) {
     chunk.logits = forward(build_batch(chunk.parts), prompt_lane_);
     chunk.done.record(*prompt_lane_.main);
     // Wakes the engine thread once the card is through the chunk (a host
-    // function: no CUDA call in it; the lanes are settled before the engine
-    // goes, so none runs after it: one still queued after a sticky error
-    // never runs). Counted as launched only once queued, so one that failed
-    // to queue never leaves the count waiting for it. (An idle card may run
-    // it before the count below: landed is one ahead until then, which only
-    // this thread could see, and it reads the counts after this returns.)
-    C10_CUDA_CHECK(cudaLaunchHostFunc(
-        prompt_lane_.main->stream(),
-        [](void* engine) {
-            auto* self = static_cast<Engine*>(engine);
-            {
-                std::lock_guard lock(self->mu_);
-                ++self->chunks_landed_;
-            }
-            self->cv_.notify_all();
-        },
-        this));
+    // function: no CUDA call in it). Counted as launched before it is queued,
+    // so it never lands ahead of its count; one that fails to queue fails the
+    // step, whose settle_lanes makes the counts agree. A landing never takes
+    // the count past the launches: one of a chunk before that settle_lanes
+    // did not wait for (already running when a sticky error struck) cannot
+    // pass for a later chunk's. It finds its engine by id (g_landing_engines).
     {
         std::lock_guard lock(mu_);
         ++chunks_launched_;
     }
+    C10_CUDA_CHECK(cudaLaunchHostFunc(
+        prompt_lane_.main->stream(),
+        [](void* id) {
+            const std::lock_guard live(g_landing_mu);
+            const auto found = g_landing_engines.find(reinterpret_cast<std::uintptr_t>(id));
+            if (found == g_landing_engines.end()) return;
+            Engine* self = found->second;
+            {
+                std::lock_guard lock(self->mu_);
+                if (self->chunks_landed_ < self->chunks_launched_) ++self->chunks_landed_;
+            }
+            self->cv_.notify_all();
+        },
+        reinterpret_cast<void*>(landing_id_)));
     chunk_ = std::move(chunk);
 }
 

@@ -208,6 +208,7 @@ private:
     // cannot pass for it). settle_lanes makes them agree, the landings a
     // sticky error kept from running included.
     std::uint64_t chunks_launched_ = 0, chunks_landed_ = 0;
+    std::uintptr_t landing_id_ = 0;   // this engine's id to its chunks' landings (set by loop)
     bool in_chunk(const Sequence* s) const;
 
     // Admission and the sequence built for an admitted request (out stays

@@ -196,6 +196,7 @@ Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_
             s->grammar = c.thought_first ? Sequence::Grammar::MayThink : Sequence::Grammar::On;
         }
         result.stream = s->stream;
+        result.cached_tokens = s->cached;
         out = std::move(s);
     } catch (...) {
         kv_.release(admission.sequence);
@@ -290,6 +291,9 @@ void Engine::loop() {
                 GenerationEvent event;
                 event.kind = GenerationEvent::Kind::Failed;
                 event.error = e.what();
+                event.prompt_tokens = s->prompt_len;
+                event.cached_tokens = s->cached;
+                event.completion_tokens = s->generated;
                 s->stream->push(std::move(event));
                 kv_.release(s->slot);
             }
@@ -855,6 +859,9 @@ bool Engine::emit(const Pending& row, const torch::Tensor& allowed) {
         GenerationEvent failed;
         failed.kind = GenerationEvent::Kind::Failed;
         failed.error = std::move(error);
+        failed.prompt_tokens = s.prompt_len;
+        failed.cached_tokens = s.cached;
+        failed.completion_tokens = s.generated;
         s.stream->push(std::move(failed));
         return true;
     };

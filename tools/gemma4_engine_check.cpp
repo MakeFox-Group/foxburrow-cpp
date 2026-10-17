@@ -174,13 +174,14 @@ int main(int argc, char** argv) {
                 for (std::int64_t r = 0; r < rows; r += 16384) same(r, std::min<std::int64_t>(16384, rows - r));
                 for (const std::int64_t n : {std::int64_t{16389}, std::int64_t{65541}}) same(0, n);
             }
-            // (std::max passes over a NaN: one anywhere fails the check here.)
+            // (std::max passes over a NaN: one anywhere, or an infinity, fails
+            // the check here.)
             const bool tc_ok = nan_free && invariant && tiles_same && worst_tc <= 4 * worst_one;
             std::cout << "tensor-core GEMV vs fp64: worst error " << worst_tc << " of the terms' magnitude (one token, "
                       << "scalar: " << worst_one << "), a token's output "
                       << (invariant ? "the same for 2 to 16 tokens" : "DEPENDS on the tokens with it") << ", wide and "
                       << "part-tile launches " << (tiles_same ? "the same as one tile a block" : "DIFFERENT")
-                      << (nan_free ? "" : ", a NaN error") << ": " << (tc_ok ? "agree" : "DIFFER") << "\n";
+                      << (nan_free ? "" : ", an error NaN or infinite") << ": " << (tc_ok ? "agree" : "DIFFER") << "\n";
             if (!tc_ok) return 1;
         }
 

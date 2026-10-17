@@ -713,6 +713,14 @@ thinking (reasoning_content plus the answer). Single stream: first token
   and timed from the first content (thinking first inflated it): now from
   the first output of any kind. A NaN error no longer slips past the
   tensor-core check's maximum.
+- Audit of that: after a stop string the parser's tail (held text, a
+  thinking block or a call still open) still reached the client, after
+  the stop; a call completing with the token that brought the stop string
+  too, and it turned the finish into "tool_calls". Nothing after a stop
+  string is delivered now. Failed events carry the counts as well, and the
+  cached count comes with admission, so a request failing or left before
+  its first token logs it. The parallel bench exits nonzero when a request
+  failed.
 
 ## Client text that spells special tokens (2026-10-16)
 

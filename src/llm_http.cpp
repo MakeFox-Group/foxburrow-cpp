@@ -613,7 +613,7 @@ private:
 // Runs one admitted request to the end, streaming or not. False: the
 // connection is no longer usable.
 bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService& service, const ChatRequest& req,
-              const std::shared_ptr<gemma4::GenerationStream>& stream) {
+              const std::shared_ptr<gemma4::GenerationStream>& stream, std::int64_t prompt_cached) {
     const auto& tok = service.tokenizer();
     const auto id = random_id("chatcmpl-");
     const auto created = unix_now();
@@ -629,7 +629,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     // One line when the request starts, one when it ends, every request.
     const auto admitted = Clock::now();
     std::optional<Clock::time_point> first_token;
-    std::int64_t generated = 0, prompt_cached = 0;   // (prompt_cached: the engine's count, from its events)
+    std::int64_t generated = 0;
     spdlog::info("llm[{}] start: prompt {} tokens, {} image(s) ({} encoded in {:.2f} s), thinking {} (budget {}), "
                  "{} tool(s), format {}, max_tokens {}, temperature {}, {}", id, req.prompt.size(), req.images.size(),
                  req.encoded, req.encode_seconds, req.thinking ? "on" : "off", req.sampling.thinking_budget, req.tools,
@@ -640,8 +640,9 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         const double ttft = first_token ? std::chrono::duration<double>(*first_token - admitted).count() : -1.0;
         // The decode rate: the tokens after the first over the time since it
         // (counting the first too, a one-token reply logged 90,000 tok/s).
-        // `completion` holds a stop token when one ended the reply: sampled
-        // after the first token, it belongs in the rate.
+        // `completion` counts the tokens the engine sampled (with the stop
+        // token when one ended the reply: sampled after the first token, it
+        // belongs in the rate).
         const double decode = first_token ? std::chrono::duration<double>(now - *first_token).count() : 0.0;
         const double rate = completion > 1 && decode > 0 ? static_cast<double>(completion - 1) / decode : 0.0;
         spdlog::info("llm[{}] end: {}; prompt {} ({} cached), completion {} ({} reasoning), content {} chars, "
@@ -669,21 +670,27 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     if (sse && !chunk({{"role", "assistant"}, {"content", ""}}, Json(), nullptr)) { stream->cancel(); return false; }
 
     auto deliver = [&](const Gemma4OutputParser::Delta& d, const std::vector<gemma4::TokenLogprob>* lps) {
+        // A stop string ends the reply where it begins: nothing after it
+        // reaches the client (the parser's tail at the end included; a call
+        // completing with the token that brought the stop string comes after
+        // its text). The thinking before the content stays.
+        if (stops.hit) return true;
         const auto text = stops.push(d.content);
         reasoning += d.reasoning;
         content += text;
-        const auto first_call = static_cast<int>(calls.size());
-        calls.insert(calls.end(), d.calls.begin(), d.calls.end());
-        if (!sse || (text.empty() && d.reasoning.empty() && d.calls.empty() && !(lps && !lps->empty()))) return true;
+        const auto first_call = calls.size();
+        if (!stops.hit) calls.insert(calls.end(), d.calls.begin(), d.calls.end());
+        const bool new_calls = calls.size() > first_call;
+        if (!sse || (text.empty() && d.reasoning.empty() && !new_calls && !(lps && !lps->empty()))) return true;
         Json delta = Json::object();
         if (!text.empty()) delta["content"] = text;
         if (!d.reasoning.empty()) {
             delta["reasoning_content"] = d.reasoning;
             delta["reasoning_details"] = Json::array({{{"type", "reasoning.text"}, {"text", d.reasoning}}});
         }
-        if (!d.calls.empty()) {
+        if (new_calls) {
             Json tc = Json::array();
-            for (std::size_t i = 0; i < d.calls.size(); ++i) tc.push_back(tool_call_json(d.calls[i], first_call + static_cast<int>(i)));
+            for (std::size_t i = first_call; i < calls.size(); ++i) tc.push_back(tool_call_json(calls[i], static_cast<int>(i)));
             delta["tool_calls"] = std::move(tc);
         }
         return chunk(std::move(delta), Json(), lps);
@@ -718,7 +725,6 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         if (event->kind == gemma4::GenerationEvent::Kind::Delta) {
             if (!event->ids.empty() && !first_token) first_token = Clock::now();
             generated += static_cast<std::int64_t>(event->ids.size());
-            prompt_cached = event->cached_tokens;
             for (const auto token : event->ids) {
                 if (in_reasoning) ++reasoning_tokens;
                 if (token == gemma4::kChannel) in_reasoning = true;
@@ -950,7 +956,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                     return write_response(socket, version, keep_alive, http::status::service_unavailable,
                                           error_body(refusal_message(submitted.refusal), "server_error",
                                                      gemma4::to_string(submitted.refusal)));
-                return run_chat(socket, version, keep_alive, *service, chat, submitted.stream);
+                return run_chat(socket, version, keep_alive, *service, chat, submitted.stream, submitted.cached_tokens);
             }
         }
         return write_response(socket, version, keep_alive, http::status::not_found,

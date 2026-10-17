@@ -76,9 +76,9 @@ struct GenerationEvent {
     std::vector<TokenLogprob> logprobs;
     std::string finish_reason;         // Finished: "stop", "length", "tool_calls"
     std::string error;                 // Failed
-    // Delta and Finished: the prompt, its cached part, the tokens sampled so
-    // far (a stop token included). A reply the API layer ends at a stop
-    // string reports the Delta's.
+    // Every event: the prompt, its cached part, the tokens sampled so far (a
+    // stop token included). A reply the API layer ends at a stop string
+    // reports the Delta's.
     std::int64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
 };
 
@@ -116,6 +116,7 @@ public:
         Refusal refusal = Refusal::None;
         std::vector<std::size_t> missing_images;   // ImageMissing: indices into the request's images
         std::shared_ptr<GenerationStream> stream;
+        std::int64_t cached_tokens = 0;            // admitted: the prompt tokens the cache held
     };
     // Admission happens here, at once; an admitted request is running from
     // the next step on.

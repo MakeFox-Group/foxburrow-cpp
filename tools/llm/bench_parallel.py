@@ -9,6 +9,7 @@ are the daemon's own llm[...] end: lines.
 import configparser
 import glob
 import json
+import pathlib
 import sys
 import threading
 import urllib.request
@@ -21,7 +22,7 @@ cfg.read(ini)
 key, model = cfg["llm"]["api_key"], cfg["llm"]["name"]
 
 files = sorted(glob.glob(repo + "/docs/*.md")) + sorted(glob.glob(repo + "/src/*.cpp")) + sorted(glob.glob(repo + "/src/*.cu"))
-corpus = "".join(open(f, encoding="utf-8", errors="replace").read() for f in files)
+corpus = "".join(pathlib.Path(f).read_text(encoding="utf-8", errors="replace") for f in files)
 chars = int(tokens * 3.6)   # 3.1-4.6 characters a token in this text (measured)
 if len(corpus) < streams * chars:
     sys.exit(f"corpus {len(corpus)} chars, need {streams * chars}")
@@ -52,3 +53,5 @@ for t in threads:
     t.join()
 for u in results:
     print(f"timed: prompt {u['prompt_tokens']} completion {u['completion_tokens']}", flush=True)
+if len(results) != streams:   # a request that failed printed its traceback and left no result
+    sys.exit(f"{streams - len(results)} of {streams} requests failed")

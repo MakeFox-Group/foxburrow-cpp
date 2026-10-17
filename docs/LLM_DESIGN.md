@@ -948,19 +948,32 @@ each read and write (`SocketDeadline`).
 
 **Owner, 2026-10-17:** apps using the OpenAI API get vLLM's behaviour: a
 request the card cannot take now (every slot in use, or the KV cache full)
-waits its turn, first come first served, and is admitted as sequences end.
-The bot does not wait: its requests say `"queue": false` and are refused at
-once as below, so it moves down its model chain.
+waits, and is admitted once room frees. The bot does not wait: its requests
+say `"queue": false` and are refused at once as below, so it moves down its
+model chain; they are never refused because others wait (owner: "prompt
+assist requests will be tiny"; "a bunch of sessions that only need an 8k
+context ... run them all in parallel").
+- **Every request that fits runs.** The queue is first-fit in arrival order:
+  one that does not fit holds back no smaller one behind it.
+- **A reservation is what the reply uses, not what `max_tokens` allows:** the
+  prompt and the reply's first 1,024 tokens, grown 1,024 at a time as the
+  reply reaches them. When the pool cannot fund a decoding sequence's growth,
+  the newest running sequence that came to wait (the bot's last) is
+  **parked**: its pages go back (they stay in the prefix cache), it waits in
+  front of the queue, and resumes from the cached prefix with its sampling,
+  grammar and stop state, reading what the cache lost as a prompt. (vLLM's
+  recompute preemption; the prefix cache makes it cheap.)
 - No bound on the queue and no wait limit (as vLLM's defaults); a client that
   leaves leaves the queue. Refused at once still: what can never fit
-  (context; more KV than the card's whole pool) and images by hash the cache
-  lacks.
+  (context; more KV than the card's whole pool, empty and cold) and images
+  by hash the cache lacks.
 - A waiting request's stall timer starts at its admission; a streamed one
   sends its first chunk then (keepalive comments meanwhile), as vLLM's.
 - The models list reports the card's load: `running`, `slots`, `waiting`.
-- Reservations are as below (prompt + `max_tokens`, held from admission): a
-  request without `max_tokens` holds the rest of the context, so fewer run at
-  once than vLLM's allocate-as-you-go would allow; the rest wait.
+
+The rest of this section is the first design (everything reserved at
+admission, nothing preempted); its accounting is unchanged, applied to the
+reservation as it grows.
 
 **A request's cost is computed exactly by the card itself**, from its own
 tokenizer and template. `tokens` = the prompt (template, tools, image tokens)

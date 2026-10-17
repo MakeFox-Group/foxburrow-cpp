@@ -972,7 +972,38 @@ thinking (reasoning_content plus the answer). Single stream: first token
 ## Requests that wait their turn (2026-10-17)
 
 Owner: apps using the OpenAI API should queue as vLLM's requests do; the bot
-keeps refuse-at-once (LLM_DESIGN §5.3).
+keeps refuse-at-once (LLM_DESIGN §5.3). Then (owner, on the first version's
+strict first-come-first-served queue and whole-max_tokens reservations):
+"that's not okay ... prompt assist requests will be tiny" and "a bunch of
+sessions that only need an 8k context ... run them all in parallel". So:
+- **First-fit**: every waiting entry that fits is admitted at each look, in
+  order (parked sequences first); one that does not fit is passed over, not
+  waited behind. The bot's `queue: false` requests start whenever they fit,
+  whoever waits.
+- **Reservations grow with the reply**: admission reserves the prompt and
+  `kReplyReserve` (1,024) tokens of the reply; before each step every
+  decoding sequence's reservation is grown past its next token, oldest
+  first (`KvManager::grow`, funded as admission is). A request without
+  `max_tokens` used to hold the rest of the context (about 1,350 pages at
+  64K: five such at once on the 3090 Ti); now about 340 to start.
+- **Parking** (vLLM's recompute preemption): when the pool cannot fund a
+  growth, the newest running sequence that came by `submit_or_wait` (else
+  the newest; never one whose chunk is in flight) gives its pages back (they
+  stay cached) and waits in front of the queue, its Sequence (sampler,
+  grammar matcher, decoder, stop state) kept. Admitted again it reads what
+  the cache lost as a prompt (`read_to`: everything so far), the last chunk
+  sampling its next token. Its stream waits meanwhile (no stall).
+- Capacity is judged on the full length in an empty, cold pool (a cached
+  prefix pins its window beside the sliding budget). A waiting entry refused
+  pages with nothing else in the pool is failed (nothing would change).
+- Fixed from the first version's audit: the queue count is stored under the
+  engine's lock before the notify (a request queued as the engine went to
+  sleep could wait on an idle card); requests after the engine's end fail at
+  once (both paths); a request with bad embedding rows is refused before it
+  waits; queued entries carry their prompt hashes (admission and the
+  queue's look hash nothing again); a peer read error (reset) counts as gone.
+
+The first version:
 - `Engine::submit_or_wait`: a request refused for slots or pages joins a
   first-come-first-served queue (or, with others waiting, joins it behind
   them; refused at once only for what no wait mends: context, capacity,

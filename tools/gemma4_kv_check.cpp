@@ -148,6 +148,26 @@ void scripted() {
     check(tight.check(huge, {}, {}, 10).refusal == Refusal::Capacity, "capacity: check");
     check(tight.admit(prompt(3000, 31), {}, {}, 10).refusal == Refusal::None, "a request that fits the small pool");
     tight.verify();
+
+    // A reply reserved in parts (64 tokens of max_new 20000 now), grown as it
+    // goes; growth the pool cannot fund is refused and changes nothing.
+    KvManager grown(small);   // 1000 pages, 180 the chunk reserve: 820 to fund
+    const auto ga = prompt(1000, 40);
+    auto long_reply = grown.admit(ga, {}, {}, 20000, 64);
+    check(long_reply.refusal == Refusal::None, "a long reply admitted with a part reserved");
+    check(run(grown, long_reply.sequence, ga, 0, 512, 60), "the reserved part runs");
+    auto beside = grown.admit(prompt(1000, 41), {}, {}, 20000, 64);
+    check(beside.refusal == Refusal::None, "a second admitted beside it (342 pages each)");
+    check(grown.grow(long_reply.sequence, 1064 + 7936), "growth the pool funds (125 pages more)");
+    grown.verify();
+    check(!grown.grow(long_reply.sequence, 9000 + 2048), "growth past the pool refused");
+    grown.verify();
+    grown.release(beside.sequence);
+    grown.verify();
+    check(grown.grow(long_reply.sequence, 9000 + 2048), "the same growth once room frees");
+    grown.verify();
+    grown.release(long_reply.sequence);
+    grown.verify();
 }
 
 // The owner's workload: several long conversations read one after another in

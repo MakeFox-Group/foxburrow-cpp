@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +51,15 @@ constexpr auto kStall = std::chrono::minutes(5);
 constexpr auto kPeerPoll = std::chrono::seconds(1);
 
 std::string dump(const Json& j) { return j.dump(-1, ' ', false, Json::error_handler_t::replace); }
+
+// The client closed or reset its connection: a peek reads its end (0) or an
+// error other than "nothing yet". (A client that shuts down its sending side
+// after its request reads as gone too.)
+bool peer_gone(tcp::socket& socket) {
+    char peek = 0;
+    const auto got = ::recv(socket.native_handle(), &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+    return got == 0 || (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
 
 std::string random_id(const char* prefix) {
     unsigned char bytes[12];
@@ -659,6 +669,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     // One line when the request starts, one when it ends, every request.
     const auto admitted = Clock::now();
     std::optional<Clock::time_point> first_token;
+    double queued_before_first = 0;   // of the time it waited (queued, parked), what came before its first token
     std::int64_t generated = 0;
     spdlog::info("llm[{}] start: prompt {} tokens, {} image(s) ({} encoded in {:.2f} s), thinking {} (budget {}), "
                  "{} tool(s), format {}, max_tokens {}, temperature {}, {}{}", id, req.prompt.size(), req.images.size(),
@@ -668,9 +679,11 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
     auto log_end = [&](std::string_view outcome, std::int64_t cached, std::int64_t completion) {
         const auto now = Clock::now();
         const double total = std::chrono::duration<double>(now - req.received).count();
-        // (a request that waited its turn: the first token from its admission)
+        // (a request that waited its turn: the first token from its admission;
+        // `queued`: every wait, a park mid-reply's included)
         const double queued = std::chrono::duration<double>(stream->waited()).count();
-        const double ttft = first_token ? std::chrono::duration<double>(*first_token - admitted).count() - queued : -1.0;
+        const double ttft = first_token
+            ? std::chrono::duration<double>(*first_token - admitted).count() - queued_before_first : -1.0;
         // The decode rate: the tokens after the first over the time since it
         // (counting the first too, a one-token reply logged 90,000 tok/s).
         // `completion` counts the tokens the engine sampled (with the stop
@@ -801,8 +814,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             return false;
         }
         if (!event) {
-            char peek = 0;
-            if (::recv(socket.native_handle(), &peek, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+            if (peer_gone(socket)) {
                 stream->cancel();
                 log_end("client left", prompt_cached, generated);
                 return false;
@@ -834,7 +846,10 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
                                   error_body(event->error, "server_error", "engine_failed"));
         }
         if (event->kind == gemma4::GenerationEvent::Kind::Delta) {
-            if (!event->ids.empty() && !first_token) first_token = Clock::now();
+            if (!event->ids.empty() && !first_token) {
+                first_token = Clock::now();
+                queued_before_first = std::chrono::duration<double>(stream->waited()).count();
+            }
             generated += static_cast<std::int64_t>(event->ids.size());
             for (const auto token : event->ids) {
                 if (in_reasoning) ++reasoning_tokens;
@@ -1080,8 +1095,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                             const auto state = job->wait_terminal(std::min(deadline, Clock::now() + std::chrono::milliseconds(250)));
                             if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) break;
                             if (Clock::now() >= deadline) break;
-                            char peek = 0;
-                            if (::recv(socket.native_handle(), &peek, 1, MSG_PEEK | MSG_DONTWAIT) == 0) return false;
+                            if (peer_gone(socket)) return false;
                         }
                         auto encoded = await_local_embed(job, Clock::now());
                         job.reset();   // taken: nothing left to discard

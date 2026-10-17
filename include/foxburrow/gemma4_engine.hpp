@@ -93,8 +93,9 @@ public:
     void cancel() { cancelled_.store(true, std::memory_order_release); }
     bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
     void push(GenerationEvent event);
-    // Queued (Engine::submit_or_wait) until the engine admits it or fails
-    // it; then how long it waited.
+    // Waiting (queued by Engine::submit_or_wait, or parked while the pool
+    // was full) until the engine admits it or fails it; how long it has
+    // waited in all.
     bool waiting() const { return waiting_.load(std::memory_order_acquire); }
     std::chrono::steady_clock::duration waited() const;
     void begin_wait();
@@ -105,7 +106,8 @@ private:
     std::deque<GenerationEvent> events_;
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> waiting_{false};
-    std::chrono::steady_clock::time_point wait_from_{}, wait_to_{};   // (under mu_)
+    std::chrono::steady_clock::time_point wait_from_{};   // (under mu_) the wait under way began
+    std::chrono::steady_clock::duration waited_{};        // (under mu_) the waits ended
     bool wait_ended_ = false;   // (under mu_) not yet seen by next()
 };
 
@@ -133,12 +135,13 @@ public:
     // the next step on.
     Submitted submit(GenerationRequest request);
     // As submit(), but a request the card cannot take now (every slot in use,
-    // or the KV cache full) waits its turn, in arrival order behind the
-    // others waiting, and is admitted as sequences end: its stream says it
-    // is waiting and yields nothing until then. Refused at once only what
-    // can never be taken (Context, Capacity) or lacks its images
-    // (ImageMissing). No bound on the queue (as vLLM's): a client that
-    // leaves cancels its stream and leaves it.
+    // or the KV cache full) waits, and is admitted once room frees, the ones
+    // that fit in arrival order: its stream says it is waiting and yields
+    // nothing until then. Refused at once only what can never be taken
+    // (Context, Capacity) or lacks its images (ImageMissing). No bound on
+    // the queue (as vLLM's): a client that leaves cancels its stream and
+    // leaves it. (submit() goes ahead of any waiting: the bot's requests
+    // either start now or go to another provider.)
     Submitted submit_or_wait(GenerationRequest request);
     // Requests waiting now.
     std::size_t waiting() const { return waiting_count_.load(std::memory_order_acquire); }
@@ -200,32 +203,57 @@ private:
     bool captured_ = false;
     std::thread thread_;
 
-    // Requests waiting for room (submit_or_wait), in arrival order: the
-    // engine thread admits from the front as sequences end. waiting_mu_
-    // also orders submit_or_wait's own admissions behind the queue.
+    // A sequence's KV reservation: its prompt and this much of its reply,
+    // grown by as much again as the reply reaches it (the pool holds what
+    // replies use, not what max_tokens allows: a request without max_tokens
+    // was given the rest of the context and held it all from admission).
+    static constexpr std::int64_t kReplyReserve = 1024;
+
+    // Requests waiting for room (submit_or_wait), and sequences parked when
+    // the pool could not fund a reply's growth (in front of the others,
+    // oldest first; they resume from the prefix cache with their sampling
+    // state). The engine thread admits every one that fits, in that order: a
+    // request that does not fit holds back no smaller one behind it.
     struct Waiting {
-        GenerationRequest request;
+        GenerationRequest request;              // (a parked sequence: empty)
         std::shared_ptr<GenerationStream> stream;
+        std::vector<Digest> hashes;             // its tokens' chain hashes (admission's prefix match)
+        std::unique_ptr<Sequence> parked;
     };
     std::mutex waiting_mu_;
     std::deque<Waiting> waiting_;
+    std::uint64_t enqueued_ = 0;               // (under waiting_mu_) entries ever queued
+    bool closed_ = false;                      // (under waiting_mu_) the engine has ended: nothing waits
+    // (written under mu_ too, so the engine thread's sleep cannot miss it)
     std::atomic<std::size_t> waiting_count_{0};
-    // (the engine thread) Sequences ended so far, and the front as of its
-    // last try (it is not tried every step: admission hashes the prompt).
-    // It is tried again once a sequence has ended since, another request is
-    // in front (told by its stream's address, which a new stream may reuse:
-    // a try kWaitRetry later then), or after kWaitRetry (a sequence's
-    // sliding pages leave as it reads on: room with none ended).
+    std::atomic<std::uint64_t> next_order_{0};
+    // (the engine thread) The queue is looked over again once a sequence has
+    // ended since its last look, something was queued, kWaitRetry passed
+    // (sliding pages leave as sequences read on: room with none ended), or
+    // nothing runs (admission hashes nothing: entries carry their hashes).
     static constexpr auto kWaitRetry = std::chrono::milliseconds(50);
-    std::uint64_t ended_ = 0, front_tried_ended_ = 0;
-    const GenerationStream* front_tried_ = nullptr;
-    std::chrono::steady_clock::time_point front_tried_at_{};
-    // The engine thread: the waiting requests that fit now, from the front,
-    // into running_ (the ones whose clients left dropped first).
+    std::uint64_t ended_ = 0, tried_ended_ = 0, tried_enqueued_ = 0;
+    std::chrono::steady_clock::time_point tried_at_{};
+    // The engine thread: every waiting entry that fits now, in order, into
+    // running_ (the ones whose clients left dropped first).
     void admit_waiting();
-    // The engine's end: every waiting request failed.
+    // The engine thread, before a step's decodes: each decoding sequence's
+    // reservation grown past its next token, oldest first; while the pool
+    // cannot fund one, the newest running sequence that came by
+    // submit_or_wait (else the newest; never one whose chunk is in flight)
+    // is parked, the sequence itself if it is that one.
+    void reserve_decodes();
+    // A parked sequence admitted again: from its cached prefix, reading the
+    // rest as a prompt (the last chunk samples its next token).
+    Submitted readmit(Sequence& s, const std::vector<Digest>& hashes);
+    // The engine's end: every waiting request failed, and none queued after.
     void fail_waiting(const std::string& why);
     static void fail_waiter(const Waiting& w, const std::string& why);
+    // Each image's embedding row (-1: sent by reference); throws when the
+    // rows sent do not match the images sent with data.
+    static std::vector<std::int64_t> image_rows(const GenerationRequest& request);
+    // A stream whose one event says the request failed (the engine ended).
+    static std::shared_ptr<GenerationStream> failed_stream(std::int64_t prompt_tokens, const std::string& why);
 
     // One sequence's share of a step: tokens [from, to), sampled after if `sample`.
     struct Part { Sequence* s; std::int64_t from, to; bool sample; };
@@ -262,9 +290,11 @@ private:
 
     // Admission and the sequence built for an admitted request (out stays
     // empty on a refusal, the request untouched); submit() and submit_all()
-    // hand it to the loop. `stream`: the waiting request's own (else a new one).
-    Submitted admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out,
-                            std::shared_ptr<GenerationStream> stream = nullptr);
+    // hand it to the loop. `may_wait`: it came by submit_or_wait. `stream`:
+    // the waiting request's own (else a new one); `hashes`: its prompt's.
+    Submitted admit_request(GenerationRequest& request, std::unique_ptr<Sequence>& out, bool may_wait,
+                            std::shared_ptr<GenerationStream> stream = nullptr,
+                            const std::vector<Digest>* hashes = nullptr);
     void loop();
     bool step();
     // A chunk of prompt reads launched on the prompt lane; its end handled

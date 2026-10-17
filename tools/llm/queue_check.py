@@ -88,11 +88,12 @@ res = batch(n, lambda i: body(f"Request {i}: count from 1 to 20.", max_tokens=64
 check(all(s == 200 for s, _ in res), f"{n} requests on {slots} slots all answered (statuses {sorted(set(s for s, _ in res))})")
 check(peak[0] > 0, f"some waited their turn (most waiting at once: {peak[0]})")
 
-# Without max_tokens each holds the rest of the context: more than the KV holds at once.
+# Without max_tokens a request may grow to the rest of the context, but holds only what its reply uses: twelve
+# short ones run at once (holding the rest of the context each, five did on the 3090 Ti).
 peak = [0]
 res = batch(12, lambda i: body(f"Request {i}: say hello in one word."), peak)
 check(all(s == 200 for s, _ in res), f"12 requests without max_tokens all answered (statuses {sorted(set(s for s, _ in res))})")
-check(peak[0] > 0, f"some waited for KV room (most waiting at once: {peak[0]})")
+check(peak[0] == 0, f"all 12 ran at once (most waiting at once: {peak[0]})")
 
 # While the card is full: queue false is refused at once; a client that leaves while waiting leaves the queue.
 # The fillers cannot end for minutes (their grammar wants 5,000 numbers: none ends inside the windows below)
@@ -108,7 +109,7 @@ def open_raw(b):
 
 
 fillers = [open_raw(body(f"Filler {i}: list the numbers from 1 to 5000 as a JSON array.", stream=True, endless=True))
-           for i in range(12)]
+           for i in range(slots + 4)]
 deadline = time.time() + 60
 while load()[2] == 0 and time.time() < deadline:
     time.sleep(0.2)
@@ -146,6 +147,36 @@ deadline = time.time() + 60
 while load()[:3:2] != (0, 0) and time.time() < deadline:
     time.sleep(0.5)
 check(load()[:3:2] == (0, 0), "the fillers' leaving ended them: nothing running or waiting")
+
+# Replies that grow past the pool: each reserves its prompt and a part of its reply, grown as it goes; when the
+# pool cannot fund an older one's growth the newest is parked and resumes from the prefix cache. Held by their
+# grammar to max_tokens, together they need more pages than the pool has (on the 3090 Ti: 24 x 404 against
+# about 7,860): all finish whole.
+peak = [0]
+n, length = 24, 5000
+res = batch(n, lambda i: body(f"Long {i}: list the numbers from 1 to 5000 as a JSON array.", max_tokens=length,
+                              endless=True), peak)
+done = [json.loads(p) for s, p in res if s == 200]
+whole = [d for d in done if d["usage"]["completion_tokens"] == length and d["choices"][0]["finish_reason"] == "length"]
+check(len(whole) == n, f"{n} replies of {length} tokens past the pool all finished whole ({len(whole)} of {n})")
+
+
+def counts_on(text):
+    """The reply is the start of [1, 2, 3, ...]: no number lost or repeated where a parked reply resumed.
+    Where one breaks, its text there is printed."""
+    items = [x.strip() for x in text.strip().lstrip("[").split(",")][:-1]   # (the last may be cut off)
+    for k, x in enumerate(items):
+        if x != str(k + 1):
+            at = text.find(", " + x + ",") if k else 0
+            print(f"     breaks at item {k} ({x!r} for {k + 1}): {text[max(0, at - 60):at + 60]!r}", flush=True)
+            return False
+    return len(items) > 100
+
+
+counted = [d for d in whole if counts_on(d["choices"][0]["message"]["content"])]
+check(len(counted) == len(whole), f"every one counts on without a gap or repeat ({len(counted)} of {len(whole)})")
+check(peak[0] > 0, f"some waited or were parked meanwhile (most waiting at once: {peak[0]})")
+check(load()[:3:2] == (0, 0), "nothing running or waiting after them")
 
 print("\nall ok" if failures == 0 else f"\n{failures} FAILED")
 sys.exit(1 if failures else 0)

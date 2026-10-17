@@ -113,15 +113,24 @@ public:
         std::int64_t cached_tokens = 0; // prefix already in the cache; reading starts here
         std::vector<std::size_t> missing_images;   // ImageMissing: indices of the images not covered
     };
-    // `tokens` is the whole prompt; `max_new` the generation limit. Images
-    // listed in `by_reference` were sent without data and must be cached.
+    // `tokens` is the whole prompt; `max_new` the generation limit, of which
+    // `first_new` is reserved now (-1: all of it; grow() reserves the rest
+    // as the reply grows). Images listed in `by_reference` were sent without
+    // data and must be cached. `hashes`: the prompt's chain_hashes, when the
+    // caller has them.
     Admission admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
-                    std::span<const std::size_t> by_reference, std::int64_t max_new);
+                    std::span<const std::size_t> by_reference, std::int64_t max_new, std::int64_t first_new = -1,
+                    const std::vector<Digest>* hashes = nullptr);
     // What admit() would refuse now whatever the other sequences hold
     // (Context, Capacity, ImageMissing), reserving nothing: None means only
-    // Slots or Pages could keep it out, until a sequence ends.
+    // Slots or Pages could keep it out, until room frees.
     Admission check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
-                    std::span<const std::size_t> by_reference, std::int64_t max_new);
+                    std::span<const std::size_t> by_reference, std::int64_t max_new,
+                    const std::vector<Digest>* hashes = nullptr);
+    // The sequence's pages reserved through `total_tokens` (at most its
+    // prompt and max_new): false, nothing changed, when the pool cannot
+    // fund them beside what the others hold.
+    bool grow(int sequence, std::int64_t total_tokens);
 
     // Before a step reads tokens [from, to) of `sequence`: drop the sliding
     // pages no query at or after `from` can see, then hold pages up to `to`.
@@ -167,7 +176,7 @@ private:
         std::int64_t limit = 0;        // pages it may be charged for at once
         std::int64_t charged = 0;
         std::int64_t prompt_tokens = 0;
-        std::int64_t total_tokens = 0; // prompt + max_new
+        std::int64_t total_tokens = 0; // the tokens its limit funds: the prompt and the reply reserved so far
         std::int64_t held_until = 0;   // positions [0, held_until) have pages
         std::array<std::vector<std::int32_t>, kGroups> pages;
         std::vector<Digest> hashes;    // chain hashes of its full blocks so far
@@ -195,7 +204,8 @@ private:
     // admit() and check(): `reserve` false stops before anything is reserved
     // (and before the slot and room checks, which depend on the others).
     Admission admit_or_check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
-                             std::span<const std::size_t> by_reference, std::int64_t max_new, bool reserve);
+                             std::span<const std::size_t> by_reference, std::int64_t max_new, std::int64_t first_new,
+                             const std::vector<Digest>* hashes, bool reserve);
     std::int32_t take_page(int sequence, int group, std::int64_t position);
     void hold(std::int32_t page);
     // `warm`: the page is at a reuse point (it stays warm once marked).

@@ -207,27 +207,65 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
 }
 
 KvManager::Admission KvManager::admit(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
-                                      std::span<const std::size_t> by_reference, std::int64_t max_new) {
-    return admit_or_check(tokens, images, by_reference, max_new, true);
+                                      std::span<const std::size_t> by_reference, std::int64_t max_new,
+                                      std::int64_t first_new, const std::vector<Digest>* hashes) {
+    return admit_or_check(tokens, images, by_reference, max_new, first_new, hashes, true);
 }
 
 KvManager::Admission KvManager::check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
-                                      std::span<const std::size_t> by_reference, std::int64_t max_new) {
-    return admit_or_check(tokens, images, by_reference, max_new, false);
+                                      std::span<const std::size_t> by_reference, std::int64_t max_new,
+                                      const std::vector<Digest>* hashes) {
+    return admit_or_check(tokens, images, by_reference, max_new, -1, hashes, false);
+}
+
+bool KvManager::grow(int sequence, std::int64_t total_tokens) {
+    std::lock_guard lock(mu_);
+    auto& s = sequences_.at(static_cast<std::size_t>(sequence));
+    if (!s.live || total_tokens > limits_.context) broken("bad growth");
+    if (total_tokens <= s.total_tokens) return true;
+    const std::int64_t more = ceil_div(total_tokens, kGlobalPageTokens) - ceil_div(s.total_tokens, kGlobalPageTokens)
+                            + sliding_limit(total_tokens) - sliding_limit(s.total_tokens);
+    // The larger limit's share of the totals, funded as admission funds one.
+    const auto outstanding = outstanding_ + std::max<std::int64_t>(0, s.limit + more - s.charged)
+                           - std::max<std::int64_t>(0, s.limit - s.charged);
+    const auto overflow = overflow_ + std::max<std::int64_t>(0, s.charged - s.limit - more)
+                        - std::max<std::int64_t>(0, s.charged - s.limit);
+    if (funded_room() < outstanding + (reserve_ - overflow)) return false;
+    s.limit += more;
+    s.total_tokens = total_tokens;
+    outstanding_ = outstanding;
+    overflow_ = overflow;
+    return true;
 }
 
 KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tokens, std::span<const ImageSpan> images,
                                                std::span<const std::size_t> by_reference, std::int64_t max_new,
+                                               std::int64_t first_new, const std::vector<Digest>* given,
                                                bool reserve) {
     Admission result;
     const auto n = static_cast<std::int64_t>(tokens.size());
-    const std::int64_t total = n + std::max<std::int64_t>(0, max_new);
+    const std::int64_t total = n + std::max<std::int64_t>(0, max_new);   // the most it may grow to
     if (n == 0 || total > limits_.context) {
         result.refusal = Refusal::Context;
         return result;
     }
+    // Grown to its whole length in an empty pool with nothing cached, more
+    // pages than the pool has: never admitted. (Judged cold: a cached prefix
+    // pins its window's pages beside the sliding budget, and could make a
+    // request that fits look as if it never would.)
+    if (ceil_div(total, kGlobalPageTokens) + sliding_limit(total) > limits_.pages - reserve_) {
+        result.refusal = Refusal::Capacity;
+        return result;
+    }
+    // (only the images' coverage is left for a check, and it needs the hashes)
+    if (!reserve && by_reference.empty()) return result;
+    // The tokens reserved now: the prompt, and the reply's first part.
+    const std::int64_t reserved = first_new < 0 ? total : n + std::min(std::max<std::int64_t>(0, max_new), first_new);
     // Hashing is the expensive part and needs no lock.
-    const auto hashes = chain_hashes(tokens, images);
+    std::vector<Digest> computed;
+    if (!given) computed = chain_hashes(tokens, images);
+    const auto& hashes = given ? *given : computed;
+    if (hashes.size() != static_cast<std::size_t>(n / kHashBlock)) broken("prompt hashes of another length");
 
     std::lock_guard lock(mu_);
     int slot = -1;
@@ -294,13 +332,7 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
         for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i)
             note(cache_[static_cast<std::size_t>(g)].at(hashes[static_cast<std::size_t>(i)]));
 
-    const std::int64_t limit = ceil_div(total, kGlobalPageTokens) - global_matched + sliding_limit(total);
-    // With nothing else in the pool, every page is room and the prefix's
-    // pages are among them: more than that is never admitted.
-    if (limit + static_cast<std::int64_t>(pinned.size()) > limits_.pages - reserve_) {
-        result.refusal = Refusal::Capacity;
-        return result;
-    }
+    const std::int64_t limit = ceil_div(reserved, kGlobalPageTokens) - global_matched + sliding_limit(reserved);
     if (!reserve) return result;
     if (funded_room() - pinned_evictable < outstanding_ + (reserve_ - overflow_) + limit) {
         result.refusal = Refusal::Pages;
@@ -313,7 +345,7 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     s.epoch = ++epochs_;
     s.limit = limit;
     s.prompt_tokens = n;
-    s.total_tokens = total;
+    s.total_tokens = reserved;
     s.held_until = L;
     s.hashes.assign(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(L / kHashBlock));
     s.images.assign(images.begin(), images.end());

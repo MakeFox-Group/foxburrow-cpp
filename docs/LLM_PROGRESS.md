@@ -634,7 +634,8 @@ thinking (reasoning_content plus the answer). Single stream: first token
 - Audit of that commit: the small index and temperature tensors went to the
   card by blocking copies (each waited for the step: "one wait" held only for
   an all-greedy, unmasked batch); now non-blocking from pageable memory
-  (staged, never waited on), the grammar masks' upload too. The two draw
+  (staged by the driver as the call returns; CUDA allows a driver to wait
+  there, a blocking copy always waits), the grammar masks' upload too. The two draw
   paths scaled by the temperature differently (a tensor divide against
   PyTorch's scalar divide, which multiplies by the reciprocal): both now
   multiply by the same float reciprocal. A row its grammar leaves no token is
@@ -648,6 +649,13 @@ thinking (reasoning_content plus the answer). Single stream: first token
   shuffle (a 2-byte load a weight word asked for each scale sector two or
   three times). Bit for bit the four-launch reference. With the audit fixes:
   4 x 30K **10.77 → 10.22 ms a step, 97.8 tok/s each** (391 in total).
+- Audit of that commit: no defect in the kernels. `submit_all` leaked the
+  slots of requests admitted before one that threw, and anything throwing
+  after admission (the grammar matcher, the generator's seed) leaked its own:
+  admission's tail now gives the slot back on any throw, `submit_all` the
+  earlier ones'. The batch check now compares only runs that found the same
+  cached prefixes (it says so otherwise); the expert scales' alignment is
+  checked, and a static assertion ties the scale registers to K = 4096.
 
 ## Client text that spells special tokens (2026-10-16)
 

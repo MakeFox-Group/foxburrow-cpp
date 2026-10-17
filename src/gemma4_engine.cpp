@@ -167,37 +167,40 @@ Engine::Submitted Engine::admit_request(GenerationRequest& request, std::unique_
     result.refusal = admission.refusal;
     result.missing_images = std::move(admission.missing_images);
     if (result.refusal != Refusal::None) return result;
-    // Admission promises the cache covers every image sent by reference, so
-    // the engine never reads one; held here, where breaking it fails this
-    // request alone rather than a step of every sequence.
-    for (const auto k : request.images_by_reference) {
-        if (request.images[k].start + request.images[k].length > admission.cached_tokens) {
-            kv_.release(admission.sequence);
-            throw std::logic_error("gemma4 engine: an image by reference is not covered by the cache");
-        }
-    }
+    // Anything that throws from here on gives the slot and its pages back.
+    try {
+        // Admission promises the cache covers every image sent by reference,
+        // so the engine never reads one; held here, where breaking it fails
+        // this request alone rather than a step of every sequence.
+        for (const auto k : request.images_by_reference)
+            if (request.images[k].start + request.images[k].length > admission.cached_tokens)
+                throw std::logic_error("gemma4 engine: an image by reference is not covered by the cache");
 
-    auto s = std::make_unique<Sequence>(tok_);
-    s->slot = admission.sequence;
-    s->stream = std::make_shared<GenerationStream>();
-    s->prompt_len = static_cast<std::int64_t>(request.prompt.size());
-    s->tokens = std::move(request.prompt);
-    s->cached = admission.cached_tokens;
-    s->computed = admission.cached_tokens;
-    s->images = std::move(request.images);
-    s->image_row = std::move(image_row);
-    s->image_embeddings = std::move(request.image_embeddings);
-    s->sampling = std::move(request.sampling);
-    s->sampling.max_tokens = max_new;
-    s->rng.seed(s->sampling.seed ? *s->sampling.seed : std::random_device{}());
-    if (request.constraint) {
-        const auto& c = *request.constraint;
-        s->matcher.emplace(c.grammar, std::vector<int>(c.stop_tokens.begin(), c.stop_tokens.end()));
-        s->mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
-        s->grammar = c.thought_first ? Sequence::Grammar::MayThink : Sequence::Grammar::On;
+        auto s = std::make_unique<Sequence>(tok_);
+        s->slot = admission.sequence;
+        s->stream = std::make_shared<GenerationStream>();
+        s->prompt_len = static_cast<std::int64_t>(request.prompt.size());
+        s->tokens = std::move(request.prompt);
+        s->cached = admission.cached_tokens;
+        s->computed = admission.cached_tokens;
+        s->images = std::move(request.images);
+        s->image_row = std::move(image_row);
+        s->image_embeddings = std::move(request.image_embeddings);
+        s->sampling = std::move(request.sampling);
+        s->sampling.max_tokens = max_new;
+        s->rng.seed(s->sampling.seed ? *s->sampling.seed : std::random_device{}());
+        if (request.constraint) {
+            const auto& c = *request.constraint;
+            s->matcher.emplace(c.grammar, std::vector<int>(c.stop_tokens.begin(), c.stop_tokens.end()));
+            s->mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
+            s->grammar = c.thought_first ? Sequence::Grammar::MayThink : Sequence::Grammar::On;
+        }
+        result.stream = s->stream;
+        out = std::move(s);
+    } catch (...) {
+        kv_.release(admission.sequence);
+        throw;
     }
-    result.stream = s->stream;
-    out = std::move(s);
     return result;
 }
 
@@ -217,10 +220,17 @@ Engine::Submitted Engine::submit(GenerationRequest request) {
 std::vector<Engine::Submitted> Engine::submit_all(std::vector<GenerationRequest> requests) {
     std::vector<Submitted> results;
     std::vector<std::unique_ptr<Sequence>> admitted;
-    for (auto& r : requests) {
-        std::unique_ptr<Sequence> s;
-        results.push_back(admit_request(r, s));
-        if (s) admitted.push_back(std::move(s));
+    try {
+        for (auto& r : requests) {
+            std::unique_ptr<Sequence> s;
+            results.push_back(admit_request(r, s));
+            if (s) admitted.push_back(std::move(s));
+        }
+    } catch (...) {
+        // A bad request fails the call: the ones admitted before it give back
+        // their slots and pages.
+        for (const auto& s : admitted) kv_.release(s->slot);
+        throw;
     }
     {
         std::lock_guard lock(mu_);
@@ -366,7 +376,7 @@ bool Engine::step() {
         auto host = torch::empty({static_cast<std::int64_t>(masked.size()), words}, torch::kInt32);
         for (std::size_t i = 0; i < masked.size(); ++i)
             std::copy(masked[i]->mask.begin(), masked[i]->mask.end(), host[static_cast<std::int64_t>(i)].data_ptr<std::int32_t>());
-        // (from pageable memory a non-blocking copy is staged, never waited on)
+        // (non-blocking from pageable memory: staged as it returns, see draw_all)
         allowed = host.to(w_.final_norm.device(), true).unsqueeze(2).bitwise_right_shift(bit_shifts_).bitwise_and(1)
                       .flatten(1).narrow(1, 0, kVocabSize).to(torch::kBool);
     }
@@ -785,9 +795,10 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
     }
     if (greedy.empty() && sampled.empty()) return host;
     const auto device = rows.front().row.device();
-    // Small host vectors to the card: from pageable memory a non-blocking copy
-    // is staged and never waits on the card (a blocking one waited for the
-    // whole step to finish).
+    // Small host vectors to the card: a non-blocking copy from pageable memory
+    // is staged by the driver as it returns, so the vectors may go at once
+    // (CUDA allows a driver to wait for the stream there; a blocking copy
+    // always waits, for the whole step).
     auto upload = [&](auto& v, torch::ScalarType type) {
         return torch::from_blob(v.data(), {static_cast<std::int64_t>(v.size())}, type).to(device, true);
     };

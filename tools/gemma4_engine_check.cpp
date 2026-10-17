@@ -478,7 +478,9 @@ int main(int argc, char** argv) {
             r.sampling.logprobs = logprobs;
             requests.push_back(std::move(r));
         }
+        // (each request's tokens, then its cached prompt tokens: the schedule)
         std::vector<std::vector<std::int32_t>> got(cases.size());
+        std::vector<std::int64_t> cached(cases.size(), -1);
         const auto submitted = engine.submit_all(std::move(requests));
         for (std::size_t n = 0; n < submitted.size(); ++n) {
             if (submitted[n].refusal != Refusal::None) {
@@ -492,15 +494,24 @@ int main(int argc, char** argv) {
                     break;
                 }
                 got[n].insert(got[n].end(), event->ids.begin(), event->ids.end());
-                if (event->kind == GenerationEvent::Kind::Finished) break;
+                if (event->kind == GenerationEvent::Kind::Finished) {
+                    cached[n] = event->cached_tokens;
+                    break;
+                }
             }
         }
-        return got;
+        return std::make_pair(got, cached);
     };
-    const auto batch_with = run_batch(true), batch_without = run_batch(false);
+    const auto [batch_with, cached_with] = run_batch(true);
+    const auto [batch_without, cached_without] = run_batch(false);
+    // Both runs must have read the same prompts from the cache, or their
+    // steps (and logits) differ for a reason that is not the draw.
+    const bool same_schedule = cached_with == cached_without;
     for (std::size_t n = 0; n < cases.size(); ++n)
-        draws_ok = draws_ok && ran(batch_with[n]) && batch_with[n] == batch_without[n];
+        draws_ok = draws_ok && same_schedule && ran(batch_with[n]) && batch_with[n] == batch_without[n];
     std::cout << "batched draw vs per-row draw, greedy and seeded, alone and " << cases.size()
-              << " at once: " << (draws_ok ? "the same tokens" : "DIFFER") << "\n";
+              << " at once: " << (draws_ok ? "the same tokens" : same_schedule ? "DIFFER" : "NOT COMPARED: the two batch "
+                                                                                 "runs found different cached prefixes")
+              << "\n";
     return all_ok && draws_ok ? 0 : 1;
 }

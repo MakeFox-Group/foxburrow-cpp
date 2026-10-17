@@ -10,6 +10,7 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -275,6 +276,9 @@ constexpr int kExpertMaxTopK = 8;
 // (never across a multiple of 32: the register is the same for the whole
 // warp), its high half when lane & 4. The same scale values: bit for bit.
 constexpr int kScaleRegs = 2;   // scale words a lane holds: K <= 32 * 64 * 2
+// The largest word index a lane reaches at K = 4096 (the experts' cap) still
+// selects a register it holds.
+static_assert((4 * ((4096 / 8 + 31) / 32 - 1)) >> 5 < kScaleRegs, "scale registers must cover K = 4096");
 __device__ __forceinline__ float scale_of_word(const std::uint32_t (&sc)[kScaleRegs], int k, int lane) {
     const int m = 4 * k + (lane >> 3);
     std::uint32_t src = sc[0];
@@ -896,6 +900,9 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
     // most kScaleRegs a lane.
     require(H % 64 == 0 && I % 64 == 0 && H / 64 <= 32 * kScaleRegs && I / 64 <= 32 * kScaleRegs,
             "expert widths must be multiples of 64 (scale words), at most 4096");
+    require(reinterpret_cast<std::uintptr_t>(gate_up_scales.data_ptr()) % 4 == 0
+                && reinterpret_cast<std::uintptr_t>(down_scales.data_ptr()) % 4 == 0,
+            "expert scales must start 4-byte aligned (they are read as 32-bit words)");
     const auto pairs = M * top_k;
     auto out = torch::empty({M, H}, x.options());
     if (M == 0) return out;

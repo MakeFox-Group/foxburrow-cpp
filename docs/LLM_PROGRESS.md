@@ -1013,6 +1013,15 @@ sessions that only need an 8k context ... run them all in parallel". So:
   pages returns at once; the first token's time subtracts only the waits
   ended before it. `EngineConfig::reply_reserve` (1,024) replaces the
   constant, for the engine check.
+- Fixed from that commit's audit (72cb00b6): reading whole is never tried
+  for a request with images by reference (it would claim the image left
+  the cache); a parked reply refused room is read whole whenever that fits,
+  not only with nothing else live (traffic keeping the card busy, the bot's
+  included, could keep it and everything behind it out); a request coming
+  while a park is under way (its pages already room, the reply not yet
+  queued) joins the queue behind it; a Delta carries when the engine made
+  it and the waits before it, so the first token's time and the rate leave
+  every wait out exactly; room in `running_` is reserved before admitting.
 - **Engine check, parking**: two greedy replies to the last case's prompt
   (reserve 64 tokens a time), with room and in a pool where both start but
   cannot grow: the newer parks 66 tokens in (one park; none with room) and

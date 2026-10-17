@@ -969,7 +969,11 @@ context ... run them all in parallel").
   vLLM takes nothing new while a preempted request waits). The bot's
   `queue: false` requests still start whenever they fit.
 - Each look at the queue comes after the running replies' growth is funded,
-  so a request admitted is not parked before it runs.
+  so a request admitted is not parked in the pass that admits it (a later
+  pass's growth may park it, the newest, before its prompt is read).
+- A parked reply refused for want of room is read whole instead when that
+  fits (no cached window pinned beside its budget; a whole re-read, as
+  vLLM's recompute), so traffic that keeps the card busy cannot keep it out.
 - No bound on the queue and no wait limit (as vLLM's defaults); a client that
   leaves leaves the queue. Refused at once still: what can never fit
   (context; more KV than the card's whole pool, empty and cold) and images

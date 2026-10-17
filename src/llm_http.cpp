@@ -848,10 +848,10 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         }
         if (event->kind == gemma4::GenerationEvent::Kind::Delta) {
             if (!event->ids.empty() && !first_token) {
-                first_token = Clock::now();
-                // (the waits ended by now: one under way began after the
-                // engine made this token)
-                queued_before_first = std::chrono::duration<double>(stream->waits_ended()).count();
+                // (when the engine made it, and the waits before: a park that
+                // began since is the reply's, not its first token's)
+                first_token = event->made;
+                queued_before_first = event->waited;
             }
             generated += static_cast<std::int64_t>(event->ids.size());
             for (const auto token : event->ids) {

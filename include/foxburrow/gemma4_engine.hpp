@@ -76,6 +76,11 @@ struct GenerationEvent {
     std::vector<TokenLogprob> logprobs;
     std::string finish_reason;         // Finished: "stop", "length", "tool_calls"
     std::string error;                 // Failed
+    // Delta: when the engine made it, and how long the request had waited
+    // (queued, parked) by then: its first token's time and the reply's rate
+    // leave the waits out exactly, wherever the consumer reads it.
+    std::chrono::steady_clock::time_point made{};
+    double waited = 0;
     // Delta, Finished and Failed: the prompt, its cached part, the tokens
     // sampled so far (a stop token included). A reply the API layer ends at
     // a stop string reports the Delta's.
@@ -98,8 +103,6 @@ public:
     // waited in all.
     bool waiting() const { return waiting_.load(std::memory_order_acquire); }
     std::chrono::steady_clock::duration waited() const;
-    // Of that, the waits that have ended (the one under way, if any, not).
-    std::chrono::steady_clock::duration waits_ended() const;
     void begin_wait();
     void end_wait();
 private:
@@ -230,6 +233,10 @@ private:
     std::deque<Waiting> waiting_;
     std::uint64_t enqueued_ = 0;               // (under waiting_mu_) entries ever queued
     bool closed_ = false;                      // (under waiting_mu_) the engine has ended: nothing waits
+    // (under waiting_mu_) A park under way: its replies' pages are room
+    // before they are in the queue, and a request that comes meanwhile
+    // joins the queue behind them rather than taking that room.
+    bool parking_ = false;
     // (written under mu_ too, so the engine thread's sleep cannot miss it)
     std::atomic<std::size_t> waiting_count_{0};
     std::atomic<std::uint64_t> next_order_{0};

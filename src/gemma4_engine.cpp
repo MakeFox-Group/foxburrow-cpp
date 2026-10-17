@@ -60,11 +60,6 @@ void GenerationStream::end_wait() {
     cv_.notify_one();
 }
 
-std::chrono::steady_clock::duration GenerationStream::waits_ended() const {
-    std::lock_guard lock(mu_);
-    return waited_;
-}
-
 std::chrono::steady_clock::duration GenerationStream::waited() const {
     std::lock_guard lock(mu_);
     return waited_ + (waiting_.load(std::memory_order_acquire) ? std::chrono::steady_clock::now() - wait_from_
@@ -317,7 +312,7 @@ Engine::Submitted Engine::submit_or_wait(GenerationRequest request) {
         result.stream = failed_stream(static_cast<std::int64_t>(request.prompt.size()), "the LLM engine stopped");
         return result;
     }
-    if (waiting_.empty()) {
+    if (waiting_.empty() && !parking_) {
         // Nobody waiting: in now if it fits.
         std::unique_ptr<Sequence> s;
         auto result = admit_request(request, s, true, nullptr, &hashes);
@@ -418,6 +413,7 @@ void Engine::admit_waiting() {
     tried_ended_ = ended_;
     tried_enqueued_ = enqueued_;
     tried_at_ = now;
+    running_.reserve(running_.size() + waiting_.size());   // (so an admission's push cannot throw)
     for (auto it = waiting_.begin(); it != waiting_.end();) {
         std::unique_ptr<Sequence> s;
         Submitted result;
@@ -425,12 +421,20 @@ void Engine::admit_waiting() {
             return it->parked ? readmit(*it->parked, it->hashes, cached)
                               : admit_request(it->request, s, true, it->stream, &it->hashes, cached);
         };
+        // (read whole, an image sent by reference has nothing to come from)
+        const bool by_reference = it->parked
+            ? std::any_of(it->parked->image_row.begin(), it->parked->image_row.end(), [](std::int64_t r) { return r < 0; })
+            : !it->request.images_by_reference.empty();
         try {
             result = admit(true);
-            // Refused with nothing else in the pool: its cached prefix pins
-            // its window's pages beside the budget; read whole, those pages
-            // are room (Capacity, judged cold, said it fits).
-            if (result.refusal == Refusal::Pages && kv_.stats().live == 0) result = admit(false);
+            // A cached prefix pins its window's pages beside the sliding
+            // budget; read whole, those pages are room. A parked reply takes
+            // that (a whole re-read, as vLLM's recompute) whenever it would
+            // otherwise wait, so traffic that keeps the card busy cannot keep
+            // it out; a request, when nothing else is live (Capacity, judged
+            // cold, said it fits).
+            if (result.refusal == Refusal::Pages && !by_reference && (it->parked || kv_.stats().live == 0))
+                result = admit(false);
         } catch (const std::exception& e) {
             fail_waiter(*it, e.what());
             it = waiting_.erase(it);
@@ -489,6 +493,12 @@ void Engine::reserve_decodes() {
                 if (!victim || (c->may_wait != victim->may_wait ? c->may_wait : c->order > victim->order)) victim = c;
             }
             if (!victim) victim = s;
+            if (parked.empty()) {
+                // (a request coming before its reply is in the queue joins
+                // the queue, behind it, rather than taking its room)
+                std::lock_guard queue(waiting_mu_);
+                parking_ = true;
+            }
             // (its pages are room now: the card is done with them, the step
             // before synced by its draw, no chunk of its in flight)
             kv_.release(victim->slot);
@@ -533,6 +543,7 @@ void Engine::reserve_decodes() {
         waiting_.insert(at, std::move(w));
         ++enqueued_;
     }
+    parking_ = false;
     std::lock_guard lock(mu_);
     waiting_count_.store(waiting_.size(), std::memory_order_release);
 }
@@ -761,8 +772,9 @@ bool Engine::step() {
 
     // The decodes' reservations past their next token (parking the newest
     // while the pool cannot fund them), then the waiting requests and parked
-    // replies the room left takes: growth first, so one admitted now is not
-    // parked before it ran.
+    // replies the room left takes: growth first, so one admitted is not
+    // parked in the pass that admits it (a later pass's growth may park it,
+    // the newest, before its prompt is read).
     reserve_decodes();
     admit_waiting();
 
@@ -1479,6 +1491,8 @@ bool Engine::emit(const Pending& row, const torch::Tensor& allowed) {
     delta.prompt_tokens = s.prompt_len;
     delta.cached_tokens = s.cached;
     delta.completion_tokens = s.generated;
+    delta.made = std::chrono::steady_clock::now();
+    delta.waited = std::chrono::duration<double>(s.stream->waited()).count();
     auto finish = [&](std::string reason) {
         delta.text += s.held + s.decoder.finish();
         s.held.clear();

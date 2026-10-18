@@ -117,6 +117,9 @@ ap.add_argument("--key-file", help="that server's key (the INI's [llm] api_key o
 ap.add_argument("--no-thinking", action="store_true",
                 help="thinking off, each reply asked for prod's whole output (a server with no thinking budget)")
 args = ap.parse_args()
+if args.api == "openai" and not args.no_thinking:
+    # (vLLM ignores foxburrow's reasoning budget: the two would do different work)
+    ap.error("--api openai needs --no-thinking (and the server it is compared with run the same way)")
 
 cfg = configparser.ConfigParser(strict=False, interpolation=None)
 cfg.read(args.ini)
@@ -161,9 +164,10 @@ def load():
     req = urllib.request.Request(args.base + "/metrics", headers={"Authorization": "Bearer " + KEY})
     with urllib.request.urlopen(req, timeout=10) as r:
         text = r.read().decode("utf-8", "replace")
-    found = {name: int(float(v)) for name, v in re.findall(r"^vllm:num_requests_(running|waiting)\{[^}]*\} ([0-9.e+]+)$",
-                                                           text, re.M)}
-    return found["running"], found["waiting"]
+    found = {"running": 0.0, "waiting": 0.0}   # (summed: one line an engine, data-parallel)
+    for name, v in re.findall(r"^vllm:num_requests_(running|waiting)\{[^}]*\} (\S+)$", text, re.M):
+        found[name] += float(v)
+    return int(found["running"]), int(found["waiting"])
 
 
 # ---- the text: paragraphs of the novels, each user reading from its own place

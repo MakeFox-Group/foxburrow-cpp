@@ -1670,9 +1670,10 @@ provider. The parts below are what is new.
   (64 connections, a backstop). A card's refusal (503 blocks, slots,
   context, capacity) does not mark the provider errored. A response is
   logged with the burrow and card ("LLM burrow:"): admitted, with the
-  prompt's and the cached tokens, or refused or failed, with its status;
-  a timeout or a transport failure names them in its error and its timing
-  line.
+  prompt's and the cached tokens, the estimate and the completion; or an
+  error status, with the estimate and the error body. A timeout, a
+  transport failure, an error inside a 200 or a body that does not parse
+  names the burrow and card in its error (and its timing line).
 
 ### 6B.2 Static-first prompt (owner, 2026-10-16: yes)
 

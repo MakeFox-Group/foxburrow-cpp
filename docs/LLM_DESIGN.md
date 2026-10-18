@@ -1655,6 +1655,21 @@ provider. The parts below are what is new.
   - Today it is one unlimited client per provider (`Providers.cs:589-607`).
 - **Timeouts stay as they are:** 60 s to the first chunk, 180 s idle, 5 min cap
   (`Providers.cs:160-168`).
+- **Built (bot d04dacc1..4dcc81ec, 2026-10-18; test DB has `kind`):**
+  `Provider.Kind` (read as text: a database without the column, as prod's
+  until its schema change, leaves every provider `OPENAI`);
+  `FoxBurrowWorker.LlmCards` from every welcome and status_update;
+  `BurrowRouter` (`LLM/BurrowLlm.cs`): the cards serving the model and
+  ready, judged on the estimate (tiktoken × 1.25 until the corpus measures
+  the ratio, + 1,122 an image), max_tokens within the context, a free slot
+  (the card's, and the bot's own in flight per card, taken by
+  compare-and-swap), the prompt and the reply's first 1,024 tokens within
+  its free pages; past 85% of a limit the burrow's `/tokenize` counts it,
+  once a request; the card that served the user last first, then the most
+  free pages; none able, a 503 `LLMException`. One pooled client per burrow
+  (64 connections, a backstop). A card's refusal (503 blocks, slots,
+  context, capacity) does not mark the provider errored. One log line a
+  request names the burrow, the card, the outcome and the cached tokens.
 
 ### 6B.2 Static-first prompt (owner, 2026-10-16: yes)
 
@@ -2103,6 +2118,18 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
   - JSON validity of `response_format` outputs.
 - **Comparisons:** the same driver runs against today's vLLM stack, so every
   number in §3 is re-measured under identical load, never quoted.
+- **Built (2026-10-18), before the corpus: `tools/llm/workload_driver.py`**
+  replays a window of prod's `llm_stats` (each completion's time, user,
+  round, prompt and reply size; ids renumbered, the file on the
+  development hosts) with public-domain text of those sizes, each user one
+  growing conversation in the bot's message order, so turns meet their
+  cached prefix or the RAM tier as the bot's do; the bot's body (its tools,
+  temperature 0.7, max_tokens 2,500, `queue: false`), thinking budgeted to
+  prod's reasoning; tool chains as calls and results; prod's shrinks and
+  the bot's condense past the cap; `--speed` compresses the window,
+  `--size` starts every conversation long, `--prewarm` reads what the card
+  would hold. `tools/llm/workload_matrix.sh` runs the set (LLM_PROGRESS);
+  the corpus builder's real requests replace the stand-in text.
 
 ## 9. Open decisions (owner)
 

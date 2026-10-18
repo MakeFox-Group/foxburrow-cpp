@@ -841,6 +841,12 @@ each read and write (`SocketDeadline`).
   over, shared by all its conversations.
 - **What each burrow reports per LLM card** in its status: the context limit,
   the free blocks, the free sequence slots, and the block layout.
+  - **Built (2026-10-17):** `llm[]` in the status (and the WS welcome): gpu,
+    model, state, context, slots, free_slots, waiting, kv_pages, free_pages
+    (free and cache-only pages, less what admitted conversations may grow
+    into and the chunks' reserve), host_pages (in RAM), and the layout
+    (64-token global pages, 16-token sliding pages, 5 sliding groups, window
+    1024). The bot's parser is still to do (§6B).
 - **The bot cannot compute the card's exact cost,** and does not try.
   - It counts tokens with gpt-4o's tiktoken (`EffectiveTiktokenModel`,
     `FoxLLMRequest.cs:694`), not Gemma's tokenizer and template, and image

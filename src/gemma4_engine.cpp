@@ -251,11 +251,17 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
     g_sample_ = torch::arange(kMaxGraphBatch, i64);
     g_live_ = torch::full({1}, static_cast<std::int32_t>(kMaxGraphBatch), i32);
     const auto rows = static_cast<std::int64_t>(config_.slots) + 1;
-    host_tables_.assign(static_cast<std::size_t>(kGroups * rows * table_pages_), -1);
-    for (int g = 0; g < kGroups; ++g)
-        std::fill_n(host_tables_.begin() + static_cast<std::ptrdiff_t>((g * rows + config_.slots) * table_pages_),
-                    table_pages_, static_cast<std::int32_t>(config_.pages));
-    g_tables_ = torch::from_blob(host_tables_.data(), {kGroups, rows, table_pages_}, torch::kInt32).to(device);
+    const auto pinned = [](torch::ScalarType type) {
+        return torch::TensorOptions().dtype(type).device(torch::kCPU).pinned_memory(true);
+    };
+    h_tokens_ = torch::zeros({kMaxGraphBatch}, pinned(torch::kInt64));
+    h_positions64_ = torch::zeros({kMaxGraphBatch}, pinned(torch::kInt64));
+    h_positions_ = torch::zeros({kMaxGraphBatch}, pinned(torch::kInt32));
+    h_rows_ = torch::zeros({kMaxGraphBatch}, pinned(torch::kInt32));
+    h_visible_ = torch::zeros({kMaxGraphBatch}, pinned(torch::kInt32));
+    h_tables_ = torch::full({kGroups, rows, table_pages_}, -1, pinned(torch::kInt32));
+    for (int g = 0; g < kGroups; ++g) h_tables_[g][config_.slots].fill_(static_cast<std::int32_t>(config_.pages));
+    g_tables_ = h_tables_.to(device);
     bit_shifts_ = torch::arange(32, i32);
 
     thread_ = std::thread([this] { loop(); });
@@ -992,8 +998,11 @@ bool Engine::step() {
             if (room > 0) s->draft = propose_draft(*s, room);
             // The i-th draft token only while its chance of being kept (the
             // reply's rate, to the i-th power) pays for its row at this
-            // conversation's length.
-            const auto row_ms = row_ms_[length_class(end)];
+            // conversation's length (not measured there yet: the nearest
+            // shorter length's, a lower bound: a row costs more the longer).
+            double row_ms = 0;
+            for (auto c = static_cast<std::ptrdiff_t>(length_class(from)); c >= 0 && row_ms <= 0; --c)
+                row_ms = row_ms_[static_cast<std::size_t>(c)];
             if (token_ms > 0 && row_ms > 0) {
                 double chance = 1;
                 std::size_t keep = 0;
@@ -1034,19 +1043,25 @@ bool Engine::step() {
         const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
         decoded_.record(*decode_lane_.main);
         sample(decodes, logits);
-        // (the draft rows' length class: the longest drafting conversation's)
-        std::int64_t draft_rows = 0, longest = 0;
+        // (a draft row's cost is measured only where every drafting
+        // conversation is of one length class: a mixed step's average would
+        // credit one class with another's rows)
+        std::int64_t draft_rows = 0;
+        std::optional<std::size_t> draft_class;
+        bool one_class = true;
         for (const auto& d : decodes)
             if (d.sampled > 1) {
                 draft_rows += d.sampled - 1;
-                longest = std::max(longest, d.from);
+                const auto c = length_class(d.from);
+                one_class = one_class && (!draft_class || *draft_class == c);
+                draft_class = c;
             }
         if (const auto bucket = bucket_index(step_rows - draft_rows); timed && bucket >= 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             auto& plain = plain_ms_[static_cast<std::size_t>(bucket)];
             if (draft_rows == 0) blend(plain, ms);
-            else if (plain > 0)
-                blend(row_ms_[length_class(longest)], std::max(0.0, ms - plain) / static_cast<double>(draft_rows));
+            else if (plain > 0 && one_class && draft_class)
+                blend(row_ms_[*draft_class], std::max(0.0, ms - plain) / static_cast<double>(draft_rows));
         }
         worked = true;
     }
@@ -1301,9 +1316,21 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
     }
     if (!graph) throw std::logic_error("gemma4 engine: no decode graph for this batch");
     const auto B = graph->batch;
-    std::vector<std::int64_t> tokens(static_cast<std::size_t>(B), 0), positions64(static_cast<std::size_t>(B), 0);
-    std::vector<std::int32_t> positions(static_cast<std::size_t>(B), 0), rows(static_cast<std::size_t>(B), config_.slots),
-        visible(static_cast<std::size_t>(B), 0);
+    // The inputs are written into pinned host buffers and copied without a
+    // wait (five synchronous copies from pageable memory waited on the
+    // stream each step): the buffers are free again once the last replay's
+    // copies are done.
+    replay_inputs_copied_.synchronize();
+    auto* tokens = h_tokens_.data_ptr<std::int64_t>();
+    auto* positions64 = h_positions64_.data_ptr<std::int64_t>();
+    auto* positions = h_positions_.data_ptr<std::int32_t>();
+    auto* rows = h_rows_.data_ptr<std::int32_t>();
+    auto* visible = h_visible_.data_ptr<std::int32_t>();
+    std::fill_n(tokens, B, 0);
+    std::fill_n(positions64, B, 0);
+    std::fill_n(positions, B, 0);
+    std::fill_n(rows, B, config_.slots);
+    std::fill_n(visible, B, 0);
     std::vector<std::int64_t> sampled;   // the sampled rows, in order
     bool every_row = true;               // (each part one row, sampled)
     const auto table_rows = static_cast<std::int64_t>(config_.slots) + 1;
@@ -1325,25 +1352,23 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
         // adds or releases a page once every 16 or 64 tokens.
         for (int g = 0; g < kGroups; ++g) {
             const auto& table = kv_.page_table(s.slot, g);
-            const auto base = static_cast<std::size_t>((g * table_rows + s.slot) * table_pages_);
-            auto* mirror = host_tables_.data() + base;
+            const auto base = (g * table_rows + s.slot) * table_pages_;
+            auto* mirror = h_tables_.data_ptr<std::int32_t>() + base;
             const auto used = std::min<std::size_t>(table.size(), static_cast<std::size_t>(table_pages_));
             if (std::equal(table.begin(), table.begin() + static_cast<std::ptrdiff_t>(used), mirror)
                 && (used == static_cast<std::size_t>(table_pages_) || mirror[used] == -1))
                 continue;
             std::copy_n(table.begin(), used, mirror);
             std::fill(mirror + used, mirror + table_pages_, -1);
-            g_tables_[g][s.slot].copy_(torch::from_blob(mirror, {table_pages_}, torch::kInt32));
+            g_tables_[g][s.slot].copy_(h_tables_.view({kGroups, table_rows, table_pages_})[g][s.slot], true);
         }
     }
-    auto put = [&](torch::Tensor& dst, auto& v, torch::ScalarType type) {
-        dst.narrow(0, 0, B).copy_(torch::from_blob(v.data(), {B}, type));
-    };
-    put(g_tokens_, tokens, torch::kInt64);
-    put(g_positions64_, positions64, torch::kInt64);
-    put(g_positions_, positions, torch::kInt32);
-    put(g_rows_, rows, torch::kInt32);
-    put(g_visible_, visible, torch::kInt32);
+    g_tokens_.narrow(0, 0, B).copy_(h_tokens_.narrow(0, 0, B), true);
+    g_positions64_.narrow(0, 0, B).copy_(h_positions64_.narrow(0, 0, B), true);
+    g_positions_.narrow(0, 0, B).copy_(h_positions_.narrow(0, 0, B), true);
+    g_rows_.narrow(0, 0, B).copy_(h_rows_.narrow(0, 0, B), true);
+    g_visible_.narrow(0, 0, B).copy_(h_visible_.narrow(0, 0, B), true);
+    replay_inputs_copied_.record(at::cuda::getCurrentCUDAStream());
     g_live_.fill_(static_cast<std::int32_t>(n));   // (the rows past them pad the bucket: their experts skipped)
     graph->graph.replay();
     if (every_row) return graph->logits.narrow(0, 0, n);

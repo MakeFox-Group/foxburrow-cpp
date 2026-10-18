@@ -1,6 +1,7 @@
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // /vram map_shadow (Tracer→Ledger A/B)
 #include "foxburrow/llm_http.hpp"
+#include "foxburrow/llm_service.hpp"   // the status's llm[]
 #include "foxburrow/pinned_staging.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
@@ -3256,6 +3257,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     out["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
     out["tag_slots"] = dispatcher.total_for_kind("tag");
     out["taggers"] = build_taggers_json(dispatcher);
+    out["llm"] = foxburrow::LlmService::status_json();   // (LLM_DESIGN §4.4)
 
     nlohmann::json caps = nlohmann::json::array();
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
@@ -5698,6 +5700,7 @@ void handle_one_request(
                         welcome["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
                         welcome["tag_slots"] = dispatcher.total_for_kind("tag");
                         welcome["taggers"] = build_taggers_json(dispatcher);
+                        welcome["llm"] = foxburrow::LlmService::status_json();
                         // Per-GPU snapshot (incl. `idle` + resident model set)
                         // on connect too — the bot needs model-aware residency
                         // immediately, not just on the next status_update.

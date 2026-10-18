@@ -1310,6 +1310,28 @@ Block 3, written with those fixes:
   render; now rendered as the endpoint renders a request, and both answers
   must be the schema's.
 
+Block 4:
+- Audit (193626ba) findings fixed: a draft row's cost is measured only from
+  steps whose drafting conversations are of one length class (a mixed
+  step's average credited one class with another's rows); a class not yet
+  measured takes the nearest shorter one's (a lower bound) instead of
+  drafting unpruned; the decision and the measurement both class a
+  conversation by `computed`; the staging ring splits a copy by its own
+  workers (a two-buffer ring has two), and the main.cpp comment says what
+  two buffers give. (Its LOW on the jump-forward check needing both
+  answers valid stands as intended: greedy, so deterministic.)
+- **The decode step's inputs without a wait.** replay() wrote its five
+  inputs and changed page-table rows through synchronous copies from
+  pageable memory, each a wait on the stream; now from pinned host buffers,
+  copied without one (the buffers free again once the last replay's copies
+  are done, an event). Measured: 1 at once 206 → 209.8 tok/s; 4 at 1K 117-121
+  each; 4 at 30K 97-99 each; checks all pass, smoke 40 of 40.
+- **`llm[]` in the burrow's status** (§4.4; status_update and welcome): per
+  LLM card its model, state (loading, ready, failed), context limit, slots
+  and free slots, waiting requests, KV pages, pages free for new
+  conversations (free and cache-only, less what admitted ones may grow into
+  and the chunks' reserve), pages in RAM, and the page layout.
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX

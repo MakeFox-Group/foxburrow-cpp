@@ -13,6 +13,8 @@
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_tokenizer.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -52,6 +54,13 @@ public:
     gemma4::GrammarCompiler& grammar() { return *grammar_; }
     // The vision encoder identity this card's projector accepts (§6.2).
     const std::string& encoder_identity() const { return encoder_identity_; }
+
+    // The burrow status's `llm[]` (LLM_DESIGN §4.4): per LLM card its model,
+    // whether it serves, its context limit, its slots and the free ones, its
+    // KV pool and the pages free for new conversations, the requests
+    // waiting, and the page layout (so a router can judge whether a
+    // conversation of N tokens looks able to start there). Empty without one.
+    static nlohmann::json status_json();
 
 private:
     explicit LlmService(Settings settings) : settings_(std::move(settings)) {}

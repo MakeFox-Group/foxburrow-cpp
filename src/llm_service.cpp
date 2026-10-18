@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <string>
@@ -26,6 +27,39 @@ void LlmService::start(Settings settings) {
 }
 
 LlmService* LlmService::instance() { return g_service.get(); }
+
+nlohmann::json LlmService::status_json() {
+    auto out = nlohmann::json::array();
+    auto* service = instance();
+    if (!service) return out;
+    const auto state = service->state();
+    nlohmann::json e;
+    e["gpu"] = service->settings_.cuda_index;
+    e["model"] = service->settings_.name;
+    e["state"] = state == State::Ready ? "ready" : state == State::Loading ? "loading" : "failed";
+    e["context"] = service->settings_.context;
+    if (state == State::Ready) {
+        auto& engine = service->engine();
+        const auto kv = engine.kv_stats();
+        e["slots"] = kv.slots;
+        e["free_slots"] = kv.slots - kv.live;
+        e["waiting"] = engine.waiting();
+        // Pages a new conversation could take now: free or holding only
+        // cache, less what admitted conversations may still grow into and
+        // the prompt chunks' reserve (the card's admission is the authority).
+        e["kv_pages"] = kv.pages;
+        e["free_pages"] = std::max<std::int64_t>(0, kv.free + kv.evictable - kv.outstanding - kv.reserve);
+        e["host_pages"] = kv.host_pages;
+        // A conversation of T tokens holds ceil(T / 64) global pages and, per
+        // sliding group, the pages of its last window (ceil(min(T, 1024) / 16) + 1).
+        e["layout"] = {{"global_page_tokens", gemma4::kGlobalPageTokens},
+                       {"sliding_page_tokens", gemma4::kSlidingPageTokens},
+                       {"sliding_groups", gemma4::kGroups - 1},
+                       {"window", 1024}};
+    }
+    out.push_back(std::move(e));
+    return out;
+}
 
 void LlmService::stop() {
     if (!g_service) return;

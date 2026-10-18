@@ -120,6 +120,9 @@ public:
         std::uint64_t queue_ns = 0;
     };
 
+    // (its workers: the ring's own count, at most its buffers)
+    std::size_t threads() const { return workers_.size(); }
+
     CopyPool(std::size_t count, int node) {
         try {
             for (std::size_t i = 0; i < count; ++i)
@@ -388,8 +391,10 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     // then waited for every buffer before doing more CPU work: pageable copy
     // and PCIe DMA alternated. Half-ring waves let the next bank fill while the
     // previous bank is in flight, without adding storage or changing ordering.
+    // (this ring's own copy workers: a ring of fewer buffers has fewer)
+    const auto threads = dr.copy_pool->threads();
     const auto wave_buffers = std::max<std::size_t>(1,
-        std::min(copy_threads_, dr.bufs.size() / 2));
+        std::min(threads, dr.bufs.size() / 2));
     while (off < bytes) {
         std::vector<Chunk> wave;
         wave.reserve(wave_buffers);
@@ -430,16 +435,16 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         const auto copy_started = std::chrono::steady_clock::now();
         CopyUsage usage;
         std::uint64_t queue_ns = 0;
-        if (wave.size() == 1 && (wave.front().bytes < (std::size_t{1} << 20) || copy_threads_ == 1)) {
+        if (wave.size() == 1 && (wave.front().bytes < (std::size_t{1} << 20) || threads == 1)) {
             const auto& chunk = wave.front();
             usage = measured_copy(dr.bufs[chunk.index].ptr, s + chunk.offset, chunk.bytes);
         } else {
             auto batch = std::make_shared<CopyPool::Batch>();
-            batch->slices.reserve(wave.size() * copy_threads_);
+            batch->slices.reserve(wave.size() * threads);
             for (const auto& chunk : wave) {
                 // Model tensors smaller than one DMA chunk still benefit from
                 // CPU parallelism. Align partition boundaries to cache lines.
-                const auto part = ((chunk.bytes + copy_threads_ - 1) / copy_threads_ + 63) & ~std::size_t{63};
+                const auto part = ((chunk.bytes + threads - 1) / threads + 63) & ~std::size_t{63};
                 for (std::size_t at = 0; at < chunk.bytes; at += part)
                     batch->slices.push_back({
                         static_cast<std::byte*>(dr.bufs[chunk.index].ptr) + at,

@@ -1,4 +1,5 @@
 #include "foxburrow/gemma4_kv.hpp"
+#include "foxburrow/gemma4_tokenizer.hpp"
 
 #include <openssl/evp.h>
 
@@ -20,6 +21,31 @@ namespace {
 }
 
 std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return (a + b - 1) / b; }
+
+// How far back from a prompt's end its trailing system turns are looked for
+// (the bot's are a few hundred tokens).
+constexpr std::int64_t kResumeScan = 8192;
+
+// Where the system turns after a prompt's conversation begin: the `<|turn>`
+// of the first of the system turns its last turns are (the reply's own turn,
+// the generation prompt, aside), or -1 when its last turn before that is no
+// system turn. A next turn shares the prompt up to and with that `<|turn>`:
+// its history goes on there, a reply's turn in place of the system one.
+std::int64_t trailing_system_turns(std::span<const std::int32_t> tokens) {
+    const auto n = static_cast<std::int64_t>(tokens.size());
+    std::int64_t first = -1;
+    bool last = true;
+    for (std::int64_t i = n; i-- > std::max<std::int64_t>(0, n - kResumeScan);) {
+        if (tokens[static_cast<std::size_t>(i)] != kTurn) continue;
+        const bool system = i + 1 < n && tokens[static_cast<std::size_t>(i + 1)] == kRoleSystem;
+        const bool reply = last && !system;
+        last = false;
+        if (reply) continue;
+        if (!system) break;
+        first = i;
+    }
+    return first;
+}
 
 }  // namespace
 
@@ -413,6 +439,7 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     if (!given) computed = chain_hashes(tokens, images);
     const auto& hashes = given ? *given : computed;
     if (hashes.size() != static_cast<std::size_t>(n / kHashBlock)) broken("prompt hashes of another length");
+    const auto trailing = trailing_system_turns(tokens);
 
     // The RAM segments a match keeps alive while it is judged (let go after
     // the lock: a segment's end takes the lock to forget its pages).
@@ -560,6 +587,8 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     s.epoch = ++epochs_;
     s.limit = limit;
     s.prompt_tokens = n;
+    s.resume_at = (trailing < 0 ? n : trailing + 1) / kGlobalPageTokens * kGlobalPageTokens;
+    s.resume_after_reply = trailing < 0;
     s.total_tokens = reserved;
     s.held_until = L;
     s.hashes.assign(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(L / kHashBlock));
@@ -604,13 +633,12 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
     if (!s.live || from < 0 || to < from || to > s.total_tokens || from > s.held_until) broken("bad prepare range");
     // Sliding pages no query at or after `from` can see: a key k is visible
     // to query q iff q - k < window, so page i is dead once 16i + 16 <= from - 1023.
-    // Those of the window ending at the prompt's end (where a match on this
-    // prompt would end, a multiple of the global page) go warm, the rest
-    // cold (release() warms the window at the sequence's end).
+    // Those of the window ending where a later turn resumes (resume_at: the
+    // prompt's end, or where its trailing system turns begin) go warm, the
+    // rest cold (release() warms the window at the sequence's end).
     const std::int64_t dead = (from - (limits_.window - 1)) / kSlidingPageTokens;
-    const std::int64_t prompt_end = s.prompt_tokens / kGlobalPageTokens * kGlobalPageTokens;
-    const std::int64_t first_warm = std::max<std::int64_t>(0, prompt_end - limits_.window) / kSlidingPageTokens;
-    const std::int64_t end_warm = prompt_end / kSlidingPageTokens;
+    const std::int64_t first_warm = std::max<std::int64_t>(0, s.resume_at - limits_.window) / kSlidingPageTokens;
+    const std::int64_t end_warm = s.resume_at / kSlidingPageTokens;
     for (int g = 1; g < kGroups; ++g) {
         auto& table = s.pages[static_cast<std::size_t>(g)];
         for (std::int64_t i = 0; i < std::min<std::int64_t>(dead, static_cast<std::int64_t>(table.size())); ++i) {
@@ -679,14 +707,15 @@ void KvManager::release(int sequence) {
             ++it;
         }
     }
-    // Its global pages go warm, its sliding pages cold; then, if it read its
-    // prompt to its last full 16-token block, the two windows a later turn
-    // can resume at go warm, wherever their pages are now: at its prompt's
-    // end (already warm if passed while reading, still held if the reply was
-    // short) and at the end of what it committed. (A window page passed
-    // during the reply was cold until now; under page pressure it may be
-    // gone, and that turn then resumes at the prompt's end.) A sequence
-    // released before that warms no window.
+    // Its global pages go warm, its sliding pages cold; then the windows a
+    // later turn can resume at go warm, wherever their pages are now: where
+    // it resumes (resume_at: its prompt's end, or where its trailing system
+    // turns begin), once it read that far (already warm if passed while
+    // reading, still held if the reply was short); and, for a prompt that
+    // does not end with system turns and was read to its last full 16-token
+    // block, at the end of what it committed. (A window page passed during
+    // the reply was cold until now; under page pressure it may be gone, and
+    // that turn then resumes at the prompt's end.)
     for (int g = 0; g < kGroups; ++g) {
         auto& table = s.pages[static_cast<std::size_t>(g)];
         for (auto page : table)
@@ -694,11 +723,9 @@ void KvManager::release(int sequence) {
         table.clear();
     }
     const auto committed = static_cast<std::int64_t>(s.hashes.size()) * kHashBlock;
-    const std::int64_t prompt_end = s.prompt_tokens / kGlobalPageTokens * kGlobalPageTokens;
-    if (committed >= s.prompt_tokens / kHashBlock * kHashBlock) {
-        warm_window(s, prompt_end);
+    if (committed >= s.resume_at) warm_window(s, s.resume_at);
+    if (s.resume_after_reply && committed >= s.prompt_tokens / kHashBlock * kHashBlock)
         warm_window(s, committed / kGlobalPageTokens * kGlobalPageTokens);
-    }
     outstanding_ -= std::max<std::int64_t>(0, s.limit - s.charged);
     overflow_ -= std::max<std::int64_t>(0, s.charged - s.limit);
     s.live = false;

@@ -54,6 +54,7 @@ inline constexpr std::int32_t kChannel       = 100;     // <|channel>
 inline constexpr std::int32_t kChannelEnd    = 101;     // <channel|>
 inline constexpr std::int32_t kTurn          = 105;     // <|turn>
 inline constexpr std::int32_t kTurnEnd       = 106;     // <turn|>
+inline constexpr std::int32_t kRoleSystem    = 9731;    // "system" after <|turn> (an ordinary token, checked too)
 inline constexpr std::int32_t kImageBegin    = 255999;  // <|image>
 inline constexpr std::int32_t kImage         = 258880;  // <|image|>, one per soft token
 inline constexpr std::int32_t kImageEnd      = 258882;  // <image|>

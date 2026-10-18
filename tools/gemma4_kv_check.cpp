@@ -5,6 +5,7 @@
 //   gemma4_kv_check [random rounds]
 
 #include "foxburrow/gemma4_kv.hpp"
+#include "foxburrow/gemma4_tokenizer.hpp"
 
 #include <cstdio>
 #include <memory>
@@ -239,6 +240,68 @@ void conversations() {
     // their prompts).
     check(kv.stats().warm <= warm_bound, "after the next turns the warm tier is unchanged in bound: "
           + std::to_string(kv.stats().warm) + " pages, bound " + std::to_string(warm_bound));
+}
+
+// The bot's prompts end with system turns of its own after the history (its
+// reminder, a notice), so its next turn shares a prompt only up to where the
+// first of them begins, its reply's turn there instead. A 6,000-token history,
+// its reminder's turn from 6,000 (resuming at 5,952, a global page short of
+// the 6,016 its 6,040-token prompt ends at: its window holds 4 pages a group
+// the end's does not), a 1,500-token reply passing that point, then another
+// conversation's read filling the pool: the next turn must still resume at
+// 5,952 (it found 0 when the window at the prompt's end was warmed), and the
+// warm tier holds that one window for it, none at its prompt's end or after
+// its reply (117 global pages + 320).
+void bot_layout() {
+    KvLimits limits;
+    limits.pages = 3000;
+    limits.slots = 8;
+    limits.context = 65536;
+    limits.step_tokens = 2048;
+    KvManager kv(limits);
+    constexpr std::int32_t kNewline = 107, kRoleModel = 4368, kRoleUser = 2364;
+    const auto history = prompt(6000, 900);
+    const std::vector<std::int32_t> reminder_text = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+                                                     26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42};
+    auto turn = [&](std::vector<std::int32_t>& t, std::int32_t role, const std::vector<std::int32_t>& body) {
+        t.push_back(kTurn);
+        t.push_back(role);
+        t.push_back(kNewline);
+        t.insert(t.end(), body.begin(), body.end());
+        t.push_back(kTurnEnd);
+        t.push_back(kNewline);
+    };
+    auto a = history;
+    turn(a, kRoleSystem, reminder_text);
+    a.insert(a.end(), {kTurn, kRoleModel, kNewline});
+    check(a.size() == 6040, "the bot-shaped prompt is 6,040 tokens, got " + std::to_string(a.size()));
+    auto r = kv.admit(a, {}, {}, 1500);
+    check(r.refusal == Refusal::None && r.cached_tokens == 0, "bot-shaped conversation admitted cold");
+    check(run(kv, r.sequence, a, 0, 2048, 1500), "bot-shaped conversation read and replied");
+    kv.release(r.sequence);
+    kv.verify();
+    check(kv.stats().warm == 117 + 320, "one window warm for a prompt ending with system turns: "
+          + std::to_string(kv.stats().warm) + " pages, want 437");
+
+    const auto other = prompt(8000, 901);
+    auto ro = kv.admit(other, {}, {}, 10);
+    check(ro.refusal == Refusal::None, "the other conversation admitted");
+    check(run(kv, ro.sequence, other, 0, 2048, 10), "the other conversation read");
+    kv.release(ro.sequence);
+    kv.verify();
+
+    // The next turn: the history, the reply as the bot stores it, the new
+    // message, the reminder again.
+    auto next = history;
+    turn(next, kRoleModel, prompt(1400, 902));
+    turn(next, kRoleUser, prompt(200, 903));
+    turn(next, kRoleSystem, reminder_text);
+    next.insert(next.end(), {kTurn, kRoleModel, kNewline});
+    r = kv.admit(next, {}, {}, 10);
+    check(r.refusal == Refusal::None && r.cached_tokens == 5952, "the bot's next turn resumes where its history "
+          "ended: cached " + std::to_string(r.cached_tokens) + " of 5952");
+    kv.release(r.sequence);
+    kv.verify();
 }
 
 // A cached prefix's sliding window, pinned at admission, counts against the
@@ -562,6 +625,7 @@ int main(int argc, char** argv) {
     try {
         scripted();
         conversations();
+        bot_layout();
         window_credits();
         credited_chunks();
         capacity();

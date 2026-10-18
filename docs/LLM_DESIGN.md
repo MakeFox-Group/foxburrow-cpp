@@ -1014,6 +1014,18 @@ each read and write (`SocketDeadline`).
     the bot builds it** (§6B.2a: images spliced in by date, history
     condensing, reasoning not replayed). The real hit rate is measured on the
     corpus (§8A), not assumed.
+  - **Where the bot's next turn resumes (built 2026-10-18).** Its prompts end
+    with system messages of its own after the history (the reminder, a
+    notice), so the next turn shares a prompt only up to where the first of
+    them begins. The KV manager finds that point by the prompt's trailing
+    `<|turn>system` turns and keeps the sliding window ending there warm,
+    instead of the windows at the prompt's end and after the reply, which
+    such a turn never resumes at. That point is often a global page or more
+    before the prompt's end, and the window's extra pages were cold: under
+    page pressure the turn fell back to an older point (0 of 5,952 cached in
+    `gemma4_kv_check`'s bot layout; 2,560 of 8,553 under the workload
+    driver). Each such conversation now holds one window warm, not two. A
+    prompt without trailing system turns (any other client) keeps both.
   - Cascade attention over shared prefixes (§7 item 12) is **deferred**
     (owner).
 

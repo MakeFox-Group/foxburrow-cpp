@@ -22,13 +22,20 @@
 // global page below where it ends but a sliding group's pages only for the
 // window ending there, so:
 //   - warm: global pages; for a sequence that read its prompt to its last
-//     full 16-token block, the sliding windows ending at its prompt's end
-//     (rounded down to the global page; a next turn that renders
-//     the reply differently resumes there) and at its end (a next turn that
-//     carries the reply as generated: marked at release, so a window page
-//     passed during the reply and evicted meanwhile is gone, and that turn
-//     resumes at the prompt's end); any window a prefix match has used (a
-//     shared system prompt's). Warm stays until the page is reused;
+//     full 16-token block, the sliding windows ending where a later turn
+//     resumes: at its prompt's end (rounded down to the global page; a next
+//     turn that renders the reply differently resumes there) and at its end
+//     (a next turn that carries the reply as generated: marked at release,
+//     so a window page passed during the reply and evicted meanwhile is
+//     gone, and that turn resumes at the prompt's end); but for a prompt
+//     that ends with system turns after the conversation (the bot's
+//     reminder and notices follow its history), only where the first of
+//     them begins: its next turn's history goes on there, so it can resume
+//     nowhere later (that point is often a global page or more short of the
+//     prompt's end, its window then holding pages no window at the end
+//     does, so warming the end's lost the turn's prefix under pressure);
+//     any window a prefix match has used (a shared system prompt's). Warm
+//     stays until the page is reused;
 //   - cold, evicted first: every other sliding page (those a sequence passed
 //     inside its prompt or its reply), useful only to a branch at that point.
 // Within a tier the least recently used goes first, the deepest first among
@@ -259,6 +266,11 @@ private:
         std::int64_t charged = 0;
         std::int64_t credits = 0;      // pages credited to it (its limit that much less)
         std::int64_t prompt_tokens = 0;
+        // Where a later turn resumes reading its prompt (a multiple of the
+        // global page; see the prefix cache above), and whether one may also
+        // resume after its reply.
+        std::int64_t resume_at = 0;
+        bool resume_after_reply = true;
         std::int64_t total_tokens = 0; // the tokens its limit funds: the prompt and the reply reserved so far
         std::int64_t held_until = 0;   // positions [0, held_until) have pages
         std::array<std::vector<std::int32_t>, kGroups> pages;

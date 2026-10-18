@@ -75,20 +75,33 @@ def thinking(body):
     return False
 
 
+_specials = None
+
+
 def special_tokens():
-    """The tokenizer's special tokens' texts (its tokenizer.json's added tokens marked special): text that
-    spells one is read by foxburrow as characters, by vLLM's template as the token."""
+    """The tokenizer's added tokens' texts (all of its tokenizer.json's added tokens, special or not: an HF
+    tokenizer cuts each out of text whole, whereas foxburrow reads such text as characters; Gemma 4's 24 are
+    all special). Read at the first difference only, so a run without one needs no tokenizer."""
+    global _specials
+    if _specials is not None:
+        return _specials
     path = args.tokenizer
     if not path:
         cfg = configparser.ConfigParser(strict=False, interpolation=None)
         cfg.read(args.ini)
         model_dir = cfg.get("llm", "dir", fallback="")
-        path = str(pathlib.Path(model_dir) / "tokenizer.json") if model_dir else ""
+        # (a relative dir taken against the INI's own directory, not wherever this runs from)
+        if model_dir:
+            model_dir = pathlib.Path(model_dir)
+            if not model_dir.is_absolute():
+                model_dir = pathlib.Path(args.ini).resolve().parent / model_dir
+        path = str(model_dir / "tokenizer.json") if model_dir else ""
     if not path or not pathlib.Path(path).exists():
-        sys.exit("the tokenizer's special tokens are needed to tell differences by design: give --tokenizer "
+        sys.exit("the tokenizer's added tokens are needed to tell differences by design: give --tokenizer "
                  "(a tokenizer.json), or an INI whose [llm] dir has one")
     added = json.load(open(path, encoding="utf-8")).get("added_tokens") or []
-    return sorted({t["content"] for t in added if t.get("special") and t.get("content")}, key=len, reverse=True)
+    _specials = sorted({t["content"] for t in added if t.get("content")}, key=len, reverse=True)
+    return _specials
 
 
 def strings(value):
@@ -181,7 +194,6 @@ def load(path):
 
 def compare():
     a, b = load(args.a), load(args.b)
-    specials = special_tokens()
     same = differ = failed = designed = 0
     for i, body in enumerate(bodies):
         ea, eb = a.get(i), b.get(i)
@@ -197,7 +209,7 @@ def compare():
         if ta == tb:
             same += 1
             continue
-        why = by_design(body, specials)
+        why = by_design(body, special_tokens())
         if why:
             designed += 1
             print(f"request {i}: differs by design ({why}): {len(ta)} vs {len(tb)} tokens")

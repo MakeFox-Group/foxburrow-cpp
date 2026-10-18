@@ -218,7 +218,7 @@ void PinnedStagingRing::configure(std::size_t count_per_device, std::size_t buff
                  copy_threads_, copy_chunk_bytes_ / (1024.0 * 1024.0));
 }
 
-void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
+void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes, const std::vector<std::size_t>& device_buffers) {
     if (!rings_.empty()) return;  // idempotent
     rings_.resize(device_nodes.size());
     bool complete = false;
@@ -247,6 +247,9 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
         const int node = device_nodes[dev];
         // Disabled device ordinals have no pool and cannot submit transfers.
         if (node < 0) continue;
+        // (a device's own count where one is given, else the configured one)
+        const std::size_t count = dev < device_buffers.size() && device_buffers[dev] > 0 ? device_buffers[dev]
+                                                                                         : count_per_device_;
         rings_[dev] = std::make_unique<DeviceRing>();
         auto* dr = rings_[dev].get();
         dr->numa_node = node;
@@ -262,8 +265,8 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
                 if (bound) { try { numa::unbind_thread(); } catch (...) {} }
             });
             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
-            dr->bufs.resize(count_per_device_);
-            for (std::size_t i = 0; i < count_per_device_; ++i) {
+            dr->bufs.resize(count);
+            for (std::size_t i = 0; i < count; ++i) {
                 if (auto err = cudaHostAlloc(&dr->bufs[i].ptr, buf_bytes_, cudaHostAllocPortable);
                     err != cudaSuccess) {
                     allocation_error = err;
@@ -280,11 +283,11 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
         }
         if (allocation_error != cudaSuccess)
             throw_staging_cuda_error(static_cast<int>(dev), "boot staging allocation", allocation_error);
-        dr->copy_pool = std::make_unique<CopyPool>(copy_threads_, node);
+        dr->copy_pool = std::make_unique<CopyPool>(std::min(copy_threads_, count), node);
         spdlog::info("PinnedStagingRing[dev {}]: {} × {:.0f} MiB pinned staging buffers "
                      "ready on NUMA node {} ({:.2f} GiB)",
-                     dev, count_per_device_, buf_bytes_ / (1024.0 * 1024.0), node,
-                     count_per_device_ * buf_bytes_ / (1024.0 * 1024.0 * 1024.0));
+                     dev, count, buf_bytes_ / (1024.0 * 1024.0), node,
+                     static_cast<double>(count * buf_bytes_) / (1024.0 * 1024.0 * 1024.0));
     }
     complete = true;
 }

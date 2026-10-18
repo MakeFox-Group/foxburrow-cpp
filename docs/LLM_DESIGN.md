@@ -1083,6 +1083,18 @@ the card's own count is the authority here.
   - prefetch at admission (a conversation whose prefix is in RAM starts loading
     it while its new tokens are tokenized and admitted);
   - one prefix index spanning both tiers.
+- **Built (2026-10-17), measured:** warm pages (global pages, the windows a
+  later turn resumes at) are written back once their last holder lets go,
+  by a thread of their own through the LLM card's own staging ring (two
+  buffers), in segments of up to 64 pages, each a host-only master in a
+  `[cache-N]` pool of type `llm-kv`; admission matches a prefix in either
+  tier (the card's page first) and the pages in RAM are copied back onto new
+  card pages before the chunk that reads them. A 15,685-token conversation
+  pushed off the card by 17 others came back with 15,680 tokens cached, its
+  first token in **0.18 s against 2.76 s read cold**: 565 pages (353 MiB)
+  from RAM in 80 ms. Restores are copied on the engine thread (waited for)
+  rather than prefetched beside admission: simple and safe, at about 80 ms
+  of that thread for a 16K conversation.
 
 ### 5.5 Sampling and stopping
 

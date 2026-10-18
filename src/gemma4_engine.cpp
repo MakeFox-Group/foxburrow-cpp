@@ -159,8 +159,9 @@ static_assert(kMaxGraphBatch <= kGemvWideTokens, "a captured decode step is one 
 // its own experts, its conversation's attention: about half a one-row step
 // at short context), against what a token costs in a step without drafts at
 // this batch, each token's chance the reply's own record of kept drafts
-// (Engine::row_ms_, plain_ms_; at 4 x 30K, drafts by the batch alone cost
-// 10%). No drafts past kSpeculateBatch sequences decoding.
+// (Engine::row_ms_ by the conversation's length, plain_ms_; at 4 x 30K,
+// drafts by the batch alone cost 10%, and by a short context's row cost
+// 3%). No drafts past kSpeculateBatch sequences decoding.
 constexpr std::int64_t kLookupWindow = 8192;
 constexpr std::int64_t kMinMatch = 3, kMaxMatch = 16, kMaxDraft = 8;
 // Jump-forward (§5.6): the most forced tokens taken after one sampled (the
@@ -175,6 +176,14 @@ int bucket_index(std::int64_t rows) {
     for (std::size_t i = 0; i < std::size(kGraphBuckets); ++i)
         if (kGraphBuckets[i] >= rows) return static_cast<int>(i);
     return -1;
+}
+
+// A conversation's length class for a draft row's cost (Engine::row_ms_):
+// below 4K, 8K, 16K, 32K tokens, and past.
+std::size_t length_class(std::int64_t tokens) {
+    std::size_t c = 0;
+    for (std::int64_t edge = 4096; c < 4 && tokens >= edge; edge *= 2) ++c;
+    return c;
 }
 
 // A moving average: a new measurement weighs a fifth (the first is the average).
@@ -982,11 +991,13 @@ bool Engine::step() {
                                         config_.context - end, graph_rows - rows});
             if (room > 0) s->draft = propose_draft(*s, room);
             // The i-th draft token only while its chance of being kept (the
-            // reply's rate, to the i-th power) pays for its row.
-            if (token_ms > 0 && row_ms_ > 0) {
+            // reply's rate, to the i-th power) pays for its row at this
+            // conversation's length.
+            const auto row_ms = row_ms_[length_class(end)];
+            if (token_ms > 0 && row_ms > 0) {
                 double chance = 1;
                 std::size_t keep = 0;
-                while (keep < s->draft.size() && (chance *= s->draft_rate) * token_ms >= row_ms_) ++keep;
+                while (keep < s->draft.size() && (chance *= s->draft_rate) * token_ms >= row_ms) ++keep;
                 s->draft.resize(keep);
             }
         }
@@ -1023,13 +1034,19 @@ bool Engine::step() {
         const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
         decoded_.record(*decode_lane_.main);
         sample(decodes, logits);
-        std::int64_t draft_rows = 0;
-        for (const auto& d : decodes) draft_rows += d.sampled - 1;
+        // (the draft rows' length class: the longest drafting conversation's)
+        std::int64_t draft_rows = 0, longest = 0;
+        for (const auto& d : decodes)
+            if (d.sampled > 1) {
+                draft_rows += d.sampled - 1;
+                longest = std::max(longest, d.from);
+            }
         if (const auto bucket = bucket_index(step_rows - draft_rows); timed && bucket >= 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             auto& plain = plain_ms_[static_cast<std::size_t>(bucket)];
             if (draft_rows == 0) blend(plain, ms);
-            else if (plain > 0) blend(row_ms_, std::max(0.0, ms - plain) / static_cast<double>(draft_rows));
+            else if (plain > 0)
+                blend(row_ms_[length_class(longest)], std::max(0.0, ms - plain) / static_cast<double>(draft_rows));
         }
         worked = true;
     }

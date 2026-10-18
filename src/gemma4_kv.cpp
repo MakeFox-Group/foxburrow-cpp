@@ -146,11 +146,13 @@ std::vector<KvManager::WriteBack> KvManager::claim_writebacks(std::span<const Wr
     for (const auto& w : candidates) {
         const auto& p = pages_[static_cast<std::size_t>(w.page)];
         auto& copying = copying_[static_cast<std::size_t>(w.page)];
-        if (!p.cached || p.group != w.group || !(p.key == w.key) || p.refs != 0 || copying.load(std::memory_order_relaxed)
-            || host_[static_cast<std::size_t>(p.group)].contains(p.key))
+        if (!p.cached || !p.warm || p.group != w.group || !(p.key == w.key) || p.refs != 0
+            || copying.load(std::memory_order_relaxed) || host_[static_cast<std::size_t>(p.group)].contains(p.key))
             continue;
         copying.store(true, std::memory_order_relaxed);
+        // (slots packed: the segment's tail stays unused when some went meanwhile)
         out.push_back(w);
+        out.back().slot = static_cast<std::int32_t>(out.size() - 1);
     }
     return out;
 }
@@ -288,7 +290,8 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
         free_.pop_back();
     } else if (!evictable_.empty()) {
         // The first in eviction order that no write-back is copying out
-        // (those are a segment's at most, 64); only were every one copying
+        // (those are one segment's at most, 64: there is one write-back
+        // thread, a segment at a time); only were every one copying
         // would it wait for the first's copy, which needs no lock (its
         // segment's RAM was found before the pages were claimed).
         auto victim_at = evictable_.begin();

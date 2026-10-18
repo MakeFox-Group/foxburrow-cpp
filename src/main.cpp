@@ -2300,13 +2300,18 @@ int main(int argc, char** argv) {
         }
         // The LLM card is no Gpu of the scheduler's, but its KV pages move to
         // and from RAM through a ring of its own (the CPU KV tier, LLM_DESIGN
-        // §6A.3: that card has no other traffic).
+        // §6A.3: that card has no other traffic). Two buffers: a page (640
+        // KiB) at a time each way, the write-back's and the restore's, so the
+        // pinned RAM is a quarter of an image card's ring.
+        std::vector<std::size_t> device_buffers;
         if (llm_card) {
             const auto ci = static_cast<std::size_t>(llm_card->cuda_index);
             if (ci >= device_nodes.size()) device_nodes.resize(ci + 1, -1);
             device_nodes[ci] = std::max(0, foxburrow::Gpu::read_numa_node(llm_card->cuda_index));
+            device_buffers.assign(device_nodes.size(), 0);
+            device_buffers[ci] = 2;
         }
-        foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
+        foxburrow::PinnedStagingRing::instance().preallocate(device_nodes, device_buffers);
     }
 
     // THE TAGGING CARDS. A card whose GPU section pins a tagger runs that

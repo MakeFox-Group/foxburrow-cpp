@@ -9,6 +9,7 @@
 // engine's throughput.
 
 #include "foxburrow/gemma4_attention.hpp"
+#include "foxburrow/gemma4_chat.hpp"
 #include "foxburrow/gemma4_engine.hpp"
 #include "foxburrow/gemma4_fused.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
@@ -748,9 +749,12 @@ int main(int argc, char** argv) {
     const std::string schema = R"({"type": "object", "properties": {"name": {"type": "string"},
         "species": {"type": "string"}, "age": {"type": "integer"}, "home": {"type": "string"}},
         "required": ["name", "species", "age", "home"], "additionalProperties": false})";
-    std::vector<std::int32_t> json_prompt{kBos};
-    for (const auto id : tokenizer.encode("<|turn>user\nDescribe a fictional fox as a JSON object.<turn|>\n<|turn>model\n"))
-        json_prompt.push_back(id);
+    // (rendered as the endpoint renders a request: a hand-made turn without
+    // the template's own lead-in sent both answers astray alike)
+    const auto json_prompt = tokenizer.encode(foxburrow::render_chat_prompt(
+        foxburrow::normalize_chat_messages(nlohmann::ordered_json::array(
+            {{{"role", "user"}, {"content", "Describe a fictional fox as a JSON object."}}})),
+        nlohmann::ordered_json(), foxburrow::Gemma4ChatOptions{}));
     struct Answer {
         std::string text, finish;
         std::size_t tokens = 0;
@@ -790,7 +794,7 @@ int main(int argc, char** argv) {
         return a;
     };
     const auto without = run_json(false), with = run_json(true);
-    const bool jump_ok = with.forced > 0 && without.forced == 0 && (with.valid || !without.valid);
+    const bool jump_ok = with.forced > 0 && without.forced == 0 && with.valid && without.valid;
     std::cout << "jump-forward: " << with.forced << " of " << with.tokens << " tokens forced, the answer "
               << (with.valid ? "the schema's" : "NOT the schema's") << " (" << with.finish << "); without it "
               << without.tokens << " tokens, " << (without.valid ? "the schema's" : "NOT the schema's") << " ("

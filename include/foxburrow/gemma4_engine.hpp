@@ -277,9 +277,11 @@ private:
     std::atomic<std::uint64_t> drafted_{0}, kept_{0}, forced_{0};
     // (the engine thread) Speculation's measurements, moving averages in
     // ms: a graphed decode step with no draft by bucket, and what a draft
-    // row adds to one (each taken only with no prompt chunk beside it).
+    // row adds to one by its conversation's length (a row also reads its
+    // conversation's keys: below 4K, 8K, 16K, 32K, and past), each taken
+    // only with no prompt chunk beside it.
     std::array<double, 8> plain_ms_{};
-    double row_ms_ = 0;
+    std::array<double, 5> row_ms_{};
     // (the engine thread) The queue is looked over again once a sequence has
     // ended since its last look, something was queued, kWaitRetry passed
     // (sliding pages leave as sequences read on: room with none ended), or

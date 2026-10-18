@@ -1282,6 +1282,33 @@ Block 3, written with those fixes:
   else is left, on a copy that needs no lock. (Its LOW: the comment's "a
   fraction of a millisecond" was the whole batch; NIT: copied() twice, the
   second for the paths that throw.)
+- **Checked again** (f0020183's build): KV check, engine check (greedy,
+  draws, parking; speculation 256 of 256, 220 of 220 kept, 1.406 → 0.575 s),
+  smoke 40 of 40, queue all ok, and the tier: a 15,685-token conversation
+  pushed off the card by 17 others came back with **15,680 tokens cached,
+  its first token in 0.18 s against 2.76 s read cold** (565 pages, 353 MiB,
+  back from RAM in 80.4 ms). Decode: 1 at once 206 tok/s, 8 606, 24 1,279,
+  32 1,326 together; 4 at 30K 96.3 each, 385 together (98-101 with
+  speculation off: the measured draft-row cost is a short-context step's,
+  and a draft row at 30K also reads its conversation's KV, so a few drafts
+  there still cost more than they keep). Then the row cost measured by the
+  conversation's length (below 4K, 8K, 16K, 32K, past): 4 at 30K **96.9-98.2
+  tok/s each**, as with speculation off; the copy still 2.37x; jump-forward
+  with the template's render: the answer the schema's both ways (91 tokens
+  with 4 forced, 93 without). (A build that took a header edit made while
+  it ran warned of two definitions of Engine; rebuilt whole, clean.)
+- Audit (f0020183): no deadlock left, no segment ending under the manager's
+  lock. Its smaller findings, fixed: a claim checks the page is still warm;
+  claimed pages are packed into the segment's first slots; the LLM card's
+  ring is two buffers, not the eight of an image card's (256 MiB pinned, not
+  1 GiB: a page each way at a time); the comment's bound of 64 pages being
+  copied says it rests on one write-back thread. Its MEDIUM (the ring's
+  start-up scratch allocation on a card no Gpu stands for) checked: the
+  ring on the LLM card initialised ("initialized 8 buffers ... in 0.106 s").
+  And the jump-forward comparison showed both answers astray alike, with
+  jump-forward and without: the check's hand-made turn, not the template's
+  render; now rendered as the endpoint renders a request, and both answers
+  must be the schema's.
 
 ## Open items
 

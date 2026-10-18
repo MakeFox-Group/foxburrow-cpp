@@ -34,8 +34,9 @@ public:
     // are cudaHostAlloc'd under a CUDAGuard(d) (events device-bound), then the
     // thread is unbound before moving to the next device (whose node may
     // differ). Idempotent. Must run after Gpus are initialised and before the
-    // GpuRunners start consuming work.
-    void preallocate(const std::vector<int>& device_nodes);
+    // GpuRunners start consuming work. `device_buffers[d]`, where given and
+    // positive, is device d's own buffer count (the configured one else).
+    void preallocate(const std::vector<int>& device_nodes, const std::vector<std::size_t>& device_buffers = {});
 
     // Touch every retained buffer through DMA and record its event before the
     // final boot measurement, including lazy transfer/mapping resources.

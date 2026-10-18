@@ -30,8 +30,9 @@ the other setting is reused.)
   prefix changes, as when an image leaves the last four); by more, a new
   history (prod condensed or cleared it). Every size is corrected by the
   real prompt count of the request before.
-- --cap is the context: a prompt past cap - 2,500 is condensed as the bot
-  condenses (system summaries, then the last 4,000 tokens), and read again.
+- --cap is the context: a prompt past cap - 2,500 (the reply's budget) -
+  2,048 (the size estimate's error) is condensed as the bot condenses
+  (system summaries, then the last 4,000 tokens), and read again.
 - --size starts every conversation at that many tokens instead of prod's
   and grows it by prod's growth, never shrinking it (every conversation
   long: the parallel stress).
@@ -108,7 +109,10 @@ cfg = configparser.ConfigParser(strict=False, interpolation=None)
 cfg.read(args.ini)
 KEY, MODEL = cfg["llm"]["api_key"], cfg["llm"]["name"]
 TOOLS = json.loads((pathlib.Path(__file__).parent / "bot_tools.json").read_text(encoding="utf-8"))
-CAP_IN = args.cap - MAX_TOKENS
+# (the prompt's size is built from estimates corrected one request late: up to about 1,900 tokens
+# over at a fresh history, measured; a prompt the context cannot hold with its reply is refused)
+CAP_SLACK = 2048
+CAP_IN = args.cap - MAX_TOKENS - CAP_SLACK
 THINKING = {"enabled": True, "max_tokens": 1}   # (the static probes: what counts is that thinking is on)
 
 

@@ -188,7 +188,9 @@ std::vector<std::uint8_t> base64_bytes(std::string_view text, const char* what);
 // A body arrives within the I/O timeout plus a second per MiB: each read has
 // the timeout, and the whole body this (more than the one timeout the whole
 // body had when it was read at once), so no client holds its connection's
-// thread by trickling.
+// thread by trickling. (Checked before each read, so a body's bound is this
+// and one more read's timeout: about 30 + 216 + 30 s for the largest, 226 MB;
+// a refused body is drained within the same bound.)
 constexpr double kBodyBytesPerSecond = 1 << 20;
 
 // The request body as a stream, read from the socket as the JSON parser asks
@@ -321,20 +323,25 @@ private:
     Json* slot_ = nullptr;     // where that key's value goes
 
     // messages[i].content[j].image_embeds."data": the containers open are the
-    // root object, the messages array, a message, its content array, a part
-    // (not of another type, when its type came first), and its image_embeds
-    // object, at key "data".
+    // root object, the messages array, a message, its content array, a part,
+    // and its image_embeds object, at key "data".
+    bool at_data_path() const {
+        return nodes_.size() == kPathDepth && key_ == "data" && keys_[1] == "messages" && nodes_[1]->is_array()
+               && keys_[3] == "content" && nodes_[3]->is_array() && keys_[5] == "image_embeds" && nodes_[5]->is_object();
+    }
+
+    // There, a string is decoded unless the part's type came first and is
+    // another (a later repeated "type" key cannot make an index of a client's
+    // value: no value there but a string is taken, whatever the type).
     bool at_image_data() const {
-        if (nodes_.size() != kPathDepth || key_ != "data" || keys_[1] != "messages" || !nodes_[1]->is_array()
-            || keys_[3] != "content" || !nodes_[3]->is_array() || keys_[5] != "image_embeds" || !nodes_[5]->is_object())
-            return false;
+        if (!at_data_path()) return false;
         const auto& part = *nodes_[4];
         const auto type = part.find("type");
         return type == part.end() || !type->is_string() || *type == "image_embeds";
     }
 
     bool value(Json v) {
-        if (at_image_data()) {
+        if (at_data_path()) {
             bad = "image_embeds data must be a base64 string";
             return false;
         }

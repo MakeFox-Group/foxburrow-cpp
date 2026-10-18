@@ -1668,8 +1668,11 @@ provider. The parts below are what is new.
   once a request; the card that served the user last first, then the most
   free pages; none able, a 503 `LLMException`. One pooled client per burrow
   (64 connections, a backstop). A card's refusal (503 blocks, slots,
-  context, capacity) does not mark the provider errored. One log line a
-  request names the burrow, the card, the outcome and the cached tokens.
+  context, capacity) does not mark the provider errored. A response is
+  logged with the burrow and card ("LLM burrow:"): admitted, with the
+  prompt's and the cached tokens, or refused or failed, with its status;
+  a timeout or a transport failure names them in its error and its timing
+  line.
 
 ### 6B.2 Static-first prompt (owner, 2026-10-16: yes)
 

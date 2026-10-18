@@ -185,12 +185,18 @@ std::string hex_of(std::span<const std::uint8_t> bytes) {
 
 std::vector<std::uint8_t> base64_bytes(std::string_view text, const char* what);
 
+// A body arrives within the I/O timeout plus a second per MiB: each read has
+// the timeout, and the whole body this (more than the one timeout the whole
+// body had when it was read at once), so no client holds its connection's
+// thread by trickling.
+constexpr double kBodyBytesPerSecond = 1 << 20;
+
 // The request body as a stream, read from the socket as the JSON parser asks
 // for it, a chunk at a time (§4.2): the body is never held whole.
 class BodyStreambuf : public std::streambuf {
 public:
     BodyStreambuf(tcp::socket& socket, beast::flat_buffer& buffer, http::request_parser<http::buffer_body>& parser)
-        : socket_(socket), buffer_(buffer), parser_(parser) {}
+        : socket_(socket), buffer_(buffer), parser_(parser), started_(Clock::now()) {}
 
     // The read's failure (a deadline, the body limit, the peer gone), if one ended the stream.
     const beast::error_code& error() const { return error_; }
@@ -204,6 +210,12 @@ protected:
     int_type underflow() override {
         if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
         while (!parser_.is_done() && !error_) {
+            const auto allowed = std::chrono::duration<double>(kIoTimeout).count()
+                                 + static_cast<double>(received_) / kBodyBytesPerSecond;
+            if (std::chrono::duration<double>(Clock::now() - started_).count() > allowed) {
+                error_ = beast::error::timeout;
+                break;
+            }
             auto& body = parser_.get().body();
             body.data = chunk_.data();
             body.size = chunk_.size();
@@ -213,6 +225,7 @@ protected:
             }
             if (error_ == http::error::need_buffer) error_ = {};
             const auto got = chunk_.size() - body.size;
+            received_ += got;
             if (got > 0) {
                 setg(chunk_.data(), chunk_.data(), chunk_.data() + got);
                 return traits_type::to_int_type(*gptr());
@@ -225,6 +238,8 @@ private:
     tcp::socket& socket_;
     beast::flat_buffer& buffer_;
     http::request_parser<http::buffer_body>& parser_;
+    Clock::time_point started_;
+    std::uint64_t received_ = 0;
     std::array<char, 64 << 10> chunk_{};
     beast::error_code error_;
 };
@@ -233,9 +248,14 @@ private:
 // each image_embeds part of a message (messages[i].content[j].image_embeds.data):
 // decoded the moment it is complete into its own bytes, `staged`, the tree
 // holding its index there instead -- so at most one image's base64 is held at
-// a time, beside the text. A client's own value there that is no string is
-// refused (an index is the parser's alone). nlohmann's SAX parser keeps its
-// own stack of the nesting, not the call stack.
+// a time, beside the text. (Where the part's "type" came before its
+// image_embeds and is not image_embeds, its data is left the client's string,
+// as collect_images ignores such a part; JSON's key order does not let the
+// type always be known first.) A client's own value there that is no string
+// is refused (an index is the parser's alone). nlohmann's SAX parser keeps
+// its own stack of the nesting, not the call stack; this one a pointer a
+// level, and the keys of the first six levels only, the only ones the path
+// test reads.
 class BodySax final : public nlohmann::json_sax<Json> {
 public:
     Json root;
@@ -259,26 +279,16 @@ public:
             api_error = e;
             return false;
         }
-        return place(Json(staged.size() - 1));
+        return place(Json(staged.size() - 1)) != nullptr;
     }
 
-    bool start_object(std::size_t) override {
-        if (!place(Json::object())) return false;
-        open_.push_back({last_, key_});
-        key_.clear();
-        return true;
-    }
+    bool start_object(std::size_t) override { return open(Json::object()); }
     bool end_object() override { return close(); }
-    bool start_array(std::size_t) override {
-        if (!place(Json::array())) return false;
-        open_.push_back({last_, key_});
-        key_.clear();
-        return true;
-    }
+    bool start_array(std::size_t) override { return open(Json::array()); }
     bool end_array() override { return close(); }
     bool key(string_t& k) override {
         key_ = k;
-        slot_ = &(*open_.back().node)[k];
+        slot_ = &(*nodes_.back())[k];
         return true;
     }
     bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception& e) override {
@@ -286,20 +296,41 @@ public:
         return false;
     }
 
+    // The parse done: staged bytes no image part names any more (a duplicate
+    // key replaced the part, its data, its message) are let go now.
+    void release_unreferenced() {
+        std::vector<bool> named(staged.size(), false);
+        if (root.is_object() && root.contains("messages") && root["messages"].is_array())
+            for (const auto& m : root["messages"])
+                if (m.is_object() && m.contains("content") && m["content"].is_array())
+                    for (const auto& part : m["content"])
+                        if (part.is_object() && part.contains("image_embeds") && part["image_embeds"].is_object()
+                            && part["image_embeds"].contains("data") && part["image_embeds"]["data"].is_number_unsigned()) {
+                            const auto i = part["image_embeds"]["data"].get<std::size_t>();
+                            if (i < named.size()) named[i] = true;
+                        }
+        for (std::size_t i = 0; i < staged.size(); ++i)
+            if (!named[i]) std::vector<std::uint8_t>().swap(staged[i]);
+    }
+
 private:
-    struct Open { Json* node; std::string key; };   // a container, and the key it has in its parent
-    std::vector<Open> open_;
+    static constexpr std::size_t kPathDepth = 6;
+    std::vector<Json*> nodes_;                     // the containers open, outermost first
+    std::array<std::string, kPathDepth> keys_;     // the key each of the first six has in its parent
     std::string key_;          // the current object's last key
     Json* slot_ = nullptr;     // where that key's value goes
-    Json* last_ = nullptr;     // the value placed last
 
     // messages[i].content[j].image_embeds."data": the containers open are the
-    // root object, the messages array, a message, its content array, a part,
-    // and its image_embeds object, at key "data".
+    // root object, the messages array, a message, its content array, a part
+    // (not of another type, when its type came first), and its image_embeds
+    // object, at key "data".
     bool at_image_data() const {
-        return open_.size() == 6 && key_ == "data" && open_[1].key == "messages" && open_[1].node->is_array()
-               && open_[3].key == "content" && open_[3].node->is_array() && open_[5].key == "image_embeds"
-               && open_[5].node->is_object();
+        if (nodes_.size() != kPathDepth || key_ != "data" || keys_[1] != "messages" || !nodes_[1]->is_array()
+            || keys_[3] != "content" || !nodes_[3]->is_array() || keys_[5] != "image_embeds" || !nodes_[5]->is_object())
+            return false;
+        const auto& part = *nodes_[4];
+        const auto type = part.find("type");
+        return type == part.end() || !type->is_string() || *type == "image_embeds";
     }
 
     bool value(Json v) {
@@ -307,25 +338,34 @@ private:
             bad = "image_embeds data must be a base64 string";
             return false;
         }
-        return place(std::move(v));
+        return place(std::move(v)) != nullptr;
     }
 
-    bool place(Json v) {
-        if (open_.empty()) {
+    // Where `v` went: the root, the open array's end, or the open object's
+    // slot for its last key.
+    Json* place(Json v) {
+        if (nodes_.empty()) {
             root = std::move(v);
-            last_ = &root;
-        } else if (open_.back().node->is_array()) {
-            open_.back().node->push_back(std::move(v));
-            last_ = &open_.back().node->back();
-        } else {
-            *slot_ = std::move(v);
-            last_ = slot_;
+            return &root;
         }
+        if (nodes_.back()->is_array()) {
+            nodes_.back()->push_back(std::move(v));
+            return &nodes_.back()->back();
+        }
+        *slot_ = std::move(v);
+        return slot_;
+    }
+
+    bool open(Json container) {
+        const bool in_object = !nodes_.empty() && nodes_.back()->is_object();
+        if (nodes_.size() < kPathDepth) keys_[nodes_.size()] = in_object ? key_ : std::string();
+        nodes_.push_back(place(std::move(container)));
+        key_.clear();
         return true;
     }
 
     bool close() {
-        open_.pop_back();
+        nodes_.pop_back();
         key_.clear();   // (an object's next value comes after its key())
         return true;
     }
@@ -1209,7 +1249,9 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
             return write_response(socket, version, keep_alive, http::status::method_not_allowed,
                                   error_body("use POST", "invalid_request_error", "method_not_allowed"));
         // Parsed as it arrives: each image_embeds string decoded once complete
-        // (BodySax). A body left unread at a refusal ends the connection.
+        // (BodySax). A body refused before its end is read to its end and
+        // dropped, as one was when it was read whole, so the client reads the
+        // refusal (closed with its body unread, the socket would reset).
         BodySax sax;
         bool parsed = false;
         {
@@ -1217,10 +1259,11 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
             parsed = Json::sax_parse(in, &sax);
         }
         if (read_failed()) return false;
-        if (!parser.is_done()) keep_alive = false;
+        if (!parser.is_done() && !drain()) return false;
         if (sax.api_error) throw *sax.api_error;
         if (sax.bad) bad_request(*sax.bad);
-        if (!parsed) bad_request("the body is not valid JSON");
+        if (!parsed) bad_request("the body is not valid JSON" + (sax.syntax.empty() ? std::string() : ": " + sax.syntax));
+        sax.release_unreferenced();
         const auto& body = sax.root;
 
         if (route == "tokenize") {

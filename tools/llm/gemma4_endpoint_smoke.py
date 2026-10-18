@@ -360,10 +360,12 @@ def body_parse_checks(base, key, model, encoder, check):
     refused while it is read; one keep-alive connection through refusals."""
     u = urllib.parse.urlsplit(base)
     conn = http.client.HTTPConnection(u.hostname, u.port, timeout=120)
+    sockets = []   # the socket each request went out on (http.client reconnects quietly after a close)
 
     def raw(path, payload):
         conn.request("POST", "/api/v1/llm/" + path, body=payload,
                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        sockets.append(conn.sock)
         resp = conn.getresponse()
         return resp.status, json.loads(resp.read() or b"{}")
 
@@ -389,7 +391,14 @@ def body_parse_checks(base, key, model, encoder, check):
     # (all of the above on one connection: each refusal read its whole body)
     status, body = raw("chat/completions", json.dumps({"model": model, "messages": msgs, "max_tokens": 8,
                                                        "temperature": 0}).encode())
-    check(status == 200, f"one keep-alive connection through the refusals, then a reply (got {status})")
+    one = all(s is sockets[0] for s in sockets)
+    check(status == 200 and one, f"one keep-alive connection through the refusals, then a reply "
+          f"(got {status}; {len({id(s) for s in sockets})} connection(s) for {len(sockets)} requests)")
+    # A part of another type, its type first: its image_embeds data is not read as an image.
+    other = {"model": model, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Hi.", "image_embeds": {"data": "not base64!"}}]}]}
+    status, body = raw("tokenize", json.dumps(other).encode())
+    check(status == 200, f"image_embeds data in a text part (its type first) is left alone (got {status})")
     conn.close()
 
 

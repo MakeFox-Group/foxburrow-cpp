@@ -1024,8 +1024,12 @@ each read and write (`SocketDeadline`).
     before the prompt's end, and the window's extra pages were cold: under
     page pressure the turn fell back to an older point (0 of 5,952 cached in
     `gemma4_kv_check`'s bot layout; 2,560 of 8,553 under the workload
-    driver). Each such conversation now holds one window warm, not two. A
-    prompt without trailing system turns (any other client) keeps both.
+    driver). Each such conversation now holds one window warm, not two; the
+    windows at its prompt's end and after its reply are tepid, a third tier
+    evicted after every cold page and kept on the card only (for a client
+    that keeps such a system turn and goes on after the reply). A parked
+    reply's window at its end is warm whatever the prompt. A prompt without
+    trailing system turns (any other client) keeps both windows warm.
   - Cascade attention over shared prefixes (§7 item 12) is **deferred**
     (owner).
 

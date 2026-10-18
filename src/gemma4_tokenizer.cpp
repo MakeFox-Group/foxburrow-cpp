@@ -193,10 +193,13 @@ Gemma4Tokenizer Gemma4Tokenizer::load(const std::filesystem::path& tokenizer_jso
         if (!t.is_special(e.id) || t.pieces_[static_cast<std::size_t>(e.id)] != e.content)
             throw std::runtime_error(std::string("gemma4 tokenizer: special token mismatch for ") + e.content);
     }
-    // (the KV manager finds a prompt's trailing system turns by it)
-    if (static_cast<std::size_t>(gemma4::kRoleSystem) >= t.pieces_.size() || t.is_special(gemma4::kRoleSystem)
-        || t.pieces_[static_cast<std::size_t>(gemma4::kRoleSystem)] != "system")
-        throw std::runtime_error("gemma4 tokenizer: \"system\" is not token " + std::to_string(gemma4::kRoleSystem));
+    // (the KV manager finds a prompt's trailing system turns, and the reply's
+    // own turn after them, by these)
+    for (const auto& e : {Expected{gemma4::kRoleSystem, "system"}, Expected{gemma4::kRoleModel, "model"}}) {
+        if (static_cast<std::size_t>(e.id) >= t.pieces_.size() || t.is_special(e.id)
+            || t.pieces_[static_cast<std::size_t>(e.id)] != e.content)
+            throw std::runtime_error(std::string("gemma4 tokenizer: \"") + e.content + "\" is not token " + std::to_string(e.id));
+    }
 
     t.piece_text_.resize(t.pieces_.size());
     for (std::size_t id = 0; id < t.pieces_.size(); ++id) {

@@ -27,24 +27,28 @@ std::int64_t ceil_div(std::int64_t a, std::int64_t b) { return (a + b - 1) / b; 
 constexpr std::int64_t kResumeScan = 8192;
 
 // Where the system turns after a prompt's conversation begin: the `<|turn>`
-// of the first of the system turns its last turns are (the reply's own turn,
-// the generation prompt, aside), or -1 when its last turn before that is no
-// system turn. A next turn shares the prompt up to and with that `<|turn>`:
-// its history goes on there, a reply's turn in place of the system one.
+// of the first of the system turns its last turns are (the reply's own model
+// turn, the generation prompt, aside when it is last), or -1 when its last
+// turn before that is no system turn, or the run goes on past the scan (its
+// start unknown). A next turn shares the prompt up to and with that
+// `<|turn>`: its history goes on there, a reply's turn in place of the
+// system one.
 std::int64_t trailing_system_turns(std::span<const std::int32_t> tokens) {
     const auto n = static_cast<std::int64_t>(tokens.size());
+    const std::int64_t from = std::max<std::int64_t>(0, n - kResumeScan);
     std::int64_t first = -1;
     bool last = true;
-    for (std::int64_t i = n; i-- > std::max<std::int64_t>(0, n - kResumeScan);) {
+    for (std::int64_t i = n; i-- > from;) {
         if (tokens[static_cast<std::size_t>(i)] != kTurn) continue;
-        const bool system = i + 1 < n && tokens[static_cast<std::size_t>(i + 1)] == kRoleSystem;
-        const bool reply = last && !system;
+        const auto role = i + 1 < n ? tokens[static_cast<std::size_t>(i + 1)] : -1;
+        const bool reply = last && role == kRoleModel;
         last = false;
         if (reply) continue;
-        if (!system) break;
+        if (role != kRoleSystem) return first;
         first = i;
     }
-    return first;
+    // (a run reaching the prompt's start is whole: a prompt of system turns only)
+    return from == 0 ? first : -1;
 }
 
 }  // namespace
@@ -157,7 +161,7 @@ std::vector<KvManager::WriteBack> KvManager::take_writebacks(std::size_t most) {
         auto& p = pages_[static_cast<std::size_t>(page)];
         p.queued = false;
         // (still what made it a candidate: cached, warm, nobody's, not in RAM)
-        if (!p.cached || !p.warm || p.refs != 0 || copying_[static_cast<std::size_t>(page)].load(std::memory_order_relaxed)
+        if (!p.cached || p.heat != kWarm || p.refs != 0 || copying_[static_cast<std::size_t>(page)].load(std::memory_order_relaxed)
             || host_[static_cast<std::size_t>(p.group)].contains(p.key))
             continue;
         out.push_back({page, p.group, p.key, static_cast<std::int32_t>(out.size())});
@@ -172,7 +176,7 @@ std::vector<KvManager::WriteBack> KvManager::claim_writebacks(std::span<const Wr
     for (const auto& w : candidates) {
         const auto& p = pages_[static_cast<std::size_t>(w.page)];
         auto& copying = copying_[static_cast<std::size_t>(w.page)];
-        if (!p.cached || !p.warm || p.group != w.group || !(p.key == w.key) || p.refs != 0
+        if (!p.cached || p.heat != kWarm || p.group != w.group || !(p.key == w.key) || p.refs != 0
             || copying.load(std::memory_order_relaxed) || host_[static_cast<std::size_t>(p.group)].contains(p.key))
             continue;
         copying.store(true, std::memory_order_relaxed);
@@ -229,7 +233,7 @@ void KvManager::restored(std::span<const Restore> done) {
         if (map.contains(r.key)) continue;
         p.cached = true;
         p.key = r.key;
-        p.warm = true;   // (a proven reuse point)
+        p.heat = kWarm;   // (a proven reuse point)
         map.emplace(r.key, r.page);
     }
 }
@@ -258,26 +262,26 @@ void KvManager::hold(std::int32_t page) {
     touch(page);
 }
 
-void KvManager::promote(std::int32_t page) {
+void KvManager::promote(std::int32_t page, Heat heat) {
     auto& p = pages_[static_cast<std::size_t>(page)];
-    if (p.warm) return;
+    if (p.heat >= heat) return;
     if (p.refs > 0) {
-        p.warm = true;
+        p.heat = heat;
         return;
     }
     if (!p.cached || evictable_.erase(evict_key(p)) != 1) broken("promoting a page that is neither held nor evictable");
-    p.warm = true;
+    p.heat = heat;
     evictable_.emplace(evict_key(p), page);
-    queue_writeback(page);
+    if (heat == kWarm) queue_writeback(page);
 }
 
-void KvManager::warm_window(const Sequence& s, std::int64_t end) {
+void KvManager::warm_window(const Sequence& s, std::int64_t end, Heat heat) {
     const auto last = std::min<std::int64_t>(end / kSlidingPageTokens, static_cast<std::int64_t>(s.hashes.size()));
     for (std::int64_t i = std::max<std::int64_t>(0, last - limits_.window / kSlidingPageTokens); i < last; ++i) {
         for (int g = 1; g < kGroups; ++g) {
             const auto& map = cache_[static_cast<std::size_t>(g)];
             const auto found = map.find(s.hashes[static_cast<std::size_t>(i)]);
-            if (found != map.end()) promote(found->second);
+            if (found != map.end()) promote(found->second, heat);
         }
     }
 }
@@ -290,10 +294,10 @@ void KvManager::adjust_limit(Sequence& s, std::int64_t delta) {
     overflow_ += std::max<std::int64_t>(0, s.charged - s.limit) - before_over;
 }
 
-void KvManager::drop(std::int32_t page, bool warm) {
+void KvManager::drop(std::int32_t page, Heat heat) {
     auto& p = pages_[static_cast<std::size_t>(page)];
     if (p.refs <= 0) broken("dropping a page nobody holds");
-    p.warm = p.warm || warm;
+    p.heat = std::max(p.heat, heat);
     if (--p.refs > 0) {
         if (p.credited_to >= 0) broken("a credited page with another holder");
         return;
@@ -301,7 +305,7 @@ void KvManager::drop(std::int32_t page, bool warm) {
     touch(page);
     if (p.cached) {
         evictable_.emplace(evict_key(p), page);
-        if (p.warm) queue_writeback(page);
+        if (p.heat == kWarm) queue_writeback(page);
     } else {
         p.group = -1;
         free_.push_back(page);
@@ -360,7 +364,7 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
     p.refs = 1;
     p.group = group;
     p.cached = false;
-    p.warm = false;
+    p.heat = kCold;
     p.position = position;
     p.charged_to = sequence;
     p.charged_epoch = s.epoch;
@@ -588,7 +592,7 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     s.limit = limit;
     s.prompt_tokens = n;
     s.resume_at = (trailing < 0 ? n : trailing + 1) / kGlobalPageTokens * kGlobalPageTokens;
-    s.resume_after_reply = trailing < 0;
+    s.trailing_system = trailing >= 0;
     s.total_tokens = reserved;
     s.held_until = L;
     s.hashes.assign(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(L / kHashBlock));
@@ -603,7 +607,7 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
         if (pinned[i] < 0) continue;
         hold(pinned[i]);
         auto& p = pages_[static_cast<std::size_t>(pinned[i])];
-        p.warm = true;
+        p.heat = kWarm;
         if (needs[i].credit) {
             p.credited_to = slot;
             p.credited_epoch = s.epoch;
@@ -634,17 +638,22 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
     // Sliding pages no query at or after `from` can see: a key k is visible
     // to query q iff q - k < window, so page i is dead once 16i + 16 <= from - 1023.
     // Those of the window ending where a later turn resumes (resume_at: the
-    // prompt's end, or where its trailing system turns begin) go warm, the
-    // rest cold (release() warms the window at the sequence's end).
+    // prompt's end, or where its trailing system turns begin) go warm; for a
+    // prompt ending with system turns, those of the window at its end tepid;
+    // the rest cold (release() raises the windows at the sequence's end).
     const std::int64_t dead = (from - (limits_.window - 1)) / kSlidingPageTokens;
-    const std::int64_t first_warm = std::max<std::int64_t>(0, s.resume_at - limits_.window) / kSlidingPageTokens;
-    const std::int64_t end_warm = s.resume_at / kSlidingPageTokens;
+    const auto window_of = [&](std::int64_t end) {
+        return std::pair{std::max<std::int64_t>(0, end - limits_.window) / kSlidingPageTokens, end / kSlidingPageTokens};
+    };
+    const auto [first_warm, end_warm] = window_of(s.resume_at);
+    const auto [first_tepid, end_tepid] =
+        s.trailing_system ? window_of(s.prompt_tokens / kGlobalPageTokens * kGlobalPageTokens) : std::pair<std::int64_t, std::int64_t>{0, 0};
     for (int g = 1; g < kGroups; ++g) {
         auto& table = s.pages[static_cast<std::size_t>(g)];
         for (std::int64_t i = 0; i < std::min<std::int64_t>(dead, static_cast<std::int64_t>(table.size())); ++i) {
             auto& page = table[static_cast<std::size_t>(i)];
             if (page >= 0) {
-                drop(page, i >= first_warm && i < end_warm);
+                drop(page, i >= first_warm && i < end_warm ? kWarm : i >= first_tepid && i < end_tepid ? kTepid : kCold);
                 page = -1;
             }
         }
@@ -692,7 +701,7 @@ void KvManager::commit(int sequence, std::span<const std::int32_t> tokens) {
     }
 }
 
-void KvManager::release(int sequence) {
+void KvManager::release(int sequence, bool parked) {
     // (its restores' segments let go after the lock: a segment's end takes it)
     std::vector<Restore> dropped;
     std::lock_guard lock(mu_);
@@ -708,24 +717,31 @@ void KvManager::release(int sequence) {
         }
     }
     // Its global pages go warm, its sliding pages cold; then the windows a
-    // later turn can resume at go warm, wherever their pages are now: where
-    // it resumes (resume_at: its prompt's end, or where its trailing system
-    // turns begin), once it read that far (already warm if passed while
-    // reading, still held if the reply was short); and, for a prompt that
-    // does not end with system turns and was read to its last full 16-token
-    // block, at the end of what it committed. (A window page passed during
-    // the reply was cold until now; under page pressure it may be gone, and
-    // that turn then resumes at the prompt's end.)
+    // later turn can resume at rise, wherever their pages are now: where it
+    // resumes (resume_at: its prompt's end, or where its trailing system
+    // turns begin) warm, once it read that far (already warm if passed while
+    // reading, still held if the reply was short); for a prompt that ends
+    // with system turns, its prompt's end tepid; and, once it read its prompt
+    // to its last full 16-token block, the end of what it committed, warm
+    // (tepid for a prompt ending with system turns). (A window page passed
+    // during the reply was cold until now; under page pressure it may be
+    // gone, and that turn then resumes at the prompt's end.) Parked, it
+    // comes back for what it committed: that window warm in any case.
     for (int g = 0; g < kGroups; ++g) {
         auto& table = s.pages[static_cast<std::size_t>(g)];
         for (auto page : table)
-            if (page >= 0) drop(page, g == 0);
+            if (page >= 0) drop(page, g == 0 ? kWarm : kCold);
         table.clear();
     }
     const auto committed = static_cast<std::int64_t>(s.hashes.size()) * kHashBlock;
-    if (committed >= s.resume_at) warm_window(s, s.resume_at);
-    if (s.resume_after_reply && committed >= s.prompt_tokens / kHashBlock * kHashBlock)
-        warm_window(s, committed / kGlobalPageTokens * kGlobalPageTokens);
+    const std::int64_t prompt_end = s.prompt_tokens / kGlobalPageTokens * kGlobalPageTokens;
+    const std::int64_t committed_end = committed / kGlobalPageTokens * kGlobalPageTokens;
+    if (committed >= s.resume_at) warm_window(s, s.resume_at, kWarm);
+    if (s.trailing_system && committed >= prompt_end) warm_window(s, prompt_end, kTepid);
+    if (parked)
+        warm_window(s, committed_end, kWarm);
+    else if (committed >= s.prompt_tokens / kHashBlock * kHashBlock)
+        warm_window(s, committed_end, s.trailing_system ? kTepid : kWarm);
     outstanding_ -= std::max<std::int64_t>(0, s.limit - s.charged);
     overflow_ -= std::max<std::int64_t>(0, s.charged - s.limit);
     s.live = false;
@@ -741,8 +757,11 @@ KvManager::Stats KvManager::stats() const {
     st.pages = limits_.pages;
     st.free = static_cast<std::int64_t>(free_.size());
     st.evictable = static_cast<std::int64_t>(evictable_.size());
-    st.warm = static_cast<std::int64_t>(std::distance(
-        evictable_.lower_bound(EvictKey{true, 0, std::numeric_limits<std::int64_t>::min()}), evictable_.end()));
+    const auto from = [&](Heat heat) {
+        return evictable_.lower_bound(EvictKey{heat, 0, std::numeric_limits<std::int64_t>::min()});
+    };
+    st.warm = static_cast<std::int64_t>(std::distance(from(kWarm), evictable_.end()));
+    st.tepid = static_cast<std::int64_t>(std::distance(from(kTepid), from(kWarm)));
     st.held = st.pages - st.free - st.evictable;
     st.outstanding = outstanding_;
     st.reserve = reserve_ - overflow_;

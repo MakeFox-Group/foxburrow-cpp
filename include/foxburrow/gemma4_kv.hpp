@@ -18,24 +18,33 @@
 // token before its end (SHA-256, image tokens hashed together with their
 // image's embedding digest, so two images never share cached KV). A full page
 // is registered under (group, hash at its end). Pages whose last holder
-// leaves stay cached and evictable, in two tiers. A prefix match needs every
+// leaves stay cached and evictable, in three tiers. A prefix match needs every
 // global page below where it ends but a sliding group's pages only for the
 // window ending there, so:
-//   - warm: global pages; for a sequence that read its prompt to its last
-//     full 16-token block, the sliding windows ending where a later turn
-//     resumes: at its prompt's end (rounded down to the global page; a next
-//     turn that renders the reply differently resumes there) and at its end
-//     (a next turn that carries the reply as generated: marked at release,
-//     so a window page passed during the reply and evicted meanwhile is
-//     gone, and that turn resumes at the prompt's end); but for a prompt
-//     that ends with system turns after the conversation (the bot's
-//     reminder and notices follow its history), only where the first of
-//     them begins: its next turn's history goes on there, so it can resume
-//     nowhere later (that point is often a global page or more short of the
-//     prompt's end, its window then holding pages no window at the end
-//     does, so warming the end's lost the turn's prefix under pressure);
-//     any window a prefix match has used (a shared system prompt's). Warm
-//     stays until the page is reused;
+//   - warm, evicted last and written to RAM: global pages; the sliding
+//     windows ending where a later turn resumes; any window a prefix match
+//     has used (a shared system prompt's); a parked reply's window at its
+//     end (it resumes there). A later turn resumes at the prompt's end
+//     (rounded down to the global page; a next turn that renders the reply
+//     differently resumes there) and, for a sequence that read its prompt
+//     to its last full 16-token block, at its end (a next turn that carries
+//     the reply as generated: marked at release, so a window page passed
+//     during the reply and evicted meanwhile is gone, and that turn resumes
+//     at the prompt's end) -- but for a prompt that ends with system turns
+//     after the conversation (the bot's reminder and notices follow its
+//     history; the reply's own turn may follow them), where the first of
+//     them begins: the bot's next turn goes on there, its history then the
+//     reply's turn, and resumes nowhere later (that point is often a global
+//     page or more short of the prompt's end, its window then holding pages
+//     no window at the end does: warming the end's lost the turn's prefix
+//     under pressure). A prompt of system turns only (the bot's condense
+//     request) warms no window (its windows are tepid). A run of system
+//     turns longer than the scan (8,192 tokens) counts as none. Developer
+//     turns are not system turns here. Warm stays until the page is reused;
+//   - tepid, evicted after every cold page, kept on the card only: for a
+//     prompt that ends with system turns, the windows at its prompt's end
+//     and at its end (a client that keeps such a turn in its history and
+//     goes on after the reply);
 //   - cold, evicted first: every other sliding page (those a sequence passed
 //     inside its prompt or its reply), useful only to a branch at that point.
 // Within a tier the least recently used goes first, the deepest first among
@@ -171,8 +180,10 @@ public:
     // After the step: register the pages that became full, so later requests
     // can reuse them. `tokens` is every token of the sequence so far.
     void commit(int sequence, std::span<const std::int32_t> tokens);
-    // The sequence ended (finished, failed, or its client left).
-    void release(int sequence);
+    // The sequence ended (finished, failed, or its client left), or was
+    // parked (`parked`: it comes back for what it committed, so the window
+    // at its end is warm whatever its prompt's shape).
+    void release(int sequence, bool parked = false);
 
     // Page tables for the attention kernels: per group, the page holding each
     // page-sized run of positions, -1 where it was released behind the window.
@@ -232,7 +243,8 @@ public:
 
     struct Stats {
         std::int64_t pages = 0, free = 0, evictable = 0, held = 0, outstanding = 0, reserve = 0;
-        std::int64_t warm = 0;   // of the evictable, the warm tier
+        std::int64_t warm = 0;    // of the evictable, the warm tier
+        std::int64_t tepid = 0;   // and the tepid
         int live = 0, slots = 0;
         std::int64_t host_pages = 0;   // pages in RAM (the CPU tier)
     };
@@ -242,11 +254,13 @@ public:
     void verify() const;
 
 private:
+    // A cached page's eviction tier (see the prefix cache above): the lower goes first.
+    enum Heat : std::uint8_t { kCold = 0, kTepid = 1, kWarm = 2 };
     struct Page {
         std::int32_t refs = 0;
         int group = -1;
         bool cached = false;
-        bool warm = false;             // evicted after every cold page (see the prefix cache above)
+        Heat heat = kCold;             // it only rises until the page is taken again
         Digest key{};
         std::int64_t position = 0;     // first token it holds, for eviction order
         std::uint64_t used = 0;        // LRU stamp
@@ -267,10 +281,11 @@ private:
         std::int64_t credits = 0;      // pages credited to it (its limit that much less)
         std::int64_t prompt_tokens = 0;
         // Where a later turn resumes reading its prompt (a multiple of the
-        // global page; see the prefix cache above), and whether one may also
-        // resume after its reply.
+        // global page; see the prefix cache above), and whether its prompt
+        // ends with system turns (its windows at the prompt's end and after
+        // its reply then tepid).
         std::int64_t resume_at = 0;
-        bool resume_after_reply = true;
+        bool trailing_system = false;
         std::int64_t total_tokens = 0; // the tokens its limit funds: the prompt and the reply reserved so far
         std::int64_t held_until = 0;   // positions [0, held_until) have pages
         std::array<std::vector<std::int32_t>, kGroups> pages;
@@ -282,9 +297,9 @@ private:
     mutable std::mutex mu_;
     std::vector<Page> pages_;
     std::vector<std::int32_t> free_;
-    // Evictable cached pages ordered by (warm, used, -position): begin() goes first.
-    using EvictKey = std::tuple<bool, std::uint64_t, std::int64_t>;
-    static EvictKey evict_key(const Page& p) { return {p.warm, p.used, -p.position}; }
+    // Evictable cached pages ordered by (heat, used, -position): begin() goes first.
+    using EvictKey = std::tuple<Heat, std::uint64_t, std::int64_t>;
+    static EvictKey evict_key(const Page& p) { return {p.heat, p.used, -p.position}; }
     std::map<EvictKey, std::int32_t> evictable_;
     std::array<std::unordered_map<Digest, std::int32_t, DigestHash>, kGroups> cache_;
     std::vector<Sequence> sequences_;
@@ -318,15 +333,16 @@ private:
                              const std::vector<Digest>* hashes, bool cached, bool reserve);
     std::int32_t take_page(int sequence, int group, std::int64_t position);
     void hold(std::int32_t page);
-    // `warm`: the page is at a reuse point (it stays warm once marked).
-    void drop(std::int32_t page, bool warm);
+    // `heat`: the tier of the reuse point the page is at, if any (a page's
+    // tier only rises).
+    void drop(std::int32_t page, Heat heat);
     // A live sequence's limit by `delta`, its share of the totals with it.
     void adjust_limit(Sequence& s, std::int64_t delta);
-    // Makes warm the cached sliding pages of the window ending at `end` (a
-    // multiple of the global page, within the sequence's full blocks),
+    // Raises to `heat` the cached sliding pages of the window ending at `end`
+    // (a multiple of the global page, within the sequence's full blocks),
     // wherever they are: held, or already passed and evictable.
-    void warm_window(const Sequence& s, std::int64_t end);
-    void promote(std::int32_t page);
+    void warm_window(const Sequence& s, std::int64_t end, Heat heat);
+    void promote(std::int32_t page, Heat heat);
     void touch(std::int32_t page);
 };
 

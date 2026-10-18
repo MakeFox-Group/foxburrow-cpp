@@ -249,18 +249,22 @@ void conversations() {
 // the 6,016 its 6,040-token prompt ends at: its window holds 4 pages a group
 // the end's does not), a 1,500-token reply passing that point, then another
 // conversation's read filling the pool: the next turn must still resume at
-// 5,952 (it found 0 when the window at the prompt's end was warmed), and the
-// warm tier holds that one window for it, none at its prompt's end or after
-// its reply (117 global pages + 320).
+// 5,952 (the rule before 21973e99, the windows at the prompt's end and after
+// the reply warm, found 0: run against this test). That window is warm (117
+// global pages + 320); the windows at the prompt's end and after the reply
+// are tepid (20 + 320: kept after every cold page, for a client that goes on
+// after the reply). Then the other shapes: a client that keeps its system
+// turn and goes on after the reply resumes there under cold pressure; a
+// prompt ending with a user turn (no generation prompt) and one whose system
+// run is longer than the scan are plain prompts (nothing tepid); a parked
+// reply's window at its end is warm, and it resumes there.
 void bot_layout() {
     KvLimits limits;
     limits.pages = 3000;
     limits.slots = 8;
     limits.context = 65536;
     limits.step_tokens = 2048;
-    KvManager kv(limits);
-    constexpr std::int32_t kNewline = 107, kRoleModel = 4368, kRoleUser = 2364;
-    const auto history = prompt(6000, 900);
+    constexpr std::int32_t kNewline = 107, kRoleUser = 2364;
     const std::vector<std::int32_t> reminder_text = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
                                                      26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42};
     auto turn = [&](std::vector<std::int32_t>& t, std::int32_t role, const std::vector<std::int32_t>& body) {
@@ -271,37 +275,119 @@ void bot_layout() {
         t.push_back(kTurnEnd);
         t.push_back(kNewline);
     };
+    auto reply_turn = [&](std::vector<std::int32_t>& t) { t.insert(t.end(), {kTurn, kRoleModel, kNewline}); };
+    const auto history = prompt(6000, 900);
     auto a = history;
     turn(a, kRoleSystem, reminder_text);
-    a.insert(a.end(), {kTurn, kRoleModel, kNewline});
+    reply_turn(a);
     check(a.size() == 6040, "the bot-shaped prompt is 6,040 tokens, got " + std::to_string(a.size()));
-    auto r = kv.admit(a, {}, {}, 1500);
-    check(r.refusal == Refusal::None && r.cached_tokens == 0, "bot-shaped conversation admitted cold");
-    check(run(kv, r.sequence, a, 0, 2048, 1500), "bot-shaped conversation read and replied");
-    kv.release(r.sequence);
-    kv.verify();
-    check(kv.stats().warm == 117 + 320, "one window warm for a prompt ending with system turns: "
-          + std::to_string(kv.stats().warm) + " pages, want 437");
+    {
+        KvManager kv(limits);
+        auto r = kv.admit(a, {}, {}, 1500);
+        check(r.refusal == Refusal::None && r.cached_tokens == 0, "bot-shaped conversation admitted cold");
+        check(run(kv, r.sequence, a, 0, 2048, 1500), "bot-shaped conversation read and replied");
+        kv.release(r.sequence);
+        kv.verify();
+        check(kv.stats().warm == 117 + 320 && kv.stats().tepid == 20 + 320,
+              "a prompt ending with system turns: warm " + std::to_string(kv.stats().warm) + " (want 437), tepid "
+              + std::to_string(kv.stats().tepid) + " (want 340)");
 
-    const auto other = prompt(8000, 901);
-    auto ro = kv.admit(other, {}, {}, 10);
-    check(ro.refusal == Refusal::None, "the other conversation admitted");
-    check(run(kv, ro.sequence, other, 0, 2048, 10), "the other conversation read");
-    kv.release(ro.sequence);
-    kv.verify();
+        const auto other = prompt(8000, 901);
+        auto ro = kv.admit(other, {}, {}, 10);
+        check(ro.refusal == Refusal::None, "the other conversation admitted");
+        check(run(kv, ro.sequence, other, 0, 2048, 10), "the other conversation read");
+        kv.release(ro.sequence);
+        kv.verify();
 
-    // The next turn: the history, the reply as the bot stores it, the new
-    // message, the reminder again.
-    auto next = history;
-    turn(next, kRoleModel, prompt(1400, 902));
-    turn(next, kRoleUser, prompt(200, 903));
-    turn(next, kRoleSystem, reminder_text);
-    next.insert(next.end(), {kTurn, kRoleModel, kNewline});
-    r = kv.admit(next, {}, {}, 10);
-    check(r.refusal == Refusal::None && r.cached_tokens == 5952, "the bot's next turn resumes where its history "
-          "ended: cached " + std::to_string(r.cached_tokens) + " of 5952");
-    kv.release(r.sequence);
-    kv.verify();
+        // The next turn: the history, the reply as the bot stores it, the new
+        // message, the reminder again.
+        auto next = history;
+        turn(next, kRoleModel, prompt(1400, 902));
+        turn(next, kRoleUser, prompt(200, 903));
+        turn(next, kRoleSystem, reminder_text);
+        reply_turn(next);
+        r = kv.admit(next, {}, {}, 10);
+        check(r.refusal == Refusal::None && r.cached_tokens == 5952, "the bot's next turn resumes where its history "
+              "ended: cached " + std::to_string(r.cached_tokens) + " of 5952");
+        kv.release(r.sequence);
+        kv.verify();
+    }
+    {
+        // A client keeping a system note in its history: 3,000 tokens, the
+        // note, its reply (500) carried as generated, then a user turn. In
+        // 1,500 pages (660 the chunk reserve) its 1,160 cached leave 340
+        // free; another conversation's 2,500-token read takes 484 more, of
+        // its 605 cold: the tepid window after its reply is still there.
+        KvLimits small = limits;
+        small.pages = 1500;
+        KvManager kv(small);
+        auto b = prompt(3000, 910);
+        turn(b, kRoleSystem, reminder_text);
+        reply_turn(b);
+        auto r = kv.admit(b, {}, {}, 500);
+        check(r.refusal == Refusal::None && run(kv, r.sequence, b, 0, 2048, 500), "a kept system note read and replied");
+        kv.release(r.sequence);
+        kv.verify();
+        check(kv.stats().tepid == 20 + 160, "its windows at the prompt's end and after the reply are tepid: "
+              + std::to_string(kv.stats().tepid) + " pages, want 180");
+        const auto other = prompt(2500, 911);
+        auto ro = kv.admit(other, {}, {}, 1);
+        check(ro.refusal == Refusal::None && run(kv, ro.sequence, other, 0, 2048, 1), "the other read beside it");
+        kv.release(ro.sequence);
+        kv.verify();
+        auto next = b;
+        for (std::int64_t g = 0; g < 500; ++g) next.push_back(static_cast<std::int32_t>(1000 + g));   // as run() generated
+        next.insert(next.end(), {kTurnEnd, kNewline});
+        turn(next, kRoleUser, prompt(100, 912));
+        reply_turn(next);
+        r = kv.admit(next, {}, {}, 10);
+        check(r.refusal == Refusal::None && r.cached_tokens == 3520, "a kept system note's next turn resumes after its "
+              "reply: cached " + std::to_string(r.cached_tokens) + " of 3520");
+        kv.release(r.sequence);
+        kv.verify();
+    }
+    {
+        // Plain prompts: the last turn a user's (no generation prompt), and a
+        // system run past the scan. Both windows warm, none tepid.
+        KvManager kv(limits);
+        auto c = prompt(3000, 920);
+        turn(c, kRoleSystem, reminder_text);
+        turn(c, kRoleUser, prompt(40, 921));
+        auto r = kv.admit(c, {}, {}, 500);
+        check(r.refusal == Refusal::None && run(kv, r.sequence, c, 0, 2048, 500), "a prompt ending with a user turn ran");
+        kv.release(r.sequence);
+        kv.verify();
+        check(kv.stats().tepid == 0, "a prompt ending with a user turn has nothing tepid: "
+              + std::to_string(kv.stats().tepid));
+        auto d = prompt(1000, 922);
+        turn(d, kRoleSystem, prompt(9000, 923));
+        reply_turn(d);
+        r = kv.admit(d, {}, {}, 10);
+        check(r.refusal == Refusal::None && run(kv, r.sequence, d, 0, 2048, 10), "a long system run ran");
+        kv.release(r.sequence);
+        kv.verify();
+        check(kv.stats().tepid == 0, "a system run past the scan is a plain prompt: " + std::to_string(kv.stats().tepid)
+              + " tepid");
+    }
+    {
+        // Parked (the engine releases a reply it parks with `parked`): the
+        // window at its end is warm too (757 = 117 + 320 + 320; tepid only
+        // the prompt end's 20), and it comes back for all it committed.
+        KvManager kv(limits);
+        auto r = kv.admit(a, {}, {}, 1500);
+        check(r.refusal == Refusal::None && run(kv, r.sequence, a, 0, 2048, 1500), "the reply to park ran");
+        kv.release(r.sequence, true);
+        kv.verify();
+        check(kv.stats().warm == 757 && kv.stats().tepid == 20, "a parked reply's end is warm: warm "
+              + std::to_string(kv.stats().warm) + " (want 757), tepid " + std::to_string(kv.stats().tepid) + " (want 20)");
+        auto back = a;
+        for (std::int64_t g = 0; g < 1500; ++g) back.push_back(static_cast<std::int32_t>(1000 + g));
+        r = kv.admit(back, {}, {}, 100);
+        check(r.refusal == Refusal::None && r.cached_tokens == 7488, "the parked reply resumes at its end: cached "
+              + std::to_string(r.cached_tokens) + " of 7488");
+        kv.release(r.sequence);
+        kv.verify();
+    }
 }
 
 // A cached prefix's sliding window, pinned at admission, counts against the

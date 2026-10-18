@@ -322,11 +322,9 @@ class Conv:
     def answer_calls(self, tokens):
         """The last reply's tool calls answered, the results about `tokens` tokens in all; a reply prod
         ended with calls that made none here gets one (a chain step's prompt holds calls and results)."""
+        if not self.history or self.history[-1][0]["role"] != "assistant":
+            self.add({"role": "assistant", "content": None})
         m, t = self.history[-1]
-        if m["role"] != "assistant":
-            m = {"role": "assistant", "content": None}
-            self.add(m)
-            m, t = self.history[-1]
         if not m.get("tool_calls"):
             m["tool_calls"] = [{"id": f"call_{self.uid}_{len(self.history)}", "type": "function",
                                 "function": {"name": "SearchLORAs", "arguments": json.dumps({"keywords": ["fox"]})}}]
@@ -484,7 +482,10 @@ def run_round(c, ticket, items, scheduled):
             if k == 0:
                 next_turn(c, r)
             else:
-                c.answer_calls(int(r["input"] - c.prod_last - c.replied))
+                growth = int(r["input"] - c.prod_last - c.replied)
+                if growth < 0:
+                    c.trim(-growth)   # (prod's prompt shrank within the round: its history was trimmed)
+                c.answer_calls(max(0, growth))
                 if c.tokens() > CAP_IN:
                     c.condense()   # (the bot builds every completion's history afresh, condensing past its budget)
                 c.prod_last = r["input"]
@@ -602,7 +603,7 @@ if args.log:
         f.seek(log_mark)
         tail = f.read()
     ends = [(int(p), int(c), float(q), float(ft)) for p, c, q, ft in
-            re.findall(r" end: [^;]*; prompt (\d+) \((\d+) cached\).*?queued ([0-9.]+) s, first token (-?[0-9.]+) s", tail)]
+            re.findall(r" end: .*?; prompt (\d+) \((\d+) cached\).*?queued ([0-9.]+) s, first token (-?[0-9.]+) s", tail)]
     line("daemon: queued (s)", [q for _, _, q, _ in ends])
     line("daemon: first token, mostly read (s)", [ft for p, c, _, ft in ends if c < 0.5 * p and ft >= 0])
     line("daemon: read rate of those (tok/s)", [(p - c) / ft for p, c, _, ft in ends if c < 0.5 * p and ft > 0], "{:.0f}")

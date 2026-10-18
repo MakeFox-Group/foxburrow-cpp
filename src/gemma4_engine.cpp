@@ -648,8 +648,8 @@ void Engine::reserve_decodes() {
             }
             // (its pages are room now: the card is done with them, the step
             // before delivered, its draw waited on, none in flight while
-            // this runs, nor any chunk of its)
-            kv_.release(victim->slot);
+            // this runs, nor any chunk of its; the window it resumes at stays warm)
+            kv_.release(victim->slot, true);
             victim->slot = -1;
             ++ended_;
             parked.push_back(victim);

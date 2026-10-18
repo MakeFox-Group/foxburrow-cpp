@@ -1670,7 +1670,7 @@ instructions." (The persona's own message is `Personality:\n` + the
 persona, trimmed: the blank line before it and the newline after it, from
 its old place inside the one prompt, are gone.)
 
-### 6B.2a What else breaks reuse between turns (measured, then fixed in the bot)
+### 6B.2a What else breaks reuse between turns (measured; the bot change proposed, not built)
 
 A conversation's next turn reuses its cached prefix only up to the first
 change. The bot's history changes more than §5.2 first assumed:

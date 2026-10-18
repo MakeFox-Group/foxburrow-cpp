@@ -1514,8 +1514,11 @@ Block 9:
   gains `'EMBED'` (appended: `ALGORITHM=INSTANT, LOCK=NONE`, a short
   `lock_wait_timeout`, retried), and `llm_providers.kind
   enum('OPENAI','BURROW')`. On test and prod, on the owner's order only;
-  the bot's BURROW provider, EMBED queue and encoding cache wait on them
-  (the bot's master must run on prod's schema as it stands).
+  the bot's per-request burrow choice (`kind = 'BURROW'`: a burrow picked
+  from the `llm[]` status), EMBED queue and encoding cache wait on them
+  (the bot's master must run on prod's schema as it stands). A provider at
+  one burrow's fixed URL works today (the bot knows it for a foxburrow and
+  sends `queue: false`, bot eb0333b8).
 - **§6B.2a's image markers change what every provider reads**: the
   history's images become fixed text markers where they were sent, the
   last four images one block after the history. It makes later turns reuse
@@ -1525,10 +1528,12 @@ Block 9:
 - **The quality gates (§8, §8A)** wait on the corpus builder, which shares
   the bot's prompt building (so it follows the two items above). The
   quality-gated speedups wait on the gates: INT8 attention and W4A8 for
-  prompt reads (about half a cold read's time is attention and expert
-  GEMMs already at 46-65 TFLOPS in exact bf16/fp32), and a smaller KV
-  cache (bf16 kept, owner 2026-10-17: at eight conversations its reads are
-  a sixth of a step).
+  prompt reads (a cold 30K read, 6.2 s of kernels on 2026-10-18: global
+  attention 1.94 s at about 38 TFLOPS, the experts' grouped GEMMs 1.73 s
+  at 46-58, the dense GEMMs about 1.6 s at about 65, all in exact
+  bf16/fp32), and a smaller KV cache (bf16 kept, owner 2026-10-17: at
+  eight conversations at 1K, sliding attention's KV reads are about a
+  sixth of the 12.85 ms unprofiled step).
 
 ## Open items
 
@@ -1540,10 +1545,12 @@ Block 9:
   pages, charged once) and still reserves its whole sliding limit as new
   pages, so those card pages count twice, up to 5 x 64 a sequence, until
   the window slides past them (`drop`: a page its last holder lets go is
-  room again), so for a reply shorter than the window its whole life. For
+  room again; one another sequence still holds stays theirs), so for a
+  reply shorter than the window its whole life. For
   24 warm conversations of 300 tokens (each needing about 85 new pages) the
   engine bench's non-waiting submit was refused at 22 live with the pool
   2,200 pages from full by occupancy (169 promised a sequence). Bounded and
   safe (it refuses or waits, never overruns), it costs capacity: fixing it
-  means crediting a pinned page as room when its sequence lets it go
-  (§5.3, owner: quality before capacity for now).
+  means crediting, at admission (`admit_or_check`), the card's held window
+  pages against the new sequence's sliding limit (§5.3, owner: quality
+  before capacity for now).

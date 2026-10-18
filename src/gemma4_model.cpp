@@ -257,9 +257,12 @@ Weights load_gemma4_weights_direct(const std::filesystem::path& dir, torch::Devi
                 } else {
                     refuse("unexpected expert tensor " + key);
                 }
-                if (dst.sizes() != value.sizes() || dst.scalar_type() != value.scalar_type())
+                if (dst.sizes() != value.sizes() || dst.scalar_type() != value.scalar_type()
+                    || value.size(0) % kExpertTileRows != 0 || (value.size(1) * (kind == "packed" ? 8 : 32)) % 64 != 0)
                     refuse("unexpected expert layout " + key);
-                dst.copy_(value);
+                // (gate, up and down each a whole number of 16-row blocks: each
+                // part goes into the expert layout on its own)
+                dst.copy_(to_expert_layout(value));
                 ++expert_parts[layer];
                 continue;
             }
@@ -505,14 +508,16 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
     }
 
     if (fast && residual.size(0) <= kGemvChunkTokens) {
-        // Few tokens: every (token, slot) pair on the card, no host round trip;
-        // from kExpertsByExpertFrom tokens on by expert (each routed expert's
-        // weights read once, not once a pair: the same bits).
+        // Few tokens: on the card, no host round trip; from kExpertsTcFrom
+        // tokens on by expert on the tensor cores (each routed expert's
+        // weights read once, not once a pair), or else every (token, slot)
+        // pair.
         const auto uc = u.contiguous(), ic = top_i.contiguous(), wc = top_w.contiguous();
-        if (uc.size(0) >= kExpertsByExpertFrom && uc.size(0) <= kExpertsByExpertTokens
-            && L.experts_gate_up_packed.size(0) <= 256 && ic.size(1) <= 8)
-            return int4_experts_by_expert(uc, ic, wc, L.experts_gate_up_packed, L.experts_gate_up_scales,
-                                          L.experts_down_packed, L.experts_down_scales, live, 0);
+        if (uc.size(0) >= kExpertsTcFrom && uc.size(0) <= kExpertsTcTokens && L.experts_gate_up_packed.size(0) <= 256
+            && ic.size(1) <= 8
+            && reinterpret_cast<std::uintptr_t>(uc.data_ptr()) % 16 == 0)
+            return int4_experts_tc(uc, ic, wc, L.experts_gate_up_packed, L.experts_gate_up_scales,
+                                   L.experts_down_packed, L.experts_down_scales, live, 0);
         std::vector<torch::Tensor> parts;
         for (std::int64_t r = 0; r < uc.size(0); r += kGemvMaxTokens) {
             const auto n = std::min(kGemvMaxTokens, uc.size(0) - r);
@@ -538,10 +543,12 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
         if (s.empty()) continue;
         const auto slot = torch::tensor(s, torch::kInt64).to(residual.device());
         const auto token = slot.floor_divide(c.top_k);
+        // (each expert's rows out of the expert layout first)
         const auto gate_up = torch::matmul(u.index_select(0, token),
-            dequantize_int4(L.experts_gate_up_packed[e], L.experts_gate_up_scales[e]).t());
+            dequantize_int4(from_expert_layout(L.experts_gate_up_packed[e]), from_expert_layout(L.experts_gate_up_scales[e])).t());
         const auto h = torch::gelu(gate_up.narrow(1, 0, I), "tanh") * gate_up.narrow(1, I, I);
-        const auto y = torch::matmul(h, dequantize_int4(L.experts_down_packed[e], L.experts_down_scales[e]).t());
+        const auto y = torch::matmul(
+            h, dequantize_int4(from_expert_layout(L.experts_down_packed[e]), from_expert_layout(L.experts_down_scales[e])).t());
         out.index_add_(0, token, y.to(torch::kFloat32) * top_w.reshape(-1).index_select(0, slot).unsqueeze(1));
     }
     return out.to(residual.scalar_type());

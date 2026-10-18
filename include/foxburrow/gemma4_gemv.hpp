@@ -61,6 +61,26 @@ std::vector<torch::Tensor> int4_gemv_split(const torch::Tensor& x, const torch::
 // checked, by gemma4_engine_check, not assumed.
 torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up);
 
+// The expert stacks' layout, which every expert kernel reads (the loader
+// puts the stacks in it: to_expert_layout). Each block of kExpertTileRows
+// rows of a stack (rows counted over the stack: expert e's row n is e * N +
+// n, N a multiple of 16) holds its columns in units of 256 (kExpertUnitWords
+// packed words, kExpertUnitScales scales; the last unit narrower when K is
+// not a multiple of 256), a unit's 16 rows one after another. A tensor-core
+// stage of 16 rows by one unit is then one contiguous 2 KB read; rows whole,
+// a stage was 16 pieces of 128 bytes 1,408 apart, and DRAM delivered 11%
+// more than was asked for (gemma4_gemv_bench, the gate/up of 32 tokens: 274
+// → 247 MB, 306 → 275 µs). Only places within a block move: a row's words
+// keep their order, and a word's scale is still the one at a quarter of its
+// place, so dequantize_int4 of a stack gives its weights in the same layout.
+inline constexpr std::int64_t kExpertTileRows = 16;
+inline constexpr std::int64_t kExpertUnitWords = 32;
+inline constexpr std::int64_t kExpertUnitScales = 8;
+// Row-major [..., N, W] int32 packed words or bf16 scales to the layout, and
+// back (torch ops, any device): N a multiple of kExpertTileRows.
+torch::Tensor to_expert_layout(const torch::Tensor& rows);
+torch::Tensor from_expert_layout(const torch::Tensor& stack);
+
 // The routed experts of one layer for few tokens, without leaving the card:
 // for every (token, slot) pair, gate/up from the expert's stacked int4
 // weights, GELU-tanh(gate) * up, down, scaled by the routing weight; the
@@ -69,33 +89,45 @@ torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up);
 //   experts int64 [M, top_k]       weights fp32 [M, top_k]
 //   gate_up packed int32 [E, 2I, hidden/8], scales bf16 [E, 2I, hidden/32]
 //   down    packed int32 [E, hidden, I/8],  scales bf16 [E, hidden, I/32]
-// Returns bf16 [M, hidden]. Two launches (gate/up rows with their GeGLU; down
-// rows with the slots' weighted sum); top_k <= 8. `live` (int32 [1] on the
-// card, read there, or undefined): the tokens from `first` + live on are a
-// captured step's padding, their work skipped and their rows zero.
+// the stacks in the expert layout, hidden and I multiples of 64. Returns bf16
+// [M, hidden]. Two launches (gate/up rows with their GeGLU; down rows with
+// the slots' weighted sum); top_k <= 8. `live` (int32 [1] on the card, read
+// there, or undefined): the tokens from `first` + live on are a captured
+// step's padding, their work skipped and their rows zero.
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales,
                            const torch::Tensor& live = {}, std::int64_t first = 0);
-// The same by expert: the pairs listed by expert on the card, then a block
-// an (expert routed to, rows) applying each weight row to all that expert's
-// pairs (their inputs in shared memory), so each routed expert's weights are
-// read once a step, not once a pair. Four launches (the lists, gate/up with
-// GeGLU, down, the slots' sum); at most kExpertsByExpertTokens tokens of 8
-// slots, 256 experts. Bit for bit int4_experts's (gemma4_engine_check).
-// `experts` must lie in [0, E), as a top-k makes them: a pair with an id
-// outside is no expert's, and its slot's part (so its token's row) is
-// undefined (the pair kernels would read past the stacks).
-// Taken from kExpertsByExpertFrom tokens on (gemma4_gemv_bench, "experts
-// routed", a layer's experts routed at random: 16 tokens 494 → 455 µs, 24
-// 765 → 598, 32 1,004 → 717; below 16 the pair kernels are faster, 8 tokens
-// 245 against 279: with fewer pairs an expert they share less).
-inline constexpr std::int64_t kExpertsByExpertFrom = 16;
-inline constexpr std::int64_t kExpertsByExpertTokens = 64;
-torch::Tensor int4_experts_by_expert(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
-                                     const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
-                                     const torch::Tensor& down_packed, const torch::Tensor& down_scales,
-                                     const torch::Tensor& live = {}, std::int64_t first = 0);
+// The same by expert on the tensor cores: the pairs listed by expert on the
+// card, then a block a (routed expert, rows) and a warp a tile of 16 rows
+// (gate/up: 16 intermediate indices' gate and up rows, GeGLU in its
+// epilogue; down: 64 rows) against its pairs' inputs 8 at a time (mma.sync
+// m16n8k16 on the int4 weights unpacked to bf16, fp32 sums, tc_gemv's
+// arithmetic), so each routed expert's weights are read once a step, not
+// once a pair; the slots' sum in down's last blocks. Three launches; at most
+// kExpertsTcTokens tokens of 8 slots, 256 experts. A pair's result depends
+// on its row, its input and K only, never on the batch or its place in it
+// (gemma4_engine_check); not int4_experts's bits (another order of sums: the
+// check bounds the difference). `experts` must lie in [0, E), as a top-k
+// makes them: a pair with an id outside is left out, its token's row
+// undefined.
+// Alone (gemma4_gemv_bench, "experts routed", a layer's experts routed at
+// random, µs): 1 token 42.5, 2 74.8, 4 130, 8 226, 16 347, 32 474 (788 GB/s
+// of the distinct experts' bytes), 64 564; the pair kernels in the expert
+// layout 46.2, 78.8, 153, 303, 603, 1,229, 2,471, and in rows 43.4, 73.1,
+// 131, 244, 485, 1,001, 1,995. It replaced CUDA-core kernels by expert (bit
+// for bit the pair kernels', as busy computing as reading: 16 tokens 455, 32
+// 709, 64 1,150 µs). In the engine's step, beside the dense MLP on the other
+// stream, the pair kernels still win at one token (gemma4_engine_bench, 2K
+// context, tok/s in total, pair kernels / tensor cores: 1 stream 223.3 /
+// 215, 2 326 / 329, 4 443 / 502, 8 537 / 758): decode steps take it from
+// kExpertsTcFrom tokens to kExpertsTcTokens.
+inline constexpr std::int64_t kExpertsTcFrom = 2;
+inline constexpr std::int64_t kExpertsTcTokens = 64;
+torch::Tensor int4_experts_tc(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                              const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                              const torch::Tensor& down_packed, const torch::Tensor& down_scales,
+                              const torch::Tensor& live = {}, std::int64_t first = 0);
 // The same in four launches, a kernel a step: the reference that
 // gemma4_engine_check compares int4_experts with, bit for bit.
 torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,

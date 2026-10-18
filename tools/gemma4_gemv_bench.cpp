@@ -176,8 +176,8 @@ void experts_routed(const char* name, std::int64_t M, std::int64_t E, std::int64
     distinct /= kLaunches;
     const auto weights = torch::full({M, top_k}, 1.0f / static_cast<float>(top_k),
                                      torch::TensorOptions().device(dev).dtype(torch::kFloat32));
-    // (in slices of kGemvMaxTokens, as routed_experts ran them before the
-    // experts went by expert)
+    // (in slices of kGemvMaxTokens, as routed_experts runs them below
+    // kExpertsTcFrom tokens; the random stacks are as good in any layout)
     const auto by_pair = [&](const torch::Tensor& p) {
         std::vector<torch::Tensor> parts;
         for (std::int64_t r = 0; r < M; r += kGemvMaxTokens) {
@@ -198,18 +198,21 @@ void experts_routed(const char* name, std::int64_t M, std::int64_t E, std::int64
     });
     const double grouped = time_graph(
         [&](int i) { (void)int4_experts_grouped(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
-    const double by_expert = time_graph(
-        [&](int i) { (void)int4_experts_by_expert(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
-    // (by expert against the pair kernels, bit for bit, on every routing)
-    bool same = true;
-    for (int i = 0; i < kLaunches; ++i)
-        same = same && torch::equal(int4_experts_by_expert(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s),
-                                    by_pair(picks[static_cast<std::size_t>(i)]));
+    const double tc = time_graph(
+        [&](int i) { (void)int4_experts_tc(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
+    // (the tensor cores' sums in another order: how far from the pair kernels)
+    double tc_gap = 0, tc_scale = 0;
+    for (int i = 0; i < kLaunches; ++i) {
+        const auto want = by_pair(picks[static_cast<std::size_t>(i)]).to(torch::kFloat32);
+        const auto got = int4_experts_tc(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s).to(torch::kFloat32);
+        tc_gap = std::max(tc_gap, (got - want).abs().max().item<double>());
+        tc_scale = std::max(tc_scale, want.abs().max().item<double>());
+    }
     const double bytes = distinct * static_cast<double>(3 * H * I / 2 + 3 * H * I / 32 * 2);
-    std::printf("%-22s M=%-2lld %.1f distinct experts  few-token %8.2f us  grouped %8.2f us  by expert %8.2f us  "
-                "(%6.0f / %6.0f / %6.0f GB/s of distinct bytes)%s\n",
-                name, static_cast<long long>(M), distinct, few, grouped, by_expert, bytes / few / 1e3, bytes / grouped / 1e3,
-                bytes / by_expert / 1e3, same ? "; by expert the same bits" : "; by expert DIFFERS");
+    std::printf("%-22s M=%-2lld %.1f distinct experts  few-token %8.2f us  grouped %8.2f us  tensor cores %8.2f us  "
+                "(%4.0f / %4.0f / %4.0f GB/s of distinct bytes); tensor cores within %.3g of %.3g\n",
+                name, static_cast<long long>(M), distinct, few, grouped, tc, bytes / few / 1e3, bytes / grouped / 1e3,
+                bytes / tc / 1e3, tc_gap, tc_scale);
 }
 
 // "overlap" (asked for by name only): a decode-like step (30 layers of the
@@ -361,7 +364,7 @@ int main(int argc, char** argv) {
     dense("lm head", 4, 262144, 2816, dev);
     dense("lm head", 16, 262144, 2816, dev);
     experts("experts", 4, 128, 8, 2816, 704, dev);
-    for (const std::int64_t m : {1, 2, 4, 8, 16, 24, 32})
+    for (const std::int64_t m : {1, 2, 4, 8, 16, 24, 32, 64})
         experts_routed("experts routed", m, 128, 8, 2816, 704, dev);
     overlap(dev);
     return 0;

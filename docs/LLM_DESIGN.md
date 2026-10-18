@@ -1870,14 +1870,36 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      launches (gate/up with GeGLU; down with the slots' weighted sum), each
      at 75-85% of DRAM at 4 × 30K. The one-launch persistent decode kernel
      is still to do.
-   - **Weight-major for 16-64 tokens, built (2026-10-18):** the pairs
-     listed by expert on the card, each routed expert's weights read once
-     a step and applied to all its pairs (their inputs in shared memory),
-     the same bits as the pair kernels; a layer at 32 tokens 1,004 → 717
-     µs, 32 conversations 1,386 → 1,605 tok/s together. Below 16 tokens the
-     pair kernels stay (faster there). Still CUDA-core sums, not the MMA
-     tensor-core tiles the item names: at about 520-600 GB/s it is not at
-     the card's rate yet.
+   - **Weight-major on the tensor cores for 2-64 tokens, built (2026-10-18;
+     a win, kept):** the pairs listed by expert on the card; a block a
+     (routed expert, 16 intermediate indices or 64 down rows), a warp a tile
+     of 16 rows; mma.sync m16n8k16 with the step's pairs on N (8 a pass),
+     the int4 weights unpacked to bf16 in registers, fp32 sums; GeGLU in
+     gate/up's epilogue, the slots' weighted sum in down's last blocks
+     (three launches). A pair's result depends on its row, its input and K
+     only, never on the batch. A layer at random routing, alone: 8 tokens
+     244 → 226 µs, 32 1,001 → 474 (788 GB/s of the distinct experts' bytes,
+     of the card's 840), 64 1,995 → 564. In the engine: 8 conversations at
+     1K 620 → 730 tok/s together (760 at 2K; vLLM 745), 4 at 1K 488 → 511,
+     4 at 30K 99 → 108 each. One token stays on
+     the pair kernels: alone the tensor cores are faster (42.5 against 46.2
+     µs), but beside the dense MLP on the other stream the step was slower
+     (1 stream 223 against 215 tok/s). It replaced the CUDA-core
+     weight-major kernels of 16-64 tokens (bit for bit the pair kernels', as
+     busy computing as reading: 32 tokens 717 µs).
+   - **The experts' stacks in a tile layout (2026-10-18; a win, kept):**
+     each 16-row block's columns in 256-wide units, a unit's 16 rows one
+     after another (gemma4_gemv.hpp, to_expert_layout; the loader writes
+     it). A tensor-core stage is then one contiguous 2 KB read: rows whole,
+     DRAM delivered 1.25x the bytes asked for, 1.125x (a plain read's own) in
+     the layout (the gate/up of 32 tokens 306 → 275 µs). The prompt read's
+     grouped GEMM gained more: 64 tokens 3,008 → 1,304 µs. The pair kernels
+     lost a little alone (1 token 43.4 → 46.2 µs) and nothing in the
+     engine's step (223.6 → 223.3 tok/s).
+   - Still to do: the one-launch persistent kernel (the routing lists in
+     the router's last block, then gate/up and down without the launches
+     between; the routing kernel is 2.7 µs of a 1-token step's 43), which
+     may also take one token.
 7. **KV quantisation and the cache write:** RoPE (partial, proportional),
    quantisation and the paged write fused into one kernel.
    - fp8_e5m2 (2 mantissa bits) is compared against **INT8 KV with per-token,

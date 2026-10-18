@@ -205,6 +205,34 @@ int main(int argc, char** argv) {
                   << " (mean|ref| " << mean_ref << ") " << (grouped_ok ? "agree" : "DIFFER") << "\n";
         if (!grouped_ok) return 1;
 
+        // The expert layout read as the loader wrote it: one token through the
+        // pair kernels against its experts' rows out of the layout,
+        // dequantised, by matmul (the reference path), within the grouped
+        // bound; and the layout and back the stacks unchanged.
+        {
+            const auto& dp = L.experts_down_packed;
+            const auto& ds = L.experts_down_scales;
+            const auto u1 = u.narrow(0, 0, 1).contiguous(), i1 = i.narrow(0, 0, 1).contiguous(), w1 = w.narrow(0, 0, 1).contiguous();
+            const std::int64_t I = weights.config.expert_intermediate;
+            auto ref = torch::zeros({1, weights.config.hidden}, opts.dtype(torch::kFloat32));
+            const auto picked = i1.to(torch::kCPU);
+            for (std::int64_t j = 0; j < i1.size(1); ++j) {
+                const auto e = picked[0][j].item<std::int64_t>();
+                const auto gu = torch::matmul(u1, dequantize_int4(from_expert_layout(gp[e]), from_expert_layout(gs[e])).t());
+                const auto hh = torch::gelu(gu.narrow(1, 0, I), "tanh") * gu.narrow(1, I, I);
+                const auto y = torch::matmul(hh, dequantize_int4(from_expert_layout(dp[e]), from_expert_layout(ds[e])).t());
+                ref += y.to(torch::kFloat32) * w1[0][j];
+            }
+            const auto got1 = int4_experts(u1, i1, w1, gp, gs, dp, ds).to(torch::kFloat32);
+            const double d = (got1 - ref).abs().max().item<double>(), r = ref.abs().max().item<double>();
+            const bool round_trip = torch::equal(to_expert_layout(from_expert_layout(gp.narrow(0, 0, 2))), gp.narrow(0, 0, 2))
+                                 && torch::equal(to_expert_layout(from_expert_layout(ds.narrow(0, 0, 2))), ds.narrow(0, 0, 2));
+            const bool layout_ok = torch::isfinite(got1).all().item<bool>() && d <= 0.01 * r && round_trip;
+            std::cout << "expert layout: pair kernels vs rows by matmul max|d| " << d << " (max|ref| " << r << "), round trip "
+                      << (round_trip ? "exact" : "CHANGES") << ": " << (layout_ok ? "agree" : "DIFFER") << "\n";
+            if (!layout_ok) return 1;
+        }
+
         // The two-launch few-token experts against the four-launch reference,
         // bit for bit: one token, seven, sixteen, routed at random.
         bool two_launch_ok = true;
@@ -218,40 +246,59 @@ int main(int argc, char** argv) {
         std::cout << "two-launch experts vs four-launch: " << (two_launch_ok ? "identical" : "DIFFER") << "\n";
         if (!two_launch_ok) return 1;
 
-        // The few-token experts by expert against the pair kernels (a slice
-        // of 16 tokens at a time, as routed_experts ran them), bit for bit:
-        // 1, 16, 24, 32 and 64 tokens routed at random, and 32 of which a
-        // captured step's padding begins at live 0 (every row), 16 (a slice's
-        // edge), 23, or past them all (37: none).
-        const auto by_pair = [&](const torch::Tensor& ur, const torch::Tensor& ir, const torch::Tensor& wr,
-                                 const torch::Tensor& live) {
+        // The tensor-core experts by expert against the pair kernels (a
+        // slice of 16 tokens at a time, as routed_experts runs them), within
+        // the grouped kernels' bound (another order of sums): 1, 8, 16, 24,
+        // 32 and 64 tokens routed at random. A token's row must not depend on
+        // the tokens with it: the first rows of 64 tokens are those of 1, 8
+        // and 23 alone, bit for bit. And 32 of which a captured step's
+        // padding begins at live 0 (every row), 16, 23, or past them all (37:
+        // none): the rows before it those without padding, the rest zero.
+        const auto by_pair = [&](const torch::Tensor& ur, const torch::Tensor& ir, const torch::Tensor& wr) {
             std::vector<torch::Tensor> parts;
             for (std::int64_t r = 0; r < ur.size(0); r += kGemvMaxTokens) {
                 const auto n = std::min(kGemvMaxTokens, ur.size(0) - r);
                 parts.push_back(int4_experts(ur.narrow(0, r, n), ir.narrow(0, r, n).contiguous(), wr.narrow(0, r, n).contiguous(),
-                                             gp, gs, L.experts_down_packed, L.experts_down_scales, live, r));
+                                             gp, gs, L.experts_down_packed, L.experts_down_scales));
             }
             return torch::cat(parts, 0);
         };
-        bool by_expert_ok = true;
-        for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{16}, std::int64_t{24}, std::int64_t{32}, std::int64_t{64}}) {
-            const auto ur = u.narrow(0, 0, rows).contiguous();
-            const auto ir = i.narrow(0, 0, rows).contiguous(), wr = w.narrow(0, 0, rows).contiguous();
-            by_expert_ok = by_expert_ok
-                && torch::equal(int4_experts_by_expert(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales),
-                                by_pair(ur, ir, wr, torch::Tensor()));
+        const auto tc = [&](std::int64_t rows, const torch::Tensor& live) {
+            return int4_experts_tc(u.narrow(0, 0, rows).contiguous(), i.narrow(0, 0, rows).contiguous(),
+                                   w.narrow(0, 0, rows).contiguous(), gp, gs, L.experts_down_packed, L.experts_down_scales,
+                                   live, 0);
+        };
+        bool tc_experts_ok = true;
+        double tc_max_d = 0, tc_max_ref = 0;
+        for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{8}, std::int64_t{16}, std::int64_t{24},
+                                        std::int64_t{32}, std::int64_t{64}}) {
+            const auto want_r = by_pair(u.narrow(0, 0, rows).contiguous(), i.narrow(0, 0, rows).contiguous(),
+                                        w.narrow(0, 0, rows).contiguous()).to(torch::kFloat32);
+            const auto got_r = tc(rows, torch::Tensor()).to(torch::kFloat32);
+            const double d = (got_r - want_r).abs().max().item<double>(), ref = want_r.abs().max().item<double>();
+            const double mean_d_r = (got_r - want_r).abs().mean().item<double>(), mean_ref_r = want_r.abs().mean().item<double>();
+            tc_experts_ok = tc_experts_ok && torch::isfinite(got_r).all().item<bool>() && d <= 0.01 * ref
+                         && mean_d_r <= 0.004 * mean_ref_r;
+            tc_max_d = std::max(tc_max_d, d);
+            tc_max_ref = std::max(tc_max_ref, ref);
         }
+        const auto tc64 = tc(64, torch::Tensor());
+        bool tc_invariant = true;
+        for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{8}, std::int64_t{23}})
+            tc_invariant = tc_invariant && torch::equal(tc(rows, torch::Tensor()), tc64.narrow(0, 0, rows));
+        bool tc_padding_ok = true;
         for (const int live_from : {0, 16, 23, 37}) {
-            const auto ur = u.narrow(0, 0, 32).contiguous();
-            const auto ir = i.narrow(0, 0, 32).contiguous(), wr = w.narrow(0, 0, 32).contiguous();
             const auto live = torch::full({1}, live_from, torch::TensorOptions().dtype(torch::kInt32).device(device));
-            const auto got = int4_experts_by_expert(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales, live, 0);
-            const auto padding = 32 - std::min(32, live_from);
-            by_expert_ok = by_expert_ok && torch::equal(got, by_pair(ur, ir, wr, live))
-                        && (padding == 0 || got.narrow(0, 32 - padding, padding).abs().max().item<float>() == 0.f);
+            const auto got_p = tc(32, live);
+            const auto kept = std::min(32, live_from), padding = 32 - kept;
+            tc_padding_ok = tc_padding_ok && torch::equal(got_p.narrow(0, 0, kept), tc64.narrow(0, 0, kept))
+                         && (padding == 0 || got_p.narrow(0, kept, padding).abs().max().item<float>() == 0.f);
         }
-        std::cout << "experts by expert vs per pair: " << (by_expert_ok ? "identical" : "DIFFER") << "\n";
-        if (!by_expert_ok) return 1;
+        std::cout << "tensor-core experts vs per pair: max|d| " << tc_max_d << " (max|ref| " << tc_max_ref << ") "
+                  << (tc_experts_ok ? "agree" : "DIFFER") << ", a token's row "
+                  << (tc_invariant ? "the same with any tokens" : "DEPENDS on the tokens with it") << ", padding "
+                  << (tc_padding_ok ? "zero and the rest unchanged" : "WRONG") << "\n";
+        if (!tc_experts_ok || !tc_invariant || !tc_padding_ok) return 1;
 
         // The per-head norm + RoPE kernel against the op chain: bit for bit,
         // at both head widths, with and without a norm weight, far positions.
@@ -463,15 +510,38 @@ int main(int argc, char** argv) {
     }
     c10::cuda::CUDACachingAllocator::emptyCache();
 
-    // The pool: what the card has left, less a margin for the step's working set.
-    std::size_t free = 0, total = 0;
-    cudaMemGetInfo(&free, &total);
-    const std::int64_t page_bytes = 5 * kRegion * 2;
+    // The pool: what the card has left less the steps' working set, measured
+    // by a probe engine as the daemon measures it (llm_service.cpp). (A fixed
+    // 3 GiB margin left the jump-forward check's engines decoding without
+    // graphs: the working set is 1.96 GiB, the graphs 1.1.)
+    const auto card_free = [] {
+        std::size_t free = 0, total = 0;
+        cudaMemGetInfo(&free, &total);
+        return free;
+    };
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    const std::int64_t page_bytes = kLayersPerGroup * kRegion * 2;
     EngineConfig config;
     config.slots = 32;
     config.context = 65536;
     config.step_tokens = 2048;
-    config.pages = static_cast<std::int64_t>((free - std::min<std::size_t>(free / 2, std::size_t{3} << 30)) / page_bytes);
+    std::size_t working = 0;
+    {
+        auto probe = config;
+        probe.pages = KvManager::chunk_reserve(config.step_tokens) + 1;
+        probe.measure = true;
+        const auto before = card_free();
+        const Engine probe_engine(weights, tokenizer, probe);
+        if (!probe_engine.measure_failure().empty()) {
+            std::cout << "the engine's largest steps did not run: " << probe_engine.measure_failure() << "\n";
+            return 1;
+        }
+        const auto pool = static_cast<std::size_t>((probe.pages + 1) * page_bytes);
+        const auto after = card_free();
+        working = before > after + pool ? before - after - pool : 0;
+    }
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    config.pages = static_cast<std::int64_t>((card_free() - working) / static_cast<std::size_t>(page_bytes)) - 1;
     spdlog::info("engine check: {} pages ({:.2f} GiB) for KV", config.pages,
                  static_cast<double>(config.pages * page_bytes) / (1u << 30));
     // (an optional: ended before the parking check's own engines are made)
@@ -647,6 +717,7 @@ int main(int argc, char** argv) {
         EngineConfig c = config;
         c.pages = pages;
         c.reply_reserve = 64;
+        c10::cuda::CUDACachingAllocator::emptyCache();   // (the engine before's graphs' pools back to the card)
         Engine pair_engine(weights, tokenizer, c);
         std::vector<std::shared_ptr<GenerationStream>> pair;
         for (int k = 0; k < 2; ++k) {
@@ -730,6 +801,7 @@ int main(int argc, char** argv) {
     auto run_copy = [&](bool speculate, std::uint64_t& drafted, std::uint64_t& kept, double& seconds) {
         EngineConfig c = config;
         c.speculate = speculate;
+        c10::cuda::CUDACachingAllocator::emptyCache();
         Engine copy_engine(weights, tokenizer, c);
         GenerationRequest r;
         r.prompt = copy_prompt;
@@ -799,6 +871,7 @@ int main(int argc, char** argv) {
     auto run_json = [&](bool jump) {
         EngineConfig c = config;
         c.jump_forward = jump;
+        c10::cuda::CUDACachingAllocator::emptyCache();
         Engine json_engine(weights, tokenizer, c);
         GenerationRequest r;
         r.prompt = json_prompt;
@@ -861,6 +934,7 @@ int main(int argc, char** argv) {
         EngineConfig c = config;
         c.overlap = overlap;
         c.speculate = false;
+        c10::cuda::CUDACachingAllocator::emptyCache();
         Engine overlap_engine(weights, tokenizer, c);
         auto run = [&](std::int64_t max_tokens, Overlap& out) {
             const double temperatures[] = {0.0, 0.8, 1.0, 0.7};

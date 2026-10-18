@@ -1508,6 +1508,49 @@ Block 9:
   experts at 4-16 tokens (they run at 625-710 GB/s), or a smaller KV
   (quality-gated, §8; the owner keeps bf16 for now).
 
+Block 10 (owner 2026-10-18: tensor-core expert kernels first):
+- **The card's read ceiling**: a plain streaming read on the 3090 Ti
+  reaches 840 GB/s (83% of its 1,008 GB/s spec; the 5070 beside it 641 of
+  672, 95%). ncu: DRAM 97% busy, at 10,251 MHz (P2: the 3090 Ti's 10,501
+  MHz less 2.4%), reading 1.146x the sectors L2 asked for. Raised with
+  the owner (a 3090 measures about 93% of its spec).
+- **The experts' stacks in a tile layout** (§7 item 6): the tensor-core
+  kernel read a 16-row tile's unit as 16 pieces of 128 bytes 1,408 apart,
+  and DRAM delivered 1.25x the bytes asked for (a plain read 1.125x), the
+  scales' 4-byte pieces 1.86x. Each 16-row block's columns in 256-wide
+  units, a unit's rows one after another (`to_expert_layout`, written by
+  the loader; `from_expert_layout` for the reference path): the gate/up of
+  32 tokens 274 → 247 MB from DRAM, 306 → 275 µs. Every expert kernel
+  reads it; the grouped GEMM of a prompt read gained most (64 tokens 3,008
+  → 1,304 µs, 32 2,540 → 1,154). The engine check reads one token through
+  the pair kernels against the rows out of the layout by matmul.
+- **Tensor-core experts by expert** (`int4_experts_tc`): a warp a 16-row
+  tile with its own two-stage ring, mma.sync with the pairs on N; gate/up's
+  two warps meet in shared memory for GeGLU, down's last block of each
+  64-row group adds the slots (the slot-sum launch gone). Steps: one warp a
+  block carrying its tiles in lockstep, latency-bound (1 token 50.3 µs);
+  a warp a tile 44.7; two stages, not three, 42.8; registers capped to 90
+  for 9 and 5 blocks an SM (2 tokens' gate/up and 1 token's down had run a
+  few blocks in a second wave) 42.5. Tried and dropped: four or five
+  stages, half a unit a stage, 32 down rows a block, an evict-first hint
+  alone (1%), the routing list kernel's serial scan (now a shuffle scan).
+  Alone, µs a layer: 1 42.5, 2 74.8, 4 130, 8 226, 16 347, 32 474, 64 564
+  (the pair kernels in rows 43.4, 73.1, 131, 244, 485, 1,001, 1,995; the
+  CUDA-core by-expert ones it replaced 455 at 16, 709 at 32).
+- **In the engine** (engine bench, `--no-speculate`, tok/s in total): 1
+  stream at 2K 223.6 → 222.9 (the pair kernels kept at one token: the
+  tensor cores gave 215 there, beside the dense MLP on the other stream);
+  4 at 1K 488 → 511; 8 at 1K 620 → 730 (vLLM 745), at 2K 760; 4 at 30K 99
+  → 108 each. At 2K the pair kernels in the layout against the tensor
+  cores: 2 streams 326 / 329, 4 443 / 502, 8 537 / 758. 24 and 32
+  conversations are refused by the over-reservation (Open items).
+- Engine check: every check passes (tensor-core experts within 0.0078 of
+  10.4 against the pair kernels at 1-64 tokens; a token's row the same
+  with any tokens; padding zero; greedy cases 31/31, 10/64 then a
+  near-tie, 64/64). Its pool now sized from a probe engine as the daemon
+  sizes its own, and the card's cache emptied before each of its engines
+  (the jump-forward engines had captured no graphs).
+
 ## Waiting on the owner (2026-10-18)
 
 - **The bot side of §6B needs two schema changes** (§6.5): `queue.type`

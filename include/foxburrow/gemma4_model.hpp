@@ -77,7 +77,8 @@ struct Layer {
     torch::Tensor per_expert_scale; // bf16 [experts]
     // Experts stacked, gate and up together: int4 [E, 2*inter, hidden/8] with
     // scales [E, 2*inter, hidden/32]; down int4 [E, hidden, inter/8] with
-    // scales [E, hidden, inter/32].
+    // scales [E, hidden, inter/32]; all four in the expert layout
+    // (gemma4_gemv.hpp: to_expert_layout).
     torch::Tensor experts_gate_up_packed, experts_gate_up_scales;
     torch::Tensor experts_down_packed, experts_down_scales;
     float layer_scalar = 1.0f;

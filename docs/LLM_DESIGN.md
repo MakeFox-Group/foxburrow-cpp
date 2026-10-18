@@ -1659,10 +1659,14 @@ The wording does not change; only its position moves, so behaviour on every
 provider is otherwise unchanged.
 
 **Built (bot 0b237995):** `BuildSystemPrompt()` is the text that never
-varies (it says the personality follows), `BuildPersonaPromptAsync()` the
-second system message (`Personality:` + the persona), then user details,
-language, history, trial notice and reminders as before; `BuildToolSchema()`
-emits the tools sorted by name (ordinal).
+varies, `BuildPersonaPromptAsync()` the second system message
+(`Personality:` + the persona), then user details, language, history, trial
+notice and reminders as before, and after them, as before, the request's
+extra messages (a tool call's follow-up) and a rejected reply's corrections;
+`BuildToolSchema()` emits the tools sorted by name (ordinal). One line of
+wording was added, so the static text can refer to what moved: "Your
+personality is given in the system message that follows these
+instructions."
 
 ### 6B.2a What else breaks reuse between turns (measured, then fixed in the bot)
 

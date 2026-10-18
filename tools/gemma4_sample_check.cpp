@@ -36,6 +36,12 @@ namespace {
 
 constexpr std::int64_t kVocab = 262144;
 const float kInf = std::numeric_limits<float>::infinity();
+// How near, relative to the sums it is judged against, a decision must come
+// for rounding to turn it: the card's sums are double, as the host's, and
+// differ only by its exponentials' last bits (a few ulps of the sum).
+constexpr double kRounding = 1e-12;
+
+bool near(double a, double b) { return std::abs(a - b) <= kRounding * std::max({std::abs(a), std::abs(b), 1e-300}); }
 
 // emit()'s pick among the first n candidates: the uniform times their sum,
 // the first with any probability where the running sum passes it, else the
@@ -44,7 +50,7 @@ const float kInf = std::numeric_limits<float>::infinity();
 // its upper edge (the sum through it: the next live one past that).
 struct Pick {
     std::int64_t pick = 0, prefix = 0;
-    double lower = 1, upper = 1;
+    double target = 0, lower = 0, upper = 0;   // the target, and the pick's edges: the sums before and through it
 };
 
 Pick pick_in(const std::vector<double>& pr, std::int64_t n, double u) {
@@ -61,8 +67,9 @@ Pick pick_in(const std::vector<double>& pr, std::int64_t n, double u) {
         acc += pr[static_cast<std::size_t>(i)];
         if (target < acc) break;
     }
-    p.lower = std::abs(target - below);
-    p.upper = std::abs(acc - target);
+    p.target = target;
+    p.lower = below;
+    p.upper = acc;
     return p;
 }
 
@@ -116,8 +123,8 @@ Expected reference(const float* row, std::int64_t vocab, float inverse_temperatu
     // The prefix's two decisions that rounding could turn: the last
     // candidate taken (its sum before it just short of top_p), and the stop
     // (the sum just past it).
-    if (n >= 2 && std::abs(before_last - top_p) < 1e-12) e.cutoff.push_back(pick_in(pr, n - 1, u));
-    if (n < k && std::abs(kept - top_p) < 1e-12) e.cutoff.push_back(pick_in(pr, n + 1, u));
+    if (n >= 2 && near(before_last, top_p)) e.cutoff.push_back(pick_in(pr, n - 1, u));
+    if (n < k && near(kept, top_p)) e.cutoff.push_back(pick_in(pr, n + 1, u));
     return e;
 }
 
@@ -157,7 +164,7 @@ bool check(const std::string& name, const torch::Tensor& logits, const std::vect
             std::int64_t before = h.pick - 1, after = h.pick + 1;
             while (before >= 0 && !live(before)) --before;
             while (after < h.prefix && !live(after)) ++after;
-            return (h.lower < 1e-12 && p == before) || (h.upper < 1e-12 && after < h.prefix && p == after);
+            return (near(h.target, h.lower) && p == before) || (near(h.target, h.upper) && after < h.prefix && p == after);
         };
         const bool own_token = pick >= 0 && pick < k && token == indices[r][pick].item<std::int64_t>() && live(pick);
         bool explained = explains(e.pick, pick);

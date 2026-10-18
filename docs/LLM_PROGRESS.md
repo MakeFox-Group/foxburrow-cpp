@@ -1384,7 +1384,8 @@ Block 7:
   not among its tokens: drawn at step L, it rides in step L + 1), now
   counted so, and a reply is compared whole only where its last draw came
   before the parting; speculation's step time ends when the draw is on the
-  host, not after delivery and the chained launch; whether a reply would
+  host, not after delivery (the chained step's launch comes before it, and
+  counts only where it outlasts the card's step); whether a reply would
   draft is judged with the ordinary step's room (no draft where none could
   be made); the comments that still said the draw syncs; a failed step
   marks the real rows' mirror only.
@@ -1398,7 +1399,8 @@ Block 7:
   lower token. Checked against the host's draw on 18 rows (equal values, a
   row all equal, masked rows with fewer allowed tokens than k, k 1-256):
   the same candidates, values and picks. On the card: 47 µs a step at one
-  row, 52 at 4, 140 at 32, against torch::topk's 80, 104 and 481 alone.
+  row, 52 at 4, 140 at 32, against 80, 104 and 481 for torch::topk with
+  its scaling before it (the pick's chain after it not counted).
   The first version took 87 µs at one row: one bin's lanes added one at a
   time and a single thread's scan of the bins; the merge kernel is now
   latency-bound at about 27 µs (one block, its phases in turn). One top-k

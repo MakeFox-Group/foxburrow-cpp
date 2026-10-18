@@ -22,9 +22,10 @@ constexpr int kSlice = kThreads * kPerThread;   // a block's keys: a slice of a 
 static_assert(kTopkMaxK == kThreads, "a block sorts a row's candidates, one a thread");
 
 // A float's order as an unsigned key (the larger float, the larger key;
-// -inf's above 0), 0 for none (a negative NaN, which logits are not).
+// -inf's above 0; -0 as +0, equal values being taken by token), 0 for none
+// (only the NaN 0xFFFFFFFF has it, and logits are not NaN).
 __device__ __forceinline__ std::uint32_t order_key(float f) {
-    const std::uint32_t b = __float_as_uint(f);
+    const std::uint32_t b = __float_as_uint(f == 0.f ? 0.f : f);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
@@ -99,7 +100,9 @@ __device__ unsigned block_select(const std::uint32_t (&keys)[kPerThread], unsign
                 }
             }
             // (none: fewer keys than k, at the first pass only, a later
-            // pass's keys being a bin that held enough)
+            // pass's keys being a bin that held enough; only in a row's last
+            // slice, past the vocabulary's last whole one: the merge's
+            // candidates are at least k)
             if (__shfl_sync(0xffffffffu, through, 31) < need && lane == 0) {
                 sh.digit = 256u;
                 sh.above = 0;

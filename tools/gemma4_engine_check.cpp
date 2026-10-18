@@ -935,7 +935,7 @@ int main(int argc, char** argv) {
         while (agree < std::min(a.size(), b.size()) && a[agree] == b[agree]) ++agree;
         // (the whole reply where its last draw, its stop token's or its last
         // token's, came before the batches parted)
-        const auto last_draw = serial.stopped[n] ? a.size() : a.size() - 1;
+        const auto last_draw = serial.stopped[n] || a.empty() ? a.size() : a.size() - 1;
         const bool exact = last_draw < exact_until ? a == b : agree >= exact_until;
         std::cout << "  overlap, reply " << n << ": " << agree << " tokens agree (" << a.size() << " without, "
                   << b.size() << " with)" << (exact ? "" : ", DIFFERS where the batches are the same") << "\n";

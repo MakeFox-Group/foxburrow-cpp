@@ -21,7 +21,7 @@ namespace foxburrow::gemma4 {
 inline constexpr std::int64_t kTopkMaxK = 256;
 
 struct TopkDraw {
-    torch::Tensor values;    // fp32 [S, kmax]: the scaled logits, largest first (equal ones: the lower token first); past the row's k, -inf
+    torch::Tensor values;    // fp32 [S, kmax]: the scaled logits, largest first (equal ones, -0 and +0 alike: the lower token first; a zero as +0); past the row's k, -inf
     torch::Tensor indices;   // int64 [S, kmax]: their tokens (past the row's k, 0)
     torch::Tensor tokens;    // int64 [S]: the pick's token
     torch::Tensor picks;     // int64 [S]: the pick's place among the row's candidates

@@ -1142,7 +1142,8 @@ the card's own count is the authority here.
     are picked on the host, a row at a time, so a draft rejected takes no
     uniform), and rejection sampling takes a varying number; the top-k
     select costs about 47 µs a step at one row, 140 at 32, against
-    torch::topk's 80 and 480 alone.
+    torch::topk's 80 and 480 with its scaling (the pick's chain after it
+    besides).
 - **Stopping:** end-of-turn, `max_tokens`, `stop` strings, and grammar
   completion.
 
@@ -1883,10 +1884,12 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      select per 8,192-token slice, then the slices merged, equal values to
      the lower token) and the top-p pick in double, as emit() makes it, in
      two launches where torch::topk and the pick's chain took about
-     seventeen: 47 µs a step at one row (torch::topk alone 80), 140 at 32
-     (480); one top-k reply 209.5 → 215.1 tok/s, level with greedy.
+     seventeen: 47 µs a step at one row (torch::topk with its scaling 80,
+     the pick's chain besides), 140 at 32 (480); one top-k reply 209.5 →
+     215.1 tok/s, level with greedy.
      Checked against the host's draw (gemma4_sample_check: equal values,
-     masked rows, k 1-256). Not fused with the head: the head's GEMV writes
+     signed zeros, masked rows, k 1-256, a vocabulary with a short last
+     slice, a small kmax). Not fused with the head: the head's GEMV writes
      each row's logits once (1 MB a row) and the select reads them back from
      L2; a fused epilogue would save that read, a few µs, at the cost of the
      GEMV's simplicity. Not sorting-free rejection sampling: §5.5 says why.

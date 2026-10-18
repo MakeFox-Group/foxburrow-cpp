@@ -1,11 +1,16 @@
 // gemma4_sample_check — the batched sampler's top-k kernels
 // (gemma4_sample.hpp) against the host: rows of the model's vocabulary,
-// random, with runs of equal values, all equal, and grammar-masked (fewer
-// allowed tokens than k, and more), k from 1 to kTopkMaxK, mixed
-// temperatures, top_p and uniforms. The same candidates in the same order
-// (equal values: the lower token first), the same values, and the same
-// pick as emit() makes from them. Then the kernels' time on the card
-// against torch::topk's alone, at 1, 4 and 32 rows.
+// random, with runs of equal values, all equal, signed zeros, and
+// grammar-masked (fewer allowed tokens than k, and more), k from 1 to
+// kTopkMaxK, mixed temperatures, top_p and uniforms; then a vocabulary with
+// a short last slice (fewer tokens there than k) and a small kmax (the
+// merge's candidates fewer than its block's keys). The same candidates in
+// the same order (equal values: the lower token first), the same values,
+// and the same pick as emit() makes from them (a pick may differ only where
+// the uniform falls within rounding of a candidate's edge: the card's
+// exponentials are not the host's to the last bit). Then the kernels' time
+// on the card against torch::topk's (with the scaling before it, as the old
+// path ran it), at 1, 4 and 32 rows.
 //   gemma4_sample_check [cuda index]
 
 #include "foxburrow/gemma4_sample.hpp"
@@ -30,19 +35,22 @@ using namespace foxburrow::gemma4;
 namespace {
 
 constexpr std::int64_t kVocab = 262144;
+const float kInf = std::numeric_limits<float>::infinity();
 
 struct Expected {
     std::vector<float> values;
     std::vector<std::int64_t> indices;
     std::int64_t token = -1, pick = -1;
+    double edge = 1;   // how near the uniform's target fell to a candidate's edge
 };
 
 // The host's draw of one row: the scaled row, its k largest (equal ones by
 // the lower token), and emit()'s pick among them.
-Expected reference(const float* row, float inverse_temperature, std::int64_t k, double top_p, double u) {
-    std::vector<float> scaled(static_cast<std::size_t>(kVocab));
-    for (std::int64_t i = 0; i < kVocab; ++i) scaled[static_cast<std::size_t>(i)] = row[i] * inverse_temperature;
-    std::vector<std::int64_t> order(static_cast<std::size_t>(kVocab));
+Expected reference(const float* row, std::int64_t vocab, float inverse_temperature, std::int64_t k, double top_p,
+                   double u) {
+    std::vector<float> scaled(static_cast<std::size_t>(vocab));
+    for (std::int64_t i = 0; i < vocab; ++i) scaled[static_cast<std::size_t>(i)] = row[i] * inverse_temperature;
+    std::vector<std::int64_t> order(static_cast<std::size_t>(vocab));
     std::iota(order.begin(), order.end(), std::int64_t{0});
     std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](std::int64_t a, std::int64_t b) {
         const auto va = scaled[static_cast<std::size_t>(a)], vb = scaled[static_cast<std::size_t>(b)];
@@ -57,7 +65,7 @@ Expected reference(const float* row, float inverse_temperature, std::int64_t k, 
     std::vector<double> pr(static_cast<std::size_t>(k), 0.0);
     double z = 0;
     for (std::int64_t i = 0; i < k; ++i) {
-        if (e.values[static_cast<std::size_t>(i)] == -std::numeric_limits<float>::infinity()) continue;
+        if (e.values[static_cast<std::size_t>(i)] == -kInf) continue;
         pr[static_cast<std::size_t>(i)] = std::exp(static_cast<double>(e.values[static_cast<std::size_t>(i)])
                                                    - static_cast<double>(e.values[0]));
         z += pr[static_cast<std::size_t>(i)];
@@ -73,11 +81,44 @@ Expected reference(const float* row, float inverse_temperature, std::int64_t k, 
         if (pr[static_cast<std::size_t>(i)] <= 0) continue;
         pick = i;
         acc += pr[static_cast<std::size_t>(i)];
+        e.edge = std::min(e.edge, std::abs(acc - target));
         if (target < acc) break;
     }
     e.pick = pick;
     e.token = e.indices[static_cast<std::size_t>(pick)];
     return e;
+}
+
+// One draw of `logits` (host, fp32 [S, V]) on the card against the host's.
+bool check(const std::string& name, const torch::Tensor& logits, const std::vector<std::int64_t>& ks,
+           const std::vector<float>& inverse, const std::vector<double>& top_p, const std::vector<double>& u,
+           std::int64_t kmax, const torch::Device& device) {
+    const auto S = logits.size(0), V = logits.size(1);
+    const auto f64 = torch::TensorOptions().dtype(torch::kFloat64);
+    const auto draw = topk_sample(logits.to(device), torch::tensor(inverse).to(device), torch::tensor(ks).to(device),
+                                  torch::tensor(top_p, f64).to(device), torch::tensor(u, f64).to(device), kmax);
+    const auto values = draw.values.cpu(), indices = draw.indices.cpu(), tokens = draw.tokens.cpu(), picks = draw.picks.cpu();
+    bool ok = true;
+    for (std::int64_t r = 0; r < S; ++r) {
+        const auto k = ks[static_cast<std::size_t>(r)];
+        const auto e = reference(logits[r].data_ptr<float>(), V, inverse[static_cast<std::size_t>(r)], k,
+                                 top_p[static_cast<std::size_t>(r)], u[static_cast<std::size_t>(r)]);
+        bool same = true;
+        for (std::int64_t i = 0; i < kmax; ++i) {
+            const auto v = values[r][i].item<float>();
+            const auto ix = indices[r][i].item<std::int64_t>();
+            same = same && (i < k ? v == e.values[static_cast<std::size_t>(i)] && ix == e.indices[static_cast<std::size_t>(i)]
+                                  : v == -kInf && ix == 0);
+        }
+        const auto token = tokens[r].item<std::int64_t>(), pick = picks[r].item<std::int64_t>();
+        const bool at_edge = pick != e.pick && e.edge < 1e-12;
+        const bool row_ok = same && ((token == e.token && pick == e.pick) || at_edge);
+        ok = ok && row_ok;
+        std::cout << name << ", row " << r << ", k " << k << ": candidates " << (same ? "the same" : "DIFFER") << ", pick "
+                  << pick << " (token " << token << ") against " << e.pick << " (" << e.token << ")"
+                  << (at_edge ? " (at a candidate's edge: rounding)" : "") << (row_ok ? "" : "  FAILED") << "\n";
+    }
+    return ok;
 }
 
 }  // namespace
@@ -88,62 +129,82 @@ int main(int argc, char** argv) {
     const c10::cuda::CUDAGuard guard(device);
     torch::NoGradGuard no_grad;
     torch::manual_seed(1);
-
-    const std::vector<std::int64_t> ks = {1, 2, 7, 16, 40, 64, 100, 128, 200, 255, 256, 64, 64, 3, 50, 256, 20, 64};
-    const auto S = static_cast<std::int64_t>(ks.size());
-    auto logits = torch::randn({S, kVocab}) * 3.f;
-    // Runs of equal values (a quarter-step grid), every value equal, and
-    // grammar-masked rows: 10 tokens allowed (k 64), 300 (k 256).
-    logits[1] = (logits[1] * 4.f).round() / 4.f;
-    logits[11] = (logits[11] * 2.f).round() / 2.f;
-    logits[2].fill_(0.5f);
-    const auto inf = -std::numeric_limits<float>::infinity();
-    auto masked = [&](std::int64_t r, std::int64_t allowed) {
-        auto keep = torch::randperm(kVocab).narrow(0, 0, allowed);
-        auto row = torch::full({kVocab}, inf);
-        row.index_put_({keep}, logits[r].index_select(0, keep));
-        logits[r] = row;
-    };
-    masked(12, 10);
-    masked(15, 300);
     std::mt19937_64 rng(3);
     std::uniform_real_distribution<double> uniform(0.0, 1.0);
     const double temperatures[] = {0.7, 1.0, 1.3, 0.2, 2.0, 0.9};
     const double top_ps[] = {0.9, 1.0, 0.5, 0.95, 0.0, 0.8};
-    std::vector<float> inverse;
-    std::vector<double> top_p, u;
-    for (std::int64_t r = 0; r < S; ++r) {
-        inverse.push_back(1.f / static_cast<float>(temperatures[r % 6]));
-        top_p.push_back(top_ps[(r / 2) % 6]);
-        u.push_back(uniform(rng));
-    }
-    const auto kmax = *std::max_element(ks.begin(), ks.end());
-    const auto f64 = torch::TensorOptions().dtype(torch::kFloat64);
-    const auto draw = topk_sample(logits.to(device), torch::tensor(inverse).to(device), torch::tensor(ks).to(device),
-                                  torch::tensor(top_p, f64).to(device), torch::tensor(u, f64).to(device), kmax);
-    const auto values = draw.values.cpu(), indices = draw.indices.cpu(), tokens = draw.tokens.cpu(), picks = draw.picks.cpu();
-    bool ok = true;
-    for (std::int64_t r = 0; r < S; ++r) {
-        const auto k = ks[static_cast<std::size_t>(r)];
-        const auto e = reference(logits[r].data_ptr<float>(), inverse[static_cast<std::size_t>(r)], k,
-                                 top_p[static_cast<std::size_t>(r)], u[static_cast<std::size_t>(r)]);
-        bool same = true;
-        for (std::int64_t i = 0; i < kmax; ++i) {
-            const auto v = values[r][i].item<float>();
-            const auto ix = indices[r][i].item<std::int64_t>();
-            same = same && (i < k ? v == e.values[static_cast<std::size_t>(i)] && ix == e.indices[static_cast<std::size_t>(i)]
-                                  : v == inf && ix == 0);
+    // Each row's temperature, top_p and uniform.
+    auto knobs = [&](std::int64_t S, std::vector<float>& inverse, std::vector<double>& top_p, std::vector<double>& u) {
+        for (std::int64_t r = 0; r < S; ++r) {
+            inverse.push_back(1.f / static_cast<float>(temperatures[r % 6]));
+            top_p.push_back(top_ps[(r / 2) % 6]);
+            u.push_back(uniform(rng));
         }
-        const auto token = tokens[r].item<std::int64_t>(), pick = picks[r].item<std::int64_t>();
-        const bool row_ok = same && token == e.token && pick == e.pick;
-        ok = ok && row_ok;
-        std::cout << "row " << r << ", k " << k << ": candidates " << (same ? "the same" : "DIFFER") << ", pick " << pick
-                  << " (token " << token << ") against " << e.pick << " (" << e.token << ")"
-                  << (row_ok ? "" : "  FAILED") << "\n";
+    };
+    // Row r masked: -inf except `allowed` random tokens.
+    auto mask = [](torch::Tensor& logits, std::int64_t r, std::int64_t allowed) {
+        const auto V = logits.size(1);
+        auto keep = torch::randperm(V).narrow(0, 0, allowed);
+        auto row = torch::full({V}, -kInf);
+        row.index_put_({keep}, logits[r].index_select(0, keep));
+        logits[r] = row;
+    };
+    bool ok = true;
+
+    {
+        // The vocabulary: random rows; runs of equal values (quarter and half
+        // steps); every value equal; signed zeros competing for the last
+        // places; masked rows of 10 tokens (k 64) and 300 (k 256).
+        const std::vector<std::int64_t> ks = {1, 2, 7, 16, 40, 64, 100, 128, 200, 255, 256, 64, 64, 3, 50, 256, 20, 64, 7};
+        const auto S = static_cast<std::int64_t>(ks.size());
+        auto logits = torch::randn({S, kVocab}) * 3.f;
+        logits[1] = (logits[1] * 4.f).round() / 4.f;
+        logits[11] = (logits[11] * 2.f).round() / 2.f;
+        logits[2].fill_(0.5f);
+        // (row 18: zeros, the first half -0.0, below three positive ones: the
+        // lowest tokens are the zeros taken, whatever their sign)
+        logits[18].fill_(0.f);
+        logits[18].narrow(0, 0, kVocab / 2).copy_(torch::full({kVocab / 2}, -0.f));
+        logits[18].index_put_({torch::tensor({9, 20, 31})}, torch::tensor({1.f, 2.f, 3.f}));
+        mask(logits, 12, 10);
+        mask(logits, 15, 300);
+        std::vector<float> inverse;
+        std::vector<double> top_p, u;
+        knobs(S, inverse, top_p, u);
+        ok = check("vocabulary", logits, ks, inverse, top_p, u, *std::max_element(ks.begin(), ks.end()), device) && ok;
+    }
+    {
+        // A short last slice: 37 tokens past the last whole 8,192, fewer than
+        // k (there every token is taken), the best among them in some rows.
+        // (33 slices: k to 200, the merge's candidates within its block)
+        constexpr std::int64_t V = kVocab + 37;
+        const std::vector<std::int64_t> ks = {200, 64, 1, 200, 40};
+        const auto S = static_cast<std::int64_t>(ks.size());
+        auto logits = torch::randn({S, V});
+        logits[1].narrow(0, kVocab, 37).add_(10.f);
+        logits[2][V - 1] = 50.f;
+        mask(logits, 3, 30);
+        logits[3].narrow(0, kVocab, 37).copy_(torch::randn({37}));
+        std::vector<float> inverse;
+        std::vector<double> top_p, u;
+        knobs(S, inverse, top_p, u);
+        ok = check("short last slice", logits, ks, inverse, top_p, u, 200, device) && ok;
+    }
+    {
+        // kmax 64: the merge reads fewer candidates than its block holds.
+        const std::vector<std::int64_t> ks = {1, 16, 64, 64, 33};
+        const auto S = static_cast<std::int64_t>(ks.size());
+        auto logits = torch::randn({S, kVocab}) * 2.f;
+        logits[3] = (logits[3] * 4.f).round() / 4.f;
+        mask(logits, 4, 20);
+        std::vector<float> inverse;
+        std::vector<double> top_p, u;
+        knobs(S, inverse, top_p, u);
+        ok = check("kmax 64", logits, ks, inverse, top_p, u, 64, device) && ok;
     }
 
-    // Time: the kernels against torch::topk alone (the old path also ran
-    // about fifteen small kernels after it), k 64.
+    // Time: the kernels against torch::topk with its scaling before it (the
+    // old path also ran about fifteen small kernels after it), k 64.
     for (const std::int64_t rows : {1, 4, 32}) {
         const auto x = torch::randn({rows, kVocab}, torch::TensorOptions().device(device));
         const auto it = torch::ones({rows}, torch::TensorOptions().device(device));
@@ -167,7 +228,7 @@ int main(int argc, char** argv) {
         };
         const double ours = time([&] { (void)topk_sample(x, it, kk, tp, uu, 64); });
         const double torch_topk = time([&] { (void)torch::topk(x * it.unsqueeze(1), 64); });
-        std::cout << rows << " rows: " << ours << " us the kernels, " << torch_topk << " us torch::topk alone\n";
+        std::cout << rows << " rows: " << ours << " us the kernels, " << torch_topk << " us torch::topk and its scaling\n";
     }
     std::cout << (ok ? "ok" : "FAILED") << "\n";
     return ok ? 0 : 1;

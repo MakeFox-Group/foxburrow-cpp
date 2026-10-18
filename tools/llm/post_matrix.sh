@@ -141,7 +141,7 @@ if [ "$gate_foxburrow" = 0 ] && [ "$gate_vllm" = 0 ]; then
         > "$out/gate.txt" 2>&1
     rc=$?
     # (a gate that died before its summary shows how it ended)
-    summary=$(grep '^summary:' "$out/gate.txt") || summary="no summary: $(tail -4 "$out/gate.txt" | tr '\n' ' ')"
+    summary=$(grep -m1 '^summary:' "$out/gate.txt") || summary="no summary: $(tail -4 "$out/gate.txt" | tr '\n' ' ')"
     echo "gate rc=$rc: $summary"
 else
     echo "gate not compared: a recording failed (foxburrow rc $gate_foxburrow, vLLM rc $gate_vllm)"

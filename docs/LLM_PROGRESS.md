@@ -1609,11 +1609,12 @@ Block 11 (after the tensor-core experts and the admission credit):
   (960 positions, 10 KB each), the experts 7.13 GB (71 distinct a layer,
   measured: the gate/up kernel's DRAM bytes over one 24-conversation decode
   step, 178 MB a layer at 2.50 MB an expert, 63-86 by layer; 3.345 MB an
-  expert with its scales), the dense weights and the head 1.942 GB (qkv
-  0.397, the bf16 o_proj 0.807, the dense MLP 0.301, the router 0.022, the
-  head 0.415): 13.90 GB, 16.55 ms at the card's 840 GB/s. 20.4 ms is 81% of that
-  floor; Block 9's 1,432 would be 16.76 ms, 98.7% of it, which no step
-  reaches (the best large kernels here run at 85-93%, and a step has its
+  expert with its scales), the dense weights and the head 1.593 GB (qkv
+  0.397; o_proj 0.458, layers 11-22's bf16 0.322 and the other 18's int4
+  0.136; the dense MLP 0.301, the router 0.022, the head 0.415): 13.55 GB,
+  16.14 ms at the card's 840 GB/s. 20.4 ms is 79% of that floor; Block 9's
+  1,432 would be 16.76 ms, 96.3% of it, which no step reaches (the best
+  large kernels here run at 85-93%, and a step has its
   small kernels besides): its replies cannot all have run together to 300
   tokens (most likely some ended early, which the mean of each reply's rate
   does not show). The engine bench at 24 x 300 (smaller windows): 17.6 ms a
@@ -1635,12 +1636,17 @@ Block 11 (after the tensor-core experts and the admission credit):
 - **Where 4 x 30K's step still has room** (the gemv bench at 4 tokens
   against the card's 840 GB/s): the experts 130 µs a layer (734 GB/s of
   the distinct bytes; their down kernel at 67-75% of DRAM, gate/up 83-85),
-  the bf16 o_proj 35.2 µs (655 GB/s), qkv 22.2 (584), the head 576 (720);
-  about 1.5 ms of a 9.2 ms step in all. Tried for down and not kept (both
+  qkv 22.2 (584), o_proj in bf16 (layers 11-22) 35.2 a sliding layer (23
+  MB, 655 GB/s) and in int4 (the other 18) 14.0 (465), the head 576 (720).
+  Each one's time past its bytes at 840 GB/s, over a step: the experts 0.49
+  ms, qkv 0.20, o_proj 0.24, the head 0.08, so about 1.0 ms; with the
+  attention of the earlier 4 x 30K profile (global 1.69 ms at about 730
+  GB/s, sliding 1.09 at 770) about 1.3 ms of a 9.2 ms step. Tried for down and not kept (both
   slower, recorded at kEtStages): three stages, and a block's warps taking
   two row groups' tiles in turn. **The dense int4 matrices in the expert
   tile layout** were not done: ncu has qkv and the head reading 1.23x their
-  bytes from DRAM (a plain read 1.125x), so about 9% of their bytes, 0.1 ms
+  bytes from DRAM (a plain read 1.125x), so about 9% more DRAM traffic than
+  a plain read, 0.1 ms
   of the step, for every dense reader to change (the dequantised prompt
   path, the embedding's rows, the scalar kernel).
 - `gemma4_engine_bench` sizes its pool as the daemon does (a probe engine's

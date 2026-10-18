@@ -187,7 +187,15 @@ void experts_routed(const char* name, std::int64_t M, std::int64_t E, std::int64
         }
         return parts.size() == 1 ? parts[0] : torch::cat(parts, 0);
     };
-    const double few = time_graph([&](int i) { (void)by_pair(picks[static_cast<std::size_t>(i)]); });
+    // (timed without joining the slices: the kernels' time, as before)
+    const double few = time_graph([&](int i) {
+        const auto& p = picks[static_cast<std::size_t>(i)];
+        for (std::int64_t r = 0; r < M; r += kGemvMaxTokens) {
+            const auto n = std::min(kGemvMaxTokens, M - r);
+            (void)int4_experts(x.narrow(0, r, n), p.narrow(0, r, n).contiguous(), weights.narrow(0, r, n).contiguous(),
+                               gu_p, gu_s, dn_p, dn_s);
+        }
+    });
     const double grouped = time_graph(
         [&](int i) { (void)int4_experts_grouped(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
     const double by_expert = time_graph(

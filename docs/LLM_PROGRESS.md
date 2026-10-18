@@ -1498,7 +1498,10 @@ Block 9:
 - **Where eight conversations go** (nsys, 8 at 1K, traced 14.3 ms a step,
   12.85 unprofiled): the experts 7.6 ms (52 distinct experts a layer, 4.7
   GB a step), sliding attention 2.1 (bf16 KV: 8 conversations' windows are
-  1.6 GB a step at 1K, about 800 GB/s), the dense GEMVs 2.2, the head 0.6.
+  1.6 GB a step at 1K, about 800 GB/s), the dense GEMVs 2.2, the head 0.6;
+  the other 1.8: o_proj through cuBLAS 0.55 (eight tokens: past the bf16
+  GEMV's four), the router 0.31, the norms and tails 0.27, global attention
+  0.18, the small rest.
   vLLM's 745 tok/s together (10.7 ms a step) reads the same experts; its
   KV is fp8, half the bytes. What would close it: MMA tiles for the
   experts at 4-16 tokens (they run at 625-710 GB/s), or a smaller KV
@@ -1510,8 +1513,10 @@ Block 9:
   streaming parse of §4.2 replaces that with images.
 - **Admission over-reserves a cached prefix's sliding window** (found
   2026-10-18): a sequence admitted on a cached prefix pins the window's
-  sliding pages (held) and still reserves its whole sliding limit as new
-  pages, so those pages count twice until the window slides past them. For
+  sliding pages that are on the card (held; those restored from RAM are new
+  pages, charged once) and still reserves its whole sliding limit as new
+  pages, so those card pages count twice, up to 5 x 64 a sequence, until
+  the window slides past them. For
   24 warm conversations of 300 tokens (each needing about 85 new pages) the
   engine bench's non-waiting submit was refused at 22 live with the pool
   2,200 pages from full by occupancy (169 promised a sequence). Bounded and

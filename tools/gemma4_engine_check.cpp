@@ -901,8 +901,11 @@ int main(int argc, char** argv) {
     bool overlap_ok = serial.chained == 0 && overlapped.chained > 0;
     for (std::size_t n = 0; n < kOverlapReplies; ++n) overlap_ok = overlap_ok && ran(serial.ids[n]);
     // Token t of every reply comes from decode step t (token 0 from the
-    // prompt's chunk): the first step whose batch differs, by the replies
-    // without the overlap (both alike up to it).
+    // prompt's chunk). A reply of L tokens that stopped drew its stop token
+    // (not among its tokens) at step L, and rides in step L + 1; one that
+    // reached max_tokens drew its last at step L - 1, and rides in none (no
+    // step is chained after a reply's last). The first step whose batch
+    // differs, by the replies without the overlap (both alike up to it).
     const auto graph_for = [](std::size_t rows) {
         for (const std::size_t b : std::initializer_list<std::size_t>{1, 2, 4, 8, 16, 24, 32})
             if (b >= rows) return b;
@@ -910,13 +913,14 @@ int main(int argc, char** argv) {
     };
     std::size_t longest = 0;
     for (const auto& ids : serial.ids) longest = std::max(longest, ids.size());
-    std::size_t exact_until = longest;
-    for (std::size_t t = 1; t < longest; ++t) {
+    std::size_t exact_until = longest + 1;
+    for (std::size_t t = 1; t <= longest + 1; ++t) {
         std::size_t alive = 0, riding = 0;
         for (std::size_t n = 0; n < kOverlapReplies; ++n) {
             const auto length = serial.ids[n].size();
-            if (length > t) ++alive;
-            else if (length == t && serial.stopped[n]) ++riding;
+            const bool stopped = serial.stopped[n];
+            if (stopped ? length >= t : length > t) ++alive;
+            else if (stopped && t == length + 1) ++riding;
         }
         if (alive > 0 && graph_for(alive) != graph_for(alive + riding)) {
             exact_until = t;
@@ -929,7 +933,10 @@ int main(int argc, char** argv) {
         const auto& b = overlapped.ids[n];
         std::size_t agree = 0;
         while (agree < std::min(a.size(), b.size()) && a[agree] == b[agree]) ++agree;
-        const bool exact = a.size() <= exact_until ? a == b : agree >= exact_until;
+        // (the whole reply where its last draw, its stop token's or its last
+        // token's, came before the batches parted)
+        const auto last_draw = serial.stopped[n] ? a.size() : a.size() - 1;
+        const bool exact = last_draw < exact_until ? a == b : agree >= exact_until;
         std::cout << "  overlap, reply " << n << ": " << agree << " tokens agree (" << a.size() << " without, "
                   << b.size() << " with)" << (exact ? "" : ", DIFFERS where the batches are the same") << "\n";
         overlap_ok = overlap_ok && exact;

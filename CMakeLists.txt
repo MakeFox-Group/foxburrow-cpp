@@ -530,6 +530,7 @@ add_library(foxburrow_core STATIC
     src/gemma4_attention.cu
     src/gemma4_gemv.cu
     src/gemma4_fused.cu
+    src/gemma4_sample.cu
     src/gemma4_grammar.cpp
     src/gemma4_vision.cpp
     src/gemma4_engine.cpp
@@ -1062,6 +1063,11 @@ target_link_libraries(gemma4_engine_check PRIVATE foxburrow_core Threads::Thread
 # reference kernels on random paged data, and their times at 8K context.
 add_executable(gemma4_attention_check EXCLUDE_FROM_ALL tools/gemma4_attention_check.cpp)
 target_link_libraries(gemma4_attention_check PRIVATE foxburrow_core Threads::Threads)
+
+# gemma4_sample_check — the batched sampler's top-k kernels against the host's
+# draw (equal values, masked rows, k to 256), and their time.
+add_executable(gemma4_sample_check EXCLUDE_FROM_ALL tools/gemma4_sample_check.cpp)
+target_link_libraries(gemma4_sample_check PRIVATE foxburrow_core Threads::Threads)
 
 # gemma4_engine_bench — the engine's decode with several conversations at once
 # at a given context, on real text, no reference (and profiler-captured).

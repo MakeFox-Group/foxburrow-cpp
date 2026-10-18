@@ -1133,7 +1133,16 @@ the card's own count is the authority here.
     log-probabilities of the rows that want them), the top-p pick among a
     top-k row's at most 64 candidates on the host. A row at a time, each
     waited on the card in turn, left it idle 0.8 ms between decode steps at
-    four conversations. §7 item 8's fused, sorting-free kernel is still to do.
+    four conversations.
+  - **Since, kept (2026-10-17):** nothing waits (§5.1's overlap); a top-k
+    row's top-k and its top-p pick are two kernels of our own (§7 item 8),
+    the pick made as the host makes a draft row's. Not FlashInfer's
+    sorting-free rejection sampling, by decision: a seeded reply draws one
+    uniform a token, the same on the card and on the host (a draft's rows
+    are picked on the host, a row at a time, so a draft rejected takes no
+    uniform), and rejection sampling takes a varying number; the top-k
+    select costs about 47 µs a step at one row, 140 at 32, against
+    torch::topk's 80 and 480 alone.
 - **Stopping:** end-of-turn, `max_tokens`, `stop` strings, and grammar
   completion.
 
@@ -1868,8 +1877,19 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      memory.
    - **Built (2026-10-16):** the int4 head, lossless (100.000% of 23,068,672
      groups on the QAT grid), through the tensor-core GEMV (about 576 µs a
-     step); the embedding lookup dequantises only its rows. The fused
-     sampling is still to do (§5.5 says what is built).
+     step); the embedding lookup dequantises only its rows.
+   - **Sampling built (2026-10-17), as two kernels, not fused into the
+     head, kept:** a top-k row's scaled logits to its k largest (a radix
+     select per 8,192-token slice, then the slices merged, equal values to
+     the lower token) and the top-p pick in double, as emit() makes it, in
+     two launches where torch::topk and the pick's chain took about
+     seventeen: 47 µs a step at one row (torch::topk alone 80), 140 at 32
+     (480); one top-k reply 209.5 → 215.1 tok/s, level with greedy.
+     Checked against the host's draw (gemma4_sample_check: equal values,
+     masked rows, k 1-256). Not fused with the head: the head's GEMV writes
+     each row's logits once (1 MB a row) and the select reads them back from
+     L2; a fused epilogue would save that read, a few µs, at the cost of the
+     GEMV's simplicity. Not sorting-free rejection sampling: §5.5 says why.
 9. **Small-op fusions:**
    - RMSNorm (weight applied directly, §2A) with the residual add, the
      `layer_scalar` multiply, and the next GEMM's input where the layout

@@ -1378,6 +1378,35 @@ Block 6:
   RAM in 101 ms); 1 at once 216.7 greedy, 210.9 sampled; 4 sampled 119.9
   each; 8 619 together; 24 1,316; 32 1,386; 4 at 30K 99.3 each.
 
+Block 7:
+- Audit (ccc019d1) findings fixed: the overlap check's step at which the
+  batches part was one early for a reply that stopped (its stop token is
+  not among its tokens: drawn at step L, it rides in step L + 1), now
+  counted so, and a reply is compared whole only where its last draw came
+  before the parting; speculation's step time ends when the draw is on the
+  host, not after delivery and the chained launch; whether a reply would
+  draft is judged with the ordinary step's room (no draft where none could
+  be made); the comments that still said the draw syncs; a failed step
+  marks the real rows' mirror only.
+- **The top-k draw in two kernels of our own (§7 item 8, §5.5;
+  gemma4_sample.cu).** torch::topk and the top-p pick's chain of about
+  fifteen tensor operations become: each 8,192-token slice of a row to its
+  k largest (a radix select a byte at a time, a warp's lanes of one bin
+  counted by one add, done when the boundary bin is taken whole), then a
+  row's slices merged the same way, sorted, and the pick made as emit()
+  makes a draft row's (its sums in the same order). Equal values go to the
+  lower token. Checked against the host's draw on 18 rows (equal values, a
+  row all equal, masked rows with fewer allowed tokens than k, k 1-256):
+  the same candidates, values and picks. On the card: 47 µs a step at one
+  row, 52 at 4, 140 at 32, against torch::topk's 80, 104 and 481 alone.
+  The first version took 87 µs at one row: one bin's lanes added one at a
+  time and a single thread's scan of the bins; the merge kernel is now
+  latency-bound at about 27 µs (one block, its phases in turn). One top-k
+  reply 209.5 → 215.1 tok/s in the engine check, level with greedy; the
+  daemon 210.9 → 215.4 sampled, 4 sampled 119.9 → 122.7 each. Block test:
+  everything passes (smoke 40 of 40, queue, KV tier, the overlap exact to
+  step 75); greedy rates as block 6.
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX

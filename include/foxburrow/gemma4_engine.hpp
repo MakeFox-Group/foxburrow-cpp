@@ -381,11 +381,13 @@ private:
     // The grammar masks made and the draw enqueued, nothing waited on.
     Launched launch_sample(std::vector<Part> parts, const torch::Tensor& logits);
     // Its tokens committed, its draw waited on and delivered, its finished
-    // sequences let go (kept in retired_ while `next` names them).
-    void finish_sample(Launched& step, const Launched* next);
+    // sequences let go (kept in retired_ while `next` names them). Returns
+    // when the draw was on the host (speculation's timing).
+    std::chrono::steady_clock::time_point finish_sample(Launched& step, const Launched* next);
     // A launched decode step delivered, the next launched first from its
     // tokens on the card when the same replies simply go on (chainable).
-    void deliver(Launched step);
+    // Returns finish_sample's time.
+    std::chrono::steady_clock::time_point deliver(Launched step);
     bool chainable(const Launched& step) const;
     // The chained step (none where a reply's growth or next page cannot be
     // had: the next pass decodes as usual).

@@ -4,6 +4,7 @@
 #include "foxburrow/gemma4_fused.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_ops.hpp"
+#include "foxburrow/gemma4_sample.hpp"
 #include "foxburrow/vmm_space.hpp"
 
 #include <ATen/cuda/CUDAGraph.h>
@@ -646,7 +647,8 @@ void Engine::reserve_decodes() {
                 clear_parking.set = true;
             }
             // (its pages are room now: the card is done with them, the step
-            // before synced by its draw, no chunk of its in flight)
+            // before delivered, its draw waited on, none in flight while
+            // this runs, nor any chunk of its)
             kv_.release(victim->slot);
             victim->slot = -1;
             ++ended_;
@@ -845,7 +847,7 @@ void Engine::loop() {
             // (a copy that failed on the card, not in its call, would leave
             // the page-table mirror saying the card has rows it may not: every
             // row is sent again at the next replay)
-            h_tables_.fill_(-2);
+            h_tables_.narrow(1, 0, config_.slots).fill_(-2);   // (the padding row's never changes)
             // (one a failed park let go of holds no slot: slot -1)
             for (auto& s : running_) {
                 fail_stream(*s->stream, s->prompt_len, s->cached, s->generated, e.what());
@@ -893,10 +895,11 @@ void Engine::settle_lanes() {
 
 void Engine::launch_chunk(std::vector<Part> parts) {
     const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
-    // After every decode step queued so far: a page a decode released this
-    // pass may be among the chunk's, and a page a decode committed (before
-    // its draw synced it, or with no draw syncing it) may be shared into
-    // the chunk's sequence by its admission.
+    // After every decode step queued so far: a page a decode released (or
+    // let go as its sequence went on, while a step in flight still reads
+    // it) may be among the chunk's, and a page a decode committed before
+    // the card was through it may be shared into the chunk's sequence by
+    // its admission.
     decoded_.block(*prompt_lane_.main);
     Chunk chunk{std::move(parts), torch::Tensor(), at::cuda::CUDAEvent(cudaEventDisableTiming)};
     chunk.logits = forward(build_batch(chunk.parts), prompt_lane_);
@@ -1058,14 +1061,15 @@ bool Engine::step() {
             finish_chunk();
         }
         // (timed for speculation: a graphed step with no chunk beside it,
-        // from its launch to its tokens delivered)
+        // from its launch to its draw on the host; the next step's launch,
+        // when one is chained, runs meanwhile, while the card is busy)
         const bool timed = graphed && !chunk_;
         const auto t0 = std::chrono::steady_clock::now();
         const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
         decoded_.record(*decode_lane_.main);
         auto launched = launch_sample(decodes, logits);
         launched.graphed = graphed;
-        deliver(std::move(launched));
+        const auto ready = deliver(std::move(launched));
         // (a draft row's cost is measured only where every drafting
         // conversation is of one length class: a mixed step's average would
         // credit one class with another's rows)
@@ -1080,7 +1084,7 @@ bool Engine::step() {
                 draft_class = c;
             }
         if (const auto bucket = bucket_index(step_rows - draft_rows); timed && bucket >= 0) {
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const double ms = std::chrono::duration<double, std::milli>(ready - t0).count();
             auto& plain = plain_ms_[static_cast<std::size_t>(bucket)];
             if (draft_rows == 0) blend(plain, ms);
             else if (plain > 0 && one_class && draft_class)
@@ -1187,7 +1191,7 @@ bool Engine::chainable(const Launched& step) const {
     if (ready != n) return false;
     const auto bucket = bucket_index(static_cast<std::int64_t>(n));
     const double token_ms = bucket >= 0 ? plain_ms_[static_cast<std::size_t>(bucket)] / static_cast<double>(n) : 0;
-    const bool draft_room = static_cast<std::int64_t>(n) < graphs_.back()->batch;
+    const auto graph_room = graphs_.back()->batch - static_cast<std::int64_t>(n);
     for (const auto& part : step.parts) {
         const auto& s = *part.s;
         const auto end = static_cast<std::int64_t>(s.tokens.size());
@@ -1195,8 +1199,15 @@ bool Engine::chainable(const Launched& step) const {
             || s.grammar != Sequence::Grammar::Off || s.sampling.thinking_budget >= 0
             || s.generated + 2 > s.sampling.max_tokens || end + 1 > config_.context)
             return false;
-        if (draft_room && may_draft(s, n) && s.draft_skip == 0 && draft_pays(s, propose_draft(s, 1).size(), token_ms) > 0)
-            return false;
+        if (!may_draft(s, n) || s.draft_skip > 0) continue;
+        // The room the next ordinary step would draft in (step()'s, once
+        // this step's token is in: its reservation, grown first if it is
+        // past it; its token budget; the context; the largest graph's rows).
+        const auto next_end = end + 1;
+        const auto reserved = next_end > s.reserved_to ? config_.reply_reserve : s.reserved_to - next_end;
+        const auto room = std::min({reserved, s.sampling.max_tokens - (s.generated + 1) - 1, config_.context - next_end,
+                                    graph_room});
+        if (room > 0 && draft_pays(s, propose_draft(s, 1).size(), token_ms) > 0) return false;
     }
     return true;
 }
@@ -1234,15 +1245,16 @@ std::optional<Engine::Launched> Engine::launch_chained(const Launched& step) {
     return next;
 }
 
-void Engine::deliver(Launched step) {
+std::chrono::steady_clock::time_point Engine::deliver(Launched step) {
     // The next step first, from this one's tokens on the card, so the card
     // runs it while the host delivers these (§5.1); then these.
     std::optional<Launched> next;
     if (chainable(step)) next = launch_chained(step);
-    finish_sample(step, next ? &*next : nullptr);
+    const auto ready = finish_sample(step, next ? &*next : nullptr);
     inflight_ = std::move(next);
     // Sequences that ended are let go once no step in flight names them.
     std::erase_if(retired_, [&](const std::unique_ptr<Sequence>& s) { return !in_inflight(s.get()); });
+    return ready;
 }
 
 Engine::Launched Engine::launch_sample(std::vector<Part> parts, const torch::Tensor& logits) {
@@ -1289,7 +1301,7 @@ Engine::Launched Engine::launch_sample(std::vector<Part> parts, const torch::Ten
     return step;
 }
 
-void Engine::finish_sample(Launched& step, const Launched* next) {
+std::chrono::steady_clock::time_point Engine::finish_sample(Launched& step, const Launched* next) {
     const auto& parts = step.parts;
     for (const auto& p : parts) {
         auto& s = *p.s;
@@ -1306,6 +1318,7 @@ void Engine::finish_sample(Launched& step, const Launched* next) {
         }
     }
     step.drawn.ready.synchronize();
+    const auto ready = std::chrono::steady_clock::now();
     if (step.drawn.fill) step.drawn.fill(step.pending);
     const auto& pending = step.pending;
     std::vector<Sequence*> finished;
@@ -1365,6 +1378,7 @@ void Engine::finish_sample(Launched& step, const Launched* next) {
         if (named(s.get())) retired_.push_back(std::move(s));
         return true;
     });
+    return ready;
 }
 
 Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
@@ -1976,15 +1990,15 @@ void Engine::fill_mask(Sequence& s) {
 }
 
 // Every sampled row of the step drawn together: one argmax over the greedy
-// rows, one top-k over the top-k rows (each scaled by its temperature), one
-// sorted top-p draw over the rows without a top-k (each with its own uniform
-// from its own generator, drawn here), and the log-probabilities of the rows
-// that want them; all copied to pinned host memory and waited on once. A row
-// at a time, each sequence's .item() and copies waited on the card in turn:
-// it sat idle 0.8 ms between decode steps at four conversations (and a row
-// without a top-k, or with log-probabilities, still waited five times).
-// Rows that have failed their grammar, or that it leaves no token, are left
-// for emit() to fail.
+// rows, one top-k and top-p pick over the top-k rows (each scaled by its
+// temperature), one sorted top-p draw over the rows without a top-k (each
+// with its own uniform from its own generator, drawn here), and the
+// log-probabilities of the rows that want them; all copied to pinned host
+// memory, nothing waited on (Drawn). A row at a time, each sequence's
+// .item() and copies waited on the card in turn: it sat idle 0.8 ms between
+// decode steps at four conversations (and a row without a top-k, or with
+// log-probabilities, still waited five times). Rows that have failed their
+// grammar, or that it leaves no token, are left for emit() to fail.
 Engine::Drawn Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed) {
     Drawn out;
     auto& host = out.host;
@@ -2104,36 +2118,56 @@ Engine::Drawn Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& 
         greedy_lp = logprobs_of(greedy, chosen);
     }
     if (!sampled.empty()) {
-        const auto t = upload(inverse_temperature, torch::kFloat32).unsqueeze(1);
-        const auto [v, ix] = torch::topk(gather(sampled) * t, kmax);   // sorted, largest first
-        values = to_host(v.contiguous());
-        indices = to_host(ix.contiguous());
-        sampled_lp = logprobs_of(sampled, ix);
-        // The top-p pick on the card, in double as the host's (emit's, for a
-        // lazy row): the row's first k candidates' softmax (a masked one,
-        // -inf, has none); the shortest prefix whose sum reaches top_p,
+        // Each row's k largest scaled logits (largest first) and the top-p
+        // pick among them on the card: the candidates' softmax (a masked
+        // one, -inf, has none), the shortest prefix whose sum reaches top_p,
         // counting a candidate while the sum before it is short; the uniform
         // times that sum; the first candidate with any probability where the
         // running sum passes it, else the last such in the prefix.
-        const auto S = static_cast<std::int64_t>(sampled.size());
-        const auto col = torch::arange(kmax, torch::TensorOptions().dtype(torch::kInt64).device(device)).unsqueeze(0);
-        const auto valid = col < upload(sampled_k, torch::kInt64).unsqueeze(1);
-        const auto vd = v.to(torch::kFloat64);
-        auto pr = torch::where(torch::isfinite(vd) & valid, torch::exp(vd - vd.narrow(1, 0, 1)), torch::zeros_like(vd));
-        pr = pr / pr.sum(1, true);
-        const auto cum = pr.cumsum(1);
-        const auto before = torch::cat({torch::zeros({S, 1}, vd.options()), cum.narrow(1, 0, kmax - 1)}, 1);
-        auto prefix = (before < upload(sampled_top_p, torch::kFloat64).unsqueeze(1)) & valid;
-        prefix.select(1, 0).fill_(true);
-        const auto n = prefix.sum(1);
-        const auto kept = cum.gather(1, (n - 1).unsqueeze(1));
-        const auto target = upload(sampled_u, torch::kFloat64).unsqueeze(1) * kept;
-        const auto live = (pr > 0) & prefix;
-        const auto passed = (cum > target) & live;
-        const auto first = passed.to(torch::kInt64).argmax(1);
-        const auto last_live = (live.to(torch::kInt64) * (col + 1)).argmax(1);
-        const auto pick = torch::where(passed.any(1), first, last_live);
-        const auto chosen = ix.gather(1, pick.unsqueeze(1)).squeeze(1);
+        torch::Tensor ix, chosen, pick;
+        const auto vocab = rows[static_cast<std::size_t>(sampled.front())].row.size(0);
+        if (topk_sample_fits(vocab, kmax)) {
+            // In two launches (§7 item 8; torch::topk and the pick's chain
+            // were about seventeen), the pick made as emit() makes a lazy
+            // row's, its sums in the same order (its exponentials the
+            // card's, which may differ from the host's in the last bit).
+            const auto draw = topk_sample(gather(sampled), upload(inverse_temperature, torch::kFloat32),
+                                          upload(sampled_k, torch::kInt64), upload(sampled_top_p, torch::kFloat64),
+                                          upload(sampled_u, torch::kFloat64), kmax);
+            values = to_host(draw.values);
+            ix = draw.indices;
+            chosen = draw.tokens;
+            pick = draw.picks;
+        } else {
+            // (past the kernels' k: torch::topk, and the pick by the same
+            // rule in tensor operations, whose sums are the card's reductions)
+            const auto t = upload(inverse_temperature, torch::kFloat32).unsqueeze(1);
+            const auto [v, top_ix] = torch::topk(gather(sampled) * t, kmax);   // sorted, largest first
+            ix = top_ix;
+            values = to_host(v.contiguous());
+            const auto S = static_cast<std::int64_t>(sampled.size());
+            const auto col = torch::arange(kmax, torch::TensorOptions().dtype(torch::kInt64).device(device)).unsqueeze(0);
+            const auto valid = col < upload(sampled_k, torch::kInt64).unsqueeze(1);
+            const auto vd = v.to(torch::kFloat64);
+            auto pr = torch::where((vd != -std::numeric_limits<double>::infinity()) & valid,
+                                   torch::exp(vd - vd.narrow(1, 0, 1)), torch::zeros_like(vd));
+            pr = pr / pr.sum(1, true);
+            const auto cum = pr.cumsum(1);
+            const auto before = torch::cat({torch::zeros({S, 1}, vd.options()), cum.narrow(1, 0, kmax - 1)}, 1);
+            auto prefix = (before < upload(sampled_top_p, torch::kFloat64).unsqueeze(1)) & valid;
+            prefix.select(1, 0).fill_(true);
+            const auto n = prefix.sum(1);
+            const auto kept = cum.gather(1, (n - 1).unsqueeze(1));
+            const auto target = upload(sampled_u, torch::kFloat64).unsqueeze(1) * kept;
+            const auto live = (pr > 0) & prefix;
+            const auto passed = (cum > target) & live;
+            const auto first = passed.to(torch::kInt64).argmax(1);
+            const auto last_live = (live.to(torch::kInt64) * (col + 1)).argmax(1);
+            pick = torch::where(passed.any(1), first, last_live);
+            chosen = ix.gather(1, pick.unsqueeze(1)).squeeze(1);
+        }
+        indices = to_host(ix.contiguous());
+        sampled_lp = logprobs_of(sampled, ix);
         picked_tokens = to_host(chosen);
         picks = to_host(pick);
         // (a lazy row's token stays -1 on the card: drawn on the host)

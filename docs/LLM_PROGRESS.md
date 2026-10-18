@@ -1609,9 +1609,9 @@ Block 11 (after the tensor-core experts and the admission credit):
   (960 positions, 10 KB each), the experts 7.13 GB (71 distinct a layer,
   measured: the gate/up kernel's DRAM bytes over one 24-conversation decode
   step, 178 MB a layer at 2.50 MB an expert, 63-86 by layer; 3.345 MB an
-  expert with its scales), the dense weights and the head 1.94 GB (qkv
-  0.40, the bf16 o_proj 0.81, the dense MLP 0.30, the router 0.02, the head
-  0.42): 13.90 GB, 16.5 ms at the card's 840 GB/s. 20.4 ms is 81% of that
+  expert with its scales), the dense weights and the head 1.942 GB (qkv
+  0.397, the bf16 o_proj 0.807, the dense MLP 0.301, the router 0.022, the
+  head 0.415): 13.90 GB, 16.55 ms at the card's 840 GB/s. 20.4 ms is 81% of that
   floor; Block 9's 1,432 would be 16.76 ms, 98.8% of it, which no step
   reaches (the best large kernels here run at 85-93%, and a step has its
   small kernels besides): its replies cannot all have run together to 300

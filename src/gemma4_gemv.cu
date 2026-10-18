@@ -993,6 +993,11 @@ __global__ void __launch_bounds__(kRouteMaxExperts) route_lists_kernel(const std
 // A stage in use, one in flight: more blocks on an SM (three stages, 1 token
 // 44.7 → 42.8 µs, 8 tokens 229 → 224, 32 481 → 474; 2 tokens 79.0 → 80.5
 // until the registers were capped; four or five slower still).
+// (Down, slower at its few units: three stages, all of a 704-wide K's units
+// in flight at once, fewer blocks an SM, 2 tokens 74.8 → 76.3 µs, 4 129.9 →
+// 132.7; a block's warps taking two row groups' tiles in turn, fewer and
+// longer-lived blocks, down at 2 tokens 31.5 → 35.4 µs, the experts at 64
+// tokens 564 → 602.)
 constexpr int kEtStages = 2;
 constexpr int kEtDownTiles = 4;    // down: warps (tiles of 16 rows) a block
 // Blocks an SM, the registers capped for them (at most 112 and 102 a thread;

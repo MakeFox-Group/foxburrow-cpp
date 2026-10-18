@@ -1723,7 +1723,7 @@ arrivals as prod had them; 64K cap):
 | each about | at | at once, at most (share at 0 / 1 / 2+) | reply rate p50 (p90) | first token, cached: p50 / p99 | cold reads: p50 / max | refused |
 |---|---|---|---|---|---|---|
 | 32K | 1x | 5 (50% / 35% / 15%) | 154 tok/s (184) | 0.59 / 9.33 s | 6.5 / 10.1 s | 0 |
-| 32K | 2x | 8 (18% / 26% / 56%) | 96 (174) | 0.84 / 9.25 s | 7.4 / 11.8 s | 0 |
+| 32K | 2x | 8 (18% / 26% / 57%) | 96 (174) | 0.84 / 9.25 s | 7.4 / 11.8 s | 0 |
 | 32K | 4x | 11 (busy 99.8%; 4-8 for 64%) | 55 (95) | 0.79 / 9.06 s | 8.3 / 11.8 s | 0 |
 | up to 60K | 1x | 7 (45% / 34% / 21%) | 152 (199) | 0.53 / 19.4 s | 14.7 / 18.1 s | 2 (context) |
 | up to 60K | 2x | 10 (9% / 18% / 73%) | 60 (166) | 0.63 / 20.2 s | 17.0 / 27.7 s | 0 |
@@ -1731,9 +1731,9 @@ arrivals as prod had them; 64K cap):
 So for "how many at once": the card held 11 conversations of 32K each at
 once without refusing one (its admission estimate is 11 at 32K, Block 12's
 pool), 10 of up to 60K; what it costs is per-conversation speed, from
-150-175 tok/s alone to 55-60 tok/s at 10-11, and cold reads of a whole 32K
-conversation at 4,000-5,000 tok/s (6-12 s) when the RAM tier does not have
-it (7-33 restores a run, 0.3-1.7 s in all). The two refusals at 60K were
+about 150 tok/s alone (p50 152-154) to 55-60 tok/s at 10-11, and cold reads
+of a whole 32K conversation at 3,700-4,900 tok/s (6-12 s) when the RAM tier
+does not have it (6-33 restores a run, 0.5-1.7 s in all). The two refusals at 60K were
 prompts the driver pinned at 60K plus the bot's 2,500 reply tokens past the
 64K context: the budget the bot gives the local model (Waiting on the
 owner) is what keeps those out.
@@ -1834,7 +1834,7 @@ The EMBED's stage rows are refused until `queue_stages.stage` has
   refused 400 instead of left alone), fixed in e8d6a4e5; the smoke test
   runs again once the daemon is rebuilt after post_matrix.
 - The bot's EMBED path (§6B.3) is built (bot 7c12b29d, audit fixes
-  be39a7f5..c9a46526) and ran live (above). The VM's `[server] api_token`
+  be39a7f5..53fc3cf1) and ran live (above). The VM's `[server] api_token`
   is commented out (local file, 2026-10-18): the bot's worker connection
   sends none, as every burrow of the fleet runs without one; the LLM
   routes keep `[llm] api_key`.

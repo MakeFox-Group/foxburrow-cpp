@@ -1508,6 +1508,28 @@ Block 9:
   experts at 4-16 tokens (they run at 625-710 GB/s), or a smaller KV
   (quality-gated, §8; the owner keeps bf16 for now).
 
+## Waiting on the owner (2026-10-18)
+
+- **The bot side of §6B needs two schema changes** (§6.5): `queue.type`
+  gains `'EMBED'` (appended: `ALGORITHM=INSTANT, LOCK=NONE`, a short
+  `lock_wait_timeout`, retried), and `llm_providers.kind
+  enum('OPENAI','BURROW')`. On test and prod, on the owner's order only;
+  the bot's BURROW provider, EMBED queue and encoding cache wait on them
+  (the bot's master must run on prod's schema as it stands).
+- **§6B.2a's image markers change what every provider reads**: the
+  history's images become fixed text markers where they were sent, the
+  last four images one block after the history. It makes later turns reuse
+  their cached prefix, on every provider, cloud models included; §6B.2a
+  records no owner approval (§6B.2's static-first prompt had it and is
+  built, bot 0b237995).
+- **The quality gates (§8, §8A)** wait on the corpus builder, which shares
+  the bot's prompt building (so it follows the two items above). The
+  quality-gated speedups wait on the gates: INT8 attention and W4A8 for
+  prompt reads (about half a cold read's time is attention and expert
+  GEMMs already at 46-65 TFLOPS in exact bf16/fp32), and a smaller KV
+  cache (bf16 kept, owner 2026-10-17: at eight conversations its reads are
+  a sixth of a step).
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX

@@ -37,6 +37,7 @@ import configparser
 import json
 import math
 import pathlib
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -129,7 +130,9 @@ def distribution(entry, union, floor):
     lp = {}
     for t in entry.get("top_logprobs") or []:
         lp[t["token"]] = logaddexp(lp[t["token"]], t["logprob"]) if t["token"] in lp else t["logprob"]
-    raw = [math.exp(lp.get(tok, floor)) for tok in union]
+    logs = [lp.get(tok, floor) for tok in union]
+    top = max(logs)
+    raw = [math.exp(x - top) for x in logs]   # (the largest made 0 first: no underflow to all zeros)
     s = sum(raw)
     return [x / s for x in raw]
 
@@ -196,6 +199,9 @@ if args.record:
     sys.exit(1 if errors else 0)
 out = open(args.out, "w", encoding="utf-8") if args.out else None
 kls, agreements, identical, failures = [], [], 0, []
+empty = {"ref": 0, "cand": 0}
+# (a token that is no word: empty, or a special token such as <turn|> or <eos>)
+END_TOKEN = re.compile(r"^(|<[^<>\s]+>)$")
 calls = {"ref": [0, 0], "cand": [0, 0]}
 jsons = {"ref": [0, 0], "cand": [0, 0]}
 for i, body in enumerate(bodies):
@@ -209,17 +215,24 @@ for i, body in enumerate(bodies):
     if not got["ref"] or not got["cand"]:
         continue
     sides = {which: positions(got[which]) for which in ("ref", "cand")}
-    if not sides["ref"] or not sides["cand"]:
-        failures.append((i, "both", "an answer without choices, or tokens without log-probabilities"))
+    missing = [which for which in ("ref", "cand") if not sides[which]]
+    if missing:
+        failures.append((i, "+".join(missing), "an answer without choices, or tokens without log-probabilities"))
         continue
     (rp, rc), (cp, cc) = sides["ref"], sides["cand"]
+    if not rp or not cp:
+        # (an empty answer is nothing to agree with: counted apart, never identical)
+        empty["ref"] += not rp
+        empty["cand"] += not cp
     agree = 0
     while agree < min(len(rp), len(cp)) and rp[agree]["token"] == cp[agree]["token"]:
         agree += 1
     agreements.append(agree)
-    # Identical: every token of the shorter answer agrees, and the longer has at most one more (a
-    # server may list the end token it stopped on, another not).
-    if agree == min(len(rp), len(cp)) and abs(len(rp) - len(cp)) <= 1:
+    # Identical: both answered, every token of the shorter agrees, and the longer has at most one more,
+    # an end token (a server may list the one it stopped on, another not), never a word.
+    longer = rp if len(rp) > len(cp) else cp
+    extra_ok = len(rp) == len(cp) or (abs(len(rp) - len(cp)) == 1 and END_TOKEN.match(longer[-1]["token"].strip()))
+    if rp and cp and agree == min(len(rp), len(cp)) and extra_ok:
         identical += 1
     shared = min(agree + 1, len(rp), len(cp))   # (through the first difference: its context is the same)
     position_kls = [kl(rp[k], cp[k]) for k in range(shared)]
@@ -244,7 +257,8 @@ n = len(agreements)
 print(f"{n} of {len(bodies)} requests compared; failures {len(failures)}" + "".join(f"\n  {f}" for f in failures[:10]))
 if n:
     print(f"greedy agreement: {identical} of {n} identical over their first {args.max_tokens} tokens; "
-          f"leading tokens agreeing p50 {pct(agreements, 50)}, p10 {pct(agreements, 10)}")
+          f"leading tokens agreeing p50 {pct(agreements, 50)}, p10 {pct(agreements, 10)}; "
+          f"empty answers: reference {empty['ref']}, candidate {empty['cand']}")
     if kls:
         print(f"KL(reference || candidate) over {len(kls)} positions: mean {sum(kls) / len(kls):.3e}, "
               f"p99 {pct(kls, 99):.3e}, max {max(kls):.3e}")

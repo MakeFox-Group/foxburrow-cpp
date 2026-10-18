@@ -800,5 +800,146 @@ int main(int argc, char** argv) {
               << without.tokens << " tokens, " << (without.valid ? "the schema's" : "NOT the schema's") << " ("
               << without.finish << "): " << (jump_ok ? "ok" : "FAILED") << "\n  with:    " << with.text
               << "\n  without: " << without.text << "\n";
-    return all_ok && draws_ok && parked_ok && spec_ok && jump_ok ? 0 : 1;
+
+    // The overlap (§5.1) against none: four replies at once (the cases, then
+    // the first again), greedy, seeded top-k and top-p over the whole
+    // vocabulary, of different lengths, each engine's cache warm first so
+    // both read the same prompts in one chunk and decode the same batches:
+    // chained steps only with the overlap, and the same tokens exactly (a
+    // chained step is the step it replaces, its tokens taken on the card) up
+    // to the first step whose batch differs between the two. That is a step
+    // after a reply stopped (a chained step was launched before its stop was
+    // seen: its row rides along, dropped), when that row puts the step in a
+    // larger graph than the replies left take (the graph's other kernels may
+    // round otherwise); after it the replies may part. (No drafts: whether a
+    // reply drafts is judged a token earlier in a chain, which changes a
+    // step's batch.)
+    constexpr std::size_t kOverlapReplies = 4;
+    struct Overlap {
+        std::vector<std::vector<std::int32_t>> ids;
+        std::vector<bool> stopped;   // ended by a stop, not max_tokens
+        std::uint64_t chained = 0;
+        double seconds = 0;
+        double rate = 0, sampled_rate = 0;   // tok/s, one reply alone: greedy, top-k
+    };
+    auto run_overlap = [&](bool overlap) {
+        EngineConfig c = config;
+        c.overlap = overlap;
+        c.speculate = false;
+        Engine overlap_engine(weights, tokenizer, c);
+        auto run = [&](std::int64_t max_tokens, Overlap& out) {
+            const double temperatures[] = {0.0, 0.8, 1.0, 0.7};
+            const int top_ks[] = {0, 64, 0, 16};
+            std::vector<GenerationRequest> requests;
+            for (std::size_t n = 0; n < kOverlapReplies; ++n) {
+                GenerationRequest r;
+                r.prompt = cases[n % cases.size()];
+                r.sampling.temperature = temperatures[n % 4];
+                r.sampling.top_k = top_ks[n % 4];
+                r.sampling.top_p = 0.9;
+                r.sampling.seed = 23 + n;
+                r.sampling.max_tokens = max_tokens - static_cast<std::int64_t>(n % 3) * (max_tokens / 4);
+                requests.push_back(std::move(r));
+            }
+            out.ids.assign(kOverlapReplies, {});
+            out.stopped.assign(kOverlapReplies, false);
+            const auto t = std::chrono::steady_clock::now();
+            const auto submitted = overlap_engine.submit_all(std::move(requests));
+            for (std::size_t n = 0; n < submitted.size(); ++n) {
+                if (submitted[n].refusal != Refusal::None) {
+                    out.ids[n] = {-1};
+                    continue;
+                }
+                for (;;) {
+                    auto event = submitted[n].stream->next(std::chrono::steady_clock::now() + std::chrono::minutes(10));
+                    if (!event || event->kind == GenerationEvent::Kind::Failed) {
+                        out.ids[n] = {-1};
+                        break;
+                    }
+                    out.ids[n].insert(out.ids[n].end(), event->ids.begin(), event->ids.end());
+                    if (event->kind == GenerationEvent::Kind::Finished) {
+                        out.stopped[n] = event->finish_reason != "length";
+                        break;
+                    }
+                }
+            }
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+        };
+        Overlap warm, out;
+        run(1, warm);
+        const auto before = overlap_engine.chained();
+        run(192, out);
+        out.chained = overlap_engine.chained() - before;
+        // (and one reply alone, its prompt cached: the decode rate, greedy and top-k)
+        auto alone = [&](double temperature) {
+            GenerationRequest r;
+            r.prompt = cases.back();
+            r.sampling.temperature = temperature;
+            r.sampling.top_k = 64;
+            r.sampling.seed = 5;
+            r.sampling.max_tokens = 300;
+            auto stream = overlap_engine.submit(std::move(r)).stream;
+            std::size_t tokens = 0;
+            std::optional<std::chrono::steady_clock::time_point> first;
+            for (;;) {
+                auto event = stream ? stream->next(std::chrono::steady_clock::now() + std::chrono::minutes(10)) : std::nullopt;
+                if (!event || event->kind == GenerationEvent::Kind::Failed) return 0.0;
+                if (!first && !event->ids.empty()) first = std::chrono::steady_clock::now();
+                tokens += event->ids.size();
+                if (event->kind == GenerationEvent::Kind::Finished)
+                    return first && tokens > 1
+                               ? static_cast<double>(tokens - 1)
+                                     / std::chrono::duration<double>(std::chrono::steady_clock::now() - *first).count()
+                               : 0.0;
+            }
+        };
+        out.rate = alone(0.0);
+        out.sampled_rate = alone(0.8);
+        return out;
+    };
+    const auto serial = run_overlap(false), overlapped = run_overlap(true);
+    bool overlap_ok = serial.chained == 0 && overlapped.chained > 0;
+    for (std::size_t n = 0; n < kOverlapReplies; ++n) overlap_ok = overlap_ok && ran(serial.ids[n]);
+    // Token t of every reply comes from decode step t (token 0 from the
+    // prompt's chunk): the first step whose batch differs, by the replies
+    // without the overlap (both alike up to it).
+    const auto graph_for = [](std::size_t rows) {
+        for (const std::size_t b : std::initializer_list<std::size_t>{1, 2, 4, 8, 16, 24, 32})
+            if (b >= rows) return b;
+        return rows;
+    };
+    std::size_t longest = 0;
+    for (const auto& ids : serial.ids) longest = std::max(longest, ids.size());
+    std::size_t exact_until = longest;
+    for (std::size_t t = 1; t < longest; ++t) {
+        std::size_t alive = 0, riding = 0;
+        for (std::size_t n = 0; n < kOverlapReplies; ++n) {
+            const auto length = serial.ids[n].size();
+            if (length > t) ++alive;
+            else if (length == t && serial.stopped[n]) ++riding;
+        }
+        if (alive > 0 && graph_for(alive) != graph_for(alive + riding)) {
+            exact_until = t;
+            break;
+        }
+    }
+    std::size_t serial_tokens = 0, overlap_tokens = 0;
+    for (std::size_t n = 0; n < kOverlapReplies; ++n) {
+        const auto& a = serial.ids[n];
+        const auto& b = overlapped.ids[n];
+        std::size_t agree = 0;
+        while (agree < std::min(a.size(), b.size()) && a[agree] == b[agree]) ++agree;
+        const bool exact = a.size() <= exact_until ? a == b : agree >= exact_until;
+        std::cout << "  overlap, reply " << n << ": " << agree << " tokens agree (" << a.size() << " without, "
+                  << b.size() << " with)" << (exact ? "" : ", DIFFERS where the batches are the same") << "\n";
+        overlap_ok = overlap_ok && exact;
+        serial_tokens += a.size();
+        overlap_tokens += b.size();
+    }
+    std::cout << "overlap: " << overlapped.chained << " chained steps; " << overlap_tokens << " tokens in "
+              << overlapped.seconds << " s with, " << serial_tokens << " in " << serial.seconds << " s without; "
+              << "one reply alone " << overlapped.rate << " tok/s with, " << serial.rate << " without (top-k: "
+              << overlapped.sampled_rate << " with, " << serial.sampled_rate << " without): "
+              << (overlap_ok ? "the same tokens" : "FAILED") << " up to step " << exact_until << " (the batches alike)\n";
+    return all_ok && draws_ok && parked_ok && spec_ok && jump_ok && overlap_ok ? 0 : 1;
 }

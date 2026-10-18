@@ -121,6 +121,7 @@ struct Engine::Sequence {
     std::vector<std::int32_t> draft;
     int draft_skip = 0, draft_penalty = 0;
     double draft_rate = 0.7;   // its share of draft tokens kept, a moving average (the chance a token is kept)
+    bool ended = false;   // finished while a step in flight still names it (Engine::retired_)
 
     Sequence(const Gemma4Tokenizer& tok) : decoder(tok, false) {}
 };
@@ -811,8 +812,9 @@ void Engine::loop() {
     for (;;) {
         {
             std::unique_lock lock(mu_);
+            // (a step in flight whose replies all ended meanwhile is still delivered)
             cv_.wait(lock, [&] {
-                return stopping_ || !incoming_.empty() || !running_.empty()
+                return stopping_ || !incoming_.empty() || !running_.empty() || inflight_
                     || waiting_count_.load(std::memory_order_acquire) > 0;
             });
             if (stopping_) break;
@@ -836,6 +838,14 @@ void Engine::loop() {
             // launched included, still writes pages that go back here.)
             spdlog::error("gemma4 engine: step failed: {}", e.what());
             settle_lanes();
+            // (the step in flight fails with the rest; the ended replies it
+            // named had their slots back and their ends told)
+            inflight_.reset();
+            retired_.clear();
+            // (a copy that failed on the card, not in its call, would leave
+            // the page-table mirror saying the card has rows it may not: every
+            // row is sent again at the next replay)
+            h_tables_.fill_(-2);
             // (one a failed park let go of holds no slot: slot -1)
             for (auto& s : running_) {
                 fail_stream(*s->stream, s->prompt_len, s->cached, s->generated, e.what());
@@ -847,6 +857,8 @@ void Engine::loop() {
         }
     }
     settle_lanes();
+    inflight_.reset();
+    retired_.clear();
     for (auto& s : running_)
         if (s->slot >= 0) kv_.release(s->slot);
     running_.clear();
@@ -930,21 +942,43 @@ void Engine::finish_chunk() {
 }
 
 bool Engine::step() {
+    bool worked = false;
+    // The decode step in flight (§5.1), delivered: the next launched first
+    // from its tokens on the card when the same replies simply go on, which
+    // then runs while the rest of this pass (its delivery, the chunks, the
+    // queue) is done on the host.
+    if (inflight_) {
+        auto launched = std::move(*inflight_);
+        inflight_.reset();
+        deliver(std::move(launched));
+        worked = true;
+    }
+
     // Clients that left: free their sequences now (one whose prompt chunk is
-    // in flight once the chunk is done: the card still writes its pages).
+    // in flight once the chunk is done: the card still writes its pages; one
+    // a decode step in flight names once that step is delivered).
     std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
-        if (!s->stream->cancelled() || in_chunk(s.get())) return false;
+        if (!s->stream->cancelled() || in_chunk(s.get()) || in_inflight(s.get())) return false;
         kv_.release(s->slot);
         ++ended_;
         return true;
     });
-    if (running_.empty()) return false;
+    if (running_.empty()) return worked;
 
-    bool worked = false;
     // The chunk in flight, done: its tokens in, its last chunks' first tokens out.
     if (chunk_ && chunk_->done.query()) {
         finish_chunk();
         worked = true;
+    }
+
+    // While a chained step runs, the decodes wait for it (it is every reply
+    // decoding; their growth was funded as it was launched); the queue is
+    // still looked at (what it admits reads its prompt first) and the
+    // prompts are read.
+    if (inflight_) {
+        admit_waiting();
+        launch_prompt_chunk(worked);
+        return worked;
     }
 
     // The decodes' reservations past their next token (parking the newest
@@ -986,30 +1020,16 @@ bool Engine::step() {
     for (auto* s : decoding) {
         const auto from = s->computed, end = static_cast<std::int64_t>(s->tokens.size());
         const auto& p = s->sampling;
-        const bool may_draft = config_.speculate && decoding.size() <= kSpeculateBatch
-            && s->grammar == Sequence::Grammar::Off && p.thinking_budget < 0 && (p.temperature <= 0.0 || p.top_k > 0)
-            && end == from + 1;
-        if (may_draft && s->draft_skip > 0) {
+        const bool drafts = may_draft(*s, decoding.size());
+        if (drafts && s->draft_skip > 0) {
             --s->draft_skip;
-        } else if (may_draft) {
+        } else if (drafts) {
             // (room: its reservation, its token budget past the token this
             // step samples, the context, and the largest graph's rows)
             const auto room = std::min({s->reserved_to - end, p.max_tokens - s->generated - 1,
                                         config_.context - end, graph_rows - rows});
             if (room > 0) s->draft = propose_draft(*s, room);
-            // The i-th draft token only while its chance of being kept (the
-            // reply's rate, to the i-th power) pays for its row at this
-            // conversation's length (not measured there yet: the nearest
-            // shorter length's, a lower bound: a row costs more the longer).
-            double row_ms = 0;
-            for (auto c = static_cast<std::ptrdiff_t>(length_class(from)); c >= 0 && row_ms <= 0; --c)
-                row_ms = row_ms_[static_cast<std::size_t>(c)];
-            if (token_ms > 0 && row_ms > 0) {
-                double chance = 1;
-                std::size_t keep = 0;
-                while (keep < s->draft.size() && (chance *= s->draft_rate) * token_ms >= row_ms) ++keep;
-                s->draft.resize(keep);
-            }
+            s->draft.resize(draft_pays(*s, s->draft.size(), token_ms));
         }
         const auto drafted = static_cast<std::int64_t>(s->draft.size());
         if (drafted > 0 && kv_.prepare(s->slot, from, end + drafted)) {
@@ -1043,7 +1063,9 @@ bool Engine::step() {
         const auto t0 = std::chrono::steady_clock::now();
         const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
         decoded_.record(*decode_lane_.main);
-        sample(decodes, logits);
+        auto launched = launch_sample(decodes, logits);
+        launched.graphed = graphed;
+        deliver(std::move(launched));
         // (a draft row's cost is measured only where every drafting
         // conversation is of one length class: a mixed step's average would
         // credit one class with another's rows)
@@ -1066,14 +1088,32 @@ bool Engine::step() {
         }
         worked = true;
     }
+    launch_prompt_chunk(worked);
+    // Nothing to decode while a chunk runs: sleep until it lands (the host
+    // function launch_chunk queued after it wakes this thread), the engine
+    // ends or a request arrives (a deep chunk takes hundreds of
+    // milliseconds). (Polled every millisecond, a 30K read's 15 chunks each
+    // started up to a millisecond late.)
+    if (!worked && chunk_) {
+        std::unique_lock lock(mu_);
+        cv_.wait_for(lock, std::chrono::milliseconds(100),
+                     [&] { return stopping_ || !incoming_.empty() || chunks_landed_ == chunks_launched_; });
+        return true;
+    }
+    return worked;
+}
 
+void Engine::launch_prompt_chunk(bool& worked) {
     // A new prompt chunk when none is in flight: prompt reads (a resumed
     // sequence's included: what the cache no longer held of it) in
     // admission order within the step budget, never splitting an image.
     // Pages admissions took from RAM are on the card first (only a chunk
-    // reads a prefix: a sequence decodes only once its prompt is read).
+    // reads a prefix: a sequence decodes only once its prompt is read),
+    // copied once the decodes queued are past them (a page a decode step in
+    // flight still reads, let go as its sequence went on or ended, may be
+    // among those taken for them).
     if (!chunk_) {
-        if (host_) host_->restore();
+        if (host_) host_->restore(decoded_);
         std::vector<Part> chunks;
         std::int64_t budget = config_.step_tokens;
         for (auto& s : running_) {
@@ -1101,26 +1141,118 @@ bool Engine::step() {
             worked = true;
         }
     }
-    // Nothing to decode while a chunk runs: sleep until it lands (the host
-    // function launch_chunk queued after it wakes this thread), the engine
-    // ends or a request arrives (a deep chunk takes hundreds of
-    // milliseconds). (Polled every millisecond, a 30K read's 15 chunks each
-    // started up to a millisecond late.)
-    if (!worked && chunk_) {
-        std::unique_lock lock(mu_);
-        cv_.wait_for(lock, std::chrono::milliseconds(100),
-                     [&] { return stopping_ || !incoming_.empty() || chunks_landed_ == chunks_launched_; });
-        return true;
-    }
-    return worked;
 }
 
 void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits) {
+    auto step = launch_sample(parts, logits);
+    finish_sample(step, nullptr);
+}
+
+bool Engine::in_inflight(const Sequence* s) const {
+    return inflight_ && std::any_of(inflight_->parts.begin(), inflight_->parts.end(), [&](const Part& p) { return p.s == s; });
+}
+
+bool Engine::may_draft(const Sequence& s, std::size_t decoding) const {
+    const auto& p = s.sampling;
+    return config_.speculate && decoding <= kSpeculateBatch && s.grammar == Sequence::Grammar::Off
+        && p.thinking_budget < 0 && (p.temperature <= 0.0 || p.top_k > 0)
+        && static_cast<std::int64_t>(s.tokens.size()) == s.computed + 1;
+}
+
+std::size_t Engine::draft_pays(const Sequence& s, std::size_t proposed, double token_ms) const {
+    double row_ms = 0;
+    for (auto c = static_cast<std::ptrdiff_t>(length_class(s.computed)); c >= 0 && row_ms <= 0; --c)
+        row_ms = row_ms_[static_cast<std::size_t>(c)];
+    if (token_ms <= 0 || row_ms <= 0) return proposed;
+    double chance = 1;
+    std::size_t keep = 0;
+    while (keep < proposed && (chance *= s.draft_rate) * token_ms >= row_ms) ++keep;
+    return keep;
+}
+
+// The same replies, each simply going on: one row a reply, no grammar (its
+// mask needs the token just drawn) nor thinking budget, no draft wanted (a
+// chained step cannot draft: the reply's last token is on the card; judged
+// by the tokens known now, the one before it), not at its last token nor
+// the context's end; every reply ready to decode among them (one that
+// finished its prompt, or ended, ends the chain: the next pass decodes as
+// usual, drafts included).
+bool Engine::chainable(const Launched& step) const {
+    if (!config_.overlap || !step.graphed || step.parts.empty() || !step.drawn.tokens.defined() || graphs_.empty())
+        return false;
+    const auto n = step.parts.size();
+    std::size_t ready = 0;
+    for (const auto& s : running_)
+        if (!s->stream->cancelled() && s->computed >= s->read_to) ++ready;
+    if (ready != n) return false;
+    const auto bucket = bucket_index(static_cast<std::int64_t>(n));
+    const double token_ms = bucket >= 0 ? plain_ms_[static_cast<std::size_t>(bucket)] / static_cast<double>(n) : 0;
+    const bool draft_room = static_cast<std::int64_t>(n) < graphs_.back()->batch;
+    for (const auto& part : step.parts) {
+        const auto& s = *part.s;
+        const auto end = static_cast<std::int64_t>(s.tokens.size());
+        if (part.sampled != 1 || part.to - part.from != 1 || s.ended || s.stream->cancelled()
+            || s.grammar != Sequence::Grammar::Off || s.sampling.thinking_budget >= 0
+            || s.generated + 2 > s.sampling.max_tokens || end + 1 > config_.context)
+            return false;
+        if (draft_room && may_draft(s, n) && s.draft_skip == 0 && draft_pays(s, propose_draft(s, 1).size(), token_ms) > 0)
+            return false;
+    }
+    return true;
+}
+
+std::optional<Engine::Launched> Engine::launch_chained(const Launched& step) {
+    // Each reply's next position reserved, its growth funded as
+    // reserve_decodes funds it (one the pool cannot fund ends the chain: the
+    // next pass parks for it).
+    for (const auto& p : step.parts) {
+        auto* s = p.s;
+        const auto end = static_cast<std::int64_t>(s->tokens.size()) + 1;   // (its tokens once this step's is in)
+        if (end <= s->reserved_to) continue;
+        const auto target = std::min(s->prompt_len + s->sampling.max_tokens, end + config_.reply_reserve);
+        if (!kv_.grow(s->slot, target)) return std::nullopt;
+        s->reserved_to = target;
+        s->deferred_steps = 0;
+    }
+    // Each reply's next row: the token the step before draws (on the card,
+    // at its row), read at the position after its last.
+    std::vector<Part> parts;
+    for (const auto& p : step.parts) {
+        auto* s = p.s;
+        const auto at = static_cast<std::int64_t>(s->tokens.size());
+        if (!kv_.prepare(s->slot, at, at + 1)) return std::nullopt;
+        parts.push_back({s, at, at + 1, true});
+    }
+    const auto logits = replay(parts, &step.drawn.tokens);
+    decoded_.record(*decode_lane_.main);
+    // (a decode step, as far as a reply's draft backoff counts)
+    for (const auto& p : parts)
+        if (p.s->draft_skip > 0 && may_draft(*p.s, parts.size())) --p.s->draft_skip;
+    auto next = launch_sample(std::move(parts), logits);
+    next.graphed = true;
+    chained_.fetch_add(1, std::memory_order_relaxed);
+    return next;
+}
+
+void Engine::deliver(Launched step) {
+    // The next step first, from this one's tokens on the card, so the card
+    // runs it while the host delivers these (§5.1); then these.
+    std::optional<Launched> next;
+    if (chainable(step)) next = launch_chained(step);
+    finish_sample(step, next ? &*next : nullptr);
+    inflight_ = std::move(next);
+    // Sequences that ended are let go once no step in flight names them.
+    std::erase_if(retired_, [&](const std::unique_ptr<Sequence>& s) { return !in_inflight(s.get()); });
+}
+
+Engine::Launched Engine::launch_sample(std::vector<Part> parts, const torch::Tensor& logits) {
+    Launched step;
+    step.parts = std::move(parts);
     // The card may still be running the parts: compute the grammar masks
     // meanwhile, then send all of them to the card in one copy. A grammar
     // that fails fails its own sequence only.
     std::vector<Sequence*> masked;
-    for (const auto& p : parts) {
+    for (const auto& p : step.parts) {
         if (!p.sample) continue;
         try {
             fill_mask(*p.s);
@@ -1145,10 +1277,23 @@ void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits)
                       .flatten(1).narrow(1, 0, kVocabSize).to(torch::kBool);
     }
 
-    std::vector<Pending> pending;
     std::int64_t sampled = 0;
+    for (const auto& p : step.parts)
+        if (p.sample)
+            for (std::int64_t j = 0; j < p.sampled; ++j) {
+                step.pending.push_back(Pending{p.s, logits[sampled++]});
+                step.pending.back().lazy = p.sampled > 1;
+            }
+    // (the host buffers the pending rows point into, alive until every emit)
+    step.drawn = draw_all(step.pending, allowed);
+    return step;
+}
+
+void Engine::finish_sample(Launched& step, const Launched* next) {
+    const auto& parts = step.parts;
     for (const auto& p : parts) {
         auto& s = *p.s;
+        if (s.ended) continue;   // (it ended in the step before: this row is nobody's)
         // (a draft's rows past its first stand once the draws keep them, below)
         s.computed = p.sampled > 1 ? p.from + 1 : p.to;
         kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
@@ -1159,16 +1304,19 @@ void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits)
             s.image_embeddings = torch::Tensor();
             s.projected = false;
         }
-        if (p.sample)
-            for (std::int64_t j = 0; j < p.sampled; ++j) pending.push_back(Pending{&s, logits[sampled++]});
     }
-    // (the host buffers the pending rows point into, alive until every emit)
-    const auto drawn = draw_all(pending, allowed);
+    step.drawn.ready.synchronize();
+    if (step.drawn.fill) step.drawn.fill(step.pending);
+    const auto& pending = step.pending;
     std::vector<Sequence*> finished;
     std::size_t at = 0;
     for (const auto& p : parts) {
         if (!p.sample) continue;
         auto& s = *p.s;
+        if (s.ended) {
+            at += static_cast<std::size_t>(p.sampled);
+            continue;
+        }
         // A draft's rows in order, while each draw is the draft's token read
         // after it (that token's keys and values then stand): the first that
         // is not is the step's last token, the rows past it dropped (their
@@ -1200,10 +1348,22 @@ void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits)
         s.draft.clear();
         if (done) finished.push_back(&s);
     }
-    for (auto* s : finished) kv_.release(s->slot);
+    // Finished: their pages go back (a step in flight still writing one is
+    // ahead of any other use on the card: later decodes are on its stream,
+    // a chunk waits for decoded_), and the sequences with them, but one the
+    // step in flight names is kept (retired_) until that step is delivered.
+    const auto named = [&](const Sequence* s) {
+        return next && std::any_of(next->parts.begin(), next->parts.end(), [&](const Part& p) { return p.s == s; });
+    };
+    for (auto* s : finished) {
+        kv_.release(s->slot);
+        s->ended = true;
+    }
     ended_ += finished.size();
-    std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
-        return std::find(finished.begin(), finished.end(), s.get()) != finished.end();
+    std::erase_if(running_, [&](std::unique_ptr<Sequence>& s) {
+        if (std::find(finished.begin(), finished.end(), s.get()) == finished.end()) return false;
+        if (named(s.get())) retired_.push_back(std::move(s));
+        return true;
     });
 }
 
@@ -1305,7 +1465,8 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
 
 // The captured step for the smallest bucket that holds these decodes, fed
 // through its static inputs. Padding rows read and write the scratch page.
-torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
+// A chained step's tokens are on the card (`drawn`, a row a part).
+torch::Tensor Engine::replay(const std::vector<Part>& decodes, const torch::Tensor* drawn) {
     // A row a token: a part's rows are its tokens [from, to), each a query
     // of its own at its own position (the step's earlier rows of its
     // sequence written before any attends: a layer's keys and values go in
@@ -1317,6 +1478,8 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
         if (g->batch >= n) { graph = g.get(); break; }
     }
     if (!graph) throw std::logic_error("gemma4 engine: no decode graph for this batch");
+    if (drawn && (drawn->size(0) != n || static_cast<std::int64_t>(decodes.size()) != n))
+        throw std::logic_error("gemma4 engine: a chained step's tokens are not a row a part");
     const auto B = graph->batch;
     // The inputs are written into pinned host buffers and copied without a
     // wait (five synchronous copies from pageable memory waited on the
@@ -1341,7 +1504,7 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
         const auto& s = *p.s;
         for (auto pos = p.from; pos < p.to; ++pos, ++at) {
             const auto u = static_cast<std::size_t>(at);
-            tokens[u] = token_at(s.tokens, s.draft, pos);
+            tokens[u] = drawn ? 0 : token_at(s.tokens, s.draft, pos);   // (chained: copied in below)
             positions64[u] = pos;
             positions[u] = static_cast<std::int32_t>(pos);
             rows[u] = s.slot;
@@ -1373,6 +1536,7 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
         }
     }
     g_tokens_.narrow(0, 0, B).copy_(h_tokens_.narrow(0, 0, B), true);
+    if (drawn) g_tokens_.narrow(0, 0, n).copy_(*drawn, true);   // (after the draw that made them: one stream)
     g_positions64_.narrow(0, 0, B).copy_(h_positions64_.narrow(0, 0, B), true);
     g_positions_.narrow(0, 0, B).copy_(h_positions_.narrow(0, 0, B), true);
     g_rows_.narrow(0, 0, B).copy_(h_rows_.narrow(0, 0, B), true);
@@ -1821,11 +1985,16 @@ void Engine::fill_mask(Sequence& s) {
 // without a top-k, or with log-probabilities, still waited five times).
 // Rows that have failed their grammar, or that it leaves no token, are left
 // for emit() to fail.
-std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed) {
-    std::vector<torch::Tensor> host;
+Engine::Drawn Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed) {
+    Drawn out;
+    auto& host = out.host;
     std::vector<std::int64_t> greedy, sampled, whole;   // indices into rows
     std::vector<float> inverse_temperature, whole_inverse, whole_top_p;
     std::vector<double> whole_u;
+    // (a top-k row picked on the card: its k, top_p and uniform; a lazy row's
+    // uniform is drawn on the host when its row is reached, 0 here)
+    std::vector<std::int64_t> sampled_k;
+    std::vector<double> sampled_top_p, sampled_u;
     std::int64_t kmax = 0, tmax = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         auto& s = *rows[i].s;
@@ -1838,9 +2007,13 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
         } else if (p.top_k > 0) {
             sampled.push_back(static_cast<std::int64_t>(i));
             inverse_temperature.push_back(inverse(p.temperature));
-            kmax = std::max<std::int64_t>(kmax, std::min<std::int64_t>(p.top_k, rows[i].row.size(0)));
+            const auto k = std::min<std::int64_t>(p.top_k, rows[i].row.size(0));
+            kmax = std::max(kmax, k);
+            sampled_k.push_back(k);
+            sampled_top_p.push_back(p.top_p);
+            sampled_u.push_back(rows[i].lazy ? 0.0 : std::uniform_real_distribution<double>(0.0, 1.0)(s.rng));
         } else {
-            // (its one uniform of the token, as a top-k row's is drawn in emit)
+            // (its one uniform of the token)
             whole.push_back(static_cast<std::int64_t>(i));
             whole_inverse.push_back(inverse(p.temperature));
             whole_top_p.push_back(static_cast<float>(p.top_p));
@@ -1848,17 +2021,23 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
         }
         if (p.logprobs) tmax = std::max<std::int64_t>(tmax, std::min(p.top_logprobs, 20));
     }
-    if (greedy.empty() && sampled.empty() && whole.empty()) return host;
+    if (greedy.empty() && sampled.empty() && whole.empty()) return out;
     const auto device = rows.front().row.device();
+    // Every row's token on the card, -1 where drawn on the host (a lazy row)
+    // or not drawn (a failed grammar): what a step launched from these tokens
+    // reads (launch_chained).
+    out.tokens = torch::full({static_cast<std::int64_t>(rows.size())}, -1,
+                             torch::TensorOptions().dtype(torch::kInt64).device(device));
     // Small host vectors to the card through pinned memory: a copy from
     // pageable memory waits for the stream first (CUDA syncs it before the
     // copy), which held the top-k draw until the whole step was done and
     // launched its kernels only then (measured: a sampled reply 1.5% slower
     // than a greedy one). A pinned source is held by the copy until it lands.
     auto upload = [&](auto& v, torch::ScalarType type) {
+        if (sizeof(v[0]) != c10::elementSize(type)) throw std::logic_error("gemma4 engine: an upload of another element size");
         auto pinned = torch::empty({static_cast<std::int64_t>(v.size())},
                                    torch::TensorOptions().dtype(type).device(torch::kCPU).pinned_memory(true));
-        std::memcpy(pinned.data_ptr(), v.data(), v.size() * sizeof(v[0]));
+        if (!v.empty()) std::memcpy(pinned.data_ptr(), v.data(), v.size() * sizeof(v[0]));
         return pinned.to(device, true);
     };
     // The chosen rows as one matrix, each grammar-masked row by its mask.
@@ -1916,11 +2095,12 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
         }
         return out;
     };
-    torch::Tensor tokens, values, indices, whole_tokens;
+    torch::Tensor tokens, values, indices, whole_tokens, picked_tokens, picks;
     Logprobs greedy_lp, sampled_lp, whole_lp;
     if (!greedy.empty()) {
         const auto chosen = gather(greedy).argmax(-1);
         tokens = to_host(chosen);
+        out.tokens.index_put_({upload(greedy, torch::kInt64)}, chosen);
         greedy_lp = logprobs_of(greedy, chosen);
     }
     if (!sampled.empty()) {
@@ -1929,6 +2109,42 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
         values = to_host(v.contiguous());
         indices = to_host(ix.contiguous());
         sampled_lp = logprobs_of(sampled, ix);
+        // The top-p pick on the card, in double as the host's (emit's, for a
+        // lazy row): the row's first k candidates' softmax (a masked one,
+        // -inf, has none); the shortest prefix whose sum reaches top_p,
+        // counting a candidate while the sum before it is short; the uniform
+        // times that sum; the first candidate with any probability where the
+        // running sum passes it, else the last such in the prefix.
+        const auto S = static_cast<std::int64_t>(sampled.size());
+        const auto col = torch::arange(kmax, torch::TensorOptions().dtype(torch::kInt64).device(device)).unsqueeze(0);
+        const auto valid = col < upload(sampled_k, torch::kInt64).unsqueeze(1);
+        const auto vd = v.to(torch::kFloat64);
+        auto pr = torch::where(torch::isfinite(vd) & valid, torch::exp(vd - vd.narrow(1, 0, 1)), torch::zeros_like(vd));
+        pr = pr / pr.sum(1, true);
+        const auto cum = pr.cumsum(1);
+        const auto before = torch::cat({torch::zeros({S, 1}, vd.options()), cum.narrow(1, 0, kmax - 1)}, 1);
+        auto prefix = (before < upload(sampled_top_p, torch::kFloat64).unsqueeze(1)) & valid;
+        prefix.select(1, 0).fill_(true);
+        const auto n = prefix.sum(1);
+        const auto kept = cum.gather(1, (n - 1).unsqueeze(1));
+        const auto target = upload(sampled_u, torch::kFloat64).unsqueeze(1) * kept;
+        const auto live = (pr > 0) & prefix;
+        const auto passed = (cum > target) & live;
+        const auto first = passed.to(torch::kInt64).argmax(1);
+        const auto last_live = (live.to(torch::kInt64) * (col + 1)).argmax(1);
+        const auto pick = torch::where(passed.any(1), first, last_live);
+        const auto chosen = ix.gather(1, pick.unsqueeze(1)).squeeze(1);
+        picked_tokens = to_host(chosen);
+        picks = to_host(pick);
+        // (a lazy row's token stays -1 on the card: drawn on the host)
+        std::vector<std::int64_t> eager_rows, eager_at;
+        for (std::size_t j = 0; j < sampled.size(); ++j)
+            if (!rows[static_cast<std::size_t>(sampled[j])].lazy) {
+                eager_rows.push_back(sampled[j]);
+                eager_at.push_back(static_cast<std::int64_t>(j));
+            }
+        if (!eager_rows.empty())
+            out.tokens.index_put_({upload(eager_rows, torch::kInt64)}, chosen.index_select(0, upload(eager_at, torch::kInt64)));
     }
     if (!whole.empty()) {
         // Top-p over the whole vocabulary: the probabilities sorted, the
@@ -1948,33 +2164,44 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
         const auto pick = torch::minimum(torch::searchsorted(cumulative, target, false, true).squeeze(1), cut - 1);
         const auto chosen = order.gather(1, pick.unsqueeze(1)).squeeze(1);
         whole_tokens = to_host(chosen);
+        out.tokens.index_put_({upload(whole, torch::kInt64)}, chosen);
         whole_lp = logprobs_of(whole, chosen);
     }
-    at::cuda::getCurrentCUDAStream().synchronize();
-    const auto attach = [&](const std::vector<std::int64_t>& which, const Logprobs& lp) {
-        for (std::size_t n = 0; n < lp.at.size(); ++n) {
-            auto& row = rows[static_cast<std::size_t>(which[static_cast<std::size_t>(lp.at[n])])];
-            row.chosen_logprobs = lp.chosen.data_ptr<float>() + static_cast<std::int64_t>(n) * lp.width;
-            if (tmax == 0) continue;
-            row.top_values = lp.top_values.data_ptr<float>() + static_cast<std::int64_t>(n) * tmax;
-            row.top_indices = lp.top_indices.data_ptr<std::int64_t>() + static_cast<std::int64_t>(n) * tmax;
-            row.top_n = std::min<std::int64_t>(tmax, std::min(row.s->sampling.top_logprobs, 20));
+    // Nothing waited on: the rows are filled from the pinned buffers once
+    // `ready` has passed (Drawn::fill, finish_sample).
+    out.ready.record(at::cuda::getCurrentCUDAStream());
+    out.fill = [=](std::vector<Pending>& filled) {
+        const auto attach = [&](const std::vector<std::int64_t>& which, const Logprobs& lp) {
+            for (std::size_t n = 0; n < lp.at.size(); ++n) {
+                auto& row = filled[static_cast<std::size_t>(which[static_cast<std::size_t>(lp.at[n])])];
+                row.chosen_logprobs = lp.chosen.data_ptr<float>() + static_cast<std::int64_t>(n) * lp.width;
+                if (tmax == 0) continue;
+                row.top_values = lp.top_values.data_ptr<float>() + static_cast<std::int64_t>(n) * tmax;
+                row.top_indices = lp.top_indices.data_ptr<std::int64_t>() + static_cast<std::int64_t>(n) * tmax;
+                row.top_n = std::min<std::int64_t>(tmax, std::min(row.s->sampling.top_logprobs, 20));
+            }
+        };
+        for (std::size_t j = 0; j < greedy.size(); ++j)
+            filled[static_cast<std::size_t>(greedy[j])].token = static_cast<std::int32_t>(tokens.data_ptr<std::int64_t>()[j]);
+        for (std::size_t j = 0; j < whole.size(); ++j)
+            filled[static_cast<std::size_t>(whole[j])].token =
+                static_cast<std::int32_t>(whole_tokens.data_ptr<std::int64_t>()[j]);
+        for (std::size_t j = 0; j < sampled.size(); ++j) {
+            auto& row = filled[static_cast<std::size_t>(sampled[j])];
+            row.k = std::min<std::int64_t>(row.s->sampling.top_k, row.row.size(0));
+            if (row.lazy) {
+                row.values = values.data_ptr<float>() + j * static_cast<std::size_t>(kmax);
+                row.indices = indices.data_ptr<std::int64_t>() + j * static_cast<std::size_t>(kmax);
+            } else {
+                row.token = static_cast<std::int32_t>(picked_tokens.data_ptr<std::int64_t>()[j]);
+                row.pick = picks.data_ptr<std::int64_t>()[j];
+            }
         }
+        attach(greedy, greedy_lp);
+        attach(sampled, sampled_lp);
+        attach(whole, whole_lp);
     };
-    for (std::size_t j = 0; j < greedy.size(); ++j)
-        rows[static_cast<std::size_t>(greedy[j])].token = static_cast<std::int32_t>(tokens.data_ptr<std::int64_t>()[j]);
-    for (std::size_t j = 0; j < whole.size(); ++j)
-        rows[static_cast<std::size_t>(whole[j])].token = static_cast<std::int32_t>(whole_tokens.data_ptr<std::int64_t>()[j]);
-    for (std::size_t j = 0; j < sampled.size(); ++j) {
-        auto& row = rows[static_cast<std::size_t>(sampled[j])];
-        row.values = values.data_ptr<float>() + j * static_cast<std::size_t>(kmax);
-        row.indices = indices.data_ptr<std::int64_t>() + j * static_cast<std::size_t>(kmax);
-        row.k = std::min<std::int64_t>(row.s->sampling.top_k, row.row.size(0));
-    }
-    attach(greedy, greedy_lp);
-    attach(sampled, sampled_lp);
-    attach(whole, whole_lp);
-    return host;
+    return out;
 }
 
 bool Engine::emit(const Pending& row) {
@@ -2030,7 +2257,9 @@ bool Engine::emit(const Pending& row) {
     if (p.logprobs) {
         if (!row.chosen_logprobs) return fail("the engine drew no log-probabilities for this row");
         lp.id = token;
-        lp.logprob = row.chosen_logprobs[row.values ? pick : 0];
+        // (a top-k row's candidates: picked here for a lazy row, on the card
+        // otherwise; any other row's one chosen token)
+        lp.logprob = row.chosen_logprobs[row.values ? pick : row.pick];
         for (std::int64_t j = 0; j < row.top_n; ++j)
             lp.top.emplace_back(static_cast<std::int32_t>(row.top_indices[j]), row.top_values[j]);
     }

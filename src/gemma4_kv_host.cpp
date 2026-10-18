@@ -182,12 +182,13 @@ void KvHostTier::write_back() {
     }
 }
 
-void KvHostTier::restore() {
+void KvHostTier::restore(at::cuda::CUDAEvent& after) {
     auto restores = kv_.take_restores();
     if (restores.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
     const c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const auto stream = c10::cuda::getStreamFromPool(false, static_cast<c10::DeviceIndex>(device_));
+    after.block(stream);
     auto& ring = PinnedStagingRing::instance();
     auto* base = static_cast<std::uint8_t*>(pool_.data_ptr());
     for (const auto& r : restores) {

@@ -904,6 +904,27 @@ each read and write (`SocketDeadline`).
       ones keep it.
   - This matters doubly here: production CPUs are slower than the development
     host (REQUIREMENTS 30).
+  - **Built (2026-10-17), narrower than written, kept.** When every reply
+    decoding simply goes on (one row each, no grammar, no thinking budget,
+    no draft wanted, none at its last token), the next decode step is
+    launched from the step before's tokens on the card (copied into the
+    graph's input there) before the host delivers that step: the host's
+    delivery, the queue and the prompt chunks run while the card decodes.
+    Any other step (a grammar mask, a draft, a reply that finished its
+    prompt or stopped, a growth the pool cannot fund) is the ordinary step,
+    and the chain starts again after it. A reply that stops mid-chain rides
+    in the step already launched, its row dropped; its pages go back at
+    once (every later writer is ordered after the decode steps queued: the
+    decode stream itself, a chunk after `decoded_`, a RAM restore after
+    `decoded_` too). Drawn tokens are the same as without it, exactly,
+    wherever the batches are alike (engine check, seeded top-k and top-p).
+    Measured: one reply 211.8 → 217.0 tok/s greedy, 204.7 → 209.5 top-k (the
+    gap between graphs was 0.2-0.3 ms unprofiled, not the 0.57 ms the traced
+    profile showed); 32 at once 1,326-1,331 → 1,386 together, 24 1,279-1,293 →
+    1,316, 4 at 30K 97-98 → 99.3 each. Grammar-constrained replies still
+    take the ordinary step (their mask needs the token: not worth a second
+    path at their share of the traffic); a top-k reply's draw kernels are
+    on the card between steps either way (§7 item 8 is what shortens that).
 - **Decode steps replay CUDA graphs** captured per batch-size bucket, padded to
   the bucket. Attention metadata is planned on the CPU and only read inside the
   graph (FlashInfer's plan/run split). Graph memory is arena-owned
@@ -2047,7 +2068,7 @@ describes it, so a later audit does not undo it.
    - Each kernel is checked against the reference path and its roofline.
    - The quality-gated ones are enabled only after §8's gates.
    - Model-free speculation (§5.7) and the overlap scheduler (§5.1) belong
-     here too, if not already in step 2.
+     here too, if not already in step 2. (Both built, 2026-10-17: see each.)
 6. Side by side with vLLM on maltose-gpuvm, then the bot switches over; vLLM
    is removed only after foxburrow matches it on quality and beats it on speed.
 7. Later: per-layer persistent kernels, then a whole-step megakernel (§7

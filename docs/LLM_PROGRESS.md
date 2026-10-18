@@ -1351,6 +1351,33 @@ Block 5:
   tok/s** (greedy 210.2), 4 at once 121-122 each; engine check, KV check and
   smoke (40 of 40) pass.
 
+Block 6:
+- Audit (1f0e3cdc) findings fixed: a failed step marks the whole page-table
+  mirror stale (every row sent again: a copy that failed on the card would
+  leave it claiming rows the card may not have); the draw's upload checks
+  the element size it copies; main.cpp says why the LLM service stops after
+  the server; bench_parallel's docstring gives the temperature argument.
+- **The overlap (§5.1).** The draw no longer waits: its tokens stay on the
+  card (`Drawn::tokens`, with the top-k pick made there in double, as the
+  host made it), the host's fields filled from pinned buffers once its event
+  has passed. A decode step whose replies all simply go on (`chainable`) is
+  delivered after the next is launched from those tokens (`launch_chained`:
+  growth funded, pages prepared, the tokens copied into the graph's input
+  on the card). A reply that stops mid-chain rides in the step already
+  launched (`retired_` keeps it until that step is delivered, its slot and
+  pages back at once); a RAM restore now waits for the decode steps queued
+  (a page given for it may be one a step in flight still reads). Whether a
+  reply would draft is judged before the chain goes on (a match on the
+  tokens known, priced as the step prices drafts), so speculation keeps
+  its gains. Engine check (new case): four replies, greedy, seeded top-k
+  and top-p at once, the same tokens exactly up to the first step whose
+  batch differs (the step after a stop, when the stopped row puts it in a
+  larger graph), here step 74, with a stop at 31 ridden through; 127
+  chained steps. One reply: 211.8 → 217.0 tok/s greedy, 204.7 → 209.5 top-k.
+  Block test: smoke 40 of 40, queue all ok, KV tier ok (565 pages back from
+  RAM in 101 ms); 1 at once 216.7 greedy, 210.9 sampled; 4 sampled 119.9
+  each; 8 619 together; 24 1,316; 32 1,386; 4 at 30K 99.3 each.
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX

@@ -16,7 +16,7 @@ model=$HOME/models/gemma4-26b-qat-heretic-w4g32
 sudo -n systemctl stop foxburrow
 build/gemma4_kv_check > "$out/kv.txt" 2>&1; echo "kv_check rc=$?"; tail -2 "$out/kv.txt"
 build/gemma4_engine_check "$model" 0 64 < "$HOME/g4fwd.jsonl" > "$out/engine.txt" 2> "$out/engine.err"
-echo "engine_check rc=$?"; grep -E "^case|same tokens|DIFFER|parking|in flight|refused|failed|timed out|^speculation|^jump-forward" "$out/engine.txt"
+echo "engine_check rc=$?"; grep -E "^case|same tokens|DIFFER|parking|in flight|refused|failed|timed out|^speculation|^jump-forward|^overlap" "$out/engine.txt"
 
 start_line=$(($(wc -l < "$log") + 1))
 sudo -n systemctl start foxburrow
@@ -37,12 +37,12 @@ timeout 1800 python3 tools/llm/kv_tier_check.py "$base" "$ini" . > "$out/tier.tx
 echo "kv tier rc=$?"; grep -vE '^$' "$out/tier.txt" | head -8
 tail -n +"$mark" "$log" | grep -E "back from RAM|kv tier" | tail -3
 
-for run in "1 1000" "8 1000" "24 1000" "32 1000" "4 30000"; do
+for run in "1 1000 0" "1 1000 0.8" "4 1000 0.8" "8 1000 0" "24 1000 0" "32 1000 0" "4 30000 0"; do
     set -- $run
     n=$1
     mark=$(($(wc -l < "$log") + 1))
-    timeout 1200 python3 tools/llm/bench_parallel.py "$base" "$ini" . "$2" "$n" 300 > "$out/par$n-$2.txt" 2>&1
-    echo "parallel $n at $2 rc=$?"
+    timeout 1200 python3 tools/llm/bench_parallel.py "$base" "$ini" . "$2" "$n" 300 "$3" > "$out/par$n-$2-$3.txt" 2>&1
+    echo "parallel $n at $2, temperature $3 rc=$?"
     # (the timed replies' end lines: the warming ones have one token)
     tail -n +"$mark" "$log" | grep " end: " | grep -vE "completion 1 " | grep -oE "[0-9.]+ tok/s" \
         | awk -v n="$n" '{s+=$1; c++} END {if (c) printf "  %d streams: %d replies, %.1f tok/s each (mean), %.0f together\n", n, c, s/c, s/c*n}'

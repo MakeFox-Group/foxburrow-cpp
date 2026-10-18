@@ -17,11 +17,13 @@
 // taker of the page waits for the copy (KvManager::copied).
 //
 // Restore. An admission that matched pages in RAM gives each a new page on
-// the card; the engine thread copies them in (restore()) at the start of a
-// step, before any step can read them, and waits for the copy.
+// the card; the engine thread copies them in (restore()) before it launches
+// a prompt chunk, before any step can read them, after every decode step
+// queued, and waits for the copy.
 
 #include "foxburrow/gemma4_kv.hpp"
 
+#include <ATen/cuda/CUDAEvent.h>
 #include <torch/torch.h>
 
 #include <atomic>
@@ -43,8 +45,10 @@ public:
     KvHostTier& operator=(const KvHostTier&) = delete;
 
     // The engine thread: every page admissions took from RAM copied onto the
-    // card, waited for; the pages then cached as any other.
-    void restore();
+    // card once `after` has passed (the decode steps queued: a page given
+    // for one may be one a step in flight still reads), waited for; the
+    // pages then cached as any other.
+    void restore(at::cuda::CUDAEvent& after);
 
     // Shared with the segments, which outlive the tier in the host pool.
     struct Shared;

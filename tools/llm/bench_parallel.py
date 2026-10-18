@@ -7,7 +7,8 @@ are the daemon's own llm[...] end: lines.
 
     bench_parallel.py <base url> <ini> <repo dir> <prompt tokens> <streams> [completion] [temperature]
 
-(temperature 0, greedy, by default; above it, sampled with top_k 64.)"""
+(temperature 0, greedy, by default; above it, sampled. top_k 64 is sent either way:
+a greedy draw ignores it.)"""
 import configparser
 import glob
 import json

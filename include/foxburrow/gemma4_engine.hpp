@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -143,6 +144,10 @@ struct EngineConfig {
     // Jump-forward (§5.6): what a grammar forces taken without a draw (off:
     // the engine check's comparison).
     bool jump_forward = true;
+    // The overlap (§5.1): a decode step whose replies simply go on launched
+    // from the step before's tokens on the card, before the host delivers
+    // those (off: the engine check's comparison).
+    bool overlap = true;
     // The CPU KV tier (LLM_DESIGN §5.4, gemma4_kv_host.hpp): warm prefix
     // pages kept in the burrow's host memory domain once the card lets them
     // go (needs a host pool for `llm-kv`; the service's engine only).
@@ -191,6 +196,8 @@ public:
     std::uint64_t kept() const { return kept_.load(std::memory_order_relaxed); }
     // Tokens a grammar forced so far (jump-forward), taken without a draw.
     std::uint64_t forced() const { return forced_.load(std::memory_order_relaxed); }
+    // Decode steps launched chained so far (the overlap).
+    std::uint64_t chained() const { return chained_.load(std::memory_order_relaxed); }
     const EngineConfig& config() const { return config_; }
 
 private:
@@ -278,7 +285,7 @@ private:
     std::atomic<std::size_t> waiting_count_{0};
     std::atomic<std::uint64_t> next_order_{0};
     std::atomic<std::uint64_t> parks_{0};
-    std::atomic<std::uint64_t> drafted_{0}, kept_{0}, forced_{0};
+    std::atomic<std::uint64_t> drafted_{0}, kept_{0}, forced_{0}, chained_{0};
     // (the engine thread) Speculation's measurements, moving averages in
     // ms: a graphed decode step with no draft by bucket, and what a draft
     // row adds to one by its conversation's length (a row also reads its
@@ -329,10 +336,15 @@ private:
     // with log-probabilities, the chosen token's (each top-k candidate's, in
     // the same order) and the row's best. Neither token nor top-k: a row the
     // draw left alone (its grammar failed or allows nothing), which emit() fails.
+    // (`lazy`: a draft's row, its top-p pick made on the host as the row is
+    // reached, so a row past the first disagreement takes no uniform; any
+    // other top-k row is picked on the card, `pick` its candidate.)
     struct Pending {
         Sequence* s;
         torch::Tensor row;   // its logits, unmasked
+        bool lazy = false;
         std::int32_t token = -1;
+        std::int64_t pick = 0;
         const float* values = nullptr;
         const std::int64_t* indices = nullptr;
         std::int64_t k = 0;
@@ -341,6 +353,53 @@ private:
         const std::int64_t* top_indices = nullptr;
         std::int64_t top_n = 0;
     };
+    // A batched draw under way: the pinned buffers its rows point into (read
+    // once `ready` has passed), and every row's token on the card (-1 where
+    // it is drawn on the host), for a decode step launched from them.
+    struct Drawn {
+        std::vector<torch::Tensor> host;
+        at::cuda::CUDAEvent ready{cudaEventDisableTiming};
+        torch::Tensor tokens;
+        // The rows' fields from the pinned buffers (the tokens, the top-k
+        // of a lazy row, the log-probabilities), once `ready` has passed.
+        std::function<void(std::vector<Pending>&)> fill;
+    };
+    // A step whose rows are drawn on the card, not yet delivered.
+    struct Launched {
+        std::vector<Part> parts;
+        std::vector<Pending> pending;
+        Drawn drawn;
+        bool graphed = false;
+    };
+    // The overlap (§5.1): a decode step launched from the one before's tokens
+    // on the card, while the host delivers that one's (the engine thread
+    // delivers it first thing in its next pass); and the sequences that
+    // ended meanwhile, kept until no step in flight names them.
+    std::optional<Launched> inflight_;
+    std::vector<std::unique_ptr<Sequence>> retired_;
+    bool in_inflight(const Sequence* s) const;
+    // The grammar masks made and the draw enqueued, nothing waited on.
+    Launched launch_sample(std::vector<Part> parts, const torch::Tensor& logits);
+    // Its tokens committed, its draw waited on and delivered, its finished
+    // sequences let go (kept in retired_ while `next` names them).
+    void finish_sample(Launched& step, const Launched* next);
+    // A launched decode step delivered, the next launched first from its
+    // tokens on the card when the same replies simply go on (chainable).
+    void deliver(Launched step);
+    bool chainable(const Launched& step) const;
+    // The chained step (none where a reply's growth or next page cannot be
+    // had: the next pass decodes as usual).
+    std::optional<Launched> launch_chained(const Launched& step);
+    // Whether the sequence drafts at all among `decoding` decodes (§5.7).
+    bool may_draft(const Sequence& s, std::size_t decoding) const;
+    // How many of a proposed draft's tokens pay for their rows: the i-th
+    // only while its chance of being kept (the reply's rate, to the i-th
+    // power) times `token_ms` (a token's cost in a step without drafts at
+    // this batch) covers a row at the conversation's length (not measured
+    // there yet: the nearest shorter length's, a lower bound: a row costs
+    // more the longer); every one while either is unmeasured (drafts are
+    // read to measure them).
+    std::size_t draft_pays(const Sequence& s, std::size_t proposed, double token_ms) const;
 
     // The prompt chunk in flight on the prompt lane, at most one: its parts,
     // its sampled rows' logits, its end on the card. Its sequences' pages are
@@ -375,15 +434,20 @@ private:
     // card is done with it.
     void launch_chunk(std::vector<Part> parts);
     void finish_chunk();
-    // Parts the current stream just ran: their tokens committed, the sampled
-    // ones' next tokens drawn and delivered, finished sequences released.
+    // The next chunk of prompt reads, when none is in flight (`worked` set
+    // when one is launched).
+    void launch_prompt_chunk(bool& worked);
+    // Parts the current stream just ran, none a step in flight names: their
+    // tokens committed, the sampled ones' next tokens drawn and delivered,
+    // finished sequences released.
     void sample(const std::vector<Part>& parts, const torch::Tensor& logits);
     // The card done with both lanes (a failing step's or the engine's end,
     // before any page goes back), the chunk in flight, if any, dropped.
     void settle_lanes();
     StepBatch build_batch(const std::vector<Part>& parts);
-    // The logits of the decodes' sampled rows, in order.
-    torch::Tensor replay(const std::vector<Part>& decodes);
+    // The logits of the decodes' sampled rows, in order. `drawn` (int64 on
+    // the card, a row a part): their input tokens there, not on the host.
+    torch::Tensor replay(const std::vector<Part>& decodes, const torch::Tensor* drawn = nullptr);
     // A draft for the sequence's next decode step (§5.7), at most `room`
     // tokens: what followed the longest recent earlier occurrence of its last
     // tokens. Empty where none is strong enough.
@@ -396,9 +460,9 @@ private:
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.
     static void fill_mask(Sequence& s);
-    // Every pending row's draw in a few batched launches and one wait for the
-    // card. The returned tensors are the pinned host buffers the rows point into.
-    std::vector<torch::Tensor> draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed);
+    // Every pending row's draw in a few batched launches, nothing waited on:
+    // the rows point into its pinned buffers, valid once `ready` has passed.
+    Drawn draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed);
     // The sequence's next token from the batched draw (the top-p pick of a
     // top-k row made here), delivered with the tokens its grammar then
     // forces (forced_after); true when the sequence is finished.

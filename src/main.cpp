@@ -2680,6 +2680,8 @@ int main(int argc, char** argv) {
             } catch (...) {}
         };
         foxburrow::register_reload_handler({});
+        // (after the server's threads have stopped: a status frame reads the
+        // LLM engine with no lock, safe only while it lives)
         foxburrow::LlmService::stop();
         driver.stop();
         // Background fp8 weight-cache writes outlive the stage that started

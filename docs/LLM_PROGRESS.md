@@ -1436,9 +1436,11 @@ Block 8:
   four 40.0 → 36.7; 2,816 x 8,192 one token 67.9 → 57.4, four 73.4 → 73.7
   (even). Its sums are not cuBLAS's order (largest difference 0.0156 at
   values up to 5: a bf16 last place below 4, half one above), and a
-  token's o_proj at 1-4 tokens is its own at any of those widths (its
-  products rounded as written, nothing left to contraction; the bench
-  checks a token's row alone against it in the batch); past 4, or where
+  token's o_proj at 1-4 tokens is its own at any of those widths (a
+  product of two bf16 values is exact in fp32, and the sums' order is
+  fixed: f62815b4 spelled the arithmetic out, which changed no output, the
+  expression before it being the same at every width already; the bench
+  checks every row alone against every batch of 1-4 holding it); past 4, or where
   the GEMV refuses the shapes, the step takes cuBLAS, so the last bits may
   differ there.
 - One reply 217.7 → 224.1 tok/s (engine bench, no drafts); the daemon

@@ -108,8 +108,14 @@ void dense_bf16(const char* name, std::int64_t M, std::int64_t N, std::int64_t K
     const double cublas = time_graph([&](int i) { (void)torch::matmul(x, w[static_cast<std::size_t>(i % copies)].t()); }, launches);
     const auto a = bf16_gemv(x, w[0]).to(torch::kFloat32), b = torch::matmul(x, w[0].t()).to(torch::kFloat32);
     const double gap = (a - b).abs().max().item<double>(), scale = b.abs().max().item<double>();
-    // (each token's row its own at any M: the last token's alone)
-    const bool own = torch::equal(bf16_gemv(x.narrow(0, M - 1, 1), w[0]), bf16_gemv(x, w[0]).narrow(0, M - 1, 1));
+    // (each token's row its own at any width: every row alone against it in
+    // every batch of 1 to M tokens holding it)
+    bool own = true;
+    for (std::int64_t m = 1; m <= M; ++m) {
+        const auto batch = bf16_gemv(x.narrow(0, 0, m), w[0]);
+        for (std::int64_t r = 0; r < m; ++r)
+            own = own && torch::equal(bf16_gemv(x.narrow(0, r, 1), w[0]), batch.narrow(0, r, 1));
+    }
     std::printf("%-22s M=%-2lld N=%-6lld K=%-5lld %8.2f us  %6.0f GB/s (cuBLAS %.2f us); largest difference %.3g of %.3g; "
                 "a token's row alone %s\n",
                 name, static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K), ours,

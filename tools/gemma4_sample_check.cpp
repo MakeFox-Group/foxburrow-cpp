@@ -43,9 +43,15 @@ struct Expected {
     std::vector<double> pr;
     std::int64_t token = -1, pick = -1;
     double edge = 1;                   // how near the uniform's target fell to a candidate's edge
+    std::int64_t prefix = 0;           // the candidates top_p kept
     // The picks a prefix one shorter or longer makes, where top_p's decision
-    // was that near, and how near each one's target fell to an edge.
-    std::vector<std::pair<std::int64_t, double>> cutoff;
+    // was that near: the pick, its prefix's length, and how near its target
+    // fell to an edge.
+    struct Alternative {
+        std::int64_t pick, prefix;
+        double edge;
+    };
+    std::vector<Alternative> cutoff;
 };
 
 // emit()'s pick among the first n candidates: the uniform times their sum,
@@ -101,6 +107,7 @@ Expected reference(const float* row, std::int64_t vocab, float inverse_temperatu
         kept += pr[static_cast<std::size_t>(n++)];
     }
     e.pr = pr;
+    e.prefix = n;
     e.pick = pick_in(pr, n, u, &e.edge);
     e.token = e.indices[static_cast<std::size_t>(e.pick)];
     // The prefix's two decisions that rounding could turn: the last
@@ -109,7 +116,7 @@ Expected reference(const float* row, std::int64_t vocab, float inverse_temperatu
     const auto alternative = [&](std::int64_t m) {
         double edge = 1;
         const auto pick = pick_in(pr, m, u, &edge);
-        e.cutoff.emplace_back(pick, edge);
+        e.cutoff.push_back({pick, m, edge});
     };
     if (n >= 2 && std::abs(before_last - top_p) < 1e-12) alternative(n - 1);
     if (n < k && std::abs(kept - top_p) < 1e-12) alternative(n + 1);
@@ -145,15 +152,17 @@ bool check(const std::string& name, const torch::Tensor& logits, const std::vect
         // (each alternative prefix's pick, or its live neighbour where its
         // own target fell within rounding of an edge too)
         const auto live = [&](std::int64_t i) { return i >= 0 && i < k && e.pr[static_cast<std::size_t>(i)] > 0; };
-        const auto next_to = [&](std::int64_t of, std::int64_t p) {
+        // (the live candidate before or after `of` within a prefix of `m`)
+        const auto next_to = [&](std::int64_t of, std::int64_t p, std::int64_t m) {
             std::int64_t before = of - 1, after = of + 1;
             while (before >= 0 && !live(before)) --before;
-            while (after < k && !live(after)) ++after;
-            return p == before || p == after;
+            while (after < m && !live(after)) ++after;
+            return p == before || (p == after && after < m);
         };
         const bool own_token = pick >= 0 && pick < k && token == indices[r][pick].item<std::int64_t>() && live(pick);
-        bool explained = e.edge < 1e-12 && next_to(e.pick, pick);
-        for (const auto& [alt, edge] : e.cutoff) explained = explained || pick == alt || (edge < 1e-12 && next_to(alt, pick));
+        bool explained = e.edge < 1e-12 && next_to(e.pick, pick, e.prefix);
+        for (const auto& alt : e.cutoff)
+            explained = explained || pick == alt.pick || (alt.edge < 1e-12 && next_to(alt.pick, pick, alt.prefix));
         const bool at_edge = pick != e.pick && own_token && explained;
         const bool row_ok = same && ((token == e.token && pick == e.pick) || at_edge);
         ok = ok && row_ok;

@@ -36,10 +36,11 @@ torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, con
 // y [M, N] = x [M, K] W^T for a bf16 W [N, K] (the heretic o_proj matrices;
 // linear() takes it for any bf16 Linear on the fast path) and up to
 // kBf16GemvTokens tokens, one launch: fp32 sums rounded to bf16, a token's
-// result the same at 1 to 4 tokens (its products rounded and summed in a
-// fixed order, nothing left to contraction). linear() takes cuBLAS's GEMM
-// past 4 tokens, or wherever bf16_gemv_fits refuses (W not contiguous or
-// aligned, K not a multiple of 8), whose order differs: the last bits may.
+// result the same at 1 to 4 tokens (exact products summed in a fixed
+// order). linear() takes cuBLAS's GEMM past 4 tokens, or wherever
+// bf16_gemv_fits refuses (any tensor not bf16 or not on x's card, W not
+// contiguous, W or a contiguous x not 16-byte aligned, K not a multiple of
+// 8, N or K past INT_MAX / 2), whose order differs: the last bits may.
 // (Past 4 tokens cuBLAS is as fast: 2,816 x 4,096, one token 29.5 µs
 // against 35.8, four 36.7 against 40.0, eight 43.4 against 40.0.)
 inline constexpr std::int64_t kBf16GemvTokens = 4;

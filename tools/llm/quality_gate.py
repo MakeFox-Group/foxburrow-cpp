@@ -147,8 +147,8 @@ def kl(ref_entry, cand_entry):
                    | {t["token"] for t in cand_entry.get("top_logprobs") or []})
     if not union:
         return 0.0
-    floor_r = min((finite(t["logprob"]) for t in ref_entry.get("top_logprobs") or []), default=-30.0)
-    floor_c = min((finite(t["logprob"]) for t in cand_entry.get("top_logprobs") or []), default=-30.0)
+    floor_r = min((finite(t["logprob"]) for t in ref_entry.get("top_logprobs") or []), default=finite(-math.inf))
+    floor_c = min((finite(t["logprob"]) for t in cand_entry.get("top_logprobs") or []), default=finite(-math.inf))
     p, q = distribution(ref_entry, union, floor_r), distribution(cand_entry, union, floor_c)
     return sum(pi * math.log(pi / qi) for pi, qi in zip(p, q) if pi > 0)
 
@@ -226,25 +226,8 @@ for i, body in enumerate(bodies):
         failures.append((i, "+".join(missing), "an answer without choices, or tokens without log-probabilities"))
         continue
     (rp, rc), (cp, cc) = sides["ref"], sides["cand"]
-    if not rp or not cp:
-        # (an empty answer is nothing to agree with: counted apart, out of the agreement and KL figures)
-        empty["both" if not rp and not cp else "ref" if not rp else "cand"] += 1
-        continue
-    agree = 0
-    while agree < min(len(rp), len(cp)) and rp[agree]["token"] == cp[agree]["token"]:
-        agree += 1
-    agreements.append(agree)
-    # Identical: every token of the shorter answer agrees, and the longer has at most one more, an end
-    # token, both having stopped on their own (a reply cut at the limit was not ending there).
-    longer = rp if len(rp) > len(cp) else cp
-    both_stopped = rc.get("finish_reason") == "stop" and cc.get("finish_reason") == "stop"
-    extra_ok = len(rp) == len(cp) or (abs(len(rp) - len(cp)) == 1 and both_stopped
-                                      and longer[-1]["token"] in END_TOKENS)
-    if agree == min(len(rp), len(cp)) and extra_ok:
-        identical += 1
-    shared = min(agree + 1, len(rp), len(cp))   # (through the first difference: its context is the same)
-    position_kls = [kl(rp[k], cp[k]) for k in range(shared)]
-    kls.extend(position_kls)
+    # (tool calls and JSON counted for every answer, an empty one included: an empty answer to a JSON
+    # request is an invalid one)
     for which, choice in (("ref", rc), ("cand", cc)):
         made, valid = calls_valid(choice, b.get("tools"))
         calls[which][0] += made
@@ -253,6 +236,31 @@ for i, body in enumerate(bodies):
         if j is not None:
             jsons[which][0] += 1
             jsons[which][1] += int(j)
+    if not rp or not cp:
+        # (an empty answer is nothing to agree with: counted apart, out of the agreement and KL figures)
+        side = "both" if not rp and not cp else "ref" if not rp else "cand"
+        empty[side] += 1
+        if out:
+            out.write(json.dumps({"request": i, "empty": side, "ref_tokens": len(rp), "cand_tokens": len(cp)}) + "\n")
+            out.flush()
+        print(f"request {i}: empty answer ({side}), not compared", flush=True)
+        continue
+    agree = 0
+    while agree < min(len(rp), len(cp)) and rp[agree]["token"] == cp[agree]["token"]:
+        agree += 1
+    agreements.append(agree)
+    # Identical: every token of the shorter answer agrees, and the longer has at most one more, an end
+    # token, both having stopped on their own (a reply cut at the limit was not ending there; a tool
+    # call's reply ends "tool_calls").
+    longer = rp if len(rp) > len(cp) else cp
+    both_stopped = all(c.get("finish_reason") in ("stop", "tool_calls") for c in (rc, cc))
+    extra_ok = len(rp) == len(cp) or (abs(len(rp) - len(cp)) == 1 and both_stopped
+                                      and longer[-1]["token"] in END_TOKENS)
+    if agree == min(len(rp), len(cp)) and extra_ok:
+        identical += 1
+    shared = min(agree + 1, len(rp), len(cp))   # (through the first difference: its context is the same)
+    position_kls = [kl(rp[k], cp[k]) for k in range(shared)]
+    kls.extend(position_kls)
     if out:
         out.write(json.dumps({"request": i, "agree": agree, "ref_tokens": len(rp), "cand_tokens": len(cp),
                               "kl_mean": sum(position_kls) / len(position_kls) if position_kls else None,
@@ -263,11 +271,11 @@ for i, body in enumerate(bodies):
 
 n = len(agreements)
 print(f"{n} of {len(bodies)} requests compared; failures {len(failures)}" + "".join(f"\n  {f}" for f in failures[:10]))
+print(f"empty answers (not compared): reference only {empty['ref']}, candidate only {empty['cand']}, "
+      f"both {empty['both']}")
 if n:
     print(f"greedy agreement: {identical} of {n} identical over their first {args.max_tokens} tokens; "
-          f"leading tokens agreeing p50 {pct(agreements, 50)}, p10 {pct(agreements, 10)}; "
-          f"empty answers (not compared): reference only {empty['ref']}, candidate only {empty['cand']}, "
-          f"both {empty['both']}")
+          f"leading tokens agreeing p50 {pct(agreements, 50)}, p10 {pct(agreements, 10)}")
     if kls:
         print(f"KL(reference || candidate) over {len(kls)} positions: mean {sum(kls) / len(kls):.3e}, "
               f"p99 {pct(kls, 99):.3e}, max {max(kls):.3e}")

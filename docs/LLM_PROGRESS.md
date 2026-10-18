@@ -1573,7 +1573,9 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
   random rounds with every invariant checked after each step (verify()
   also checks a credit's one holder and each sequence's credit count); a
   step's first chunks after fully credited windows fit the chunk reserve
-  (`credited_chunks`: two of 256 tokens, 148 of 180 pages; one of 512, 153).
+  however many they are, at most 5 (ceil(step/16) - 1) pages over together
+  (`credited_chunks`, a step of 512 and a reserve of 180, exact: eight of
+  64 tokens 88 over, two of 256 148, one of 512 153).
   The engine bench's 24 and 32 warm conversations (distinct prefixes) run:
   1,368 and 1,571 tok/s together on 714468bf (1,363 and 1,570 with the
   first version). The first version moved a credit to another holder when its

@@ -305,58 +305,68 @@ void window_credits() {
     check(kv.stats().held == 0, "credits: everything released");
 }
 
-// The first prompt chunk after a cached prefix whose whole window is
-// credited (5 x 64 pages): the window's pages the chunk passes stay held
-// until the next step, past the limit the credits shortened, so they are
-// the chunk reserve's. A chunk of C tokens takes 5 ceil(C/16) sliding pages
-// (plus its global ones, within the limit), the limit's sliding part is 5,
-// and the reserve is 5 (ceil(step/16) + 4): a step's chunks, C summing to
-// the step's tokens, fit it (with up to four chunks' part-filled pages; past
-// that prepare refuses one, which the scheduler then reads shorter, as for
-// any chunk). Here: a step of 512, two warm sequences each reading 256 (74
-// pages over each, 148 of 180), then one reading 512 alone (153).
+// The first prompt chunks after cached prefixes whose whole windows are
+// credited (5 x 64 pages each): the window's pages a chunk passes stay held
+// until the next step, past the limit the credits shortened, so they are the
+// chunk reserve's. The prefix ends on a page (a multiple of 64), so a chunk
+// of C tokens takes 5 ceil(C/16) sliding pages (no part-filled page before
+// it: chunk_reserve's + 1 a group is for a chunk that starts inside one) and
+// global pages within the limit's global part; the limit's sliding part is
+// 5. So a chunk is at most 5 ceil(C/16) - 5 over its limit, and chunks whose
+// C sum to a step's tokens at most 5 (ceil(step/16) - 1) together, within
+// the reserve's 5 (ceil(step/16) + 4) however many they are. Here a step of
+// 512 (a reserve of 180), each sequence's prompt 2,048 cached + 300 (600 the
+// last) and 16 to reply, so limits of 10 (15): eight reading 64 each (21
+// pages, 11 over: 88), two reading 256 (84, 74 over: 148), one reading 512
+// alone (168, 153 over).
 void credited_chunks() {
     KvLimits limits;
-    limits.pages = 4000;
+    limits.pages = 9000;
     limits.slots = 8;
     limits.step_tokens = 512;
     KvManager kv(limits);
-    std::vector<std::vector<std::int32_t>> turns;
-    for (int c = 0; c < 3; ++c) {
+    std::vector<std::vector<std::int32_t>> turns;   // (distinct prefixes: none shares a page)
+    for (int c = 0; c < 11; ++c) {
         auto first = prompt(2048, 900 + c);
         const auto r = kv.admit(first, {}, {}, 16);
         check(r.refusal == Refusal::None && run(kv, r.sequence, first, 0, 512, 0), "chunks: a 2,048-token prefix read");
         kv.release(r.sequence);
         kv.verify();
-        const auto more = prompt(c < 2 ? 300 : 600, 950 + c);
+        const auto more = prompt(c < 10 ? 300 : 600, 950 + c);
         first.insert(first.end(), more.begin(), more.end());
         turns.push_back(first);
     }
-    std::vector<KvManager::Admission> warm;
-    for (int c = 0; c < 2; ++c) {
-        warm.push_back(kv.admit(turns[static_cast<std::size_t>(c)], {}, {}, 16));
-        check(warm.back().refusal == Refusal::None && warm.back().cached_tokens == 2048, "chunks: a warm admission");
-    }
-    kv.verify();
-    // (one step: both chunks before either's next prepare)
-    for (const auto& w : warm)
-        check(kv.prepare(w.sequence, 2048, 2048 + 256), "chunks: a 256-token first chunk funded beside the other");
-    kv.verify();
-    check(kv.stats().reserve >= 0, "chunks: within the reserve");
-    for (std::size_t c = 0; c < warm.size(); ++c) {
-        kv.commit(warm[c].sequence, std::span<const std::int32_t>(turns[c]).first(2048 + 256));
-        check(run(kv, warm[c].sequence, turns[c], 2048 + 256, 512, 16), "chunks: the rest runs");
-        kv.release(warm[c].sequence);
+    // One step's first chunks, `chunk` tokens each, of turns [from, from +
+    // count): every prepare funded; the outstanding charge before (every
+    // window credited) and the reserve left after, exactly.
+    auto step = [&](std::size_t from, std::size_t count, std::int64_t chunk, std::int64_t limit, std::int64_t over) {
+        std::vector<int> live;
+        for (std::size_t c = from; c < from + count; ++c) {
+            const auto r = kv.admit(turns[c], {}, {}, 16);
+            check(r.refusal == Refusal::None && r.cached_tokens == 2048, "chunks: a warm admission");
+            live.push_back(r.sequence);
+        }
         kv.verify();
-    }
-    const auto alone = kv.admit(turns[2], {}, {}, 16);
-    check(alone.refusal == Refusal::None && alone.cached_tokens == 2048, "chunks: a third warm admission");
-    check(kv.prepare(alone.sequence, 2048, 2048 + 512), "chunks: a whole step's first chunk funded");
-    kv.verify();
-    kv.commit(alone.sequence, std::span<const std::int32_t>(turns[2]).first(2048 + 512));
-    check(run(kv, alone.sequence, turns[2], 2048 + 512, 512, 16), "chunks: the rest runs");
-    kv.release(alone.sequence);
-    kv.verify();
+        check(kv.stats().outstanding == static_cast<std::int64_t>(count) * limit,
+              "chunks: every window credited, " + std::to_string(count * static_cast<std::size_t>(limit))
+              + " outstanding; got " + std::to_string(kv.stats().outstanding));
+        for (const int s : live)
+            check(kv.prepare(s, 2048, 2048 + chunk), "chunks: a " + std::to_string(chunk) + "-token first chunk funded");
+        kv.verify();
+        const auto left = 180 - static_cast<std::int64_t>(count) * over;
+        check(kv.stats().reserve == left, "chunks: " + std::to_string(left) + " of the reserve left; got "
+              + std::to_string(kv.stats().reserve));
+        for (std::size_t i = 0; i < live.size(); ++i) {
+            const auto& t = turns[from + i];
+            kv.commit(live[i], std::span<const std::int32_t>(t).first(static_cast<std::size_t>(2048 + chunk)));
+            check(run(kv, live[i], t, 2048 + chunk, 512, 16), "chunks: the rest runs");
+            kv.release(live[i]);
+            kv.verify();
+        }
+    };
+    step(0, 8, 64, 10, 11);
+    step(8, 2, 256, 10, 74);
+    step(10, 1, 512, 15, 153);
 }
 
 // Refusals happen exactly when the pages are spoken for, and never later.

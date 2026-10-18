@@ -32,7 +32,6 @@ import configparser
 import hashlib
 import json
 import pathlib
-import re
 import sys
 import urllib.error
 import urllib.request
@@ -44,6 +43,7 @@ ap.add_argument("--server")
 ap.add_argument("--api", choices=["foxburrow", "openai"], default="foxburrow")
 ap.add_argument("--key-file")
 ap.add_argument("--model", help="the model name sent to vLLM (else the body's)")
+ap.add_argument("--tokenizer", help="the model's tokenizer.json, for its special tokens (else the INI's [llm] dir's)")
 ap.add_argument("--ini", default="conf/foxburrow.ini")
 ap.add_argument("--a", help="a recording to compare")
 ap.add_argument("--b", help="the recording to compare it with")
@@ -75,23 +75,46 @@ def thinking(body):
     return False
 
 
-# Text that spells a special token (<|...|>, <...|> or <|...>): foxburrow reads it as characters, vLLM's
-# template as the token.
-SPECIAL = re.compile(r"<\|[^<>|\s]{1,32}\|?>|<[^<>|\s]{1,32}\|>")
+def special_tokens():
+    """The tokenizer's special tokens' texts (its tokenizer.json's added tokens marked special): text that
+    spells one is read by foxburrow as characters, by vLLM's template as the token."""
+    path = args.tokenizer
+    if not path:
+        cfg = configparser.ConfigParser(strict=False, interpolation=None)
+        cfg.read(args.ini)
+        model_dir = cfg.get("llm", "dir", fallback="")
+        path = str(pathlib.Path(model_dir) / "tokenizer.json") if model_dir else ""
+    if not path or not pathlib.Path(path).exists():
+        sys.exit("the tokenizer's special tokens are needed to tell differences by design: give --tokenizer "
+                 "(a tokenizer.json), or an INI whose [llm] dir has one")
+    added = json.load(open(path, encoding="utf-8")).get("added_tokens") or []
+    return sorted({t["content"] for t in added if t.get("special") and t.get("content")}, key=len, reverse=True)
 
 
-def by_design(body):
-    """Why the two servers' ids differ for this body by design, or None: images, or special-token text."""
+def strings(value):
+    """Every string in a JSON value, keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from strings(v)
+
+
+def by_design(body, specials):
+    """Why the two servers' ids differ for this body by design, or None: images, or text anywhere in it (a
+    message, a tool call's arguments, a tool's description) that spells a special token."""
     for m in body.get("messages") or []:
-        content = m.get("content")
-        parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
-        for p in parts:
-            if not isinstance(p, dict):
-                continue
-            if p.get("type") in ("image_url", "input_image", "image_embeds"):
-                return "images"
-            if isinstance(p.get("text"), str) and SPECIAL.search(p["text"]):
-                return "special-token text"
+        if not isinstance(m, dict) or not isinstance(m.get("content"), list):
+            continue
+        if any(isinstance(p, dict) and p.get("type") in ("image_url", "input_image", "image_embeds") for p in m["content"]):
+            return "images"
+    for s in strings(body):
+        if any(t in s for t in specials):
+            return "special-token text"
     return None
 
 
@@ -121,7 +144,7 @@ def record():
     elif args.api == "foxburrow":
         cfg = configparser.ConfigParser(strict=False, interpolation=None)
         cfg.read(args.ini)
-        key = cfg["llm"]["api_key"] if cfg.has_section("llm") else ""
+        key = cfg.get("llm", "api_key", fallback="")
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -158,6 +181,7 @@ def load(path):
 
 def compare():
     a, b = load(args.a), load(args.b)
+    specials = special_tokens()
     same = differ = failed = designed = 0
     for i, body in enumerate(bodies):
         ea, eb = a.get(i), b.get(i)
@@ -173,7 +197,7 @@ def compare():
         if ta == tb:
             same += 1
             continue
-        why = by_design(body)
+        why = by_design(body, specials)
         if why:
             designed += 1
             print(f"request {i}: differs by design ({why}): {len(ta)} vs {len(tb)} tokens")

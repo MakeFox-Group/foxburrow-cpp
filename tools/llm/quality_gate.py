@@ -118,11 +118,17 @@ def positions(resp):
     return lps, choice
 
 
+def logaddexp(a, b):
+    """log(exp(a) + exp(b)), stable for very negative (or -inf) log-probabilities."""
+    m = max(a, b)
+    return m if m == -math.inf else m + math.log1p(math.exp(-abs(a - b)))
+
+
 def distribution(entry, union, floor):
     # (tokens whose text is the same -- byte tokens all print as U+FFFD -- add up)
     lp = {}
     for t in entry.get("top_logprobs") or []:
-        lp[t["token"]] = math.log(math.exp(lp[t["token"]]) + math.exp(t["logprob"])) if t["token"] in lp else t["logprob"]
+        lp[t["token"]] = logaddexp(lp[t["token"]], t["logprob"]) if t["token"] in lp else t["logprob"]
     raw = [math.exp(lp.get(tok, floor)) for tok in union]
     s = sum(raw)
     return [x / s for x in raw]

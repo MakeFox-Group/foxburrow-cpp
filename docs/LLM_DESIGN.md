@@ -1143,7 +1143,7 @@ the card's own count is the authority here.
     uniform), and rejection sampling takes a varying number; the top-k
     select costs about 47 µs a step at one row, 140 at 32, against
     torch::topk's 80 and 480 with its scaling (the pick's chain after it
-    besides).
+    not counted).
 - **Stopping:** end-of-turn, `max_tokens`, `stop` strings, and grammar
   completion.
 
@@ -1833,7 +1833,9 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      tokens (mma.sync m16n8k16, weights by 128-byte rows through cp.async,
      ldmatrix, a token's sums the same at any batch width), q/k/v and
      gate/up each one launch over their stacked rows, the scalar kernel for
-     one token. The bf16 `o_proj` through cuBLAS. Prompt chunks past 64
+     one token. The bf16 `o_proj` through our own GEMV for one to four
+     tokens (2026-10-18: 35.8 → 29.5 µs for one token, cuBLAS's GEMM read
+     it at 570 GB/s), through cuBLAS past that. Prompt chunks past 64
      tokens dequantise then multiply in cuBLAS: the Marlin-style prompt GEMM
      is still to do.
 5. **Prompt-read GEMMs in W4A8** (QServe-style):
@@ -1885,7 +1887,7 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      the lower token) and the top-p pick in double, as emit() makes it, in
      two launches where torch::topk and the pick's chain took about
      seventeen: 47 µs a step at one row (torch::topk with its scaling 80,
-     the pick's chain besides), 140 at 32 (480); one top-k reply 209.5 →
+     the pick's chain not counted), 140 at 32 (480); one top-k reply 209.5 →
      215.1 tok/s, level with greedy.
      Checked against the host's draw (gemma4_sample_check: equal values,
      signed zeros, masked rows, k 1-256, a vocabulary with a short last
@@ -1905,7 +1907,8 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      layer's matrix work in two launches a layer (the attention tail, which
      also makes the router's input; the feed-forward tail, which also makes
      the next layer's input norm), bit for bit the op chain; the router in
-     two launches.
+     two launches, its projection's loads all in flight (2026-10-18: 9.9 µs
+     a layer for 720 KB before, one DRAM round trip after another).
 10. **Launch overhead:**
     - the decode step is CUDA-graph replayed per batch-size bucket (built:
       37 → 107 tok/s on the first kernels; buckets 1-32 since 2026-10-17);

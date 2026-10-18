@@ -441,6 +441,9 @@ torch::Tensor linear(const torch::Tensor& x, const Linear& l, bool fast) {
             parts.push_back(int4_gemv(xc.narrow(0, r, std::min(kGemvWideTokens, xc.size(0) - r)), l.packed, l.scales));
         return torch::cat(parts, 0);
     }
+    // (a bf16 matrix and a decode step's few tokens: a GEMV that reads it at
+    // the card's rate, where cuBLAS's GEMM read it at 570 GB/s)
+    if (fast && !l.int4() && bf16_gemv_fits(x, l.dense)) return bf16_gemv(x, l.dense);
     return torch::matmul(x, (l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense).t());
 }
 

@@ -1001,6 +1001,41 @@ __global__ void __launch_bounds__(128) grouped_gemm_kernel(
 // it is bit for bit the separate kernel's)
 using foxburrow::cuda::block_sum;
 
+// One router logit's sum: a lane's words of the row against the routed
+// input, in order, then the warp's shuffle tree. Every word a lane reads
+// (11 at the model's 2,816) is loaded before any is used: one at a time,
+// each a DRAM round trip after the last, the projection took 9.9 µs a
+// layer for 720 KB. Both router kernels sum through this.
+constexpr int kRouterAhead = 12;
+
+__device__ __forceinline__ float router_row_sum(const __nv_bfloat16* __restrict__ row, const __nv_bfloat16* __restrict__ r,
+                                                int H, int lane) {
+    float acc = 0.f;
+    for (int c0 = lane * 8; c0 < H; c0 += 256 * kRouterAhead) {
+        uint4 wv[kRouterAhead], rv[kRouterAhead];
+#pragma unroll
+        for (int u = 0; u < kRouterAhead; ++u) {
+            const int c = c0 + 256 * u;
+            if (c < H) {
+                wv[u] = *reinterpret_cast<const uint4*>(row + c);
+                rv[u] = *reinterpret_cast<const uint4*>(r + c);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kRouterAhead; ++u) {
+            if (c0 + 256 * u >= H) break;
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv[u]);
+            const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv[u]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(r2[j]);
+                acc += a.x * b.x + a.y * b.y;
+            }
+        }
+    }
+    return warp_sum(acc);
+}
+
 // One token's router logits, 8 experts a block: x / rms(x), times
 // router_scale, times 1/sqrt(hidden), each step rounded to bf16 as the op
 // chain's bf16 tensors are; then the bf16 projection rows, fp32 sums rounded
@@ -1027,27 +1062,14 @@ __global__ void __launch_bounds__(256) router_logits_kernel(const __nv_bfloat16*
     const int lane = threadIdx.x & 31;
     const int e = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (e >= E) return;
-    const __nv_bfloat16* row = proj + static_cast<long long>(e) * H;
-    float acc = 0.f;
-    for (int c = lane * 8; c < H; c += 256) {
-        const uint4 wv = *reinterpret_cast<const uint4*>(row + c);
-        const uint4 rv = *reinterpret_cast<const uint4*>(routed + c);
-        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
-        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(r2[j]);
-            acc += a.x * b.x + a.y * b.y;
-        }
-    }
-    acc = warp_sum(acc);
+    const float acc = router_row_sum(proj + static_cast<long long>(e) * H, routed, H, lane);
     if (lane == 0) logits[static_cast<long long>(t) * E + e] = __float2bfloat16(acc);
 }
 
 // router_logits_kernel's projection alone, on its input already made
 // (attention_tail's r): one warp an expert, 4 a block, so a token's 128
 // experts are 32 blocks and no block repeats the norm. Each logit's sum is
-// the other kernel's (the same lanes, words and order).
+// the other kernel's (router_row_sum).
 __global__ void __launch_bounds__(128) router_logits_routed_kernel(const __nv_bfloat16* __restrict__ routed,
                                                                    const __nv_bfloat16* __restrict__ proj,
                                                                    __nv_bfloat16* __restrict__ logits, int H, int E) {
@@ -1055,21 +1077,7 @@ __global__ void __launch_bounds__(128) router_logits_routed_kernel(const __nv_bf
     const int e = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int t = blockIdx.y;
     if (e >= E) return;
-    const __nv_bfloat16* row = proj + static_cast<long long>(e) * H;
-    const __nv_bfloat16* r = routed + static_cast<long long>(t) * H;
-    float acc = 0.f;
-    for (int c = lane * 8; c < H; c += 256) {
-        const uint4 wv = *reinterpret_cast<const uint4*>(row + c);
-        const uint4 rv = *reinterpret_cast<const uint4*>(r + c);
-        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
-        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(r2[j]);
-            acc += a.x * b.x + a.y * b.y;
-        }
-    }
-    acc = warp_sum(acc);
+    const float acc = router_row_sum(proj + static_cast<long long>(e) * H, routed + static_cast<long long>(t) * H, H, lane);
     if (lane == 0) logits[static_cast<long long>(t) * E + e] = __float2bfloat16(acc);
 }
 
@@ -1152,6 +1160,56 @@ __global__ void dequantize_kernel(const std::uint32_t* __restrict__ packed, cons
     *reinterpret_cast<uint4*>(out + i * 8) = *reinterpret_cast<const uint4*>(v);
 }
 
+// y [M, N] = x [M, K] W^T for a bf16 W (the heretic o_proj matrices) and few
+// tokens: one warp a row of W, 4 rows a block, a lane's words of the row all
+// in flight before any is used (kBf16Ahead a pass), each multiplied with the
+// M rows of x (from L1, read by every warp); fp32 sums, a lane's in order
+// then the warp's tree, rounded to bf16. cuBLAS took 40.5 µs for a 2,816 x
+// 4,096 matrix and one token (570 GB/s).
+constexpr int kBf16Ahead = 8;
+
+template <int M>
+__global__ void __launch_bounds__(128) bf16_gemv_kernel(const __nv_bfloat16* __restrict__ x,
+                                                        const __nv_bfloat16* __restrict__ w,
+                                                        __nv_bfloat16* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (n >= N) return;
+    const __nv_bfloat16* row = w + static_cast<long long>(n) * K;
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.f;
+    for (int c0 = lane * 8; c0 < K; c0 += 256 * kBf16Ahead) {
+        uint4 wv[kBf16Ahead];
+#pragma unroll
+        for (int u = 0; u < kBf16Ahead; ++u) {
+            const int c = c0 + 256 * u;
+            if (c < K) wv[u] = __ldcs(reinterpret_cast<const uint4*>(row + c));   // (read once: not kept in L1/L2)
+        }
+#pragma unroll
+        for (int u = 0; u < kBf16Ahead; ++u) {
+            const int c = c0 + 256 * u;
+            if (c >= K) break;
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv[u]);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<long long>(m) * K + c);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(x2[j]);
+                    acc[m] += a.x * b.x + a.y * b.y;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float s = warp_sum(acc[m]);
+        if (lane == 0) y[static_cast<long long>(m) * N + n] = __float2bfloat16(s);
+    }
+}
+
 const __nv_bfloat16* bf(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 __nv_bfloat16* bf_mut(torch::Tensor& t) { return reinterpret_cast<__nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 const std::uint32_t* u32(const torch::Tensor& t) { return reinterpret_cast<const std::uint32_t*>(t.data_ptr<std::int32_t>()); }
@@ -1181,6 +1239,37 @@ torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, con
         const GemvOut<__nv_bfloat16> out{{bf_mut(y)}, {0, static_cast<int>(N)}, 1};
         launch_gemv(bf(x), u32(packed), bf(scales), out, static_cast<int>(M), static_cast<int>(N),
                     static_cast<int>(K), stream);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+
+bool bf16_gemv_fits(const torch::Tensor& x, const torch::Tensor& w) {
+    return x.dim() == 2 && w.dim() == 2 && x.is_cuda() && w.device() == x.device() && x.scalar_type() == torch::kBFloat16
+        && w.scalar_type() == torch::kBFloat16 && w.is_contiguous() && x.size(1) == w.size(1) && x.size(1) % 8 == 0
+        && x.size(0) >= 1 && x.size(0) <= kBf16GemvTokens && w.size(0) >= 1 && w.size(0) <= INT_MAX / 2
+        && x.size(1) <= INT_MAX / 2 && reinterpret_cast<std::uintptr_t>(w.data_ptr()) % 16 == 0
+        && (!x.is_contiguous() || reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 16 == 0);
+}
+
+torch::Tensor bf16_gemv(const torch::Tensor& x, const torch::Tensor& w) {
+    require(bf16_gemv_fits(x, w), "x must be bf16 [M <= 4, K] and W contiguous bf16 [N, K] on its card, K a multiple of 8");
+    const auto xc = x.contiguous();
+    const auto M = xc.size(0), K = xc.size(1), N = w.size(0);
+    auto y = torch::empty({M, N}, xc.options());
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    const dim3 grid(static_cast<unsigned>((N + 3) / 4));
+    const auto launch = [&](auto tokens) {
+        constexpr int kM = decltype(tokens)::value;
+        bf16_gemv_kernel<kM><<<grid, 128, 0, stream>>>(bf(xc), bf(w), bf_mut(y), static_cast<int>(N), static_cast<int>(K));
+    };
+    static_assert(kBf16GemvTokens == 4, "a kernel for each token count");
+    switch (M) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        default: launch(std::integral_constant<int, 4>{}); break;
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;

@@ -92,6 +92,27 @@ void dense(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, con
                 static_cast<long long>(N), static_cast<long long>(K), us, static_cast<double>(bytes) / us / 1e3);
 }
 
+// A bf16 matrix (the heretic o_proj): bf16_gemv against cuBLAS's GEMM, each
+// timed, and how far apart their outputs are (bf16 sums in another order:
+// a few of bf16's last places at most).
+void dense_bf16(const char* name, std::int64_t M, std::int64_t N, std::int64_t K, const torch::Device& dev) {
+    if (!wanted(name, M)) return;
+    const std::int64_t bytes = N * K * 2;
+    const int copies = static_cast<int>(std::max<std::int64_t>(2, kCycleBytes / bytes));
+    const auto bf16 = torch::TensorOptions().device(dev).dtype(torch::kBFloat16);
+    std::vector<torch::Tensor> w;
+    for (int c = 0; c < copies; ++c) w.push_back(torch::randn({N, K}, bf16) * 0.02);
+    const auto x = torch::randn({M, K}, bf16);
+    const int launches = std::max(kLaunches, copies);
+    const double ours = time_graph([&](int i) { (void)bf16_gemv(x, w[static_cast<std::size_t>(i % copies)]); }, launches);
+    const double cublas = time_graph([&](int i) { (void)torch::matmul(x, w[static_cast<std::size_t>(i % copies)].t()); }, launches);
+    const auto a = bf16_gemv(x, w[0]).to(torch::kFloat32), b = torch::matmul(x, w[0].t()).to(torch::kFloat32);
+    const double gap = (a - b).abs().max().item<double>(), scale = b.abs().max().item<double>();
+    std::printf("%-22s M=%-2lld N=%-6lld K=%-5lld %8.2f us  %6.0f GB/s (cuBLAS %.2f us); largest difference %.3g of %.3g\n",
+                name, static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K), ours,
+                static_cast<double>(bytes) / ours / 1e3, cublas, gap, scale);
+}
+
 void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_k, std::int64_t H, std::int64_t I,
              const torch::Device& dev) {
     if (!wanted(name, M)) return;
@@ -239,6 +260,9 @@ int main(int argc, char** argv) {
     dense("gate_up dense", 1, 4224, 2816, dev);
     dense("down dense", 1, 2816, 2112, dev);
     dense("lm head", 1, 262144, 2816, dev);
+    dense_bf16("o sliding bf16", 1, 2816, 4096, dev);
+    dense_bf16("o global bf16", 1, 2816, 8192, dev);
+    dense_bf16("o sliding bf16", 4, 2816, 4096, dev);
     experts("experts", 1, 128, 8, 2816, 704, dev);
     dense("qkv sliding", 2, 8192, 2816, dev);
     dense("lm head", 2, 262144, 2816, dev);

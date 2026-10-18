@@ -8,7 +8,7 @@
 // its first sampled token and the 1 ms polling; the first read also carries
 // the process's warm-up: the later ones are the steady rate).
 //
-//   gemma4_engine_bench <model dir> <cuda index> <conversations> <prompt tokens> <decode tokens> <text file>...
+//   gemma4_engine_bench [--no-speculate] <model dir> <cuda index> <conversations> <prompt tokens> <decode tokens> <text file>...
 
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_engine.hpp"
@@ -58,9 +58,19 @@ bool drain(std::vector<std::shared_ptr<GenerationStream>>& streams, std::vector<
 }  // namespace
 
 int main(int argc, char** argv) {
+    // (--no-speculate, anywhere: no drafts, the decode a step a token, as a
+    // chat reply mostly is; raw text continued repeats itself and drafts far)
+    bool speculate = true;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--no-speculate") {
+            speculate = false;
+            for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
+            --argc;
+            --i;
+        }
     if (argc < 7) {
-        std::fprintf(stderr, "usage: gemma4_engine_bench <model dir> <cuda index> <conversations> <prompt tokens> "
-                             "<decode tokens> <text file>...\n");
+        std::fprintf(stderr, "usage: gemma4_engine_bench [--no-speculate] <model dir> <cuda index> <conversations> "
+                             "<prompt tokens> <decode tokens> <text file>...\n");
         return 2;
     }
     const std::filesystem::path dir = argv[1];
@@ -102,6 +112,7 @@ int main(int argc, char** argv) {
     config.context = 65536;
     config.step_tokens = 2048;
     config.pages = static_cast<std::int64_t>((free - std::min<std::size_t>(free / 2, std::size_t{3} << 30)) / page_bytes);
+    config.speculate = speculate;
     Engine engine(weights, tokenizer, config);
 
     // The request's stream; null when refused (said here).

@@ -33,6 +33,16 @@ inline constexpr std::int64_t kGemvChunkTokens = 64;
 torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales,
                         bool fp32_out = false);
 
+// y [M, N] = x [M, K] W^T for a bf16 W [N, K] (the heretic o_proj matrices)
+// and up to kBf16GemvTokens tokens, one launch: fp32 sums rounded to bf16 (not
+// cuBLAS's order: the last bits may differ from its GEMM's). bf16_gemv_fits
+// says whether it takes these. (Past 4 tokens cuBLAS is as fast: 2,816 x
+// 4,096, one token 29.5 µs against 35.8, four 36.7 against 40.0, eight 43.4
+// against 40.0.)
+inline constexpr std::int64_t kBf16GemvTokens = 4;
+bool bf16_gemv_fits(const torch::Tensor& x, const torch::Tensor& w);
+torch::Tensor bf16_gemv(const torch::Tensor& x, const torch::Tensor& w);
+
 // The same over stacked weights in one launch, each part of the output rows
 // written to its own contiguous bf16 [M, sizes[i]] (q, k and v of one input,
 // say): row by row the arithmetic of int4_gemv. At most kGemvMaxParts parts,

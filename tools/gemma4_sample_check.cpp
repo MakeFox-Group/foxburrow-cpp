@@ -40,8 +40,11 @@ const float kInf = std::numeric_limits<float>::infinity();
 struct Expected {
     std::vector<float> values;
     std::vector<std::int64_t> indices;
+    std::vector<double> pr;
     std::int64_t token = -1, pick = -1;
-    double edge = 1;   // how near the uniform's target fell to a candidate's edge
+    std::int64_t prefix = 0;   // the candidates top_p kept
+    double edge = 1;           // how near the uniform's target fell to a candidate's edge
+    double cutoff = 1;         // how near a sum the prefix was judged by came to top_p
 };
 
 // The host's draw of one row: the scaled row, its k largest (equal ones by
@@ -73,7 +76,13 @@ Expected reference(const float* row, std::int64_t vocab, float inverse_temperatu
     for (auto& x : pr) x /= z;
     double kept = 0;
     std::int64_t n = 0;
-    while (n < k && (n == 0 || kept < top_p)) kept += pr[static_cast<std::size_t>(n++)];
+    while (n < k && (n == 0 || kept < top_p)) {
+        if (n > 0) e.cutoff = std::min(e.cutoff, std::abs(kept - top_p));
+        kept += pr[static_cast<std::size_t>(n++)];
+    }
+    if (n < k) e.cutoff = std::min(e.cutoff, std::abs(kept - top_p));
+    e.prefix = n;
+    e.pr = pr;
     const double target = u * kept;
     double acc = 0;
     std::int64_t pick = 0;
@@ -111,7 +120,18 @@ bool check(const std::string& name, const torch::Tensor& logits, const std::vect
                                   : v == -kInf && ix == 0);
         }
         const auto token = tokens[r].item<std::int64_t>(), pick = picks[r].item<std::int64_t>();
-        const bool at_edge = pick != e.pick && e.edge < 1e-12;
+        // A pick that differs is rounding only where the host's sums came
+        // within it of a decision: at a candidate's edge, the live candidate
+        // just before or after the host's; at the top_p cutoff, one within
+        // the prefix a candidate longer. Its token is still its candidate's.
+        const auto live = [&](std::int64_t i) { return i >= 0 && i < k && e.pr[static_cast<std::size_t>(i)] > 0; };
+        std::int64_t before = e.pick - 1, after = e.pick + 1;
+        while (before >= 0 && !live(before)) --before;
+        while (after < k && !live(after)) ++after;
+        const bool own_token = pick >= 0 && pick < k && token == indices[r][pick].item<std::int64_t>() && live(pick);
+        const bool at_edge = pick != e.pick && own_token
+                          && ((e.edge < 1e-12 && (pick == before || pick == after))
+                              || (e.cutoff < 1e-12 && pick <= e.prefix));
         const bool row_ok = same && ((token == e.token && pick == e.pick) || at_edge);
         ok = ok && row_ok;
         std::cout << name << ", row " << r << ", k " << k << ": candidates " << (same ? "the same" : "DIFFER") << ", pick "
@@ -161,11 +181,14 @@ int main(int argc, char** argv) {
         logits[1] = (logits[1] * 4.f).round() / 4.f;
         logits[11] = (logits[11] * 2.f).round() / 2.f;
         logits[2].fill_(0.5f);
-        // (row 18: zeros, the first half -0.0, below three positive ones: the
-        // lowest tokens are the zeros taken, whatever their sign)
+        // (row 18: zeros, the first half -0.0 but tokens 1 and 3, below three
+        // positive ones: the lowest tokens are the zeros taken, whatever
+        // their sign, within a slice and between slices)
+        const auto i64 = torch::TensorOptions().dtype(torch::kInt64);
         logits[18].fill_(0.f);
         logits[18].narrow(0, 0, kVocab / 2).copy_(torch::full({kVocab / 2}, -0.f));
-        logits[18].index_put_({torch::tensor({9, 20, 31})}, torch::tensor({1.f, 2.f, 3.f}));
+        logits[18].index_put_({torch::tensor({1, 3}, i64)}, 0.f);
+        logits[18].index_put_({torch::tensor({9, 20, 31}, i64)}, torch::tensor({1.f, 2.f, 3.f}));
         mask(logits, 12, 10);
         mask(logits, 15, 300);
         std::vector<float> inverse;
@@ -183,6 +206,8 @@ int main(int argc, char** argv) {
         auto logits = torch::randn({S, V});
         logits[1].narrow(0, kVocab, 37).add_(10.f);
         logits[2][V - 1] = 50.f;
+        // (row 3: masked to 30 tokens, then its last slice's 37 all allowed:
+        // 67 or so finite tokens against k 200)
         mask(logits, 3, 30);
         logits[3].narrow(0, kVocab, 37).copy_(torch::randn({37}));
         std::vector<float> inverse;

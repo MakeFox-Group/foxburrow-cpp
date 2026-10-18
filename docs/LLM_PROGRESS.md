@@ -1409,6 +1409,41 @@ Block 7:
   everything passes (smoke 40 of 40, queue, KV tier, the overlap exact to
   step 75); greedy rates as block 6.
 
+Block 8:
+- Audits (4bac7788, 4a82aa91) findings fixed: the top-k kernels take -0 as
+  +0 (equal values by token, as the host); the sample check runs a
+  vocabulary with a short last slice (every token there taken), a small
+  kmax (the merge padded), signed zeros within a slice and across, and a
+  pick may differ only as rounding allows (the live candidate next to the
+  host's at an edge, or within the prefix at the top_p cutoff; its token
+  still its candidate's); wording.
+- **Where a one-reply decode step goes, measured** (nsys, graph nodes,
+  `gemma4_engine_bench --no-speculate`, new: raw text continued repeats
+  itself, so the bench drafted 480 tok/s; 73 steps at 2K, traced 5.36 ms a
+  step, 4.59 unprofiled): the dense int4 GEMVs 1.49 ms (108 launches, about
+  800 GB/s: at the card's rate), the experts 0.91 + 0.51 ms (gate/up, down:
+  470-530 GB/s), the LM head 0.53, the 12 bf16 o_proj matrices through
+  cuBLAS 0.49 (40.5 µs for 23 MB: 570 GB/s), sliding attention 0.37, the
+  router's projection 0.30 (9.9 µs a layer for 720 KB), the norms, tails
+  and the rest about 0.75.
+- **The router's projection with its loads in flight**: a lane's 11 words
+  of an expert's row loaded before any is used (one at a time, each a DRAM
+  round trip after the last); both router kernels sum through the one
+  function, so the two stay identical (engine check: "identical").
+- **A bf16 GEMV for the heretic o_proj** (one to four tokens; past four
+  cuBLAS is as fast): 2,816 x 4,096 one token 35.8 → 29.5 µs (781 GB/s),
+  four 40.0 → 36.7; 2,816 x 8,192 67.9 → 57.4. Its sums are not cuBLAS's
+  order (largest difference a bf16 last place: 0.0156 of 5).
+- One reply 217.7 → 224.1 tok/s (engine bench, no drafts); the daemon
+  216.8 → 224.4 greedy, 215.4 → 222.0 sampled; four at once unchanged
+  (8.1 ms a step: the router runs on the experts' stream beside the dense
+  MLP there, and o_proj is a small share). Engine check passes (greedy
+  agreement as before, the overlap exact to step 77), sample check, smoke
+  40 of 40.
+- Not done, judged: GeGLU folded into the dense MLP's gate/up GEMV (about
+  60 µs a step, 1.3%) needs gate and up rows interleaved in the stacked
+  weights the prompt path reads as two views.
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX

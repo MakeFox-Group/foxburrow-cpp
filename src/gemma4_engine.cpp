@@ -113,6 +113,14 @@ struct Engine::Sequence {
     bool in_thought = false;            // inside <|channel> ... <channel|>
     std::int64_t thought_tokens = 0;    // tokens of the thought so far (sampling.thinking_budget)
 
+    // Speculation (§5.7): this step's draft (read after its next token, not
+    // in `tokens` until a draw agrees), and how many decode steps it drafts
+    // nothing after a draft of which nothing was kept (doubling to
+    // kSpeculateBackoff while drafts keep failing; none once one succeeds).
+    std::vector<std::int32_t> draft;
+    int draft_skip = 0, draft_penalty = 0;
+    double draft_rate = 0.7;   // its share of draft tokens kept, a moving average (the chance a token is kept)
+
     Sequence(const Gemma4Tokenizer& tok) : decoder(tok, false) {}
 };
 
@@ -124,6 +132,7 @@ struct Engine::StepBatch {
     torch::Tensor image_rows;           // int64 [I]: rows of T that take an image embedding
     torch::Tensor image_embeds;         // bf16 [I, hidden]
     torch::Tensor sample_rows;          // int64 [S]
+    torch::Tensor live;                 // int32 [1] (a captured step's): its real rows, the rest padding
 };
 
 // One captured decode step for a batch bucket: replaying it runs the whole
@@ -142,8 +151,43 @@ constexpr std::int64_t kGraphBuckets[] = {1, 2, 4, 8, 16, 24, 32};
 constexpr std::int64_t kMaxGraphBatch = 32;
 static_assert(kMaxGraphBatch <= kGemvWideTokens, "a captured decode step is one GEMV launch a projection");
 
-// A row's logits are scaled by this float reciprocal, the batched draw's and
-// the per-row draw's alike, so both paths compute the same values.
+// Speculation (§5.7). A draft follows the most recent earlier occurrence,
+// among the last kLookupWindow tokens, of the longest suffix of the
+// sequence's tokens of kMinMatch to kMaxMatch tokens; it is as long as that
+// suffix, at most kMaxDraft, and only as long as it pays, measured: a draft
+// row costs what the decode steps say it costs (another row of every matrix,
+// its own experts, its conversation's attention: about half a one-row step
+// at short context), against what a token costs in a step without drafts at
+// this batch, each token's chance the reply's own record of kept drafts
+// (Engine::row_ms_, plain_ms_; at 4 x 30K, drafts by the batch alone cost
+// 10%). No drafts past kSpeculateBatch sequences decoding.
+constexpr std::int64_t kLookupWindow = 8192;
+constexpr std::int64_t kMinMatch = 3, kMaxMatch = 16, kMaxDraft = 8;
+// Jump-forward (§5.6): the most forced tokens taken after one sampled (the
+// rest are forced again after these: a decode step stays within a graph).
+constexpr std::int64_t kMaxForced = 8;
+constexpr std::size_t kSpeculateBatch = 8;
+constexpr int kSpeculateBackoff = 64;
+static_assert(std::size(kGraphBuckets) <= 8, "Engine::plain_ms_ holds a time a bucket");
+
+// The graph bucket that holds `rows`, by index; -1 past the largest.
+int bucket_index(std::int64_t rows) {
+    for (std::size_t i = 0; i < std::size(kGraphBuckets); ++i)
+        if (kGraphBuckets[i] >= rows) return static_cast<int>(i);
+    return -1;
+}
+
+// A moving average: a new measurement weighs a fifth (the first is the average).
+void blend(double& average, double value) { average = average > 0 ? 0.8 * average + 0.2 * value : value; }
+
+// The token at `pos` of the sequence's step: its own, then its draft's.
+std::int32_t token_at(const std::vector<std::int32_t>& tokens, const std::vector<std::int32_t>& draft, std::int64_t pos) {
+    const auto n = static_cast<std::int64_t>(tokens.size());
+    return pos < n ? tokens[static_cast<std::size_t>(pos)] : draft[static_cast<std::size_t>(pos - n)];
+}
+
+// A row's logits are scaled by this float reciprocal, every group of the
+// batched draw alike.
 float inverse(double temperature) { return 1.f / static_cast<float>(temperature); }
 
 // The engines a chunk's landing (a host function, launch_chunk) may name, by
@@ -175,6 +219,13 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
     const auto device = w_.final_norm.device();
     pool_ = torch::empty({config_.pages + 1, kLayersPerGroup, kRegion},
                          torch::TensorOptions().dtype(torch::kBFloat16).device(device));
+    if (config_.host_tier) {
+        try {
+            host_ = std::make_unique<KvHostTier>(kv_, pool_);
+        } catch (const std::exception& e) {
+            spdlog::warn("gemma4 engine: no CPU KV tier (prefix pages the card lets go are read again): {}", e.what());
+        }
+    }
     sliding_inv_freq_ = ops::sliding_inv_freq(w_.config, device);
     global_inv_freq_ = ops::global_inv_freq(w_.config, device);
 
@@ -189,6 +240,7 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
     g_rows_ = torch::full({kMaxGraphBatch}, config_.slots, i32);
     g_visible_ = torch::zeros({kMaxGraphBatch}, i32);
     g_sample_ = torch::arange(kMaxGraphBatch, i64);
+    g_live_ = torch::full({1}, static_cast<std::int32_t>(kMaxGraphBatch), i32);
     const auto rows = static_cast<std::int64_t>(config_.slots) + 1;
     host_tables_.assign(static_cast<std::size_t>(kGroups * rows * table_pages_), -1);
     for (int g = 0; g < kGroups; ++g)
@@ -520,8 +572,12 @@ void Engine::reserve_decodes() {
         }
     } clear_parking{*this};
     for (auto* s : live) {
-        if (is_parked(s) || s->computed < s->read_to || s->computed + 1 <= s->reserved_to) continue;
-        const auto target = std::min(s->prompt_len + s->sampling.max_tokens, s->computed + 1 + config_.reply_reserve);
+        // (its next step reads every token it has not read: its last, and
+        // any its grammar forced after it; a draft is made within what is
+        // reserved, after this)
+        const auto end = static_cast<std::int64_t>(s->tokens.size());
+        if (is_parked(s) || s->computed < s->read_to || end <= s->reserved_to) continue;
+        const auto target = std::min(s->prompt_len + s->sampling.max_tokens, end + config_.reply_reserve);
         // Which of two goes first: the one that came to wait (the bot's
         // last), then the newer.
         const auto parks_before = [](const Sequence* a, const Sequence* b) {
@@ -886,17 +942,68 @@ bool Engine::step() {
     // Every decode on the decode lane (high priority), one token each: a
     // prompt chunk in flight beside it slows the step, never holds it.
     // Captured graphs up to the largest bucket, eagerly beyond.
-    std::vector<Part> decodes;
+    // A decode reads every token of its sequence not yet read (its last, and
+    // any its grammar forced after it), sampled after the last; with a draft
+    // (speculation, at a small batch only, within its reservation and the
+    // largest graph), the draft's tokens too, every row sampled.
+    std::vector<Sequence*> decoding;
     for (auto& s : running_) {
-        // (one whose next token is not reserved waits a step: deferred by
+        s->draft.clear();
+        // (one whose next tokens are not reserved waits a step: deferred by
         // reserve_decodes while newer replies read themselves back)
-        if (s->computed < s->read_to || s->stream->cancelled() || s->computed + 1 > s->reserved_to) continue;
-        const auto from = s->computed;
-        if (!kv_.prepare(s->slot, from, from + 1)) continue;
-        decodes.push_back({s.get(), from, from + 1, true});
+        if (s->computed < s->read_to || s->stream->cancelled()
+            || static_cast<std::int64_t>(s->tokens.size()) > s->reserved_to)
+            continue;
+        decoding.push_back(s.get());
+    }
+    std::int64_t rows = 0;
+    for (const auto* s : decoding) rows += static_cast<std::int64_t>(s->tokens.size()) - s->computed;
+    const std::int64_t graph_rows = graphs_.empty() ? 0 : graphs_.back()->batch;
+    const auto plain_rows = rows;
+    // What a token costs in a step of these rows without drafts, and a draft
+    // row on top (0: not measured yet, and drafts are read to measure it).
+    const auto plain_bucket = bucket_index(plain_rows);
+    const double token_ms = plain_bucket >= 0 && !decoding.empty()
+                                ? plain_ms_[static_cast<std::size_t>(plain_bucket)] / static_cast<double>(decoding.size())
+                                : 0;
+    std::vector<Part> decodes;
+    for (auto* s : decoding) {
+        const auto from = s->computed, end = static_cast<std::int64_t>(s->tokens.size());
+        const auto& p = s->sampling;
+        const bool may_draft = config_.speculate && decoding.size() <= kSpeculateBatch
+            && s->grammar == Sequence::Grammar::Off && p.thinking_budget < 0 && (p.temperature <= 0.0 || p.top_k > 0)
+            && end == from + 1;
+        if (may_draft && s->draft_skip > 0) {
+            --s->draft_skip;
+        } else if (may_draft) {
+            // (room: its reservation, its token budget past the token this
+            // step samples, the context, and the largest graph's rows)
+            const auto room = std::min({s->reserved_to - end, p.max_tokens - s->generated - 1,
+                                        config_.context - end, graph_rows - rows});
+            if (room > 0) s->draft = propose_draft(*s, room);
+            // The i-th draft token only while its chance of being kept (the
+            // reply's rate, to the i-th power) pays for its row.
+            if (token_ms > 0 && row_ms_ > 0) {
+                double chance = 1;
+                std::size_t keep = 0;
+                while (keep < s->draft.size() && (chance *= s->draft_rate) * token_ms >= row_ms_) ++keep;
+                s->draft.resize(keep);
+            }
+        }
+        const auto drafted = static_cast<std::int64_t>(s->draft.size());
+        if (drafted > 0 && kv_.prepare(s->slot, from, end + drafted)) {
+            rows += drafted;
+            decodes.push_back({s, from, end + drafted, true, drafted + 1});
+            continue;
+        }
+        s->draft.clear();
+        if (!kv_.prepare(s->slot, from, end)) continue;
+        decodes.push_back({s, from, end, true});
     }
     if (!decodes.empty()) {
-        const bool graphed = !graphs_.empty() && static_cast<std::int64_t>(decodes.size()) <= graphs_.back()->batch;
+        std::int64_t step_rows = 0;
+        for (const auto& d : decodes) step_rows += d.to - d.from;
+        const bool graphed = !graphs_.empty() && step_rows <= graph_rows;
         // An eager decode's working set is a step's, as a chunk's is: the
         // two never run at once (the KV pool leaves room for one step's).
         // The chunk's freed blocks stay cached for its own stream, but on
@@ -909,16 +1016,31 @@ bool Engine::step() {
             chunk_->done.synchronize();
             finish_chunk();
         }
+        // (timed for speculation: a graphed step with no chunk beside it,
+        // from its launch to its tokens delivered)
+        const bool timed = graphed && !chunk_;
+        const auto t0 = std::chrono::steady_clock::now();
         const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
         decoded_.record(*decode_lane_.main);
         sample(decodes, logits);
+        std::int64_t draft_rows = 0;
+        for (const auto& d : decodes) draft_rows += d.sampled - 1;
+        if (const auto bucket = bucket_index(step_rows - draft_rows); timed && bucket >= 0) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            auto& plain = plain_ms_[static_cast<std::size_t>(bucket)];
+            if (draft_rows == 0) blend(plain, ms);
+            else if (plain > 0) blend(row_ms_, std::max(0.0, ms - plain) / static_cast<double>(draft_rows));
+        }
         worked = true;
     }
 
     // A new prompt chunk when none is in flight: prompt reads (a resumed
     // sequence's included: what the cache no longer held of it) in
     // admission order within the step budget, never splitting an image.
+    // Pages admissions took from RAM are on the card first (only a chunk
+    // reads a prefix: a sequence decodes only once its prompt is read).
     if (!chunk_) {
+        if (host_) host_->restore();
         std::vector<Part> chunks;
         std::int64_t budget = config_.step_tokens;
         for (auto& s : running_) {
@@ -993,7 +1115,8 @@ void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits)
     std::int64_t sampled = 0;
     for (const auto& p : parts) {
         auto& s = *p.s;
-        s.computed = p.to;
+        // (a draft's rows past its first stand once the draws keep them, below)
+        s.computed = p.sampled > 1 ? p.from + 1 : p.to;
         kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
         // Read past its last image: the projection leaves the card (the
         // steps that read it are done; its blocks go back to the lane that
@@ -1002,13 +1125,47 @@ void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits)
             s.image_embeddings = torch::Tensor();
             s.projected = false;
         }
-        if (p.sample) pending.push_back(Pending{&s, logits[sampled++]});
+        if (p.sample)
+            for (std::int64_t j = 0; j < p.sampled; ++j) pending.push_back(Pending{&s, logits[sampled++]});
     }
     // (the host buffers the pending rows point into, alive until every emit)
     const auto drawn = draw_all(pending, allowed);
     std::vector<Sequence*> finished;
-    for (const auto& row : pending)
-        if (emit(row)) finished.push_back(row.s);
+    std::size_t at = 0;
+    for (const auto& p : parts) {
+        if (!p.sample) continue;
+        auto& s = *p.s;
+        // A draft's rows in order, while each draw is the draft's token read
+        // after it (that token's keys and values then stand): the first that
+        // is not is the step's last token, the rows past it dropped (their
+        // keys and values lie past `computed`, written over as it goes on).
+        // Each draw is the one the reply makes a token at a time: its row's
+        // logits, its generator's next uniform.
+        const auto rows = static_cast<std::size_t>(p.sampled);
+        std::int64_t kept = 0;
+        bool done = false;
+        for (std::size_t j = 0; j < rows; ++j) {
+            done = emit(pending[at + j]);
+            if (done || j + 1 == rows || s.tokens.back() != s.draft[j]) break;
+            ++kept;
+            ++s.computed;
+        }
+        at += rows;
+        if (rows > 1) {
+            kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
+            drafted_.fetch_add(rows - 1, std::memory_order_relaxed);
+            kept_.fetch_add(static_cast<std::uint64_t>(kept), std::memory_order_relaxed);
+            // (nothing kept: no draft for a while, the longer the more fail)
+            s.draft_penalty = kept > 0 ? 0 : std::min(kSpeculateBackoff, std::max(1, 2 * s.draft_penalty));
+            s.draft_skip = s.draft_penalty;
+            // (a token past the first disagreement was never judged: the
+            // rate counts the kept and the one that was not)
+            const auto judged = std::min<std::int64_t>(kept + 1, static_cast<std::int64_t>(rows) - 1);
+            s.draft_rate = 0.7 * s.draft_rate + 0.3 * static_cast<double>(kept) / static_cast<double>(judged);
+        }
+        s.draft.clear();
+        if (done) finished.push_back(&s);
+    }
     for (auto* s : finished) kv_.release(s->slot);
     ended_ += finished.size();
     std::erase_if(running_, [&](const std::unique_ptr<Sequence>& s) {
@@ -1043,7 +1200,7 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
         }
         for (auto pos = p.from; pos < p.to; ++pos, ++at) {
             const auto i = static_cast<std::size_t>(at);
-            tokens[i] = s.tokens[static_cast<std::size_t>(pos)];
+            tokens[i] = token_at(s.tokens, s.draft, pos);
             positions64[i] = pos;
             positions[i] = static_cast<std::int32_t>(pos);
             rows[i] = s.slot;
@@ -1067,7 +1224,8 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
                 break;
             }
         }
-        if (p.sample) sample_rows.push_back(at - 1);
+        if (p.sample)
+            for (auto r = at - p.sampled; r < at; ++r) sample_rows.push_back(r);
     }
 
     const auto device = w_.final_norm.device();
@@ -1114,7 +1272,12 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
 // The captured step for the smallest bucket that holds these decodes, fed
 // through its static inputs. Padding rows read and write the scratch page.
 torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
-    const auto n = static_cast<std::int64_t>(decodes.size());
+    // A row a token: a part's rows are its tokens [from, to), each a query
+    // of its own at its own position (the step's earlier rows of its
+    // sequence written before any attends: a layer's keys and values go in
+    // ahead of its attention).
+    std::int64_t n = 0;
+    for (const auto& p : decodes) n += p.to - p.from;
     DecodeGraph* graph = nullptr;
     for (auto& g : graphs_) {
         if (g->batch >= n) { graph = g.get(); break; }
@@ -1124,16 +1287,23 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
     std::vector<std::int64_t> tokens(static_cast<std::size_t>(B), 0), positions64(static_cast<std::size_t>(B), 0);
     std::vector<std::int32_t> positions(static_cast<std::size_t>(B), 0), rows(static_cast<std::size_t>(B), config_.slots),
         visible(static_cast<std::size_t>(B), 0);
+    std::vector<std::int64_t> sampled;   // the sampled rows, in order
+    bool every_row = true;               // (each part one row, sampled)
     const auto table_rows = static_cast<std::int64_t>(config_.slots) + 1;
-    for (std::int64_t i = 0; i < n; ++i) {
-        const auto& p = decodes[static_cast<std::size_t>(i)];
+    std::int64_t at = 0;
+    for (const auto& p : decodes) {
         const auto& s = *p.s;
-        const auto u = static_cast<std::size_t>(i);
-        tokens[u] = s.tokens[static_cast<std::size_t>(p.from)];
-        positions64[u] = p.from;
-        positions[u] = static_cast<std::int32_t>(p.from);
-        rows[u] = s.slot;
-        visible[u] = static_cast<std::int32_t>(p.from);
+        for (auto pos = p.from; pos < p.to; ++pos, ++at) {
+            const auto u = static_cast<std::size_t>(at);
+            tokens[u] = token_at(s.tokens, s.draft, pos);
+            positions64[u] = pos;
+            positions[u] = static_cast<std::int32_t>(pos);
+            rows[u] = s.slot;
+            visible[u] = static_cast<std::int32_t>(pos);
+        }
+        every_row = every_row && p.to - p.from == 1 && p.sample;
+        if (p.sample)
+            for (auto r = at - p.sampled; r < at; ++r) sampled.push_back(r);
         // Copy a page-table row to the card only when it changed: a decode
         // adds or releases a page once every 16 or 64 tokens.
         for (int g = 0; g < kGroups; ++g) {
@@ -1157,8 +1327,13 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
     put(g_positions_, positions, torch::kInt32);
     put(g_rows_, rows, torch::kInt32);
     put(g_visible_, visible, torch::kInt32);
+    g_live_.fill_(static_cast<std::int32_t>(n));   // (the rows past them pad the bucket: their experts skipped)
     graph->graph.replay();
-    return graph->logits.narrow(0, 0, n);
+    if (every_row) return graph->logits.narrow(0, 0, n);
+    // (every row's logits are made; the sampled ones gathered, in order)
+    return graph->logits.index_select(
+        0, torch::from_blob(sampled.data(), {static_cast<std::int64_t>(sampled.size())}, torch::kInt64)
+               .to(graph->logits.device(), true));
 }
 
 void Engine::capture_graphs() {
@@ -1175,6 +1350,7 @@ void Engine::capture_graphs() {
         b.attention.visible_end = g_visible_.narrow(0, 0, B);
         b.attention.page_tables = g_tables_;
         b.sample_rows = g_sample_.narrow(0, 0, B);
+        b.live = g_live_;
         // Run once first: lazily created library handles must not be made
         // inside the capture.
         forward(b, decode_lane_);
@@ -1277,6 +1453,34 @@ void Engine::run_largest_steps() {
     run(T, std::min<std::int64_t>(config_.slots, T), prompt_lane_);
     // Decodes past the largest graph run eagerly, every slot at once at most.
     if (graphs_.empty() || graphs_.back()->batch < config_.slots) run(config_.slots, config_.slots, decode_lane_);
+    // The dearest draw, on the decode lane: every slot grammar-masked, top-p
+    // over the whole vocabulary, with log-probabilities and the best 20.
+    // (The allocator keeps a stream's freed blocks for that stream, so what
+    // each lane took stays counted beside the other's, as when a draw runs
+    // while a chunk is read: an upper bound, the lanes' peaks summed.)
+    {
+        const c10::cuda::CUDAStreamGuard on_decode(*decode_lane_.main);
+        const auto logits = torch::randn({config_.slots, static_cast<std::int64_t>(kVocabSize)},
+                                         torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        const auto allowed = torch::ones({config_.slots, static_cast<std::int64_t>(kVocabSize)},
+                                         torch::TensorOptions().dtype(torch::kBool).device(device));
+        std::vector<std::unique_ptr<Sequence>> held;
+        std::vector<Pending> rows;
+        for (int i = 0; i < config_.slots; ++i) {
+            auto s = std::make_unique<Sequence>(tok_);
+            s->sampling.temperature = 1.0;
+            s->sampling.top_k = 0;
+            s->sampling.logprobs = true;
+            s->sampling.top_logprobs = 20;
+            s->mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), -1);
+            s->masked = true;
+            s->mask_row = i;
+            rows.push_back(Pending{s.get(), logits[i]});
+            held.push_back(std::move(s));
+        }
+        (void)draw_all(rows, allowed);
+        decode_lane_.main->synchronize();
+    }
 }
 
 // Whether every layer's norm weights are as the fused tails take them: bf16,
@@ -1399,13 +1603,13 @@ torch::Tensor Engine::forward(const StepBatch& b, Lane& lane) {
                 } join{lane.join[l], *lane.experts, main};
                 {
                     const c10::cuda::CUDAStreamGuard on_experts(*lane.experts);
-                    experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r);
+                    experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live);
                 }
                 dense = ops::dense_mlp(L, a.m, true);
                 join.join();
             } else {
                 dense = ops::dense_mlp(L, a.m, true);
-                experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r);
+                experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live);
             }
             const bool last = l + 1 == w_.layers.size();
             auto f = feed_forward_tail(a.x, dense.contiguous(), experts.contiguous(), L.post_ffw_norm_1,
@@ -1420,6 +1624,106 @@ torch::Tensor Engine::forward(const StepBatch& b, Lane& lane) {
     }
     const auto hidden = ops::rms_norm(x.index_select(0, b.sample_rows), w_.final_norm, c.rms_eps);
     return ops::logits(w_, hidden);
+}
+
+std::vector<std::int32_t> Engine::propose_draft(const Sequence& s, std::int64_t room) {
+    // Prompt lookup (SuffixDecoding's simplest form): the earlier occurrence,
+    // within the last kLookupWindow tokens, that matches the longest suffix
+    // of the tokens (most recent first among equals), and what followed it,
+    // as many tokens as the match is long: a strong match drafts far, a
+    // weak one not at all.
+    const auto& t = s.tokens;
+    const auto n = static_cast<std::int64_t>(t.size());
+    std::vector<std::int32_t> draft;
+    if (room <= 0 || n <= kMinMatch) return draft;
+    std::int64_t best_len = 0, best_end = -1;
+    const auto last = t[static_cast<std::size_t>(n - 1)];
+    for (auto e = n - 2; e >= std::max<std::int64_t>(0, n - kLookupWindow); --e) {
+        // (e: where an earlier occurrence ends; t[e + 1], what followed it, exists)
+        if (t[static_cast<std::size_t>(e)] != last) continue;
+        std::int64_t len = 1;
+        while (len < kMaxMatch && e - len >= 0
+               && t[static_cast<std::size_t>(e - len)] == t[static_cast<std::size_t>(n - 1 - len)])
+            ++len;
+        if (len > best_len) {
+            best_len = len;
+            best_end = e;
+            if (len == kMaxMatch) break;
+        }
+    }
+    if (best_len < kMinMatch) return draft;
+    const auto count = std::min({room, kMaxDraft, best_len, n - 1 - best_end});
+    for (std::int64_t i = 1; i <= count; ++i) draft.push_back(t[static_cast<std::size_t>(best_end + i)]);
+    return draft;
+}
+
+std::vector<std::int32_t> Engine::forced_after(Sequence& s, std::int32_t token, std::int64_t room) const {
+    std::vector<std::int32_t> forced;
+    if (room <= 0 || !s.matcher || s.matcher->IsTerminated()) return forced;
+    const auto text = s.matcher->FindJumpForwardString();
+    if (text.empty()) return forced;
+    // The string's tokens: the special tokens a tool-call grammar names by
+    // their text there (two plane-16 code points from the id,
+    // gemma4_grammar.cpp), the ordinary text between them as the tokenizer
+    // cuts it.
+    std::vector<std::int32_t> ids;
+    std::string lead;           // the text before the first special token
+    bool before_special = true;
+    std::string run;
+    const auto flush = [&] {
+        if (run.empty()) return;
+        if (before_special) lead = run;
+        tok_.encode_plain(run, ids);
+        run.clear();
+    };
+    const auto plane16 = [&](std::size_t i, std::uint32_t& cp) {
+        // (a 4-byte UTF-8 sequence for U+100000..U+10FFFF: F4 80-8F 80-BF 80-BF)
+        if (i + 4 > text.size() || static_cast<unsigned char>(text[i]) != 0xF4) return false;
+        const auto b1 = static_cast<unsigned char>(text[i + 1]), b2 = static_cast<unsigned char>(text[i + 2]),
+                   b3 = static_cast<unsigned char>(text[i + 3]);
+        if (b1 < 0x80 || b1 > 0x8F || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+        cp = 0x100000u + ((static_cast<std::uint32_t>(b1 & 0x0F)) << 12) + ((static_cast<std::uint32_t>(b2 & 0x3F)) << 6)
+           + (b3 & 0x3F);
+        return true;
+    };
+    for (std::size_t i = 0; i < text.size();) {
+        std::uint32_t hi = 0, lo = 0;
+        if (plane16(i, hi) && plane16(i + 4, lo)) {
+            const auto id = static_cast<std::int32_t>(((hi - 0x100000u) << 16) | (lo - 0x100000u));
+            if (id >= 0 && static_cast<std::size_t>(id) < tok_.vocab_size() && tok_.is_special(id)) {
+                flush();
+                before_special = false;
+                ids.push_back(id);
+                i += 8;
+                continue;
+            }
+        }
+        run += text[i++];
+    }
+    flush();
+    // The boundary with the token just accepted must be the tokenizer's own
+    // (the model reads the cut it was trained on): that token's text and the
+    // string's first text cut as one must give that token, then the
+    // string's own tokens. Otherwise no jump: the reply goes on a token at
+    // a time.
+    if (!lead.empty() && !tok_.is_special(token)) {
+        std::vector<std::int32_t> together, alone{token};
+        tok_.encode_plain(tok_.piece_text(token) + lead, together);
+        tok_.encode_plain(lead, alone);
+        if (together != alone) return forced;
+    }
+    // The other end too: the string's last ordinary token is the model's to
+    // draw (with what follows it, it may be a token of its own: a key's
+    // closing quote and the colon after it are one token, `":`, which a
+    // forced lone quote would keep from the model; measured, the answer then
+    // went astray). A special token ends cleanly.
+    if (!ids.empty() && !tok_.is_special(ids.back())) ids.pop_back();
+    for (const auto id : ids) {
+        if (static_cast<std::int64_t>(forced.size()) >= room || !s.matcher->AcceptToken(id)) break;
+        forced.push_back(id);
+        if (s.matcher->IsTerminated()) break;
+    }
+    return forced;
 }
 
 void Engine::fill_mask(Sequence& s) {
@@ -1737,6 +2041,19 @@ bool Engine::emit(const Pending& row) {
     if (p.logprobs) delta.logprobs.push_back(lp);
     delta.ids.push_back(token);
     s.held += s.decoder.push(token);
+    // Jump-forward (§5.6): what the grammar now allows as the only
+    // continuation is the reply's at once, read with its last token in the
+    // next decode step (sampled after the last of them), a few at a time.
+    // (Not where log-probabilities are asked for: the model drew none of them.)
+    if (s.grammar == Sequence::Grammar::On && !p.logprobs) {
+        for (const auto f : forced_after(s, token, std::min(kMaxForced, p.max_tokens - s.generated))) {
+            s.tokens.push_back(f);
+            ++s.generated;
+            delta.ids.push_back(f);
+            s.held += s.decoder.push(f);
+            forced_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (s.generated >= p.max_tokens) return finish("length");
     delta.text = std::move(s.held);
     s.held.clear();

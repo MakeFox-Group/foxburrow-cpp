@@ -52,9 +52,11 @@ torch::Tensor feed_forward(const Weights& w, const Layer& layer, const torch::Te
 // experts (router on the residual) on u = rms_norm(residual, pre_ffw_norm_2).
 torch::Tensor dense_mlp(const Layer& layer, const torch::Tensor& m, bool fast = false);
 // `routed`: the router's input already made from the residual
-// (attention_tail's r), for the fast few-token router.
+// (attention_tail's r), for the fast few-token router. `live` (int32 [1] on
+// the card): a captured step's real tokens, the rest padding the few-token
+// experts skip (int4_experts).
 torch::Tensor routed_experts(const Weights& w, const Layer& layer, const torch::Tensor& residual, const torch::Tensor& u,
-                             bool fast = false, const torch::Tensor& routed = {});
+                             bool fast = false, const torch::Tensor& routed = {}, const torch::Tensor& live = {});
 
 // Soft-capped fp32 logits for hidden states [T, hidden] after the final norm.
 torch::Tensor logits(const Weights& w, const torch::Tensor& hidden);

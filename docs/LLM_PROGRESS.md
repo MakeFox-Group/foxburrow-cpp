@@ -1155,19 +1155,111 @@ Block 1, written together:
   generator, the pick and the cut as before, u times the kept mass in
   double), and the log-probabilities (the chosen token's, each top-k
   candidate's, the best 20) are gathered beside the draw: one wait a step
-  for every row.
+  for every row. (A fixed seed's whole-vocabulary draw may differ from
+  earlier builds where two live tokens' probabilities tie exactly: the rows
+  are sorted as one batch now. Each row still takes one uniform a token.)
 - **The KV pool sized from the measured working set.** The pool was the
   card's free memory less max(3 GiB, free / 6) and the prompt keys: a
   guess. Now a probe engine on the least pool captures the decode graphs and
   runs the largest steps (a whole step of prompt at the context's end as one
   part and as one part a slot, all sampled; an eager decode of every slot
   past the graphs), and what the card gave it beyond its pool is the working
-  set the real pool leaves room for.
+  set the real pool leaves room for. The audit (c87c39bd): the probe left out
+  the draw, now all on the card (32 grammar-masked rows of whole-vocabulary
+  top-p with log-probabilities: softmax, sort, its order, the running sum,
+  log_softmax, about 300 MB); it runs that draw on the decode lane too. The
+  allocator keeps a stream's freed blocks for that stream, so the two lanes'
+  peaks are counted side by side: an upper bound of a draw beside a chunk.
+- **Checked together** (`tools/llm/block_test.sh`, new: the KV check, the
+  engine check, the service's startup, the endpoint smoke test, the queue
+  check, decode rates at 1, 8, 24 and 32 conversations from the daemon's own
+  lines): the KV check's 20,000 operations pass; greedy agreement unchanged
+  (31/31, 10/64 to a near-tie, 64/64); the draws with and without
+  log-probabilities the same tokens, alone and three at once (one of them
+  now top-p over the whole vocabulary); parking gives the unparked replies.
+  The working set measured **1,594 MiB** (before the draw was added to the
+  probe), the pool **10,678 pages, 6.52 GiB** (5.20 GiB under the guess,
+  +25%). Smoke 40 of 40. Decode with 1,000-token prompts and 300-token
+  replies: 1 conversation 206 tok/s; 8 at once 77 each, 615 together; 24 at
+  once 45 each, **1,077 together**; 32 at once 37 each, **1,172 together**.
+  The queue check's replies past the pool no longer passed it (24 replies of
+  5,000 tokens fit the larger pool, so none waited or parked): it now takes
+  a reply a slot, long enough for their pages to pass the pool's, which the
+  models list reports (`kv_pages`, the pool less the chunks' reserve).
 - **Image projections leave the card once read.** A sequence's projected
   image rows ([image tokens, 2816] bf16, up to megabytes an image) stayed on
   the card for its whole life, outside any measured working set. Now they
   are dropped once the prompt is read past the last image and projected
   again from the host's encodings if a resumed reply must read them again.
+
+Block 2, written together (one change under both: a decode step may read
+several rows of a sequence, each a query at its own position in the same
+captured graph, the step's earlier rows of that sequence written before any
+attends, since a layer's keys and values go in ahead of its attention):
+- **Jump-forward (§5.6).** After a constrained token is accepted, what the
+  grammar allows as the only continuation (`FindJumpForwardString`: keys,
+  punctuation, a tool's name once chosen) is the reply's at once, up to 8
+  tokens: tokenized (a tool-call grammar's special tokens mapped back from
+  their plane-16 text), accepted by the matcher, sent, and read with the
+  sampled token in the next decode step, sampled after the last. Only where
+  the boundary with the sampled token is the tokenizer's own cut (that
+  token's text and the string's cut as one give that token, then the
+  string's), and not where log-probabilities are asked for.
+- **Model-free speculation (§5.7).** A reply whose last 3-16 tokens occurred
+  earlier (the last 8,192 tokens searched, the longest match, most recent
+  among equals) is given what followed them as a draft, as long as the match
+  is long, at most 8, within its reservation, its token budget and the
+  largest graph; read after its next token in the same decode step, every
+  row sampled; kept while each draw (its row's logits, its generator's next
+  uniform: the draw a token at a time would make) is the draft's next token.
+  Only while at most 4 sequences decode, for greedy and top-k replies
+  without a grammar or a thinking budget; a draft of which nothing is kept
+  stops drafting for 1, 2, 4 ... 64 steps. `[llm] speculate` (default on).
+- **Checked together** (block_test.sh, now with 4 conversations at 30K): KV
+  check, greedy agreement, draws and parking as block 1; the queue check all
+  ok (its replies past the pool now a slot each, 32 of 5,000 tokens, 9 at
+  most waiting); smoke 40 of 40. The working set measured 1,918 MiB (the
+  draw now in the probe), the pool 10,160 pages (6.20 GiB). Speculation,
+  copying a passage of the last case: **256 of 256 tokens as without, 220 of
+  220 draft tokens kept, 1.354 s → 0.717 s (1.89×)**. Decode with 1,000-token
+  prompts: 1 at once 206 tok/s, 8 608 together, 24 **1,293**, 32 **1,331**
+  together. But 4 at 30K: **88.5 tok/s each against 98-101 with speculation
+  off** (measured both ways on the same build): drafts cost more there than
+  they kept. And jump-forward FAILED: 9 tokens forced, the answer never
+  finished. The forced key's closing quote was its own token where the
+  model writes `":` as one; it then wrote ` :` and went astray.
+- **Fixed after that:** jump-forward leaves the string's last ordinary
+  token to the model's draw (a special token is forced whole). Speculation
+  decides by measurement, not by batch alone: graphed decode steps with no
+  chunk beside them are timed (by bucket, without drafts; and what a draft
+  row adds), and the i-th draft token is read only while (the reply's kept
+  share)^i x (a token's cost in such a step at this batch) pays for a row;
+  the reply's kept share is a moving average of its drafts. A 9-row step
+  of the copy measured about 25 ms against 4.9 for one row: a draft row
+  costs about half a step at short context (its own experts), so drafting
+  pays only where draws nearly always agree. **Padding rows skip their
+  experts:** a captured step of B real rows in a larger bucket (3 in 4, 9 in
+  16) ran every padding row's experts too (their weights read for nothing);
+  the few-token expert kernels now read the step's real row count on the
+  card (set each replay) and skip the rest, their output rows zero.
+
+Block 3, written with those fixes:
+- **The CPU KV tier (§5.4).** Warm pages (global pages, the windows a later
+  turn resumes at) are copied to RAM once, after their last holder lets go
+  (their content final then), by a write-back thread of their own through
+  the card's staging ring, in segments of up to 64 pages (40 MiB): each a
+  host-only master in the burrow's host memory domain, pool type `llm-kv`,
+  pageable and dropped like any cache (a segment that goes tells the KV
+  manager its pages are gone; one refused room is not kept). A taker of a
+  page whose bytes are being copied out waits for that page's copy (no lock
+  between them). Admission matches a prefix in either place, a page on the
+  card preferred; the pages in RAM get new card pages (charged to the
+  sequence as any it allocates; held card pages first, so taking cannot
+  evict them), copied in by the engine thread before it launches a chunk
+  (only a chunk reads a prefix) and waited for, then cached like any other.
+  A sequence that ends before that drops its restores. Segments stay alive
+  while a restore needs them (the pool cannot drop a held master). The
+  VM's [cache-1] went to 24 GiB for it.
 
 ## Open items
 

@@ -19,6 +19,8 @@ ModelType ModelType::of(ModelFamily family, ModelSubkind subkind) noexcept {
             return {ModelFamily::Unknown, ModelRole::Tagger};
         case ModelSubkind::Gemma4Vision:
             return {ModelFamily::Unknown, ModelRole::Embedder};
+        case ModelSubkind::Gemma4KvPages:
+            return {ModelFamily::Unknown, ModelRole::LlmKv};
 
         // ---- Family-qualified roles.
         case ModelSubkind::Lora:

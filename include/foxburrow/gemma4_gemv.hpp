@@ -56,10 +56,13 @@ torch::Tensor gelu_tanh_mul(const torch::Tensor& gate, const torch::Tensor& up);
 //   gate_up packed int32 [E, 2I, hidden/8], scales bf16 [E, 2I, hidden/32]
 //   down    packed int32 [E, hidden, I/8],  scales bf16 [E, hidden, I/32]
 // Returns bf16 [M, hidden]. Two launches (gate/up rows with their GeGLU; down
-// rows with the slots' weighted sum); top_k <= 8.
+// rows with the slots' weighted sum); top_k <= 8. `live` (int32 [1] on the
+// card, read there, or undefined): the tokens from `first` + live on are a
+// captured step's padding, their work skipped and their rows zero.
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
-                           const torch::Tensor& down_packed, const torch::Tensor& down_scales);
+                           const torch::Tensor& down_packed, const torch::Tensor& down_scales,
+                           const torch::Tensor& live = {}, std::int64_t first = 0);
 // The same in four launches, a kernel a step: the reference that
 // gemma4_engine_check compares int4_experts with, bit for bit.
 torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,

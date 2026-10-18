@@ -819,6 +819,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.llm.dir         = get_or<std::string>(*s, "dir", "");
         c.llm.api_key     = get_or<std::string>(*s, "api_key", "");
         c.llm.step_tokens = get_or<int>(*s, "step_tokens", static_cast<int>(c.llm.step_tokens));
+        c.llm.speculate   = get_or<bool>(*s, "speculate", c.llm.speculate);
         if (c.llm.name.empty() || c.llm.dir.empty())
             throw std::runtime_error("[llm]: name and dir are required");
         if (c.llm.step_tokens < 256)

@@ -681,5 +681,108 @@ int main(int argc, char** argv) {
     }
     std::cout << "parking: " << tight_parks << " park(s) in the tight pool, " << roomy_parks << " with room: "
               << (parked_ok ? "the same replies" : "FAILED") << "\n";
-    return all_ok && draws_ok && parked_ok ? 0 : 1;
+
+    // Speculation (§5.7) against none: a reply asked to copy a passage of the
+    // last case (what it writes occurred before it, so drafts come), greedy,
+    // with drafts and without: the same reply, or parting only at a near-tie
+    // (a draft's rows change the step's batch); and the draft tokens kept.
+    const auto passage_ids = std::span<const std::int32_t>(cases.back()).first(std::min<std::size_t>(cases.back().size(), 600));
+    std::vector<std::int32_t> copy_prompt{kBos};
+    const auto copy_text = "<|turn>user\nCopy the text below exactly, word for word, and write nothing else.\n\n"
+                         + tokenizer.decode(passage_ids, true) + "<turn|>\n<|turn>model\n";
+    for (const auto id : tokenizer.encode(copy_text)) copy_prompt.push_back(id);
+    auto run_copy = [&](bool speculate, std::uint64_t& drafted, std::uint64_t& kept, double& seconds) {
+        EngineConfig c = config;
+        c.speculate = speculate;
+        Engine copy_engine(weights, tokenizer, c);
+        GenerationRequest r;
+        r.prompt = copy_prompt;
+        r.sampling.temperature = 0.0;
+        r.sampling.max_tokens = 256;
+        r.sampling.logprobs = true;
+        r.sampling.top_logprobs = 2;
+        Reply out;
+        const auto t = std::chrono::steady_clock::now();
+        auto stream = copy_engine.submit(std::move(r)).stream;
+        for (;;) {
+            auto event = stream ? stream->next(std::chrono::steady_clock::now() + std::chrono::minutes(10)) : std::nullopt;
+            if (!event || event->kind == GenerationEvent::Kind::Failed) {
+                out.ids = {-1};
+                break;
+            }
+            out.ids.insert(out.ids.end(), event->ids.begin(), event->ids.end());
+            out.lps.insert(out.lps.end(), event->logprobs.begin(), event->logprobs.end());
+            if (event->kind == GenerationEvent::Kind::Finished) break;
+        }
+        seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+        drafted = copy_engine.drafted();
+        kept = copy_engine.kept();
+        return out;
+    };
+    std::uint64_t plain_drafted = 0, plain_kept = 0, spec_drafted = 0, spec_kept = 0;
+    double plain_s = 0, spec_s = 0;
+    const auto plain = run_copy(false, plain_drafted, plain_kept, plain_s);
+    const auto spec = run_copy(true, spec_drafted, spec_kept, spec_s);
+    bool spec_ok = plain.ids.front() != -1 && spec.ids.front() != -1 && plain_drafted == 0 && spec_drafted > 0;
+    std::size_t agree = 0;
+    while (agree < std::min(plain.ids.size(), spec.ids.size()) && plain.ids[agree] == spec.ids[agree]) ++agree;
+    const bool same = agree == plain.ids.size() && agree == spec.ids.size();
+    bool near_tie = false;
+    if (!same && agree < plain.lps.size() && agree < spec.lps.size() && plain.lps[agree].top.size() == 2
+        && spec.lps[agree].top.size() == 2) {
+        near_tie = plain.lps[agree].top[0].second - plain.lps[agree].top[1].second < 0.5f
+                || spec.lps[agree].top[0].second - spec.lps[agree].top[1].second < 0.5f;
+    }
+    spec_ok = spec_ok && (same || near_tie);
+    std::cout << "speculation: " << agree << "/" << plain.ids.size() << " tokens as without"
+              << (same ? "" : near_tie ? " (then a near-tie)" : " (DIFFERS at a clear winner)") << "; " << spec_kept
+              << " of " << spec_drafted << " draft tokens kept; " << plain.ids.size() << " tokens in " << plain_s
+              << " s without, " << spec.ids.size() << " in " << spec_s << " s with: "
+              << (spec_ok ? "ok" : "FAILED") << "\n";
+
+    // Jump-forward (§5.6): an answer held to a schema of fixed keys, whose
+    // keys and punctuation the grammar forces: some tokens taken without a
+    // draw, and the answer still the schema's.
+    bool jump_ok = false;
+    {
+        GrammarCompiler grammars(tokenizer);
+        const std::string schema = R"({"type": "object", "properties": {"name": {"type": "string"},
+            "species": {"type": "string"}, "age": {"type": "integer"}, "home": {"type": "string"}},
+            "required": ["name", "species", "age", "home"], "additionalProperties": false})";
+        std::vector<std::int32_t> prompt{kBos};
+        for (const auto id : tokenizer.encode("<|turn>user\nDescribe a fictional fox as a JSON object.<turn|>\n<|turn>model\n"))
+            prompt.push_back(id);
+        EngineConfig c = config;
+        Engine jump_engine(weights, tokenizer, c);
+        GenerationRequest r;
+        r.prompt = prompt;
+        r.sampling.temperature = 0.0;
+        r.sampling.max_tokens = 200;
+        r.constraint = grammars.json_schema(schema, false);
+        auto stream = jump_engine.submit(std::move(r)).stream;
+        std::vector<std::int32_t> ids;
+        std::string finish;
+        for (;;) {
+            auto event = stream ? stream->next(std::chrono::steady_clock::now() + std::chrono::minutes(10)) : std::nullopt;
+            if (!event || event->kind == GenerationEvent::Kind::Failed) break;
+            ids.insert(ids.end(), event->ids.begin(), event->ids.end());
+            if (event->kind == GenerationEvent::Kind::Finished) {
+                finish = event->finish_reason;
+                break;
+            }
+        }
+        const auto text = tokenizer.decode(ids, true);
+        bool valid = false;
+        try {
+            const auto j = nlohmann::json::parse(text);
+            valid = j.is_object() && j.size() == 4 && j.at("name").is_string() && j.at("species").is_string()
+                 && j.at("age").is_number_integer() && j.at("home").is_string();
+        } catch (const std::exception&) {
+        }
+        jump_ok = valid && finish == "stop" && jump_engine.forced() > 0;
+        std::cout << "jump-forward: " << jump_engine.forced() << " of " << ids.size()
+                  << " tokens forced, the answer " << (valid ? "the schema's" : "NOT the schema's") << " ("
+                  << finish << "): " << (jump_ok ? "ok" : "FAILED") << "\n  " << text.substr(0, 200) << "\n";
+    }
+    return all_ok && draws_ok && parked_ok && spec_ok && jump_ok ? 0 : 1;
 }

@@ -13,6 +13,7 @@
 
 #include "foxburrow/gemma4_grammar.hpp"
 #include "foxburrow/gemma4_kv.hpp"
+#include "foxburrow/gemma4_kv_host.hpp"
 #include "foxburrow/gemma4_model.hpp"
 #include "foxburrow/gemma4_tokenizer.hpp"
 
@@ -134,6 +135,15 @@ struct EngineConfig {
     // the graphs), then serves nothing. What the card gave them beyond the
     // pool is the working set the real pool leaves room for (LlmService).
     bool measure = false;
+    // Model-free speculation (LLM_DESIGN §5.7): a reply whose last tokens
+    // occurred earlier in its conversation is given what followed them there
+    // as a draft, read with its next token in the same decode step and kept
+    // while the draws agree ([llm] speculate).
+    bool speculate = true;
+    // The CPU KV tier (LLM_DESIGN §5.4, gemma4_kv_host.hpp): warm prefix
+    // pages kept in the burrow's host memory domain once the card lets them
+    // go (needs a host pool for `llm-kv`; the service's engine only).
+    bool host_tier = false;
 };
 
 class Engine {
@@ -173,6 +183,11 @@ public:
     const std::string& measure_failure() const { return measure_failure_; }
     // Sequences parked so far (the pool could not fund a reply's growth).
     std::uint64_t parks() const { return parks_.load(std::memory_order_relaxed); }
+    // Draft tokens read so far (speculation), and of them those kept.
+    std::uint64_t drafted() const { return drafted_.load(std::memory_order_relaxed); }
+    std::uint64_t kept() const { return kept_.load(std::memory_order_relaxed); }
+    // Tokens a grammar forced so far (jump-forward), taken without a draw.
+    std::uint64_t forced() const { return forced_.load(std::memory_order_relaxed); }
     const EngineConfig& config() const { return config_; }
 
 private:
@@ -186,6 +201,8 @@ private:
     // config.pages pages for the manager, then one scratch page the padding
     // rows of a captured decode step write into.
     torch::Tensor pool_;
+    // (after kv_ and pool_: ended before them)
+    std::unique_ptr<KvHostTier> host_;
     torch::Tensor sliding_inv_freq_, global_inv_freq_;
     std::array<LayerSlot, 30> slots_;
 
@@ -215,6 +232,7 @@ private:
     // The probe's steps (EngineConfig::measure), on the engine thread.
     void run_largest_steps();
     torch::Tensor g_tokens_, g_positions64_, g_positions_, g_rows_, g_visible_, g_sample_, g_tables_;
+    torch::Tensor g_live_;   // int32 [1]: the replayed step's real rows (the rest pad its bucket)
     torch::Tensor bit_shifts_;   // int32 0..31 on the card: unpacks grammar bitmasks
     std::int64_t table_pages_ = 0;
     std::vector<std::int32_t> host_tables_;
@@ -253,6 +271,12 @@ private:
     std::atomic<std::size_t> waiting_count_{0};
     std::atomic<std::uint64_t> next_order_{0};
     std::atomic<std::uint64_t> parks_{0};
+    std::atomic<std::uint64_t> drafted_{0}, kept_{0}, forced_{0};
+    // (the engine thread) Speculation's measurements, moving averages in
+    // ms: a graphed decode step with no draft by bucket, and what a draft
+    // row adds to one (each taken only with no prompt chunk beside it).
+    std::array<double, 8> plain_ms_{};
+    double row_ms_ = 0;
     // (the engine thread) The queue is looked over again once a sequence has
     // ended since its last look, something was queued, kWaitRetry passed
     // (sliding pages leave as sequences read on: room with none ended), or
@@ -286,8 +310,10 @@ private:
     // A stream whose one event says the request failed (the engine ended).
     static std::shared_ptr<GenerationStream> failed_stream(std::int64_t prompt_tokens, const std::string& why);
 
-    // One sequence's share of a step: tokens [from, to), sampled after if `sample`.
-    struct Part { Sequence* s; std::int64_t from, to; bool sample; };
+    // One sequence's share of a step: tokens [from, to) (past its tokens, its
+    // draft's), its last `sampled` rows sampled if `sample` (a draft's part:
+    // every row; otherwise the last).
+    struct Part { Sequence* s; std::int64_t from, to; bool sample; std::int64_t sampled = 1; };
     // A sampled row of the step and what the batched draw left on the host for
     // it: the token (greedy, or drawn over the whole vocabulary), or the row's
     // top-k (scaled by its temperature, largest first) for the top-p pick;
@@ -347,7 +373,16 @@ private:
     // before any page goes back), the chunk in flight, if any, dropped.
     void settle_lanes();
     StepBatch build_batch(const std::vector<Part>& parts);
+    // The logits of the decodes' sampled rows, in order.
     torch::Tensor replay(const std::vector<Part>& decodes);
+    // A draft for the sequence's next decode step (§5.7), at most `room`
+    // tokens: what followed the longest recent earlier occurrence of its last
+    // tokens. Empty where none is strong enough.
+    static std::vector<std::int32_t> propose_draft(const Sequence& s, std::int64_t room);
+    // Tokens the grammar allows as the only continuation after the one just
+    // accepted (jump-forward, §5.6), accepted by its matcher: at most `room`,
+    // none where the token boundary they would make is not the tokenizer's own.
+    std::vector<std::int32_t> forced_after(Sequence& s, std::int32_t token, std::int64_t room) const;
     torch::Tensor forward(const StepBatch& batch, Lane& lane);
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.
@@ -356,7 +391,8 @@ private:
     // card. The returned tensors are the pinned host buffers the rows point into.
     std::vector<torch::Tensor> draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed);
     // The sequence's next token from the batched draw (the top-p pick of a
-    // top-k row made here), delivered; true when the sequence is finished.
+    // top-k row made here), delivered with the tokens its grammar then
+    // forces (forced_after); true when the sequence is finished.
     bool emit(const Pending& row);
 };
 

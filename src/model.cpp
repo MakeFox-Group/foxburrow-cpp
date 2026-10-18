@@ -32,6 +32,7 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::Tagger:          return "tagger";
         case ModelSubkind::Bgremover:       return "bgremover";
         case ModelSubkind::Gemma4Vision:    return "gemma4_vision";
+        case ModelSubkind::Gemma4KvPages:   return "gemma4_kv_pages";
         case ModelSubkind::Lora:            return "lora";
         case ModelSubkind::Bake:            return "bake";
         case ModelSubkind::VaeOverride:     return "vae_override";

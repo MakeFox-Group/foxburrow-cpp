@@ -8,6 +8,8 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 namespace foxburrow::gemma4 {
 
@@ -103,6 +105,93 @@ KvManager::KvManager(KvLimits limits) : limits_(limits) {
     sequences_.resize(static_cast<std::size_t>(limits_.slots));
     reserve_ = chunk_reserve(limits_.step_tokens);
     if (reserve_ >= limits_.pages) broken("the pool cannot hold even the chunk reserve");
+    copying_ = std::make_unique<std::atomic<bool>[]>(static_cast<std::size_t>(limits_.pages));
+}
+
+// ---- The CPU tier -----------------------------------------------------------------
+
+void KvManager::enable_host_tier() {
+    std::lock_guard lock(mu_);
+    host_tier_ = true;
+}
+
+void KvManager::queue_writeback(std::int32_t page) {
+    auto& p = pages_[static_cast<std::size_t>(page)];
+    if (!host_tier_ || p.queued) return;
+    p.queued = true;
+    writeback_queue_.push_back(page);
+}
+
+std::vector<KvManager::WriteBack> KvManager::take_writebacks(std::size_t most) {
+    std::lock_guard lock(mu_);
+    std::vector<WriteBack> out;
+    std::size_t taken = 0;
+    for (; taken < writeback_queue_.size() && out.size() < most; ++taken) {
+        const auto page = writeback_queue_[taken];
+        auto& p = pages_[static_cast<std::size_t>(page)];
+        p.queued = false;
+        // (still what made it a candidate: cached, warm, nobody's, not in RAM)
+        if (!p.cached || !p.warm || p.refs != 0 || copying_[static_cast<std::size_t>(page)].load(std::memory_order_relaxed)
+            || host_[static_cast<std::size_t>(p.group)].contains(p.key))
+            continue;
+        copying_[static_cast<std::size_t>(page)].store(true, std::memory_order_relaxed);
+        out.push_back({page, p.group, p.key});
+    }
+    writeback_queue_.erase(writeback_queue_.begin(), writeback_queue_.begin() + static_cast<std::ptrdiff_t>(taken));
+    return out;
+}
+
+void KvManager::copied(std::int32_t page) {
+    copying_[static_cast<std::size_t>(page)].store(false, std::memory_order_release);
+}
+
+void KvManager::finish_writebacks(std::span<const WriteBack> pages, std::uint64_t segment,
+                                  const std::weak_ptr<void>& owner) {
+    std::lock_guard lock(mu_);
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        copying_[static_cast<std::size_t>(pages[i].page)].store(false, std::memory_order_release);
+        // (the bytes are the key's whatever became of the page since)
+        if (!owner.expired())
+            host_[static_cast<std::size_t>(pages[i].group)].try_emplace(
+                pages[i].key, HostPage{segment, static_cast<std::int32_t>(i), owner});
+    }
+}
+
+void KvManager::forget_host(std::uint64_t segment, std::span<const std::pair<int, Digest>> pages) {
+    std::lock_guard lock(mu_);
+    for (const auto& [group, key] : pages) {
+        auto& map = host_[static_cast<std::size_t>(group)];
+        const auto found = map.find(key);
+        if (found != map.end() && found->second.segment == segment) map.erase(found);
+    }
+}
+
+std::shared_ptr<void> KvManager::host_pin(int group, const Digest& key) const {
+    if (!host_tier_) return nullptr;
+    const auto& map = host_[static_cast<std::size_t>(group)];
+    const auto found = map.find(key);
+    return found == map.end() ? nullptr : found->second.owner.lock();
+}
+
+std::vector<KvManager::Restore> KvManager::take_restores() {
+    std::lock_guard lock(mu_);
+    return std::exchange(restores_, {});
+}
+
+void KvManager::restored(std::span<const Restore> done) {
+    std::lock_guard lock(mu_);
+    for (const auto& r : done) {
+        const auto& s = sequences_[static_cast<std::size_t>(r.sequence)];
+        auto& p = pages_[static_cast<std::size_t>(r.page)];
+        // (the sequence it was taken for still holds it)
+        if (!s.live || s.epoch != r.epoch || p.refs <= 0 || p.cached || p.group != r.group) continue;
+        auto& map = cache_[static_cast<std::size_t>(r.group)];
+        if (map.contains(r.key)) continue;
+        p.cached = true;
+        p.key = r.key;
+        p.warm = true;   // (a proven reuse point)
+        map.emplace(r.key, r.page);
+    }
 }
 
 std::int64_t KvManager::chunk_reserve(std::int64_t step_tokens) {
@@ -139,6 +228,7 @@ void KvManager::promote(std::int32_t page) {
     if (!p.cached || evictable_.erase(evict_key(p)) != 1) broken("promoting a page that is neither held nor evictable");
     p.warm = true;
     evictable_.emplace(evict_key(p), page);
+    queue_writeback(page);
 }
 
 void KvManager::warm_window(const Sequence& s, std::int64_t end) {
@@ -160,6 +250,7 @@ void KvManager::drop(std::int32_t page, bool warm) {
     touch(page);
     if (p.cached) {
         evictable_.emplace(evict_key(p), page);
+        if (p.warm) queue_writeback(page);
     } else {
         p.group = -1;
         free_.push_back(page);
@@ -186,6 +277,9 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
     } else if (!evictable_.empty()) {
         page = evictable_.begin()->second;
         evictable_.erase(evictable_.begin());
+        // (a write-back copying its bytes out finishes first: a page's copy
+        // takes a fraction of a millisecond, and needs no lock)
+        while (copying_[static_cast<std::size_t>(page)].load(std::memory_order_acquire)) std::this_thread::yield();
         auto& victim = pages_[static_cast<std::size_t>(page)];
         cache_[static_cast<std::size_t>(victim.group)].erase(victim.key);
         victim.cached = false;
@@ -276,7 +370,26 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     const auto& hashes = given ? *given : computed;
     if (hashes.size() != static_cast<std::size_t>(n / kHashBlock)) broken("prompt hashes of another length");
 
+    // The RAM segments a match keeps alive while it is judged (let go after
+    // the lock: a segment's end takes the lock to forget its pages).
+    std::vector<std::shared_ptr<void>> pins;
     std::lock_guard lock(mu_);
+    // Where block k's page of group g is: on the card, in RAM (its segment
+    // kept alive in `pins`), or neither.
+    enum class Where { None, Card, Host };
+    std::array<std::unordered_map<std::size_t, std::shared_ptr<void>>, kGroups> host_found;
+    const auto where = [&](int g, std::size_t k) {
+        const auto& key = hashes[k];
+        if (cache_[static_cast<std::size_t>(g)].contains(key)) return Where::Card;
+        if (!host_tier_) return Where::None;
+        auto& found = host_found[static_cast<std::size_t>(g)];
+        if (const auto known = found.find(k); known != found.end()) return known->second ? Where::Host : Where::None;
+        auto pin = host_pin(g, key);
+        const bool ok = static_cast<bool>(pin);
+        if (pin) pins.push_back(pin);
+        found.emplace(k, std::move(pin));
+        return ok ? Where::Host : Where::None;
+    };
     int slot = -1;
     for (std::size_t i = 0; i < sequences_.size(); ++i) {
         if (!sequences_[i].live) { slot = static_cast<int>(i); break; }
@@ -291,28 +404,39 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     // every global page below L and every sliding page of the window ending
     // at L cached in all five sliding groups.
     // (none when the caller reads it whole)
+    // (a page in RAM counts as cached: it is copied back before it is read)
     const std::int64_t cap = cached ? ((n - 1) / kGlobalPageTokens) * kGlobalPageTokens : 0;
     std::int64_t global_run = 0;   // tokens covered by consecutive cached global pages
     while (global_run + kGlobalPageTokens <= cap) {
         const auto k = static_cast<std::size_t>((global_run + kGlobalPageTokens) / kHashBlock - 1);
-        if (!cache_[0].contains(hashes[k])) break;
+        if (where(0, k) == Where::None) break;
         global_run += kGlobalPageTokens;
     }
     std::int64_t L = 0;
     if (global_run > 0) {
-        const auto sliding_pages = static_cast<std::size_t>(global_run / kSlidingPageTokens);
-        // missing[i]: how many of sliding pages [0, i) are absent in some group.
-        std::vector<std::int64_t> missing(sliding_pages + 1, 0);
-        for (std::size_t i = 0; i < sliding_pages; ++i) {
-            bool all = true;
-            for (int g = 1; g < kGroups && all; ++g) all = cache_[static_cast<std::size_t>(g)].contains(hashes[i]);
-            missing[i + 1] = missing[i] + (all ? 0 : 1);
-        }
+        // From the longest down, the first whose window (its last 64 sliding
+        // pages) is whole in every sliding group. A page absent in some group
+        // rules out every candidate whose window holds it: the next tried
+        // ends at or before it. (Only the windows tried are looked up, so a
+        // long prompt asks RAM about one window, not every page.)
         const std::int64_t window_pages = limits_.window / kSlidingPageTokens;
-        for (std::int64_t cand = global_run; cand > 0; cand -= kGlobalPageTokens) {
-            const auto end = static_cast<std::size_t>(cand / kSlidingPageTokens);
-            const auto begin = static_cast<std::size_t>(std::max<std::int64_t>(0, cand / kSlidingPageTokens - window_pages));
-            if (missing[end] == missing[begin]) { L = cand; break; }
+        std::int64_t cand = global_run;
+        while (cand > 0) {
+            const auto end = cand / kSlidingPageTokens;
+            const auto begin = std::max<std::int64_t>(0, end - window_pages);
+            std::int64_t absent = -1;
+            for (auto i = end; i-- > begin && absent < 0;)
+                for (int g = 1; g < kGroups; ++g)
+                    if (where(g, static_cast<std::size_t>(i)) == Where::None) {
+                        absent = i;
+                        break;
+                    }
+            if (absent < 0) {
+                L = cand;
+                break;
+            }
+            // (the largest multiple of the global page whose window ends at or before `absent`)
+            cand = absent * kSlidingPageTokens / kGlobalPageTokens * kGlobalPageTokens;
         }
     }
 
@@ -326,23 +450,33 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
         return result;
     }
 
-    // The pages the prefix relies on, and how many of them are counted as
-    // room today (cached with no holder).
+    // The pages the prefix relies on, in table order (global, then each
+    // sliding group's window): the card's (pinned; how many of them count as
+    // room today, cached with no holder), or -1 for one in RAM (a new page,
+    // its bytes copied back: charged to the sequence like any it allocates).
+    struct Need { int group; std::int64_t index; std::size_t block; };
+    std::vector<Need> needs;
     std::vector<std::int32_t> pinned;
-    std::int64_t pinned_evictable = 0;
-    auto note = [&](std::int32_t page) {
-        pinned.push_back(page);
-        if (pages_[static_cast<std::size_t>(page)].refs == 0) ++pinned_evictable;
+    std::int64_t pinned_evictable = 0, global_on_card = 0;
+    auto note = [&](int g, std::int64_t index, std::size_t k) {
+        needs.push_back({g, index, k});
+        const auto& map = cache_[static_cast<std::size_t>(g)];
+        if (const auto found = map.find(hashes[k]); found != map.end()) {
+            pinned.push_back(found->second);
+            if (pages_[static_cast<std::size_t>(found->second)].refs == 0) ++pinned_evictable;
+            if (g == 0) ++global_on_card;
+        } else {
+            pinned.push_back(-1);
+        }
     };
     const std::int64_t global_matched = L / kGlobalPageTokens;
     for (std::int64_t j = 0; j < global_matched; ++j)
-        note(cache_[0].at(hashes[static_cast<std::size_t>((j + 1) * (kGlobalPageTokens / kHashBlock) - 1)]));
+        note(0, j, static_cast<std::size_t>((j + 1) * (kGlobalPageTokens / kHashBlock) - 1));
     const std::int64_t first_window = std::max<std::int64_t>(0, L / kSlidingPageTokens - limits_.window / kSlidingPageTokens);
     for (int g = 1; g < kGroups; ++g)
-        for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i)
-            note(cache_[static_cast<std::size_t>(g)].at(hashes[static_cast<std::size_t>(i)]));
+        for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i) note(g, i, static_cast<std::size_t>(i));
 
-    const std::int64_t limit = ceil_div(reserved, kGlobalPageTokens) - global_matched + sliding_limit(reserved);
+    const std::int64_t limit = ceil_div(reserved, kGlobalPageTokens) - global_on_card + sliding_limit(reserved);
     if (!reserve) return result;
     if (funded_room() - pinned_evictable < outstanding_ + (reserve_ - overflow_) + limit) {
         result.refusal = Refusal::Pages;
@@ -360,19 +494,26 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     s.hashes.assign(hashes.begin(), hashes.begin() + static_cast<std::ptrdiff_t>(L / kHashBlock));
     s.images.assign(images.begin(), images.end());
     outstanding_ += limit;
-    std::size_t next = 0;
-    s.pages[0].assign(pinned.begin(), pinned.begin() + global_matched);
-    next = static_cast<std::size_t>(global_matched);
-    for (int g = 1; g < kGroups; ++g) {
-        auto& table = s.pages[static_cast<std::size_t>(g)];
-        table.assign(static_cast<std::size_t>(L / kSlidingPageTokens), -1);
-        for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i) table[static_cast<std::size_t>(i)] = pinned[next++];
-    }
+    s.pages[0].assign(static_cast<std::size_t>(global_matched), -1);
+    for (int g = 1; g < kGroups; ++g) s.pages[static_cast<std::size_t>(g)].assign(static_cast<std::size_t>(L / kSlidingPageTokens), -1);
     // The matched prefix is a proven reuse point (a shared system prompt, a
-    // conversation's earlier turn): its pages stay warm from now on.
-    for (const auto page : pinned) {
-        hold(page);
-        pages_[static_cast<std::size_t>(page)].warm = true;
+    // conversation's earlier turn): its pages stay warm from now on. The
+    // card's are held first, so taking pages for those in RAM cannot evict them.
+    for (std::size_t i = 0; i < needs.size(); ++i) {
+        if (pinned[i] < 0) continue;
+        hold(pinned[i]);
+        pages_[static_cast<std::size_t>(pinned[i])].warm = true;
+        s.pages[static_cast<std::size_t>(needs[i].group)][static_cast<std::size_t>(needs[i].index)] = pinned[i];
+    }
+    for (std::size_t i = 0; i < needs.size(); ++i) {
+        if (pinned[i] >= 0) continue;
+        const auto& need = needs[i];
+        const auto& key = hashes[need.block];
+        const auto page = take_page(slot, need.group, need.index * page_tokens(need.group));
+        s.pages[static_cast<std::size_t>(need.group)][static_cast<std::size_t>(need.index)] = page;
+        const auto& from = host_[static_cast<std::size_t>(need.group)].at(key);
+        restores_.push_back(Restore{page, need.group, key, from,
+                                    host_found[static_cast<std::size_t>(need.group)].at(need.block), slot, s.epoch});
     }
 
     result.sequence = slot;
@@ -447,9 +588,20 @@ void KvManager::commit(int sequence, std::span<const std::int32_t> tokens) {
 }
 
 void KvManager::release(int sequence) {
+    // (its restores' segments let go after the lock: a segment's end takes it)
+    std::vector<Restore> dropped;
     std::lock_guard lock(mu_);
     auto& s = sequences_.at(static_cast<std::size_t>(sequence));
     if (!s.live) return;
+    // Restores not yet copied: never copied now (the pages go back below).
+    for (auto it = restores_.begin(); it != restores_.end();) {
+        if (it->sequence == sequence && it->epoch == s.epoch) {
+            dropped.push_back(std::move(*it));
+            it = restores_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     // Its global pages go warm, its sliding pages cold; then, if it read its
     // prompt to its last full 16-token block, the two windows a later turn
     // can resume at go warm, wherever their pages are now: at its prompt's
@@ -492,6 +644,7 @@ KvManager::Stats KvManager::stats() const {
     st.reserve = reserve_ - overflow_;
     st.slots = limits_.slots;
     for (const auto& s : sequences_) st.live += s.live ? 1 : 0;
+    for (const auto& map : host_) st.host_pages += static_cast<std::int64_t>(map.size());
     return st;
 }
 

@@ -76,6 +76,7 @@ void LlmService::load() {
         config.slots = settings_.slots;
         config.context = settings_.context;
         config.step_tokens = settings_.step_tokens;
+        config.speculate = settings_.speculate;
         std::size_t working = 0;
         {
             auto probe = config;
@@ -98,6 +99,7 @@ void LlmService::load() {
                                      " MiB the weights left)");
         config.pages = static_cast<std::int64_t>((free - working) / static_cast<std::size_t>(page_bytes)) - 1;
         spdlog::info("llm: the steps' working set measured at {} MiB beside the KV pool", working >> 20);
+        config.host_tier = true;   // (the probe had none: it uses no card memory)
         engine_ = std::make_unique<gemma4::Engine>(*weights_, *tokenizer_, config);
         spdlog::info("llm: '{}' ready on cuda:{} in {:.0f} s: weights {:.2f} GiB, KV pool {} pages ({:.2f} GiB), "
                      "{} slots, context {}", settings_.name, settings_.cuda_index,

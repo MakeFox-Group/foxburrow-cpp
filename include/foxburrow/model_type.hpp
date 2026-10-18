@@ -79,12 +79,13 @@ enum class ModelRole : std::uint8_t {
     // 12 was the VLM captioner, removed 2026-10-16.
     Tagger     = 13,
     Embedder   = 14,   // the LLM's vision tower (EMBED jobs, LLM_DESIGN §6.1)
+    LlmKv      = 15,   // the LLM's KV pages kept in RAM (the CPU KV tier, LLM_DESIGN §5.4)
 };
 
 // True for roles that stand alone rather than qualifying a family.
 constexpr bool role_is_standalone(ModelRole r) noexcept {
     return r == ModelRole::Upscaler || r == ModelRole::BgRemover ||
-           r == ModelRole::Tagger || r == ModelRole::Embedder;
+           r == ModelRole::Tagger || r == ModelRole::Embedder || r == ModelRole::LlmKv;
 }
 
 struct ModelType {
@@ -110,6 +111,7 @@ struct ModelType {
             case ModelRole::BgRemover: return "bgremove";
             case ModelRole::Tagger:    return "tag";
             case ModelRole::Embedder:  return "embed";
+            case ModelRole::LlmKv:     return "llm-kv";
             default: break;
         }
         std::string base(family_to_string(family));
@@ -130,6 +132,7 @@ struct ModelType {
         if (s == "bgremove") return ModelType{ModelFamily::Unknown, ModelRole::BgRemover};
         if (s == "tag")     return ModelType{ModelFamily::Unknown, ModelRole::Tagger};
         if (s == "embed")   return ModelType{ModelFamily::Unknown, ModelRole::Embedder};
+        if (s == "llm-kv")  return ModelType{ModelFamily::Unknown, ModelRole::LlmKv};
 
         ModelRole role = ModelRole::Checkpoint;
         std::string_view base = s;
@@ -158,7 +161,7 @@ struct ModelType {
             ModelRole::Checkpoint, ModelRole::Lora, ModelRole::Bake, ModelRole::Vae,
         };
         std::vector<ModelType> out;
-        out.reserve(std::size(kFamilies) * std::size(kRoles) + 4);
+        out.reserve(std::size(kFamilies) * std::size(kRoles) + 5);
         for (ModelFamily f : kFamilies)
             for (ModelRole r : kRoles)
                 out.push_back(ModelType{f, r});
@@ -166,6 +169,7 @@ struct ModelType {
         out.push_back({ModelFamily::Unknown, ModelRole::BgRemover});
         out.push_back({ModelFamily::Unknown, ModelRole::Tagger});
         out.push_back({ModelFamily::Unknown, ModelRole::Embedder});
+        out.push_back({ModelFamily::Unknown, ModelRole::LlmKv});
         return out;
     }
 };

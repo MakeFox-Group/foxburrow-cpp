@@ -479,7 +479,7 @@ torch::Tensor embed(const Weights& w, const torch::Tensor& ids) {
 }
 
 torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tensor& residual, const torch::Tensor& u, bool fast,
-                             const torch::Tensor& routed) {
+                             const torch::Tensor& routed, const torch::Tensor& live) {
     const auto& c = w.config;
     // Router, in the reference's dtypes: bf16 through the projection, fp32
     // from the softmax on (a flipped top-8 choice is the error that matters).
@@ -509,7 +509,7 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
             const auto n = std::min(kGemvMaxTokens, uc.size(0) - r);
             parts.push_back(int4_experts(uc.narrow(0, r, n), ic.narrow(0, r, n), wc.narrow(0, r, n),
                                          L.experts_gate_up_packed, L.experts_gate_up_scales,
-                                         L.experts_down_packed, L.experts_down_scales));
+                                         L.experts_down_packed, L.experts_down_scales, live, r));
         }
         return parts.size() == 1 ? parts[0] : torch::cat(parts, 0);
     }

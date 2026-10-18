@@ -1297,6 +1297,7 @@ struct LlmConfig {
     std::filesystem::path dir;         // checkpoint directory
     std::string api_key;               // required; header only (Authorization: Bearer)
     std::int64_t step_tokens = 2048;   // most new tokens one engine step reads
+    bool speculate = true;             // model-free speculation at a small batch (LLM_DESIGN §5.7)
 };
 
 struct Config {

@@ -150,10 +150,14 @@ check(load()[:3:2] == (0, 0), "the fillers' leaving ended them: nothing running 
 
 # Replies that grow past the pool: each reserves its prompt and a part of its reply, grown as it goes; when the
 # pool cannot fund an older one's growth the newest is parked and resumes from the prefix cache. Held by their
-# grammar to max_tokens, together they need more pages than the pool has (on the 3090 Ti: 24 x 404 against
-# about 7,860): all finish whole.
+# grammar to max_tokens, together they need more pages than the pool has (a slot each, each long enough that
+# their pages pass the pool's: a 64-token global page a 64 tokens, five sliding groups' windows of 16-token
+# pages, 325, beside): all finish whole.
 peak = [0]
-n, length = 24, 5000
+models = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/v1/llm/models",
+                                                                   headers={"Authorization": "Bearer " + key})))["data"][0]
+n = slots
+length = max(5000, 64 * (models["kv_pages"] // n - 325 + 32))
 res = batch(n, lambda i: body(f"Long {i}: list the numbers from 1 to 5000 as a JSON array.", max_tokens=length,
                               endless=True), peak)
 done = [json.loads(p) for s, p in res if s == 200]

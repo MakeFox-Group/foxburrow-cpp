@@ -1020,9 +1020,12 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                                                               {"max_soft_tokens", gemma4::kMaxSoftTokens},
                                                               {"image_width", gemma4::kVisionWidth},
                                                               // the card's load now: sequences running (of its
-                                                              // slots) and requests waiting their turn
+                                                              // slots) and requests waiting their turn; and its
+                                                              // KV pool's pages (those a step's chunks may need
+                                                              // aside: the rest is what sequences can hold)
                                                               {"running", kv.live}, {"slots", kv.slots},
-                                                              {"waiting", service->engine().waiting()}}})}});
+                                                              {"waiting", service->engine().waiting()},
+                                                              {"kv_pages", kv.pages - kv.reserve}}})}});
         }
         if (req.method() != http::verb::post)
             return write_response(socket, version, keep_alive, http::status::method_not_allowed,

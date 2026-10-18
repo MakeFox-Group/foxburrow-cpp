@@ -7,6 +7,7 @@
 #include "foxburrow/gemma4_kv.hpp"
 
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -319,6 +320,92 @@ void random_rounds(int rounds) {
     check(st.held == 0 && st.live == 0, "everything released");
 }
 
+// The CPU tier (§5.4): a conversation's warm pages written back to "RAM"
+// (a segment kept alive here), pushed off the card by others, then matched
+// again from RAM: its whole prefix, the pages the card lacks restored;
+// read on from there like any cached prefix. Once its segments are gone the
+// match is only what the card still holds.
+void host_tier() {
+    KvLimits limits;
+    limits.pages = 2000;   // a 3,000-token conversation holds 47 global pages and 5 x 65 of its last window
+    limits.slots = 8;
+    KvManager kv(limits);
+    kv.enable_host_tier();
+    const auto conversation = prompt(3000, 77);
+    const auto a = kv.admit(conversation, {}, {}, 16);
+    check(a.refusal == Refusal::None, "tier: the conversation is admitted");
+    check(run(kv, a.sequence, conversation, 0, 1024, 0), "tier: the conversation is read");
+    kv.release(a.sequence);
+    kv.verify();
+    const auto owner = std::make_shared<int>(0);
+    std::vector<std::pair<std::uint64_t, std::vector<std::pair<int, Digest>>>> segments;
+    const auto write_back = [&] {
+        for (;;) {
+            const auto batch = kv.take_writebacks(64);
+            if (batch.empty()) break;
+            std::vector<std::pair<int, Digest>> meta;
+            for (const auto& w : batch) {
+                kv.copied(w.page);
+                meta.emplace_back(w.group, w.key);
+            }
+            const auto id = static_cast<std::uint64_t>(segments.size() + 1);
+            kv.finish_writebacks(batch, id, owner);
+            segments.emplace_back(id, std::move(meta));
+            kv.verify();
+        }
+    };
+    write_back();
+    check(!segments.empty(), "tier: warm pages written back");
+    for (int k = 0; k < 10; ++k) {
+        const auto other = prompt(3000, 100 + k);
+        const auto o = kv.admit(other, {}, {}, 16);
+        check(o.refusal == Refusal::None, "tier: another conversation is admitted");
+        check(run(kv, o.sequence, other, o.cached_tokens, 1024, 0), "tier: another conversation is read");
+        kv.release(o.sequence);
+        kv.verify();
+    }
+    const auto b = kv.admit(conversation, {}, {}, 16);
+    check(b.refusal == Refusal::None && b.cached_tokens == 2944,
+          "tier: the conversation matched again, its whole prefix (" + std::to_string(b.cached_tokens) + " of 2944)");
+    const auto restores = kv.take_restores();
+    check(!restores.empty(), "tier: pages restored from RAM (" + std::to_string(restores.size()) + ")");
+    kv.verify();
+    kv.restored(restores);
+    kv.verify();
+    check(run(kv, b.sequence, conversation, b.cached_tokens, 1024, 4), "tier: read on from the restored prefix");
+    kv.release(b.sequence);
+    kv.verify();
+    // A restore asked for and its sequence gone before it was copied: never copied.
+    for (int k = 0; k < 10; ++k) {
+        const auto other = prompt(3000, 200 + k);
+        const auto o = kv.admit(other, {}, {}, 16);
+        if (o.refusal == Refusal::None) {
+            (void)run(kv, o.sequence, other, o.cached_tokens, 1024, 0);
+            kv.release(o.sequence);
+        }
+    }
+    const auto c = kv.admit(conversation, {}, {}, 16);
+    check(c.refusal == Refusal::None, "tier: the conversation is admitted again");
+    if (c.refusal == Refusal::None) kv.release(c.sequence);
+    check(kv.take_restores().empty(), "tier: a released sequence's restores are dropped");
+    kv.verify();
+    // Its segments gone: the conversation matches only what the card holds.
+    for (const auto& [id, meta] : segments) kv.forget_host(id, meta);
+    check(kv.stats().host_pages == 0, "tier: forgotten pages leave the index");
+    for (int k = 0; k < 10; ++k) {
+        const auto other = prompt(3000, 300 + k);
+        const auto o = kv.admit(other, {}, {}, 16);
+        if (o.refusal == Refusal::None) {
+            (void)run(kv, o.sequence, other, o.cached_tokens, 1024, 0);
+            kv.release(o.sequence);
+        }
+    }
+    const auto d = kv.admit(conversation, {}, {}, 16);
+    check(d.refusal == Refusal::None && kv.take_restores().empty(), "tier: nothing restored once the segments are gone");
+    if (d.refusal == Refusal::None) kv.release(d.sequence);
+    kv.verify();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -327,6 +414,7 @@ int main(int argc, char** argv) {
         scripted();
         conversations();
         capacity();
+        host_tier();
         random_rounds(rounds);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

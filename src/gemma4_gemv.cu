@@ -711,15 +711,19 @@ __device__ __forceinline__ float expert_row_sum_words(const std::uint32_t* __res
 // Pairs are blockIdx.x, the fastest: the blocks of every pair for the same
 // rows run together, so an expert two tokens share is read from DRAM once
 // and from L2 again.
+// `live` (may be null): tokens from first + live[0] on pad a captured step and
+// are skipped (their h left as it is: only their own rows read it).
 __global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bfloat16* __restrict__ x, int top_k,
                                                                    const std::int64_t* __restrict__ experts,
                                                                    const std::uint32_t* __restrict__ packed,
                                                                    const __nv_bfloat16* __restrict__ scales,
-                                                                   int I, int K, __nv_bfloat16* __restrict__ h) {
+                                                                   int I, int K, __nv_bfloat16* __restrict__ h,
+                                                                   const int* __restrict__ live, int first) {
     __shared__ __nv_bfloat16 rows[4];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int i = blockIdx.y * 2 + (warp >> 1);
     const int pair = blockIdx.x;
+    if (live && first + pair / top_k >= *live) return;   // (the whole block)
     if (i < I) {   // (the whole warp: the scales pass by shuffle)
         const long long row = experts[pair] * 2 * I + ((warp & 1) ? I + i : i);
         const int words = K / 8;
@@ -744,15 +748,21 @@ __global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bf
 constexpr int kDownRows = 4;
 constexpr int kDownMaxWords = 4;   // weight words a lane a row: an intermediate of at most 1024
 
+// `live` as for expert_gate_up_geglu_kernel: a padding token's output rows are zero.
 __global__ void __launch_bounds__(32 * kExpertMaxTopK) expert_down_slots_kernel(
     const __nv_bfloat16* __restrict__ h, int top_k, const std::int64_t* __restrict__ experts,
     const float* __restrict__ weights, const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
-    int H, int K, __nv_bfloat16* __restrict__ out) {
+    int H, int K, __nv_bfloat16* __restrict__ out, const int* __restrict__ live, int first) {
     __shared__ float part[kExpertMaxTopK][kDownRows];
     const int lane = threadIdx.x & 31, j = threadIdx.x >> 5;
     // (tokens fastest: an expert two tokens share is read from DRAM once)
     const int n0 = blockIdx.y * kDownRows, t = blockIdx.x;
     const int words = K / 8;
+    if (live && first + t >= *live) {   // (the whole block)
+        const int r = static_cast<int>(threadIdx.x);
+        if (r < kDownRows && n0 + r < H) out[static_cast<long long>(t) * H + n0 + r] = __float2bfloat16(0.f);
+        return;
+    }
     if (j < top_k) {   // (the whole warp: the scales pass by shuffle)
         const long long pair = static_cast<long long>(t) * top_k + j;
         const long long row0 = experts[pair] * H + n0;
@@ -1253,8 +1263,12 @@ static ExpertShape check_experts(const torch::Tensor& x, const torch::Tensor& ex
 
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
-                           const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
+                           const torch::Tensor& down_packed, const torch::Tensor& down_scales,
+                           const torch::Tensor& live, std::int64_t first) {
     const auto shape = check_experts(x, experts, weights, gate_up_packed, gate_up_scales, down_packed, down_scales);
+    require(!live.defined() || (live.scalar_type() == torch::kInt32 && live.numel() == 1 && live.device() == x.device()),
+            "live must be one int32 on x's card");
+    const int* live_ptr = live.defined() ? live.data_ptr<int>() : nullptr;
     const auto M = shape.M, H = shape.H, top_k = shape.top_k, I = shape.I;
     require(top_k >= 1 && top_k <= kExpertMaxTopK, "top_k out of range");
     require(I / 8 <= 32 * kDownMaxWords, "expert intermediate wider than the down kernel holds");
@@ -1273,12 +1287,12 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
     auto h = torch::empty({pairs, I}, x.options());
     expert_gate_up_geglu_kernel<<<dim3(static_cast<unsigned>(pairs), static_cast<unsigned>((I + 1) / 2)), 128, 0, stream>>>(
         bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), u32(gate_up_packed), bf(gate_up_scales),
-        static_cast<int>(I), static_cast<int>(H), bf_mut(h));
+        static_cast<int>(I), static_cast<int>(H), bf_mut(h), live_ptr, static_cast<int>(first));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     expert_down_slots_kernel<<<dim3(static_cast<unsigned>(M), static_cast<unsigned>((H + kDownRows - 1) / kDownRows)),
                                32 * kExpertMaxTopK, 0, stream>>>(
         bf(h), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), weights.data_ptr<float>(), u32(down_packed),
-        bf(down_scales), static_cast<int>(H), static_cast<int>(I), bf_mut(out));
+        bf(down_scales), static_cast<int>(H), static_cast<int>(I), bf_mut(out), live_ptr, static_cast<int>(first));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }

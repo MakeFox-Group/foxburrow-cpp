@@ -49,8 +49,10 @@
 // run out of pages; no sequence is preempted.
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -154,10 +156,59 @@ public:
     // page-sized run of positions, -1 where it was released behind the window.
     const std::vector<std::int32_t>& page_table(int sequence, int group) const;
 
+    // ---- The CPU tier (LLM_DESIGN §5.4) ----
+    // Warm pages that leave every holder are copied to RAM once (write-back:
+    // a page's content is final by then), and a prefix match takes a page
+    // from RAM where the card's cache let it go: a new page on the card, its
+    // bytes copied back before any step reads them. The RAM side (a segment
+    // of pages in the burrow's host memory domain, which may drop it any
+    // time) is the engine's; here only where each page is.
+    //
+    // A page in RAM: its segment and slot there, and the segment's
+    // keep-alive (weak: the host pool decides how long it lives).
+    struct HostPage {
+        std::uint64_t segment = 0;
+        std::int32_t slot = 0;
+        std::weak_ptr<void> owner;
+    };
+    // A page to copy to RAM.
+    struct WriteBack { std::int32_t page; int group; Digest key; };
+    // A page an admission took from RAM: the card page (its group and key),
+    // where its bytes are, the segment kept alive until they are copied, and
+    // the sequence (slot, epoch) it was taken for.
+    struct Restore {
+        std::int32_t page = -1;
+        int group = 0;
+        Digest key{};
+        HostPage from;
+        std::shared_ptr<void> pin;
+        int sequence = -1;
+        std::uint64_t epoch = 0;
+    };
+    // Turns the tier on (admission then matches pages in RAM too).
+    void enable_host_tier();
+    // Up to `most` warm evictable pages not yet in RAM, for one segment;
+    // each stays evictable, but a taker waits until copied() says its bytes
+    // are out.
+    std::vector<WriteBack> take_writebacks(std::size_t most);
+    // The page's bytes are out (no lock: a taker may be waiting on it).
+    void copied(std::int32_t page);
+    // The pages of a write-back are in RAM in `segment` (owner null: they
+    // were not kept), in order, slot i the i-th.
+    void finish_writebacks(std::span<const WriteBack> pages, std::uint64_t segment, const std::weak_ptr<void>& owner);
+    // The host pool dropped a segment: its pages are no longer in RAM.
+    void forget_host(std::uint64_t segment, std::span<const std::pair<int, Digest>> pages);
+    // The restores admissions asked for since the last call; the engine
+    // copies them to the card before any step reads them, then restored().
+    std::vector<Restore> take_restores();
+    // Their bytes are on the card: the pages are cached as any other.
+    void restored(std::span<const Restore> done);
+
     struct Stats {
         std::int64_t pages = 0, free = 0, evictable = 0, held = 0, outstanding = 0, reserve = 0;
         std::int64_t warm = 0;   // of the evictable, the warm tier
         int live = 0, slots = 0;
+        std::int64_t host_pages = 0;   // pages in RAM (the CPU tier)
     };
     Stats stats() const;
 
@@ -175,6 +226,7 @@ private:
         std::uint64_t used = 0;        // LRU stamp
         int charged_to = -1;           // sequence slot charged for it, -1 none
         std::uint64_t charged_epoch = 0;
+        bool queued = false;           // a write-back candidate (writeback_queue_)
     };
     struct Sequence {
         bool live = false;
@@ -204,6 +256,21 @@ private:
     std::int64_t outstanding_ = 0;     // sum over live sequences of max(0, limit - charged)
     std::int64_t overflow_ = 0;        // sum over live sequences of max(0, charged - limit)
     std::int64_t reserve_ = 0;         // shared chunk reserve, in pages
+
+    // The CPU tier: where each page in RAM is, per group by key; pages that
+    // went warm and evictable, to be written back (checked again when taken);
+    // pages whose bytes a write-back is copying out (a taker waits: set
+    // under the lock, cleared without it); restores waiting for the engine,
+    // each with the sequence whose admission asked.
+    bool host_tier_ = false;
+    std::array<std::unordered_map<Digest, HostPage, DigestHash>, kGroups> host_;
+    std::vector<std::int32_t> writeback_queue_;
+    std::unique_ptr<std::atomic<bool>[]> copying_;
+    std::vector<Restore> restores_;
+    // The segment of a page in RAM, kept alive (null: not in RAM, or its
+    // segment is going).
+    std::shared_ptr<void> host_pin(int group, const Digest& key) const;
+    void queue_writeback(std::int32_t page);
 
     std::int64_t sliding_limit(std::int64_t total_tokens) const;
     std::int64_t funded_room() const { return static_cast<std::int64_t>(free_.size() + evictable_.size()); }

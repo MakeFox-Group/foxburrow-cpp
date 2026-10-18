@@ -526,6 +526,7 @@ add_library(foxburrow_core STATIC
     src/gemma4_chat.cpp
     src/gemma4_model.cpp
     src/gemma4_kv.cpp
+    src/gemma4_kv_host.cpp
     src/gemma4_attention.cu
     src/gemma4_gemv.cu
     src/gemma4_fused.cu

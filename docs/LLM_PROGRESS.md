@@ -1332,6 +1332,25 @@ Block 4:
   conversations (free and cache-only, less what admitted ones may grow into
   and the chunks' reserve), pages in RAM, and the page layout.
 
+Block 5:
+- Audit (777a71c7) findings fixed: a page-table row whose copy throws is
+  marked in the mirror (a value no table holds) so the next replay sends
+  it again; stop() leaves Ready before the engine goes (and says the
+  server's threads stopping first is what keeps a status frame from the
+  reset); the layout's window is the model's; free_pages is said to be an
+  upper bound (admission also keeps the pages its prefix match pins).
+- **Where a decode step's time goes, measured** (nsys, one conversation at
+  2K, graph nodes traced): 5.94 ms between LM heads, the card busy 4.83 of
+  them (the tracing inflates both: unprofiled a step is 4.8 ms end to end).
+  And by reading the path: CUDA syncs the stream before a copy from
+  pageable memory, so the draw's small uploads (each top-k row's
+  temperature) held the top-k until the whole step had finished, its
+  kernels launched only then: a sampled reply 199.9 tok/s against a greedy
+  one's 203.3. Now the draw's uploads, the grammar masks and a step's
+  sampled-row list come from pinned memory: **a sampled reply 199.9 → 211.4
+  tok/s** (greedy 210.2), 4 at once 121-122 each; engine check, KV check and
+  smoke (40 of 40) pass.
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX

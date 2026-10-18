@@ -5,7 +5,9 @@ from the prefix cache; then all N are sent at once, C completion tokens each.
 The key comes from the INI's [llm] api_key and is never printed; the timings
 are the daemon's own llm[...] end: lines.
 
-    bench_parallel.py <base url> <ini> <repo dir> <prompt tokens> <streams> [completion]"""
+    bench_parallel.py <base url> <ini> <repo dir> <prompt tokens> <streams> [completion] [temperature]
+
+(temperature 0, greedy, by default; above it, sampled with top_k 64.)"""
 import configparser
 import glob
 import json
@@ -17,6 +19,7 @@ import urllib.request
 base, ini, repo = sys.argv[1], sys.argv[2], sys.argv[3]
 tokens, streams = int(sys.argv[4]), int(sys.argv[5])
 completion = int(sys.argv[6]) if len(sys.argv) > 6 else 500
+temperature = float(sys.argv[7]) if len(sys.argv) > 7 else 0.0
 cfg = configparser.ConfigParser(strict=False, interpolation=None)
 cfg.read(ini)
 key, model = cfg["llm"]["api_key"], cfg["llm"]["name"]
@@ -32,7 +35,7 @@ prompts = [f"Conversation {i}.\n\n" + corpus[i * chars:(i + 1) * chars] + questi
 
 def ask(content, max_tokens, out=None):
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}],
-                       "max_tokens": max_tokens, "temperature": 0}).encode()
+                       "max_tokens": max_tokens, "temperature": temperature, "top_k": 64}).encode()
     req = urllib.request.Request(base + "/api/v1/llm/chat/completions", data=body,
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
     with urllib.request.urlopen(req, timeout=1800) as r:

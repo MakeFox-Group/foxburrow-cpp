@@ -238,8 +238,8 @@ private:
     torch::Tensor g_live_;   // int32 [1]: the replayed step's real rows (the rest pad its bucket)
     torch::Tensor bit_shifts_;   // int32 0..31 on the card: unpacks grammar bitmasks
     std::int64_t table_pages_ = 0;
-    // The static inputs' pinned host side (the page tables' a mirror of the
-    // card's), copied without a wait; free again once the last replay's
+    // The static inputs' pinned host side (for the page tables, a mirror of
+    // the card's), copied without a wait; free again once the last replay's
     // copies are done (replay_inputs_copied_).
     torch::Tensor h_tokens_, h_positions64_, h_positions_, h_rows_, h_visible_, h_tables_;
     at::cuda::CUDAEvent replay_inputs_copied_{cudaEventDisableTiming};

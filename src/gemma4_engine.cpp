@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -1135,10 +1136,11 @@ void Engine::sample(const std::vector<Part>& parts, const torch::Tensor& logits)
     torch::Tensor allowed;   // bool [masked sequences, vocab]
     if (!masked.empty()) {
         const auto words = static_cast<std::int64_t>(masked.front()->mask.size());
-        auto host = torch::empty({static_cast<std::int64_t>(masked.size()), words}, torch::kInt32);
+        // (pinned: a copy from pageable memory would wait for the step; see draw_all)
+        auto host = torch::empty({static_cast<std::int64_t>(masked.size()), words},
+                                 torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
         for (std::size_t i = 0; i < masked.size(); ++i)
             std::copy(masked[i]->mask.begin(), masked[i]->mask.end(), host[static_cast<std::int64_t>(i)].data_ptr<std::int32_t>());
-        // (non-blocking from pageable memory: staged as it returns, see draw_all)
         allowed = host.to(w_.final_norm.device(), true).unsqueeze(2).bitwise_right_shift(bit_shifts_).bitwise_and(1)
                       .flatten(1).narrow(1, 0, kVocabSize).to(torch::kBool);
     }
@@ -1360,7 +1362,14 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
                 continue;
             std::copy_n(table.begin(), used, mirror);
             std::fill(mirror + used, mirror + table_pages_, -1);
-            g_tables_[g][s.slot].copy_(h_tables_.view({kGroups, table_rows, table_pages_})[g][s.slot], true);
+            try {
+                g_tables_[g][s.slot].copy_(h_tables_.view({kGroups, table_rows, table_pages_})[g][s.slot], true);
+            } catch (...) {
+                // (the mirror would say the card has the row: a value no
+                // table holds sends it again at the next replay)
+                std::fill(mirror, mirror + table_pages_, -2);
+                throw;
+            }
         }
     }
     g_tokens_.narrow(0, 0, B).copy_(h_tokens_.narrow(0, 0, B), true);
@@ -1372,10 +1381,12 @@ torch::Tensor Engine::replay(const std::vector<Part>& decodes) {
     g_live_.fill_(static_cast<std::int32_t>(n));   // (the rows past them pad the bucket: their experts skipped)
     graph->graph.replay();
     if (every_row) return graph->logits.narrow(0, 0, n);
-    // (every row's logits are made; the sampled ones gathered, in order)
-    return graph->logits.index_select(
-        0, torch::from_blob(sampled.data(), {static_cast<std::int64_t>(sampled.size())}, torch::kInt64)
-               .to(graph->logits.device(), true));
+    // (every row's logits are made; the sampled ones gathered, in order: the
+    // rows' list from pinned memory, so its copy does not wait for the step)
+    auto rows_wanted = torch::empty({static_cast<std::int64_t>(sampled.size())},
+                                    torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true));
+    std::copy(sampled.begin(), sampled.end(), rows_wanted.data_ptr<std::int64_t>());
+    return graph->logits.index_select(0, rows_wanted.to(graph->logits.device(), true));
 }
 
 void Engine::capture_graphs() {
@@ -1839,12 +1850,16 @@ std::vector<torch::Tensor> Engine::draw_all(std::vector<Pending>& rows, const to
     }
     if (greedy.empty() && sampled.empty() && whole.empty()) return host;
     const auto device = rows.front().row.device();
-    // Small host vectors to the card: a non-blocking copy from pageable memory
-    // is staged by the driver as it returns, so the vectors may go at once
-    // (CUDA allows a driver to wait for the stream there; a blocking copy
-    // always waits, for the whole step).
+    // Small host vectors to the card through pinned memory: a copy from
+    // pageable memory waits for the stream first (CUDA syncs it before the
+    // copy), which held the top-k draw until the whole step was done and
+    // launched its kernels only then (measured: a sampled reply 1.5% slower
+    // than a greedy one). A pinned source is held by the copy until it lands.
     auto upload = [&](auto& v, torch::ScalarType type) {
-        return torch::from_blob(v.data(), {static_cast<std::int64_t>(v.size())}, type).to(device, true);
+        auto pinned = torch::empty({static_cast<std::int64_t>(v.size())},
+                                   torch::TensorOptions().dtype(type).device(torch::kCPU).pinned_memory(true));
+        std::memcpy(pinned.data_ptr(), v.data(), v.size() * sizeof(v[0]));
+        return pinned.to(device, true);
     };
     // The chosen rows as one matrix, each grammar-masked row by its mask.
     auto gather = [&](const std::vector<std::int64_t>& which) {

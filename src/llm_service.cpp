@@ -44,9 +44,11 @@ nlohmann::json LlmService::status_json() {
         e["slots"] = kv.slots;
         e["free_slots"] = kv.slots - kv.live;
         e["waiting"] = engine.waiting();
-        // Pages a new conversation could take now: free or holding only
-        // cache, less what admitted conversations may still grow into and
-        // the prompt chunks' reserve (the card's admission is the authority).
+        // Pages a new conversation could take now, at most: free or holding
+        // only cache, less what admitted conversations may still grow into
+        // and the prompt chunks' reserve (an upper bound: admission also
+        // keeps the cache pages its prefix match pins; the card's admission
+        // is the authority).
         e["kv_pages"] = kv.pages;
         e["free_pages"] = std::max<std::int64_t>(0, kv.free + kv.evictable - kv.outstanding - kv.reserve);
         e["host_pages"] = kv.host_pages;
@@ -55,7 +57,7 @@ nlohmann::json LlmService::status_json() {
         e["layout"] = {{"global_page_tokens", gemma4::kGlobalPageTokens},
                        {"sliding_page_tokens", gemma4::kSlidingPageTokens},
                        {"sliding_groups", gemma4::kGroups - 1},
-                       {"window", 1024}};
+                       {"window", service->weights_->config.window}};
     }
     out.push_back(std::move(e));
     return out;
@@ -64,6 +66,10 @@ nlohmann::json LlmService::status_json() {
 void LlmService::stop() {
     if (!g_service) return;
     if (g_service->loader_.joinable()) g_service->loader_.join();
+    // (no longer Ready before the engine goes: status_json reads it only
+    // then; the server's threads are stopped before this, which is what
+    // keeps a status frame from racing the reset itself)
+    g_service->state_.store(State::Failed, std::memory_order_release);
     g_service->engine_.reset();
     g_service->weights_.reset();
     g_service->grammar_.reset();

@@ -83,9 +83,11 @@ class Card:
             end.synchronize()
             t1 = time.perf_counter()
             # (the spin as the card ran it, against the time Python took to queue the copies: a spin that
-            # ended first -- a card clocking past SPIN_HZ, a slow host -- let the launch rate back in)
+            # ended first -- a card clocking past SPIN_HZ, a slow host -- let the launch rate back in. The
+            # spin starts a launch's latency after t0, so a 5 ms margin keeps the boundary from flagging
+            # a run that never waited on Python)
             spin = spun.elapsed_time(start) / 1000.0
-            out[self.device] = (self.size * self.count, start.elapsed_time(end) / 1000.0, t0, t1, queued > spin)
+            out[self.device] = (self.size * self.count, start.elapsed_time(end) / 1000.0, t0, t1, queued > spin + 0.005)
         except threading.BrokenBarrierError:
             errors.setdefault(self.device, RuntimeError("not run: another card failed"))
         except Exception as e:

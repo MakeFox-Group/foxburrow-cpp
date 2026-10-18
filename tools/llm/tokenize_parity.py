@@ -100,7 +100,8 @@ def special_tokens():
         print("(no tokenizer.json to tell differences by design by: give --tokenizer, or an INI whose [llm] dir "
               "has one; such differences are counted as differences)")
         return None
-    added = json.load(open(path, encoding="utf-8")).get("added_tokens") or []
+    with open(path, encoding="utf-8") as f:
+        added = json.load(f).get("added_tokens") or []
     _specials = sorted({t["content"] for t in added if t.get("content")}, key=len, reverse=True)
     return _specials
 

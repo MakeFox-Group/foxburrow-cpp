@@ -24,9 +24,11 @@ fi
 mkdir -p "$out"
 model=$HOME/models/gemma4-26b-qat-heretic-w4g32
 # (set before the stop: an exit at any moment after, the stop itself
-# interrupted included, starts the daemon; starting one still running does
-# nothing, so the failed-stop exit is harmless)
-trap 'sudo -n systemctl start foxburrow' EXIT
+# interrupted included, starts the daemon -- if it was running, so one held
+# stopped on purpose stays so; starting one still running does nothing)
+if systemctl is-active -q foxburrow; then
+    trap 'sudo -n systemctl start foxburrow' EXIT
+fi
 if ! sudo -n systemctl stop foxburrow; then
     echo "could not stop foxburrow: no sweep beside the live daemon" >&2
     exit 1

@@ -1688,8 +1688,8 @@ load.** The bot's prompts end with its own system turns after the history
 (the reminder), so the next turn shares a prompt only up to where they
 begin; the windows kept warm were at the prompt's end and after the reply,
 which such a turn never resumes at, and under page pressure it fell back to
-an older point (8,553-token turns finding only the 2,560-token static
-prefix). Fixed (21973e99, then d0f4d5ae's tepid tier and parked replies,
+an older point (8,553-token turns finding only 2,560 cached: the 2,669
+tokens of the static blocks, page-aligned). Fixed (21973e99, then d0f4d5ae's tepid tier and parked replies,
 3ecb0af4/a3407af8/fa2cb477 tests): the window where the trailing system
 turns begin is warm; `gemma4_kv_check`'s bot_layout measures 0 → 5,952
 cached on the bot's shape, each check run against the old rule.
@@ -1702,7 +1702,7 @@ in 1168d969; rerun below):
 |---|---|---|---|---|---|
 | 1x (68 requests, 22 users) | 4 (60% / 29% / 11%) | 165 tok/s (198) | 0.36 / 2.49 s | 2.6 / 6.2 s | 0 |
 | 2x | 6 | 134 (191) | 0.34 / 3.32 s | 2.6 / 16.4 s | 0 |
-| 4x | 10 (4-6 for 39% of the time) | 87 (142) | 0.44 / 5.36 s | 2.1 / 7.7 s | 0 |
+| 4x | 10 (4-6 for 48% of the time) | 87 (142) | 0.44 / 5.36 s | 2.1 / 7.7 s | 0 |
 | 8x | 13 (8-13 for 44%) | 56 (132) | 0.48 / 4.45 s | 3.7 / 7.8 s | 0 |
 
 Cold reads ran at 4,000-6,600 tok/s (the daemon's own first-token times),
@@ -1717,23 +1717,35 @@ most 8, replies p50 102 tok/s, cached p50 0.41 s (p99 4.79), none refused.
 
 ## Waiting on the owner (2026-10-18)
 
-- **The bot side of §6B needs two schema changes** (§6.5): `queue.type`
-  gains `'EMBED'` (appended: `ALGORITHM=INSTANT, LOCK=NONE`, a short
-  `lock_wait_timeout`, retried), and `llm_providers.kind
-  enum('OPENAI','BURROW')`. On test and prod, on the owner's order only;
-  the bot's per-request burrow choice (`kind = 'BURROW'`: a burrow picked
-  from the `llm[]` status), EMBED queue and encoding cache wait on them
-  (the bot's master must run on prod's schema as it stands). A provider at
-  one burrow's fixed URL works today (the bot knows it for a foxburrow by
-  its `/api/v1/llm` path and sends `queue: false`, bot eb0333b8).
-- **§6B.2a's image markers change what every provider reads**: the
-  history's images become fixed text markers where they were sent, the
-  last four images one block after the history. It makes later turns reuse
-  their cached prefix, on every provider, cloud models included; §6B.2a
-  records no owner approval (§6B.2's static-first prompt had it and is
-  built, bot 0b237995).
-- **The quality gates (§8, §8A)** wait on the corpus builder, which shares
-  the bot's prompt building (so it follows the two items above). The
+- **§6.5's two schema changes are on the test DB** (owner, 2026-10-18:
+  "Yes, test DB now"; `queue.type` + `'EMBED'` INSTANT, `llm_providers.kind
+  enum('OPENAI','BURROW')`, both commented). **Prod needs its own order**:
+  the same two statements against `makefoxbot`, after `SET SESSION
+  lock_wait_timeout = 5` (retried rather than stalling prod):
+  `ALTER TABLE queue MODIFY COLUMN type enum('UNKNOWN','TXT2IMG','IMG2IMG',
+  'UPSCALE','BGREMOVE','TAG','VIDEO','TRAIN','EMBED') NOT NULL COMMENT
+  '...', ALGORITHM=INSTANT, LOCK=NONE` and `ALTER TABLE llm_providers ADD
+  COLUMN kind enum('OPENAI','BURROW') NOT NULL DEFAULT 'OPENAI' COMMENT
+  '...' AFTER enabled, LOCK=NONE` (the comments as on the test DB:
+  `information_schema.COLUMNS` there holds them). The bot's master runs on prod's schema as it stands: its
+  provider reads `kind` as text, so without the column every provider is
+  `OPENAI`, and nothing makes an EMBED row yet.
+- **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
+  a later date ... come back to it only after ALL other work is
+  complete."** Not built.
+- **The local model's input budget under the cap.** The bot gives a model
+  its `llm_models.context_length` as the history's budget in gpt-4o
+  tiktoken, and the card refuses a prompt whose tokens and max_tokens pass
+  its context (64K): with the cap at 32-64K the local model's row needs a
+  budget that leaves the reply's 2,500 and the system blocks room in
+  Gemma's tokens (the corpus measures the ratio; a figure is proposed with
+  it). A prod setting, on the owner's word.
+- **The quality gates (§8, §8A)** wait on the corpus builder. Built on the
+  bot's own prompt building against prod, it must not write: the bot's
+  path condenses (a write) unless told not to, and stamps last-used times.
+  Either a read-only database login for it (a prod change, the owner's
+  order) or a builder of SELECTs alone sharing only the bot's pure
+  message-building code. The
   quality-gated speedups wait on the gates: INT8 attention and W4A8 for
   prompt reads (a cold 30K read, 6.2 s of kernels on 2026-10-18: global
   attention 1.94 s at about 38 TFLOPS, the experts' grouped GEMMs 1.73 s
@@ -1747,5 +1759,10 @@ most 8, replies p50 102 tok/s, cached p50 0.41 s (p99 4.79), none refused.
 
 ## Open items
 
-- The request body is read whole up to the computed limit; the SAX
-  streaming parse of §4.2 replaces that with images.
+- The streaming body parse of §4.2 (2297853c, fixes db086e3e, f733806d,
+  406889bb) runs once the daemon is rebuilt after the load matrix: the
+  endpoint smoke test's body checks then.
+- The bot's EMBED path (§6B.3): queue rows, claims, results into the RAM
+  cache, image_embeds by reference or inline with the 409 resend. With one
+  LLM burrow that encodes its own images (maltose-gpuvm's 5070) the raw
+  JPEG path serves today.

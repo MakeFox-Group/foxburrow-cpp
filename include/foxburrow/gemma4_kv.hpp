@@ -55,9 +55,12 @@
 // again; an admission that pins a credited page revokes the credit (the
 // sequence's limit grows back, funded by that admission like its own
 // pages), so a shared window is counted in each holder's limit, as an
-// unshared one was before. (During the first prompt chunk after a cached
-// prefix, the window's pages the chunk passes are still held: past the
-// shortened limit they are the chunk reserve's, which is what it is for.)
+// unshared one was before, and a revoked credit is not given back when the
+// page again has one holder (capacity, never safety). (During the first
+// prompt chunk after a cached prefix, the window's pages the chunk passes
+// are still held: past the shortened limit they are the chunk reserve's,
+// which is what it is for; gemma4_kv_check's credited_chunks shows a step's
+// chunks fit it.)
 // Nothing admitted can later run out of pages; no sequence is preempted.
 
 #include <array>

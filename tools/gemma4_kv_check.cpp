@@ -248,9 +248,10 @@ void conversations() {
 // less the 80), not 122. Two on the same prefix: the second pins pages the
 // first holds, credited to it: their credits are revoked (the window shared,
 // each limit counts it: 122 and 122), and none comes back when the first
-// ends. And 16 such conversations fit a pool of 2,300 pages where 10 did:
-// the (k+1)-th is funded while 2300 - 84 (k + 1) >= 42 k + 180 + 42, k to 15,
-// where 122 k + 180 + 122 stopped it at 9 (180: the chunk reserve).
+// ends. And 16 such conversations (distinct prefixes) fit a pool of 2,300
+// pages where 10 did: the (k+1)-th is funded while 2300 - 84 (k + 1) >= 42 k
+// + 180 + 42, k to 15, where 122 k + 180 + 122 stopped it at 9 (180: the
+// chunk reserve).
 void window_credits() {
     KvLimits limits;
     limits.pages = 2300;
@@ -302,6 +303,60 @@ void window_credits() {
     for (int s : live) kv.release(s);
     kv.verify();
     check(kv.stats().held == 0, "credits: everything released");
+}
+
+// The first prompt chunk after a cached prefix whose whole window is
+// credited (5 x 64 pages): the window's pages the chunk passes stay held
+// until the next step, past the limit the credits shortened, so they are
+// the chunk reserve's. A chunk of C tokens takes 5 ceil(C/16) sliding pages
+// (plus its global ones, within the limit), the limit's sliding part is 5,
+// and the reserve is 5 (ceil(step/16) + 4): a step's chunks, C summing to
+// the step's tokens, fit it (with up to four chunks' part-filled pages; past
+// that prepare refuses one, which the scheduler then reads shorter, as for
+// any chunk). Here: a step of 512, two warm sequences each reading 256 (74
+// pages over each, 148 of 180), then one reading 512 alone (153).
+void credited_chunks() {
+    KvLimits limits;
+    limits.pages = 4000;
+    limits.slots = 8;
+    limits.step_tokens = 512;
+    KvManager kv(limits);
+    std::vector<std::vector<std::int32_t>> turns;
+    for (int c = 0; c < 3; ++c) {
+        auto first = prompt(2048, 900 + c);
+        const auto r = kv.admit(first, {}, {}, 16);
+        check(r.refusal == Refusal::None && run(kv, r.sequence, first, 0, 512, 0), "chunks: a 2,048-token prefix read");
+        kv.release(r.sequence);
+        kv.verify();
+        const auto more = prompt(c < 2 ? 300 : 600, 950 + c);
+        first.insert(first.end(), more.begin(), more.end());
+        turns.push_back(first);
+    }
+    std::vector<KvManager::Admission> warm;
+    for (int c = 0; c < 2; ++c) {
+        warm.push_back(kv.admit(turns[static_cast<std::size_t>(c)], {}, {}, 16));
+        check(warm.back().refusal == Refusal::None && warm.back().cached_tokens == 2048, "chunks: a warm admission");
+    }
+    kv.verify();
+    // (one step: both chunks before either's next prepare)
+    for (const auto& w : warm)
+        check(kv.prepare(w.sequence, 2048, 2048 + 256), "chunks: a 256-token first chunk funded beside the other");
+    kv.verify();
+    check(kv.stats().reserve >= 0, "chunks: within the reserve");
+    for (std::size_t c = 0; c < warm.size(); ++c) {
+        kv.commit(warm[c].sequence, std::span<const std::int32_t>(turns[c]).first(2048 + 256));
+        check(run(kv, warm[c].sequence, turns[c], 2048 + 256, 512, 16), "chunks: the rest runs");
+        kv.release(warm[c].sequence);
+        kv.verify();
+    }
+    const auto alone = kv.admit(turns[2], {}, {}, 16);
+    check(alone.refusal == Refusal::None && alone.cached_tokens == 2048, "chunks: a third warm admission");
+    check(kv.prepare(alone.sequence, 2048, 2048 + 512), "chunks: a whole step's first chunk funded");
+    kv.verify();
+    kv.commit(alone.sequence, std::span<const std::int32_t>(turns[2]).first(2048 + 512));
+    check(run(kv, alone.sequence, turns[2], 2048 + 512, 512, 16), "chunks: the rest runs");
+    kv.release(alone.sequence);
+    kv.verify();
 }
 
 // Refusals happen exactly when the pages are spoken for, and never later.
@@ -479,6 +534,7 @@ int main(int argc, char** argv) {
         scripted();
         conversations();
         window_credits();
+        credited_chunks();
         capacity();
         host_tier();
         random_rounds(rounds);

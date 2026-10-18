@@ -1093,8 +1093,10 @@ included), so no eviction can take them, and **reserves** its new blocks.
   back): a shared window is counted in each holder's limit, as before. A
   300-token conversation back for its turn: 42 blocks reserved beside the
   84 it pins, not 122; 16 such fit a 2,300-block pool where 10 did
-  (`gemma4_kv_check`), and the engine bench's 24 and 32 warm conversations,
-  refused before, run. (Moving a credit to another holder when its own let
+  (`gemma4_kv_check`), and the engine bench's 24 and 32 warm conversations
+  (distinct prefixes), refused before, run. A revoked credit is not given
+  back when the block again has one holder (capacity, not safety). (Moving a
+  credit to another holder when its own let
   go first, tried first, could leave one sequence a block short with the
   others at their limits: a decode waiting on the chunk reserve.)
 

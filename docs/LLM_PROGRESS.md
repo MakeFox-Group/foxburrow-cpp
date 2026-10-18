@@ -1571,9 +1571,12 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
   outstanding charge 42, not 122; a second on the same prefix revokes the
   first's (122 and 122); 16 warm conversations in a pool where 10 fit;
   random rounds with every invariant checked after each step (verify()
-  also checks a credit's one holder and each sequence's credit count). The
-  engine bench's 24 and 32 warm conversations run (1,363 and 1,570 tok/s
-  together). The first version moved a credit to another holder when its
+  also checks a credit's one holder and each sequence's credit count); a
+  step's first chunks after fully credited windows fit the chunk reserve
+  (`credited_chunks`: two of 256 tokens, 148 of 180 pages; one of 512, 153).
+  The engine bench's 24 and 32 warm conversations (distinct prefixes) run:
+  1,368 and 1,571 tok/s together on 714468bf (1,363 and 1,570 with the
+  first version). The first version moved a credit to another holder when its
   own let go first, else left it short (audit of 6e92d842): with every
   other holder at its limit one sequence was a page short, its decode
   waiting on the chunk reserve; replaced. The first prompt chunk after a

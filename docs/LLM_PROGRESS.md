@@ -1517,8 +1517,8 @@ Block 9:
   the bot's per-request burrow choice (`kind = 'BURROW'`: a burrow picked
   from the `llm[]` status), EMBED queue and encoding cache wait on them
   (the bot's master must run on prod's schema as it stands). A provider at
-  one burrow's fixed URL works today (the bot knows it for a foxburrow and
-  sends `queue: false`, bot eb0333b8).
+  one burrow's fixed URL works today (the bot knows it for a foxburrow by
+  its `/api/v1/llm` path and sends `queue: false`, bot eb0333b8).
 - **§6B.2a's image markers change what every provider reads**: the
   history's images become fixed text markers where they were sent, the
   last four images one block after the history. It makes later turns reuse
@@ -1530,8 +1530,11 @@ Block 9:
   quality-gated speedups wait on the gates: INT8 attention and W4A8 for
   prompt reads (a cold 30K read, 6.2 s of kernels on 2026-10-18: global
   attention 1.94 s at about 38 TFLOPS, the experts' grouped GEMMs 1.73 s
-  at 46-58, the dense GEMMs about 1.6 s at about 65, all in exact
-  bf16/fp32), and a smaller KV cache (bf16 kept, owner 2026-10-17: at
+  at 46-58, the dense projections' cuBLAS bf16 GEMMs (q/k/v, o, the dense
+  MLP, on dequantised weights) 1.62 s, near cuBLAS's 65 of the profile
+  of 2026-10-16, all in exact bf16/fp32; the other 0.9 s sliding attention
+  0.28, the slots' sums, gathers and dequantisation about 0.3, the norms,
+  RoPE and tails the rest), and a smaller KV cache (bf16 kept, owner 2026-10-17: at
   eight conversations at 1K, sliding attention's KV reads are about a
   sixth of the 12.85 ms unprofiled step).
 
@@ -1545,7 +1548,8 @@ Block 9:
   pages, charged once) and still reserves its whole sliding limit as new
   pages, so those card pages count twice, up to 5 x 64 a sequence, until
   the window slides past them (`drop`: a page its last holder lets go is
-  room again; one another sequence still holds stays theirs), so for a
+  room again; one another sequence still holds stays held, and charged to
+  whoever took it, until its last holder lets go), so for a
   reply shorter than the window its whole life. For
   24 warm conversations of 300 tokens (each needing about 85 new pages) the
   engine bench's non-waiting submit was refused at 22 live with the pool

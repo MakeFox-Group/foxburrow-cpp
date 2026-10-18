@@ -536,7 +536,9 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
     const auto flat = top_i.reshape(-1).to(torch::kCPU);
     const auto* chosen = flat.data_ptr<std::int64_t>();
     std::vector<std::vector<std::int64_t>> slots(static_cast<std::size_t>(c.experts));
-    for (std::int64_t i = 0; i < flat.numel(); ++i) slots[static_cast<std::size_t>(chosen[i])].push_back(i);
+    // (an id outside [0, E) is no expert's: its slot adds nothing, as in the kernels)
+    for (std::int64_t i = 0; i < flat.numel(); ++i)
+        if (chosen[i] >= 0 && chosen[i] < c.experts) slots[static_cast<std::size_t>(chosen[i])].push_back(i);
     const std::int64_t I = c.expert_intermediate;
     for (std::int64_t e = 0; e < c.experts; ++e) {
         const auto& s = slots[static_cast<std::size_t>(e)];

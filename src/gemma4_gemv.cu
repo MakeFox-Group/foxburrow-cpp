@@ -645,8 +645,9 @@ __device__ __forceinline__ float expert_row_sum(const std::uint32_t* __restrict_
     return warp_sum(acc);
 }
 
-// A pair whose expert id lies outside [0, E) is no expert's: zero, in every
-// expert path (its slot adds nothing).
+// A pair whose expert id lies outside [0, E) is no expert's: zero (its slot
+// adds nothing), as in every few-token path and the reference path of
+// routed_experts; the grouped prompt path takes ids in range only.
 __global__ void expert_gemv_kernel(const __nv_bfloat16* __restrict__ x, int x_div, const std::int64_t* __restrict__ experts,
                                    int E, const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
                                    int N, int K, __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ y_f32,
@@ -1018,17 +1019,23 @@ __host__ __device__ constexpr int et_smem_bytes(bool geglu) {
 // The down rows [row0, row0 + rows) of every token: the slots' parts in slot
 // order (read from L2: other blocks wrote them), or zero for padding. A slot
 // of no expert (an id outside [0, E): route_lists_kernel left its pair out,
-// its part never made) adds zero, as in expert_down_slots_kernel.
+// its part never made) adds zero, as in expert_down_slots_kernel; whether
+// each pair is an expert's is read once into shared memory (M * top_k <=
+// kRouteMaxPairs). Every thread of the block calls it.
 __device__ __forceinline__ void et_slot_sums(const float* __restrict__ parts, const std::int64_t* __restrict__ experts,
                                              int E, __nv_bfloat16* __restrict__ out, int M, int top_k, int H, int row0,
                                              int rows, const int* __restrict__ live, int first) {
+    __shared__ bool expert_of[kRouteMaxPairs];
+    for (int p = static_cast<int>(threadIdx.x); p < M * top_k; p += static_cast<int>(blockDim.x))
+        expert_of[p] = experts[p] >= 0 && experts[p] < E;
+    __syncthreads();
     for (int idx = static_cast<int>(threadIdx.x); idx < M * rows; idx += static_cast<int>(blockDim.x)) {
         const long long t = idx / rows, c = row0 + idx % rows;
         float s = 0.f;
         if (!live || first + t < *live)
             for (int j = 0; j < top_k; ++j) {
-                const long long pair = t * top_k + j, e = experts[pair];
-                s += e >= 0 && e < E ? __ldcg(&parts[pair * H + c]) : 0.f;
+                const long long pair = t * top_k + j;
+                s += expert_of[pair] ? __ldcg(&parts[pair * H + c]) : 0.f;
             }
         out[t * H + c] = __float2bfloat16(s);
     }
@@ -1799,8 +1806,10 @@ torch::Tensor int4_experts_tc(const torch::Tensor& x, const torch::Tensor& exper
             "live must be one int32 on x's card");
     const int* live_ptr = live.defined() ? live.data_ptr<int>() : nullptr;
     const auto M = shape.M, H = shape.H, top_k = shape.top_k, I = shape.I, E = gate_up_packed.size(0);
-    // (beside the dynamic part, down's static flag `last`: 16 bytes)
-    static_assert(et_smem_bytes(true) + 16 <= 48 * 1024 && et_smem_bytes(false) + 16 <= 48 * 1024,
+    // (beside the dynamic part, down's static flags: `last`, an int, and
+    // et_slot_sums's expert_of, kRouteMaxPairs bytes)
+    constexpr int kEtStatic = static_cast<int>(sizeof(int)) + kRouteMaxPairs;
+    static_assert(et_smem_bytes(true) <= 48 * 1024 && et_smem_bytes(false) + kEtStatic <= 48 * 1024,
                   "a block within the shared memory a launch has unasked");
     static_assert(16 * kEtDownTiles == 64, "down's row groups whole at widths multiples of 64");
     require(top_k >= 1 && top_k <= kExpertMaxTopK, "top_k out of range");

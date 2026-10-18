@@ -238,8 +238,9 @@ int main(int argc, char** argv) {
                       << (layout_ok ? "agree" : "DIFFER") << "\n";
             if (!layout_ok) return 1;
 
-            // A pair whose id is no expert's (-1, E) adds zero in every path:
-            // as the same pair given a real expert and a zero weight.
+            // A pair whose id is no expert's (-1, E, E + 1000) adds zero in
+            // every few-token path: as the same pair given a real expert and
+            // a zero weight.
             auto bad = i.narrow(0, 0, 3).clone();
             const auto E = gp.size(0);
             bad.index_put_({0, 3}, -1);

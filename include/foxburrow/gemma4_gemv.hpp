@@ -95,8 +95,9 @@ torch::Tensor from_expert_layout(const torch::Tensor& stack);
 // there, or undefined): the tokens from `first` + live on are a captured
 // step's padding, their work skipped and their rows zero. A pair whose id
 // lies outside [0, E) (a top-k never makes one) is no expert's: its slot
-// adds zero, here, in int4_experts_tc and in int4_experts_per_pair alike
-// (int4_experts_grouped takes ids in range only).
+// adds zero, here, in int4_experts_tc, in int4_experts_per_pair and in
+// routed_experts's reference path alike (int4_experts_grouped takes ids in
+// range only).
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales,

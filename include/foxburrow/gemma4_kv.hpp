@@ -45,8 +45,16 @@
 // its window until the next step releases them). A sequence is charged for
 // each page it allocates until that page is free or evictable again -- also
 // when it released the page while another sequence still holds it -- so a
-// shared page can never be counted as room twice. Nothing admitted can later
-// run out of pages; no sequence is preempted.
+// shared page can never be counted as room twice. A cached prefix's pages
+// are pinned, not allocated: its global pages are left out of the limit, and
+// each of its window's sliding pages that was room when pinned is credited
+// against the sliding limit (the window it fills is pages the sequence will
+// not take until it slides past them), so it is not counted twice, held and
+// reserved. The credit ends, the limit growing back, when the page is room
+// again; if the credited sequence lets go first while others hold it, the
+// credit moves to one of them below its limit (one that pinned it: its own
+// limit counted it), or else stays until the page is room. Nothing admitted
+// can later run out of pages; no sequence is preempted.
 
 #include <array>
 #include <atomic>
@@ -230,6 +238,10 @@ private:
         std::uint64_t used = 0;        // LRU stamp
         int charged_to = -1;           // sequence slot charged for it, -1 none
         std::uint64_t charged_epoch = 0;
+        // The sequence whose sliding limit counts it (a window page an
+        // admission pinned while it was room: see Admission), -1 none.
+        int credited_to = -1;
+        std::uint64_t credited_epoch = 0;
         bool queued = false;           // a write-back candidate (writeback_queue_)
     };
     struct Sequence {
@@ -285,8 +297,14 @@ private:
                              const std::vector<Digest>* hashes, bool cached, bool reserve);
     std::int32_t take_page(int sequence, int group, std::int64_t position);
     void hold(std::int32_t page);
-    // `warm`: the page is at a reuse point (it stays warm once marked).
-    void drop(std::int32_t page, bool warm);
+    // `sequence` lets go of the page. `warm`: the page is at a reuse point
+    // (it stays warm once marked).
+    void drop(std::int32_t page, bool warm, int sequence);
+    // A live sequence's limit by `delta`, its share of the totals with it.
+    void adjust_limit(Sequence& s, std::int64_t delta);
+    // The credited sequence let go of a page others still hold: the credit
+    // to one of them below its limit, else it stays until the page is room.
+    void move_credit(std::int32_t page, int from);
     // Makes warm the cached sliding pages of the window ending at `end` (a
     // multiple of the global page, within the sequence's full blocks),
     // wherever they are: held, or already passed and evictable.

@@ -241,6 +241,68 @@ void conversations() {
           + std::to_string(kv.stats().warm) + " pages, bound " + std::to_string(warm_bound));
 }
 
+// A cached prefix's sliding window, pinned at admission, counts against the
+// sequence's own sliding limit (credited) instead of beside it: a 300-token
+// conversation back for its turn (64 reserved for the reply) pins 4 global
+// and 80 sliding pages and is charged for 42 more (2 global; 120 sliding
+// less the 80), not 122. Two on the same prefix: the second pins pages the
+// first holds and is credited none; when the first ends, its credits move to
+// the second. And 16 such conversations fit a pool of 2,300 pages where 10
+// did: the (k+1)-th is funded while 2300 - 84 (k + 1) >= 42 k + 180 + 42, k
+// to 15, where 122 k + 180 + 122 stopped it at 9 (180: the chunk reserve).
+void window_credits() {
+    KvLimits limits;
+    limits.pages = 2300;
+    limits.slots = 32;
+    limits.step_tokens = 512;   // a chunk reserve of 180
+    KvManager kv(limits);
+    std::vector<std::vector<std::int32_t>> turns;
+    for (int c = 0; c < 16; ++c) {
+        turns.push_back(prompt(300, 500 + c));
+        const auto r = kv.admit(turns.back(), {}, {}, 64);
+        check(r.refusal == Refusal::None, "credits: a first turn read cold");
+        check(run(kv, r.sequence, turns.back(), 0, 512, 64), "credits: the first turn runs");
+        kv.release(r.sequence);
+        kv.verify();
+    }
+    // One alone: its outstanding charge is 42.
+    auto one = kv.admit(turns[0], {}, {}, 64);
+    check(one.refusal == Refusal::None && one.cached_tokens == 256, "credits: the second turn finds 256 tokens");
+    check(kv.stats().outstanding == 42, "credits: charged 42 pages ahead, not 122; got "
+          + std::to_string(kv.stats().outstanding));
+    kv.verify();
+    // A second on the same prefix: no credit (the first holds the window).
+    auto two = kv.admit(turns[0], {}, {}, 64);
+    check(two.refusal == Refusal::None, "credits: a second on the same prefix");
+    check(kv.stats().outstanding == 42 + 122, "credits: the second credited none; got "
+          + std::to_string(kv.stats().outstanding));
+    kv.verify();
+    check(run(kv, one.sequence, turns[0], 256, 512, 64), "credits: the first runs");
+    kv.release(one.sequence);
+    kv.verify();
+    check(kv.stats().outstanding == 42, "credits: the first's credits moved to the second; got "
+          + std::to_string(kv.stats().outstanding));
+    check(run(kv, two.sequence, turns[0], 256, 512, 64), "credits: the second runs");
+    kv.release(two.sequence);
+    kv.verify();
+    check(kv.stats().outstanding == 0, "credits: nothing outstanding once both end");
+    // Sixteen at once.
+    std::vector<int> live;
+    for (const auto& t : turns) {
+        const auto r = kv.admit(t, {}, {}, 64);
+        kv.verify();
+        if (r.refusal != Refusal::None) break;
+        live.push_back(r.sequence);
+    }
+    check(live.size() == turns.size(), "credits: 16 warm conversations admitted (10 without), got "
+          + std::to_string(live.size()));
+    for (std::size_t i = 0; i < live.size(); ++i)
+        check(run(kv, live[i], turns[i], 256, 512, 64), "credits: every admitted conversation completes");
+    for (int s : live) kv.release(s);
+    kv.verify();
+    check(kv.stats().held == 0, "credits: everything released");
+}
+
 // Refusals happen exactly when the pages are spoken for, and never later.
 void capacity() {
     KvLimits limits;
@@ -415,6 +477,7 @@ int main(int argc, char** argv) {
     try {
         scripted();
         conversations();
+        window_credits();
         capacity();
         host_tier();
         random_rounds(rounds);

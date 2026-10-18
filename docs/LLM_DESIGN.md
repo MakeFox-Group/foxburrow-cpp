@@ -1084,6 +1084,15 @@ included), so no eviction can take them, and **reserves** its new blocks.
   blocks to eviction before it runs.
 - Nothing admitted can later run out, and no sequence is ever preempted.
 - Prefix-cache hits reduce the cost only by blocks actually pinned.
+- **Built (2026-10-18; a fix, kept): a pinned window is not counted twice.**
+  A cached prefix's window pages that were room when pinned are credited
+  against the request's sliding residency (the window it fills is blocks it
+  will not take until it slides past them); the credit ends with the page's
+  return to room, or moves to another holder of it below its own limit when
+  the credited one lets go first. A 300-token conversation back for its
+  turn: 42 blocks reserved beside the 84 it pins, not 122; 16 such fit a
+  2,300-block pool where 10 did (`gemma4_kv_check`), and the engine bench's
+  24 and 32 warm conversations, refused before, run.
 
 **Refused at once with 503** otherwise; the body says which limit was hit
 (slots, blocks, context). This is the bot's cue to move down its model chain.

@@ -256,11 +256,47 @@ void KvManager::warm_window(const Sequence& s, std::int64_t end) {
     }
 }
 
-void KvManager::drop(std::int32_t page, bool warm) {
+void KvManager::adjust_limit(Sequence& s, std::int64_t delta) {
+    const auto before_out = std::max<std::int64_t>(0, s.limit - s.charged);
+    const auto before_over = std::max<std::int64_t>(0, s.charged - s.limit);
+    s.limit += delta;
+    outstanding_ += std::max<std::int64_t>(0, s.limit - s.charged) - before_out;
+    overflow_ += std::max<std::int64_t>(0, s.charged - s.limit) - before_over;
+}
+
+void KvManager::move_credit(std::int32_t page, int from) {
+    auto& p = pages_[static_cast<std::size_t>(page)];
+    // (every holder has the page at the same place of its table: the
+    // positions it holds)
+    const auto index = static_cast<std::size_t>(p.position / page_tokens(p.group));
+    for (std::size_t h = 0; h < sequences_.size(); ++h) {
+        auto& s = sequences_[h];
+        if (static_cast<int>(h) == from || !s.live || s.charged >= s.limit) continue;
+        const auto& table = s.pages[static_cast<std::size_t>(p.group)];
+        if (index >= table.size() || table[index] != page) continue;
+        // Its limit counted the page, now covered: one less; the one that
+        // let go needs a page in its place. (Below its limit before, so
+        // still within it: no overflow made.)
+        adjust_limit(s, -1);
+        adjust_limit(sequences_[static_cast<std::size_t>(from)], +1);
+        p.credited_to = static_cast<int>(h);
+        p.credited_epoch = s.epoch;
+        return;
+    }
+    // (none below its limit: every other holder is past it in a prompt
+    // chunk; the credit stays until the page is room, `from` short of one
+    // page until then, which the chunk reserve covers or prepare waits for)
+}
+
+void KvManager::drop(std::int32_t page, bool warm, int sequence) {
     auto& p = pages_[static_cast<std::size_t>(page)];
     if (p.refs <= 0) broken("dropping a page nobody holds");
     p.warm = p.warm || warm;
-    if (--p.refs > 0) return;
+    if (--p.refs > 0) {
+        if (p.credited_to == sequence && sequences_[static_cast<std::size_t>(sequence)].epoch == p.credited_epoch)
+            move_credit(page, sequence);
+        return;
+    }
     touch(page);
     if (p.cached) {
         evictable_.emplace(evict_key(p), page);
@@ -280,6 +316,12 @@ void KvManager::drop(std::int32_t page, bool warm) {
             overflow_ += std::max<std::int64_t>(0, s.charged - s.limit) - before_over;
         }
         p.charged_to = -1;
+    }
+    // And a credit on it: the limit it shortened grows back with the room.
+    if (p.credited_to >= 0) {
+        auto& s = sequences_[static_cast<std::size_t>(p.credited_to)];
+        if (s.live && s.epoch == p.credited_epoch) adjust_limit(s, +1);
+        p.credited_to = -1;
     }
 }
 
@@ -318,6 +360,7 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
     p.position = position;
     p.charged_to = sequence;
     p.charged_epoch = s.epoch;
+    p.credited_to = -1;   // (a credit ends when its page is room: none on a page taken)
     touch(page);
     const auto before_out = std::max<std::int64_t>(0, s.limit - s.charged);
     const auto before_over = std::max<std::int64_t>(0, s.charged - s.limit);
@@ -477,16 +520,24 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     // sliding group's window): the card's (pinned; how many of them count as
     // room today, cached with no holder), or -1 for one in RAM (a new page,
     // its bytes copied back: charged to the sequence like any it allocates).
-    struct Need { int group; std::int64_t index; std::size_t block; };
+    // A window page pinned while it is room is credited: it fills a slot of
+    // the sliding limit the sequence will not take a page for.
+    struct Need { int group; std::int64_t index; std::size_t block; bool credit; };
     std::vector<Need> needs;
     std::vector<std::int32_t> pinned;
-    std::int64_t pinned_evictable = 0, global_on_card = 0;
+    std::int64_t pinned_evictable = 0, global_on_card = 0, credits = 0;
     auto note = [&](int g, std::int64_t index, std::size_t k) {
-        needs.push_back({g, index, k});
+        needs.push_back({g, index, k, false});
         const auto& map = cache_[static_cast<std::size_t>(g)];
         if (const auto found = map.find(hashes[k]); found != map.end()) {
             pinned.push_back(found->second);
-            if (pages_[static_cast<std::size_t>(found->second)].refs == 0) ++pinned_evictable;
+            if (pages_[static_cast<std::size_t>(found->second)].refs == 0) {
+                ++pinned_evictable;
+                if (g > 0) {
+                    needs.back().credit = true;
+                    ++credits;
+                }
+            }
             if (g == 0) ++global_on_card;
         } else {
             pinned.push_back(-1);
@@ -499,7 +550,9 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     for (int g = 1; g < kGroups; ++g)
         for (std::int64_t i = first_window; i < L / kSlidingPageTokens; ++i) note(g, i, static_cast<std::size_t>(i));
 
-    const std::int64_t limit = ceil_div(reserved, kGlobalPageTokens) - global_on_card + sliding_limit(reserved);
+    // (the window holds at most 64 pages a group, the sliding limit 65: never
+    // negative)
+    const std::int64_t limit = ceil_div(reserved, kGlobalPageTokens) - global_on_card + sliding_limit(reserved) - credits;
     if (!reserve) return result;
     if (funded_room() - pinned_evictable < outstanding_ + (reserve_ - overflow_) + limit) {
         result.refusal = Refusal::Pages;
@@ -525,7 +578,12 @@ KvManager::Admission KvManager::admit_or_check(std::span<const std::int32_t> tok
     for (std::size_t i = 0; i < needs.size(); ++i) {
         if (pinned[i] < 0) continue;
         hold(pinned[i]);
-        pages_[static_cast<std::size_t>(pinned[i])].warm = true;
+        auto& p = pages_[static_cast<std::size_t>(pinned[i])];
+        p.warm = true;
+        if (needs[i].credit) {
+            p.credited_to = slot;
+            p.credited_epoch = s.epoch;
+        }
         s.pages[static_cast<std::size_t>(needs[i].group)][static_cast<std::size_t>(needs[i].index)] = pinned[i];
     }
     for (std::size_t i = 0; i < needs.size(); ++i) {
@@ -562,7 +620,7 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
         for (std::int64_t i = 0; i < std::min<std::int64_t>(dead, static_cast<std::int64_t>(table.size())); ++i) {
             auto& page = table[static_cast<std::size_t>(i)];
             if (page >= 0) {
-                drop(page, i >= first_warm && i < end_warm);
+                drop(page, i >= first_warm && i < end_warm, sequence);
                 page = -1;
             }
         }
@@ -636,7 +694,7 @@ void KvManager::release(int sequence) {
     for (int g = 0; g < kGroups; ++g) {
         auto& table = s.pages[static_cast<std::size_t>(g)];
         for (auto page : table)
-            if (page >= 0) drop(page, g == 0);
+            if (page >= 0) drop(page, g == 0, sequence);
         table.clear();
     }
     const auto committed = static_cast<std::int64_t>(s.hashes.size()) * kHashBlock;
@@ -707,6 +765,11 @@ void KvManager::verify() const {
             const auto& s = sequences_[static_cast<std::size_t>(page.charged_to)];
             if (page.refs == 0) broken("charge on a page that is room");
             if (s.live && s.epoch == page.charged_epoch) ++charged[static_cast<std::size_t>(page.charged_to)];
+        }
+        if (page.credited_to >= 0) {
+            if (page.refs == 0) broken("credit on a page that is room");
+            if (page.group <= 0) broken("credit on a page that is no sliding page");
+            if (page.charged_to >= 0) broken("credit on a page that is charged");
         }
         if (page.cached) {
             const auto found = cache_[static_cast<std::size_t>(page.group)].find(page.key);

@@ -1550,6 +1550,28 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
   near-tie, 64/64). Its pool now sized from a probe engine as the daemon
   sizes its own, and the card's cache emptied before each of its engines
   (the jump-forward engines had captured no graphs).
+- Audits (e7b8a647, 40162512) fixed: a pair whose expert id is outside
+  [0, E) adds zero in every few-token path and the reference path (it was
+  left out of the tensor-core lists while its never-made part was summed;
+  the pair kernels indexed the stacks with it); the engine check gives
+  three such ids; the layout check round-trips all four stacks and runs the
+  tensor cores too; the slot sum reads each pair's id once.
+- **Admission no longer over-reserves a cached prefix's window** (owner
+  order, §5.3): a sequence admitted on a cached prefix pinned the window's
+  sliding pages and still reserved its whole sliding limit as new pages,
+  so they counted twice (up to 5 x 64 a sequence) until the window slid
+  past them, for a reply shorter than the window its whole life (24 warm
+  300-token conversations were refused at 22 live, the pool 2,200 pages
+  from full). Now each window page pinned while room is credited against
+  the sequence's sliding limit (`Page::credited_to`); the credit ends when
+  the page is room again, the limit growing back, or moves to another
+  holder below its limit when the credited one lets go first (else it
+  waits with it until the page is room). `gemma4_kv_check`: a warm
+  conversation's outstanding charge 42, not 122; a second on the same
+  prefix credited none, the first's credits moving to it when the first
+  ends; 16 warm conversations in a pool where 10 fit; 200,000 random
+  rounds with every invariant checked after each step. The engine bench's
+  24 and 32 warm conversations run (1,363 and 1,570 tok/s together).
 
 ## Waiting on the owner (2026-10-18)
 
@@ -1585,19 +1607,12 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
 
 - The request body is read whole up to the computed limit; the SAX
   streaming parse of §4.2 replaces that with images.
-- **Admission over-reserves a cached prefix's sliding window** (found
-  2026-10-18): a sequence admitted on a cached prefix pins the window's
-  sliding pages that are on the card (held; those restored from RAM are new
-  pages, charged once) and still reserves its whole sliding limit as new
-  pages, so those card pages count twice, up to 5 x 64 a sequence, until
-  the window slides past them (`drop`: a page its last holder lets go is
-  room again; one another sequence still holds stays held, and charged to
-  whoever took it, until its last holder lets go), so for a
-  reply shorter than the window its whole life. For
-  24 warm conversations of 300 tokens (each needing about 85 new pages) the
-  engine bench's non-waiting submit was refused at 22 live with the pool
-  2,200 pages from full by occupancy (169 promised a sequence). Bounded and
-  safe (it refuses or waits, never overruns), it costs capacity: fixing it
-  means crediting, at admission (`admit_or_check`), the card's held window
-  pages against the new sequence's sliding limit (§5.3, owner: quality
-  before capacity for now).
+- **In the engine, the tensor-core experts at 24 and 32 conversations**
+  (2026-10-18): 1,363 and 1,570 tok/s together (17.6 and 20.4 ms a step,
+  three runs each within 0.3%), twice the pair kernels' 670 and 686 in the
+  same build, but 5% and 2% below Block 9's CUDA-core by-expert kernels on
+  rows (1,432, 1,605), which alone were 25-35% slower than these. A
+  32-conversation step (nsys): the experts 379 µs a layer (gate/up 244,
+  down 135). Suspected: beside the dense MLP's tensor-core GEMVs on the
+  other stream, tensor-core experts contend where CUDA-core ones did not;
+  to try, the experts on the main stream at these sizes.

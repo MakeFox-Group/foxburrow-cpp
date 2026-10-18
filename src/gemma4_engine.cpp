@@ -395,6 +395,7 @@ Engine::Submitted Engine::readmit(Sequence& s, const std::vector<Digest>& hashes
     s.computed = admission.cached_tokens;
     s.read_to = n;
     s.resumed = true;
+    s.deferred_steps = 0;   // (a new life: skips counted toward its bound from none)
     s.reserved_to = n + std::min(left, config_.reply_reserve);
     // (its order stays: resumed, it is no newer than it was)
     return result;
@@ -537,8 +538,11 @@ void Engine::reserve_decodes() {
             // Only itself to park while ones that would park before it read
             // themselves back: it skips this step's decode instead (they are
             // read in a few steps, then parkable), unless others were parked
-            // for it already this pass (their room is its) or it has waited
-            // kMaxDeferredSteps (a read that cannot go on must not hold it).
+            // for it already this pass (it parks too: skipping would not keep
+            // their room for it, which goes to the queue's front, them, in
+            // this same pass) or it has waited kMaxDeferredSteps in a row (a
+            // read that cannot go on must not hold it). The count resets when
+            // it grows or resumes.
             if (victim == s && rereading_first && !parked_for_it && s->deferred_steps < kMaxDeferredSteps) {
                 deferred = true;
                 ++s->deferred_steps;

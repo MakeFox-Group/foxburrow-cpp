@@ -1045,9 +1045,12 @@ sessions that only need an 8k context ... run them all in parallel". So:
   reading themselves back that would park before it (the one that came to
   wait first, the bot's last, then the newer: the order victims are taken
   in, so "the newest parked first" holds within each kind); it is not
-  taken when others were parked for it already that pass (their room is
-  its), nor after 64 steps skipped in a row (a read that cannot go on must
-  not hold it: it parks itself, as before).
+  taken when others were parked for it already that pass (it parks too:
+  skipping would not keep their room for it, which goes to the queue's
+  front, them, in the same pass), nor after 64 steps skipped in a row (a
+  read that cannot go on must not hold it: it parks itself, as before); the
+  count resets when it grows or resumes (fac743a0's audit: a resumed reply
+  carried its old count).
 - **Engine check, parking**: two greedy replies to the last case's prompt
   (reserve 64 tokens a time), with room and in a pool where both start but
   cannot grow: the newer parks 66 tokens in (one park; none with room) and

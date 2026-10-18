@@ -25,7 +25,9 @@ vllm_pid=""
 
 # vLLM gone, its whole session (setsid made its pid the group's): TERM, a
 # minute, then KILL; true only once no process of the group is left.
+vllm_stuck=0
 stop_vllm() {
+    [ "$vllm_stuck" = 0 ] || return 1
     [ -n "$vllm_pid" ] || return 0
     kill -TERM -- "-$vllm_pid" 2>/dev/null
     for _ in $(seq 1 60); do pgrep -g "$vllm_pid" > /dev/null || break; sleep 1; done
@@ -35,12 +37,16 @@ stop_vllm() {
     fi
     if pgrep -g "$vllm_pid" > /dev/null; then
         echo "vLLM's processes (group $vllm_pid) did not end: foxburrow is not started beside them" >&2
+        vllm_stuck=1
         return 1
     fi
     vllm_pid=""
 }
 finish() {
-    stop_vllm || return
+    if ! stop_vllm; then
+        echo "foxburrow LEFT STOPPED: vLLM's processes (group $vllm_pid) still hold the card" >&2
+        return
+    fi
     if ! systemctl is-active -q foxburrow; then
         sudo -n systemctl start foxburrow
         echo "foxburrow started again (rc $?): $(systemctl is-active foxburrow)"
@@ -66,7 +72,7 @@ drive() {   # <name> <extra driver args...>
 
 echo "== build"
 if pgrep -x ninja-build > /dev/null; then
-    echo "another build is running in this tree: not building beside it" >&2
+    echo "a ninja-build is running on this machine: not building beside it" >&2
     exit 1
 fi
 ninja-build -C build foxburrowd gemma4_engine_bench gemma4_kv_check > "$out/build.txt" 2>&1 || { echo "build failed"; exit 1; }
@@ -98,7 +104,9 @@ for speed in 1 4; do
 done
 timeout 3600 python3 tools/llm/quality_gate.py --ini "$ini" --bodies "$out/bodies-cap32768.jsonl" --limit 40 \
     --ref "$base" --record "$out/gate-foxburrow.jsonl" > "$out/gate-record-foxburrow.txt" 2>&1
-echo "gate record foxburrow rc=$?"
+gate_foxburrow=$?
+echo "gate record foxburrow rc=$gate_foxburrow"
+gate_vllm=1   # (only a recording made in this run is compared)
 
 echo "== vLLM"
 vkey_file=$HOME/vllm/conf/api_key
@@ -119,14 +127,20 @@ else
     timeout 3600 python3 tools/llm/quality_gate.py --ini "$ini" --bodies "$out/bodies-cap32768.jsonl" --limit 40 \
         --ref http://127.0.0.1:8000 --ref-api openai --ref-key-file "$vkey_file" --record "$out/gate-vllm.jsonl" \
         > "$out/gate-record-vllm.txt" 2>&1
-    echo "gate record vllm rc=$?"
+    gate_vllm=$?
+    echo "gate record vllm rc=$gate_vllm"
 fi
 stop_vllm || exit 1
 sudo -n systemctl start foxburrow
 wait_ready "$base/api/v1/llm/models" "$key" 120 || { echo "the daemon did not come back after vLLM"; exit 1; }
-# (vLLM the reference, as the parity tests have it; recordings, so no card is needed)
-python3 tools/llm/quality_gate.py --ini "$ini" --bodies "$out/bodies-cap32768.jsonl" --limit 40 \
-    --ref "file:$out/gate-vllm.jsonl" --cand "file:$out/gate-foxburrow.jsonl" --out "$out/gate.jsonl" \
-    > "$out/gate.txt" 2>&1
-echo "gate rc=$?: $(tail -4 "$out/gate.txt" | tr '\n' ' ')"
+# (vLLM the reference, as the parity tests have it; recordings, so no card is needed; only both
+# recordings of this run, each made whole: a file left from an earlier run is never compared)
+if [ "$gate_foxburrow" = 0 ] && [ "$gate_vllm" = 0 ]; then
+    python3 tools/llm/quality_gate.py --ini "$ini" --bodies "$out/bodies-cap32768.jsonl" --limit 40 \
+        --ref "file:$out/gate-vllm.jsonl" --cand "file:$out/gate-foxburrow.jsonl" --out "$out/gate.jsonl" \
+        > "$out/gate.txt" 2>&1
+    echo "gate rc=$?: $(tail -4 "$out/gate.txt" | tr '\n' ' ')"
+else
+    echo "gate not compared: a recording failed (foxburrow rc $gate_foxburrow, vLLM rc $gate_vllm)"
+fi
 echo "== done"

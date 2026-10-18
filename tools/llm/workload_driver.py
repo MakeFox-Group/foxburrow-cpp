@@ -427,7 +427,7 @@ def send(c, r, kind, max_tokens=MAX_TOKENS, scheduled=None):
             **thinking(r["reasoning"] if r else 1),
             "max_tokens": max_tokens, "user": str(c.uid), "stream": True, "stream_options": {"include_usage": True},
             **({"queue": args.queue} if FOXBURROW else {})}
-    if bodies_out:
+    if bodies_out and kind != "prewarm":   # (a prewarm read asks for one token: no request to gate)
         with results_lock:
             bodies_out.write(json.dumps(body) + "\n")
             bodies_out.flush()

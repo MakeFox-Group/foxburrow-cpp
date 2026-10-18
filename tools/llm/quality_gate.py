@@ -12,7 +12,10 @@ themselves are compared; then:
   at every position both still share (through the first that differs,
   whose context is still the same), over the union of the two top-20 lists:
   a token one side does not list gets that side's 20th log-probability
-  (the most it can have), and each side is renormalised over the union;
+  (the most it can have), and each side is renormalised over the union
+  (tokens are compared by their text: byte tokens, all printed as U+FFFD,
+  are one entry, their probabilities added -- so two different byte
+  tokens count as agreeing);
 - tool calls: every call's arguments parse as JSON, name a declared tool
   and carry its required parameters; response_format json answers parse.
 The option ships only if the candidate is indistinguishable (the owner's
@@ -102,12 +105,24 @@ def gated(body):
 
 
 def positions(resp):
-    choice = resp["choices"][0]
-    return ((choice.get("logprobs") or {}).get("content") or []), choice
+    """The answer's tokens with their log-probabilities, and its choice; None when it has none to compare
+    (no choices, or an answer whose tokens came without log-probabilities)."""
+    choices = resp.get("choices") or []
+    if not choices:
+        return None
+    choice = choices[0]
+    lps = (choice.get("logprobs") or {}).get("content") or []
+    message = choice.get("message") or {}
+    if not lps and (message.get("content") or message.get("tool_calls")):
+        return None
+    return lps, choice
 
 
 def distribution(entry, union, floor):
-    lp = {t["token"]: t["logprob"] for t in entry.get("top_logprobs") or []}
+    # (tokens whose text is the same -- byte tokens all print as U+FFFD -- add up)
+    lp = {}
+    for t in entry.get("top_logprobs") or []:
+        lp[t["token"]] = math.log(math.exp(lp[t["token"]]) + math.exp(t["logprob"])) if t["token"] in lp else t["logprob"]
     raw = [math.exp(lp.get(tok, floor)) for tok in union]
     s = sum(raw)
     return [x / s for x in raw]
@@ -187,12 +202,18 @@ for i, body in enumerate(bodies):
         got[which] = resp
     if not got["ref"] or not got["cand"]:
         continue
-    (rp, rc), (cp, cc) = positions(got["ref"]), positions(got["cand"])
+    sides = {which: positions(got[which]) for which in ("ref", "cand")}
+    if not sides["ref"] or not sides["cand"]:
+        failures.append((i, "both", "an answer without choices, or tokens without log-probabilities"))
+        continue
+    (rp, rc), (cp, cc) = sides["ref"], sides["cand"]
     agree = 0
     while agree < min(len(rp), len(cp)) and rp[agree]["token"] == cp[agree]["token"]:
         agree += 1
     agreements.append(agree)
-    if agree >= min(args.max_tokens, len(rp), len(cp)) and len(rp) == len(cp):
+    # Identical: every token of the shorter answer agrees, and the longer has at most one more (a
+    # server may list the end token it stopped on, another not).
+    if agree == min(len(rp), len(cp)) and abs(len(rp) - len(cp)) <= 1:
         identical += 1
     shared = min(agree + 1, len(rp), len(cp))   # (through the first difference: its context is the same)
     position_kls = [kl(rp[k], cp[k]) for k in range(shared)]
@@ -218,8 +239,11 @@ print(f"{n} of {len(bodies)} requests compared; failures {len(failures)}" + "".j
 if n:
     print(f"greedy agreement: {identical} of {n} identical over their first {args.max_tokens} tokens; "
           f"leading tokens agreeing p50 {pct(agreements, 50)}, p10 {pct(agreements, 10)}")
-    print(f"KL(reference || candidate) over {len(kls)} positions: mean {sum(kls) / len(kls):.3e}, "
-          f"p99 {pct(kls, 99):.3e}, max {max(kls):.3e}")
+    if kls:
+        print(f"KL(reference || candidate) over {len(kls)} positions: mean {sum(kls) / len(kls):.3e}, "
+              f"p99 {pct(kls, 99):.3e}, max {max(kls):.3e}")
+    else:
+        print("KL: no positions to compare")
 for which in ("ref", "cand"):
     print(f"{which}: tool calls {calls[which][1]} valid of {calls[which][0]}; JSON answers {jsons[which][1]} valid of "
           f"{jsons[which][0]}")

@@ -83,6 +83,9 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
 // read once a step, not once a pair. Four launches (the lists, gate/up with
 // GeGLU, down, the slots' sum); at most kExpertsByExpertTokens tokens of 8
 // slots, 256 experts. Bit for bit int4_experts's (gemma4_engine_check).
+// `experts` must lie in [0, E), as a top-k makes them: a pair with an id
+// outside is no expert's, and its slot's part (so its token's row) is
+// undefined (the pair kernels would read past the stacks).
 // Taken from kExpertsByExpertFrom tokens on (gemma4_gemv_bench, "experts
 // routed", a layer's experts routed at random: 16 tokens 494 → 455 µs, 24
 // 765 → 598, 32 1,004 → 717; below 16 the pair kernels are faster, 8 tokens

@@ -863,7 +863,9 @@ __global__ void __launch_bounds__(kMajorMaxExperts) route_lists_kernel(const std
     __shared__ short pair_expert[kMajorMaxPairs];
     __shared__ int start_of[kMajorMaxExperts], slot_of[kMajorMaxExperts];
     const int e = static_cast<int>(threadIdx.x);
-    const int routed = live ? max(0, min(P, (*live - first) * top_k)) : P;
+    const int tokens = P / top_k;
+    const long long live_tokens = live ? static_cast<long long>(*live) - first : tokens;
+    const int routed = static_cast<int>(max(0LL, min(static_cast<long long>(tokens), live_tokens))) * top_k;
     for (int p = e; p < routed; p += blockDim.x) pair_expert[p] = static_cast<short>(experts[p]);
     __syncthreads();
     int c = 0;
@@ -1034,12 +1036,13 @@ __global__ void __launch_bounds__(32 * kMajorWarps) expert_major_down_kernel(
         }
         __syncthreads();
         // A warp's rows two at a time (four at once took 128 registers and
-        // ran at half the speed); a lone last row computed twice, written once.
+        // ran at half the speed): r0 is even and H a multiple of 64, so r0 + 1
+        // is a row too.
 #pragma unroll
         for (int j = 0; j < kMajorDownPerWarp / 2; ++j) {
             const int r0 = static_cast<int>(blockIdx.y) * kMajorDownRows + 2 * (warp + kMajorWarps * j);
             if (r0 >= H) break;   // (the whole warp)
-            const int r1 = min(r0 + 1, H - 1);
+            const int r1 = r0 + 1;
             const long long row0 = static_cast<long long>(e) * H + r0, row1 = static_cast<long long>(e) * H + r1;
             const std::uint32_t* const wrows[2] = {packed + row0 * words, packed + row1 * words};
             const std::uint32_t* const srows[2] = {reinterpret_cast<const std::uint32_t*>(scales + row0 * (K / 32)),
@@ -1052,7 +1055,7 @@ __global__ void __launch_bounds__(32 * kMajorWarps) expert_major_down_kernel(
                     const long long pair = pairs[start + g + t];
                     const float wt = weights[pair];
                     parts[pair * H + r0] = __fmul_rn(y[0][t], wt);
-                    if (r1 != r0) parts[pair * H + r1] = __fmul_rn(y[1][t], wt);
+                    parts[pair * H + r1] = __fmul_rn(y[1][t], wt);
                 }
         }
     }

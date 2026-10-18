@@ -220,8 +220,9 @@ int main(int argc, char** argv) {
 
         // The few-token experts by expert against the pair kernels (a slice
         // of 16 tokens at a time, as routed_experts ran them), bit for bit:
-        // 1, 16, 24, 32 and 64 tokens routed at random, and 32 whose last 9
-        // pad a captured step (live 23: their rows zero).
+        // 1, 16, 24, 32 and 64 tokens routed at random, and 32 of which a
+        // captured step's padding begins at live 0 (every row), 16 (a slice's
+        // edge), 23, or past them all (37: none).
         const auto by_pair = [&](const torch::Tensor& ur, const torch::Tensor& ir, const torch::Tensor& wr,
                                  const torch::Tensor& live) {
             std::vector<torch::Tensor> parts;
@@ -240,13 +241,14 @@ int main(int argc, char** argv) {
                 && torch::equal(int4_experts_by_expert(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales),
                                 by_pair(ur, ir, wr, torch::Tensor()));
         }
-        {
+        for (const int live_from : {0, 16, 23, 37}) {
             const auto ur = u.narrow(0, 0, 32).contiguous();
             const auto ir = i.narrow(0, 0, 32).contiguous(), wr = w.narrow(0, 0, 32).contiguous();
-            const auto live = torch::full({1}, 23, torch::TensorOptions().dtype(torch::kInt32).device(device));
+            const auto live = torch::full({1}, live_from, torch::TensorOptions().dtype(torch::kInt32).device(device));
             const auto got = int4_experts_by_expert(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales, live, 0);
+            const auto padding = 32 - std::min(32, live_from);
             by_expert_ok = by_expert_ok && torch::equal(got, by_pair(ur, ir, wr, live))
-                        && got.narrow(0, 23, 9).abs().max().item<float>() == 0.f;
+                        && (padding == 0 || got.narrow(0, 32 - padding, padding).abs().max().item<float>() == 0.f);
         }
         std::cout << "experts by expert vs per pair: " << (by_expert_ok ? "identical" : "DIFFER") << "\n";
         if (!by_expert_ok) return 1;

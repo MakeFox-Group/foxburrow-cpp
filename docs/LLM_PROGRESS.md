@@ -1488,7 +1488,33 @@ Block 9:
   300-token conversations were refused pages in its non-waiting submit; the
   daemon waits them in).
 
+- Audit (19026687) findings fixed: the bench checks by expert against the
+  pair kernels (sliced as routed_experts ran them) at every size it times;
+  the engine check's padding starts at live 0, 16, 23 and past every token;
+  the live clamp computes in 64 bits before it multiplies; the header says
+  expert ids must lie in [0, E); the dispatch reads the stacks' own expert
+  count and top_k; the down kernel's never-taken lone-row clamp is gone (H
+  is a multiple of 64).
+- **Where eight conversations go** (nsys, 8 at 1K, traced 14.3 ms a step,
+  12.85 unprofiled): the experts 7.6 ms (52 distinct experts a layer, 4.7
+  GB a step), sliding attention 2.1 (bf16 KV: 8 conversations' windows are
+  1.6 GB a step at 1K, about 800 GB/s), the dense GEMVs 2.2, the head 0.6.
+  vLLM's 745 tok/s together (10.7 ms a step) reads the same experts; its
+  KV is fp8, half the bytes. What would close it: MMA tiles for the
+  experts at 4-16 tokens (they run at 625-710 GB/s), or a smaller KV
+  (quality-gated, §8; the owner keeps bf16 for now).
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX
   streaming parse of §4.2 replaces that with images.
+- **Admission over-reserves a cached prefix's sliding window** (found
+  2026-10-18): a sequence admitted on a cached prefix pins the window's
+  sliding pages (held) and still reserves its whole sliding limit as new
+  pages, so those pages count twice until the window slides past them. For
+  24 warm conversations of 300 tokens (each needing about 85 new pages) the
+  engine bench's non-waiting submit was refused at 22 live with the pool
+  2,200 pages from full by occupancy (169 promised a sequence). Bounded and
+  safe (it refuses or waits, never overruns), it costs capacity: fixing it
+  means crediting a pinned page as room when its sequence lets it go
+  (§5.3, owner: quality before capacity for now).

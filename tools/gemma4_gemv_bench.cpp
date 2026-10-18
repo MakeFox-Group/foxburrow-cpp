@@ -176,30 +176,32 @@ void experts_routed(const char* name, std::int64_t M, std::int64_t E, std::int64
     distinct /= kLaunches;
     const auto weights = torch::full({M, top_k}, 1.0f / static_cast<float>(top_k),
                                      torch::TensorOptions().device(dev).dtype(torch::kFloat32));
-    // (in slices of kGemvMaxTokens, as routed_experts runs them)
-    const double few = time_graph([&](int i) {
-        const auto& p = picks[static_cast<std::size_t>(i)];
+    // (in slices of kGemvMaxTokens, as routed_experts ran them before the
+    // experts went by expert)
+    const auto by_pair = [&](const torch::Tensor& p) {
+        std::vector<torch::Tensor> parts;
         for (std::int64_t r = 0; r < M; r += kGemvMaxTokens) {
             const auto n = std::min(kGemvMaxTokens, M - r);
-            (void)int4_experts(x.narrow(0, r, n), p.narrow(0, r, n).contiguous(), weights.narrow(0, r, n).contiguous(),
-                               gu_p, gu_s, dn_p, dn_s);
+            parts.push_back(int4_experts(x.narrow(0, r, n), p.narrow(0, r, n).contiguous(),
+                                         weights.narrow(0, r, n).contiguous(), gu_p, gu_s, dn_p, dn_s));
         }
-    });
+        return parts.size() == 1 ? parts[0] : torch::cat(parts, 0);
+    };
+    const double few = time_graph([&](int i) { (void)by_pair(picks[static_cast<std::size_t>(i)]); });
     const double grouped = time_graph(
         [&](int i) { (void)int4_experts_grouped(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
     const double by_expert = time_graph(
         [&](int i) { (void)int4_experts_by_expert(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
-    // (by expert against the few-token kernels, bit for bit, on every routing)
+    // (by expert against the pair kernels, bit for bit, on every routing)
     bool same = true;
-    for (int i = 0; i < kLaunches && M <= kGemvMaxTokens; ++i)
+    for (int i = 0; i < kLaunches; ++i)
         same = same && torch::equal(int4_experts_by_expert(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s),
-                                    int4_experts(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s));
+                                    by_pair(picks[static_cast<std::size_t>(i)]));
     const double bytes = distinct * static_cast<double>(3 * H * I / 2 + 3 * H * I / 32 * 2);
     std::printf("%-22s M=%-2lld %.1f distinct experts  few-token %8.2f us  grouped %8.2f us  by expert %8.2f us  "
                 "(%6.0f / %6.0f / %6.0f GB/s of distinct bytes)%s\n",
                 name, static_cast<long long>(M), distinct, few, grouped, by_expert, bytes / few / 1e3, bytes / grouped / 1e3,
-                bytes / by_expert / 1e3,
-                M > kGemvMaxTokens ? "" : same ? "; by expert the same bits" : "; by expert DIFFERS");
+                bytes / by_expert / 1e3, same ? "; by expert the same bits" : "; by expert DIFFERS");
 }
 
 // "overlap" (asked for by name only): a decode-like step (30 layers of the

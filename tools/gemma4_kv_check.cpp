@@ -341,8 +341,10 @@ void host_tier() {
     std::vector<std::pair<std::uint64_t, std::vector<std::pair<int, Digest>>>> segments;
     const auto write_back = [&] {
         for (;;) {
-            const auto batch = kv.take_writebacks(64);
-            if (batch.empty()) break;
+            const auto candidates = kv.take_writebacks(64);
+            if (candidates.empty()) break;
+            const auto batch = kv.claim_writebacks(candidates);
+            check(batch.size() == candidates.size(), "tier: every candidate claimed (nothing changed between)");
             std::vector<std::pair<int, Digest>> meta;
             for (const auto& w : batch) {
                 kv.copied(w.page);

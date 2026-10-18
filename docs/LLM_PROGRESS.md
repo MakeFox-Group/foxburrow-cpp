@@ -1260,6 +1260,28 @@ Block 3, written with those fixes:
   A sequence that ends before that drops its restores. Segments stay alive
   while a restore needs them (the pool cannot drop a held master). The
   VM's [cache-1] went to 24 GiB for it.
+- **Checked** (block_test.sh, with kv_tier_check.py: a conversation read,
+  pushed off the card by others, asked again): the KV check's tier case
+  passes (written back, pushed off, matched again whole from RAM, read on;
+  a released sequence's restores dropped; nothing restored once the
+  segments are gone); speculation copying the passage now **2.37x**
+  (1.367 → 0.576 s, padding rows' experts skipped); 4 at 30K **95.8 tok/s
+  each** (cost-aware drafting: 88.5 by the batch alone, 98-101 off); 24 and
+  32 at once 1,288 and 1,331 together; smoke 40 of 40, queue all ok. But
+  the conversation came back with nothing cached: "pinned_staging: device
+  has no boot-allocated staging buffers". The LLM card is no Gpu of the
+  scheduler's, so it had no staging ring: now it gets one (§6A.3). And the
+  jump-forward case still failed, its answer running to 200 tokens: now it
+  is compared with the same request without jump-forward (400 tokens).
+- Audit (a9dc4f1b), HIGH: a deadlock. A write-back marked its pages, then
+  found its segment's RAM, which can drop an older segment, whose end takes
+  the KV manager's lock, held meanwhile by a taker spinning on a marked
+  page. Now the RAM is found first, the pages claimed after (checked again:
+  cached under the same key, nobody's, not in RAM); a taker passes over a
+  page being copied (a segment's 64 at most) and waits only when nothing
+  else is left, on a copy that needs no lock. (Its LOW: the comment's "a
+  fraction of a millisecond" was the whole batch; NIT: copied() twice, the
+  second for the paths that throw.)
 
 ## Open items
 

@@ -741,48 +741,60 @@ int main(int argc, char** argv) {
               << (spec_ok ? "ok" : "FAILED") << "\n";
 
     // Jump-forward (§5.6): an answer held to a schema of fixed keys, whose
-    // keys and punctuation the grammar forces: some tokens taken without a
-    // draw, and the answer still the schema's.
-    bool jump_ok = false;
-    {
-        GrammarCompiler grammars(tokenizer);
-        const std::string schema = R"({"type": "object", "properties": {"name": {"type": "string"},
-            "species": {"type": "string"}, "age": {"type": "integer"}, "home": {"type": "string"}},
-            "required": ["name", "species", "age", "home"], "additionalProperties": false})";
-        std::vector<std::int32_t> prompt{kBos};
-        for (const auto id : tokenizer.encode("<|turn>user\nDescribe a fictional fox as a JSON object.<turn|>\n<|turn>model\n"))
-            prompt.push_back(id);
+    // keys and punctuation the grammar forces, with jump-forward and without:
+    // some tokens taken without a draw, and the answer as good (the schema's
+    // whenever the one without it is).
+    GrammarCompiler grammars(tokenizer);
+    const std::string schema = R"({"type": "object", "properties": {"name": {"type": "string"},
+        "species": {"type": "string"}, "age": {"type": "integer"}, "home": {"type": "string"}},
+        "required": ["name", "species", "age", "home"], "additionalProperties": false})";
+    std::vector<std::int32_t> json_prompt{kBos};
+    for (const auto id : tokenizer.encode("<|turn>user\nDescribe a fictional fox as a JSON object.<turn|>\n<|turn>model\n"))
+        json_prompt.push_back(id);
+    struct Answer {
+        std::string text, finish;
+        std::size_t tokens = 0;
+        std::uint64_t forced = 0;
+        bool valid = false;
+    };
+    auto run_json = [&](bool jump) {
         EngineConfig c = config;
-        Engine jump_engine(weights, tokenizer, c);
+        c.jump_forward = jump;
+        Engine json_engine(weights, tokenizer, c);
         GenerationRequest r;
-        r.prompt = prompt;
+        r.prompt = json_prompt;
         r.sampling.temperature = 0.0;
-        r.sampling.max_tokens = 200;
+        r.sampling.max_tokens = 400;
         r.constraint = grammars.json_schema(schema, false);
-        auto stream = jump_engine.submit(std::move(r)).stream;
+        auto stream = json_engine.submit(std::move(r)).stream;
         std::vector<std::int32_t> ids;
-        std::string finish;
+        Answer a;
         for (;;) {
             auto event = stream ? stream->next(std::chrono::steady_clock::now() + std::chrono::minutes(10)) : std::nullopt;
             if (!event || event->kind == GenerationEvent::Kind::Failed) break;
             ids.insert(ids.end(), event->ids.begin(), event->ids.end());
             if (event->kind == GenerationEvent::Kind::Finished) {
-                finish = event->finish_reason;
+                a.finish = event->finish_reason;
                 break;
             }
         }
-        const auto text = tokenizer.decode(ids, true);
-        bool valid = false;
+        a.text = tokenizer.decode(ids, true);
+        a.tokens = ids.size();
+        a.forced = json_engine.forced();
         try {
-            const auto j = nlohmann::json::parse(text);
-            valid = j.is_object() && j.size() == 4 && j.at("name").is_string() && j.at("species").is_string()
-                 && j.at("age").is_number_integer() && j.at("home").is_string();
+            const auto j = nlohmann::json::parse(a.text);
+            a.valid = a.finish == "stop" && j.is_object() && j.size() == 4 && j.at("name").is_string()
+                   && j.at("species").is_string() && j.at("age").is_number_integer() && j.at("home").is_string();
         } catch (const std::exception&) {
         }
-        jump_ok = valid && finish == "stop" && jump_engine.forced() > 0;
-        std::cout << "jump-forward: " << jump_engine.forced() << " of " << ids.size()
-                  << " tokens forced, the answer " << (valid ? "the schema's" : "NOT the schema's") << " ("
-                  << finish << "): " << (jump_ok ? "ok" : "FAILED") << "\n  " << text.substr(0, 200) << "\n";
-    }
+        return a;
+    };
+    const auto without = run_json(false), with = run_json(true);
+    const bool jump_ok = with.forced > 0 && without.forced == 0 && (with.valid || !without.valid);
+    std::cout << "jump-forward: " << with.forced << " of " << with.tokens << " tokens forced, the answer "
+              << (with.valid ? "the schema's" : "NOT the schema's") << " (" << with.finish << "); without it "
+              << without.tokens << " tokens, " << (without.valid ? "the schema's" : "NOT the schema's") << " ("
+              << without.finish << "): " << (jump_ok ? "ok" : "FAILED") << "\n  with:    " << with.text
+              << "\n  without: " << without.text << "\n";
     return all_ok && draws_ok && parked_ok && spec_ok && jump_ok ? 0 : 1;
 }

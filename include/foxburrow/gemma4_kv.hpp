@@ -171,8 +171,8 @@ public:
         std::int32_t slot = 0;
         std::weak_ptr<void> owner;
     };
-    // A page to copy to RAM.
-    struct WriteBack { std::int32_t page; int group; Digest key; };
+    // A page to copy to RAM, into its segment's slot.
+    struct WriteBack { std::int32_t page; int group; Digest key; std::int32_t slot = 0; };
     // A page an admission took from RAM: the card page (its group and key),
     // where its bytes are, the segment kept alive until they are copied, and
     // the sequence (slot, epoch) it was taken for.
@@ -187,14 +187,18 @@ public:
     };
     // Turns the tier on (admission then matches pages in RAM too).
     void enable_host_tier();
-    // Up to `most` warm evictable pages not yet in RAM, for one segment;
-    // each stays evictable, but a taker waits until copied() says its bytes
-    // are out.
+    // Up to `most` warm evictable pages not yet in RAM, for one segment
+    // (marking nothing: the segment's RAM is found first, which may drop
+    // older segments, whose end takes this manager's lock).
     std::vector<WriteBack> take_writebacks(std::size_t most);
+    // Of those, the ones still to copy (cached under the same key, nobody's,
+    // not in RAM), marked: each stays evictable, but a taker passes over it,
+    // or waits for copied() when nothing else is left.
+    std::vector<WriteBack> claim_writebacks(std::span<const WriteBack> candidates);
     // The page's bytes are out (no lock: a taker may be waiting on it).
     void copied(std::int32_t page);
-    // The pages of a write-back are in RAM in `segment` (owner null: they
-    // were not kept), in order, slot i the i-th.
+    // The claimed pages are in RAM in `segment`, each at its slot (owner
+    // null: they were not kept).
     void finish_writebacks(std::span<const WriteBack> pages, std::uint64_t segment, const std::weak_ptr<void>& owner);
     // The host pool dropped a segment: its pages are no longer in RAM.
     void forget_host(std::uint64_t segment, std::span<const std::pair<int, Digest>> pages);

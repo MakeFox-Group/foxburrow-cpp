@@ -28,6 +28,9 @@ constexpr std::size_t kSegmentPages = 64;
 
 ModelType kv_type() { return ModelType{ModelFamily::Unknown, ModelRole::LlmKv}; }
 
+// A write-back whose pages were all taken or gone by the time its RAM was found.
+struct NothingLeft {};
+
 }  // namespace
 
 // The KV manager the segments report to while it lives, and the keys of the
@@ -120,29 +123,38 @@ void KvHostTier::write_back() {
                 if (stopping_) return;
             }
             for (;;) {
-                const auto batch = kv_.take_writebacks(kSegmentPages);
-                if (batch.empty()) break;
+                const auto candidates = kv_.take_writebacks(kSegmentPages);
+                if (candidates.empty()) break;
                 const auto id = next++;
-                std::vector<std::pair<int, Digest>> meta;
-                meta.reserve(batch.size());
-                for (const auto& b : batch) meta.emplace_back(b.group, b.key);
                 ContentKey key;
                 key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Gemma4KvPages,
                                    "llm-kv-" + std::to_string(device_) + "-" + std::to_string(id)};
                 key.hash = payload_hash_of(key.ref.label);
                 std::shared_ptr<KvHostSegment> segment;
+                std::vector<KvManager::WriteBack> batch;   // the pages claimed: copied, and given back below
                 try {
                     const auto made = host.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
-                        const auto bytes = page_bytes_ * batch.size();
+                        // The RAM first, with nothing marked yet: finding it
+                        // may drop older segments, whose end takes the KV
+                        // manager's lock, while a taker of a marked page may
+                        // hold that lock waiting for its copy.
+                        const auto bytes = page_bytes_ * candidates.size();
                         auto storage = HostWeightSlab::make(bytes, host.storage_allocator(key)(bytes));
                         if (!storage) throw std::bad_alloc();
-                        // A page at a time through the staging ring; each
-                        // released to a taker as soon as its bytes are out.
-                        for (std::size_t i = 0; i < batch.size(); ++i) {
-                            ring.copy_d2h(storage->data() + i * page_bytes_,
-                                          base + static_cast<std::size_t>(batch[i].page) * page_bytes_, page_bytes_,
+                        // Then the pages still to copy, a page at a time
+                        // through the staging ring (no lock: each given back
+                        // to a taker as soon as its bytes are out), into
+                        // their slots.
+                        batch = kv_.claim_writebacks(candidates);
+                        if (batch.empty()) throw NothingLeft{};   // (taken or gone meanwhile: no segment)
+                        std::vector<std::pair<int, Digest>> meta;
+                        meta.reserve(batch.size());
+                        for (const auto& b : batch) {
+                            ring.copy_d2h(storage->data() + static_cast<std::size_t>(b.slot) * page_bytes_,
+                                          base + static_cast<std::size_t>(b.page) * page_bytes_, page_bytes_,
                                           stream.stream(), device_);
-                            kv_.copied(batch[i].page);
+                            kv_.copied(b.page);
+                            meta.emplace_back(b.group, b.key);
                         }
                         return std::make_shared<KvHostSegment>(key, shared_, id, std::move(meta), std::move(storage),
                                                                page_bytes_);
@@ -154,11 +166,13 @@ void KvHostTier::write_back() {
                     }
                 } catch (const HostCapacityUnavailable&) {
                     // (no room in RAM now: these pages are not kept)
+                } catch (const NothingLeft&) {
                 } catch (const std::exception& e) {
                     if (!warned) spdlog::warn("gemma4 kv tier: pages not written to RAM: {}", e.what());
                     warned = true;
                 }
-                // (every page given back to takers, kept or not)
+                // (every claimed page given back to takers, kept or not: a
+                // copy that threw left the rest marked)
                 for (const auto& b : batch) kv_.copied(b.page);
                 kv_.finish_writebacks(batch, id, segment ? std::weak_ptr<void>(segment) : std::weak_ptr<void>());
             }

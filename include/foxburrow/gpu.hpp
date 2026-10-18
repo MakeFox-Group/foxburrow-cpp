@@ -797,6 +797,9 @@ public:
 
     // ------- NUMA -------
     int                 cpu_numa_node()          const { return numa_node_; }
+    // A CUDA device's NUMA node from sysfs (0 on a single-node system, -1
+    // unreadable): also for a card no Gpu stands for (the LLM card's ring).
+    static int          read_numa_node(int cuda_index);
 
     // ------- Thermal / power (Step 2: NVML; for now: stubs) -------
     int                 temperature_c()          const { return temperature_c_.load(std::memory_order_acquire); }
@@ -1049,7 +1052,6 @@ private:
     std::shared_mutex         quiesce_mu_;
 
     static GpuArch arch_from_cc(int major, int minor);
-    static int     read_numa_node(int cuda_index);
 
 };
 

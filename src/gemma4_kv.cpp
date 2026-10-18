@@ -134,10 +134,24 @@ std::vector<KvManager::WriteBack> KvManager::take_writebacks(std::size_t most) {
         if (!p.cached || !p.warm || p.refs != 0 || copying_[static_cast<std::size_t>(page)].load(std::memory_order_relaxed)
             || host_[static_cast<std::size_t>(p.group)].contains(p.key))
             continue;
-        copying_[static_cast<std::size_t>(page)].store(true, std::memory_order_relaxed);
-        out.push_back({page, p.group, p.key});
+        out.push_back({page, p.group, p.key, static_cast<std::int32_t>(out.size())});
     }
     writeback_queue_.erase(writeback_queue_.begin(), writeback_queue_.begin() + static_cast<std::ptrdiff_t>(taken));
+    return out;
+}
+
+std::vector<KvManager::WriteBack> KvManager::claim_writebacks(std::span<const WriteBack> candidates) {
+    std::lock_guard lock(mu_);
+    std::vector<WriteBack> out;
+    for (const auto& w : candidates) {
+        const auto& p = pages_[static_cast<std::size_t>(w.page)];
+        auto& copying = copying_[static_cast<std::size_t>(w.page)];
+        if (!p.cached || p.group != w.group || !(p.key == w.key) || p.refs != 0 || copying.load(std::memory_order_relaxed)
+            || host_[static_cast<std::size_t>(p.group)].contains(p.key))
+            continue;
+        copying.store(true, std::memory_order_relaxed);
+        out.push_back(w);
+    }
     return out;
 }
 
@@ -148,12 +162,10 @@ void KvManager::copied(std::int32_t page) {
 void KvManager::finish_writebacks(std::span<const WriteBack> pages, std::uint64_t segment,
                                   const std::weak_ptr<void>& owner) {
     std::lock_guard lock(mu_);
-    for (std::size_t i = 0; i < pages.size(); ++i) {
-        copying_[static_cast<std::size_t>(pages[i].page)].store(false, std::memory_order_release);
+    for (const auto& w : pages) {
+        copying_[static_cast<std::size_t>(w.page)].store(false, std::memory_order_release);
         // (the bytes are the key's whatever became of the page since)
-        if (!owner.expired())
-            host_[static_cast<std::size_t>(pages[i].group)].try_emplace(
-                pages[i].key, HostPage{segment, static_cast<std::int32_t>(i), owner});
+        if (!owner.expired()) host_[static_cast<std::size_t>(w.group)].try_emplace(w.key, HostPage{segment, w.slot, owner});
     }
 }
 
@@ -275,10 +287,18 @@ std::int32_t KvManager::take_page(int sequence, int group, std::int64_t position
         page = free_.back();
         free_.pop_back();
     } else if (!evictable_.empty()) {
-        page = evictable_.begin()->second;
-        evictable_.erase(evictable_.begin());
-        // (a write-back copying its bytes out finishes first: a page's copy
-        // takes a fraction of a millisecond, and needs no lock)
+        // The first in eviction order that no write-back is copying out
+        // (those are a segment's at most, 64); only were every one copying
+        // would it wait for the first's copy, which needs no lock (its
+        // segment's RAM was found before the pages were claimed).
+        auto victim_at = evictable_.begin();
+        for (auto it = evictable_.begin(); it != evictable_.end(); ++it)
+            if (!copying_[static_cast<std::size_t>(it->second)].load(std::memory_order_acquire)) {
+                victim_at = it;
+                break;
+            }
+        page = victim_at->second;
+        evictable_.erase(victim_at);
         while (copying_[static_cast<std::size_t>(page)].load(std::memory_order_acquire)) std::this_thread::yield();
         auto& victim = pages_[static_cast<std::size_t>(page)];
         cache_[static_cast<std::size_t>(victim.group)].erase(victim.key);

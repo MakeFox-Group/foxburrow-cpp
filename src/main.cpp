@@ -2298,6 +2298,14 @@ int main(int argc, char** argv) {
             // would otherwise silently skip a real card's ring). 0 = "the only node".
             device_nodes[static_cast<std::size_t>(ci)] = std::max(0, g.cpu_numa_node());
         }
+        // The LLM card is no Gpu of the scheduler's, but its KV pages move to
+        // and from RAM through a ring of its own (the CPU KV tier, LLM_DESIGN
+        // §6A.3: that card has no other traffic).
+        if (llm_card) {
+            const auto ci = static_cast<std::size_t>(llm_card->cuda_index);
+            if (ci >= device_nodes.size()) device_nodes.resize(ci + 1, -1);
+            device_nodes[ci] = std::max(0, foxburrow::Gpu::read_numa_node(llm_card->cuda_index));
+        }
         foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
     }
 

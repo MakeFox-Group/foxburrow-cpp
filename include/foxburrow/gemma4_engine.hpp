@@ -140,6 +140,9 @@ struct EngineConfig {
     // as a draft, read with its next token in the same decode step and kept
     // while the draws agree ([llm] speculate).
     bool speculate = true;
+    // Jump-forward (§5.6): what a grammar forces taken without a draw (off:
+    // the engine check's comparison).
+    bool jump_forward = true;
     // The CPU KV tier (LLM_DESIGN §5.4, gemma4_kv_host.hpp): warm prefix
     // pages kept in the burrow's host memory domain once the card lets them
     // go (needs a host pool for `llm-kv`; the service's engine only).

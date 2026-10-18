@@ -1139,6 +1139,14 @@ the card's own count is the authority here.
       by xgrammar): wherever the grammar allows exactly one continuation, such
       as a JSON key, punctuation or a tool name already chosen, those tokens
       are appended without a model step.
+    - **Built (2026-10-17):** the forced string's tokens (a tool-call
+      grammar's special tokens mapped back from their text) are the reply's
+      at once, up to 8, read as extra rows of the next decode step (sampled
+      after the last). Both ends must be the tokenizer's own cut: the start
+      with the token just drawn, and the string's last ordinary token is
+      left to the model's draw, measured necessary: forcing a key's lone
+      closing quote, where the model writes `":` as one token, sent the
+      answer astray. Not where log-probabilities are asked for.
 - **Reasoning.** The thinking channel is returned as `reasoning_content` (vLLM
   shape), and the bot's effort setting is honoured.
 
@@ -1164,6 +1172,20 @@ So speculation here must be **cheap, well-matched and adaptive**:
   The crossover is measured per batch size, not assumed.
 - Every speculated token is still verified by the full model, so the output is
   exactly what the model would have produced.
+- **Built, model-free (2026-10-17):** prompt lookup: the most recent earlier
+  occurrence of the longest suffix (3-16 tokens, the last 8,192 searched),
+  what followed it as long as the match, at most 8, read with the next token
+  as extra rows of the same captured decode step (each a query at its own
+  position), every row drawn with the reply's own next uniform and kept
+  while the draw is the draft's token: the tokens a token at a time would
+  give. Adaptive, measured: decode steps are timed (by bucket, without
+  drafts; and what a draft row adds), and a draft token is read only while
+  (the reply's kept share)^i x (a token's cost at this batch) pays for its
+  row. Measured: copying a passage, the same 256 tokens 2.37x faster (220
+  of 220 draft tokens kept); a draft row costs about half a one-row step at
+  short context (its own experts), so drafting by the batch alone cost 10%
+  at 4 x 30K; padding rows of a captured step skip their experts (a win for
+  every batch between buckets too). `[llm] speculate`.
 
 ## 6. Vision encoding as its own job
 

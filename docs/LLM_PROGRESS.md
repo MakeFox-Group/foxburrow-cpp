@@ -1689,8 +1689,9 @@ load.** The bot's prompts end with its own system turns after the history
 begin; the windows kept warm were at the prompt's end and after the reply,
 which such a turn never resumes at, and under page pressure it fell back to
 an older point (8,553-token turns finding only 2,560 cached: the 2,669
-tokens of the static blocks, page-aligned). Fixed (21973e99, then d0f4d5ae's tepid tier and parked replies,
-3ecb0af4/a3407af8/fa2cb477 tests): the window where the trailing system
+tokens of the static blocks, page-aligned). Fixed (21973e99, then
+d0f4d5ae's tepid tier and parked replies, 3ecb0af4/a3407af8/fa2cb477
+tests): the window where the trailing system
 turns begin is warm; `gemma4_kv_check`'s bot_layout measures 0 → 5,952
 cached on the bot's shape, each check run against the old rule.
 
@@ -1719,30 +1720,46 @@ most 8, replies p50 102 tok/s, cached p50 0.41 s (p99 4.79), none refused.
 
 - **§6.5's two schema changes are on the test DB** (owner, 2026-10-18:
   "Yes, test DB now"; `queue.type` + `'EMBED'` INSTANT, `llm_providers.kind
-  enum('OPENAI','BURROW')`, both commented). **Prod needs its own order**:
-  the same two statements against `makefoxbot`, after `SET SESSION
-  lock_wait_timeout = 5` (retried rather than stalling prod):
-  `ALTER TABLE queue MODIFY COLUMN type enum('UNKNOWN','TXT2IMG','IMG2IMG',
-  'UPSCALE','BGREMOVE','TAG','VIDEO','TRAIN','EMBED') NOT NULL COMMENT
-  '...', ALGORITHM=INSTANT, LOCK=NONE` and `ALTER TABLE llm_providers ADD
-  COLUMN kind enum('OPENAI','BURROW') NOT NULL DEFAULT 'OPENAI' COMMENT
-  '...' AFTER enabled, LOCK=NONE` (the comments as on the test DB:
-  `information_schema.COLUMNS` there holds them). The bot's master runs on prod's schema as it stands: its
-  provider reads `kind` as text, so without the column every provider is
-  `OPENAI`, and nothing makes an EMBED row yet.
+  enum('OPENAI','BURROW')`, both commented). **Prod needs its own order**,
+  against `makefoxbot`: first `SHOW CREATE TABLE queue` (its `type` must
+  still be exactly the eight values below without EMBED, NOT NULL, no
+  default: the MODIFY restates the column, and also gives it a comment),
+  then, in a session with `SET SESSION lock_wait_timeout = 5`, each of
+  these; on error 1205 (lock wait timeout) wait 30 s and run it again, at
+  most 10 times, never stalling prod:
+
+  ```sql
+  ALTER TABLE queue MODIFY COLUMN type
+    enum('UNKNOWN','TXT2IMG','IMG2IMG','UPSCALE','BGREMOVE','TAG','VIDEO','TRAIN','EMBED') NOT NULL
+    COMMENT 'what the job is: TXT2IMG/IMG2IMG generation, UPSCALE, BGREMOVE, TAG, VIDEO, TRAIN (a LoRA), EMBED (an image encoded for the LLM, image_embeds)',
+    ALGORITHM=INSTANT, LOCK=NONE;
+  ALTER TABLE llm_providers ADD COLUMN kind enum('OPENAI','BURROW') NOT NULL DEFAULT 'OPENAI'
+    COMMENT 'how it is reached: OPENAI = its one api_url; BURROW = a foxburrow burrow the bot picks per request from the burrows'' llm[] status (api_url unused; access_token = the burrows'' shared [llm] api_key)'
+    AFTER enabled, ALGORITHM=INSTANT, LOCK=NONE;
+  ```
+
+  (ALGORITHM=INSTANT on both: a server that cannot do one in place
+  refuses it rather than copying the table.) The bot's master runs on
+  prod's schema as it stands: its provider reads `kind` as text, so
+  without the column every provider is `OPENAI`, and nothing makes an
+  EMBED row yet.
 - **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
   a later date ... come back to it only after ALL other work is
   complete."** Not built.
 - **The local model's input budget under the cap.** The bot gives a model
-  its `llm_models.context_length` as the history's budget in gpt-4o
-  tiktoken, and the card refuses a prompt whose tokens and max_tokens pass
+  its `llm_models.context_length` as the history's budget, counted in the
+  model's tiktoken encoding (gpt-4o unless its row names one), the system
+  blocks and the reply on top; and the card refuses a prompt whose tokens and max_tokens pass
   its context (64K): with the cap at 32-64K the local model's row needs a
   budget that leaves the reply's 2,500 and the system blocks room in
   Gemma's tokens (the corpus measures the ratio; a figure is proposed with
   it). A prod setting, on the owner's word.
 - **The quality gates (§8, §8A)** wait on the corpus builder. Built on the
   bot's own prompt building against prod, it must not write: the bot's
-  path condenses (a write) unless told not to, and stamps last-used times.
+  `FetchConversationAsync` condenses past its budget (a write) unless
+  called with `recursionsAllowed: 0`, and the request path stamps the
+  model's `date_last_accessed` (`MarkAccessedAsync`) and the provider's
+  last-used and last-errored times.
   Either a read-only database login for it (a prod change, the owner's
   order) or a builder of SELECTs alone sharing only the bot's pure
   message-building code. The

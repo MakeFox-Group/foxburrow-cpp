@@ -26,9 +26,9 @@ model=$HOME/models/gemma4-26b-qat-heretic-w4g32
 # (set before the stop: an exit at any moment after, the stop itself
 # interrupted included, starts the daemon -- if it was running, so one held
 # stopped on purpose stays so; starting one still running does nothing)
-if systemctl is-active -q foxburrow; then
-    trap 'sudo -n systemctl start foxburrow' EXIT
-fi
+case "$(systemctl show -p ActiveState --value foxburrow)" in
+    active|activating|reloading) trap 'sudo -n systemctl start foxburrow' EXIT ;;
+esac
 if ! sudo -n systemctl stop foxburrow; then
     echo "could not stop foxburrow: no sweep beside the live daemon" >&2
     exit 1

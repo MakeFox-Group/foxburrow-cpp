@@ -274,7 +274,9 @@ public:
     bool binary(binary_t& v) override { return value(std::move(v)); }
 
     bool string(string_t& v) override {
-        if (!at_image_data()) return value(std::move(v));
+        // (a string anywhere else, or the data of a part whose type came first and is another, is kept
+        // as it is: value()'s refusal is for what is no string at the data path)
+        if (!at_image_data()) return place(Json(std::move(v))) != nullptr;
         try {
             staged.push_back(base64_bytes(v, "image_embeds data"));
         } catch (const ApiError& e) {

@@ -38,16 +38,18 @@ constexpr std::int64_t kVocab = 262144;
 const float kInf = std::numeric_limits<float>::infinity();
 // How near, relative to the sums it is judged against, a decision must come
 // for rounding to turn it: the card's sums are double, as the host's, and
-// differ only by its exponentials' last bits (a few ulps of the sum).
+// differ only by its exponentials' last bits, a few ulps a term over up to
+// k terms; 1e-12 (about 4,500 ulps) leaves a wide margin, and is still far
+// below any real gap between candidates' sums.
 constexpr double kRounding = 1e-12;
 
 bool near(double a, double b) { return std::abs(a - b) <= kRounding * std::max({std::abs(a), std::abs(b), 1e-300}); }
 
 // emit()'s pick among the first n candidates: the uniform times their sum,
 // the first with any probability where the running sum passes it, else the
-// last such; and how near the target fell to the pick's lower edge (the sum
-// before it: the live candidate before it would be picked past that) and to
-// its upper edge (the sum through it: the next live one past that).
+// last such; with the target and the pick's two edges, the sum before it
+// (below it, the live candidate before it is picked) and the sum through
+// it (past it, the next live one), for `explains` to judge.
 struct Pick {
     std::int64_t pick = 0, prefix = 0;
     double target = 0, lower = 0, upper = 0;   // the target, and the pick's edges: the sums before and through it

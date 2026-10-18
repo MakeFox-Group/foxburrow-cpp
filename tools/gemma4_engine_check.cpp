@@ -218,6 +218,39 @@ int main(int argc, char** argv) {
         std::cout << "two-launch experts vs four-launch: " << (two_launch_ok ? "identical" : "DIFFER") << "\n";
         if (!two_launch_ok) return 1;
 
+        // The few-token experts by expert against the pair kernels (a slice
+        // of 16 tokens at a time, as routed_experts ran them), bit for bit:
+        // 1, 16, 24, 32 and 64 tokens routed at random, and 32 whose last 9
+        // pad a captured step (live 23: their rows zero).
+        const auto by_pair = [&](const torch::Tensor& ur, const torch::Tensor& ir, const torch::Tensor& wr,
+                                 const torch::Tensor& live) {
+            std::vector<torch::Tensor> parts;
+            for (std::int64_t r = 0; r < ur.size(0); r += kGemvMaxTokens) {
+                const auto n = std::min(kGemvMaxTokens, ur.size(0) - r);
+                parts.push_back(int4_experts(ur.narrow(0, r, n), ir.narrow(0, r, n).contiguous(), wr.narrow(0, r, n).contiguous(),
+                                             gp, gs, L.experts_down_packed, L.experts_down_scales, live, r));
+            }
+            return torch::cat(parts, 0);
+        };
+        bool by_expert_ok = true;
+        for (const std::int64_t rows : {std::int64_t{1}, std::int64_t{16}, std::int64_t{24}, std::int64_t{32}, std::int64_t{64}}) {
+            const auto ur = u.narrow(0, 0, rows).contiguous();
+            const auto ir = i.narrow(0, 0, rows).contiguous(), wr = w.narrow(0, 0, rows).contiguous();
+            by_expert_ok = by_expert_ok
+                && torch::equal(int4_experts_by_expert(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales),
+                                by_pair(ur, ir, wr, torch::Tensor()));
+        }
+        {
+            const auto ur = u.narrow(0, 0, 32).contiguous();
+            const auto ir = i.narrow(0, 0, 32).contiguous(), wr = w.narrow(0, 0, 32).contiguous();
+            const auto live = torch::full({1}, 23, torch::TensorOptions().dtype(torch::kInt32).device(device));
+            const auto got = int4_experts_by_expert(ur, ir, wr, gp, gs, L.experts_down_packed, L.experts_down_scales, live, 0);
+            by_expert_ok = by_expert_ok && torch::equal(got, by_pair(ur, ir, wr, live))
+                        && got.narrow(0, 23, 9).abs().max().item<float>() == 0.f;
+        }
+        std::cout << "experts by expert vs per pair: " << (by_expert_ok ? "identical" : "DIFFER") << "\n";
+        if (!by_expert_ok) return 1;
+
         // The per-head norm + RoPE kernel against the op chain: bit for bit,
         // at both head widths, with and without a norm weight, far positions.
         bool rope_ok = true;

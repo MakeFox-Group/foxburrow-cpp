@@ -77,6 +77,22 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales,
                            const torch::Tensor& live = {}, std::int64_t first = 0);
+// The same by expert: the pairs listed by expert on the card, then a block
+// an (expert routed to, rows) applying each weight row to all that expert's
+// pairs (their inputs in shared memory), so each routed expert's weights are
+// read once a step, not once a pair. Four launches (the lists, gate/up with
+// GeGLU, down, the slots' sum); at most kExpertsByExpertTokens tokens of 8
+// slots, 256 experts. Bit for bit int4_experts's (gemma4_engine_check).
+// Taken from kExpertsByExpertFrom tokens on (gemma4_gemv_bench, "experts
+// routed", a layer's experts routed at random: 16 tokens 494 → 455 µs, 24
+// 765 → 598, 32 1,004 → 717; below 16 the pair kernels are faster, 8 tokens
+// 245 against 279: with fewer pairs an expert they share less).
+inline constexpr std::int64_t kExpertsByExpertFrom = 16;
+inline constexpr std::int64_t kExpertsByExpertTokens = 64;
+torch::Tensor int4_experts_by_expert(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
+                                     const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
+                                     const torch::Tensor& down_packed, const torch::Tensor& down_scales,
+                                     const torch::Tensor& live = {}, std::int64_t first = 0);
 // The same in four launches, a kernel a step: the reference that
 // gemma4_engine_check compares int4_experts with, bit for bit.
 torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,

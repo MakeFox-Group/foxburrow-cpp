@@ -124,7 +124,15 @@ int main(int argc, char** argv) {
         r.sampling.max_tokens = max_tokens;
         auto s = engine.submit(std::move(r));
         if (s.refusal != Refusal::None) {
-            std::fprintf(stderr, "refused: %s\n", to_string(s.refusal));
+            // (the pool as the refusal found it)
+            const auto kv = engine.kv_stats();
+            std::fprintf(stderr,
+                         "refused: %s (pool %lld pages: %lld free, %lld cache-only, %lld held; %lld promised to the "
+                         "running, %lld the chunks' reserve; %lld of %lld slots live)\n",
+                         to_string(s.refusal), static_cast<long long>(kv.pages), static_cast<long long>(kv.free),
+                         static_cast<long long>(kv.evictable), static_cast<long long>(kv.held),
+                         static_cast<long long>(kv.outstanding), static_cast<long long>(kv.reserve),
+                         static_cast<long long>(kv.live), static_cast<long long>(kv.slots));
             return std::shared_ptr<GenerationStream>();
         }
         return s.stream;

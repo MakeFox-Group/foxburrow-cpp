@@ -1453,6 +1453,41 @@ Block 8:
   60 µs a step, 1.3%) needs gate and up rows interleaved in the stacked
   weights the prompt path reads as two views.
 
+Block 9:
+- **Where four and eight conversations stand against vLLM** (§3's numbers):
+  one 224 tok/s against 146; four 122 each against 113; eight 620 together
+  against 745. A four-stream step (nsys, traced 9.4 ms, 8.1 unprofiled): the
+  experts 4.0 ms (625-640 GB/s), the dense tensor-core GEMVs 2.1 (420-580
+  GB/s: their small shapes at 4 tokens), sliding attention 1.1 (730 GB/s),
+  the LM head 0.6, o_proj 0.5.
+- **The few-token experts read an expert once a (token, slot) pair**
+  (`gemma4_gemv_bench`, new "experts routed": each token's 8 distinct, the
+  tokens free to share): of the distinct experts' bytes 617-733 GB/s at 1-8
+  tokens, 572 at 16, 460 at 24, 378 at 32 (256 pairs over about 112
+  experts); each block also re-reads its pair's whole input row for four
+  weight rows. The prompt read's grouped GEMM at these sizes: 130-190 GB/s
+  (its tiles are a prompt's).
+- **The experts by expert** (`int4_experts_by_expert`): the pairs listed by
+  expert on the card (one block, a thread an expert, the lists in pair
+  order); gate/up with GeGLU a block an (expert routed to, 16 intermediate
+  indices), its pairs' inputs four at a time in shared memory, each weight
+  row applied to all of them; down the same (32 rows a block), each pair's
+  part times its routing weight; then the slots' sum in order. Every (pair,
+  row) sum is expert_row_sum_words's word for word: **the same bits** as
+  the pair kernels (engine check, real weights, 1-64 tokens and a captured
+  step's padding; the bench on every routing). 16 tokens 494 → 455 µs a
+  layer, 24 765 → 598, 32 1,004 → 717; below 16 the pair kernels stay
+  faster (8: 245 against 279) and keep those sizes. Tried and dropped: all
+  of a lane's 11 words in flight at once (32 tokens 717 → 842: registers,
+  fewer warps), four rows a warp together (128 registers: half the speed),
+  32 indices a block (169 µs against 158 at 4 tokens), 64 down rows a block
+  (745 against 717 at 32). Measured: 24 conversations 1,316 → 1,432 tok/s
+  together, 32 1,386 → 1,605; the rest as before. Block test: everything
+  passes.
+- The engine bench's refusal now prints the pool as it found it (24 warm
+  300-token conversations were refused pages in its non-waiting submit; the
+  daemon waits them in).
+
 ## Open items
 
 - The request body is read whole up to the computed limit; the SAX

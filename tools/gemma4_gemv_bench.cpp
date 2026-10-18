@@ -152,6 +152,56 @@ void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_
                 static_cast<long long>(top_k), static_cast<long long>(E), us, static_cast<double>(bytes) / us / 1e3);
 }
 
+// The experts as a decode step routes them: each token's top_k distinct, the
+// tokens free to share experts (randomly, as unrelated conversations do).
+// The few-token kernels read an expert's weights once a (token, slot) pair;
+// the grouped GEMM (the prompt read's) once an expert. Both timed on the same
+// routings, and the distinct experts' bytes counted for each.
+void experts_routed(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_k, std::int64_t H, std::int64_t I,
+                    const torch::Device& dev) {
+    if (!wanted(name, M)) return;
+    const Weights gu = random_weights(E * 2 * I, H, dev), dn = random_weights(E * H, I, dev);
+    const auto gu_p = gu.packed.view({E, 2 * I, H / 8}), gu_s = gu.scales.view({E, 2 * I, H / 32});
+    const auto dn_p = dn.packed.view({E, H, I / 8}), dn_s = dn.scales.view({E, H, I / 32});
+    const auto x = torch::randn({M, H}, torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
+    std::vector<torch::Tensor> picks;
+    double distinct = 0;
+    for (int i = 0; i < kLaunches; ++i) {
+        std::vector<torch::Tensor> rows;
+        for (std::int64_t t = 0; t < M; ++t) rows.push_back(torch::randperm(E, torch::kInt64).slice(0, 0, top_k));
+        const auto p = torch::stack(rows).contiguous();
+        distinct += static_cast<double>(std::get<0>(at::_unique(p.reshape({-1}))).numel());
+        picks.push_back(p.to(dev));
+    }
+    distinct /= kLaunches;
+    const auto weights = torch::full({M, top_k}, 1.0f / static_cast<float>(top_k),
+                                     torch::TensorOptions().device(dev).dtype(torch::kFloat32));
+    // (in slices of kGemvMaxTokens, as routed_experts runs them)
+    const double few = time_graph([&](int i) {
+        const auto& p = picks[static_cast<std::size_t>(i)];
+        for (std::int64_t r = 0; r < M; r += kGemvMaxTokens) {
+            const auto n = std::min(kGemvMaxTokens, M - r);
+            (void)int4_experts(x.narrow(0, r, n), p.narrow(0, r, n).contiguous(), weights.narrow(0, r, n).contiguous(),
+                               gu_p, gu_s, dn_p, dn_s);
+        }
+    });
+    const double grouped = time_graph(
+        [&](int i) { (void)int4_experts_grouped(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
+    const double by_expert = time_graph(
+        [&](int i) { (void)int4_experts_by_expert(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s); });
+    // (by expert against the few-token kernels, bit for bit, on every routing)
+    bool same = true;
+    for (int i = 0; i < kLaunches && M <= kGemvMaxTokens; ++i)
+        same = same && torch::equal(int4_experts_by_expert(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s),
+                                    int4_experts(x, picks[static_cast<std::size_t>(i)], weights, gu_p, gu_s, dn_p, dn_s));
+    const double bytes = distinct * static_cast<double>(3 * H * I / 2 + 3 * H * I / 32 * 2);
+    std::printf("%-22s M=%-2lld %.1f distinct experts  few-token %8.2f us  grouped %8.2f us  by expert %8.2f us  "
+                "(%6.0f / %6.0f / %6.0f GB/s of distinct bytes)%s\n",
+                name, static_cast<long long>(M), distinct, few, grouped, by_expert, bytes / few / 1e3, bytes / grouped / 1e3,
+                bytes / by_expert / 1e3,
+                M > kGemvMaxTokens ? "" : same ? "; by expert the same bits" : "; by expert DIFFERS");
+}
+
 // "overlap" (asked for by name only): a decode-like step (30 layers of the
 // 4-token dense GEMVs and experts) on a high-priority stream, timed alone and
 // then while a low-priority stream keeps the card busy with large bf16 GEMMs
@@ -301,6 +351,8 @@ int main(int argc, char** argv) {
     dense("lm head", 4, 262144, 2816, dev);
     dense("lm head", 16, 262144, 2816, dev);
     experts("experts", 4, 128, 8, 2816, 704, dev);
+    for (const std::int64_t m : {1, 2, 4, 8, 16, 24, 32})
+        experts_routed("experts routed", m, 128, 8, 2816, 704, dev);
     overlap(dev);
     return 0;
 }

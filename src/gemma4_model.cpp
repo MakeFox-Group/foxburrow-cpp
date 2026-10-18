@@ -505,8 +505,14 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
     }
 
     if (fast && residual.size(0) <= kGemvChunkTokens) {
-        // Few tokens: every (token, slot) pair on the card, no host round trip.
+        // Few tokens: every (token, slot) pair on the card, no host round trip;
+        // from kExpertsByExpertFrom tokens on by expert (each routed expert's
+        // weights read once, not once a pair: the same bits).
         const auto uc = u.contiguous(), ic = top_i.contiguous(), wc = top_w.contiguous();
+        if (uc.size(0) >= kExpertsByExpertFrom && uc.size(0) <= kExpertsByExpertTokens && c.experts <= 256
+            && c.top_k <= 8)
+            return int4_experts_by_expert(uc, ic, wc, L.experts_gate_up_packed, L.experts_gate_up_scales,
+                                          L.experts_down_packed, L.experts_down_scales, live, 0);
         std::vector<torch::Tensor> parts;
         for (std::int64_t r = 0; r < uc.size(0); r += kGemvMaxTokens) {
             const auto n = std::min(kGemvMaxTokens, uc.size(0) - r);

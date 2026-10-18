@@ -1655,8 +1655,8 @@ shared prefix before the static text and before every tool declaration.
 
 Effect: every conversation, whatever its persona, shares one cached prefix
 through the end of the tool declarations. A cold read starts after it.
-The wording does not change; only its position moves, so behaviour on every
-provider is otherwise unchanged.
+The wording does not change, but for one pointer line (below); only its
+position moves, so behaviour on every provider is otherwise unchanged.
 
 **Built (bot 0b237995):** `BuildSystemPrompt()` is the text that never
 varies, `BuildPersonaPromptAsync()` the second system message
@@ -1666,7 +1666,9 @@ extra messages (a tool call's follow-up) and a rejected reply's corrections;
 `BuildToolSchema()` emits the tools sorted by name (ordinal). One line of
 wording was added, so the static text can refer to what moved: "Your
 personality is given in the system message that follows these
-instructions."
+instructions." (The persona's own message is `Personality:\n` + the
+persona, trimmed: the blank line before it and the newline after it, from
+its old place inside the one prompt, are gone.)
 
 ### 6B.2a What else breaks reuse between turns (measured, then fixed in the bot)
 
@@ -1868,6 +1870,14 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      launches (gate/up with GeGLU; down with the slots' weighted sum), each
      at 75-85% of DRAM at 4 × 30K. The one-launch persistent decode kernel
      is still to do.
+   - **Weight-major for 16-64 tokens, built (2026-10-18):** the pairs
+     listed by expert on the card, each routed expert's weights read once
+     a step and applied to all its pairs (their inputs in shared memory),
+     the same bits as the pair kernels; a layer at 32 tokens 1,004 → 717
+     µs, 32 conversations 1,386 → 1,605 tok/s together. Below 16 tokens the
+     pair kernels stay (faster there). Still CUDA-core sums, not the MMA
+     tensor-core tiles the item names: at about 520-600 GB/s it is not at
+     the card's rate yet.
 7. **KV quantisation and the cache write:** RoPE (partial, proportional),
    quantisation and the paged write fused into one kernel.
    - fp8_e5m2 (2 mantissa bits) is compared against **INT8 KV with per-token,

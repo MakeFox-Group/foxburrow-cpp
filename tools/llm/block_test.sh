@@ -17,7 +17,7 @@ sudo -n systemctl stop foxburrow
 build/gemma4_kv_check > "$out/kv.txt" 2>&1; echo "kv_check rc=$?"; tail -2 "$out/kv.txt"
 build/gemma4_sample_check > "$out/sample.txt" 2>&1; echo "sample_check rc=$?"; grep -E "FAILED|rows:|^ok" "$out/sample.txt"
 build/gemma4_engine_check "$model" 0 64 < "$HOME/g4fwd.jsonl" > "$out/engine.txt" 2> "$out/engine.err"
-echo "engine_check rc=$?"; grep -E "^case|same tokens|DIFFER|parking|in flight|refused|failed|timed out|^speculation|^jump-forward|^overlap" "$out/engine.txt"
+echo "engine_check rc=$?"; grep -E "^case|same tokens|DIFFER|parking|in flight|refused|failed|timed out|^speculation|^jump-forward|^overlap|^experts by expert" "$out/engine.txt"
 
 start_line=$(($(wc -l < "$log") + 1))
 sudo -n systemctl start foxburrow

@@ -341,7 +341,8 @@ private:
     }
 
     bool value(Json v) {
-        if (at_data_path()) {
+        // (null there is no data: the image sent by reference, as collect_images reads it)
+        if (at_data_path() && !v.is_null()) {
             bad = "image_embeds data must be a base64 string";
             return false;
         }

@@ -377,6 +377,8 @@ def body_parse_checks(base, key, model, encoder, check):
         {"type": "image_embeds", "image_embeds": {"encoder": encoder, "dtype": "bf16", "shape": [1, 1152],
                                                   "sha256": "0" * 64, "data": data}},
         {"type": "text", "text": "What is it?"}]}]}
+    status, body = raw("tokenize", json.dumps(embeds(None)).encode())
+    check(status == 200, f"image_embeds data null is a reference (counted; got {status})")
     status, body = raw("tokenize", json.dumps(embeds(7)).encode())
     check(status == 400 and "base64 string" in body.get("error", {}).get("message", ""),
           f"image_embeds data a number -> 400 (got {status} {body.get('error', {}).get('message')})")

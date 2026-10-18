@@ -315,14 +315,15 @@ void window_credits() {
 // 5. So a chunk is at most 5 ceil(C/16) - 5 over its limit, and chunks whose
 // C sum to a step's tokens at most 5 (ceil(step/16) - 1) together, within
 // the reserve's 5 (ceil(step/16) + 4) however many they are, once each
-// earlier step's chunks are let go (a sequence's by its own next prepare: one
-// not prepared again keeps its overflow, and a later chunk is then read
-// shorter). Here a step of 512 (a reserve of 180), each sequence's prompt
-// 2,048 cached + 300 (600 the last) and 16 to reply, so limits of 10 (15):
-// eight reading 64 each (21 pages, 11 over: 88), two reading 256 (84, 74
-// over: 148), one reading 512 alone (168, 153 over). The 11 prefixes are
-// 7,392 pages of the 9,000; a turn takes 105 more (205 the last), checked
-// free before each step, so nothing is evicted.
+// earlier step's chunks are let go (a sequence's by its own next prepare or
+// its release: one neither prepared again nor released keeps its overflow,
+// and a later chunk is then read shorter). Here a step of 512 (a reserve of
+// 180), each sequence's prompt 2,048 cached + 300 (600 the last) and 16 to
+// reply, so limits of 10 (15): eight reading 64 each (21 pages, 11 over:
+// 88), two reading 256 (84, 74 over: 148), one reading 512 alone (168, 153
+// over). The 11 prefixes are 7,392 pages of the 9,000; a turn takes 105
+// more over its run (205 the last), checked free before each step, so
+// nothing is evicted.
 void credited_chunks() {
     KvLimits limits;
     limits.pages = 9000;
@@ -343,10 +344,20 @@ void credited_chunks() {
     // One step's first chunks, `chunk` tokens each, of turns [from, from +
     // count): every prepare funded; the outstanding charge before (every
     // window credited) and the reserve left after, exactly.
-    auto step = [&](std::size_t from, std::size_t count, std::int64_t chunk, std::int64_t limit, std::int64_t over,
-                    std::int64_t turn_pages) {
+    // The pages a turn takes over its run past its 2,048 cached: every
+    // group's pages to its end (prompt and reply) less the prefix's.
+    auto turn_pages = [](std::size_t prompt_tokens) {
+        const auto end = static_cast<std::int64_t>(prompt_tokens) + 16;
+        std::int64_t pages = 0;
+        for (int g = 0; g < kGroups; ++g) pages += (end + page_tokens(g) - 1) / page_tokens(g) - 2048 / page_tokens(g);
+        return pages;
+    };
+    check(turn_pages(turns[0].size()) == 105 && turn_pages(turns[10].size()) == 205, "chunks: turns of 105 and 205 pages");
+    auto step = [&](std::size_t from, std::size_t count, std::int64_t chunk, std::int64_t limit, std::int64_t over) {
         // (taken from the free list first: room for every turn, no eviction)
-        check(kv.stats().free >= static_cast<std::int64_t>(count) * turn_pages, "chunks: free pages for the step's turns");
+        std::int64_t needed = 0;
+        for (std::size_t c = from; c < from + count; ++c) needed += turn_pages(turns[c].size());
+        check(kv.stats().free >= needed, "chunks: free pages for the step's turns");
         std::vector<int> live;
         for (std::size_t c = from; c < from + count; ++c) {
             const auto r = kv.admit(turns[c], {}, {}, 16);
@@ -372,9 +383,9 @@ void credited_chunks() {
         }
     };
     check(KvManager::chunk_reserve(limits.step_tokens) == 180, "chunks: a reserve of 180");
-    step(0, 8, 64, 10, 11, 105);
-    step(8, 2, 256, 10, 74, 105);
-    step(10, 1, 512, 15, 153, 205);
+    step(0, 8, 64, 10, 11);
+    step(8, 2, 256, 10, 74);
+    step(10, 1, 512, 15, 153);
 }
 
 // Refusals happen exactly when the pages are spoken for, and never later.

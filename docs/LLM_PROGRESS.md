@@ -1575,7 +1575,7 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
   step's first chunks after fully credited windows fit the chunk reserve
   however many they are, at most 5 (ceil(step/16) - 1) pages over together,
   once each earlier step's chunks are let go by their sequences' next
-  prepare (`credited_chunks`, a step of 512 and a reserve of 180, exact:
+  prepare or release (`credited_chunks`, a step of 512 and a reserve of 180, exact:
   eight of 64 tokens 88 over, two of 256 148 over, one of 512 153 over).
   The engine bench's 24 and 32 warm conversations (distinct prefixes) run:
   1,368 and 1,571 tok/s together on 714468bf (1,363 and 1,570 with the

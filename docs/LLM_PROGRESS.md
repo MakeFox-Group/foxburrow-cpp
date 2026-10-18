@@ -1716,6 +1716,41 @@ queue behind each other, not behind the card.
 first token cached p50 0.35 s (p99 1.17), cold p50 2.5 s (max 5.5). 4x: at
 most 8, replies p50 102 tok/s, cached p50 0.41 s (p99 4.79), none refused.
 
+**Every conversation large** (`--size`: each conversation's prompt pinned
+near 32K, or near 60K for those prod had long, the busiest 15 minutes'
+arrivals as prod had them; 64K cap):
+
+| each about | at | at once, at most (share at 0 / 1 / 2+) | reply rate p50 (p90) | first token, cached: p50 / p99 | cold reads: p50 / max | refused |
+|---|---|---|---|---|---|---|
+| 32K | 1x | 5 (50% / 35% / 15%) | 154 tok/s (184) | 0.59 / 9.33 s | 6.5 / 10.1 s | 0 |
+| 32K | 2x | 8 (18% / 26% / 56%) | 96 (174) | 0.84 / 9.25 s | 7.4 / 11.8 s | 0 |
+| 32K | 4x | 11 (busy 99.8%; 4-8 for 64%) | 55 (95) | 0.79 / 9.06 s | 8.3 / 11.8 s | 0 |
+| up to 60K | 1x | 7 (45% / 34% / 21%) | 152 (199) | 0.53 / 19.4 s | 14.7 / 18.1 s | 2 (context) |
+| up to 60K | 2x | 10 (9% / 18% / 73%) | 60 (166) | 0.63 / 20.2 s | 17.0 / 27.7 s | 0 |
+
+So for "how many at once": the card held 11 conversations of 32K each at
+once without refusing one (its admission estimate is 11 at 32K, Block 12's
+pool), 10 of up to 60K; what it costs is per-conversation speed, from
+150-175 tok/s alone to 55-60 tok/s at 10-11, and cold reads of a whole 32K
+conversation at 4,000-5,000 tok/s (6-12 s) when the RAM tier does not have
+it (7-33 restores a run, 0.3-1.7 s in all). The two refusals at 60K were
+prompts the driver pinned at 60K plus the bot's 2,500 reply tokens past the
+64K context: the budget the bot gives the local model (Waiting on the
+owner) is what keeps those out.
+
+**The bot, live (2026-10-18 17:37-17:45, test bot 492da9d5 with the
+VM as a worker and its provider BURROW; Arden as the user, three turns
+about the picture he made last):** turn 1 went to maltose-gpuvm GPU 0,
+admitted (prompt 22,211, estimated 25,109; 1,067 tokens of reply), the
+image as its JPEG (the daemon running then predated the encoder in its
+llm[]); turn 2, after the daemon's rebuild, queued an EMBED, encoded on the
+VM's 5070 (1,092 tokens, encoder bb36a8f0) and waited 1.26 s for, sent
+inline (prompt 22,282); turn 3 sent it by reference and found 22,208 of
+22,352 tokens cached. Both answers described the picture. (A turn between
+them met the daemon restarting: "no burrow serves" it, the chain moved on.)
+The EMBED's stage rows are refused until `queue_stages.stage` has
+`LOAD_EMBED` and `EMBED` (Waiting on the owner).
+
 ## Waiting on the owner (2026-10-18)
 
 - **§6.5's two schema changes are on the test DB** (owner, 2026-10-18:
@@ -1743,6 +1778,23 @@ most 8, replies p50 102 tok/s, cached p50 0.41 s (p99 4.79), none refused.
   prod's schema as it stands: its provider reads `kind` as text, so
   without the column every provider is `OPENAI`, and nothing makes an
   EMBED row yet.
+- **A third change, found by the live test: `queue_stages.stage` lacks the
+  daemon's `LOAD_EMBED` and `EMBED`** (the only two of its 41 stage names it
+  lacks), so each EMBED's timing rows are refused ("stage_timing insert
+  failed", nothing else breaks). Not covered by the 2026-10-18 approval
+  (§6.5's two changes), so not run on test either. For test, then prod, on
+  the owner's order: `SHOW CREATE TABLE queue_stages` first (the column
+  must be exactly the 42 values below, NOT NULL, no comment; the table is
+  partitioned by `started_at`, and `stage` is indexed: if the server cannot
+  append in place, INSTANT refuses rather than rebuilding), then, as above
+  (`lock_wait_timeout = 5`, retry on 1205):
+
+  ```sql
+  ALTER TABLE queue_stages MODIFY COLUMN stage
+    enum('LOAD_CHECKPOINT','LOAD_UNET','LOAD_VAE','LOAD_CLIP_L','LOAD_CLIP_G','LOAD_LORA','LOAD_ESRGAN','LOAD_DIT','LOAD_TEXT_ENCODER','LOAD_VLM','LOAD_BGREMOVE','LOAD_CONNECTOR','BAKE_LORA','APPLY_LORA','TEXT_ENCODE','CONNECT','INIT_LATENT','DENOISE_BASE','DENOISE_HIRES','DIT_SAMPLE','VAE_ENCODE','VAE_DECODE','VAE_DECODE_TILED','ESRGAN','FINALIZE','ENHANCE_SOURCE','EVICT','XFER_OUT','XFER_IN','UPSCALE','TAG','CAPTION','BGREMOVE','VLM','UNKNOWN','TRAIN','TRAIN_PREP','TRAIN_DECODE','TRAIN_SAVE','TRAIN_STATE','TRAIN_EXPORT','TRAIN_PREVIEW','LOAD_EMBED','EMBED') NOT NULL
+    COMMENT 'the burrow''s StageKind of this row (stage.cpp to_string): a load (LOAD_*), a step of a job, or UNKNOWN; LOAD_EMBED/EMBED are the LLM''s image encoding'
+    , ALGORITHM=INSTANT, LOCK=NONE;
+  ```
 - **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
   a later date ... come back to it only after ALL other work is
   complete."** Not built.
@@ -1777,9 +1829,12 @@ most 8, replies p50 102 tok/s, cached p50 0.41 s (p99 4.79), none refused.
 ## Open items
 
 - The streaming body parse of §4.2 (2297853c, fixes db086e3e, f733806d,
-  406889bb) runs once the daemon is rebuilt after the load matrix: the
-  endpoint smoke test's body checks then.
-- The bot's EMBED path (§6B.3): queue rows, claims, results into the RAM
-  cache, image_embeds by reference or inline with the 409 resend. With one
-  LLM burrow that encodes its own images (maltose-gpuvm's 5070) the raw
-  JPEG path serves today.
+  406889bb) ran in the endpoint smoke test after the load matrix: 46 of 47,
+  the one failure a real bug (a text part's image_embeds data string
+  refused 400 instead of left alone), fixed in e8d6a4e5; the smoke test
+  runs again once the daemon is rebuilt after post_matrix.
+- The bot's EMBED path (§6B.3) is built (bot 7c12b29d, audit fixes
+  be39a7f5..c9a46526) and ran live (above). The VM's `[server] api_token`
+  is commented out (local file, 2026-10-18): the bot's worker connection
+  sends none, as every burrow of the fleet runs without one; the LLM
+  routes keep `[llm] api_key`.

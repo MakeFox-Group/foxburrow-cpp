@@ -251,7 +251,7 @@ private:
 // decoded the moment it is complete into its own bytes, `staged`, the tree
 // holding its index there instead -- so at most one image's base64 is held at
 // a time, beside the text. (But where the part's "type" came before its
-// image_embeds and is not image_embeds, its data is left the client's string,
+// image_embeds and is another string, its data is left the client's string,
 // whole, in the tree, as any text field is: collect_images ignores such a
 // part, unless a later repeated "type" makes it an image_embeds part, whose
 // string data it then decodes. JSON's key order does not let the type always

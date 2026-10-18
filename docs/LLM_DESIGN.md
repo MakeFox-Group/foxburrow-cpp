@@ -2367,7 +2367,10 @@ copied to the burrow):
    (3090 Ti) and sm_120 (5070) (A.6). A systemd unit from
    `conf/foxburrow.service.in`.
 3. **INI:**
-   - `[server]` with `io_threads` sized for the HTTP pool rule (§4.2).
+   - `[server]` with `io_threads` sized for the HTTP pool rule (§4.2), and no
+     `api_token`, as every burrow of the fleet: the bot's worker connection
+     sends none (found 2026-10-18, the VM's first connection as the test bot's
+     worker: a 401). The LLM routes keep their own `[llm] api_key`.
    - `[llm]`: the model directory (`~/models/gemma4-26b-qat-heretic-w4g32`, our
      int4 build), `api_key`, engine settings.
    - `[dirs] embed` for the vision tower, read from the same checkpoint's

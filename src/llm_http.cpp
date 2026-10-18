@@ -250,10 +250,13 @@ private:
 // each image_embeds part of a message (messages[i].content[j].image_embeds.data):
 // decoded the moment it is complete into its own bytes, `staged`, the tree
 // holding its index there instead -- so at most one image's base64 is held at
-// a time, beside the text. (Where the part's "type" came before its
+// a time, beside the text. (But where the part's "type" came before its
 // image_embeds and is not image_embeds, its data is left the client's string,
-// as collect_images ignores such a part; JSON's key order does not let the
-// type always be known first.) A client's own value there that is no string
+// whole, in the tree, as any text field is: collect_images ignores such a
+// part, unless a later repeated "type" makes it an image_embeds part, whose
+// string data it then decodes. JSON's key order does not let the type always
+// be known first. The body limit bounds such strings as it bounds text.) A
+// client's own value there that is no string
 // is refused (an index is the parser's alone). nlohmann's SAX parser keeps
 // its own stack of the nesting, not the call stack; this one a pointer a
 // level, and the keys of the first six levels only, the only ones the path
@@ -275,7 +278,8 @@ public:
 
     bool string(string_t& v) override {
         // (a string anywhere else, or the data of a part whose type came first and is another, is kept
-        // as it is: value()'s refusal is for what is no string at the data path)
+        // as it is; it does not go through value(), which refuses any value but null at the data path:
+        // that refusal is for numbers and the like there, never for a client's string)
         if (!at_image_data()) return place(Json(std::move(v))) != nullptr;
         try {
             staged.push_back(base64_bytes(v, "image_embeds data"));

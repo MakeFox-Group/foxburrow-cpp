@@ -128,6 +128,12 @@ struct EngineConfig {
     // was given the rest of the context and held it all from admission).
     // (The engine check sets it small, so a short reply grows and parks.)
     std::int64_t reply_reserve = 1024;
+    // A probe: the engine captures its decode graphs and runs the largest
+    // steps it would take (a whole step of prompt at the context's end, as
+    // one part and as one part a slot; an eager decode of every slot past
+    // the graphs), then serves nothing. What the card gave them beyond the
+    // pool is the working set the real pool leaves room for (LlmService).
+    bool measure = false;
 };
 
 class Engine {
@@ -163,6 +169,8 @@ public:
     std::vector<Submitted> submit_all(std::vector<GenerationRequest> requests);
 
     KvManager::Stats kv_stats() const { return kv_.stats(); }
+    // A probe's (EngineConfig::measure) failure, empty when its steps ran.
+    const std::string& measure_failure() const { return measure_failure_; }
     // Sequences parked so far (the pool could not fund a reply's growth).
     std::uint64_t parks() const { return parks_.load(std::memory_order_relaxed); }
     const EngineConfig& config() const { return config_; }
@@ -199,10 +207,13 @@ private:
     Lane decode_lane_, prompt_lane_;
     at::cuda::CUDAEvent decoded_{cudaEventDisableTiming};
 
-    // Decode steps of up to kGemvMaxTokens sequences replay a CUDA graph
+    // Decode steps of up to every slot (32 at most) replay a CUDA graph
     // captured per batch bucket at startup, over these static inputs. Row
     // `config.slots` of the page tables is the padding rows' scratch row.
     std::vector<std::unique_ptr<DecodeGraph>> graphs_;
+    std::string measure_failure_;
+    // The probe's steps (EngineConfig::measure), on the engine thread.
+    void run_largest_steps();
     torch::Tensor g_tokens_, g_positions64_, g_positions_, g_rows_, g_visible_, g_sample_, g_tables_;
     torch::Tensor bit_shifts_;   // int32 0..31 on the card: unpacks grammar bitmasks
     std::int64_t table_pages_ = 0;
@@ -278,8 +289,11 @@ private:
     // One sequence's share of a step: tokens [from, to), sampled after if `sample`.
     struct Part { Sequence* s; std::int64_t from, to; bool sample; };
     // A sampled row of the step and what the batched draw left on the host for
-    // it: the greedy token, or the row's top-k (scaled by its temperature,
-    // largest first) for the top-p pick; neither: emit() draws from the row.
+    // it: the token (greedy, or drawn over the whole vocabulary), or the row's
+    // top-k (scaled by its temperature, largest first) for the top-p pick;
+    // with log-probabilities, the chosen token's (each top-k candidate's, in
+    // the same order) and the row's best. Neither token nor top-k: a row the
+    // draw left alone (its grammar failed or allows nothing), which emit() fails.
     struct Pending {
         Sequence* s;
         torch::Tensor row;   // its logits, unmasked
@@ -287,6 +301,10 @@ private:
         const float* values = nullptr;
         const std::int64_t* indices = nullptr;
         std::int64_t k = 0;
+        const float* chosen_logprobs = nullptr;
+        const float* top_values = nullptr;
+        const std::int64_t* top_indices = nullptr;
+        std::int64_t top_n = 0;
     };
 
     // The prompt chunk in flight on the prompt lane, at most one: its parts,
@@ -334,13 +352,12 @@ private:
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.
     static void fill_mask(Sequence& s);
-    // Every pending row's draw in a few batched launches and one copy to the
-    // host. The returned tensors are the pinned host buffers the rows point into.
+    // Every pending row's draw in a few batched launches and one wait for the
+    // card. The returned tensors are the pinned host buffers the rows point into.
     std::vector<torch::Tensor> draw_all(std::vector<Pending>& rows, const torch::Tensor& allowed);
-    // Sample the sequence's next token (from the batched draw, or else from its
-    // logits row, masked by its row of `allowed` when it has a grammar mask
-    // this step) and deliver it; true when the sequence is finished.
-    bool emit(const Pending& row, const torch::Tensor& allowed);
+    // The sequence's next token from the batched draw (the top-p pick of a
+    // top-k row made here), delivered; true when the sequence is finished.
+    bool emit(const Pending& row);
 };
 
 }  // namespace foxburrow::gemma4

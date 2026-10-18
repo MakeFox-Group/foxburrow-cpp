@@ -435,10 +435,10 @@ torch::Tensor rms_norm(const torch::Tensor& x, const torch::Tensor& weight, doub
 torch::Tensor linear(const torch::Tensor& x, const Linear& l, bool fast) {
     if (fast && l.int4() && x.dim() == 2 && x.size(0) <= kGemvChunkTokens) {
         const auto xc = x.contiguous();
-        if (xc.size(0) <= kGemvMaxTokens) return int4_gemv(xc, l.packed, l.scales);
+        if (xc.size(0) <= kGemvWideTokens) return int4_gemv(xc, l.packed, l.scales);
         std::vector<torch::Tensor> parts;
-        for (std::int64_t r = 0; r < xc.size(0); r += kGemvMaxTokens)
-            parts.push_back(int4_gemv(xc.narrow(0, r, std::min(kGemvMaxTokens, xc.size(0) - r)), l.packed, l.scales));
+        for (std::int64_t r = 0; r < xc.size(0); r += kGemvWideTokens)
+            parts.push_back(int4_gemv(xc.narrow(0, r, std::min(kGemvWideTokens, xc.size(0) - r)), l.packed, l.scales));
         return torch::cat(parts, 0);
     }
     return torch::matmul(x, (l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense).t());
@@ -543,11 +543,11 @@ std::optional<std::vector<torch::Tensor>> linear_parts(const torch::Tensor& x, c
     if (!stacked.int4() || !x.is_cuda() || x.dim() != 2 || x.size(0) < 1 || x.size(0) > kGemvChunkTokens)
         return std::nullopt;
     const auto xc = x.contiguous();
-    if (xc.size(0) <= kGemvMaxTokens) return int4_gemv_split(xc, stacked.packed, stacked.scales, sizes);
-    // (in slices of kGemvMaxTokens rows, as linear does, each part joined)
+    if (xc.size(0) <= kGemvWideTokens) return int4_gemv_split(xc, stacked.packed, stacked.scales, sizes);
+    // (in slices of kGemvWideTokens rows, as linear does, each part joined)
     std::vector<std::vector<torch::Tensor>> slices(sizes.size());
-    for (std::int64_t r = 0; r < xc.size(0); r += kGemvMaxTokens) {
-        auto parts = int4_gemv_split(xc.narrow(0, r, std::min(kGemvMaxTokens, xc.size(0) - r)), stacked.packed,
+    for (std::int64_t r = 0; r < xc.size(0); r += kGemvWideTokens) {
+        auto parts = int4_gemv_split(xc.narrow(0, r, std::min(kGemvWideTokens, xc.size(0) - r)), stacked.packed,
                                      stacked.scales, sizes);
         for (std::size_t p = 0; p < parts.size(); ++p) slices[p].push_back(std::move(parts[p]));
     }
@@ -581,9 +581,21 @@ torch::Tensor logits(const Weights& w, const torch::Tensor& hidden) {
     const auto& c = w.config;
     // A step whose prompt chunks all end mid-prompt samples nothing.
     if (hidden.size(0) == 0) return torch::empty({0, c.vocab}, hidden.options().dtype(torch::kFloat32));
-    // A few rows (decode): the int4 table read once, in registers.
-    if (hidden.is_cuda() && hidden.size(0) <= kGemvMaxTokens) {
-        const auto out = int4_gemv(hidden.to(torch::kBFloat16).contiguous(), w.embed.packed, w.embed.scales, true);
+    // A few rows (decode): the int4 table read once a slice of
+    // kGemvWideTokens rows, in registers. (Past 16 rows these went to the
+    // dequantised path below: the whole table widened to fp32 a step.)
+    if (hidden.is_cuda() && hidden.size(0) <= kGemvChunkTokens) {
+        const auto h = hidden.to(torch::kBFloat16).contiguous();
+        torch::Tensor out;
+        if (h.size(0) <= kGemvWideTokens) {
+            out = int4_gemv(h, w.embed.packed, w.embed.scales, true);
+        } else {
+            std::vector<torch::Tensor> parts;
+            for (std::int64_t r = 0; r < h.size(0); r += kGemvWideTokens)
+                parts.push_back(int4_gemv(h.narrow(0, r, std::min(kGemvWideTokens, h.size(0) - r)), w.embed.packed,
+                                          w.embed.scales, true));
+            out = torch::cat(parts, 0);
+        }
         return torch::tanh(out / c.final_softcap) * c.final_softcap;
     }
     auto out = torch::empty({hidden.size(0), c.vocab}, hidden.options().dtype(torch::kFloat32));

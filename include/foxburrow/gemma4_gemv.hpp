@@ -16,15 +16,20 @@
 
 namespace foxburrow::gemma4 {
 
-// The most tokens one launch of these kernels serves.
+// The most tokens one launch of the expert kernels serves.
 inline constexpr std::int64_t kGemvMaxTokens = 16;
+// The most tokens one launch of int4_gemv and int4_gemv_split serves (the
+// tensor-core kernel's 8-token column groups, up to four): a decode step of
+// up to 32 sequences reads each dense weight once.
+inline constexpr std::int64_t kGemvWideTokens = 32;
 // The most tokens served by these kernels at all, in slices of
-// kGemvMaxTokens; beyond it the dequantise-then-matmul path wins, the weights'
-// re-reading per slice outgrowing one dequantised copy.
+// kGemvWideTokens (the experts' of kGemvMaxTokens); beyond it the
+// dequantise-then-matmul path wins, the weights' re-reading per slice
+// outgrowing one dequantised copy.
 inline constexpr std::int64_t kGemvChunkTokens = 64;
 
 // y [M, N] = x [M, K] W^T for an int4 W: packed int32 [N, K/8], scales bf16
-// [N, K/32]. x bf16, M <= kGemvMaxTokens; y bf16, or fp32 (the LM head's logits).
+// [N, K/32]. x bf16, M <= kGemvWideTokens; y bf16, or fp32 (the LM head's logits).
 torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales,
                         bool fp32_out = false);
 

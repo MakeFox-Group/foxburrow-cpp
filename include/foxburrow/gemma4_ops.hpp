@@ -33,7 +33,7 @@ torch::Tensor sliding_inv_freq(const TextConfig& c, torch::Device device);
 torch::Tensor global_inv_freq(const TextConfig& c, torch::Device device);
 
 // A stacked int4 projection set (Layer::qkv, gate_up) on few tokens: its
-// parts, each [T, sizes[i]], from one GEMV launch per kGemvMaxTokens rows.
+// parts, each [T, sizes[i]], from one GEMV launch per kGemvWideTokens rows.
 // Nullopt where that path does not serve (no stack, off the card, T outside
 // 1..kGemvChunkTokens): the caller then runs each projection.
 std::optional<std::vector<torch::Tensor>> linear_parts(const torch::Tensor& x, const Linear& stacked,

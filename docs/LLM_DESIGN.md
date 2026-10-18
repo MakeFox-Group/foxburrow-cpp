@@ -598,6 +598,18 @@ Lessons:
   model read (owner, 2026-10-16). Vision quality is Gemma's own limit, which
   fine-tuning addresses, not the transport.
 
+**Measured against this stopgap, 2026-10-17** (the same card, the same int4
+weights, bf16 KV in both, the same client, `tools/llm/bench_interference.py`;
+docs/LLM_PROGRESS.md has the runs). Wins to keep:
+- Four conversations of 21,004-31,152 tokens: vLLM held 1.39 conversations
+  of 32K (45,476 tokens of KV), refused the one past 32K and ran the others
+  two at a time, about 187 tok/s together; foxburrow ran all four at once,
+  97 tok/s each, **388 together (2.1×)**, with 64K of context.
+- A new 23K prompt beside them: first token **43.7 s** in vLLM (queued),
+  **6.07 s** in foxburrow, the four still decoding at 39 tok/s.
+- A 22K prompt alone: 4.48 s against 4.13 s. One conversation at short
+  context: about 146 tok/s against 213.
+
 ## 4. Where it lives in foxburrow
 
 ### 4.1 The LLM card
@@ -858,6 +870,16 @@ each read and write (`SocketDeadline`).
   reading).
 - **The budget is a measured setting:** prompt-read speed against the decode
   stall it causes for others.
+- **Built and kept (measured 2026-10-17): decode and prompt lanes.** Decode
+  steps run on a high-priority stream (with its own expert stream), prompt
+  chunks on a low-priority one beside them, at most one chunk in flight,
+  ordered on the card where pages change hands. Sharing one step, three
+  conversations decoding at 20K fell to 3.8 tok/s during an uncached 30K
+  read, and smaller step budgets did not cure it (a step's fixed costs, every
+  expert and the whole context's attention, stay); with the lanes they keep
+  36-39 tok/s each, and a new 23K prompt beside four conversations reaches its
+  first token in 6.07 s (vLLM on the same card: 43.7 s). Do not merge the
+  lanes back into one step.
 - **The CPU never stalls the GPU** (SGLang's zero-overhead scheduler, NanoFlow,
   TensorRT-LLM's overlap scheduler).
   - The engine runs one step ahead on the CPU: scheduling, block allocation,
@@ -887,11 +909,22 @@ each read and write (`SocketDeadline`).
   - **A block is 16 tokens** in both groups. One block in fp8 is:
     - global: 16 × 2 heads × 512 = 16 KiB per layer, 80 KiB for the 5 layers;
     - sliding: 16 × 8 × 256 × 2 = 64 KiB per layer, 1.6 MiB for the 25 layers.
+  - **Built differently, kept (a better decision, 2026-10-16):** one pool of
+    equal pages for every layer, in six groups of five layers: the global
+    group's pages hold 64 tokens of `n`, the five sliding groups' 16 tokens of
+    K and V, both 640 KiB in bf16. Equal pages give one pool with no split
+    between global and sliding memory fixed in advance (REQUIREMENTS 10);
+    16-token blocks in both groups differ in size twentyfold and would need
+    two pools or a two-size allocator. The cost: prefix reuse moves in steps
+    of 64 tokens, so a new turn re-reads at most 63 more tokens (about
+    10 ms). Do not go back to 16-token global blocks.
   - **Blocks are allocated in 2 MiB-aligned segments** (A.2), so the KV claim
     can later be resized.
   - **Sequence slots:** `llm_slots` per card in INI, default 32, above the
     roughly 27 conversations that fit at 32K. Decode CUDA graphs are captured
-    for batch buckets 1, 2, 4, 8, 16, 24 and 32.
+    for batch buckets 1, 2, 4, 8, 16, 24 and 32 (built 2026-10-17, up to the
+    first bucket that holds every slot; the tensor-core GEMV serves up to 32
+    tokens in one launch, so a step of 32 reads each dense weight once).
   - Admission (§5.3), not the slot count, is what normally limits
     concurrency.
 - **Two groups:**
@@ -913,6 +946,10 @@ each read and write (`SocketDeadline`).
     and INT8 options.
   - **If fp8 fails that gate, the cache is bf16 and capacity halves:** about 13
     conversations at 32K and 8 at 64K (§2C), still above the goal of 3-4.
+  - **Owner, 2026-10-17: discussed, the cache stays bf16 as built.** Quality
+    matters more than capacity for now, and bf16 is the reference's own
+    precision. This fp8 item and its gate stay in the design, not built, and
+    are not an audit deviation.
 - **Prefix caching:** a hash chain over full blocks, per group. A new turn of a
   conversation reuses everything up to its first changed block.
   - **Image positions must be part of the hash.** Every image's placeholder
@@ -928,6 +965,15 @@ each read and write (`SocketDeadline`).
       bot's system prompt is the last thing to go;
     - cache-aware ordering of admissions, so requests that share a cached
       prefix are admitted together.
+  - **Built as hash chains, kept (2026-10-16):** a SHA-256 chain hash per
+    full block per group (image digests included), looked up block by
+    block: the same longest-prefix match as the radix walk, and eviction
+    least-recently-used deepest first, so a shared trunk goes last, as the
+    radix tree's leaf-first eviction (vLLM's prefix cache is built this
+    way). What only the tree was to add is built on the hashes: spanning the
+    RAM tier comes with §5.4. Cache-aware reordering of admissions is not
+    applied: §5.3's queue is first fit in arrival order (owner,
+    2026-10-17), which reordering would break.
 - **Any shared prefix is stored once**, for any client. The endpoint is a
   general-purpose OpenAI endpoint for many tasks (owner), so nothing here is
   bot-specific.
@@ -1042,6 +1088,13 @@ the card's own count is the authority here.
 
 - **Sampling:** temperature, top-p, top-k and seed on the GPU; logit soft-cap
   30 first.
+  - **Built (2026-10-17):** every sampled row of a step is drawn in one
+    batched pass on the card with one wait (greedy argmax; top-k; top-p over
+    the whole vocabulary, sorted, with the row's own uniform; the
+    log-probabilities of the rows that want them), the top-p pick among a
+    top-k row's at most 64 candidates on the host. A row at a time, each
+    waited on the card in turn, left it idle 0.8 ms between decode steps at
+    four conversations. §7 item 8's fused, sorting-free kernel is still to do.
 - **Stopping:** end-of-turn, `max_tokens`, `stop` strings, and grammar
   completion.
 
@@ -1434,8 +1487,20 @@ is each card's staging ring** (`config.hpp:231-244`). The LLM keeps to that:
     which loses every host pool anyway, so a reload is from disk in either
     case. It saves about 15.5 GB of host RAM.
   - The load path is in Appendix A.3.
+  - **Owner, 2026-10-17: reading into RAM during load is acceptable; the
+    load uses the existing `SafetensorsFile::open` and stays as built.** Each
+    shard is read whole into RAM while it loads and released once its
+    tensors are on the card. Verified 2026-10-17 on the running daemon: no
+    copy of the weights stays in RAM after the load (the only memory under
+    the weight buffers' NUMA placement is the vision tower's master). The
+    staging-ring loader of A.3 item 1 is not to be built.
 - **The vision tower's host master stays in a `[cache-N]` pool**, because any
   permitted card may need to load it.
+  - **Built (owner, 2026-10-17: it must be cached alongside any other model
+    in a standard cache pool):** `EmbedderCache::prepare` makes it a master
+    in `ModelCache::system().pool_for(...)` (the `embed` type, in whichever
+    `[cache-N]` claims it), and its copy on a card is an ordinary resident
+    component that can be unloaded like any other.
 - **GPU KV pool and prefix cache:** inside the seat's claim (§5.2).
 - **RAM KV tier (owner, 2026-10-16):** a new host pool type (`llm_kv`) in the
   existing host memory domain.
@@ -1662,9 +1727,21 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      processed on one KV load (16 q / 2 kv heads), as TensorRT-LLM's XQA does.
    - Replaces vLLM's tile-16 fallback, the likely cause of prompt-read speed
      falling from 5.2K to 4.0K tok/s as prompts grow.
+   - **Built (2026-10-16/17).** Prompt read: tensor-core online softmax
+     with `n` loaded once for QK and PV, global keys formed once a step per
+     sequence (a 2,048-token chunk at 28,672: 72.0 → 52.2 ms a global
+     layer). Decode: split-KV, 8 query heads on one KV load; at 4 × 30K the
+     global layers read at about 730 GB/s. Measured and dropped, not to be
+     retried as they were: two cp.async stages in the global prompt kernel
+     (they fit only at 16 keys: 52.0 → 52.7 ms) and QKᵀ in four independent
+     MMA chains (52.0 → 53.6 ms). Open: the global prompt kernel runs at
+     about 38 of 80 TFLOPS.
 2. **Sliding-layer attention, hd256, window 1024:** the same two kernels
    specialised for the window, with a bounded KV range. Blocks behind the
    window stay as evictable prefix cache (§5.2).
+   - **Built (2026-10-16/17)**, the prompt kernel with two cp.async stages
+     (a win, kept: 0.848 → 0.787 ms a 2,048-token chunk at 28,672); decode
+     at about 770 GB/s at 4 × 30K.
 3. **INT8 attention for prompt reads** (SageAttention-style):
    - QKᵀ in INT8 MMA, with per-block K smoothing;
    - PV in FP16 with FP16 accumulation;
@@ -1681,6 +1758,13 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
    - Weights repacked at load into the kernel's interleaved layout.
    - `src/nvfp4_w4a16.cu` and `src/sage/{mma,cp_async,permuted_smem}.cuh` are
      the in-tree starting points.
+   - **Built for decode (2026-10-16/17):** a tensor-core int4 GEMV for 2-32
+     tokens (mma.sync m16n8k16, weights by 128-byte rows through cp.async,
+     ldmatrix, a token's sums the same at any batch width), q/k/v and
+     gate/up each one launch over their stacked rows, the scalar kernel for
+     one token. The bf16 `o_proj` through cuBLAS. Prompt chunks past 64
+     tokens dequantise then multiply in cuBLAS: the Marlin-style prompt GEMM
+     is still to do.
 5. **Prompt-read GEMMs in W4A8** (QServe-style):
    - per-token INT8 activations, int4 weights widened to int8, INT8 MMA at 4×
      the FP32-accumulate peak; QServe reports +61-70% prompt-read throughput
@@ -1694,12 +1778,23 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      reduction.
    - **Prompt read:** token permutation into expert groups, a grouped GEMM, and
      a persistent down projection with the un-permute fused.
+   - **Built (2026-10-16/17):** prompt read as a grouped tensor-core GEMM
+     routed on the card, GeGLU in the gate/up epilogue, the routing weight in
+     down's, its grid ordered column tiles first so a row tile's inputs come
+     from L2 (a win, kept: a 30K prompt 6.78 → 5.92 s). Decode as two
+     launches (gate/up with GeGLU; down with the slots' weighted sum), each
+     at 75-85% of DRAM at 4 × 30K. The one-launch persistent decode kernel
+     is still to do.
 7. **KV quantisation and the cache write:** RoPE (partial, proportional),
    quantisation and the paged write fused into one kernel.
    - fp8_e5m2 (2 mantissa bits) is compared against **INT8 KV with per-token,
      per-head scales** at the same size: INT8 is more precise and feeds item 3's
      INT8 MMA directly.
    - The more accurate one at equal size wins (§8).
+   - **Built for bf16 (2026-10-16):** a decode layer's prologue, q's norm and
+     RoPE and the step's keys and values (sliding: K normed and rotated, V
+     normed; global: `n`) into their pages, in one launch, bit for bit the op
+     chain. The quantisation waits with fp8 (§5.2, owner 2026-10-17).
 8. **LM head:**
    - **int4, lossless, from QAT** (§2C): the embedding table is 100% on the
      learned grid. 1.48 GB → 0.42 GB per step, about 30% of decode traffic,
@@ -1710,6 +1805,10 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
    - Fused with soft-cap, temperature and **sorting-free top-k/top-p
      rejection sampling** (FlashInfer's method), so the logits never round-trip
      memory.
+   - **Built (2026-10-16):** the int4 head, lossless (100.000% of 23,068,672
+     groups on the QAT grid), through the tensor-core GEMV (about 576 µs a
+     step); the embedding lookup dequantises only its rows. The fused
+     sampling is still to do (§5.5 says what is built).
 9. **Small-op fusions:**
    - RMSNorm (weight applied directly, §2A) with the residual add, the
      `layer_scalar` multiply, and the next GEMM's input where the layout
@@ -1718,8 +1817,14 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      renormalise, per-expert scale) as one kernel feeding item 6;
    - embedding × sqrt(hidden) fused into the lookup;
    - the vision projector (1152 → 2816, §6.1) fused with its RMSNorm.
+   - **Built (2026-10-16/17):** the norms and residual adds between a
+     layer's matrix work in two launches a layer (the attention tail, which
+     also makes the router's input; the feed-forward tail, which also makes
+     the next layer's input norm), bit for bit the op chain; the router in
+     two launches.
 10. **Launch overhead:**
-    - the decode step is CUDA-graph replayed per batch-size bucket;
+    - the decode step is CUDA-graph replayed per batch-size bucket (built:
+      37 → 107 tok/s on the first kernels; buckets 1-32 since 2026-10-17);
     - **per-layer persistent fused kernels next, then a whole-step megakernel**
       (as MPK and Hazy Research's megakernels) once the parts are proven.
       Kernel-per-operator dispatch is about 15% of decode time in published
@@ -1878,7 +1983,11 @@ Nothing is open for now.
 
 ## 10. Work order
 
-Not started: the owner's order is design only for now.
+Started 2026-10-16; what is built and measured is in docs/LLM_PROGRESS.md.
+**Owner, 2026-10-17:** the performance and quality items first, easiest
+first, several at a time with the testing done once a block of them is
+written; a better decision or a measured win is marked where the design
+describes it, so a later audit does not undo it.
 
 0. Remove the captioning/VLM code (§1). Build the test corpus and the driver
    (§8A) first, since every later step is measured with them. Install the burrow
@@ -2308,7 +2417,9 @@ enforces, and the **new API** this design needs. Statements marked
   - new directories go under `[dirs]` (`DirsConfig`, `config.hpp:80`).
 
 **New API**
-1. **LLM weights with no host master.**
+1. **LLM weights with no host master.** *(Superseded, owner 2026-10-17: the
+   weights load through `SafetensorsFile::open`, a shard at a time, and no
+   master is kept; this streamed loader is not to be built. See §6A.3.)*
    - `Model<T>`/`ModelPool` assume a master; one with zero bytes is reaped
      (`model_cache.hpp:348`).
    - The LLM weights are therefore a seat-owned module outside `ModelPool`:

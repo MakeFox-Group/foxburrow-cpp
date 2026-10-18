@@ -204,7 +204,7 @@ __global__ void gemv_kernel(const __nv_bfloat16* __restrict__ x, const std::uint
     }
 }
 
-// ---- Tensor cores for 2 to 16 tokens ------------------------------------------
+// ---- Tensor cores for 2 to 32 tokens ------------------------------------------
 //
 // mma.sync m16n8k16 (bf16 in, fp32 accumulate): A is 16 weight rows, B 8
 // tokens. A lane (g = lane / 4, t = lane % 4) holds word t of each 32-column
@@ -490,7 +490,8 @@ __global__ void __launch_bounds__(32 * kTcMaxWarps) tc_gemv_kernel(const __nv_bf
 template <typename Out>
 void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv_bfloat16* scales,
                  const GemvOut<Out>& out, int M, int N, int K, cudaStream_t stream) {
-    static_assert(kGemvMaxTokens == 16, "launch_gemv's widths end at kGemvMaxTokens");
+    static_assert(kGemvWideTokens == 32, "launch_gemv's widths end at kGemvWideTokens");
+    static_assert(kGemvMaxTokens == 16, "the scalar kernel's widths end at kGemvMaxTokens");
     const int warps = tc_warps(K);
     // One or two warps keep three stages in flight, more keep one each (a
     // block within the 48 KB of shared memory a launch has unasked).
@@ -528,8 +529,26 @@ void launch_gemv(const __nv_bfloat16* x, const std::uint32_t* packed, const __nv
             else if (whole) deep ? launch(tc_gemv_kernel<Out, NT, 1, 4, true>) : launch(tc_gemv_kernel<Out, NT, 1, 2, true>);
             else deep ? launch(tc_gemv_kernel<Out, NT, 1, 4, false>) : launch(tc_gemv_kernel<Out, NT, 1, 2, false>);
         };
+        // (a token's sums are the same whatever NT: each 8-token group is
+        // summed on its own, in the same order)
         if (M <= 8) pick(std::integral_constant<int, 1>{});
-        else pick(std::integral_constant<int, 2>{});
+        else if (M <= 16) pick(std::integral_constant<int, 2>{});
+        else if (M <= 24) pick(std::integral_constant<int, 3>{});
+        else pick(std::integral_constant<int, 4>{});
+        return;
+    }
+    // The scalar kernel holds at most kGemvMaxTokens tokens' sums: more in
+    // slices of that many, each slice's rows of every part offset (a slice's
+    // x and outputs keep the alignment the whole had, so every slice takes
+    // this kernel too).
+    if (M > kGemvMaxTokens) {
+        for (int m0 = 0; m0 < M; m0 += static_cast<int>(kGemvMaxTokens)) {
+            GemvOut<Out> slice = out;
+            for (int p = 0; p < out.parts; ++p)
+                slice.y[p] += static_cast<long long>(m0) * (out.start[p + 1] - out.start[p]);
+            launch_gemv(x + static_cast<long long>(m0) * K, packed, scales, slice,
+                        std::min(static_cast<int>(kGemvMaxTokens), M - m0), N, K, stream);
+        }
         return;
     }
     const dim3 grid(static_cast<unsigned>((N + kWarps - 1) / kWarps)), block(32 * kWarps);
@@ -1136,7 +1155,7 @@ void require(bool ok, const char* what) {
 torch::Tensor int4_gemv(const torch::Tensor& x, const torch::Tensor& packed, const torch::Tensor& scales, bool fp32_out) {
     require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 [M, K]");
     const auto M = x.size(0), K = x.size(1), N = packed.size(0);
-    require(M >= 1 && M <= kGemvMaxTokens, "M out of range");
+    require(M >= 1 && M <= kGemvWideTokens, "M out of range");
     require(K % 32 == 0 && packed.scalar_type() == torch::kInt32 && packed.is_contiguous()
             && packed.sizes() == torch::IntArrayRef({N, K / 8}), "packed must be contiguous int32 [N, K/8]");
     require(scales.scalar_type() == torch::kBFloat16 && scales.is_contiguous()
@@ -1162,7 +1181,7 @@ std::vector<torch::Tensor> int4_gemv_split(const torch::Tensor& x, const torch::
     require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous() && x.is_cuda(),
             "x must be contiguous bf16 [M, K] on the card");
     const auto M = x.size(0), K = x.size(1), N = packed.size(0);
-    require(M >= 1 && M <= kGemvMaxTokens, "M out of range");
+    require(M >= 1 && M <= kGemvWideTokens, "M out of range");
     require(K % 32 == 0 && packed.scalar_type() == torch::kInt32 && packed.is_contiguous()
             && packed.sizes() == torch::IntArrayRef({N, K / 8}) && packed.device() == x.device(),
             "packed must be contiguous int32 [N, K/8] on x's card");

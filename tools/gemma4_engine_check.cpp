@@ -507,9 +507,10 @@ int main(int argc, char** argv) {
     cudaProfilerStop();
     std::cout << generated << " tokens in " << seconds << " s with " << cases.size() << " in flight\n";
 
-    // The batched draw (rows without log-probabilities) against the per-row
-    // draw (rows with them): the same tokens, greedy and seeded sampling.
-    // One case at a time, so both runs see the same batch and the same logits.
+    // The draw of rows with log-probabilities against rows without (their
+    // log-probabilities gathered beside the draw must not change it): the
+    // same tokens, greedy and seeded sampling. One case at a time, so both
+    // runs see the same batch and the same logits.
     auto run_one = [&](const std::vector<std::int32_t>& ids, bool logprobs, double temperature) {
         GenerationRequest r;
         r.prompt = ids;
@@ -538,10 +539,11 @@ int main(int argc, char** argv) {
         }
     // Then every case at once (submit_all: they enter the same step, and the
     // cache, warm from the runs above, gives both runs the same schedule),
-    // mixed temperatures and top-k: the batch's draw against its per-row draw.
+    // mixed temperatures and top-k (0: top-p over the whole vocabulary), with
+    // log-probabilities and without.
     auto run_batch = [&](bool logprobs) {
         const double temperatures[] = {0.0, 0.8, 1.0, 0.6};
-        const int top_ks[] = {64, 16, 40, 64};
+        const int top_ks[] = {64, 16, 0, 64};
         std::vector<GenerationRequest> requests;
         for (std::size_t n = 0; n < cases.size(); ++n) {
             GenerationRequest r;
@@ -585,7 +587,7 @@ int main(int argc, char** argv) {
     const bool same_schedule = cached_with == cached_without;
     for (std::size_t n = 0; n < cases.size(); ++n)
         draws_ok = draws_ok && same_schedule && ran(batch_with[n]) && batch_with[n] == batch_without[n];
-    std::cout << "batched draw vs per-row draw, greedy and seeded, alone and " << cases.size()
+    std::cout << "draws with log-probabilities vs without, greedy and seeded, alone and " << cases.size()
               << " at once: " << (draws_ok ? "the same tokens" : same_schedule ? "DIFFER" : "NOT COMPARED: the two batch "
                                                                                  "runs found different cached prefixes")
               << "\n";

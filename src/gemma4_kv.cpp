@@ -101,11 +101,15 @@ KvManager::KvManager(KvLimits limits) : limits_(limits) {
     free_.reserve(pages_.size());
     for (auto p = static_cast<std::int32_t>(pages_.size()); p-- > 0;) free_.push_back(p);
     sequences_.resize(static_cast<std::size_t>(limits_.slots));
+    reserve_ = chunk_reserve(limits_.step_tokens);
+    if (reserve_ >= limits_.pages) broken("the pool cannot hold even the chunk reserve");
+}
+
+std::int64_t KvManager::chunk_reserve(std::int64_t step_tokens) {
     // A prompt chunk of C tokens holds up to ceil(C/16) + 1 sliding pages per
     // group beyond its window until the next step releases them; one step
     // reads at most step_tokens. prepare() refuses a chunk this cannot fund.
-    reserve_ = (kGroups - 1) * (ceil_div(limits_.step_tokens, kSlidingPageTokens) + 4);
-    if (reserve_ >= limits_.pages) broken("the pool cannot hold even the chunk reserve");
+    return (kGroups - 1) * (ceil_div(step_tokens, kSlidingPageTokens) + 4);
 }
 
 std::int64_t KvManager::sliding_limit(std::int64_t total_tokens) const {

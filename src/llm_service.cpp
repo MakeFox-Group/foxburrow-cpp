@@ -59,26 +59,45 @@ void LlmService::load() {
         spdlog::info("llm: '{}' accepts image encodings of encoder {}", settings_.name, encoder_identity_);
 
         // The KV pool is what the card has left once the weights are on it,
-        // less the working set of one full step (activations, dequantised
-        // matrices, the logits of every sampled row), measured as the
-        // reference step's peak would need: kept at a fixed fraction until
-        // the step's plan is computed from its geometry (§5, A.2), and the
-        // global keys a prompt step forms ahead at most on top.
-        std::size_t free = 0, total = 0;
-        if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cudaMemGetInfo failed");
+        // less the working set the engine's steps take beside it, measured:
+        // a probe engine on the least pool captures the decode graphs and
+        // runs the largest steps the engine takes (EngineConfig::measure),
+        // and what the card gave it beyond its pool is that working set
+        // (graphs, activations, dequantised matrices, the prompt keys formed
+        // ahead, the sampled rows' logits, library workspaces), as the
+        // allocator took it.
+        const auto card_free = [] {
+            std::size_t free = 0, total = 0;
+            if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cudaMemGetInfo failed");
+            return free;
+        };
         const std::int64_t page_bytes = gemma4::kLayersPerGroup * gemma4::kRegion * 2;
-        const std::size_t working = std::max<std::size_t>(std::size_t{3} << 30, free / 6)
-                                  + static_cast<std::size_t>(settings_.context * gemma4::kPromptKeyBytes);
-        if (free <= working + static_cast<std::size_t>(page_bytes) * 256)
-            throw std::runtime_error("not enough memory left for a KV pool (the step's working set holds " +
-                                     std::to_string(working >> 20) + " MiB, " +
-                                     std::to_string((settings_.context * gemma4::kPromptKeyBytes) >> 20) +
-                                     " MiB of it the context's prompt keys)");
         gemma4::EngineConfig config;
         config.slots = settings_.slots;
         config.context = settings_.context;
         config.step_tokens = settings_.step_tokens;
-        config.pages = static_cast<std::int64_t>((free - working) / static_cast<std::size_t>(page_bytes));
+        std::size_t working = 0;
+        {
+            auto probe = config;
+            probe.pages = gemma4::KvManager::chunk_reserve(config.step_tokens) + 1;
+            probe.measure = true;
+            const auto before = card_free();
+            const gemma4::Engine engine(*weights_, *tokenizer_, probe);
+            if (!engine.measure_failure().empty())
+                throw std::runtime_error("the engine's largest steps did not run: " + engine.measure_failure());
+            const auto after = card_free();
+            // (its pool and scratch page: the real pool's own share)
+            const auto pool = static_cast<std::size_t>((probe.pages + 1) * page_bytes);
+            working = before > after + pool ? before - after - pool : 0;
+        }
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        const auto free = card_free();
+        if (free <= working + static_cast<std::size_t>(page_bytes) * (gemma4::KvManager::chunk_reserve(config.step_tokens) + 1))
+            throw std::runtime_error("not enough memory left for a KV pool (the steps' working set takes " +
+                                     std::to_string(working >> 20) + " MiB of the " + std::to_string(free >> 20) +
+                                     " MiB the weights left)");
+        config.pages = static_cast<std::int64_t>((free - working) / static_cast<std::size_t>(page_bytes)) - 1;
+        spdlog::info("llm: the steps' working set measured at {} MiB beside the KV pool", working >> 20);
         engine_ = std::make_unique<gemma4::Engine>(*weights_, *tokenizer_, config);
         spdlog::info("llm: '{}' ready on cuda:{} in {:.0f} s: weights {:.2f} GiB, KV pool {} pages ({:.2f} GiB), "
                      "{} slots, context {}", settings_.name, settings_.cuda_index,

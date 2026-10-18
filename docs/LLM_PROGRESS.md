@@ -1130,11 +1130,46 @@ The first version:
   `gemma4_text_check` output byte-identical to the verified run; the whole
   smoke test passes (40 checks).
 
+## Audit against the design, then the deviations (2026-10-17)
+
+Owner, after the audit: the load through `SafetensorsFile::open` (a shard
+read whole into RAM while it loads) is acceptable and stays; the KV cache
+stays bf16 (quality before capacity); the performance and quality items
+first, easiest first, several written before one round of testing; better
+decisions and measured wins marked in LLM_DESIGN.md itself (done: §3, §5.1,
+§5.2, §5.5, §6A.3, A.3, §7 items 1, 2, 4, 6-10, §10).
+
+Block 1, written together:
+- **17-32 decodes at once.** The tensor-core GEMV takes up to 32 tokens in
+  one launch (four 8-token column groups; a token's sums are the same at any
+  width), so a step of up to 32 reads each dense weight once (it read them
+  once per 16). The LM head past 16 rows went to the dequantised path, the
+  whole 262,144-row table widened to fp32 every step: now the int4 GEMV in
+  slices of 32 up to 64 rows. Decode graphs for 24 and 32 (§5.2's buckets),
+  up to the first that holds every slot; eager decodes (and their pause of
+  the prompt lane) only past that.
+- **Every sampled row in one batched draw.** Rows without a top-k (top-p over
+  the whole vocabulary) and rows wanting log-probabilities took emit()'s own
+  path, five waits on the card a row. Now the whole-vocabulary draw is
+  batched on the card (sorted, the row's own uniform drawn from its
+  generator, the pick and the cut as before, u times the kept mass in
+  double), and the log-probabilities (the chosen token's, each top-k
+  candidate's, the best 20) are gathered beside the draw: one wait a step
+  for every row.
+- **The KV pool sized from the measured working set.** The pool was the
+  card's free memory less max(3 GiB, free / 6) and the prompt keys: a
+  guess. Now a probe engine on the least pool captures the decode graphs and
+  runs the largest steps (a whole step of prompt at the context's end as one
+  part and as one part a slot, all sampled; an eager decode of every slot
+  past the graphs), and what the card gave it beyond its pool is the working
+  set the real pool leaves room for.
+- **Image projections leave the card once read.** A sequence's projected
+  image rows ([image tokens, 2816] bf16, up to megabytes an image) stayed on
+  the card for its whole life, outside any measured working set. Now they
+  are dropped once the prompt is read past the last image and projected
+  again from the host's encodings if a resumed reply must read them again.
+
 ## Open items
 
-- The KV pool's working-set margin in `llm_service.cpp` is a provisional
-  bound; it becomes the step's computed plan with the seat API (A.2).
 - The request body is read whole up to the computed limit; the SAX
   streaming parse of §4.2 replaces that with images.
-- Weights load through `SafetensorsFile::open` (a host copy per shard while
-  loading); the seat loader through the staging ring (A.3) replaces it.

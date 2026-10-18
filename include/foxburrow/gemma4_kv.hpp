@@ -106,6 +106,9 @@ const char* to_string(Refusal r);
 class KvManager {
 public:
     explicit KvManager(KvLimits limits);
+    // The pages set aside for the prompt chunks of steps of `step_tokens`:
+    // a pool must hold more.
+    static std::int64_t chunk_reserve(std::int64_t step_tokens);
 
     struct Admission {
         Refusal refusal = Refusal::None;

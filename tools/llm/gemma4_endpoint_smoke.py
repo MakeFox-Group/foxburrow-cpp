@@ -377,8 +377,12 @@ def body_parse_checks(base, key, model, encoder, check):
         {"type": "image_embeds", "image_embeds": {"encoder": encoder, "dtype": "bf16", "shape": [1, 1152],
                                                   "sha256": "0" * 64, "data": data}},
         {"type": "text", "text": "What is it?"}]}]}
+    text_only = {"model": model, "messages": [{"role": "user", "content": [{"type": "text", "text": "What is it?"}]}]}
+    _, plain = raw("tokenize", json.dumps(text_only).encode())
     status, body = raw("tokenize", json.dumps(embeds(None)).encode())
-    check(status == 200, f"image_embeds data null is a reference (counted; got {status})")
+    check(status == 200 and body.get("count", 0) > plain.get("count", 0),
+          f"image_embeds data null is a reference, its tokens counted ({body.get('count')} against "
+          f"{plain.get('count')} without it; got {status})")
     status, body = raw("tokenize", json.dumps(embeds(7)).encode())
     check(status == 400 and "base64 string" in body.get("error", {}).get("message", ""),
           f"image_embeds data a number -> 400 (got {status} {body.get('error', {}).get('message')})")

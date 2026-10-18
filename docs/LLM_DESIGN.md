@@ -844,9 +844,11 @@ each read and write (`SocketDeadline`).
   - **Built (2026-10-17):** `llm[]` in the status (and the WS welcome): gpu,
     model, state, context, slots, free_slots, waiting, kv_pages, free_pages
     (free and cache-only pages, less what admitted conversations may grow
-    into and the chunks' reserve), host_pages (in RAM), and the layout
-    (64-token global pages, 16-token sliding pages, 5 sliding groups, window
-    1024). The bot's parser is still to do (§6B).
+    into and the chunks' reserve), host_pages (in RAM), encoder (the vision
+    encoder identity its image_embeds must come from, §6.2; added
+    2026-10-18), and the layout (64-token global pages, 16-token sliding
+    pages, 5 sliding groups, window 1024). The bot parses it
+    (`BurrowLlmCard`, bot d04dacc1; the encoder is for the EMBED path).
 - **The bot cannot compute the card's exact cost,** and does not try.
   - It counts tokens with gpt-4o's tiktoken (`EffectiveTiktokenModel`,
     `FoxLLMRequest.cs:694`), not Gemma's tokenizer and template, and image
@@ -1672,8 +1674,10 @@ provider. The parts below are what is new.
   logged with the burrow and card ("LLM burrow:"): admitted, with the
   prompt's and the cached tokens, the estimate and the completion; or an
   error status, with the estimate and the error body. A timeout, a
-  transport failure, an error inside a 200 or a body that does not parse
-  names the burrow and card in its error (and its timing line).
+  transport failure, an error inside a 200 (whole or mid-stream), a stream
+  that ends unfinished or a whole body that does not parse names the burrow
+  and card in its error (and its timing line); a streamed chunk that does
+  not parse is skipped, as for any provider.
 
 ### 6B.2 Static-first prompt (owner, 2026-10-16: yes)
 

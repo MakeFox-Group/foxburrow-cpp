@@ -164,9 +164,14 @@ def load():
     req = urllib.request.Request(args.base + "/metrics", headers={"Authorization": "Bearer " + KEY})
     with urllib.request.urlopen(req, timeout=10) as r:
         text = r.read().decode("utf-8", "replace")
-    found = {"running": 0.0, "waiting": 0.0}   # (summed: one line an engine, data-parallel)
-    for name, v in re.findall(r"^vllm:num_requests_(running|waiting)\{[^}]*\} (\S+)$", text, re.M):
-        found[name] += float(v)
+    # (summed: one line an engine, data-parallel; a metric missing, or no finite
+    # number, is a failed poll, never an idle server)
+    found = {}
+    for name, v in re.findall(r"^vllm:num_requests_(running|waiting)\{[^}]*\} (\S+)", text, re.M):
+        value = float(v)
+        if not math.isfinite(value):
+            raise ValueError(f"vllm:num_requests_{name} is {v}")
+        found[name] = found.get(name, 0.0) + value
     return int(found["running"]), int(found["waiting"])
 
 

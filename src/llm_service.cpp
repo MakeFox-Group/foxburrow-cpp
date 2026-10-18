@@ -52,6 +52,9 @@ nlohmann::json LlmService::status_json() {
         e["kv_pages"] = kv.pages;
         e["free_pages"] = std::max<std::int64_t>(0, kv.free + kv.evictable - kv.outstanding - kv.reserve);
         e["host_pages"] = kv.host_pages;
+        // The vision encoder whose image_embeds this card accepts (§6.2), so a
+        // client holding encodings sends only matching ones ("" without vision).
+        e["encoder"] = service->encoder_identity();
         // A conversation of T tokens holds ceil(T / 64) global pages and, per
         // sliding group, the pages of its last window (ceil(min(T, 1024) / 16) + 1).
         e["layout"] = {{"global_page_tokens", gemma4::kGlobalPageTokens},

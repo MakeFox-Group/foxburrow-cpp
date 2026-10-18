@@ -104,16 +104,39 @@ int main(int argc, char** argv) {
     }
 
     const auto weights = load_gemma4_weights_direct(dir, device);
+    // The pool as the daemon sizes it (llm_service.cpp): what the card has
+    // left less the steps' working set, measured by a probe engine. (A fixed
+    // 3 GiB margin gave 6,388 pages to the daemon's 10,102: 24 conversations
+    // of 1,000 tokens were refused here and ran there.)
+    const auto card_free = [] {
+        std::size_t free = 0, total = 0;
+        cudaMemGetInfo(&free, &total);
+        return free;
+    };
     c10::cuda::CUDACachingAllocator::emptyCache();
-    std::size_t free = 0, total = 0;
-    cudaMemGetInfo(&free, &total);
-    const std::int64_t page_bytes = 5 * kRegion * 2;
+    const std::int64_t page_bytes = kLayersPerGroup * kRegion * 2;
     EngineConfig config;
     config.slots = std::max(32, n);
     config.context = 65536;
     config.step_tokens = 2048;
-    config.pages = static_cast<std::int64_t>((free - std::min<std::size_t>(free / 2, std::size_t{3} << 30)) / page_bytes);
     config.speculate = speculate;
+    std::size_t working = 0;
+    {
+        auto probe = config;
+        probe.pages = KvManager::chunk_reserve(config.step_tokens) + 1;
+        probe.measure = true;
+        const auto before = card_free();
+        const Engine probe_engine(weights, tokenizer, probe);
+        if (!probe_engine.measure_failure().empty()) {
+            std::fprintf(stderr, "the engine's largest steps did not run: %s\n", probe_engine.measure_failure().c_str());
+            return 2;
+        }
+        const auto pool = static_cast<std::size_t>((probe.pages + 1) * page_bytes);
+        const auto after = card_free();
+        working = before > after + pool ? before - after - pool : 0;
+    }
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    config.pages = static_cast<std::int64_t>((card_free() - working) / static_cast<std::size_t>(page_bytes)) - 1;
     Engine engine(weights, tokenizer, config);
 
     // The request's stream; null when refused (said here).

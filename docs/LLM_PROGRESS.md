@@ -1588,6 +1588,45 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
   past the shortened limit they are the chunk reserve's (sized for a
   step's tokens, which bound them).
 
+Block 11 (after the tensor-core experts and the admission credit):
+- **Block test** (`tools/llm/block_test.sh`, 9fe630f8): the KV check, the
+  sample check, the engine check (greedy 31/31, 10/64 to a near-tie,
+  64/64; overlap, speculation, jump-forward, parking ok), smoke 40 of 40,
+  the queue check and the KV tier pass. Decode from the daemon's own lines,
+  1,000-token prompts (cached), 300-token replies, against Block 9's: 1
+  greedy 216.7 → 222.3, 1 sampled 210.9 → 219.2, 4 sampled 119.9 → 131.7
+  each, 8 619 → 791 together (vLLM 745), 32 1,605 → 1,715 (at 1,000 tokens
+  32 need about 11,000 of the 10,102 pages: a few wait, the rest run
+  fewer at a time), 4 at 30K 99.3 → 105.2 each; 24 1,432 → 1,182 (four
+  runs within 0.5%).
+- **Why 24 is not a regression:** every one of the 24 replies started
+  within 0.08 s of the others and ran its 300 tokens to the length limit
+  (the log's end lines): 20.4 ms a step with 24 sequences of 800-1,100
+  tokens. What a step reads: their sliding windows about 5 GB (24 x 205 KB
+  a position), the experts about 7.8 GB (about 78 distinct a layer, from
+  the profile below), dense weights and the head about 2 GB: about 17.7 ms
+  at the card's 840 GB/s, so 20.4 is 87% of it. Block 9's 1,432 would be
+  16.8 ms a step, below that floor for the same load: its replies cannot
+  all have run together to 300 tokens (most likely some ended early, which
+  the mean of each reply's rate does not show). The engine bench at 24 x
+  300 (smaller windows): 17.6 ms a step, the same text as Block 9's
+  (`git show 19026687:` of its four files) 17.55.
+- **A 24-conversation step** (engine bench, nsys, graph nodes): the experts
+  share the critical stream with attention, the dense MLP runs entirely
+  beside them on the other; that stream is busy the whole step (17.7 ms
+  a forward), the experts 10.1 ms of it (335 µs a layer: gate/up and down),
+  sliding attention 3.2, the projections 1.75, the head 0.9. The experts on
+  the main stream instead (no fork past 16 tokens): slower (24 1,363 →
+  1,308, 32 1,570 → 1,492), not kept.
+- **The routing lists' own launch** costs 2.0 µs a layer in the graph (the
+  top-k's end to the gate/up's start 2.1 µs): folding them into the
+  router's last block would save about 1 µs a layer, 0.2-0.5% of a step;
+  not done. At one token the tensor cores lose about 5 µs a layer in the
+  step (above), more than the list kernel's 2.
+- `gemma4_engine_bench` sizes its pool as the daemon does (a probe engine's
+  measured working set): 6,388 → 8,790 pages (the daemon's own allocator
+  gives it 10,102).
+
 ## Waiting on the owner (2026-10-18)
 
 - **The bot side of §6B needs two schema changes** (§6.5): `queue.type`
@@ -1622,12 +1661,3 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
 
 - The request body is read whole up to the computed limit; the SAX
   streaming parse of §4.2 replaces that with images.
-- **In the engine, the tensor-core experts at 24 and 32 conversations**
-  (2026-10-18): 1,363 and 1,570 tok/s together (17.6 and 20.4 ms a step,
-  three runs each within 0.3%), twice the pair kernels' 670 and 686 in the
-  same build, but 5% and 2% below Block 9's CUDA-core by-expert kernels on
-  rows (1,432, 1,605), which alone were 25-35% slower than these. A
-  32-conversation step (nsys): the experts 379 µs a layer (gate/up 244,
-  down 135). Suspected: beside the dense MLP's tensor-core GEMVs on the
-  other stream, tensor-core experts contend where CUDA-core ones did not;
-  to try, the experts on the main stream at these sizes.

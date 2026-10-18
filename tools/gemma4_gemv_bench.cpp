@@ -108,18 +108,27 @@ void dense_bf16(const char* name, std::int64_t M, std::int64_t N, std::int64_t K
     const double cublas = time_graph([&](int i) { (void)torch::matmul(x, w[static_cast<std::size_t>(i % copies)].t()); }, launches);
     const auto a = bf16_gemv(x, w[0]).to(torch::kFloat32), b = torch::matmul(x, w[0].t()).to(torch::kFloat32);
     const double gap = (a - b).abs().max().item<double>(), scale = b.abs().max().item<double>();
-    // (each token's row its own at any width: every row alone against it in
-    // every batch of 1 to M tokens holding it)
+    // (each token's row its own at any width and place: every row alone
+    // against it in every window x[s, s + m) of the M tokens holding it)
+    std::vector<torch::Tensor> alone;
+    for (std::int64_t r = 0; r < M; ++r) alone.push_back(bf16_gemv(x.narrow(0, r, 1), w[0]));
     bool own = true;
-    for (std::int64_t m = 1; m <= M; ++m) {
-        const auto batch = bf16_gemv(x.narrow(0, 0, m), w[0]);
-        for (std::int64_t r = 0; r < m; ++r)
-            own = own && torch::equal(bf16_gemv(x.narrow(0, r, 1), w[0]), batch.narrow(0, r, 1));
-    }
+    std::string first_difference;
+    for (std::int64_t m = 1; m <= M; ++m)
+        for (std::int64_t s = 0; s + m <= M; ++s) {
+            const auto batch = bf16_gemv(x.narrow(0, s, m), w[0]);
+            for (std::int64_t r = 0; r < m; ++r)
+                if (!torch::equal(alone[static_cast<std::size_t>(s + r)], batch.narrow(0, r, 1)) && own) {
+                    own = false;
+                    first_difference = " (token " + std::to_string(s + r) + " in the " + std::to_string(m)
+                                     + " from " + std::to_string(s) + ")";
+                }
+        }
     std::printf("%-22s M=%-2lld N=%-6lld K=%-5lld %8.2f us  %6.0f GB/s (cuBLAS %.2f us); largest difference %.3g of %.3g; "
                 "a token's row alone %s\n",
                 name, static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K), ours,
-                static_cast<double>(bytes) / ours / 1e3, cublas, gap, scale, own ? "the same" : "DIFFERS");
+                static_cast<double>(bytes) / ours / 1e3, cublas, gap, scale,
+                own ? "the same" : ("DIFFERS" + first_difference).c_str());
 }
 
 void experts(const char* name, std::int64_t M, std::int64_t E, std::int64_t top_k, std::int64_t H, std::int64_t I,

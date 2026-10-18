@@ -1658,6 +1658,12 @@ through the end of the tool declarations. A cold read starts after it.
 The wording does not change; only its position moves, so behaviour on every
 provider is otherwise unchanged.
 
+**Built (bot 0b237995):** `BuildSystemPrompt()` is the text that never
+varies (it says the personality follows), `BuildPersonaPromptAsync()` the
+second system message (`Personality:` + the persona), then user details,
+language, history, trial notice and reminders as before; `BuildToolSchema()`
+emits the tools sorted by name (ordinal).
+
 ### 6B.2a What else breaks reuse between turns (measured, then fixed in the bot)
 
 A conversation's next turn reuses its cached prefix only up to the first

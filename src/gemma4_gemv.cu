@@ -1200,9 +1200,10 @@ __global__ void __launch_bounds__(128) bf16_gemv_kernel(const __nv_bfloat16* __r
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    // (spelled out for the reader: a product of two bf16
-                    // values is exact in fp32, so fused or not it is the
-                    // same; the sums' order is what is fixed)
+                    // (spelled out: a product of two bf16 values is exact
+                    // in fp32 barring underflow, so fused or not it is the
+                    // same; the explicit intrinsics make every width round
+                    // alike even there; the sums' order is what is fixed)
                     const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(x2[j]);
                     acc[m] = __fadd_rn(acc[m], __fmaf_rn(a.x, b.x, __fmul_rn(a.y, b.y)));
                 }

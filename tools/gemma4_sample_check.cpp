@@ -37,41 +37,45 @@ namespace {
 constexpr std::int64_t kVocab = 262144;
 const float kInf = std::numeric_limits<float>::infinity();
 
+// emit()'s pick among the first n candidates: the uniform times their sum,
+// the first with any probability where the running sum passes it, else the
+// last such; and how near the target fell to the pick's lower edge (the sum
+// before it: the live candidate before it would be picked past that) and to
+// its upper edge (the sum through it: the next live one past that).
+struct Pick {
+    std::int64_t pick = 0, prefix = 0;
+    double lower = 1, upper = 1;
+};
+
+Pick pick_in(const std::vector<double>& pr, std::int64_t n, double u) {
+    double kept = 0;
+    for (std::int64_t i = 0; i < n; ++i) kept += pr[static_cast<std::size_t>(i)];
+    const double target = u * kept;
+    double acc = 0, below = 0;
+    Pick p;
+    p.prefix = n;
+    for (std::int64_t i = 0; i < n; ++i) {
+        if (pr[static_cast<std::size_t>(i)] <= 0) continue;
+        p.pick = i;
+        below = acc;
+        acc += pr[static_cast<std::size_t>(i)];
+        if (target < acc) break;
+    }
+    p.lower = std::abs(target - below);
+    p.upper = std::abs(acc - target);
+    return p;
+}
+
 struct Expected {
     std::vector<float> values;
     std::vector<std::int64_t> indices;
     std::vector<double> pr;
-    std::int64_t token = -1, pick = -1;
-    double edge = 1;                   // how near the uniform's target fell to a candidate's edge
-    std::int64_t prefix = 0;           // the candidates top_p kept
+    std::int64_t token = -1;
+    Pick pick;
     // The picks a prefix one shorter or longer makes, where top_p's decision
-    // was that near: the pick, its prefix's length, and how near its target
-    // fell to an edge.
-    struct Alternative {
-        std::int64_t pick, prefix;
-        double edge;
-    };
-    std::vector<Alternative> cutoff;
+    // was that near.
+    std::vector<Pick> cutoff;
 };
-
-// emit()'s pick among the first n candidates: the uniform times their sum,
-// the first with any probability where the running sum passes it, else the
-// last such (`edge`: how near the running sums came to the target).
-std::int64_t pick_in(const std::vector<double>& pr, std::int64_t n, double u, double* edge) {
-    double kept = 0;
-    for (std::int64_t i = 0; i < n; ++i) kept += pr[static_cast<std::size_t>(i)];
-    const double target = u * kept;
-    double acc = 0;
-    std::int64_t pick = 0;
-    for (std::int64_t i = 0; i < n; ++i) {
-        if (pr[static_cast<std::size_t>(i)] <= 0) continue;
-        pick = i;
-        acc += pr[static_cast<std::size_t>(i)];
-        if (edge) *edge = std::min(*edge, std::abs(acc - target));
-        if (target < acc) break;
-    }
-    return pick;
-}
 
 // The host's draw of one row: the scaled row, its k largest (equal ones by
 // the lower token), and emit()'s pick among them.
@@ -107,19 +111,13 @@ Expected reference(const float* row, std::int64_t vocab, float inverse_temperatu
         kept += pr[static_cast<std::size_t>(n++)];
     }
     e.pr = pr;
-    e.prefix = n;
-    e.pick = pick_in(pr, n, u, &e.edge);
-    e.token = e.indices[static_cast<std::size_t>(e.pick)];
+    e.pick = pick_in(pr, n, u);
+    e.token = e.indices[static_cast<std::size_t>(e.pick.pick)];
     // The prefix's two decisions that rounding could turn: the last
     // candidate taken (its sum before it just short of top_p), and the stop
     // (the sum just past it).
-    const auto alternative = [&](std::int64_t m) {
-        double edge = 1;
-        const auto pick = pick_in(pr, m, u, &edge);
-        e.cutoff.push_back({pick, m, edge});
-    };
-    if (n >= 2 && std::abs(before_last - top_p) < 1e-12) alternative(n - 1);
-    if (n < k && std::abs(kept - top_p) < 1e-12) alternative(n + 1);
+    if (n >= 2 && std::abs(before_last - top_p) < 1e-12) e.cutoff.push_back(pick_in(pr, n - 1, u));
+    if (n < k && std::abs(kept - top_p) < 1e-12) e.cutoff.push_back(pick_in(pr, n + 1, u));
     return e;
 }
 
@@ -152,22 +150,23 @@ bool check(const std::string& name, const torch::Tensor& logits, const std::vect
         // (each alternative prefix's pick, or its live neighbour where its
         // own target fell within rounding of an edge too)
         const auto live = [&](std::int64_t i) { return i >= 0 && i < k && e.pr[static_cast<std::size_t>(i)] > 0; };
-        // (the live candidate before or after `of` within a prefix of `m`)
-        const auto next_to = [&](std::int64_t of, std::int64_t p, std::int64_t m) {
-            std::int64_t before = of - 1, after = of + 1;
+        // (a pick, or the live candidate across whichever of its edges the
+        // target fell within rounding of, inside its prefix)
+        const auto explains = [&](const Pick& h, std::int64_t p) {
+            if (p == h.pick) return true;
+            std::int64_t before = h.pick - 1, after = h.pick + 1;
             while (before >= 0 && !live(before)) --before;
-            while (after < m && !live(after)) ++after;
-            return p == before || (p == after && after < m);
+            while (after < h.prefix && !live(after)) ++after;
+            return (h.lower < 1e-12 && p == before) || (h.upper < 1e-12 && after < h.prefix && p == after);
         };
         const bool own_token = pick >= 0 && pick < k && token == indices[r][pick].item<std::int64_t>() && live(pick);
-        bool explained = e.edge < 1e-12 && next_to(e.pick, pick, e.prefix);
-        for (const auto& alt : e.cutoff)
-            explained = explained || pick == alt.pick || (alt.edge < 1e-12 && next_to(alt.pick, pick, alt.prefix));
-        const bool at_edge = pick != e.pick && own_token && explained;
-        const bool row_ok = same && ((token == e.token && pick == e.pick) || at_edge);
+        bool explained = explains(e.pick, pick);
+        for (const auto& alt : e.cutoff) explained = explained || explains(alt, pick);
+        const bool at_edge = pick != e.pick.pick && own_token && explained;
+        const bool row_ok = same && ((token == e.token && pick == e.pick.pick) || at_edge);
         ok = ok && row_ok;
         std::cout << name << ", row " << r << ", k " << k << ": candidates " << (same ? "the same" : "DIFFER") << ", pick "
-                  << pick << " (token " << token << ") against " << e.pick << " (" << e.token << ")"
+                  << pick << " (token " << token << ") against " << e.pick.pick << " (" << e.token << ")"
                   << (at_edge ? " (at a candidate's edge: rounding)" : "") << (row_ok ? "" : "  FAILED") << "\n";
     }
     return ok;

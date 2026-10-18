@@ -1164,8 +1164,9 @@ __global__ void dequantize_kernel(const std::uint32_t* __restrict__ packed, cons
 // bf16 Linear on the fast path) and few tokens: one warp a row of W, 4 rows
 // a block, a lane's words of the row all in flight before any is used
 // (kBf16Ahead a pass), each multiplied with the M rows of x (from L1, read
-// by every warp); fp32 sums, a lane's in order then the warp's tree, rounded
-// to bf16, a row's the same at any M. cuBLAS's GEMM took 40.5 µs for a
+// by every warp); fp32 sums, a lane's in order then the warp's tree (each
+// product rounded as written), rounded to bf16, a row's the same at any M
+// (gemma4_gemv_bench checks it). cuBLAS's GEMM took 40.5 µs for a
 // 2,816 x 4,096 matrix and one token in a traced decode step (570 GB/s),
 // 35.8 in gemma4_gemv_bench.
 constexpr int kBf16Ahead = 8;
@@ -1186,7 +1187,7 @@ __global__ void __launch_bounds__(128) bf16_gemv_kernel(const __nv_bfloat16* __r
 #pragma unroll
         for (int u = 0; u < kBf16Ahead; ++u) {
             const int c = c0 + 256 * u;
-            if (c < K) wv[u] = __ldcs(reinterpret_cast<const uint4*>(row + c));   // (read once a step: evicted first)
+            if (c < K) wv[u] = __ldcs(reinterpret_cast<const uint4*>(row + c));   // (read once a step: the streaming hint)
         }
 #pragma unroll
         for (int u = 0; u < kBf16Ahead; ++u) {
@@ -1199,8 +1200,9 @@ __global__ void __launch_bounds__(128) bf16_gemv_kernel(const __nv_bfloat16* __r
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
+                    // (spelled out, so every instantiation rounds alike)
                     const float2 a = __bfloat1622float2(w2[j]), b = __bfloat1622float2(x2[j]);
-                    acc[m] += a.x * b.x + a.y * b.y;
+                    acc[m] = __fadd_rn(acc[m], __fmaf_rn(a.x, b.x, __fmul_rn(a.y, b.y)));
                 }
             }
         }

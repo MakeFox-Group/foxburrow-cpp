@@ -93,7 +93,10 @@ torch::Tensor from_expert_layout(const torch::Tensor& stack);
 // [M, hidden]. Two launches (gate/up rows with their GeGLU; down rows with
 // the slots' weighted sum); top_k <= 8. `live` (int32 [1] on the card, read
 // there, or undefined): the tokens from `first` + live on are a captured
-// step's padding, their work skipped and their rows zero.
+// step's padding, their work skipped and their rows zero. A pair whose id
+// lies outside [0, E) (a top-k never makes one) is no expert's: its slot
+// adds zero, here, in int4_experts_tc and in int4_experts_per_pair alike
+// (int4_experts_grouped takes ids in range only).
 torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                            const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
                            const torch::Tensor& down_packed, const torch::Tensor& down_scales,
@@ -108,9 +111,8 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
 // kExpertsTcTokens tokens of 8 slots, 256 experts. A pair's result depends
 // on its row, its input and K only, never on the batch or its place in it
 // (gemma4_engine_check); not int4_experts's bits (another order of sums: the
-// check bounds the difference). `experts` must lie in [0, E), as a top-k
-// makes them: a pair with an id outside is left out, its token's row
-// undefined.
+// check bounds the difference). A pair whose id lies outside [0, E) is left
+// out of the lists, its slot adding zero, as in int4_experts.
 // Alone (gemma4_gemv_bench, "experts routed", a layer's experts routed at
 // random, µs): 1 token 42.5, 2 74.8, 4 130, 8 226, 16 347, 32 474 (788 GB/s
 // of the distinct experts' bytes), 64 564; the pair kernels in the expert

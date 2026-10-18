@@ -645,8 +645,10 @@ __device__ __forceinline__ float expert_row_sum(const std::uint32_t* __restrict_
     return warp_sum(acc);
 }
 
+// A pair whose expert id lies outside [0, E) is no expert's: zero, in every
+// expert path (its slot adds nothing).
 __global__ void expert_gemv_kernel(const __nv_bfloat16* __restrict__ x, int x_div, const std::int64_t* __restrict__ experts,
-                                   const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
+                                   int E, const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
                                    int N, int K, __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ y_f32,
                                    const float* __restrict__ route_weights) {
     const int lane = threadIdx.x & 31;
@@ -655,6 +657,13 @@ __global__ void expert_gemv_kernel(const __nv_bfloat16* __restrict__ x, int x_di
     if (n >= N) return;
     const long long e = experts[pair];
     const int words = K / 8;
+    if (e < 0 || e >= E) {   // (the whole block: one pair)
+        if (lane == 0) {
+            if (y_f32) y_f32[static_cast<long long>(pair) * N + n] = 0.f;
+            else y_bf16[static_cast<long long>(pair) * N + n] = __float2bfloat16(0.f);
+        }
+        return;
+    }
     const float acc = expert_row_sum(packed, scales, e * N + n, x + static_cast<long long>(pair / x_div) * K, words, lane);
     if (lane == 0) {
         if (y_f32) y_f32[static_cast<long long>(pair) * N + n] = __fmul_rn(acc, route_weights[pair]);
@@ -752,7 +761,7 @@ __device__ __forceinline__ float expert_row_sum_words(const std::uint32_t* __res
 // `live` (may be null): tokens from first + live[0] on pad a captured step and
 // are skipped (their h left as it is: only their own rows read it).
 __global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bfloat16* __restrict__ x, int top_k,
-                                                                   const std::int64_t* __restrict__ experts,
+                                                                   const std::int64_t* __restrict__ experts, int E,
                                                                    const std::uint32_t* __restrict__ packed,
                                                                    const __nv_bfloat16* __restrict__ scales,
                                                                    int I, int K, __nv_bfloat16* __restrict__ h,
@@ -762,11 +771,14 @@ __global__ void __launch_bounds__(128) expert_gate_up_geglu_kernel(const __nv_bf
     const int i = blockIdx.y * 2 + (warp >> 1);
     const int pair = blockIdx.x;
     if (live && first + pair / top_k >= *live) return;   // (the whole block)
+    const long long e = experts[pair];
     if (i < I) {   // (the whole warp: the scales pass by shuffle)
-        const long long row = experts[pair] * 2 * I + ((warp & 1) ? I + i : i);
-        const int words = K / 8;
-        const float acc = expert_row_sum_words(packed, reinterpret_cast<const std::uint32_t*>(scales), row,
-                                               x + static_cast<long long>(pair / top_k) * K, words, lane);
+        float acc = 0.f;   // (no expert's pair: zero, as expert_gemv_kernel)
+        if (e >= 0 && e < E) {
+            const long long row = e * 2 * I + ((warp & 1) ? I + i : i);
+            acc = expert_row_sum_words(packed, reinterpret_cast<const std::uint32_t*>(scales), row,
+                                       x + static_cast<long long>(pair / top_k) * K, K / 8, lane);
+        }
         if (lane == 0) rows[warp] = __float2bfloat16(acc);
     }
     __syncthreads();
@@ -788,8 +800,9 @@ constexpr int kDownMaxWords = 4;   // weight words a lane a row: an intermediate
 // `live` as for expert_gate_up_geglu_kernel: a padding token's output rows are zero.
 __global__ void __launch_bounds__(32 * kExpertMaxTopK) expert_down_slots_kernel(
     const __nv_bfloat16* __restrict__ h, int top_k, const std::int64_t* __restrict__ experts,
-    const float* __restrict__ weights, const std::uint32_t* __restrict__ packed, const __nv_bfloat16* __restrict__ scales,
-    int H, int K, __nv_bfloat16* __restrict__ out, const int* __restrict__ live, int first) {
+    const float* __restrict__ weights, int E, const std::uint32_t* __restrict__ packed,
+    const __nv_bfloat16* __restrict__ scales, int H, int K, __nv_bfloat16* __restrict__ out, const int* __restrict__ live,
+    int first) {
     __shared__ float part[kExpertMaxTopK][kDownRows];
     const int lane = threadIdx.x & 31, j = threadIdx.x >> 5;
     // (tokens fastest: an expert two tokens share is read from DRAM once)
@@ -800,9 +813,12 @@ __global__ void __launch_bounds__(32 * kExpertMaxTopK) expert_down_slots_kernel(
         if (r < kDownRows && n0 + r < H) out[static_cast<long long>(t) * H + n0 + r] = __float2bfloat16(0.f);
         return;
     }
-    if (j < top_k) {   // (the whole warp: the scales pass by shuffle)
+    const long long e = j < top_k ? experts[static_cast<long long>(t) * top_k + j] : -1;
+    if (j < top_k && (e < 0 || e >= E)) {   // (no expert's pair: zero, as expert_gemv_kernel)
+        if (lane < kDownRows) part[j][lane] = 0.f;
+    } else if (j < top_k) {   // (the whole warp: the scales pass by shuffle)
         const long long pair = static_cast<long long>(t) * top_k + j;
-        const long long row0 = experts[pair] * H + n0;
+        const long long row0 = e * H + n0;
         const __nv_bfloat16* hrow = h + pair * K;
         uint4 xv[kDownMaxWords];
 #pragma unroll
@@ -970,16 +986,18 @@ __global__ void __launch_bounds__(kRouteMaxExperts) route_lists_kernel(const std
 // last block of a row group to finish (counted in `done`, which
 // route_lists_kernel zeroes) adds the group's rows of every token's slots in
 // slot order, as slot_sum_kernel does, into out (a captured step's padding
-// tokens zero). With no expert routed (every token padding) the first block
-// of each group writes its zeros.
+// tokens zero). With no expert routed (every token padding, or its ids no
+// expert's) the first block of each group writes its rows. `half`, the up
+// rows' offset, is N / 2.
 // A stage in use, one in flight: more blocks on an SM (three stages, 1 token
 // 44.7 → 42.8 µs, 8 tokens 229 → 224, 32 481 → 474; 2 tokens 79.0 → 80.5
 // until the registers were capped; four or five slower still).
 constexpr int kEtStages = 2;
 constexpr int kEtDownTiles = 4;    // down: warps (tiles of 16 rows) a block
-// Blocks an SM, the registers capped for them (90-ish, no spills): uncapped
-// (123 and 117), 8 and 4 fit, and 2 tokens' 678 gate/up blocks or 1 token's
-// 352 down blocks ran a second wave of a few (2 tokens 80.5 → 74.8 µs).
+// Blocks an SM, the registers capped for them (at most 112 and 102 a thread;
+// on the 3090 Ti gate/up takes 85, down 92, no spills): uncapped (123 and
+// 117), 8 and 4 fit, and 2 tokens' 678 gate/up blocks or 1 token's 352 down
+// blocks ran a second wave of a few (2 tokens 80.5 → 74.8 µs).
 constexpr int kEtGateUpBlocks = 9, kEtDownBlocks = 5;
 constexpr int kEtUnit = kExpertUnitWords / 8;   // pairs of groups (64 columns) a stage: the layout's unit
 
@@ -998,14 +1016,20 @@ __host__ __device__ constexpr int et_smem_bytes(bool geglu) {
 }
 
 // The down rows [row0, row0 + rows) of every token: the slots' parts in slot
-// order (read from L2: other blocks wrote them), or zero for padding.
-__device__ __forceinline__ void et_slot_sums(const float* __restrict__ parts, __nv_bfloat16* __restrict__ out, int M,
-                                             int top_k, int H, int row0, int rows, const int* __restrict__ live, int first) {
+// order (read from L2: other blocks wrote them), or zero for padding. A slot
+// of no expert (an id outside [0, E): route_lists_kernel left its pair out,
+// its part never made) adds zero, as in expert_down_slots_kernel.
+__device__ __forceinline__ void et_slot_sums(const float* __restrict__ parts, const std::int64_t* __restrict__ experts,
+                                             int E, __nv_bfloat16* __restrict__ out, int M, int top_k, int H, int row0,
+                                             int rows, const int* __restrict__ live, int first) {
     for (int idx = static_cast<int>(threadIdx.x); idx < M * rows; idx += static_cast<int>(blockDim.x)) {
         const long long t = idx / rows, c = row0 + idx % rows;
         float s = 0.f;
         if (!live || first + t < *live)
-            for (int j = 0; j < top_k; ++j) s += __ldcg(&parts[(t * top_k + j) * H + c]);
+            for (int j = 0; j < top_k; ++j) {
+                const long long pair = t * top_k + j, e = experts[pair];
+                s += e >= 0 && e < E ? __ldcg(&parts[pair * H + c]) : 0.f;
+            }
         out[t * H + c] = __float2bfloat16(s);
     }
 }
@@ -1014,9 +1038,9 @@ template <bool kGeglu>
 __global__ void __launch_bounds__(32 * et_warps(kGeglu), kGeglu ? kEtGateUpBlocks : kEtDownBlocks) expert_tc_kernel(
     const __nv_bfloat16* __restrict__ x, int x_div, const int* __restrict__ active, const int* __restrict__ starts,
     const int* __restrict__ counts, const int* __restrict__ pairs, const std::uint32_t* __restrict__ packed,
-    const __nv_bfloat16* __restrict__ scales, int N, int K, int half, const float* __restrict__ weights,
-    __nv_bfloat16* __restrict__ h, float* __restrict__ parts, int M, int top_k, const int* __restrict__ live, int first,
-    int* __restrict__ done, __nv_bfloat16* __restrict__ out) {
+    const __nv_bfloat16* __restrict__ scales, int N, int K, const float* __restrict__ weights,
+    __nv_bfloat16* __restrict__ h, float* __restrict__ parts, const std::int64_t* __restrict__ experts, int E, int M,
+    int top_k, const int* __restrict__ live, int first, int* __restrict__ done, __nv_bfloat16* __restrict__ out) {
     constexpr int S = kEtStages;
     constexpr int kGroupRows = 16 * kEtDownTiles;   // down: a block's rows
     extern __shared__ __align__(16) unsigned char et_smem[];
@@ -1024,9 +1048,11 @@ __global__ void __launch_bounds__(32 * et_warps(kGeglu), kGeglu ? kEtGateUpBlock
     if (a >= routed) {   // (the whole block)
         if constexpr (!kGeglu)
             if (routed == 0 && a == 0)
-                et_slot_sums(parts, out, M, top_k, N, static_cast<int>(blockIdx.y) * kGroupRows, kGroupRows, live, first);
+                et_slot_sums(parts, experts, E, out, M, top_k, N, static_cast<int>(blockIdx.y) * kGroupRows, kGroupRows,
+                             live, first);
         return;
     }
+    const int half = N / 2;   // (gate/up: the up rows I = N / 2 after the gate rows)
     const int e = active[1 + a], start = starts[a], n = counts[a];
     const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -1161,7 +1187,8 @@ __global__ void __launch_bounds__(32 * et_warps(kGeglu), kGeglu ? kEtGateUpBlock
         __syncthreads();
         if (last) {
             __threadfence();
-            et_slot_sums(parts, out, M, top_k, N, static_cast<int>(blockIdx.y) * kGroupRows, kGroupRows, live, first);
+            et_slot_sums(parts, experts, E, out, M, top_k, N, static_cast<int>(blockIdx.y) * kGroupRows, kGroupRows, live,
+                         first);
         }
     }
 }
@@ -1749,13 +1776,14 @@ torch::Tensor int4_experts(const torch::Tensor& x, const torch::Tensor& experts,
     const c10::cuda::CUDAGuard guard(x.device());
     const auto stream = at::cuda::getCurrentCUDAStream();
     auto h = torch::empty({pairs, I}, x.options());
+    const auto E = static_cast<int>(gate_up_packed.size(0));
     expert_gate_up_geglu_kernel<<<dim3(static_cast<unsigned>(pairs), static_cast<unsigned>((I + 1) / 2)), 128, 0, stream>>>(
-        bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), u32(gate_up_packed), bf(gate_up_scales),
+        bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), E, u32(gate_up_packed), bf(gate_up_scales),
         static_cast<int>(I), static_cast<int>(H), bf_mut(h), live_ptr, static_cast<int>(first));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     expert_down_slots_kernel<<<dim3(static_cast<unsigned>(M), static_cast<unsigned>((H + kDownRows - 1) / kDownRows)),
                                32 * kExpertMaxTopK, 0, stream>>>(
-        bf(h), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), weights.data_ptr<float>(), u32(down_packed),
+        bf(h), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), weights.data_ptr<float>(), E, u32(down_packed),
         bf(down_scales), static_cast<int>(H), static_cast<int>(I), bf_mut(out), live_ptr, static_cast<int>(first));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
@@ -1771,7 +1799,8 @@ torch::Tensor int4_experts_tc(const torch::Tensor& x, const torch::Tensor& exper
             "live must be one int32 on x's card");
     const int* live_ptr = live.defined() ? live.data_ptr<int>() : nullptr;
     const auto M = shape.M, H = shape.H, top_k = shape.top_k, I = shape.I, E = gate_up_packed.size(0);
-    static_assert(et_smem_bytes(true) <= 48 * 1024 && et_smem_bytes(false) <= 48 * 1024,
+    // (beside the dynamic part, down's static flag `last`: 16 bytes)
+    static_assert(et_smem_bytes(true) + 16 <= 48 * 1024 && et_smem_bytes(false) + 16 <= 48 * 1024,
                   "a block within the shared memory a launch has unasked");
     static_assert(16 * kEtDownTiles == 64, "down's row groups whole at widths multiples of 64");
     require(top_k >= 1 && top_k <= kExpertMaxTopK, "top_k out of range");
@@ -1809,15 +1838,15 @@ torch::Tensor int4_experts_tc(const torch::Tensor& x, const torch::Tensor& exper
     expert_tc_kernel<true><<<dim3(routed, static_cast<unsigned>(I / 16)), 32 * et_warps(true),
                              static_cast<std::size_t>(et_smem_bytes(true)), stream>>>(
         bf(x), static_cast<int>(top_k), active, starts, counts, pairs, u32(gate_up_packed), bf(gate_up_scales),
-        static_cast<int>(2 * I), static_cast<int>(H), static_cast<int>(I), nullptr, bf_mut(h), nullptr, 0, 0, nullptr, 0,
-        nullptr, nullptr);
+        static_cast<int>(2 * I), static_cast<int>(H), nullptr, bf_mut(h), nullptr, nullptr, 0, 0, 0, nullptr, 0, nullptr,
+        nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto parts = torch::empty({P, H}, x.options().dtype(torch::kFloat32));
     expert_tc_kernel<false><<<dim3(routed, static_cast<unsigned>(groups)), 32 * et_warps(false),
                               static_cast<std::size_t>(et_smem_bytes(false)), stream>>>(
         bf(h), 1, active, starts, counts, pairs, u32(down_packed), bf(down_scales), static_cast<int>(H), static_cast<int>(I),
-        0, weights.data_ptr<float>(), nullptr, parts.data_ptr<float>(), static_cast<int>(M), static_cast<int>(top_k),
-        live_ptr, static_cast<int>(first), done, bf_mut(out));
+        weights.data_ptr<float>(), nullptr, parts.data_ptr<float>(), experts.data_ptr<std::int64_t>(), static_cast<int>(E),
+        static_cast<int>(M), static_cast<int>(top_k), live_ptr, static_cast<int>(first), done, bf_mut(out));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }
@@ -1832,9 +1861,10 @@ torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor&
     if (M == 0) return torch::empty({0, H}, x.options());
     const c10::cuda::CUDAGuard guard(x.device());
     const auto stream = at::cuda::getCurrentCUDAStream();
+    const auto E = static_cast<int>(gate_up_packed.size(0));
     auto gate_up = torch::empty({pairs, I2}, x.options());
     expert_gemv_kernel<<<dim3(static_cast<unsigned>((I2 + kWarps - 1) / kWarps), static_cast<unsigned>(pairs)), 32 * kWarps, 0, stream>>>(
-        bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), u32(gate_up_packed), bf(gate_up_scales),
+        bf(x), static_cast<int>(top_k), experts.data_ptr<std::int64_t>(), E, u32(gate_up_packed), bf(gate_up_scales),
         static_cast<int>(I2), static_cast<int>(H), bf_mut(gate_up), nullptr, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto h = torch::empty({pairs, I}, x.options());
@@ -1843,7 +1873,7 @@ torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor&
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto parts = torch::empty({pairs, H}, x.options().dtype(torch::kFloat32));
     expert_gemv_kernel<<<dim3(static_cast<unsigned>((H + kWarps - 1) / kWarps), static_cast<unsigned>(pairs)), 32 * kWarps, 0, stream>>>(
-        bf(h), 1, experts.data_ptr<std::int64_t>(), u32(down_packed), bf(down_scales),
+        bf(h), 1, experts.data_ptr<std::int64_t>(), E, u32(down_packed), bf(down_scales),
         static_cast<int>(H), static_cast<int>(I), nullptr, parts.data_ptr<float>(), weights.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto out = torch::empty({M, H}, x.options());

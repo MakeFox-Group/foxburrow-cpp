@@ -224,13 +224,45 @@ int main(int argc, char** argv) {
                 ref += y.to(torch::kFloat32) * w1[0][j];
             }
             const auto got1 = int4_experts(u1, i1, w1, gp, gs, dp, ds).to(torch::kFloat32);
+            const auto tc1 = int4_experts_tc(u1, i1, w1, gp, gs, dp, ds).to(torch::kFloat32);
             const double d = (got1 - ref).abs().max().item<double>(), r = ref.abs().max().item<double>();
-            const bool round_trip = torch::equal(to_expert_layout(from_expert_layout(gp.narrow(0, 0, 2))), gp.narrow(0, 0, 2))
-                                 && torch::equal(to_expert_layout(from_expert_layout(ds.narrow(0, 0, 2))), ds.narrow(0, 0, 2));
-            const bool layout_ok = torch::isfinite(got1).all().item<bool>() && d <= 0.01 * r && round_trip;
-            std::cout << "expert layout: pair kernels vs rows by matmul max|d| " << d << " (max|ref| " << r << "), round trip "
-                      << (round_trip ? "exact" : "CHANGES") << ": " << (layout_ok ? "agree" : "DIFFER") << "\n";
+            const double d_tc = (tc1 - ref).abs().max().item<double>();
+            bool round_trip = true;
+            for (const auto* stack : {&gp, &gs, &dp, &ds})
+                round_trip = round_trip
+                          && torch::equal(to_expert_layout(from_expert_layout(stack->narrow(0, 0, 2))), stack->narrow(0, 0, 2));
+            const bool layout_ok = torch::isfinite(got1).all().item<bool>() && torch::isfinite(tc1).all().item<bool>()
+                                && d <= 0.01 * r && d_tc <= 0.01 * r && round_trip;
+            std::cout << "expert layout: pair kernels vs rows by matmul max|d| " << d << ", tensor cores " << d_tc
+                      << " (max|ref| " << r << "), the four stacks' round trip " << (round_trip ? "exact" : "CHANGES") << ": "
+                      << (layout_ok ? "agree" : "DIFFER") << "\n";
             if (!layout_ok) return 1;
+
+            // A pair whose id is no expert's (-1, E) adds zero in every path:
+            // as the same pair given a real expert and a zero weight.
+            auto bad = i.narrow(0, 0, 3).clone();
+            const auto E = gp.size(0);
+            bad.index_put_({0, 3}, -1);
+            bad.index_put_({1, 5}, E);
+            bad.index_put_({2, 0}, E + 1000);
+            auto stand_in = bad.clone(), zeroed = w.narrow(0, 0, 3).clone();
+            for (const auto& [t, j] : {std::pair{0, 3}, std::pair{1, 5}, std::pair{2, 0}}) {
+                stand_in.index_put_({t, j}, 0);
+                zeroed.index_put_({t, j}, 0.f);
+            }
+            const auto u3 = u.narrow(0, 0, 3).contiguous(), w3 = w.narrow(0, 0, 3).contiguous();
+            const auto pair_bad = int4_experts(u3, bad, w3, gp, gs, dp, ds).to(torch::kFloat32);
+            const auto want_bad = int4_experts(u3, stand_in, zeroed, gp, gs, dp, ds).to(torch::kFloat32);
+            const auto tc_bad = int4_experts_tc(u3, bad, w3, gp, gs, dp, ds).to(torch::kFloat32);
+            const bool four_same = torch::equal(int4_experts(u3, bad, w3, gp, gs, dp, ds),
+                                                int4_experts_per_pair(u3, bad, w3, gp, gs, dp, ds));
+            const double d_pair = (pair_bad - want_bad).abs().max().item<double>();
+            const double d_tc_bad = (tc_bad - want_bad).abs().max().item<double>(), r_bad = want_bad.abs().max().item<double>();
+            const bool bad_ok = four_same && d_pair == 0 && torch::isfinite(tc_bad).all().item<bool>() && d_tc_bad <= 0.01 * r_bad;
+            std::cout << "ids no expert's: pair kernels as a zero weight (max|d| " << d_pair << "), four-launch "
+                      << (four_same ? "the same" : "DIFFERENT") << ", tensor cores within " << d_tc_bad << " of " << r_bad
+                      << ": " << (bad_ok ? "zero" : "WRONG") << "\n";
+            if (!bad_ok) return 1;
         }
 
         // The two-launch few-token experts against the four-launch reference,

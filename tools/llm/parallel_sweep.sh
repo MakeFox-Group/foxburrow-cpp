@@ -23,14 +23,14 @@ if [ ${#files[@]} -eq 0 ]; then
 fi
 mkdir -p "$out"
 model=$HOME/models/gemma4-26b-qat-heretic-w4g32
-# (set before the stop, acting once it is done: no moment where an exit leaves it stopped)
-stopped=0
-trap '[ "$stopped" = 1 ] && sudo -n systemctl start foxburrow' EXIT
+# (set before the stop: an exit at any moment after, the stop itself
+# interrupted included, starts the daemon; starting one still running does
+# nothing, so the failed-stop exit is harmless)
+trap 'sudo -n systemctl start foxburrow' EXIT
 if ! sudo -n systemctl stop foxburrow; then
     echo "could not stop foxburrow: no sweep beside the live daemon" >&2
     exit 1
 fi
-stopped=1
 for run in "32000 1" "32000 2" "32000 4" "32000 6" "32000 8" "32000 10" \
            "60000 1" "60000 2" "60000 4" "60000 6" "60000 7"; do
     set -- $run

@@ -1658,6 +1658,63 @@ Block 11 (after the tensor-core experts and the admission credit):
   card free (not traced further); so 24 conversations of 1,000 tokens still
   do not fit the bench (refused at 23 live) and run only in the daemon.
 
+## Block 12: prod-shaped load, and how many conversations at once (2026-10-18)
+
+Owner, 2026-10-18: "benchmarking and testing under real world expected
+conditions. 8k, 16k, 32-64k context, under the real expected load based on
+prod's numbers"; then "We are going to cap it at something around 32-64k
+... I'm worried about parallel number of convos not so much size".
+
+**Prod's load (llm_stats, 30 days to 2026-10-18, read-only).** 42,238
+completions from 1,828 users. Prompts p50 17,381 tokens, p90 80,022 (14.5%
+over 64K: out of scope under the cap); replies p50 1,297, p90 2,500 (the
+bot's max_tokens). Rounds are nearly all one completion (1.04 a round): half
+end with a GenerateImage call after their text. Arrivals 0.98 a minute on
+average; the busiest 15 minutes 68 (2026-09-30), the busiest hour 213. Users
+with a round in the last 10 minutes: p50 6, p99 14, at most 19 (the
+conversations worth keeping warm); in the last 30 minutes p99 24. Replayed
+at our speeds, prod's own arrivals put 1 conversation on the card 91% of
+its busy time, 2 in 8%, at most 7.
+
+**The driver** (`tools/llm/workload_driver.py`, LLM_DESIGN §8A): prod's
+busiest 15 minutes replayed with its sizes and timing, the bot's body and
+message order (stand-in text until the corpus), `queue: false` as the bot
+sends; `--speed` packs the window tighter. Its first audit found that
+switching thinking per request broke every cached prefix (the third token
+is `<|think|>` or not): thinking stays on, budgeted to prod's reasoning.
+
+**A real engine bug it found: the bot's next turn lost its prefix under
+load.** The bot's prompts end with its own system turns after the history
+(the reminder), so the next turn shares a prompt only up to where they
+begin; the windows kept warm were at the prompt's end and after the reply,
+which such a turn never resumes at, and under page pressure it fell back to
+an older point (8,553-token turns finding only the 2,560-token static
+prefix). Fixed (21973e99, then d0f4d5ae's tepid tier and parked replies,
+3ecb0af4/a3407af8/fa2cb477 tests): the window where the trailing system
+turns begin is warm; `gemma4_kv_check`'s bot_layout measures 0 → 5,952
+cached on the bot's shape, each check run against the old rule.
+
+**Measured, 64K cap** (the runs before the driver's cap slack: their
+60K-plus prompts were refused for context, 2-3 of 68, a driver bug fixed
+in 1168d969; rerun below):
+
+| prod's busiest 15 min at | at once, at most (share of time at 0 / 1 / 2+) | reply rate p50 (p90) | first token, cached: p50 / p99 | cold reads: p50 / max | refused for room |
+|---|---|---|---|---|---|
+| 1x (68 requests, 22 users) | 4 (60% / 29% / 11%) | 165 tok/s (198) | 0.36 / 2.49 s | 2.6 / 6.2 s | 0 |
+| 2x | 6 | 134 (191) | 0.34 / 3.32 s | 2.6 / 16.4 s | 0 |
+| 4x | 10 (4-6 for 39% of the time) | 87 (142) | 0.44 / 5.36 s | 2.1 / 7.7 s | 0 |
+| 8x | 13 (8-13 for 44%) | 56 (132) | 0.48 / 4.45 s | 3.7 / 7.8 s | 0 |
+
+Cold reads ran at 4,000-6,600 tok/s (the daemon's own first-token times),
+and RAM-tier restores came back at 2-4 GB/s (7-15 a run, 0.5-0.9 s in
+all). At 4x and 8x some rounds started late against prod's schedule (p90
+12 s, 103 s): a user's own rounds run one at a time, so packed tighter they
+queue behind each other, not behind the card.
+
+**32K cap:** 1x, all 68 answered: at most 4 at once, replies p50 175 tok/s,
+first token cached p50 0.35 s (p99 1.17), cold p50 2.5 s (max 5.5). 4x: at
+most 8, replies p50 102 tok/s, cached p50 0.41 s (p99 4.79), none refused.
+
 ## Waiting on the owner (2026-10-18)
 
 - **The bot side of §6B needs two schema changes** (§6.5): `queue.type`

@@ -848,7 +848,8 @@ each read and write (`SocketDeadline`).
     encoder identity its image_embeds must come from, §6.2; added
     2026-10-18), and the layout (64-token global pages, 16-token sliding
     pages, 5 sliding groups, window 1024). The bot parses it
-    (`BurrowLlmCard`, bot d04dacc1; the encoder is for the EMBED path).
+    (`BurrowLlmCard`, bot d04dacc1; the encoder since its commit of
+    2026-10-18 evening, for the EMBED path, not yet used).
 - **The bot cannot compute the card's exact cost,** and does not try.
   - It counts tokens with gpt-4o's tiktoken (`EffectiveTiktokenModel`,
     `FoxLLMRequest.cs:694`), not Gemma's tokenizer and template, and image

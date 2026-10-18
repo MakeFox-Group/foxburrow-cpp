@@ -172,6 +172,9 @@ def load():
         if not math.isfinite(value):
             raise ValueError(f"vllm:num_requests_{name} is {v}")
         found[name] = found.get(name, 0.0) + value
+    missing = [name for name in ("running", "waiting") if name not in found]
+    if missing:
+        raise ValueError(f"vllm:num_requests_{missing[0]} is not in /metrics")
     return int(found["running"]), int(found["waiting"])
 
 

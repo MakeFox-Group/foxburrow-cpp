@@ -329,7 +329,7 @@ void bot_layout() {
         turn(b, kRoleSystem, reminder_text);
         reply_turn(b);
         auto r = kv.admit(b, {}, {}, 500);
-        check(r.refusal == Refusal::None && run(kv, r.sequence, b, 0, 2048, 500), "a kept system note read and replied");
+        check(r.refusal == Refusal::None && run(kv, r.sequence, b, 0, 512, 500), "a kept system note read and replied");
         kv.release(r.sequence);
         kv.verify();
         check(kv.stats().tepid == 20 + 160, "its windows at the prompt's end and after the reply are tepid: "
@@ -389,7 +389,7 @@ void bot_layout() {
         parking.step_tokens = 512;
         KvManager kv(parking);
         auto r = kv.admit(a, {}, {}, 1500);
-        check(r.refusal == Refusal::None && run(kv, r.sequence, a, 0, 2048, 1500), "the reply to park ran");
+        check(r.refusal == Refusal::None && run(kv, r.sequence, a, 0, 512, 1500), "the reply to park ran");
         kv.release(r.sequence, true);
         kv.verify();
         check(kv.stats().warm == 757 && kv.stats().tepid == 20, "a parked reply's end is warm: warm "

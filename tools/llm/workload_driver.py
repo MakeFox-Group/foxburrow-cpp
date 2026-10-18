@@ -283,6 +283,10 @@ class Conv:
             role = "assistant" if role == "user" else "user"
         if self.history and self.history[-1][0]["role"] == "user":
             self.history.pop()
+        if not self.history:
+            # (a prompt hardly past the static blocks: one short exchange, so it still ends on a reply)
+            self.add({"role": "user", "content": self.text.take(40)})
+            self.add({"role": "assistant", "content": self.text.take(40)})
 
     def drop_leading(self, kept):
         """No conversation starts with a reply or a tool result."""
@@ -486,8 +490,8 @@ def run_round(c, ticket, items, scheduled):
                 growth = int(r["input"] - c.prod_last - c.replied)
                 if growth < 0:
                     c.trim(-growth)   # (prod's prompt shrank within the round: its history was trimmed)
-                    if not c.history or c.history[-1][0]["role"] != "assistant":
-                        c.fresh(r["input"])   # (trimmed past its reply: a new history, ending on one)
+                    if not c.history:
+                        c.fresh(r["input"])   # (trimmed to nothing: a new history, ending on a reply)
                 c.answer_calls(max(0, growth))
                 if c.tokens() > CAP_IN:
                     c.condense()   # (the bot builds every completion's history afresh, condensing past its budget)

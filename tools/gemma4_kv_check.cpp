@@ -334,6 +334,9 @@ void bot_layout() {
         kv.verify();
         check(kv.stats().tepid == 20 + 160, "its windows at the prompt's end and after the reply are tepid: "
               + std::to_string(kv.stats().tepid) + " pages, want 180");
+        check(kv.stats().evictable == 1160 && kv.stats().warm == 375 && kv.stats().free == 340,
+              "the kept note's pool: " + std::to_string(kv.stats().evictable) + " cached (want 1,160), "
+              + std::to_string(kv.stats().warm) + " warm (375), " + std::to_string(kv.stats().free) + " free (340)");
         const auto other = prompt(3100, 911);
         auto ro = kv.admit(other, {}, {}, 1);
         check(ro.refusal == Refusal::None && run(kv, ro.sequence, other, 0, 512, 1), "the other read beside it");
@@ -394,6 +397,8 @@ void bot_layout() {
         kv.verify();
         check(kv.stats().warm == 757 && kv.stats().tepid == 20, "a parked reply's end is warm: warm "
               + std::to_string(kv.stats().warm) + " (want 757), tepid " + std::to_string(kv.stats().tepid) + " (want 20)");
+        check(kv.stats().evictable == 2472 && kv.stats().free == 528, "the parked reply's pool: "
+              + std::to_string(kv.stats().evictable) + " cached (want 2,472), " + std::to_string(kv.stats().free) + " free (528)");
         const auto other = prompt(7100, 930);
         auto ro = kv.admit(other, {}, {}, 1);
         check(ro.refusal == Refusal::None && run(kv, ro.sequence, other, 0, 512, 1), "another read beside the parked reply");

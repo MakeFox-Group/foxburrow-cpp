@@ -284,7 +284,8 @@ class Conv:
         if self.history and self.history[-1][0]["role"] == "user":
             self.history.pop()
         if not self.history:
-            # (a prompt hardly past the static blocks: one short exchange, so it still ends on a reply)
+            # (a prompt no longer than the static blocks, or hardly past them: one short exchange, so it
+            # still ends on a reply; the prompt then about 90 tokens past the static blocks, whatever asked)
             self.add({"role": "user", "content": self.text.take(40)})
             self.add({"role": "assistant", "content": self.text.take(40)})
 

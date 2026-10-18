@@ -699,8 +699,10 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
                      "total {:.1f} s",
                      id, outcome, req.prompt.size(), cached, completion, reasoning_tokens, content.size(),
                      reasoning.size(), calls.size(), queued, ttft, rate, total);
-        // A reply that ran out of budget with nothing to show: what it was doing.
-        if (outcome == "length" && content.empty() && calls.empty()) {
+        // A reply that ran out of budget with nothing to show: what it was doing
+        // (when it thought: a budget of a token or two, a client warming the
+        // cache, has nothing to show and no reasoning to tell).
+        if (outcome == "length" && content.empty() && calls.empty() && !reasoning.empty()) {
             const auto tail = [](const std::string& s) { return s.size() > 600 ? s.substr(s.size() - 600) : s; };
             spdlog::warn("llm[{}] used its whole budget without an answer; the reasoning ends: {}", id, tail(reasoning));
         }

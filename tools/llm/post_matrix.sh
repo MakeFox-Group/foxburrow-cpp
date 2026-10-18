@@ -139,7 +139,10 @@ if [ "$gate_foxburrow" = 0 ] && [ "$gate_vllm" = 0 ]; then
     python3 tools/llm/quality_gate.py --ini "$ini" --bodies "$out/bodies-cap32768.jsonl" --limit 40 \
         --ref "file:$out/gate-vllm.jsonl" --cand "file:$out/gate-foxburrow.jsonl" --out "$out/gate.jsonl" \
         > "$out/gate.txt" 2>&1
-    echo "gate rc=$?: $(grep '^summary:' "$out/gate.txt")"
+    rc=$?
+    # (a gate that died before its summary shows how it ended)
+    summary=$(grep '^summary:' "$out/gate.txt") || summary="no summary: $(tail -4 "$out/gate.txt" | tr '\n' ' ')"
+    echo "gate rc=$rc: $summary"
 else
     echo "gate not compared: a recording failed (foxburrow rc $gate_foxburrow, vLLM rc $gate_vllm)"
 fi

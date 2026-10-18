@@ -256,7 +256,8 @@ for i, body in enumerate(bodies):
     # token, both having stopped on their own and the same way (a reply cut at the limit was not ending
     # there; a tool call's reply ends "tool_calls").
     longer = rp if len(rp) > len(cp) else cp
-    both_stopped = rc.get("finish_reason") in ("stop", "tool_calls") and rc.get("finish_reason") == cc.get("finish_reason")
+    finish = rc.get("finish_reason")
+    both_stopped = finish in ("stop", "tool_calls") and finish == cc.get("finish_reason")
     extra_ok = len(rp) == len(cp) or (abs(len(rp) - len(cp)) == 1 and both_stopped
                                       and longer[-1]["token"] in END_TOKENS)
     if agree == min(len(rp), len(cp)) and extra_ok:

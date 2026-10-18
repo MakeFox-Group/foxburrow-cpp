@@ -147,6 +147,8 @@ def kl(ref_entry, cand_entry):
                    | {t["token"] for t in cand_entry.get("top_logprobs") or []})
     if not union:
         return 0.0
+    # (a side without top log-probabilities gives every token the default, a uniform distribution
+    # whatever the default's value)
     floor_r = min((finite(t["logprob"]) for t in ref_entry.get("top_logprobs") or []), default=finite(-math.inf))
     floor_c = min((finite(t["logprob"]) for t in cand_entry.get("top_logprobs") or []), default=finite(-math.inf))
     p, q = distribution(ref_entry, union, floor_r), distribution(cand_entry, union, floor_c)
@@ -241,7 +243,8 @@ for i, body in enumerate(bodies):
         side = "both" if not rp and not cp else "ref" if not rp else "cand"
         empty[side] += 1
         if out:
-            out.write(json.dumps({"request": i, "empty": side, "ref_tokens": len(rp), "cand_tokens": len(cp)}) + "\n")
+            out.write(json.dumps({"request": i, "empty": side, "agree": None, "ref_tokens": len(rp),
+                                  "cand_tokens": len(cp), "kl_mean": None, "kl_max": None}) + "\n")
             out.flush()
         print(f"request {i}: empty answer ({side}), not compared", flush=True)
         continue
@@ -250,10 +253,10 @@ for i, body in enumerate(bodies):
         agree += 1
     agreements.append(agree)
     # Identical: every token of the shorter answer agrees, and the longer has at most one more, an end
-    # token, both having stopped on their own (a reply cut at the limit was not ending there; a tool
-    # call's reply ends "tool_calls").
+    # token, both having stopped on their own and the same way (a reply cut at the limit was not ending
+    # there; a tool call's reply ends "tool_calls").
     longer = rp if len(rp) > len(cp) else cp
-    both_stopped = all(c.get("finish_reason") in ("stop", "tool_calls") for c in (rc, cc))
+    both_stopped = rc.get("finish_reason") in ("stop", "tool_calls") and rc.get("finish_reason") == cc.get("finish_reason")
     extra_ok = len(rp) == len(cp) or (abs(len(rp) - len(cp)) == 1 and both_stopped
                                       and longer[-1]["token"] in END_TOKENS)
     if agree == min(len(rp), len(cp)) and extra_ok:
@@ -270,6 +273,7 @@ for i, body in enumerate(bodies):
           f"{(sum(position_kls) / len(position_kls)) if position_kls else float('nan'):.2e}", flush=True)
 
 n = len(agreements)
+kl_mean = sum(kls) / len(kls) if kls else float("nan")
 print(f"{n} of {len(bodies)} requests compared; failures {len(failures)}" + "".join(f"\n  {f}" for f in failures[:10]))
 print(f"empty answers (not compared): reference only {empty['ref']}, candidate only {empty['cand']}, "
       f"both {empty['both']}")
@@ -277,13 +281,18 @@ if n:
     print(f"greedy agreement: {identical} of {n} identical over their first {args.max_tokens} tokens; "
           f"leading tokens agreeing p50 {pct(agreements, 50)}, p10 {pct(agreements, 10)}")
     if kls:
-        print(f"KL(reference || candidate) over {len(kls)} positions: mean {sum(kls) / len(kls):.3e}, "
+        print(f"KL(reference || candidate) over {len(kls)} positions: mean {kl_mean:.3e}, "
               f"p99 {pct(kls, 99):.3e}, max {max(kls):.3e}")
     else:
         print("KL: no positions to compare")
 for which in ("ref", "cand"):
     print(f"{which}: tool calls {calls[which][1]} valid of {calls[which][0]}; JSON answers {jsons[which][1]} valid of "
           f"{jsons[which][0]}")
+# (the whole result on one line, for a script to show: post_matrix.sh greps it)
+print(f"summary: {n} of {len(bodies)} compared, {identical} identical, failures {len(failures)}, empty "
+      f"ref/cand/both {empty['ref']}/{empty['cand']}/{empty['both']}, KL mean {kl_mean:.3e}, tool calls valid "
+      f"ref {calls['ref'][1]}/{calls['ref'][0]} cand {calls['cand'][1]}/{calls['cand'][0]}, JSON valid "
+      f"ref {jsons['ref'][1]}/{jsons['ref'][0]} cand {jsons['cand'][1]}/{jsons['cand'][0]}")
 if out:
     out.close()
 sys.exit(1 if failures else 0)

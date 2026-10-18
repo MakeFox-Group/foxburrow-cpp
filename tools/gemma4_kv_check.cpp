@@ -315,7 +315,8 @@ void bot_layout() {
     {
         // A client keeping a system note in its history: 3,000 tokens, the
         // note, its reply (500) carried as generated, then a user turn. In
-        // 1,500 pages (180 the chunk reserve) its 1,160 cached (375 warm, 180
+        // 1,500 pages (admission funding 180 of them as the chunk reserve, none
+        // taken from the free list) its 1,160 cached (375 warm, 180
         // tepid, 605 cold) leave 340 free; another conversation's 3,100-token
         // read takes 1,019 pages, 679 evicted: the 605 cold first, then that
         // read's own passed pages, not the tepid window after the reply.

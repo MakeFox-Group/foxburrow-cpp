@@ -76,29 +76,30 @@ def thinking(body):
 
 
 _specials = None
+_specials_read = False
 
 
 def special_tokens():
     """The tokenizer's added tokens' texts (all of its tokenizer.json's added tokens, special or not: an HF
     tokenizer cuts each out of text whole, whereas foxburrow reads such text as characters; Gemma 4's 24 are
-    all special). Read at the first difference only, so a run without one needs no tokenizer."""
-    global _specials
-    if _specials is not None:
+    all special), or None when there is no tokenizer to read (said once). Read at the first difference only,
+    so a run without one needs none."""
+    global _specials, _specials_read
+    if _specials_read:
         return _specials
+    _specials_read = True
     path = args.tokenizer
     if not path:
         cfg = configparser.ConfigParser(strict=False, interpolation=None)
         cfg.read(args.ini)
+        # (as given, as the daemon reads it: a relative dir against the working directory, the repository
+        # its unit runs from and this is run from)
         model_dir = cfg.get("llm", "dir", fallback="")
-        # (a relative dir taken against the INI's own directory, not wherever this runs from)
-        if model_dir:
-            model_dir = pathlib.Path(model_dir)
-            if not model_dir.is_absolute():
-                model_dir = pathlib.Path(args.ini).resolve().parent / model_dir
-        path = str(model_dir / "tokenizer.json") if model_dir else ""
+        path = str(pathlib.Path(model_dir) / "tokenizer.json") if model_dir else ""
     if not path or not pathlib.Path(path).exists():
-        sys.exit("the tokenizer's added tokens are needed to tell differences by design: give --tokenizer "
-                 "(a tokenizer.json), or an INI whose [llm] dir has one")
+        print("(no tokenizer.json to tell differences by design by: give --tokenizer, or an INI whose [llm] dir "
+              "has one; such differences are counted as differences)")
+        return None
     added = json.load(open(path, encoding="utf-8")).get("added_tokens") or []
     _specials = sorted({t["content"] for t in added if t.get("content")}, key=len, reverse=True)
     return _specials
@@ -125,6 +126,9 @@ def by_design(body, specials):
             continue
         if any(isinstance(p, dict) and p.get("type") in ("image_url", "input_image", "image_embeds") for p in m["content"]):
             return "images"
+    # (without the tokenizer's tokens, text that spells one cannot be told: counted as a difference)
+    if specials is None:
+        return None
     for s in strings(body):
         if any(t in s for t in specials):
             return "special-token text"

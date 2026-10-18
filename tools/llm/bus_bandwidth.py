@@ -8,10 +8,14 @@ Each timed run queues enough copies for at least --seconds of transfer
 behind a GPU spin (torch.cuda._sleep) long enough for Python to queue them
 all, so the copies run back to back: what is timed (CUDA events on the
 card's own stream, after the spin) is the bus, not the launch rate.
-"Together" starts every card's run at one barrier and gives two figures: the
-cards' own rates added (what each carried while the others ran), and their
-bytes over the wall-clock span from the first start to the last end (a lower
-bound: the span holds the spins, launch skew and stragglers' tails). Run
+A run whose copies took Python longer to queue than the card took to spin
+(timed by an event before the spin) is flagged "launch-limited". "Together"
+starts every card's run at one barrier and gives two figures bracketing what
+the switch carried at once: the cards' own rates added (an upper bound: the
+spins differ, so one card's copies may partly run while another still
+spins), and their bytes over the wall-clock span from the first start to the
+last end (a lower bound: the span holds the spins, launch skew and
+stragglers' tails). Run
 with the cards otherwise idle (foxburrow and vLLM stopped): it takes about
 600 MiB on each card and as much pinned host memory per card.
 
@@ -59,12 +63,14 @@ class Card:
         barrier then broken so no other card waits for this one for good."""
         try:
             torch.cuda.set_device(self.device)
+            spun = torch.cuda.Event(enable_timing=True)
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
             if barrier is not None:
                 barrier.wait()
             t0 = time.perf_counter()
             with torch.cuda.stream(self.stream):
+                spun.record(self.stream)
                 torch.cuda._sleep(self.spin_cycles)
                 start.record(self.stream)
                 for _ in range(self.count):
@@ -73,9 +79,13 @@ class Card:
                     else:
                         self.host.copy_(self.card, non_blocking=True)
                 end.record(self.stream)
+            queued = time.perf_counter() - t0
             end.synchronize()
             t1 = time.perf_counter()
-            out[self.device] = (self.size * self.count, start.elapsed_time(end) / 1000.0, t0, t1)
+            # (the spin as the card ran it, against the time Python took to queue the copies: a spin that
+            # ended first -- a card clocking past SPIN_HZ, a slow host -- let the launch rate back in)
+            spin = spun.elapsed_time(start) / 1000.0
+            out[self.device] = (self.size * self.count, start.elapsed_time(end) / 1000.0, t0, t1, queued > spin)
         except threading.BrokenBarrierError:
             errors.setdefault(self.device, RuntimeError("not run: another card failed"))
         except Exception as e:
@@ -113,9 +123,13 @@ def main():
             span = max(v[3] for v in together.values()) - min(v[2] for v in together.values())
             total = sum(v[0] for v in together.values())
             rates = {d: gbs(together[d][0], together[d][1]) for d in cards}
+            # (a run whose copies were queued slower than its spin lasted measured the launch rate in part)
+            short = [f"{d} {kind}" for kind, runs in (("alone", alone), ("together", together))
+                     for d in cards if runs[d][4]]
             print(f"{label:16} {direction}: alone " + ", ".join(f"{d} {gbs(alone[d][0], alone[d][1]):5.2f}" for d in cards)
                   + "  |  together " + ", ".join(f"{d} {rates[d]:5.2f}" for d in cards)
-                  + f" (added {sum(rates.values()):5.2f}; over the shared span {gbs(total, span):5.2f}, a lower bound) GB/s")
+                  + f" (added {sum(rates.values()):5.2f}, an upper bound; over the shared span {gbs(total, span):5.2f}, "
+                  + "a lower bound) GB/s" + (f"  [launch-limited: {', '.join(short)}]" if short else ""))
         del prepared
         torch.cuda.empty_cache()
         # (the pinned host buffers go back to torch's caching host allocator; let it give them up too)

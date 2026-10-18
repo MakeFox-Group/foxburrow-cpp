@@ -39,12 +39,16 @@
 //     no window at the end does: warming the end's lost the turn's prefix
 //     under pressure). A prompt of system turns only (the bot's condense
 //     request) warms no window (its windows are tepid). A run of system
-//     turns longer than the scan (8,192 tokens) counts as none. Developer
-//     turns are not system turns here. Warm stays until the page is reused;
+//     turns longer than the scan (8,192 tokens) counts as none, and so does
+//     a parked reply's re-admission once its reply is past the scan (its
+//     windows then both warm, more kept, never less). Developer turns are
+//     not system turns here. Warm stays until the page is reused;
 //   - tepid, evicted after every cold page, kept on the card only: for a
 //     prompt that ends with system turns, the windows at its prompt's end
 //     and at its end (a client that keeps such a turn in its history and
-//     goes on after the reply);
+//     goes on after the reply). The bot's own next turn never uses them,
+//     and a tepid page outlives every cold page however old: cold pages
+//     serve only a branch at their point, rarer still;
 //   - cold, evicted first: every other sliding page (those a sequence passed
 //     inside its prompt or its reply), useful only to a branch at that point.
 // Within a tier the least recently used goes first, the deepest first among

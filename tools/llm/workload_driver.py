@@ -320,8 +320,9 @@ class Conv:
         self.add({"role": "user", "content": self.text.take(n) + "\n\n" + request})
 
     def answer_calls(self, tokens):
-        """The last reply's tool calls answered, the results about `tokens` tokens in all; a reply prod
-        ended with calls that made none here gets one (a chain step's prompt holds calls and results)."""
+        """The last reply's tool calls answered, the results about `tokens` tokens in all (20 at least
+        each); a reply prod ended with calls that made none here gets one (a chain step's prompt holds
+        calls and results)."""
         if not self.history or self.history[-1][0]["role"] != "assistant":
             self.add({"role": "assistant", "content": None})
         m, t = self.history[-1]
@@ -485,6 +486,8 @@ def run_round(c, ticket, items, scheduled):
                 growth = int(r["input"] - c.prod_last - c.replied)
                 if growth < 0:
                     c.trim(-growth)   # (prod's prompt shrank within the round: its history was trimmed)
+                    if not c.history or c.history[-1][0]["role"] != "assistant":
+                        c.fresh(r["input"])   # (trimmed past its reply: a new history, ending on one)
                 c.answer_calls(max(0, growth))
                 if c.tokens() > CAP_IN:
                     c.condense()   # (the bot builds every completion's history afresh, condensing past its budget)

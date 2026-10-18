@@ -315,11 +315,15 @@ void bot_layout() {
     {
         // A client keeping a system note in its history: 3,000 tokens, the
         // note, its reply (500) carried as generated, then a user turn. In
-        // 1,500 pages (660 the chunk reserve) its 1,160 cached leave 340
-        // free; another conversation's 2,500-token read takes 484 more, of
-        // its 605 cold: the tepid window after its reply is still there.
+        // 1,500 pages (180 the chunk reserve) its 1,160 cached (375 warm, 180
+        // tepid, 605 cold) leave 340 free; another conversation's 3,100-token
+        // read takes 1,019 pages, 679 evicted: the 605 cold first, then that
+        // read's own passed pages, not the tepid window after the reply.
+        // (Cold, as before d0f4d5ae, those pages were older than the read's
+        // own and went: cached 2,944. Run against this test.)
         KvLimits small = limits;
         small.pages = 1500;
+        small.step_tokens = 512;
         KvManager kv(small);
         auto b = prompt(3000, 910);
         turn(b, kRoleSystem, reminder_text);
@@ -330,9 +334,9 @@ void bot_layout() {
         kv.verify();
         check(kv.stats().tepid == 20 + 160, "its windows at the prompt's end and after the reply are tepid: "
               + std::to_string(kv.stats().tepid) + " pages, want 180");
-        const auto other = prompt(2500, 911);
+        const auto other = prompt(3100, 911);
         auto ro = kv.admit(other, {}, {}, 1);
-        check(ro.refusal == Refusal::None && run(kv, ro.sequence, other, 0, 2048, 1), "the other read beside it");
+        check(ro.refusal == Refusal::None && run(kv, ro.sequence, other, 0, 512, 1), "the other read beside it");
         kv.release(ro.sequence);
         kv.verify();
         auto next = b;
@@ -348,7 +352,10 @@ void bot_layout() {
     }
     {
         // Plain prompts: the last turn a user's (no generation prompt), and a
-        // system run past the scan. Both windows warm, none tepid.
+        // system run past the scan (a 9,005-token system turn, then the
+        // reminder's: the scan sees the reminder but not where the run
+        // began; before d0f4d5ae it took the reminder's start: 20 tepid, run
+        // against this test). Both windows warm, none tepid.
         KvManager kv(limits);
         auto c = prompt(3000, 920);
         turn(c, kRoleSystem, reminder_text);
@@ -361,6 +368,7 @@ void bot_layout() {
               + std::to_string(kv.stats().tepid));
         auto d = prompt(1000, 922);
         turn(d, kRoleSystem, prompt(9000, 923));
+        turn(d, kRoleSystem, reminder_text);
         reply_turn(d);
         r = kv.admit(d, {}, {}, 10);
         check(r.refusal == Refusal::None && run(kv, r.sequence, d, 0, 2048, 10), "a long system run ran");
@@ -372,14 +380,25 @@ void bot_layout() {
     {
         // Parked (the engine releases a reply it parks with `parked`): the
         // window at its end is warm too (757 = 117 + 320 + 320; tepid only
-        // the prompt end's 20), and it comes back for all it committed.
-        KvManager kv(limits);
+        // the prompt end's 20), and it comes back for all it committed
+        // after another conversation's 7,100-token read took 1,803 of the
+        // pool's pages beyond the 528 free: the 1,695 cold, then that read's
+        // own. (Cold, as before d0f4d5ae, the window went: cached 5,952,
+        // run against this test.)
+        KvLimits parking = limits;
+        parking.step_tokens = 512;
+        KvManager kv(parking);
         auto r = kv.admit(a, {}, {}, 1500);
         check(r.refusal == Refusal::None && run(kv, r.sequence, a, 0, 2048, 1500), "the reply to park ran");
         kv.release(r.sequence, true);
         kv.verify();
         check(kv.stats().warm == 757 && kv.stats().tepid == 20, "a parked reply's end is warm: warm "
               + std::to_string(kv.stats().warm) + " (want 757), tepid " + std::to_string(kv.stats().tepid) + " (want 20)");
+        const auto other = prompt(7100, 930);
+        auto ro = kv.admit(other, {}, {}, 1);
+        check(ro.refusal == Refusal::None && run(kv, ro.sequence, other, 0, 512, 1), "another read beside the parked reply");
+        kv.release(ro.sequence);
+        kv.verify();
         auto back = a;
         for (std::int64_t g = 0; g < 1500; ++g) back.push_back(static_cast<std::int32_t>(1000 + g));
         r = kv.admit(back, {}, {}, 100);

@@ -262,7 +262,10 @@ int main(int argc, char** argv) {
     dense("lm head", 1, 262144, 2816, dev);
     dense_bf16("o sliding bf16", 1, 2816, 4096, dev);
     dense_bf16("o global bf16", 1, 2816, 8192, dev);
+    // (a shape's rows share its name across token counts, as above: "name
+    // M=4" picks one)
     dense_bf16("o sliding bf16", 4, 2816, 4096, dev);
+    dense_bf16("o global bf16", 4, 2816, 8192, dev);
     experts("experts", 1, 128, 8, 2816, 704, dev);
     dense("qkv sliding", 2, 8192, 2816, dev);
     dense("lm head", 2, 262144, 2816, dev);

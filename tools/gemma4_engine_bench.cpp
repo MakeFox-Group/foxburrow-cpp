@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
             speculate = false;
             for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
             --argc;
+            argv[argc] = nullptr;
             --i;
         }
     if (argc < 7) {

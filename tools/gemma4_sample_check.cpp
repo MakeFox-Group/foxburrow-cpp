@@ -42,10 +42,28 @@ struct Expected {
     std::vector<std::int64_t> indices;
     std::vector<double> pr;
     std::int64_t token = -1, pick = -1;
-    std::int64_t prefix = 0;   // the candidates top_p kept
-    double edge = 1;           // how near the uniform's target fell to a candidate's edge
-    double cutoff = 1;         // how near a sum the prefix was judged by came to top_p
+    double edge = 1;                   // how near the uniform's target fell to a candidate's edge
+    std::vector<std::int64_t> cutoff;  // the picks a prefix one shorter or longer makes, where top_p's decision was that near
 };
+
+// emit()'s pick among the first n candidates: the uniform times their sum,
+// the first with any probability where the running sum passes it, else the
+// last such (`edge`: how near the running sums came to the target).
+std::int64_t pick_in(const std::vector<double>& pr, std::int64_t n, double u, double* edge) {
+    double kept = 0;
+    for (std::int64_t i = 0; i < n; ++i) kept += pr[static_cast<std::size_t>(i)];
+    const double target = u * kept;
+    double acc = 0;
+    std::int64_t pick = 0;
+    for (std::int64_t i = 0; i < n; ++i) {
+        if (pr[static_cast<std::size_t>(i)] <= 0) continue;
+        pick = i;
+        acc += pr[static_cast<std::size_t>(i)];
+        if (edge) *edge = std::min(*edge, std::abs(acc - target));
+        if (target < acc) break;
+    }
+    return pick;
+}
 
 // The host's draw of one row: the scaled row, its k largest (equal ones by
 // the lower token), and emit()'s pick among them.
@@ -74,27 +92,20 @@ Expected reference(const float* row, std::int64_t vocab, float inverse_temperatu
         z += pr[static_cast<std::size_t>(i)];
     }
     for (auto& x : pr) x /= z;
-    double kept = 0;
+    double kept = 0, before_last = 0;
     std::int64_t n = 0;
     while (n < k && (n == 0 || kept < top_p)) {
-        if (n > 0) e.cutoff = std::min(e.cutoff, std::abs(kept - top_p));
+        before_last = kept;
         kept += pr[static_cast<std::size_t>(n++)];
     }
-    if (n < k) e.cutoff = std::min(e.cutoff, std::abs(kept - top_p));
-    e.prefix = n;
     e.pr = pr;
-    const double target = u * kept;
-    double acc = 0;
-    std::int64_t pick = 0;
-    for (std::int64_t i = 0; i < n; ++i) {
-        if (pr[static_cast<std::size_t>(i)] <= 0) continue;
-        pick = i;
-        acc += pr[static_cast<std::size_t>(i)];
-        e.edge = std::min(e.edge, std::abs(acc - target));
-        if (target < acc) break;
-    }
-    e.pick = pick;
-    e.token = e.indices[static_cast<std::size_t>(pick)];
+    e.pick = pick_in(pr, n, u, &e.edge);
+    e.token = e.indices[static_cast<std::size_t>(e.pick)];
+    // The prefix's two decisions that rounding could turn: the last
+    // candidate taken (its sum before it just short of top_p), and the stop
+    // (the sum just past it).
+    if (n >= 2 && std::abs(before_last - top_p) < 1e-12) e.cutoff.push_back(pick_in(pr, n - 1, u, nullptr));
+    if (n < k && std::abs(kept - top_p) < 1e-12) e.cutoff.push_back(pick_in(pr, n + 1, u, nullptr));
     return e;
 }
 
@@ -122,8 +133,8 @@ bool check(const std::string& name, const torch::Tensor& logits, const std::vect
         const auto token = tokens[r].item<std::int64_t>(), pick = picks[r].item<std::int64_t>();
         // A pick that differs is rounding only where the host's sums came
         // within it of a decision: at a candidate's edge, the live candidate
-        // just before or after the host's; at the top_p cutoff, one within
-        // the prefix a candidate longer. Its token is still its candidate's.
+        // just before or after the host's; at the top_p cutoff, the pick of
+        // the prefix one shorter or longer. Its token is still its candidate's.
         const auto live = [&](std::int64_t i) { return i >= 0 && i < k && e.pr[static_cast<std::size_t>(i)] > 0; };
         std::int64_t before = e.pick - 1, after = e.pick + 1;
         while (before >= 0 && !live(before)) --before;
@@ -131,7 +142,7 @@ bool check(const std::string& name, const torch::Tensor& logits, const std::vect
         const bool own_token = pick >= 0 && pick < k && token == indices[r][pick].item<std::int64_t>() && live(pick);
         const bool at_edge = pick != e.pick && own_token
                           && ((e.edge < 1e-12 && (pick == before || pick == after))
-                              || (e.cutoff < 1e-12 && pick <= e.prefix));
+                              || std::find(e.cutoff.begin(), e.cutoff.end(), pick) != e.cutoff.end());
         const bool row_ok = same && ((token == e.token && pick == e.pick) || at_edge);
         ok = ok && row_ok;
         std::cout << name << ", row " << r << ", k " << k << ": candidates " << (same ? "the same" : "DIFFER") << ", pick "

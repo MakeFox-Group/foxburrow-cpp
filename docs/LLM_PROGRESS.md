@@ -1429,11 +1429,15 @@ Block 8:
 - **The router's projection with its loads in flight**: a lane's 11 words
   of an expert's row loaded before any is used (one at a time, each a DRAM
   round trip after the last); both router kernels sum through the one
-  function, so the two stay identical (engine check: "identical").
+  function, so the two stay identical (engine check: "identical"). After:
+  3.4 µs a layer at four tokens (traced); 117-118 registers, no spills.
 - **A bf16 GEMV for the heretic o_proj** (one to four tokens; past four
   cuBLAS is as fast): 2,816 x 4,096 one token 35.8 → 29.5 µs (781 GB/s),
-  four 40.0 → 36.7; 2,816 x 8,192 67.9 → 57.4. Its sums are not cuBLAS's
-  order (largest difference a bf16 last place: 0.0156 of 5).
+  four 40.0 → 36.7; 2,816 x 8,192 one token 67.9 → 57.4, four 73.4 → 73.7
+  (even). Its sums are not cuBLAS's order (largest difference 0.0156 at
+  values up to 5: a bf16 last place below 4, half one above), and a
+  token's o_proj at 1-4 tokens is its own at any of those widths; past 4
+  the step takes cuBLAS, so the last bits may differ there.
 - One reply 217.7 → 224.1 tok/s (engine bench, no drafts); the daemon
   216.8 → 224.4 greedy, 215.4 → 222.0 sampled; four at once unchanged
   (8.1 ms a step: the router runs on the experts' stream beside the dense

@@ -21,9 +21,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <istream>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <vector>
 
@@ -181,6 +183,154 @@ std::string hex_of(std::span<const std::uint8_t> bytes) {
     return out;
 }
 
+std::vector<std::uint8_t> base64_bytes(std::string_view text, const char* what);
+
+// The request body as a stream, read from the socket as the JSON parser asks
+// for it, a chunk at a time (§4.2): the body is never held whole.
+class BodyStreambuf : public std::streambuf {
+public:
+    BodyStreambuf(tcp::socket& socket, beast::flat_buffer& buffer, http::request_parser<http::buffer_body>& parser)
+        : socket_(socket), buffer_(buffer), parser_(parser) {}
+
+    // The read's failure (a deadline, the body limit, the peer gone), if one ended the stream.
+    const beast::error_code& error() const { return error_; }
+
+    // Reads and drops what is left of the body (a body the route does not parse).
+    void drain() {
+        while (underflow() != traits_type::eof()) setg(chunk_.data(), egptr(), egptr());
+    }
+
+protected:
+    int_type underflow() override {
+        if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
+        while (!parser_.is_done() && !error_) {
+            auto& body = parser_.get().body();
+            body.data = chunk_.data();
+            body.size = chunk_.size();
+            {
+                SocketDeadline deadline(socket_, kIoTimeout);
+                http::read(socket_, buffer_, parser_, error_);
+            }
+            if (error_ == http::error::need_buffer) error_ = {};
+            const auto got = chunk_.size() - body.size;
+            if (got > 0) {
+                setg(chunk_.data(), chunk_.data(), chunk_.data() + got);
+                return traits_type::to_int_type(*gptr());
+            }
+        }
+        return traits_type::eof();
+    }
+
+private:
+    tcp::socket& socket_;
+    beast::flat_buffer& buffer_;
+    http::request_parser<http::buffer_body>& parser_;
+    std::array<char, 64 << 10> chunk_{};
+    beast::error_code error_;
+};
+
+// The body's JSON, built as it is parsed (§4.2), but for the "data" string of
+// each image_embeds part of a message (messages[i].content[j].image_embeds.data):
+// decoded the moment it is complete into its own bytes, `staged`, the tree
+// holding its index there instead -- so at most one image's base64 is held at
+// a time, beside the text. A client's own value there that is no string is
+// refused (an index is the parser's alone). nlohmann's SAX parser keeps its
+// own stack of the nesting, not the call stack.
+class BodySax final : public nlohmann::json_sax<Json> {
+public:
+    Json root;
+    std::vector<std::vector<std::uint8_t>> staged;
+    std::optional<ApiError> api_error;          // a refusal met while parsing
+    std::optional<std::string> bad;             // a malformed request met while parsing
+    std::string syntax;                         // the parser's own error, if any
+
+    bool null() override { return value(nullptr); }
+    bool boolean(bool v) override { return value(v); }
+    bool number_integer(number_integer_t v) override { return value(v); }
+    bool number_unsigned(number_unsigned_t v) override { return value(v); }
+    bool number_float(number_float_t v, const string_t&) override { return value(v); }
+    bool binary(binary_t& v) override { return value(std::move(v)); }
+
+    bool string(string_t& v) override {
+        if (!at_image_data()) return value(std::move(v));
+        try {
+            staged.push_back(base64_bytes(v, "image_embeds data"));
+        } catch (const ApiError& e) {
+            api_error = e;
+            return false;
+        }
+        return place(Json(staged.size() - 1));
+    }
+
+    bool start_object(std::size_t) override {
+        if (!place(Json::object())) return false;
+        open_.push_back({last_, key_});
+        key_.clear();
+        return true;
+    }
+    bool end_object() override { return close(); }
+    bool start_array(std::size_t) override {
+        if (!place(Json::array())) return false;
+        open_.push_back({last_, key_});
+        key_.clear();
+        return true;
+    }
+    bool end_array() override { return close(); }
+    bool key(string_t& k) override {
+        key_ = k;
+        slot_ = &(*open_.back().node)[k];
+        return true;
+    }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception& e) override {
+        syntax = e.what();
+        return false;
+    }
+
+private:
+    struct Open { Json* node; std::string key; };   // a container, and the key it has in its parent
+    std::vector<Open> open_;
+    std::string key_;          // the current object's last key
+    Json* slot_ = nullptr;     // where that key's value goes
+    Json* last_ = nullptr;     // the value placed last
+
+    // messages[i].content[j].image_embeds."data": the containers open are the
+    // root object, the messages array, a message, its content array, a part,
+    // and its image_embeds object, at key "data".
+    bool at_image_data() const {
+        return open_.size() == 6 && key_ == "data" && open_[1].key == "messages" && open_[1].node->is_array()
+               && open_[3].key == "content" && open_[3].node->is_array() && open_[5].key == "image_embeds"
+               && open_[5].node->is_object();
+    }
+
+    bool value(Json v) {
+        if (at_image_data()) {
+            bad = "image_embeds data must be a base64 string";
+            return false;
+        }
+        return place(std::move(v));
+    }
+
+    bool place(Json v) {
+        if (open_.empty()) {
+            root = std::move(v);
+            last_ = &root;
+        } else if (open_.back().node->is_array()) {
+            open_.back().node->push_back(std::move(v));
+            last_ = &open_.back().node->back();
+        } else {
+            *slot_ = std::move(v);
+            last_ = slot_;
+        }
+        return true;
+    }
+
+    bool close() {
+        open_.pop_back();
+        key_.clear();   // (an object's next value comes after its key())
+        return true;
+    }
+};
+
 std::vector<std::uint8_t> base64_bytes(std::string_view text, const char* what) {
     if (text.empty() || text.size() % 4 != 0)
         throw ApiError(http::status::bad_request, "invalid_image", std::string(what) + " is not valid base64");
@@ -207,8 +357,11 @@ std::vector<std::uint8_t> image_url_bytes(const std::string& url) {
 }
 
 // Every image part of the messages, in order: what the template renders as
-// one <|image|> each.
-std::vector<ChatImage> collect_images(const Json& body, const LlmService& service) {
+// one <|image|> each. An image_embeds part's data is its staged bytes' index
+// when the body was parsed as it arrived (BodySax), else its base64. (Staged
+// bytes are moved out: a body's images are collected once.)
+std::vector<ChatImage> collect_images(const Json& body, const LlmService& service,
+                                      std::span<std::vector<std::uint8_t>> staged) {
     std::vector<ChatImage> images;
     if (!body.contains("messages") || !body["messages"].is_array()) return images;
     for (const auto& m : body["messages"]) {
@@ -242,8 +395,16 @@ std::vector<ChatImage> collect_images(const Json& body, const LlmService& servic
                 if (image.sha_hex.size() != 64 || image.sha_hex.find_first_not_of("0123456789abcdef") != std::string::npos)
                     bad_request("image_embeds sha256 must be 64 lowercase hex digits");
                 if (e.contains("data") && !e["data"].is_null()) {
-                    if (!e["data"].is_string()) bad_request("image_embeds data must be a base64 string");
-                    const auto bytes = base64_bytes(e["data"].get_ref<const std::string&>(), "image_embeds data");
+                    std::vector<std::uint8_t> decoded;
+                    const auto& data = e["data"];
+                    if (data.is_number_unsigned() && data.get<std::size_t>() < staged.size()) {
+                        decoded = std::move(staged[data.get<std::size_t>()]);
+                    } else if (data.is_string()) {
+                        decoded = base64_bytes(data.get_ref<const std::string&>(), "image_embeds data");
+                    } else {
+                        bad_request("image_embeds data must be a base64 string");
+                    }
+                    const auto& bytes = decoded;
                     if (static_cast<std::int64_t>(bytes.size()) != image.tokens * gemma4::kVisionWidth * 2)
                         bad_request("image_embeds data does not hold shape's bf16 values");
                     // Only a hash the burrow computed enters the prefix cache.
@@ -438,7 +599,7 @@ std::vector<std::int32_t> tokenize(const Rendered& r, const LlmService& service)
     return service.tokenizer().encode(r.text, r.literal);
 }
 
-ChatRequest parse_chat(const Json& body, LlmService& service) {
+ChatRequest parse_chat(const Json& body, LlmService& service, std::span<std::vector<std::uint8_t>> staged) {
     ChatRequest r;
     if (!body.is_object()) bad_request("the body must be a JSON object");
     r.model = body.value("model", service.settings().name);
@@ -494,7 +655,7 @@ ChatRequest parse_chat(const Json& body, LlmService& service) {
         // Without tools the template declares none, so "none" needs no grammar.
         r.constraint = service.grammar().tool_calls(body["tools"], choice, only);
     }
-    r.images = collect_images(body, service);
+    r.images = collect_images(body, service, staged);
     r.prompt = tokenize(render(body), service);
     expand_images(r);
 
@@ -989,24 +1150,35 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                        error_body("request body exceeds this card's context", "invalid_request_error", "body_too_large"));
         return false;
     }
-    http::request_parser<http::string_body> parser(std::move(header));
+    // The body is read as it is parsed (§4.2), never held whole; a route that
+    // parses none reads it and drops it, so the connection stays in step.
+    http::request_parser<http::buffer_body> parser(std::move(header));
     parser.body_limit(limit);
-    beast::error_code ec;
-    {
-        SocketDeadline deadline(socket, kIoTimeout);
-        http::read(socket, buffer, parser, ec);
-    }
-    if (ec) {
-        spdlog::warn("http[{}] llm read: {}", conn_id, ec.message());
-        return false;
-    }
+    BodyStreambuf body_stream(socket, buffer, parser);
     const auto& req = parser.get();
-    const bool keep_alive = req.keep_alive();
+    bool keep_alive = req.keep_alive();
     const std::string target(req.target());
     const std::string path = target.substr(0, target.find('?'));
     const auto route = path.substr(kPrefix.size());
+    // A body that could not be read: past the limit (said so), or the peer
+    // gone or too slow (nothing to say). Either way the connection ends.
+    const auto read_failed = [&] {
+        const auto& ec = body_stream.error();
+        if (!ec) return false;
+        if (ec == http::error::body_limit)
+            write_response(socket, version, false, http::status::payload_too_large,
+                           error_body("request body exceeds this card's context", "invalid_request_error", "body_too_large"));
+        else
+            spdlog::warn("http[{}] llm read: {}", conn_id, ec.message());
+        return true;
+    };
+    const auto drain = [&] {
+        body_stream.drain();
+        return !read_failed();
+    };
 
     if (service->state() != LlmService::State::Ready) {
+        if (!drain()) return false;
         const bool failed = service->state() == LlmService::State::Failed;
         return write_response(socket, version, keep_alive, http::status::service_unavailable,
                               error_body(failed ? "the LLM failed to load on this burrow" : "the LLM is still loading",
@@ -1015,6 +1187,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
     const auto& settings = service->settings();
 
     try {
+        if (req.method() != http::verb::post && !drain()) return false;
         if (route == "models" && req.method() == http::verb::get) {
             const auto kv = service->engine().kv_stats();
             return write_response(socket, version, keep_alive, http::status::ok,
@@ -1035,15 +1208,27 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
         if (req.method() != http::verb::post)
             return write_response(socket, version, keep_alive, http::status::method_not_allowed,
                                   error_body("use POST", "invalid_request_error", "method_not_allowed"));
-        const auto body = Json::parse(req.body(), nullptr, false);
-        if (body.is_discarded()) bad_request("the body is not valid JSON");
+        // Parsed as it arrives: each image_embeds string decoded once complete
+        // (BodySax). A body left unread at a refusal ends the connection.
+        BodySax sax;
+        bool parsed = false;
+        {
+            std::istream in(&body_stream);
+            parsed = Json::sax_parse(in, &sax);
+        }
+        if (read_failed()) return false;
+        if (!parser.is_done()) keep_alive = false;
+        if (sax.api_error) throw *sax.api_error;
+        if (sax.bad) bad_request(*sax.bad);
+        if (!parsed) bad_request("the body is not valid JSON");
+        const auto& body = sax.root;
 
         if (route == "tokenize") {
             std::vector<std::int32_t> ids;
             if (body.contains("messages")) {
                 // Images counted exactly as a chat request expands them.
                 ChatRequest r;
-                r.images = collect_images(body, *service);
+                r.images = collect_images(body, *service, sax.staged);
                 r.prompt = tokenize(render(body), *service);
                 expand_images(r);
                 ids = std::move(r.prompt);
@@ -1054,7 +1239,7 @@ bool handle_llm_request(tcp::socket& socket, beast::flat_buffer& buffer,
                                   {{"count", ids.size()}, {"max_model_len", settings.context}, {"tokens", ids}});
         }
         if (route == "chat/completions") {
-            auto chat = parse_chat(body, *service);
+            auto chat = parse_chat(body, *service, sax.staged);
             // Admission first: a raw image the card's prefix cache already
             // holds is never encoded. The raw images it lacks are encoded on
             // this burrow's EMBED cards, all at once, and admission is asked

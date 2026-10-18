@@ -11,10 +11,12 @@ the refusals for a missing key and an unknown model.
 """
 
 import configparser
+import http.client
 import json
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -349,6 +351,46 @@ def image_checks(base, key, model, encoder, check, jpeg_path):
     check(status == 400 and body.get("error", {}).get("code") == "encoder_mismatch", f"another encoder -> 400 (got {status})")
     status, body = ask([part(True, digest="0" * 64), question])
     check(status == 400 and body.get("error", {}).get("code") == "sha256_mismatch", f"wrong sha256 -> 400 (got {status})")
+    body_parse_checks(base, key, model, encoder, check)
+
+
+def body_parse_checks(base, key, model, encoder, check):
+    """The body parsed as it arrives (LLM_DESIGN §4.2): an image_embeds part's
+    data decoded once complete, only there (messages[i].content[j]); what is
+    refused while it is read; one keep-alive connection through refusals."""
+    u = urllib.parse.urlsplit(base)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=120)
+
+    def raw(path, payload):
+        conn.request("POST", "/api/v1/llm/" + path, body=payload,
+                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read() or b"{}")
+
+    msgs = [{"role": "user", "content": "Hi."}]
+    status, body = raw("tokenize", b'{"messages": [')
+    check(status == 400 and body.get("error", {}).get("code") == "invalid_request",
+          f"a body that is not JSON -> 400 invalid_request (got {status})")
+    embeds = lambda data: {"model": model, "messages": [{"role": "user", "content": [
+        {"type": "image_embeds", "image_embeds": {"encoder": encoder, "dtype": "bf16", "shape": [1, 1152],
+                                                  "sha256": "0" * 64, "data": data}},
+        {"type": "text", "text": "What is it?"}]}]}
+    status, body = raw("tokenize", json.dumps(embeds(7)).encode())
+    check(status == 400 and "base64 string" in body.get("error", {}).get("message", ""),
+          f"image_embeds data a number -> 400 (got {status} {body.get('error', {}).get('message')})")
+    status, body = raw("tokenize", json.dumps(embeds("not base64!")).encode())
+    check(status == 400 and body.get("error", {}).get("code") == "invalid_image",
+          f"image_embeds data not base64 -> 400 invalid_image (got {status})")
+    # The same keys anywhere else are the client's own (not decoded, not refused).
+    elsewhere = {"model": model, "messages": msgs,
+                 "metadata": {"messages": [{"content": [{"image_embeds": {"data": "not base64!"}}]}]}}
+    status, body = raw("tokenize", json.dumps(elsewhere).encode())
+    check(status == 200 and body.get("count", 0) > 0, f"image_embeds data elsewhere in the body is left alone (got {status})")
+    # (all of the above on one connection: each refusal read its whole body)
+    status, body = raw("chat/completions", json.dumps({"model": model, "messages": msgs, "max_tokens": 8,
+                                                       "temperature": 0}).encode())
+    check(status == 200, f"one keep-alive connection through the refusals, then a reply (got {status})")
+    conn.close()
 
 
 if __name__ == "__main__":

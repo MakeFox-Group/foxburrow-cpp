@@ -57,6 +57,14 @@ It prints, and writes a JSON line per request to --out:
     workload_driver.py --base URL --ini INI --trace TSV --text DIR
         [--start UNIX | --busiest] [--minutes M] [--speed X] [--cap TOKENS]
         [--size TOKENS] [--prewarm MINUTES] [--seed N] [--queue] [--out FILE] [--log FILE]
+        [--api openai --key-file FILE] [--no-thinking]
+
+--api openai runs the same load against another server's OpenAI API at
+--base (vLLM's paths: /v1/chat/completions, /tokenize, its /metrics for the
+running and waiting counts; foxburrow's queue field not sent). With
+--no-thinking every request has thinking off and asks for prod's whole
+output as its reply, so a server with no thinking budget decodes as long
+(compare two servers on the same flags).
 
 --busiest starts at the trace's busiest window of --minutes. The trace is
 a TSV of t (unix seconds: the completion's end), user, round, input,
@@ -103,30 +111,59 @@ ap.add_argument("--seed", type=int, default=0, help="another seed, other text: n
 ap.add_argument("--queue", action="store_true", help="wait for room, as other apps do, instead of the bot's refusal")
 ap.add_argument("--out")
 ap.add_argument("--log")
+ap.add_argument("--api", choices=["foxburrow", "openai"], default="foxburrow",
+                help="openai: another server's OpenAI API at --base (vLLM: /v1/chat/completions, /tokenize, /metrics)")
+ap.add_argument("--key-file", help="that server's key (the INI's [llm] api_key otherwise)")
+ap.add_argument("--no-thinking", action="store_true",
+                help="thinking off, each reply asked for prod's whole output (a server with no thinking budget)")
 args = ap.parse_args()
 
 cfg = configparser.ConfigParser(strict=False, interpolation=None)
 cfg.read(args.ini)
 KEY, MODEL = cfg["llm"]["api_key"], cfg["llm"]["name"]
+if args.key_file:
+    KEY = pathlib.Path(args.key_file).read_text(encoding="utf-8").strip()
 TOOLS = json.loads((pathlib.Path(__file__).parent / "bot_tools.json").read_text(encoding="utf-8"))
 # (the prompt's size is built from estimates corrected one request late: up to about 1,900 tokens
 # over at a fresh history, measured; a prompt the context cannot hold with its reply is refused)
 CAP_SLACK = 2048
 CAP_IN = args.cap - MAX_TOKENS - CAP_SLACK
-THINKING = {"enabled": True, "max_tokens": 1}   # (the static probes: what counts is that thinking is on)
+FOXBURROW = args.api == "foxburrow"
+
+
+def thinking(budget):
+    """The body's thinking fields: on, to `budget` tokens (foxburrow's reasoning budget); or off."""
+    if args.no_thinking:
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return {"reasoning": {"enabled": True, "max_tokens": max(1, budget)}}
+
+
+def url(route):
+    if FOXBURROW:
+        return args.base + "/api/v1/llm/" + route
+    return args.base + ("/tokenize" if route == "tokenize" else "/v1/" + route)
 
 
 def post(route, body, timeout=60):
-    req = urllib.request.Request(args.base + "/api/v1/llm/" + route, data=json.dumps(body).encode(),
+    req = urllib.request.Request(url(route), data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
 
-def get(route):
-    req = urllib.request.Request(args.base + "/api/v1/llm/" + route, headers={"Authorization": "Bearer " + KEY})
+def load():
+    """The server's running and waiting requests: foxburrow's /models, or vLLM's /metrics."""
+    if FOXBURROW:
+        req = urllib.request.Request(url("models"), headers={"Authorization": "Bearer " + KEY})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.load(r)["data"][0]
+        return d["running"], d["waiting"]
+    req = urllib.request.Request(args.base + "/metrics", headers={"Authorization": "Bearer " + KEY})
     with urllib.request.urlopen(req, timeout=10) as r:
-        return json.load(r)
+        text = r.read().decode("utf-8", "replace")
+    found = {name: int(float(v)) for name, v in re.findall(r"^vllm:num_requests_(running|waiting)\{[^}]*\} ([0-9.e+]+)$",
+                                                           text, re.M)}
+    return found["running"], found["waiting"]
 
 
 # ---- the text: paragraphs of the novels, each user reading from its own place
@@ -143,7 +180,7 @@ for f in sorted(glob.glob(args.text + "/*.txt")):
 if not paras:
     sys.exit("no text in " + args.text)
 sample = "\n\n".join(paras[i] for i in range(0, len(paras), max(1, len(paras) // 400)))
-CHARS_PER_TOKEN = len(sample) / post("tokenize", {"prompt": sample})["count"]
+CHARS_PER_TOKEN = len(sample) / post("tokenize", {"model": MODEL, "prompt": sample})["count"]
 
 
 class Text:
@@ -192,7 +229,7 @@ def frame(uid, history, core):
 
 def static_count(core):
     body = {"messages": frame(0, [{"role": "user", "content": "Hello there."}], core), "tools": TOOLS,
-            "reasoning": THINKING}
+            "model": MODEL, **thinking(1)}   # (what counts here is only whether thinking is on)
     return post("tokenize", body)["count"]
 
 
@@ -234,7 +271,8 @@ t0_trace = started(rounds[0][0])
 
 
 def reply_tokens(r):
-    return max(20, r["output"] - r["reasoning"])
+    # (thinking off: prod's whole output asked for as the reply, so the decode is as long)
+    return max(20, r["output"] if args.no_thinking else r["output"] - r["reasoning"])
 
 
 def asking(r):
@@ -372,14 +410,14 @@ stop = threading.Event()
 
 def send(c, r, kind, max_tokens=MAX_TOKENS, scheduled=None):
     body = {"model": MODEL, "messages": c.messages(), "tools": TOOLS, "temperature": 0.7,
-            "reasoning": {"enabled": True, "max_tokens": max(1, r["reasoning"]) if r else 1},
+            **thinking(r["reasoning"] if r else 1),
             "max_tokens": max_tokens, "user": str(c.uid), "stream": True, "stream_options": {"include_usage": True},
-            "queue": args.queue}
+            **({"queue": args.queue} if FOXBURROW else {})}
     estimate = c.estimate()
     rec = dict(kind=kind, user=c.uid, round=r["round"] if r else None, prod_input=r["input"] if r else None,
                prod_output=r["output"] if r else None, prod_finish=r["finish"] if r else None,
                intended=round(c.tokens()), scheduled=scheduled, sent=time.time() - T0)
-    req = urllib.request.Request(args.base + "/api/v1/llm/chat/completions", data=json.dumps(body).encode(),
+    req = urllib.request.Request(url("chat/completions"), data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
     content, calls, first, usage, finish, done, texted = [], {}, None, {}, None, False, False
     try:
@@ -516,8 +554,8 @@ samples = []   # (time, running, waiting); None, None when the poll failed
 def monitor():
     while not stop.is_set():
         try:
-            d = get("models")["data"][0]
-            samples.append((time.time() - T0, d["running"], d["waiting"]))
+            running, waiting = load()
+            samples.append((time.time() - T0, running, waiting))
         except Exception:
             samples.append((time.time() - T0, None, None))
         stop.wait(0.5)
@@ -583,8 +621,11 @@ ok = [r for r in timed if r["status"] == 200]
 bad = collections.Counter((r["status"], r.get("error")) for r in timed if r["status"] != 200)
 print(f"{len(timed)} requests in {wall:.0f} s: {len(ok)} answered; failures "
       + (", ".join(f"{s} {e}: {n}" for (s, e), n in bad.items()) if bad else "none"))
-warm_ok = [r for r in ok if r.get("ttft") is not None and r["cached"] >= 0.5 * r["prompt"]]
-cold_ok = [r for r in ok if r.get("ttft") is not None and r["cached"] < 0.5 * r["prompt"]]
+# (a server that reports no cached tokens: every first token in one line)
+warm_ok = [r for r in ok if r.get("ttft") is not None and r["cached"] is not None and r["cached"] >= 0.5 * r["prompt"]]
+cold_ok = [r for r in ok if r.get("ttft") is not None and r["cached"] is not None and r["cached"] < 0.5 * r["prompt"]]
+line("first token, cache not reported, waits included (s)",
+     [r["ttft"] for r in ok if r.get("ttft") is not None and r["cached"] is None])
 line("prompt tokens", [r["prompt"] for r in ok], "{:.0f}")
 line("prompt less intended", [r["prompt"] - r["intended"] for r in ok], "{:.0f}")
 line("completion tokens", [r["completion"] for r in ok], "{:.0f}")

@@ -1793,6 +1793,26 @@ assumed.
 - **Cloud fallback inside one conversation:** if the chain moves to a cloud
   model, that request carries JPEGs. The encodings stay cached for the next
   local turn.
+- **Built (bot 7c12b29d, 2026-10-18):** `QueueType.EMBED`, burrow-only, kind
+  and capability `embed` (the welcome's `job_kinds.embed`); the claim sends
+  the JPEG the cloud models get, `max_soft_tokens` 1120, tier premium and a
+  1 ms forcing deadline; the bot dispatches it in a band of its own above
+  all others, FIFO, never held by its user's limits nor counted in them.
+  The result's `meta` reaches the binary handler on both transports; the
+  encoding (its shape, dtype, byte count and encoder checked) goes to
+  `FoxLLMEmbeddings` (`LLM/FoxLLMEmbeddings.cs`), the row finished with
+  nothing saved or sent. The cache is as §6.4; encodes in progress are keyed
+  by `sha1hash` alone (the encoder is the encoding burrow's, which its
+  result names), and one older than two minutes is not waited on. A
+  request waits at most 15 s for its encodings, then sends those it lacks
+  as JPEGs (the raw-image path of §4.3); a cancelled or failed row tells its
+  waiter at once. The sent map is per card (burrow, GPU), cleared when the
+  burrow's daemon is a new one. Chat images carry their stored image as a
+  Newtonsoft annotation on their `image_url` part (never serialized), so
+  only the BURROW provider's send sees it: encodings are made for the
+  encoder the cards serving the model accept before a card is picked (no
+  slot held meanwhile), then sent by reference where the chosen card has
+  read them; a 409 is answered once, at once, inline.
 
 ### 6B.4 Settings and telemetry
 
@@ -1801,6 +1821,11 @@ assumed.
   outcome (admitted, or refused: blocks, slots or context), the prefix-cache
   hit tokens (from `usage.prompt_tokens_details.cached_tokens`), and the EMBED
   wait.
+- **Built:** the timing line names the burrow and card; the "LLM burrow:"
+  line says admitted (prompt, cached and estimated tokens, completion) or
+  the error status and body, and how the images went (inline, by
+  reference, as JPEG) with the wait for their encodings; an EMBED result
+  logs its tokens, encoder and the cache's size.
 
 ## 7. Kernels: hand-written CUDA for sm_86 (RTX 3090 Ti)
 

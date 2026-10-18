@@ -38,9 +38,17 @@ namespace {
 
 constexpr std::int64_t kWarmTokens = 8;   // decode steps before timing starts
 
+// What a conversation's events said: its first token's time and the prompt
+// tokens its admission found cached, and when it finished.
+struct Seen {
+    bool started = false;
+    Clock::time_point first{}, finished{};
+    std::int64_t cached = 0;
+};
+
 // Every stream's tokens so far; false when a stream failed.
 bool drain(std::vector<std::shared_ptr<GenerationStream>>& streams, std::vector<std::int64_t>& got,
-           std::vector<bool>& done) {
+           std::vector<bool>& done, std::vector<Seen>* seen = nullptr) {
     for (std::size_t i = 0; i < streams.size(); ++i) {
         while (!done[i]) {
             auto e = streams[i]->next(Clock::now());
@@ -49,8 +57,16 @@ bool drain(std::vector<std::shared_ptr<GenerationStream>>& streams, std::vector<
                 std::fprintf(stderr, "conversation %zu failed: %s\n", i, e->error.c_str());
                 return false;
             }
+            if (seen && !(*seen)[i].started && !e->ids.empty()) {
+                (*seen)[i].started = true;
+                (*seen)[i].first = e->made;
+                (*seen)[i].cached = e->cached_tokens;
+            }
             got[i] += static_cast<std::int64_t>(e->ids.size());
-            if (e->kind == GenerationEvent::Kind::Finished) done[i] = true;
+            if (e->kind == GenerationEvent::Kind::Finished) {
+                done[i] = true;
+                if (seen) (*seen)[i].finished = Clock::now();
+            }
         }
     }
     return true;
@@ -59,6 +75,8 @@ bool drain(std::vector<std::shared_ptr<GenerationStream>>& streams, std::vector<
 }  // namespace
 
 int main(int argc, char** argv) {
+    // (a line at a time: a log of both streams keeps their order, a refusal after the lines before it)
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     // (--no-speculate, anywhere: no drafts, the decode a step a token, as a
     // chat reply mostly is; raw text continued repeats itself and drafts far)
     bool speculate = true;
@@ -206,6 +224,14 @@ int main(int argc, char** argv) {
     std::printf("%d prompts of %lld tokens read in %.1f s\n", n, static_cast<long long>(prompt_tokens),
                 std::chrono::duration<double>(Clock::now() - read0).count());
     if (decode == 0) return 0;   // (the capture ends with `capture`)
+    {
+        // (what the timed run starts from: the prompts' pages cached, warm the windows they resume at)
+        const auto kv = engine.kv_stats();
+        std::printf("pool %lld pages: %lld free, %lld cached (%lld warm, %lld tepid), %lld held\n",
+                    static_cast<long long>(kv.pages), static_cast<long long>(kv.free),
+                    static_cast<long long>(kv.evictable), static_cast<long long>(kv.warm),
+                    static_cast<long long>(kv.tepid), static_cast<long long>(kv.held));
+    }
 
     // All together: wait for every conversation to be decoding, then time
     // until the first one finishes (after that, fewer than n decode a step).
@@ -223,10 +249,28 @@ int main(int argc, char** argv) {
         }
         streams.push_back(std::move(s));
     }
+    const auto submitted = Clock::now();
     std::vector<std::int64_t> got(static_cast<std::size_t>(n), 0), at_start;
     std::vector<bool> done(static_cast<std::size_t>(n), false);
+    std::vector<Seen> seen(static_cast<std::size_t>(n));
+    // Each conversation's prompt tokens cached at its admission, and when its
+    // first token came (and it finished), from the submissions.
+    const auto report = [&] {
+        const auto since = [&](Clock::time_point t) { return std::chrono::duration<double>(t - submitted).count(); };
+        for (std::size_t i = 0; i < seen.size(); ++i) {
+            if (!seen[i].started) {
+                std::printf("conversation %zu: no token yet\n", i);
+                continue;
+            }
+            std::printf("conversation %zu: %lld of %lld prompt tokens cached, first token at %.2f s", i,
+                        static_cast<long long>(seen[i].cached), static_cast<long long>(prompts[i].size()),
+                        since(seen[i].first));
+            if (done[i]) std::printf(", finished at %.2f s", since(seen[i].finished));
+            std::printf("\n");
+        }
+    };
     while (*std::min_element(got.begin(), got.end()) < kWarmTokens) {
-        if (!drain(streams, got, done)) {
+        if (!drain(streams, got, done, &seen)) {
             stop_all();
             return 1;
         }
@@ -241,10 +285,18 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     at_start = got;
+    // (one that finished before the last began decoding -- the others still
+    // reading their prompts -- leaves no steps with all of them decoding)
+    if (std::find(done.begin(), done.end(), true) != done.end()) {
+        stop_all();
+        report();
+        std::printf("a conversation finished before every one was decoding: no timed decode\n");
+        return 1;
+    }
     capture.start();
     const auto t0 = Clock::now();
     while (std::find(done.begin(), done.end(), true) == done.end()) {
-        if (!drain(streams, got, done)) {
+        if (!drain(streams, got, done, &seen)) {
             stop_all();
             return 1;
         }
@@ -255,6 +307,12 @@ int main(int argc, char** argv) {
     const auto first = static_cast<std::size_t>(std::find(done.begin(), done.end(), true) - done.begin());
     const std::int64_t tokens = n * (got[first] - at_start[first]);
     stop_all();
+    report();
+    // (its end said in an event of its own, no token in it, after the timing began)
+    if (tokens <= 0) {
+        std::printf("conversation %zu decoded no token in the timed steps: no timed decode\n", first);
+        return 1;
+    }
     std::printf("%d conversations at %lld tokens: %lld tokens in %.2f s: %.1f tok/s each, %.1f in total, %.2f ms a step\n",
                 n, static_cast<long long>(prompt_tokens), static_cast<long long>(tokens), seconds,
                 static_cast<double>(tokens) / n / seconds, static_cast<double>(tokens) / seconds,

@@ -275,9 +275,18 @@ void KvManager::promote(std::int32_t page, Heat heat) {
     if (heat == kWarm) queue_writeback(page);
 }
 
+std::int64_t KvManager::window_from(const Sequence& s, std::int64_t end) const {
+    // (a 32,000-token prompt sent again resumes at 31,936, its window from
+    // 30,912: from 30,976, as the window at its end alone, the 4 pages a
+    // group before were cold and went with the next long read -- and the
+    // same prompt again was read whole)
+    const auto resumes = end == s.prompt_tokens ? end - kGlobalPageTokens : end;
+    return std::max<std::int64_t>(0, resumes - limits_.window);
+}
+
 void KvManager::warm_window(const Sequence& s, std::int64_t end, Heat heat) {
     const auto last = std::min<std::int64_t>(end / kSlidingPageTokens, static_cast<std::int64_t>(s.hashes.size()));
-    for (std::int64_t i = std::max<std::int64_t>(0, last - limits_.window / kSlidingPageTokens); i < last; ++i) {
+    for (std::int64_t i = std::min(window_from(s, end) / kSlidingPageTokens, last); i < last; ++i) {
         for (int g = 1; g < kGroups; ++g) {
             const auto& map = cache_[static_cast<std::size_t>(g)];
             const auto found = map.find(s.hashes[static_cast<std::size_t>(i)]);
@@ -639,11 +648,13 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
     // to query q iff q - k < window, so page i is dead once 16i + 16 <= from - 1023.
     // Those of the window ending where a later turn resumes (resume_at: the
     // prompt's end, or where its trailing system turns begin) go warm; for a
-    // prompt ending with system turns, those of the window at its end tepid;
-    // the rest cold (release() raises the windows at the sequence's end).
+    // prompt ending with system turns, those of the window at its end tepid
+    // (each from window_from: at the prompt's end, the same prompt sent
+    // again's too); the rest cold (release() raises the windows at the
+    // sequence's end).
     const std::int64_t dead = (from - (limits_.window - 1)) / kSlidingPageTokens;
     const auto window_of = [&](std::int64_t end) {
-        return std::pair{std::max<std::int64_t>(0, end - limits_.window) / kSlidingPageTokens, end / kSlidingPageTokens};
+        return std::pair{window_from(s, end) / kSlidingPageTokens, end / kSlidingPageTokens};
     };
     const auto [first_warm, end_warm] = window_of(s.resume_at);
     const auto [first_tepid, end_tepid] =

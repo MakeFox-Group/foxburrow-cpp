@@ -203,11 +203,15 @@ void conversations() {
         kv.release(r.sequence);
         kv.verify();
         // Warm: its global pages, and in each sliding group the union of the
-        // windows ending at its prompt's end and at its end.
+        // windows ending at its prompt's end and at its end, and for a prompt
+        // whose length is a multiple of the global page (the 8,000) the 4
+        // pages a group of the window it is sent again at, a page before.
         const std::int64_t window = limits.window / 16;
         const std::int64_t p_end = static_cast<std::int64_t>(lengths[c]) / 64 * 64;
         const std::int64_t c_end = static_cast<std::int64_t>(t.size()) / 64 * 64;
-        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1 + 5 * (window + std::min(window, (c_end - p_end) / 16));
+        const std::int64_t resend = lengths[c] % 64 == 0 ? 4 : 0;
+        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1
+                    + 5 * (window + std::min(window, (c_end - p_end) / 16) + resend);
     }
     const auto st = kv.stats();
     check(st.warm <= warm_bound, "the warm tier holds only global pages and reuse windows: " + std::to_string(st.warm)
@@ -240,6 +244,42 @@ void conversations() {
     // their prompts).
     check(kv.stats().warm <= warm_bound, "after the next turns the warm tier is unchanged in bound: "
           + std::to_string(kv.stats().warm) + " pages, bound " + std::to_string(warm_bound));
+}
+
+// The same prompts sent again, the engine bench's shape: four 32,000-token
+// prompts (a multiple of the global page) read one after another in the 3090
+// Ti's pool, then all four sent again together. Each resumes at 31,936 (its
+// last token is read again): the window ending there, from 30,912, warm with
+// the one at its end, from 30,976. (The window at its end alone warm, the 4
+// pages a group before it were cold and went with the next long read: the
+// first three were read whole, cached 0, and the 4-conversation sweep at
+// 32,000 timed nothing. Run against this test.)
+void resends() {
+    KvLimits limits;
+    limits.pages = 8523;
+    limits.slots = 32;
+    limits.context = 65536;
+    limits.step_tokens = 2048;
+    KvManager kv(limits);
+    std::vector<std::vector<std::int32_t>> prompts;
+    for (int c = 0; c < 4; ++c) {
+        prompts.push_back(prompt(32000, 800 + c));
+        auto r = kv.admit(prompts.back(), {}, {}, 1);
+        check(r.refusal == Refusal::None && run(kv, r.sequence, prompts.back(), 0, 2048, 0),
+              "resend: prompt " + std::to_string(c) + " read");
+        kv.release(r.sequence);
+        kv.verify();
+    }
+    std::vector<int> live;
+    for (int c = 0; c < 4; ++c) {
+        auto r = kv.admit(prompts[static_cast<std::size_t>(c)], {}, {}, 300);
+        check(r.refusal == Refusal::None && r.cached_tokens == 31936, "resend: prompt " + std::to_string(c)
+              + " sent again resumes at 31,936: cached " + std::to_string(r.cached_tokens));
+        if (r.refusal == Refusal::None) live.push_back(r.sequence);
+    }
+    kv.verify();
+    for (int s : live) kv.release(s);
+    kv.verify();
 }
 
 // The bot's prompts end with system turns of its own after the history (its
@@ -736,6 +776,7 @@ int main(int argc, char** argv) {
     try {
         scripted();
         conversations();
+        resends();
         bot_layout();
         window_credits();
         credited_chunks();

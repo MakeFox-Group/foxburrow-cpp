@@ -1612,7 +1612,7 @@ Block 11 (after the tensor-core experts and the admission credit):
   expert with its scales), the dense weights and the head 1.942 GB (qkv
   0.397, the bf16 o_proj 0.807, the dense MLP 0.301, the router 0.022, the
   head 0.415): 13.90 GB, 16.55 ms at the card's 840 GB/s. 20.4 ms is 81% of that
-  floor; Block 9's 1,432 would be 16.76 ms, 98.8% of it, which no step
+  floor; Block 9's 1,432 would be 16.76 ms, 98.7% of it, which no step
   reaches (the best large kernels here run at 85-93%, and a step has its
   small kernels besides): its replies cannot all have run together to 300
   tokens (most likely some ended early, which the mean of each reply's rate
@@ -1632,6 +1632,17 @@ Block 11 (after the tensor-core experts and the admission credit):
   router's last block would save about 1 µs a layer, 0.2-0.5% of a step;
   not done. At one token the tensor cores lose about 5 µs a layer in the
   step (above), more than the list kernel's 2.
+- **Where 4 x 30K's step still has room** (the gemv bench at 4 tokens
+  against the card's 840 GB/s): the experts 130 µs a layer (734 GB/s of
+  the distinct bytes; their down kernel at 67-75% of DRAM, gate/up 83-85),
+  the bf16 o_proj 35.2 µs (655 GB/s), qkv 22.2 (584), the head 576 (720);
+  about 1.5 ms of a 9.2 ms step in all. Tried for down and not kept (both
+  slower, recorded at kEtStages): three stages, and a block's warps taking
+  two row groups' tiles in turn. **The dense int4 matrices in the expert
+  tile layout** were not done: ncu has qkv and the head reading 1.23x their
+  bytes from DRAM (a plain read 1.125x), so about 9% of their bytes, 0.1 ms
+  of the step, for every dense reader to change (the dequantised prompt
+  path, the embedding's rows, the scalar kernel).
 - `gemma4_engine_bench` sizes its pool as the daemon does (a probe engine's
   measured working set, the same guards; no CPU tier, which needs the
   burrow's host memory domain and uses no card memory): 6,388 → 8,790

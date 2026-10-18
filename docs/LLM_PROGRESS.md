@@ -1563,15 +1563,23 @@ Block 10 (owner 2026-10-18: tensor-core expert kernels first):
   past them, for a reply shorter than the window its whole life (24 warm
   300-token conversations were refused at 22 live, the pool 2,200 pages
   from full). Now each window page pinned while room is credited against
-  the sequence's sliding limit (`Page::credited_to`); the credit ends when
-  the page is room again, the limit growing back, or moves to another
-  holder below its limit when the credited one lets go first (else it
-  waits with it until the page is room). `gemma4_kv_check`: a warm
-  conversation's outstanding charge 42, not 122; a second on the same
-  prefix credited none, the first's credits moving to it when the first
-  ends; 16 warm conversations in a pool where 10 fit; 200,000 random
-  rounds with every invariant checked after each step. The engine bench's
-  24 and 32 warm conversations run (1,363 and 1,570 tok/s together).
+  the sequence's sliding limit (`Page::credited_to`); a credited page has
+  one holder, and the credit ends when it is room again, the limit growing
+  back. An admission pinning a credited page revokes the credit (and funds
+  the other's limit growing back): shared, a window is counted in each
+  holder's limit, as before. `gemma4_kv_check`: a warm conversation's
+  outstanding charge 42, not 122; a second on the same prefix revokes the
+  first's (122 and 122); 16 warm conversations in a pool where 10 fit;
+  random rounds with every invariant checked after each step (verify()
+  also checks a credit's one holder and each sequence's credit count). The
+  engine bench's 24 and 32 warm conversations run (1,363 and 1,570 tok/s
+  together). The first version moved a credit to another holder when its
+  own let go first, else left it short (audit of 6e92d842): with every
+  other holder at its limit one sequence was a page short, its decode
+  waiting on the chunk reserve; replaced. The first prompt chunk after a
+  cached prefix holds the window pages it passes until the next step:
+  past the shortened limit they are the chunk reserve's (sized for a
+  step's tokens, which bound them).
 
 ## Waiting on the owner (2026-10-18)
 

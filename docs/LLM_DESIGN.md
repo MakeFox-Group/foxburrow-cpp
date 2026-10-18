@@ -1087,12 +1087,16 @@ included), so no eviction can take them, and **reserves** its new blocks.
 - **Built (2026-10-18; a fix, kept): a pinned window is not counted twice.**
   A cached prefix's window pages that were room when pinned are credited
   against the request's sliding residency (the window it fills is blocks it
-  will not take until it slides past them); the credit ends with the page's
-  return to room, or moves to another holder of it below its own limit when
-  the credited one lets go first. A 300-token conversation back for its
-  turn: 42 blocks reserved beside the 84 it pins, not 122; 16 such fit a
-  2,300-block pool where 10 did (`gemma4_kv_check`), and the engine bench's
-  24 and 32 warm conversations, refused before, run.
+  will not take until it slides past them); a credited block has one holder,
+  and the credit ends with its return to room. An admission that pins a
+  credited block revokes the credit (it funds the other's limit growing
+  back): a shared window is counted in each holder's limit, as before. A
+  300-token conversation back for its turn: 42 blocks reserved beside the
+  84 it pins, not 122; 16 such fit a 2,300-block pool where 10 did
+  (`gemma4_kv_check`), and the engine bench's 24 and 32 warm conversations,
+  refused before, run. (Moving a credit to another holder when its own let
+  go first, tried first, could leave one sequence a block short with the
+  others at their limits: a decode waiting on the chunk reserve.)
 
 **Refused at once with 503** otherwise; the body says which limit was hit
 (slots, blocks, context). This is the bot's cue to move down its model chain.

@@ -1020,12 +1020,12 @@ __host__ __device__ constexpr int et_smem_bytes(bool geglu) {
 // order (read from L2: other blocks wrote them), or zero for padding. A slot
 // of no expert (an id outside [0, E): route_lists_kernel left its pair out,
 // its part never made) adds zero, as in expert_down_slots_kernel; whether
-// each pair is an expert's is read once into shared memory (M * top_k <=
-// kRouteMaxPairs). Every thread of the block calls it.
+// each pair is an expert's is read once into `expert_of` (shared memory of
+// kRouteMaxPairs bytes the block no longer uses: the stages'). Every thread
+// of the block calls it.
 __device__ __forceinline__ void et_slot_sums(const float* __restrict__ parts, const std::int64_t* __restrict__ experts,
                                              int E, __nv_bfloat16* __restrict__ out, int M, int top_k, int H, int row0,
-                                             int rows, const int* __restrict__ live, int first) {
-    __shared__ bool expert_of[kRouteMaxPairs];
+                                             int rows, const int* __restrict__ live, int first, bool* expert_of) {
     for (int p = static_cast<int>(threadIdx.x); p < M * top_k; p += static_cast<int>(blockDim.x))
         expert_of[p] = experts[p] >= 0 && experts[p] < E;
     __syncthreads();
@@ -1056,7 +1056,7 @@ __global__ void __launch_bounds__(32 * et_warps(kGeglu), kGeglu ? kEtGateUpBlock
         if constexpr (!kGeglu)
             if (routed == 0 && a == 0)
                 et_slot_sums(parts, experts, E, out, M, top_k, N, static_cast<int>(blockIdx.y) * kGroupRows, kGroupRows,
-                             live, first);
+                             live, first, reinterpret_cast<bool*>(et_smem));
         return;
     }
     const int half = N / 2;   // (gate/up: the up rows I = N / 2 after the gate rows)
@@ -1194,8 +1194,10 @@ __global__ void __launch_bounds__(32 * et_warps(kGeglu), kGeglu ? kEtGateUpBlock
         __syncthreads();
         if (last) {
             __threadfence();
+            // (every warp's passes done, their copies waited for: the
+            // stages' memory is free)
             et_slot_sums(parts, experts, E, out, M, top_k, N, static_cast<int>(blockIdx.y) * kGroupRows, kGroupRows, live,
-                         first);
+                         first, reinterpret_cast<bool*>(et_smem));
         }
     }
 }
@@ -1806,11 +1808,11 @@ torch::Tensor int4_experts_tc(const torch::Tensor& x, const torch::Tensor& exper
             "live must be one int32 on x's card");
     const int* live_ptr = live.defined() ? live.data_ptr<int>() : nullptr;
     const auto M = shape.M, H = shape.H, top_k = shape.top_k, I = shape.I, E = gate_up_packed.size(0);
-    // (beside the dynamic part, down's static flags: `last`, an int, and
-    // et_slot_sums's expert_of, kRouteMaxPairs bytes)
-    constexpr int kEtStatic = static_cast<int>(sizeof(int)) + kRouteMaxPairs;
-    static_assert(et_smem_bytes(true) <= 48 * 1024 && et_smem_bytes(false) + kEtStatic <= 48 * 1024,
+    // (beside the dynamic part, down's static flag `last`, an int; the slot
+    // sums' flags in the dynamic part, once the stages are done with it)
+    static_assert(et_smem_bytes(true) <= 48 * 1024 && et_smem_bytes(false) + static_cast<int>(sizeof(int)) <= 48 * 1024,
                   "a block within the shared memory a launch has unasked");
+    static_assert(et_smem_bytes(false) >= kRouteMaxPairs, "the slot sums' flags fit down's stages");
     static_assert(16 * kEtDownTiles == 64, "down's row groups whole at widths multiples of 64");
     require(top_k >= 1 && top_k <= kExpertMaxTopK, "top_k out of range");
     require(reinterpret_cast<std::uintptr_t>(gate_up_packed.data_ptr()) % 16 == 0

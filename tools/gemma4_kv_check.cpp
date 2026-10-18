@@ -246,10 +246,11 @@ void conversations() {
 // conversation back for its turn (64 reserved for the reply) pins 4 global
 // and 80 sliding pages and is charged for 42 more (2 global; 120 sliding
 // less the 80), not 122. Two on the same prefix: the second pins pages the
-// first holds and is credited none; when the first ends, its credits move to
-// the second. And 16 such conversations fit a pool of 2,300 pages where 10
-// did: the (k+1)-th is funded while 2300 - 84 (k + 1) >= 42 k + 180 + 42, k
-// to 15, where 122 k + 180 + 122 stopped it at 9 (180: the chunk reserve).
+// first holds, credited to it: their credits are revoked (the window shared,
+// each limit counts it: 122 and 122), and none comes back when the first
+// ends. And 16 such conversations fit a pool of 2,300 pages where 10 did:
+// the (k+1)-th is funded while 2300 - 84 (k + 1) >= 42 k + 180 + 42, k to 15,
+// where 122 k + 180 + 122 stopped it at 9 (180: the chunk reserve).
 void window_credits() {
     KvLimits limits;
     limits.pages = 2300;
@@ -271,16 +272,16 @@ void window_credits() {
     check(kv.stats().outstanding == 42, "credits: charged 42 pages ahead, not 122; got "
           + std::to_string(kv.stats().outstanding));
     kv.verify();
-    // A second on the same prefix: no credit (the first holds the window).
+    // A second on the same prefix: the window shared, no credit for either.
     auto two = kv.admit(turns[0], {}, {}, 64);
     check(two.refusal == Refusal::None, "credits: a second on the same prefix");
-    check(kv.stats().outstanding == 42 + 122, "credits: the second credited none; got "
+    check(kv.stats().outstanding == 122 + 122, "credits: the first's revoked, the second credited none; got "
           + std::to_string(kv.stats().outstanding));
     kv.verify();
     check(run(kv, one.sequence, turns[0], 256, 512, 64), "credits: the first runs");
     kv.release(one.sequence);
     kv.verify();
-    check(kv.stats().outstanding == 42, "credits: the first's credits moved to the second; got "
+    check(kv.stats().outstanding == 122, "credits: the second's charge as admitted once the first ends; got "
           + std::to_string(kv.stats().outstanding));
     check(run(kv, two.sequence, turns[0], 256, 512, 64), "credits: the second runs");
     kv.release(two.sequence);

@@ -50,11 +50,15 @@
 // each of its window's sliding pages that was room when pinned is credited
 // against the sliding limit (the window it fills is pages the sequence will
 // not take until it slides past them), so it is not counted twice, held and
-// reserved. The credit ends, the limit growing back, when the page is room
-// again; if the credited sequence lets go first while others hold it, the
-// credit moves to one of them below its limit (one that pinned it: its own
-// limit counted it), or else stays until the page is room. Nothing admitted
-// can later run out of pages; no sequence is preempted.
+// reserved. A credited page has one holder, its sequence: the credit ends,
+// the limit growing back, when that sequence lets go of it and it is room
+// again; an admission that pins a credited page revokes the credit (the
+// sequence's limit grows back, funded by that admission like its own
+// pages), so a shared window is counted in each holder's limit, as an
+// unshared one was before. (During the first prompt chunk after a cached
+// prefix, the window's pages the chunk passes are still held: past the
+// shortened limit they are the chunk reserve's, which is what it is for.)
+// Nothing admitted can later run out of pages; no sequence is preempted.
 
 #include <array>
 #include <atomic>
@@ -239,7 +243,8 @@ private:
         int charged_to = -1;           // sequence slot charged for it, -1 none
         std::uint64_t charged_epoch = 0;
         // The sequence whose sliding limit counts it (a window page an
-        // admission pinned while it was room: see Admission), -1 none.
+        // admission pinned while it was room, its only holder since: see
+        // Admission), -1 none.
         int credited_to = -1;
         std::uint64_t credited_epoch = 0;
         bool queued = false;           // a write-back candidate (writeback_queue_)
@@ -249,6 +254,7 @@ private:
         std::uint64_t epoch = 0;       // distinguishes slot reuse for charges
         std::int64_t limit = 0;        // pages it may be charged for at once
         std::int64_t charged = 0;
+        std::int64_t credits = 0;      // pages credited to it (its limit that much less)
         std::int64_t prompt_tokens = 0;
         std::int64_t total_tokens = 0; // the tokens its limit funds: the prompt and the reply reserved so far
         std::int64_t held_until = 0;   // positions [0, held_until) have pages
@@ -297,14 +303,10 @@ private:
                              const std::vector<Digest>* hashes, bool cached, bool reserve);
     std::int32_t take_page(int sequence, int group, std::int64_t position);
     void hold(std::int32_t page);
-    // `sequence` lets go of the page. `warm`: the page is at a reuse point
-    // (it stays warm once marked).
-    void drop(std::int32_t page, bool warm, int sequence);
+    // `warm`: the page is at a reuse point (it stays warm once marked).
+    void drop(std::int32_t page, bool warm);
     // A live sequence's limit by `delta`, its share of the totals with it.
     void adjust_limit(Sequence& s, std::int64_t delta);
-    // The credited sequence let go of a page others still hold: the credit
-    // to one of them below its limit, else it stays until the page is room.
-    void move_credit(std::int32_t page, int from);
     // Makes warm the cached sliding pages of the window ending at `end` (a
     // multiple of the global page, within the sequence's full blocks),
     // wherever they are: held, or already passed and evictable.

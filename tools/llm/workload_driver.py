@@ -114,6 +114,7 @@ ap.add_argument("--log")
 ap.add_argument("--api", choices=["foxburrow", "openai"], default="foxburrow",
                 help="openai: another server's OpenAI API at --base (vLLM: /v1/chat/completions, /tokenize, /metrics)")
 ap.add_argument("--key-file", help="that server's key (the INI's [llm] api_key otherwise)")
+ap.add_argument("--bodies", help="also write every request body sent, a JSON line each (quality_gate.py replays them)")
 ap.add_argument("--no-thinking", action="store_true",
                 help="thinking off, each reply asked for prod's whole output (a server with no thinking budget)")
 args = ap.parse_args()
@@ -417,6 +418,7 @@ T0 = time.time()
 results = []
 results_lock = threading.Lock()
 out = open(args.out, "w", encoding="utf-8") if args.out else None
+bodies_out = open(args.bodies, "w", encoding="utf-8") if args.bodies else None
 stop = threading.Event()
 
 
@@ -425,6 +427,10 @@ def send(c, r, kind, max_tokens=MAX_TOKENS, scheduled=None):
             **thinking(r["reasoning"] if r else 1),
             "max_tokens": max_tokens, "user": str(c.uid), "stream": True, "stream_options": {"include_usage": True},
             **({"queue": args.queue} if FOXBURROW else {})}
+    if bodies_out:
+        with results_lock:
+            bodies_out.write(json.dumps(body) + "\n")
+            bodies_out.flush()
     estimate = c.estimate()
     rec = dict(kind=kind, user=c.uid, round=r["round"] if r else None, prod_input=r["input"] if r else None,
                prod_output=r["output"] if r else None, prod_finish=r["finish"] if r else None,
@@ -677,3 +683,5 @@ if args.log:
           f"{sum(float(ms) for _, _, ms in restores):.0f} ms in all")
 if out:
     out.close()
+if bodies_out:
+    bodies_out.close()

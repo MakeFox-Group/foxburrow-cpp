@@ -1,0 +1,228 @@
+"""The quality gate's comparison (LLM_DESIGN §8): the same requests on a
+reference server and a candidate, greedy, with the top 20 log-probabilities
+of every token, compared position by position.
+
+For each request (one JSON body a line in --bodies: the workload driver's
+--bodies, or the corpus builder's requests) both servers decode greedily
+(temperature 0) up to --max-tokens with thinking off, so the answers
+themselves are compared; then:
+- greedy agreement: how many leading tokens are the same, and whether all
+  of the first --max-tokens are;
+- KL divergence KL(reference || candidate) of the next-token distribution
+  at every position both still share (through the first that differs,
+  whose context is still the same), over the union of the two top-20 lists:
+  a token one side does not list gets that side's 20th log-probability
+  (the most it can have), and each side is renormalised over the union;
+- tool calls: every call's arguments parse as JSON, name a declared tool
+  and carry its required parameters; response_format json answers parse.
+The option ships only if the candidate is indistinguishable (the owner's
+"quality first"); the thresholds are the gate's decision, this prints the
+numbers.
+
+    quality_gate.py --bodies FILE --ref URL|file:PATH [--ref-api foxburrow|openai] [--ref-key-file F]
+                    --cand URL|file:PATH [--cand-api foxburrow|openai] [--cand-key-file F]
+                    [--ini INI] [--max-tokens 256] [--limit N] [--out FILE]
+    quality_gate.py --bodies FILE --record PATH --ref URL [--ref-api ...] [--ref-key-file F] [...]
+
+Two servers that cannot run at once (one card): --record queries --ref
+alone and writes its responses, one JSON line a request; a later
+comparison names that file as file:PATH for either side. A foxburrow
+server's key comes from the INI's [llm] api_key unless a key file is
+given."""
+import argparse
+import configparser
+import json
+import math
+import pathlib
+import sys
+import urllib.error
+import urllib.request
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--bodies", required=True)
+ap.add_argument("--ref", required=True)
+ap.add_argument("--ref-api", choices=["foxburrow", "openai"], default="foxburrow")
+ap.add_argument("--ref-key-file")
+ap.add_argument("--cand")
+ap.add_argument("--record", help="query --ref alone and write its responses here")
+ap.add_argument("--cand-api", choices=["foxburrow", "openai"], default="foxburrow")
+ap.add_argument("--cand-key-file")
+ap.add_argument("--ini", default="conf/foxburrow.ini")
+ap.add_argument("--max-tokens", type=int, default=256)
+ap.add_argument("--limit", type=int)
+ap.add_argument("--out")
+args = ap.parse_args()
+if not args.record and not args.cand:
+    ap.error("--cand is needed to compare (or --record to record --ref alone)")
+
+cfg = configparser.ConfigParser(strict=False, interpolation=None)
+cfg.read(args.ini)
+ini_key = cfg["llm"]["api_key"] if cfg.has_section("llm") else ""
+
+
+def key_of(path):
+    return pathlib.Path(path).read_text(encoding="utf-8").strip() if path else ini_key
+
+
+SERVERS = {"ref": (args.ref, args.ref_api, key_of(args.ref_key_file)),
+           "cand": (args.cand or "", args.cand_api, key_of(args.cand_key_file))}
+# A side given as file:PATH answers from a recording (--record's lines, by request index).
+RECORDED = {}
+for which, (where, _, _) in SERVERS.items():
+    if where.startswith("file:"):
+        RECORDED[which] = {}
+        for line in open(where[5:], encoding="utf-8"):
+            if line.strip():
+                e = json.loads(line)
+                RECORDED[which][e["request"]] = (e.get("response"), e.get("error"))
+
+
+def complete(which, body, index):
+    if which in RECORDED:
+        return RECORDED[which].get(index, (None, "not in the recording"))
+    base, api, key = SERVERS[which]
+    route = "/api/v1/llm/chat/completions" if api == "foxburrow" else "/v1/chat/completions"
+    req = urllib.request.Request(base + route, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            return json.load(r), None
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code}: {e.read()[:300]!r}"
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def gated(body):
+    """The request as both servers get it: greedy, log-probabilities, thinking off, whole."""
+    b = {k: v for k, v in body.items() if k not in ("stream", "stream_options", "reasoning", "queue", "seed")}
+    b.update({"temperature": 0, "max_tokens": args.max_tokens, "logprobs": True, "top_logprobs": 20,
+              "chat_template_kwargs": {"enable_thinking": False}, "stream": False})
+    return b
+
+
+def positions(resp):
+    choice = resp["choices"][0]
+    return ((choice.get("logprobs") or {}).get("content") or []), choice
+
+
+def distribution(entry, union, floor):
+    lp = {t["token"]: t["logprob"] for t in entry.get("top_logprobs") or []}
+    raw = [math.exp(lp.get(tok, floor)) for tok in union]
+    s = sum(raw)
+    return [x / s for x in raw]
+
+
+def kl(ref_entry, cand_entry):
+    union = sorted({t["token"] for t in ref_entry.get("top_logprobs") or []}
+                   | {t["token"] for t in cand_entry.get("top_logprobs") or []})
+    if not union:
+        return 0.0
+    floor_r = min((t["logprob"] for t in ref_entry.get("top_logprobs") or []), default=-30.0)
+    floor_c = min((t["logprob"] for t in cand_entry.get("top_logprobs") or []), default=-30.0)
+    p, q = distribution(ref_entry, union, floor_r), distribution(cand_entry, union, floor_c)
+    return sum(pi * math.log(pi / qi) for pi, qi in zip(p, q) if pi > 0)
+
+
+def calls_valid(choice, tools):
+    """(calls made, calls valid): arguments JSON, a declared tool, its required parameters present."""
+    declared = {}
+    for t in tools or []:
+        fn = t.get("function") or {}
+        declared[fn.get("name")] = (fn.get("parameters") or {}).get("required") or []
+    made = valid = 0
+    for call in (choice.get("message") or {}).get("tool_calls") or []:
+        made += 1
+        fn = call.get("function") or {}
+        try:
+            arguments = json.loads(fn.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            continue
+        if fn.get("name") in declared and isinstance(arguments, dict) and all(r in arguments for r in declared[fn.get("name")]):
+            valid += 1
+    return made, valid
+
+
+def json_valid(choice, body):
+    rf = body.get("response_format") or {}
+    if rf.get("type") not in ("json_object", "json_schema"):
+        return None
+    try:
+        json.loads((choice.get("message") or {}).get("content") or "")
+        return True
+    except json.JSONDecodeError:
+        return False
+
+
+def pct(v, p):
+    v = sorted(v)
+    return v[max(0, math.ceil(p / 100 * len(v)) - 1)] if v else float("nan")
+
+
+bodies = [json.loads(line) for line in open(args.bodies, encoding="utf-8") if line.strip()]
+if args.limit:
+    bodies = bodies[:args.limit]
+if args.record:
+    errors = 0
+    with open(args.record, "w", encoding="utf-8") as rec:
+        for i, body in enumerate(bodies):
+            resp, err = complete("ref", gated(body), i)
+            errors += err is not None
+            rec.write(json.dumps({"request": i, "response": resp, "error": err}) + "\n")
+            rec.flush()
+            print(f"request {i}: {'error ' + err if err else 'recorded'}", flush=True)
+    print(f"{len(bodies)} requests recorded, {errors} failed")
+    sys.exit(1 if errors else 0)
+out = open(args.out, "w", encoding="utf-8") if args.out else None
+kls, agreements, identical, failures = [], [], 0, []
+calls = {"ref": [0, 0], "cand": [0, 0]}
+jsons = {"ref": [0, 0], "cand": [0, 0]}
+for i, body in enumerate(bodies):
+    b = gated(body)
+    got = {}
+    for which in ("ref", "cand"):
+        resp, err = complete(which, b, i)
+        if err:
+            failures.append((i, which, err))
+        got[which] = resp
+    if not got["ref"] or not got["cand"]:
+        continue
+    (rp, rc), (cp, cc) = positions(got["ref"]), positions(got["cand"])
+    agree = 0
+    while agree < min(len(rp), len(cp)) and rp[agree]["token"] == cp[agree]["token"]:
+        agree += 1
+    agreements.append(agree)
+    if agree >= min(args.max_tokens, len(rp), len(cp)) and len(rp) == len(cp):
+        identical += 1
+    shared = min(agree + 1, len(rp), len(cp))   # (through the first difference: its context is the same)
+    position_kls = [kl(rp[k], cp[k]) for k in range(shared)]
+    kls.extend(position_kls)
+    for which, choice in (("ref", rc), ("cand", cc)):
+        made, valid = calls_valid(choice, b.get("tools"))
+        calls[which][0] += made
+        calls[which][1] += valid
+        j = json_valid(choice, b)
+        if j is not None:
+            jsons[which][0] += 1
+            jsons[which][1] += int(j)
+    if out:
+        out.write(json.dumps({"request": i, "agree": agree, "ref_tokens": len(rp), "cand_tokens": len(cp),
+                              "kl_mean": sum(position_kls) / len(position_kls) if position_kls else None,
+                              "kl_max": max(position_kls) if position_kls else None}) + "\n")
+        out.flush()
+    print(f"request {i}: {agree} tokens agree of {len(rp)}/{len(cp)}, KL mean "
+          f"{(sum(position_kls) / len(position_kls)) if position_kls else float('nan'):.2e}", flush=True)
+
+n = len(agreements)
+print(f"{n} of {len(bodies)} requests compared; failures {len(failures)}" + "".join(f"\n  {f}" for f in failures[:10]))
+if n:
+    print(f"greedy agreement: {identical} of {n} identical over their first {args.max_tokens} tokens; "
+          f"leading tokens agreeing p50 {pct(agreements, 50)}, p10 {pct(agreements, 10)}")
+    print(f"KL(reference || candidate) over {len(kls)} positions: mean {sum(kls) / len(kls):.3e}, "
+          f"p99 {pct(kls, 99):.3e}, max {max(kls):.3e}")
+for which in ("ref", "cand"):
+    print(f"{which}: tool calls {calls[which][1]} valid of {calls[which][0]}; JSON answers {jsons[which][1]} valid of "
+          f"{jsons[which][0]}")
+if out:
+    out.close()
+sys.exit(1 if failures else 0)

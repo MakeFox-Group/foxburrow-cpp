@@ -1602,23 +1602,24 @@ Block 11 (after the tensor-core experts and the admission credit):
 - **Why 24 is not a regression:** every one of the 24 replies started
   within 0.08 s of the others and ran its 300 tokens to the length limit
   (the log's end lines; prompts of 720-1,026 tokens, so 720-1,330 by the
-  end, about 965 on average): 20.4 ms a step. What a step reads, counted:
-  the sliding windows 4.75 GB (24 sequences x about 965 positions x 205 KB:
-  25 layers of 8 heads x 256 x K and V in bf16), the global layers' 0.23
-  GB (10 KB a position), the experts 7.13 GB (71 distinct a layer,
+  end, about 960 on average): 20.4 ms a step. What a step reads, counted
+  from the 24 prompts' lengths: the sliding windows 4.60 GB (24 sequences x
+  936 positions on average, a window holding at most 1,024, x 205 KB: 25
+  layers of 8 heads x 256 x K and V in bf16), the global layers' 0.24 GB
+  (960 positions, 10 KB each), the experts 7.13 GB (71 distinct a layer,
   measured: the gate/up kernel's DRAM bytes over one 24-conversation decode
   step, 178 MB a layer at 2.50 MB an expert, 63-86 by layer; 3.345 MB an
   expert with its scales), the dense weights and the head 1.94 GB (qkv
   0.40, the bf16 o_proj 0.81, the dense MLP 0.30, the router 0.02, the head
-  0.42): 14.05 GB, 16.7 ms at the card's 840 GB/s. 20.4 ms is 82% of that
-  floor; Block 9's 1,432 would be 16.8 ms, 99.7% of it, which no step
+  0.42): 13.90 GB, 16.5 ms at the card's 840 GB/s. 20.4 ms is 81% of that
+  floor; Block 9's 1,432 would be 16.76 ms, 98.8% of it, which no step
   reaches (the best large kernels here run at 85-93%, and a step has its
   small kernels besides): its replies cannot all have run together to 300
   tokens (most likely some ended early, which the mean of each reply's rate
   does not show). The engine bench at 24 x 300 (smaller windows): 17.6 ms a
   step, the same text as Block 9's (`git show 19026687:` of its four
   files) 17.55. (Block 9's "52 distinct experts, 4.7 GB a step" counted the
-  weights without their scales: 2.97 MB an expert.)
+  weights without their scales, 2.97 MB an expert: 4.64 GB, rounded up.)
 - **A 24-conversation step** (engine bench, nsys, graph nodes): the experts
   share the critical stream with attention, the dense MLP runs entirely
   beside them on the other; that stream is busy the whole step (17.7 ms

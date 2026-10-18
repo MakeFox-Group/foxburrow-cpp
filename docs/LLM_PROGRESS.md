@@ -1501,7 +1501,8 @@ Block 9:
   1.6 GB a step at 1K, about 800 GB/s), the dense GEMVs 2.2, the head 0.6;
   the other 1.8: o_proj through cuBLAS 0.55 (eight tokens: past the bf16
   GEMV's four), the router 0.31, the norms and tails 0.27, global attention
-  0.18, the small rest.
+  0.18, and 0.49 of the rest (the GeGLU product, the attention prologues and
+  combines, the draw).
   vLLM's 745 tok/s together (10.7 ms a step) reads the same experts; its
   KV is fp8, half the bytes. What would close it: MMA tiles for the
   experts at 4-16 tokens (they run at 625-710 GB/s), or a smaller KV
@@ -1516,7 +1517,8 @@ Block 9:
   sliding pages that are on the card (held; those restored from RAM are new
   pages, charged once) and still reserves its whole sliding limit as new
   pages, so those card pages count twice, up to 5 x 64 a sequence, until
-  the window slides past them. For
+  the window slides past them (`drop`: a page its last holder lets go is
+  room again), so for a reply shorter than the window its whole life. For
   24 warm conversations of 300 tokens (each needing about 85 new pages) the
   engine bench's non-waiting submit was refused at 22 live with the pool
   2,200 pages from full by occupancy (169 promised a sequence). Bounded and

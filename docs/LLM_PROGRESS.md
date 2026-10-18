@@ -1601,16 +1601,24 @@ Block 11 (after the tensor-core experts and the admission credit):
   runs within 0.5%).
 - **Why 24 is not a regression:** every one of the 24 replies started
   within 0.08 s of the others and ran its 300 tokens to the length limit
-  (the log's end lines): 20.4 ms a step with 24 sequences of 800-1,100
-  tokens. What a step reads: their sliding windows about 5 GB (24 x 205 KB
-  a position), the experts about 7.8 GB (about 78 distinct a layer, from
-  the profile below), dense weights and the head about 2 GB: about 17.7 ms
-  at the card's 840 GB/s, so 20.4 is 87% of it. Block 9's 1,432 would be
-  16.8 ms a step, below that floor for the same load: its replies cannot
-  all have run together to 300 tokens (most likely some ended early, which
-  the mean of each reply's rate does not show). The engine bench at 24 x
-  300 (smaller windows): 17.6 ms a step, the same text as Block 9's
-  (`git show 19026687:` of its four files) 17.55.
+  (the log's end lines; prompts of 720-1,026 tokens, so 720-1,330 by the
+  end, about 965 on average): 20.4 ms a step. What a step reads, counted:
+  the sliding windows 4.75 GB (24 sequences x about 965 positions x 205 KB:
+  25 layers of 8 heads x 256 x K and V in bf16), the global layers' 0.23
+  GB (10 KB a position), the experts 7.13 GB (71 distinct a layer,
+  measured: the gate/up kernel's DRAM bytes over one 24-conversation decode
+  step, 178 MB a layer at 2.50 MB an expert, 63-86 by layer; 3.345 MB an
+  expert with its scales), the dense weights and the head 1.94 GB (qkv
+  0.40, the bf16 o_proj 0.81, the dense MLP 0.30, the router 0.02, the head
+  0.42): 14.05 GB, 16.7 ms at the card's 840 GB/s. 20.4 ms is 82% of that
+  floor; Block 9's 1,432 would be 16.8 ms, 99.7% of it, which no step
+  reaches (the best large kernels here run at 85-93%, and a step has its
+  small kernels besides): its replies cannot all have run together to 300
+  tokens (most likely some ended early, which the mean of each reply's rate
+  does not show). The engine bench at 24 x 300 (smaller windows): 17.6 ms a
+  step, the same text as Block 9's (`git show 19026687:` of its four
+  files) 17.55. (Block 9's "52 distinct experts, 4.7 GB a step" counted the
+  weights without their scales: 2.97 MB an expert.)
 - **A 24-conversation step** (engine bench, nsys, graph nodes): the experts
   share the critical stream with attention, the dense MLP runs entirely
   beside them on the other; that stream is busy the whole step (17.7 ms
@@ -1624,8 +1632,12 @@ Block 11 (after the tensor-core experts and the admission credit):
   not done. At one token the tensor cores lose about 5 µs a layer in the
   step (above), more than the list kernel's 2.
 - `gemma4_engine_bench` sizes its pool as the daemon does (a probe engine's
-  measured working set): 6,388 → 8,790 pages (the daemon's own allocator
-  gives it 10,102).
+  measured working set, the same guards; no CPU tier, which needs the
+  burrow's host memory domain and uses no card memory): 6,388 → 8,790
+  pages. The daemon gets 10,102 with the same settings (32 slots, 64K
+  context, 2,048-token steps): its process and allocator leave more of the
+  card free (not traced further); so 24 conversations of 1,000 tokens still
+  do not fit the bench (refused at 23 live) and run only in the daemon.
 
 ## Waiting on the owner (2026-10-18)
 

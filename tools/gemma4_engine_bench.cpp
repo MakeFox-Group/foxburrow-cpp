@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
     // of 1,000 tokens were refused here and ran there.)
     const auto card_free = [] {
         std::size_t free = 0, total = 0;
-        cudaMemGetInfo(&free, &total);
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cudaMemGetInfo failed");
         return free;
     };
     c10::cuda::CUDACachingAllocator::emptyCache();
@@ -120,6 +120,8 @@ int main(int argc, char** argv) {
     config.context = 65536;
     config.step_tokens = 2048;
     config.speculate = speculate;
+    // (no CPU tier, unlike the daemon: it needs the burrow's host memory
+    // domain, which this process has not; it uses no card memory either)
     std::size_t working = 0;
     {
         auto probe = config;
@@ -136,7 +138,13 @@ int main(int argc, char** argv) {
         working = before > after + pool ? before - after - pool : 0;
     }
     c10::cuda::CUDACachingAllocator::emptyCache();
-    config.pages = static_cast<std::int64_t>((card_free() - working) / static_cast<std::size_t>(page_bytes)) - 1;
+    const auto free = card_free();
+    if (free <= working + static_cast<std::size_t>(page_bytes) * (KvManager::chunk_reserve(config.step_tokens) + 1)) {
+        std::fprintf(stderr, "not enough memory left for a KV pool (the steps' working set takes %zu MiB of the %zu MiB the "
+                     "weights left)\n", working >> 20, free >> 20);
+        return 2;
+    }
+    config.pages = static_cast<std::int64_t>((free - working) / static_cast<std::size_t>(page_bytes)) - 1;
     Engine engine(weights, tokenizer, config);
 
     // The request's stream; null when refused (said here).

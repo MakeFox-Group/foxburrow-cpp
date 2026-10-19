@@ -782,8 +782,9 @@ each read and write (`SocketDeadline`).
     prompt-assist does not think.
   - The bot's "low" is thus 1,024 tokens, and on prod's requests Gemma spent
     all of it on 45 of the 74 requests of the first 1x replay, 193 to 1,003
-    on 17 more, and 3 on the other 12 (LLM_PROGRESS Block 14): a lower floor
-    for this model is the owner's call.
+    on 17 more, and 3 on the other 12 (LLM_PROGRESS Block 14). The owner
+    kept it as it is (2026-10-19), on the speed and quality seen on the
+    test bot.
 - **Earlier reasoning on input assistant messages:** `reasoning_content`
   (vLLM), `reasoning` and the bot's `reasoning_details` array
   (`[{type, text}]`, which it stores and replays, `Models.cs:44, 67`) all map to

@@ -254,6 +254,10 @@ upscale_tile_batch = 1
 # request's `texts` or from several requests on the same embedder, share
 # forwards up to this; more tokens per forward means more VRAM for its
 # activations. At least 3072 (one longest text). Per card too.
+# Measured on an RTX 5070 (2026-10-19): throughput is flat from ~2-3K padded
+# tokens up (0.6B ~30K tokens/s, ~580 short texts/s; 4B INT8 ~10K tokens/s,
+# ~210 short texts/s), so 3072 already runs at full speed; raising it buys
+# nothing but VRAM, and a forward too large for the card fails its request.
 text_embed_batch_tokens = 3072
 
 # Bytes (MiB) reserved on each GPU for cuDNN convolution workspaces. The

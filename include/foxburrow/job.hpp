@@ -398,8 +398,10 @@ private:
 // shared forwards (text_embed_batch_tokens).
 bool text_embed_fusion_candidate(const std::shared_ptr<Stage>& stage);
 bool text_embed_fusion_compatible(const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right);
-// How many forwards these text embed stages' texts take together on `card`.
-std::size_t text_embed_forward_count(const std::vector<std::shared_ptr<Stage>>& stages, const Gpu& card);
+// A text embed stage's texts' token counts (as text_embed_forwards takes them).
+std::vector<std::int64_t> text_embed_token_counts(const std::shared_ptr<Stage>& stage);
+// The most padded tokens one forward reads on `card` (text_embed_batch_tokens).
+std::int64_t text_embed_card_batch_tokens(const Gpu& card);
 std::shared_ptr<Stage> make_text_embed_composite(std::vector<std::shared_ptr<Stage>> members,
                                                  std::vector<std::uint64_t> claim_epochs);
 

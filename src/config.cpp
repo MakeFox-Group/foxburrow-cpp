@@ -502,12 +502,13 @@ std::vector<std::string> split_csv(const std::string& s) {
     throw std::runtime_error("config: " + key + " expects " + expected + ", got '" + value + "'");
 }
 
-// text_embed_batch_tokens below one longest text (3072 tokens) would leave
-// such a text no forward to run in.
+// text_embed_batch_tokens below one longest text would leave such a text no
+// forward to run in (its default is that minimum).
 void check_text_embed_batch_tokens(const std::string& section, int tokens) {
-    if (tokens < 3072)
-        throw std::runtime_error("config: [" + section + "] text_embed_batch_tokens must be at least 3072 "
-                                 "(one longest text), got " + std::to_string(tokens));
+    if (tokens < DefaultsConfig::kTextEmbedBatchTokensMin)
+        throw std::runtime_error("config: [" + section + "] text_embed_batch_tokens must be at least " +
+                                 std::to_string(DefaultsConfig::kTextEmbedBatchTokensMin) +
+                                 " (one longest text), got " + std::to_string(tokens));
 }
 
 bool parse_bool(const std::string& key, const std::string& value) {

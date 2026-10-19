@@ -7,6 +7,7 @@
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/job.hpp"
+#include "foxburrow/text_embedder.hpp"   // text_embed_forwards / text_embed_padded_tokens
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/train_job.hpp"         // set_ahead_plan_replay: a training segment replayed ahead
@@ -1774,13 +1775,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         return rank(a) > rank(b);
     });
     // A priority stage whose plans are still being built is waited for: no
-    // other stage is placed this pass, so none takes the lane it is about to
-    // need (the last replay wakes the next pass).
-    bool priority_building = false;
+    // other stage is placed this pass on a lane it may run on, so none takes
+    // the lane it is about to need (the last replay wakes the next pass).
+    std::set<int> priority_held;
     for (const auto& item : pending) {
         auto stage = item.stage;
         auto owner = wq.get_job_for_stage(stage->id());
-        if (priority_building && !(owner && owner->priority())) continue;
+        const bool priority = owner && owner->priority();
+        if (!priority && !priority_held.empty() && priority_held.size() >= runners_.size()) continue;
         const auto pooled_item = ready_pool_.get(stage->id());
         if (!pooled_item || pooled_item->status != ClaimStatus::Pooled
             || pooled_item->enqueued_epoch != item.enqueued_epoch) continue;
@@ -1799,7 +1801,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             continue;
         }
         if (plans.building.count(stage->id())) {
-            if (owner && owner->priority()) priority_building = true;
+            if (priority) {
+                for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                    const int lane = static_cast<int>(lane_index);
+                    if (!gpu_stage_allowed(lane, *stage)) continue;
+                    if (const auto pin = owner->pinned_gpu(); pin && *pin != lane) continue;
+                    priority_held.insert(lane);
+                }
+            }
             continue;
         }
         // Whatever still holds this thread is reported: nothing else is
@@ -1830,6 +1839,11 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         std::set<int> excluded = oom_excluded;
         std::set<int> claim_excluded;
+        // (the lanes a building priority stage holds: never offered to others)
+        if (!priority) {
+            excluded.insert(priority_held.begin(), priority_held.end());
+            claim_excluded.insert(priority_held.begin(), priority_held.end());
+        }
         // Cards whose plan replay kept throwing for this stage are not
         // offered to placement, which would run the replay again here.
         if (const auto given_up = plans.given_up.find(stage->id()); given_up != plans.given_up.end()) {
@@ -2016,20 +2030,28 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 if (original_stage->oom_devices().count(card.cuda_index())) continue;
                 if (!cards_seen.insert(card.cuda_index()).second) continue;
                 std::vector<PooledStage> members{item};
-                std::vector<std::shared_ptr<Stage>> stages{original_stage};
-                const auto forwards = text_embed_forward_count(stages, card);
+                const auto budget = text_embed_card_batch_tokens(card);
+                auto tokens = text_embed_token_counts(original_stage);
+                const auto forwards = text_embed_forwards(tokens, budget).size();
+                // (full: as many padded tokens as its forwards can read)
+                const auto capacity = static_cast<std::int64_t>(forwards) * budget;
+                std::int64_t taken = 0;
+                for (const auto count : tokens) taken += text_embed_padded_tokens(count);
                 for (const auto& peer : pending) {
+                    if (taken >= capacity) break;
                     if (peer.stage->id() == original_stage->id()
                         || !text_embed_fusion_compatible(original_stage, peer.stage)
                         || !gpu_stage_allowed(lane, *peer.stage)) continue;
                     const auto peer_owner = wq.get_job_for_stage(peer.stage->id());
                     if (terminal_job(peer_owner) || peer.stage->oom_devices().count(card.cuda_index())) continue;
                     if (const auto pin = peer_owner->pinned_gpu(); pin && *pin != lane) continue;
-                    stages.push_back(peer.stage);
-                    if (text_embed_forward_count(stages, card) > forwards) {
-                        stages.pop_back();
+                    const auto own = text_embed_token_counts(peer.stage);
+                    tokens.insert(tokens.end(), own.begin(), own.end());
+                    if (text_embed_forwards(tokens, budget).size() > forwards) {
+                        tokens.resize(tokens.size() - own.size());
                         continue;
                     }
+                    for (const auto count : own) taken += text_embed_padded_tokens(count);
                     members.push_back(peer);
                 }
                 if (members.size() > best_members.size()) best_members = std::move(members);

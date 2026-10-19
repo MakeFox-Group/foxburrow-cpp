@@ -22,6 +22,13 @@ them).
 --bench: requests of N texts of about the given tokens each, one after
 another, for each N given; prints texts per second (the forwards' own shapes
 and times are in the burrow's log, [text-embed]).
+
+    text_embed_check.py --priority <foxburrow.ini> <busy model> <other model>
+
+--priority: a long `texts` request on the busy model holds the card; ordinary
+requests on the other model then wait behind it, and a `priority` request on
+the busy model comes last. It must finish right after the long one, ahead of
+every ordinary one.
 """
 
 import asyncio
@@ -126,7 +133,34 @@ async def bench(ini, name, tokens, counts):
               f"{count * mean / seconds:9.0f} tokens/s", flush=True)
 
 
+async def priority(ini, busy, other):
+    url, token = connection(ini)
+    finished = {}
+
+    async def timed(label, params, delay):
+        await asyncio.sleep(delay)
+        await claim(url, token, params)
+        finished[label] = time.time()
+
+    long_texts = [" ".join(f"w{i}x{j} fox burrow lantern" for j in range(1500)) for i in range(12)]
+    await claim(url, token, {"text": "warm", "model": busy})
+    await claim(url, token, {"text": "warm", "model": other})
+    await asyncio.gather(
+        timed("long", {"texts": long_texts, "model": busy}, 0),
+        *(timed(f"ordinary{i}", {"text": f"ordinary request {i}", "model": other}, 0.3) for i in range(3)),
+        timed("priority", {"text": "Arden asks", "model": busy, "priority": True}, 0.6))
+    order = sorted(finished, key=finished.get)
+    start = min(finished.values())
+    print("finish order: " + ", ".join(f"{label} {finished[label] - start:+.2f} s" for label in order))
+    good = order[0] == "long" and order[1] == "priority"
+    print("priority ran right after the running job" if good else "PRIORITY DID NOT RUN NEXT")
+    sys.exit(0 if good else 1)
+
+
 async def main():
+    if sys.argv[1] == "--priority":
+        await priority(sys.argv[2], sys.argv[3], sys.argv[4])
+        return
     if sys.argv[1] == "--bench":
         await bench(sys.argv[2], sys.argv[3], int(sys.argv[4]), [int(n) for n in sys.argv[5:]])
         return

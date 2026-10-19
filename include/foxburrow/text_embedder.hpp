@@ -66,9 +66,18 @@ bool is_qwen3_dir(const std::filesystem::path& dir);
 // The exact plan for one forward of `batch` texts padded to `tokens` on `card`.
 StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                               std::int64_t batch, std::int64_t tokens);
+// The tokens a forward's rows are padded to, its longest text having
+// `longest`: rounded up to a multiple of 32 (so forwards come in few shapes),
+// never past kTextEmbedMaxTokens.
+constexpr std::int64_t text_embed_padded_tokens(std::int64_t longest) {
+    const auto rounded = (longest + 31) / 32 * 32;
+    return rounded < kTextEmbedMaxTokens ? rounded : kTextEmbedMaxTokens;
+}
+static_assert(kTextEmbedMaxTokens % 32 == 0);
 // Texts of these token counts split into forwards (indices into `tokens`),
-// each reading at most `budget` padded tokens (its texts times its longest),
-// longest texts first. A text longer than the budget is a forward of its own.
+// each reading at most `budget` padded tokens (its texts times
+// text_embed_padded_tokens of its longest), longest texts first. A text whose
+// padded length exceeds the budget is a forward of its own.
 std::vector<std::vector<std::size_t>> text_embed_forwards(const std::vector<std::int64_t>& tokens,
                                                           std::int64_t budget);
 // The embedder's identity, which its vectors carry: a digest of its weight

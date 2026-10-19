@@ -634,18 +634,41 @@ std::vector<std::int64_t> token_counts(const std::vector<TextEmbedText>& texts) 
     return tokens;
 }
 
+// The batch budget a stage was planned with, per card: its run splits its
+// texts exactly as its plan did (attention runs only the geometries its plan
+// declared), whatever a config reload changed between the two.
+class PlannedBudgets {
+public:
+    std::int64_t plan(const Gpu& card) const {
+        const auto budget = text_embed_batch_tokens(card);
+        std::lock_guard lock(mutex_);
+        planned_[card.cuda_index()] = budget;
+        return budget;
+    }
+    std::int64_t run(const Gpu& card) const {
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto found = planned_.find(card.cuda_index()); found != planned_.end()) return found->second;
+        }
+        return text_embed_batch_tokens(card);
+    }
+private:
+    mutable std::mutex mutex_;
+    mutable std::map<int, std::int64_t> planned_;
+};
+
 // The exact plan for texts of these token counts on `card`: their forwards
 // (text_embed_forwards) run one after another, so each memory term is the
 // largest forward's, the compute terms add up, and every forward's operator
 // plans are declared (attention runs only geometries its stage declared).
 StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
-                                  const std::vector<std::int64_t>& tokens) {
+                                  const std::vector<std::int64_t>& tokens, std::int64_t budget) {
     if (tokens.empty()) throw std::logic_error("text embed planning has no prepared texts");
     std::optional<StageResourcePlan> merged;
     std::map<std::pair<std::size_t, std::int64_t>, StageResourcePlan> shapes;
     std::map<std::pair<std::size_t, std::int64_t>, std::uint64_t> repeats;
-    for (const auto& forward : text_embed_forwards(tokens, text_embed_batch_tokens(card))) {
-        const std::pair shape{forward.size(), tokens[forward.front()]};
+    for (const auto& forward : text_embed_forwards(tokens, budget)) {
+        const std::pair shape{forward.size(), text_embed_padded_tokens(tokens[forward.front()])};
         if (++repeats[shape] == 1)
             shapes.emplace(shape, text_embedder_resource_plan(prepared, card, static_cast<std::int64_t>(shape.first),
                                                               shape.second));
@@ -687,18 +710,19 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
 
 // The vectors of texts given as their token rows ([tokens] int64 each, on the
 // host), in their order: [width] fp32 each on the host. Each forward pads its
-// rows to its longest with the end token, after every row's own end token.
+// rows (text_embed_padded_tokens of its longest) with the end token, after
+// every row's own end token. `budget`: the one the stage was planned with.
 std::vector<torch::Tensor> text_embed_rows(Lane& lane, const std::shared_ptr<ModelBase>& prepared,
-                                           const std::vector<torch::Tensor>& rows) {
+                                           const std::vector<torch::Tensor>& rows, std::int64_t budget) {
     const auto device = lane.card().device();
     const auto embedder = global_text_embedder_cache().get(prepared->key().ref.label, device);
     std::vector<std::int64_t> tokens;
     tokens.reserve(rows.size());
     for (const auto& row : rows) tokens.push_back(row.size(0));
     std::vector<torch::Tensor> vectors(rows.size());
-    for (const auto& forward : text_embed_forwards(tokens, text_embed_batch_tokens(lane.card()))) {
+    for (const auto& forward : text_embed_forwards(tokens, budget)) {
         const auto batch = static_cast<std::int64_t>(forward.size());
-        auto ids = torch::full({batch, tokens[forward.front()]}, kTextEmbedEndToken,
+        auto ids = torch::full({batch, text_embed_padded_tokens(tokens[forward.front()])}, kTextEmbedEndToken,
                                torch::TensorOptions().dtype(torch::kLong));
         auto last = torch::empty({batch}, torch::TensorOptions().dtype(torch::kLong));
         auto* last_data = last.data_ptr<std::int64_t>();
@@ -712,7 +736,7 @@ std::vector<torch::Tensor> text_embed_rows(Lane& lane, const std::shared_ptr<Mod
             text_embed(*embedder, transfer_prepared_tensor(ids, device), transfer_prepared_tensor(last, device)),
             torch::Device(torch::kCPU)).contiguous();
         spdlog::info("[text-embed] {} cuda={} forward of {}x{} tokens in {:.1f} ms", prepared->key().ref.label,
-                     lane.card().cuda_index(), batch, tokens[forward.front()],
+                     lane.card().cuda_index(), batch, ids.size(1),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
         for (std::int64_t row = 0; row < batch; ++row) vectors[forward[static_cast<std::size_t>(row)]] = out[row];
     }
@@ -774,6 +798,12 @@ public:
             throw std::logic_error("text embed stage has no prepared text embedder");
         return storage->owners.front();
     }
+    // Its prepared embedder's key; none once its preparation is released.
+    std::optional<ContentKey> prepared_key() const {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->owners.size() != 1) return std::nullopt;
+        return storage->owners.front()->key();
+    }
     bool list() const noexcept { return list_; }
     // Written by the preparation thread before it publishes; read by the
     // planning and running threads (under the mutex: no ordering is assumed
@@ -807,17 +837,18 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
-        return {text_embed_plan(prepared_model(), card, token_counts(texts()))};
+        return {text_embed_plan(prepared_model(), card, token_counts(texts()), budgets_.plan(card))};
     }
     void run(Lane& lane, StageBus& bus) override {
         const auto prepared = prepared_model();
-        const auto vectors = text_embed_rows(lane, prepared, take_rows(bus));
+        const auto vectors = text_embed_rows(lane, prepared, take_rows(bus), budgets_.run(lane.card()));
         set_job_result(text_embed_result(prepared, texts(), list_, vectors));
     }
 private:
     const bool list_;
     mutable std::mutex texts_mutex_;
     std::vector<TextEmbedText> texts_;
+    PlannedBudgets budgets_;
 };
 
 // Text EMBED stages of several jobs on one embedder as ONE stage: their texts
@@ -870,10 +901,12 @@ public:
         std::vector<std::int64_t> tokens;
         for (const auto& member : members_)
             for (const auto& text : member->texts()) tokens.push_back(text.tokens);
-        return {text_embed_plan(members_.front()->prepared_model(), card, tokens)};
+        return {text_embed_plan(members_.front()->prepared_model(), card, tokens, budgets_.plan(card))};
     }
     void run(Lane& lane, StageBus& bus) override {
-        // A member cancelled meanwhile is left out: its rows may be gone.
+        // Every member's texts run, as planned (the forwards' shapes are the
+        // plan's): a member cancelled meanwhile whose rows are gone runs as
+        // rows of its texts' lengths, and its vectors are dropped.
         const auto live = [](const Stage& member) {
             const auto state = member.state();
             return state != StageState::Cancelled && state != StageState::Failed;
@@ -881,25 +914,25 @@ public:
         std::vector<torch::Tensor> rows;
         std::vector<std::pair<std::size_t, std::size_t>> spans(members_.size(), {0, 0});
         for (std::size_t i = 0; i < members_.size(); ++i) {
-            if (!live(*members_[i])) continue;
             std::vector<torch::Tensor> own;
             try {
                 own = members_[i]->take_rows(bus);
             } catch (...) {
                 if (live(*members_[i])) throw;
-                continue;
+                for (const auto& text : members_[i]->texts())
+                    own.push_back(torch::full({text.tokens}, kTextEmbedEndToken,
+                                              torch::TensorOptions().dtype(torch::kLong)));
             }
             spans[i] = {rows.size(), own.size()};
             rows.insert(rows.end(), std::make_move_iterator(own.begin()), std::make_move_iterator(own.end()));
         }
         spdlog::info("[text-embed-cohort] physical_stage={} jobs={} texts={} cuda={}", id(), members_.size(),
                      rows.size(), lane.card().cuda_index());
-        if (rows.empty()) return;
         const auto prepared = members_.front()->prepared_model();
-        const auto vectors = text_embed_rows(lane, prepared, rows);
+        const auto vectors = text_embed_rows(lane, prepared, rows, budgets_.run(lane.card()));
         for (std::size_t i = 0; i < members_.size(); ++i) {
             const auto [first, count] = spans[i];
-            if (count == 0) continue;
+            if (count == 0 || !live(*members_[i])) continue;
             members_[i]->set_job_result(text_embed_result(
                 prepared, members_[i]->texts(), members_[i]->list(),
                 {vectors.begin() + static_cast<std::ptrdiff_t>(first),
@@ -909,6 +942,7 @@ public:
 private:
     std::vector<std::shared_ptr<TextEmbedStage>> members_;
     std::vector<std::uint64_t> epochs_;
+    PlannedBudgets budgets_;
 };
 
 // A text EMBED's CPU preparation: the embedder's host master, and the texts'
@@ -1109,19 +1143,20 @@ bool text_embed_fusion_candidate(const std::shared_ptr<Stage>& stage) {
 
 bool text_embed_fusion_compatible(const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right) {
     if (!text_embed_fusion_candidate(left) || !text_embed_fusion_candidate(right)) return false;
-    const auto a = std::static_pointer_cast<TextEmbedStage>(left);
-    const auto b = std::static_pointer_cast<TextEmbedStage>(right);
-    return a->prepared_model()->key() == b->prepared_model()->key();
+    // (a preparation released meanwhile: not compatible, rather than thrown)
+    const auto a = std::static_pointer_cast<TextEmbedStage>(left)->prepared_key();
+    const auto b = std::static_pointer_cast<TextEmbedStage>(right)->prepared_key();
+    return a && b && *a == *b;
 }
 
-std::size_t text_embed_forward_count(const std::vector<std::shared_ptr<Stage>>& stages, const Gpu& card) {
-    std::vector<std::int64_t> tokens;
-    for (const auto& stage : stages) {
-        const auto text = std::dynamic_pointer_cast<TextEmbedStage>(stage);
-        if (!text) throw std::invalid_argument("non-text stage in a text embed cohort");
-        for (const auto& own : text->texts()) tokens.push_back(own.tokens);
-    }
-    return text_embed_forwards(tokens, text_embed_batch_tokens(card)).size();
+std::vector<std::int64_t> text_embed_token_counts(const std::shared_ptr<Stage>& stage) {
+    const auto text = std::dynamic_pointer_cast<TextEmbedStage>(stage);
+    if (!text) throw std::invalid_argument("non-text stage in a text embed cohort");
+    return token_counts(text->texts());
+}
+
+std::int64_t text_embed_card_batch_tokens(const Gpu& card) {
+    return text_embed_batch_tokens(card);
 }
 
 std::shared_ptr<Stage> make_text_embed_composite(std::vector<std::shared_ptr<Stage>> members,

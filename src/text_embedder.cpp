@@ -1,4 +1,5 @@
 #include "foxburrow/text_embedder.hpp"
+#include "foxburrow/config.hpp"   // DefaultsConfig::kTextEmbedBatchTokensMin
 
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -387,6 +389,9 @@ torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids,
     return vectors.div(length);
 }
 
+// text_embed_batch_tokens' default and least value is one longest text.
+static_assert(DefaultsConfig::kTextEmbedBatchTokensMin == kTextEmbedMaxTokens);
+
 std::vector<std::vector<std::size_t>> text_embed_forwards(const std::vector<std::int64_t>& tokens,
                                                           std::int64_t budget) {
     // Longest first, so a forward's texts are near one length and pad little.
@@ -398,7 +403,7 @@ std::vector<std::vector<std::size_t>> text_embed_forwards(const std::vector<std:
     for (const auto index : order) {
         // (the forward's first text is its longest: its rows pad to it)
         if (forwards.empty() || static_cast<std::int64_t>(forwards.back().size() + 1) *
-                                    tokens[forwards.back().front()] > budget)
+                                    text_embed_padded_tokens(tokens[forwards.back().front()]) > budget)
             forwards.emplace_back();
         forwards.back().push_back(index);
     }
@@ -417,8 +422,13 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
         std::to_string(tokens) + ":" +
         std::to_string(limit) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
         std::to_string(at::globalContext().allowTF32CuDNN());
-    // Per device, by shape. Bounded: past it the cache starts afresh.
-    using Cached = std::map<std::string, StageResourcePlan>;
+    // Per device, by shape. Bounded: past it the oldest plan goes.
+    struct Cached {
+        std::map<std::string, StageResourcePlan> plans;
+        std::deque<std::string> order;   // (oldest first)
+        auto find(const std::string& key) { return plans.find(key); }
+        auto end() { return plans.end(); }
+    };
     static constexpr std::size_t kCachedPlans = 256;
     static std::mutex cache_mutex;
     static std::map<int, Cached> device_cache;
@@ -520,8 +530,13 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     {
         std::lock_guard lock(cache_mutex);
         auto& device = device_cache[card.cuda_index()];
-        if (device.size() >= kCachedPlans) device.clear();
-        device[cache_key] = std::move(stored);
+        if (device.plans.emplace(cache_key, std::move(stored)).second) {
+            device.order.push_back(cache_key);
+            if (device.order.size() > kCachedPlans) {
+                device.plans.erase(device.order.front());
+                device.order.pop_front();
+            }
+        }
     }
     return plan;
 }

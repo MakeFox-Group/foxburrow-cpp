@@ -1270,10 +1270,16 @@ int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
 // bytes, `model` (a vision tower of this burrow; absent: the first) and
 // `max_soft_tokens` (70/140/280/560/1120; absent: 1120). On a bad request,
 // `code` and `message` say why and the result is null.
-// A claim's or submit's `priority` (true, "true" or 1): Job::priority.
+// A claim's or submit's `priority` (true, "true", or a number not 0):
+// Job::priority. (A JSON number arrives as its text: 1 as "1", 1.0 as
+// "1.000000".)
 bool is_priority_request(const std::unordered_map<std::string, std::string>& q) {
     const auto found = q.find("priority");
-    return found != q.end() && (found->second == "true" || found->second == "1");
+    if (found == q.end()) return false;
+    if (found->second == "true") return true;
+    char* end = nullptr;
+    const double number = std::strtod(found->second.c_str(), &end);
+    return end != found->second.c_str() && *end == '\0' && number != 0.0;
 }
 
 // The most PRIORITY jobs a burrow holds at once (queued or running): past it a
@@ -2875,18 +2881,23 @@ void ws_handle_claim(WSSession& session,
     // (A job this burrow already has never gets here: it is taken up at the
     // top of this function. A text embed holds no slot either:
     // Job::counts_toward_main_lane.)
+    // (Job::priority: first at the next stage boundary, admitted past the caps below)
+    job->set_priority(is_priority_request(q));
+    if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
+        return err("wont_fit", held, /*retry_after_ms=*/30000);
     if (job->counts_toward_main_lane()) {
         const int ovp = dispatcher.config().overprovision_slots;
         const std::size_t cap = dispatcher.total_main_lane()
             + static_cast<std::size_t>(ovp > 0 ? ovp : 0);
         const std::size_t inflight = foxburrow::WorkQueue::instance().main_lane_in_flight();
-        // A PRIORITY claim (Job::priority) is admitted past the cap: it runs
-        // after the stage now running, not after the queue. kMaxPriorityInFlight
-        // of them at most, so priority cannot become the whole burrow.
+        // A PRIORITY claim (Job::priority) is admitted past the cap and the
+        // family ceilings below: it runs after the stage now running, not after
+        // the queue. kMaxPriorityInFlight slot-holding ones at most, so priority
+        // cannot become the whole burrow.
         if (job->priority()) {
             std::size_t priority_inflight = 0;
             for (const auto& live : foxburrow::WorkQueue::instance().list_jobs()) {
-                if (!live || !live->priority()) continue;
+                if (!live || !live->priority() || !live->counts_toward_main_lane()) continue;
                 const auto st = live->state();
                 if (st != foxburrow::JobState::Done && st != foxburrow::JobState::Failed &&
                     st != foxburrow::JobState::Cancelled)
@@ -2903,9 +2914,6 @@ void ws_handle_claim(WSSession& session,
                 + std::to_string(cap) + ")",
                 /*retry_after_ms=*/5000);
         }
-
-        if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
-            return err("wont_fit", held, /*retry_after_ms=*/30000);
 
         // PER-FAMILY CEILING, on top of the flat one above.
         //
@@ -2948,7 +2956,7 @@ void ws_handle_claim(WSSession& session,
                     auto it = lanes.find(fcap);
                     const std::size_t fam_inflight =
                         (it == lanes.end()) ? 0 : it->second.busy + it->second.queued;
-                    if (fam_inflight >= fam_cap) {
+                    if (fam_inflight >= fam_cap && !job->priority()) {
                         // Video stages run minutes, image stages seconds — the
                         // ETA should say so instead of inviting a 3 s re-offer
                         // against a 3-minute LTX render. Rough constants until
@@ -3009,8 +3017,6 @@ void ws_handle_claim(WSSession& session,
     job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
-    // (Job::priority: first at the next stage boundary, admitted past the cap below)
-    job->set_priority(is_priority_request(q));
     const std::string id = job->id();
 
     std::lock_guard delivery_lock(job_delivery_mutex(id));

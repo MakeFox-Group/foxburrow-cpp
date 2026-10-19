@@ -32,8 +32,9 @@ A span whose statement runs past the limit is read again in halves, at most
 three times halved; a user whose reads still do is left out and named in
 meta.json's "skipped" (a --resume tries them again), the rest read. Queries
 are paced (--pace seconds a user). --resume goes on from an interrupted read
-(its moments.jsonl, the user files already written; no meta.json yet)
-without reading llm_stats again. Image files are not read here
+(its moments.jsonl, the user files already written; no meta.json yet), or
+reads again the users a finished one left out, without reading llm_stats
+again. Image files are not read here
 (corpus_images.py)."""
 import argparse
 import datetime
@@ -60,8 +61,11 @@ out = pathlib.Path(args.out)
 if out.exists() and not out.is_dir():
     sys.exit(f"{out} is not a directory")
 if args.resume:
-    if not (out / "moments.jsonl").exists() or (out / "meta.json").exists():
-        sys.exit(f"{out}: nothing to resume (no moments.jsonl, or the read finished: meta.json)")
+    # (an interrupted read, no meta.json yet; or a finished one that left users out, named in it)
+    finished = out / "meta.json"
+    left_out = json.loads(finished.read_text(encoding="utf-8")).get("skipped") if finished.exists() else None
+    if not (out / "moments.jsonl").exists() or (finished.exists() and not left_out):
+        sys.exit(f"{out}: nothing to resume (no moments.jsonl, or the read finished whole: meta.json, none left out)")
 elif out.exists() and any(out.iterdir()):
     sys.exit(f"{out} is not empty: one read, into an empty directory (or --resume an interrupted one)")
 out.mkdir(parents=True, exist_ok=True)
@@ -277,6 +281,7 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
         # --resume tries them again)
         skipped.append(uid)
         print(f"  user {uid}: a read took past {STATEMENT_SECONDS} s even halved: left out", flush=True)
+        time.sleep(args.pace)
         continue
     dump(path, record)
     done += 1

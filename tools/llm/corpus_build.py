@@ -215,7 +215,7 @@ def summary_ids(conv):
     for r in sorted(conv, key=lambda r: r["id"]):
         t = when(r["created_at"])
         if (r["role"] == "system" and not r.get("gen_id") and not r.get("model_name") and latest is not None
-                and t <= latest - MS and r["content"] != CLEARED and not r["content"].startswith(ADMIN_NOTE)):
+                and t <= latest - MS and r["content"] != CLEARED and not (r["content"] or "").startswith(ADMIN_NOTE)):
             found.add(r["id"])
         latest = t if latest is None else max(latest, t)
     return found
@@ -250,12 +250,14 @@ def start_events(conv, summaries, stored):
 def history(rec, T, reply):
     """FetchConversationAsync as of the moment, read just before `reply` (its reply row; None: by time):
     (messages, history tokens, strata)."""
-    marks = {"lenient_arguments": 0, "start_unknown": False, "reply_row": reply is not None, "same_second_rows": 0}
+    marks = {"lenient_arguments": 0, "start_unknown": False, "reply_row": reply is not None, "same_second_rows": 0,
+             "own_condense_assumed": False}
     conv = rec["conversations"]
     summaries = summary_ids(conv)
     time_cut = min(T + SECOND, when(reply["created_at"])) if reply else T + SECOND
     # (no reply row: what was inserted by then, the newest row dated before the cut and not backdated, and
-    # the summaries of a condense straight after it: the request's own, before its read)
+    # the summaries of a condense straight after it: the request's own, before its read, most likely; a
+    # /llm condense run just after, which writes no row of its own, cannot be told from it: marked)
     if reply:
         id_cut = reply["id"]
     else:
@@ -263,6 +265,7 @@ def history(rec, T, reply):
                          default=0)
         while id_cut in summaries:
             id_cut += 1
+            marks["own_condense_assumed"] = True
     # The history start at T: the newest event inserted before the cut. The stored start, if no event's,
     # is a clear with no row (before cbClearHistory wrote one): one before T counts; any such leaves
     # earlier clears unknown.

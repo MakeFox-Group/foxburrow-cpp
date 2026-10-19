@@ -1998,7 +1998,8 @@ which the VM runs.
   sliding; only the sliding decode of 16 at 8K faster, 0.13 / 0.15. The
   first fp8 path (a chunk loaded and widened at a time) took 1.2-1.6x;
   16-byte loads and fetching a tile ahead into registers (8bc0eb53: 0.86,
-  66.5, 1.05, 0.12) brought it near, not past bf16, and the NaN-keeping
+  66.5, 1.05, 0.12) brought it near bf16 (past it on the sliding decode
+  alone), and the NaN-keeping
   decode (ff70b6e6) cost about 3% more (8% on the sliding decode; bf16's
   own figures moved up to 1.5% between the two runs): the tiles are bound
   by the bytes in flight and the widening, not the bytes.

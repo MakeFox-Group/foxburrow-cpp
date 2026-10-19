@@ -168,19 +168,12 @@ def newtonsoft(o):
             .replace("\u2029", "\\u2029").replace("\u0085", "\\u0085"))
 
 
-def json_parses(text):
+def json_value(text):
+    """(True, the value) for text that is strict JSON, else (False, None)."""
     try:
-        json.loads(text)
-        return True
+        return True, json.loads(text)
     except (ValueError, TypeError):
-        return False
-
-
-def json_array(text):
-    try:
-        return isinstance(json.loads(text), list)
-    except (ValueError, TypeError):
-        return False
+        return False, None
 
 
 def strict_object(text):
@@ -200,9 +193,8 @@ def normalized_arguments(text):
     return "{}", True
 
 
-def repaired_tool_calls(text, marks):
-    """The stored tool_calls as the bot replays them (RepairToolCallArguments)."""
-    calls = json.loads(text)
+def repaired_tool_calls(calls, marks):
+    """The stored tool_calls (parsed) as the bot replays them (RepairToolCallArguments)."""
     for tc in calls if isinstance(calls, list) else []:
         fn = tc.get("function") if isinstance(tc, dict) else None
         if not isinstance(fn, dict):
@@ -317,19 +309,26 @@ def history(rec, T, reply):
     for r in live[:2000]:
         role = r["role"] if r["role"] in ("user", "assistant") else "system"   # (the bot: an unknown role, System)
         m = {"role": role, "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
-        # (stored JSON the bot reads otherwise than this builder: the model's reasoning_details that are not
-        # an array, on which its JArray.Parse throws, failing the request; tool_calls that are not JSON, on
-        # which its JToken.Parse throws, or "null", a JSON null it counts as tool calls. Such a value is
-        # marked, and not attached. None in the 2026-10-19 dump.)
+        # (stored JSON the bot reads otherwise than this builder, marked: the model's reasoning_details that
+        # are not an array, on which its JArray.Parse throws, failing the request; tool_calls that are not
+        # strict JSON (Newtonsoft's reader takes some that Python's does not: comments, single quotes, bare
+        # names), on which its JToken.Parse may throw; "null", a JSON null it attaches and counts as tool
+        # calls, with its turn's reasoning, where this builder attaches nothing; and an array with an entry
+        # that is not an object, on whose id its orphan pass throws. The first three are not attached. None
+        # in the 2026-10-19 dump.)
         rd, tc = r.get("reasoning_details"), r.get("tool_calls")
         if rd is not None and r.get("model_name") and r["model_name"].lower() == args.model.lower():
-            if json_array(rd):
-                m["reasoning_details"] = json.loads(rd)
+            ok, value = json_value(rd)
+            if ok and isinstance(value, list):
+                m["reasoning_details"] = value
             else:
                 marks["odd_stored_json"] += 1
         if tc is not None:
-            if json_parses(tc) and json.loads(tc) is not None:
-                m["tool_calls"] = repaired_tool_calls(tc, marks)
+            ok, value = json_value(tc)
+            if ok and value is not None:
+                m["tool_calls"] = repaired_tool_calls(value, marks)
+                if isinstance(value, list) and not all(isinstance(e, dict) for e in value):
+                    marks["odd_stored_json"] += 1
             else:
                 marks["odd_stored_json"] += 1
         msgs.append(m)
@@ -361,7 +360,8 @@ def history(rec, T, reply):
     # (the bot's tc["id"]?.ToString(): an id that is not a string, as text, and a JSON null as ""; no "id",
     # none. A float or object id is written otherwise there, but only a string matches a tool row's id.)
     covered = {"" if tc["id"] is None else str(tc["id"]) for m in allm if m["role"] == "assistant"
-               for tc in (m.get("tool_calls") or []) if isinstance(tc, dict) and "id" in tc}
+               for tc in (m["tool_calls"] if isinstance(m.get("tool_calls"), list) else [])
+               if isinstance(tc, dict) and "id" in tc}
     fixed = []
     for m in allm:
         if m["role"] == "tool" and m["tool_call_id"] not in covered:

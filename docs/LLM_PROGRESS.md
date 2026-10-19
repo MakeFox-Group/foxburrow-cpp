@@ -1855,7 +1855,10 @@ the switch changes the whole runner and not only the mask: the same 16
 bodies with `max_soft_tokens` 560 (563-570 prompt tokens, every image
 under the window, so the default runner keeps its range too): its two
 runners agree to 1.0e-3, leading agreement p50 58 (`cmp-560-classic-vs-v2.txt`).
-So the skip is what differs. foxburrow's mask is HF's (`gemma4_attention.cu`
+So the skip is enough to explain the difference; the control also halves
+the prompts (563-570 tokens against 1,115-1,130), so a difference of the
+runners' own past 1,000 tokens is not ruled out (a text-only control at
+1,100 tokens would rule it out; not run). foxburrow's mask is HF's (`gemma4_attention.cu`
 lo/hi: keys from q - 1023 to the image's end, the `<|image>`/`<image|>`
 markers causal; global layers causal), and it agrees with vLLM's classic
 runner, whose mask is HF's too; it was not compared with HF's own text
@@ -1973,7 +1976,8 @@ replies' decodes interleaved with the later reads
 (`post3/burst16b.{txt,jsonl}`, the tool's checks all passed: idle before
 and after, no other request in the window, the log whole, 16 of 16 end
 lines; a first run, `post3/burst16`, before those checks, on 14 of the
-same 16 users, the tool then taking them in first-seen order: 192,240
+same 16 users (the tool's first version, 03ce943a, kept the users in the
+order first seen): 192,240
 prompt tokens, 16 answered, none refused, queued or parked).
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
@@ -1993,8 +1997,9 @@ the driver, not real requests).
   94-107 tok/s each at 32-60K in the engine bench (5 was not run), the
   driver's 1x runs had at most 7 at once; the daemon's pool held 11 of 32K
   at once and 10 of up to 60K in the driver's runs, none refused for room
-  (but 2 refused for context at 60K 1x, and 1 at 8x: prompts past 64K with
-  the reply, which the history budget below keeps out); the bench's smaller
+  (but refused for context: 2 in the `--size` run at 60K 1x, its prompts
+  pinned near 60K, and 1 in the 64K set's 8x, prompts past 64K with the
+  reply's 2,500, which the history budget below keeps out); the bench's smaller
   pool held 9 of 32,000 and 6 of 60,000; a 16-stream burst, cold, all
   admitted, none parked, first tokens a median 11.6 s and at most 43.3 s.
 - **Quality, where measured: matched.** Tokenizer and template 68 of 68
@@ -2021,7 +2026,8 @@ the driver, not real requests).
   whether the bot picks that up without a restart is not checked here, and
   once vLLM is removed, back is the cloud chain. vLLM on the VM is not
   enabled as a service: it ran only in this work's test windows (post2's,
-  the vision gate's), each stopped after. Per §10 step 6 and §12 it is
+  the vision gate's two, the 560 control's two), each stopped after, on
+  port 8000, which the VM's firewall closes to everything outside it. Per §10 step 6 and §12 it is
   removed only after foxburrow passes §8's gates, not before. Left out on
   purpose: §6B.2a's image markers (the owner: after all other work).
 

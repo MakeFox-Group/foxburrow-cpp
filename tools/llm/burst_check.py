@@ -149,6 +149,7 @@ queued = [ends[r["id"]][0] for r in found]
 first_daemon = [ends[r["id"]][1] for r in found if ends[r["id"]][1] >= 0]
 first_client = [r["first"] for r in ok if r["first"] is not None]
 idle_after = load()
+# (an unnamed one is never found, so `found` alone catches it; `unnamed` says so outright)
 complete = not rotated and len(found) == len(ok) and not failed and not unnamed and not others and idle_after == (0, 0)
 
 
@@ -160,7 +161,8 @@ print(f"{n} conversations at once: {len(ok)} answered, {len(refused)} refused"
       + (f" {sorted({(r['status'], r.get('error')) for r in refused})}" if refused else "")
       + (f", {len(failed)} failed to send or read: {sorted({r.get('error') for r in failed})}" if failed else ""))
 print(f"  the daemon's log: {'ROTATED or truncated during the burst, not read' if rotated else f'{len(found)} of {len(ok)} answered requests end lines found'}"
-      + (f"; {len(unnamed)} answered requests whose stream named no id (other clients not judged)" if unnamed else "")
+      + (f"; {len(unnamed)} answered requests whose stream named no id (other clients not judged:"
+         f" {len(set(ends) - ours)} end lines not ours by id, theirs or unnamed ones)" if unnamed else "")
       + (f"; {len(others)} other requests ended in the window" if others else "")
       + (f"; not idle after (running, waiting: {idle_after})" if idle_after != (0, 0) else ""))
 if prompts:

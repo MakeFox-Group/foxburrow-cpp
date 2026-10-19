@@ -1992,14 +1992,16 @@ which the VM runs.
   prologues bit for bit, the decode of all 256 bytes and a KV write's
   rounding against torch's, NaN and infinities and the band past the
   largest among the values): all agree. Speed on the 5070, e4m3 / bf16,
-  the tree as of ff70b6e6 (`~/llm_bench/attn_fp8h.txt`): global decode
-  4 x 64K 0.89 / 0.83 ms, a 2048-token prompt chunk at 28K 68.4 / 61.6 ms
-  global and 1.09 / 0.88 sliding; only the sliding decode of 16 at 8K
-  faster, 0.13 / 0.15. The first fp8 path (a chunk loaded and widened at a
-  time) took 1.2-1.6x; 16-byte loads and fetching a tile ahead into
-  registers (8bc0eb53: 0.86, 66.5, 1.05, 0.12) brought it near, not past
-  bf16, and the NaN-keeping decode (ff70b6e6) cost 3-5% more: the tiles are
-  bound by the bytes in flight and the widening, not the bytes.
+  the kernels as of ff70b6e6 (measured by 2462c057's check,
+  `~/llm_bench/attn_fp8h.txt`): global decode 4 x 64K 0.89 / 0.83 ms, a
+  2048-token prompt chunk at 28K 68.4 / 61.6 ms global and 1.085 / 0.877
+  sliding; only the sliding decode of 16 at 8K faster, 0.13 / 0.15. The
+  first fp8 path (a chunk loaded and widened at a time) took 1.2-1.6x;
+  16-byte loads and fetching a tile ahead into registers (8bc0eb53: 0.86,
+  66.5, 1.05, 0.12) brought it near, not past bf16, and the NaN-keeping
+  decode (ff70b6e6) cost about 3% more (8% on the sliding decode; bf16's
+  own figures moved up to 1.5% between the two runs): the tiles are bound
+  by the bytes in flight and the widening, not the bytes.
 - **The gate** (`~/llm_bench/fp8/` on the VM: `record.sh`, recordings and
   `cmp-*.txt`): greedy, thinking off, 256 tokens, each run after a fresh
   restart. First, the floor: two fresh bf16 runs are identical (40 of 40
@@ -2052,11 +2054,16 @@ checks first, files mode 0700 on glucose), and `corpus_build.py`, the
 offline rebuild of the bot's requests as of each moment. Dry-run on the
 test DB (134 moments, 4 users). Its audit found the rebuild unfaithful in
 places (the as-of-T history start, the cutoff, deleted rows, condense
-summaries, tool-call content, the trial count); rewritten (1807c8d2): the
-cutoff at the moment's own reply row (by gen_id: 126 of the dry run's 134
-have one), the start from the condense summary groups inserted before it,
-live rows only, the read resumable and its spans split on a timeout. The
-prod read has not run yet: it waits on the rewrite's own audit.
+summaries, tool-call content, the trial count); rewritten (1807c8d2): T
+the stats row's own time (the request's start, not less generation_time),
+the cutoff at the request's own reply row (by gen_id: 126 of the dry run's
+134 have one), the start from the condense summary groups inserted before
+it, live rows only, the read resumable and its spans split on a timeout.
+Its second audit (77f00fd7): /llm clears seen by the row the bot writes
+after one, the no-reply cutoff by insertion order, two requests of one
+second told apart by their reply rows, the halving bounded and the span
+reads naming their index. The prod read has not run yet: it waits on the
+third audit.
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
@@ -2091,8 +2098,9 @@ the driver, not real requests).
   with thinking on and past 32K (prod keeps thinking on, the cap is 32-64K;
   vLLM's scripts serve 32,768 at most); the §8A gates on real requests
   (10,000 prod moments: KL and greedy agreement, tool-call and argument
-  validity, `response_format` JSON validity; the corpus builder waits on
-  the owner's choice, below; calls are held to their schemas by the
+  validity, `response_format` JSON validity; the owner, 2026-10-18: "YOU
+  look at prod to get the numbers, ONCE, then test": the corpus tools are
+  built, Block 13, and the one prod read is next; calls are held to their schemas by the
   grammar, §5.6, but not yet counted on real traffic); the owner's own test
   images through the bot.
 - **The switch itself, each step the owner's order:** prod's schema changes
@@ -2155,6 +2163,11 @@ the driver, not real requests).
     COMMENT 'the burrow''s StageKind of this row (stage.cpp to_string): a load (LOAD_*), a step of a job, or UNKNOWN; LOAD_EMBED/EMBED are the LLM''s image encoding'
     , ALGORITHM=INSTANT, LOCK=NONE;
   ```
+- **The prod bot's restart, to take the burrow writer's send-stall fix**
+  (bot 32382ad2 and its audit fixes 41c3bba7, master's head; the test bot
+  runs them since 2026-10-18). Prod takes whatever else master holds past
+  the version it runs too (not looked at here: the prod bot is not
+  touched).
 - **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
   a later date ... come back to it only after ALL other work is
   complete."** Not built.

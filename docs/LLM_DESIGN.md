@@ -491,8 +491,10 @@ usable, not 24 GiB.
 For comparison, today's vLLM fits 4.67 conversations at 32K and measures
 146 tok/s single-stream.
 
-(These conversation counts are fp8's, as planned. With the bf16 cache built
-(§5.2) they halve, and measured, the daemon's pool of 10,102 pages held 11
+(These figures are fp8's, as planned. With the bf16 cache built (§5.2) the
+conversation counts halve, and the KV bytes in each decode token's reads
+double (0.27 GB at 32K becomes about 0.54), lowering those ceilings
+accordingly. Measured, the daemon's pool of 10,102 pages held 11
 conversations of 32K at once and 10 of up to 60K in the driver's runs, none
 refused for room: LLM_PROGRESS, Block 12.)
 
@@ -553,6 +555,9 @@ checkpoint layout, int4 groups of 32 plus bf16 where needed, so it loads
 through the same path and passes the same §8 gates before it serves.
 
 ## 3. Today's stopgap (vLLM on maltose-gpuvm) and what it taught
+
+(As it stood on 2026-10-16. Its units are not running now: the VM's card
+runs foxburrow, and vLLM ran since only in this work's test windows.)
 
 maltose-gpuvm (10.0.2.120) has an RTX 3090 Ti (24 GB) and an RTX 5070 (12 GB)
 on PCIe 3.0 x8 behind a switch, no NVLink, and 62 GB of RAM (the owner offered
@@ -1007,7 +1012,7 @@ each read and write (`SocketDeadline`).
     tiles loaded 16 bytes at a time and fetched a tile ahead (8bc0eb53) and
     the NaN-keeping decode (ff70b6e6), e4m3 on the 5070, against bf16: the
     global decode at 4 x 64K 0.89 to 0.83 ms; a 2048-token prompt chunk at
-    28K 68.4 to 61.6 ms (global) and 1.09 to 0.88 (sliding); only the
+    28K 68.4 to 61.6 ms (global) and 1.085 to 0.877 (sliding); only the
     sliding decode of 16 at 8K faster, 0.13 to 0.15.
   - **What it gives is capacity:** 20,203 pages on the VM's 3090 Ti to
     bf16's 10,102, which the measured load does not need (bf16's pool held
@@ -2856,7 +2861,8 @@ What the seat must already be shaped for (§6A.2), now pinned to code:
     on Ampere caused a sticky context fault.
 
 **New API:** the §7 kernels for sm_86 (int4 W4A16 with mma.sync, fused MoE,
-paged fp8_e5m2 attention for prompt reads and decode), each with:
+paged attention over the bf16 cache, fp8 an option, §5.2, for prompt reads and
+decode), each with:
 - a Meta path;
 - an exact plan type that feeds the seat budget;
 - a `*_supported(device)` gate in the style of `sage_fp8_supported`.

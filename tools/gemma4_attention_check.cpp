@@ -191,8 +191,10 @@ void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device
     const auto v = (torch::randn({4, 8, 256}, opts) * 2.0).to(torch::kBFloat16);
     const bool e4m3 = dtype == torch::kFloat8_e4m3fn;
     const float largest = e4m3 ? 448.f : 57344.f;
-    // (each exact in bf16; the last two between the largest and the next
-    // step past it)
+    // (the last two exact in bf16, between the largest and the next step past
+    // it; 1e6 is 999,424 in bf16, past the largest either way. Only this
+    // row's sliding K gets them: every write, K, V and global, goes through
+    // the one KvFp8::enc.)
     const float inf = std::numeric_limits<float>::infinity();
     const std::vector<float> edge = {e4m3 ? 1000.f : 1e6f, e4m3 ? -1000.f : -1e6f, std::nanf(""), inf, -inf,
                                      e4m3 ? 472.f : 61440.f, e4m3 ? 476.f : 65024.f};

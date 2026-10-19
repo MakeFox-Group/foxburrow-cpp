@@ -43,6 +43,7 @@ was when FetchConversationAsync read it, just after:
 - the access level, names, language and persona as stored now (not kept over
   time); the trial's successes finished before T."""
 import argparse
+import atexit
 import base64
 import contextlib
 import datetime
@@ -51,6 +52,7 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import uuid
 import zoneinfo
 
@@ -454,29 +456,39 @@ def emit(out, mo, rec, uid, T, reply, persona, details, user, level, bodies_out)
 
 @contextlib.contextmanager
 def private(path):
-    """A file written fresh, mode 0600, as path.part, renamed to path only when the build ends well: one
-    that fails, or cannot open its other output, leaves both as they were."""
-    tmp = path + ".part"
-    f = os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+    """A file written fresh, mode 0600, under a temporary name of its own in path's directory (mkstemp:
+    it cannot be either output), renamed to path only when the build ends well: one that fails, or cannot
+    open or close an output, leaves both files as they were and no temporary behind."""
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".part",
+                               dir=os.path.dirname(os.path.abspath(path)))
+    f = os.fdopen(fd, "w", encoding="utf-8")   # (mkstemp's mode: 0600)
     try:
         yield f
+        f.close()
     except BaseException:
         f.close()
         os.remove(tmp)
         raise
-    f.close()
     renames.append((tmp, path))
 
 
-renames = []   # (each output's .part and its name: renamed once both are written)
+renames = []   # (each output's temporary and its name: renamed once both are written)
+
+
+@atexit.register
+def _leftovers():
+    """A temporary written whole but not renamed (the build failed after it): removed."""
+    for tmp, _ in renames:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 if args.bodies and (os.path.realpath(args.bodies) == os.path.realpath(args.out)
                     or (os.path.exists(args.bodies) and os.path.exists(args.out) and os.path.samefile(args.bodies, args.out))):
     sys.exit("--bodies and --out name the same file")
 n_out = 0
-# (each written as .part and renamed at the end: a build that fails leaves both as they were)
-with(private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodies_out, private(args.out) as out:
+# (each written under a temporary name and renamed at the end: a build that fails leaves both as they were)
+with (private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodies_out, private(args.out) as out:
     moments = [json.loads(line) for line in open(raw / "moments.jsonl", encoding="utf-8")]
     records = {}
     for mo in moments:

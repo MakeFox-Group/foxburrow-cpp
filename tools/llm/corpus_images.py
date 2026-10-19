@@ -68,6 +68,7 @@ def safe(name):
 # what the build keeps is among them (its history start only narrows further).
 wanted = {}
 records = {}   # (a user's record read once: users have many moments)
+rec = None
 for line in open(raw / "moments.jsonl", encoding="utf-8"):
     mo = json.loads(line)
     if mo["user_id"] not in records:

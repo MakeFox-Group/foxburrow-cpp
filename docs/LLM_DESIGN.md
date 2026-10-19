@@ -761,8 +761,13 @@ each read and write (`SocketDeadline`).
     (`Models.cs:404`).
   - vLLM-style clients send `chat_template_kwargs.enable_thinking`.
   - Both map to the template's `enable_thinking`.
-  - Gemma has no effort levels, so `effort` is accepted and ignored. That is
-    documented, so the bot's "low" means thinking on.
+  - Gemma has no effort levels, so `effort` is mapped as OpenRouter maps it,
+    to a thinking budget: its share of max_tokens (low 20%, medium 50%, high
+    80%), held between 1,024 and 32,000 (`llm_http.cpp` `thinking_budget`);
+    when it is spent the channel is closed and the answer follows. The bot's
+    "low" is thus 1,024 tokens, and on prod's requests Gemma spends all of it
+    every time (LLM_PROGRESS Block 14): a lower floor for this model is the
+    owner's call.
 - **Earlier reasoning on input assistant messages:** `reasoning_content`
   (vLLM), `reasoning` and the bot's `reasoning_details` array
   (`[{type, text}]`, which it stores and replays, `Models.cs:44, 67`) all map to

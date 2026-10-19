@@ -508,14 +508,33 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         slots["tag"] = entry("tag", tag_total, tag_total, 0, 0, 0);
     }
     // Text embeds hold no slot (Job::counts_toward_main_lane: never refused at
-    // a cap, fused into shared forwards), so their lane only reports: total
-    // and idle are the cards that can run them, busy and queued the text embed
-    // jobs placed and waiting -- how a client picks the least busy burrow.
+    // a cap, fused into shared forwards), so their lane only reports: `total`
+    // the online cards allowed to run embeds (0 while none is: shown anyway,
+    // the burrow has the embedder), `busy` the text embed jobs past Queued and
+    // `queued` those not yet, and `free` = `idle` = `total` (another one is
+    // always taken, never refused). A client picks the least busy burrow by
+    // busy + queued.
     if (!foxburrow::global_text_embedder_cache().available_names().empty()) {
-        const std::size_t text_total = dispatcher.total_for_capability("embed", /*subtract_running=*/false);
+        std::set<int> text_cards;
+        if (foxburrow::Gpus::initialised()) {
+            auto& gpus = foxburrow::Gpus::instance();
+            for (std::size_t lane = 0; lane < gpus.lane_count(); ++lane) {
+                auto& card = gpus.lane(static_cast<int>(lane)).card();
+                if (card.power_status() == foxburrow::Gpu::Power::Online &&
+                    foxburrow::gpu_op_allowed(static_cast<int>(lane), "embed"))
+                    text_cards.insert(card.cuda_index());
+            }
+        }
         const auto text_lane = lane_busy.find("text_embed");
-        slots["text_embed"] = entry("text_embed", text_total, text_total, 0, 0,
-                                    text_lane == lane_busy.end() ? std::size_t{0} : text_lane->second.queued);
+        nlohmann::json e;
+        e["total"]        = text_cards.size();
+        e["busy"]         = text_lane == lane_busy.end() ? std::size_t{0} : text_lane->second.busy;
+        e["idle"]         = accepting ? text_cards.size() : std::size_t{0};
+        e["free"]         = e["idle"];
+        e["ovp_resident"] = 0;
+        e["ovp_cold"]     = 0;
+        e["queued"]       = text_lane == lane_busy.end() ? std::size_t{0} : text_lane->second.queued;
+        slots["text_embed"] = std::move(e);
     }
     // cpu_bake is the bounded off-GPU CPU LoRA-bake lane — a daemon-global resource, NOT a per-card
     // capability (so it's NEVER in capabilities_union / the per-cap loop / required_capability routing).

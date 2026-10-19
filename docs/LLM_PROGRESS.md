@@ -1819,6 +1819,39 @@ first token, near-tied logits); KL(vLLM || foxburrow) mean 3.6e-3, p99
 (`tokenize_parity.py`, the run's 68 bodies, each rendered and tokenized by
 both servers): 68 of 68 identical.
 
+**Vision against vLLM** (§8 Vision; the 8 test images of `~/g4vision/img`,
+two questions each, 16 bodies; greedy, thinking off, 256 tokens;
+`~/llm_bench/vision` on the VM). The first comparison was far off the
+text's: KL mean 3.9e-2, leading agreement p50 7 tokens, though the prompts
+matched token for token (1,115-1,130 each on both). Taken apart:
+
+| reference vs candidate | KL mean | leading agreement p50 |
+|---|---|---|
+| vLLM (its default runner) vs foxburrow | 3.9e-2 | 7 |
+| foxburrow fed HF's fp32 tower encodings (`image_embeds`) vs foxburrow's own tower | 6.3e-3 | 29 |
+| foxburrow fed HF's fp32 encodings vs HF's bf16 encodings | 6.9e-3 | 19 |
+| vLLM (default runner) vs foxburrow fed HF's fp32 encodings | 3.5e-2 | 7 |
+| vLLM's classic runner vs vLLM's default runner | 3.1e-2 | 7 |
+| vLLM's classic runner vs foxburrow | 1.1e-2 | 19 |
+| vLLM's classic runner vs foxburrow fed HF's fp32 encodings | 7.3e-3 | 41 |
+
+vLLM 0.31.0 runs its V2 model runner by default (`v1/worker/gpu/`), whose
+`compute_mm_prefix_ranges` skips any image range longer than the sliding
+window, 1,024: an image of more tokens is read causally, with none of the
+bidirectional attention among its tokens that the reference gives it on the
+sliding layers (HF's `create_masks_for_vision_model`: AND(sliding window,
+OR(causal, same image)), the window one-sided). At `max_soft_tokens` 1120
+every image here is 1,080-1,092 tokens, and nearly every image is, so vLLM
+reads them all causally. Its classic runner (`gpu_model_runner.py`) keeps
+the range for Gemma 4 (`mm_prefix_clamp_sliding_window`) and the kernel
+bounds it per query, as HF does; run with `VLLM_USE_V2_MODEL_RUNNER=0`, vLLM
+agrees with foxburrow at the text's level (7.3e-3, 41 tokens, with the same
+encodings), and its own two runners disagree as much as foxburrow and the
+default did. So foxburrow reads images as the reference does and vLLM's
+default does not; what is left between foxburrow and vLLM's classic runner
+(1.1e-2 against 7.3e-3) is the two towers' bf16 arithmetic, ours within
+HF's own bf16 error of HF's fp32 tower (Step 4a).
+
 **The bus** (`bus_bandwidth.py`, both servers stopped; GB/s, pinned host
 memory): to the card, the 3090 Ti 11.5 and the 5070 12.5 alone, 11.4 and
 12.3 together (the switch carried 21.7-23.8); back to the host 13.1 and
@@ -1919,14 +1952,16 @@ So at prod's peak of 4-5 at once, each conversation decodes at about
 94-107 tok/s at 32-60K, and 6-8 at once at 65-80.
 
 **A 16-stream burst** (§8 Admission; `tools/llm/burst_check.py`, the 32K
-run's 16 last users' last bodies, all sent at once, cold: post3's daemon
-had not seen them): 16 answered, none refused, none waited (queued 0.00 s),
-no reply parked; 192,240 prompt tokens (p50 11,160, max 28,330), the
-daemon's first tokens at p50 13.5 s and at most 41.2 s (the client's p50
-14.5), the shortest first: the prompts went through at about 4,700 tok/s
-over the burst, the first replies' decodes interleaved with the later reads
-(`post3/burst16.{txt,jsonl}`; the daemon was otherwise idle, as the tool
-now checks, since its park line names no request).
+run's 16 users last seen, each one's last body, all sent at once, cold: the
+daemon had not seen them since its restart): 16 answered, none refused,
+none waited (queued 0.00 s), no reply parked; 201,576 prompt tokens
+(median 11,461, max 28,330), the daemon's first tokens at a median 11.6 s
+and at most 43.3 s (the client's median 13.9), the shortest first: the
+prompts went through at about 4,650 tok/s over the burst, the first
+replies' decodes interleaved with the later reads
+(`post3/burst16b.{txt,jsonl}`, the tool's checks all passed: idle before
+and after, no other request in the window, the log whole, 16 of 16 end
+lines; a first run, `post3/burst16`, before those checks, alike).
 
 ## Waiting on the owner (2026-10-18)
 

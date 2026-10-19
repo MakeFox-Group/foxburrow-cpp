@@ -5,8 +5,9 @@ JPEG the bot sends (FoxImage.GetImageAsJpeg(60, 1280)), <image id>.jpg, mode
 0600, under --out (0700) on this host; the original is never kept. Read-only
 on the bot's host: tar at the lowest CPU and I/O priority reading the named
 files (taken verbatim, NUL-separated, each "./"-prefixed: no name can be an
-option; none with a ".." part; a symlinked file is archived as the link, not
-read, and said; a hard-linked one read in full, --hard-dereference), in paced
+option; none with an empty, "." or ".." part, and none read as a directory:
+--no-recursion; a symlinked file is archived as the link, not read, and
+said; a hard-linked one read in full, --hard-dereference), in paced
 batches. That reads stay in the data directory
 assumes it has no symlinked directories (the bot writes plain directories;
 not checked here: walking it would read the whole library's metadata).
@@ -55,7 +56,9 @@ def safe(name):
     """A stored path as tar is given it, or None: relative to the data directory, never upward, no
     newline or NUL."""
     name = name.lstrip("/")
-    if not name or "\n" in name or "\0" in name or ".." in pathlib.PurePosixPath(name).parts:
+    parts = name.split("/")
+    # (a file's path: no empty, "." or ".." part, so no directory, no trailing slash, nothing upward)
+    if not name or "\n" in name or "\0" in name or any(p in ("", ".", "..") for p in parts):
         return None
     return "./" + name
 
@@ -109,7 +112,7 @@ for b in range(0, len(todo), args.batch):
     for iid, f in part:   # (two images may share a file)
         by_name.setdefault(safe(f), []).append(iid)
     cmd = (f"cd {shlex.quote(args.data)} && nice -n 19 ionice -c 3 "
-           "tar --ignore-failed-read --hard-dereference --verbatim-files-from --null -cf - -T -")
+           "tar --ignore-failed-read --no-recursion --hard-dereference --verbatim-files-from --null -cf - -T -")
     names = b"".join(n.encode() + b"\0" for n in by_name)
     where = (["bash", "-c", cmd] if args.host == "local"
              else ["ssh", "-o", "BatchMode=yes", args.host, cmd])
@@ -131,7 +134,8 @@ for b in range(0, len(todo), args.batch):
         sys.exit(f"tar's output from {args.host} unreadable ({e}): {err[-500:]}")
     with tar:
         for member in tar:
-            ids = by_name.get(member.name if member.name.startswith("./") else "./" + member.name)
+            # (each name handled once: a second member of one name counts nothing twice)
+            ids = by_name.pop(member.name if member.name.startswith("./") else "./" + member.name, None)
             if not ids:
                 continue
             if not member.isfile():   # (a symlink, archived as itself: its target not read)
@@ -142,7 +146,7 @@ for b in range(0, len(todo), args.batch):
             try:
                 jpeg = bot_jpeg(tar.extractfile(member).read())
             except Exception as e:   # (an unreadable picture: the bot skips it too)
-                print(f"  image {ids[0]}: not usable ({type(e).__name__})", flush=True)
+                print(f"  image {', '.join(map(str, ids))}: not usable ({type(e).__name__})", flush=True)
                 failed += len(ids)
                 continue
             for iid in ids:

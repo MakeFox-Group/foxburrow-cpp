@@ -761,13 +761,23 @@ each read and write (`SocketDeadline`).
     (`Models.cs:404`).
   - vLLM-style clients send `chat_template_kwargs.enable_thinking`.
   - Both map to the template's `enable_thinking`.
-  - Gemma has no effort levels, so `effort` is mapped as OpenRouter maps it,
-    to a thinking budget: its share of max_tokens (low 20%, medium 50%, high
-    80%), held between 1,024 and 32,000 (`llm_http.cpp` `thinking_budget`);
-    when it is spent the channel is closed and the answer follows. The bot's
-    "low" is thus 1,024 tokens, and on prod's requests Gemma spends all of it
-    every time (LLM_PROGRESS Block 14): a lower floor for this model is the
-    owner's call.
+  - Gemma has no effort levels, so the request's thinking gets a budget as
+    OpenRouter gives one (`llm_http.cpp` `thinking_budget`):
+    `reasoning.max_tokens` as given (at least 1, not clamped); else the
+    effort's share of max_tokens (low and minimal 20%, high 80%, medium,
+    `enabled` without an effort or any other effort 50%), held between 1,024
+    and 32,000. A request without max_tokens takes its share of the context
+    the prompt leaves. The vLLM-style `chat_template_kwargs` switch has no
+    budget. When the budget is spent the channel is closed and the answer
+    follows. The floor can pass max_tokens itself (an effort's share of 800
+    is 1,024), leaving no room for an answer. The bot's two thinking requests
+    do not: the chat's (2,500, effort low: 1,024) and moderation's (effort
+    medium, no max_tokens of its own: half the model row's
+    `max_output_tokens`, 4,096 on the test DB's local rows, or, with none
+    set, half the context the prompt leaves); prompt-assist does not think.
+  - The bot's "low" is thus 1,024 tokens, and on prod's requests Gemma spent
+    all of it on every request of the 1x replay (LLM_PROGRESS Block 14): a
+    lower floor for this model is the owner's call.
 - **Earlier reasoning on input assistant messages:** `reasoning_content`
   (vLLM), `reasoning` and the bot's `reasoning_details` array
   (`[{type, text}]`, which it stores and replays, `Models.cs:44, 67`) all map to

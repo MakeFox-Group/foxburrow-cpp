@@ -2179,7 +2179,7 @@ reasoning counts were not kept):
 | prod's busiest 15 minutes at | answered | first token, its thinking's: p50 / p90 / max | first token of the reply's own text (what its user waits for) | reply rate p50 | at once, at most (2+ / 4+ of the time) |
 |---|---|---|---|---|---|
 | 1x (74 requests) | 74 of 74 | 6.6 / 19.5 / 39.7 s | not measured (rerun below) | 93 tok/s | 11 (47% / 17%) |
-| 1x again, the same 74 bodies | 74 of 74 | 6.9 / 24.0 / 53.9 s | 19.8 / 47.5 / 78.9 s (the 46 with text) | 92 tok/s | 11 (48% / 16%) |
+| 1x again, the same 74 bodies | 74 of 74 | 6.9 / 24.0 / 53.9 s | 19.8 / 47.5 / 78.9 s (the 46 with text; the other 28 called a tool, 20 of them after thinking) | 92 tok/s | 11 (48% / 16%) |
 | 2x (121) | 115 of 121; 6 refused, "503 blocks" (no KV room at the time) | 12.2 / 40.9 / 88.3 s | not measured | 32 tok/s | 13 (82% / 70%) |
 
 At 1x, by the daemon's own log of the first run, over all 74 (its first
@@ -2195,9 +2195,9 @@ counts this replay makes its worst: every prompt cold (prod's next turn
 finds its prefix warm), every image encoded anew (the bot keeps its
 encodings in RAM, §6B.3), and the thinking, which is prod's own: every reply
 spends its whole 1,024-token budget before the text its user sees (in the
-rerun, first text less first token per reply over the 46: p50 10.0 s, p90
-44.4 s), and holds the card that much longer; the three
-together keep up to 11 to 13 on the card at once. The budget is the owner's
+rerun, first text less first token per reply over the 46, by the replay's
+own percentiles: p50 9.7 s, p90 39.2 s), and holds the card that much
+longer; the three together keep up to 11 to 13 on the card at once. The budget is the owner's
 (Waiting on the owner).
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
@@ -2313,13 +2313,14 @@ the driver, not real requests).
 - **The local model's thinking budget** (Block 14). The bot asks for
   effort low; the daemon maps an effort as OpenRouter does (20% of
   max_tokens for low, held between 1,024 and 32,000: 1,024 for the bot's
-  2,500; an explicit `reasoning.max_tokens` is taken as given), and Gemma
-  spent all of it on every request of the first 1x replay (74 of 74): 1,025 tokens before
-  the reply's text, the most of a request's time on the card, and, with the
-  replay's cold prompts and images encoded anew, up to 13 conversations at
-  once at twice prod's busiest rate. A lower floor for this model (512 or 256: a
-  quality change, to be gated against the 1,024 replies) or thinking off
-  for it would cut that; the owner's call.
+  2,500; an explicit `reasoning.max_tokens` is taken as given, at least
+  1), and Gemma spent all of it on every request of the first 1x replay
+  (74 of 74): 1,025 tokens before the reply's text or call, the most of a
+  request's time on the card, and, with the replay's cold prompts and
+  images encoded anew, up to 13 conversations at once at twice prod's
+  busiest rate. A lower floor for this model (512 or 256: a quality
+  change, to be gated against the 1,024 replies) or thinking off for it
+  would cut that; the owner's call.
 - **The local model's history budget: 44,000 proposed** (Block 14). The
   bot gives a model its `llm_models.context_length` as the history's
   budget, counted in the model's tiktoken encoding, the system blocks, the

@@ -72,8 +72,8 @@ ap.add_argument("--images")
 ap.add_argument("--no-vision", action="store_true", help="the model does not take images (supportsVision false)")
 ap.add_argument("--default-persona", default="PROFESSOR", help="FoxSettings DefaultLLMPersona")
 ap.add_argument("--text-only-budget", action="store_true",
-                help="the history budget as the bot counted it before bb976f13: the text alone, not the tool calls "
-                     "sent with it")
+                help="the history budget counted as the bot counted it before bb976f13: the text alone, not the "
+                     "tool calls sent with it (the count only: the rest is the bot as this builder follows it)")
 args = ap.parse_args()
 
 raw = pathlib.Path(args.raw)
@@ -161,9 +161,18 @@ def tokens(text):
 
 def newtonsoft(o):
     """JsonConvert.SerializeObject of a string, or JToken.ToString(Formatting.None): compact JSON with the
-    characters Newtonsoft escapes and Python's json does not escaped too."""
+    characters Newtonsoft escapes and Python's json does not escaped too. (Not the same for a value that is
+    wholly an ISO date, which JToken.Parse turns into a DateTime and writes back its own way, nor for a float
+    in exponent form, 1E+20 there: no stored tool call or reasoning has either.)"""
     return (json.dumps(o, ensure_ascii=False, separators=(",", ":")).replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029").replace("\u0085", "\\u0085"))
+
+
+def json_array(text):
+    try:
+        return isinstance(json.loads(text), list)
+    except ValueError:
+        return False
 
 
 def strict_object(text):
@@ -261,7 +270,7 @@ def history(rec, T, reply):
     """FetchConversationAsync as of the moment, read just before `reply` (its reply row; None: by time):
     (messages, history tokens, strata)."""
     marks = {"lenient_arguments": 0, "start_unknown": False, "reply_row": reply is not None, "same_second_rows": 0,
-             "own_condense_assumed": False}
+             "own_condense_assumed": False, "odd_stored_json": 0}
     conv = rec["conversations"]
     summaries = summary_ids(conv)
     time_cut = min(T + SECOND, when(reply["created_at"])) if reply else T + SECOND
@@ -300,6 +309,11 @@ def history(rec, T, reply):
     for r in live[:2000]:
         role = r["role"] if r["role"] in ("user", "assistant") else "system"   # (the bot: an unknown role, System)
         m = {"role": role, "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
+        # (stored JSON the bot reads otherwise than this builder: "" or not an array, on which its
+        # JArray.Parse / JToken.Parse throws, failing the request; or "null", a JSON null it counts as tool
+        # calls. None in the 2026-10-19 dump: marked, should a later one have them.)
+        marks["odd_stored_json"] += sum(1 for v in (r.get("reasoning_details"), r.get("tool_calls"))
+                                        if v is not None and not json_array(v))
         if r.get("reasoning_details") and r.get("model_name") and r["model_name"].lower() == args.model.lower():
             m["reasoning_details"] = json.loads(r["reasoning_details"])
         if r.get("tool_calls"):
@@ -330,8 +344,9 @@ def history(rec, T, reply):
             images.append({"role": "user", "content": "", "image": path.read_bytes(), "date": when(i["date_added"])})
     # results.OrderBy(m => m.Date): stable, over conversation rows, then tool results, then images
     allm = sorted(msgs + tool_msgs + images, key=lambda m: m["date"])
-    covered = {tc.get("id") for m in allm if m["role"] == "assistant" for tc in (m.get("tool_calls") or [])
-               if isinstance(tc, dict)}
+    # (the bot's tc["id"]?.ToString(): an id that is not a string, as text)
+    covered = {str(tc["id"]) for m in allm if m["role"] == "assistant" for tc in (m.get("tool_calls") or [])
+               if isinstance(tc, dict) and tc.get("id") is not None}
     fixed = []
     for m in allm:
         if m["role"] == "tool" and m["tool_call_id"] not in covered:
@@ -372,9 +387,9 @@ def history(rec, T, reply):
 
 def message_tokens(m, with_reasoning):
     """ChatMessage.GetTokenCount: the text's (the stored count, else Content's, else JsonContent serialized:
-    a tool message's content string, an assistant's with no content ""), and, as of bot af294390 (unless
-    --text-only-budget, the bot before bb976f13), its tool calls' and, when with_reasoning, its replayed
-    reasoning's, each as compact JSON."""
+    a tool message's content string, an assistant's with no content ""), and, as of bot 253be4c7 (the same
+    through 6bcc0798; unless --text-only-budget, the bot before bb976f13), its tool calls' and, when
+    with_reasoning, its replayed reasoning's, each as compact JSON."""
     if m.get("tokens") is not None:
         text = m["tokens"]
     elif m["role"] == "tool":

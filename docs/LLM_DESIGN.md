@@ -763,15 +763,17 @@ each read and write (`SocketDeadline`).
   - Both map to the template's `enable_thinking`.
   - Gemma has no effort levels, so the request's thinking gets a budget as
     OpenRouter gives one (`llm_http.cpp` `thinking_budget`):
-    `reasoning.max_tokens` as given (at least 1, not clamped); else the
+    an integer `reasoning.max_tokens` as given (at least 1, not clamped; one
+    that is not an integer is passed over); else the
     effort's share of max_tokens (low and minimal 20%, high 80%, medium,
     `enabled` without an effort or any other effort 50%), held between 1,024
     and 32,000. A request without max_tokens takes its share of the context
     the prompt leaves. The vLLM-style `chat_template_kwargs` switch has no
     budget. When the budget is spent the channel is closed and the answer
-    follows. The floor can pass max_tokens itself (an effort's share of 800
-    is 1,024), leaving no room for an answer. The bot's two thinking requests
-    do not: the chat's (2,500, effort low: 1,024) and moderation's (effort
+    follows. The budget can pass max_tokens itself, the floor (an effort's
+    share of 800 is 1,024) or a `reasoning.max_tokens` given larger, leaving
+    no room for an answer. The bot's two thinking requests do not: the
+    chat's (2,500 under the model row's cap, effort low: 1,024) and moderation's (effort
     medium, no max_tokens of its own: half the model row's
     `max_output_tokens`, 4,096 on the test DB's local rows, or, with none
     set, half the context the prompt leaves); prompt-assist does not think.

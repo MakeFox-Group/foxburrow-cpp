@@ -1877,7 +1877,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 for (const auto& peer : wq.stages_of(live_job->id())) {
                     const auto peer_state = peer->state();
                     if ((peer_state == StageState::Pending || peer_state == StageState::Ready)
-                        && sdxl_denoise_fusion_structurally_compatible(
+                        && sdxl_denoise_fusion_could_join(
                             original_stage, peer)) {
                         future_peers.push_back(peer);
                     }

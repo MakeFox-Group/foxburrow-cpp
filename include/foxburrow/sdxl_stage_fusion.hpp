@@ -19,6 +19,11 @@ bool sdxl_denoise_fusion_structurally_compatible(
     const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right);
 bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
                                     const std::shared_ptr<Stage>& right);
+// Structurally compatible, and not already known to differ in padded prompt
+// chunk count (a peer still waiting on its text encode may yet join; one
+// whose count is known to differ never will, so it holds no cohort barrier).
+bool sdxl_denoise_fusion_could_join(const std::shared_ptr<Stage>& left,
+                                    const std::shared_ptr<Stage>& right);
 std::shared_ptr<Stage> make_sdxl_denoise_composite(
     std::vector<std::shared_ptr<Stage>> members,
     std::vector<std::uint64_t> claim_epochs);

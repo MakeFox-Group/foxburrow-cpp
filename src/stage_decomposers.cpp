@@ -1660,17 +1660,12 @@ bool sdxl_denoise_fusion_candidate(const std::shared_ptr<Stage>& stage) {
         && !generate_needs_advanced_cond(request);
 }
 
-bool sdxl_denoise_fusion_structurally_compatible(
-    const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right) {
-    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
+// Two fusion candidates' structure, from their requests as read once.
+static bool sdxl_denoise_structure_matches(const SdxlDenoiseStage& a, const SdxlDenoiseStage& b,
+                                          const GenerateParams& ar, const GenerateParams& br) {
+    if (a.fusion_hires() != b.fusion_hires()) return false;
+    if (a.fusion_width() != b.fusion_width() || a.fusion_height() != b.fusion_height())
         return false;
-    const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
-    const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
-    if (a->fusion_hires() != b->fusion_hires()) return false;
-    if (a->fusion_width() != b->fusion_width() || a->fusion_height() != b->fusion_height())
-        return false;
-    const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
-    const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
     if (!ar.prepared_sdxl || !br.prepared_sdxl
         || ar.prepared_sdxl->commitment() != br.prepared_sdxl->commitment()) return false;
     const auto as = ar.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(ar.sampler);
@@ -1688,31 +1683,62 @@ bool sdxl_denoise_fusion_structurally_compatible(
         && ar.resolved_loras.empty() && br.resolved_loras.empty();
 }
 
-bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
+// A member's padded prompt chunk count (the longer of its positive and
+// negative, as the single path pads them), once its conditioning is encoded
+// (with the "" padding prompt); none before.
+//
+// Fused members must share it. The cohort's plan is its first member's,
+// while the fused run pads every member to the longest across the cohort: a
+// member with more chunks made a cross-attention geometry the plan never
+// declared ("attention geometry was not declared before stage admission").
+// Comparing each member with the first suffices: equal counts are equal to
+// each other.
+static std::optional<int> sdxl_padded_chunks(std::uint64_t attempt, const GenerateParams& request) {
+    const auto context = SdxlBaseContextRegistry::instance().get(attempt);
+    if (!context) return std::nullopt;
+    const auto& by_text = context->encoded.by_text;
+    const auto positive = by_text.find(request.positive_prompt);
+    const auto negative = by_text.find(request.negative_prompt);
+    if (positive == by_text.end() || negative == by_text.end() || !by_text.contains(""))
+        return std::nullopt;
+    return std::max(positive->second.num_chunks, negative->second.num_chunks);
+}
+
+bool sdxl_denoise_fusion_structurally_compatible(
+    const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right) {
+    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
+        return false;
+    const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
+    const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
+    const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
+    return sdxl_denoise_structure_matches(*a, *b, params_copy_for(*aj, a.get()), params_copy_for(*bj, b.get()));
+}
+
+bool sdxl_denoise_fusion_could_join(const std::shared_ptr<Stage>& left,
                                     const std::shared_ptr<Stage>& right) {
-    if (!sdxl_denoise_fusion_structurally_compatible(left, right)) return false;
+    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
+        return false;
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
     const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
-    const auto actx = SdxlBaseContextRegistry::instance().get(aj->attempt_id());
-    const auto bctx = SdxlBaseContextRegistry::instance().get(bj->attempt_id());
-    if (!actx || !bctx) return false;
-    const auto ap = actx->encoded.by_text.find(ar.positive_prompt);
-    const auto an = actx->encoded.by_text.find(ar.negative_prompt);
-    const auto bp = bctx->encoded.by_text.find(br.positive_prompt);
-    const auto bn = bctx->encoded.by_text.find(br.negative_prompt);
-    if (ap == actx->encoded.by_text.end() || an == actx->encoded.by_text.end()
-        || bp == bctx->encoded.by_text.end() || bn == bctx->encoded.by_text.end()
-        || !actx->encoded.by_text.contains("") || !bctx->encoded.by_text.contains(""))
+    if (!sdxl_denoise_structure_matches(*a, *b, ar, br)) return false;
+    // (a count not yet known may still match; a known one that differs never will)
+    const auto ac = sdxl_padded_chunks(aj->attempt_id(), ar), bc = sdxl_padded_chunks(bj->attempt_id(), br);
+    return !ac || !bc || *ac == *bc;
+}
+
+bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
+                                    const std::shared_ptr<Stage>& right) {
+    if (!sdxl_denoise_fusion_candidate(left) || !sdxl_denoise_fusion_candidate(right))
         return false;
-    // The same padded chunk count. The cohort's plan is its first member's
-    // (that member's prompts padded to the longer of the two), while the
-    // fused run pads every member to the longest across the cohort: a member
-    // with more chunks made a cross-attention geometry the plan never
-    // declared ("attention geometry was not declared before stage admission").
-    return std::max(ap->second.num_chunks, an->second.num_chunks)
-        == std::max(bp->second.num_chunks, bn->second.num_chunks);
+    const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
+    const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
+    const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
+    const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
+    if (!sdxl_denoise_structure_matches(*a, *b, ar, br)) return false;
+    const auto ac = sdxl_padded_chunks(aj->attempt_id(), ar), bc = sdxl_padded_chunks(bj->attempt_id(), br);
+    return ac && bc && *ac == *bc;
 }
 
 std::shared_ptr<Stage> make_sdxl_denoise_composite(

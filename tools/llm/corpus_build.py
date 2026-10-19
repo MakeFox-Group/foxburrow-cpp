@@ -44,6 +44,7 @@ was when FetchConversationAsync read it, just after:
   time); the trial's successes finished before T."""
 import argparse
 import base64
+import contextlib
 import datetime
 import json
 import os
@@ -415,7 +416,7 @@ def access_level(user, T):
 strata_counts = {}
 
 
-def emit(out, mo, rec, uid, T, reply, persona, details, user, level):
+def emit(out, mo, rec, uid, T, reply, persona, details, user, level, bodies_out):
     """BuildMessagesAsync and the body for one request; its line written. 1."""
     hist, hist_tokens, strata = history(rec, T, reply)
     messages = [{"role": "system", "content": CORE},
@@ -445,17 +446,21 @@ def emit(out, mo, rec, uid, T, reply, persona, details, user, level):
                           "strata": strata, "body": body}, ensure_ascii=False) + "\n")
     if bodies_out:
         bodies_out.write(json.dumps(body, ensure_ascii=False) + "\n")
-    key =("images" if strata["images"] else "text") + ("+tools" if strata["tool_calls"] else "") + \
+    key = ("images" if strata["images"] else "text") + ("+tools" if strata["tool_calls"] else "") + \
           ("+condense" if strata["would_condense"] else "")
     strata_counts[key] = strata_counts.get(key, 0) + 1
     return 1
 
 
+def private(path):
+    """A file written fresh, mode 0600."""
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+
+
+if args.bodies and os.path.realpath(args.bodies) == os.path.realpath(args.out):
+    sys.exit("--bodies and --out name the same file")
 n_out = 0
-bodies_out = (os.fdopen(os.open(args.bodies, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
-              if args.bodies else None)
-fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as out:
+with private(args.out) as out, (private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodies_out:
     moments = [json.loads(line) for line in open(raw / "moments.jsonl", encoding="utf-8")]
     records = {}
     for mo in moments:
@@ -485,7 +490,5 @@ with os.fdopen(fd, "w", encoding="utf-8") as out:
         replies = sorted((r for r in rec["conversations"] if r["role"] == "assistant" and r.get("gen_id") in gen_ids),
                          key=lambda r: r["id"]) or [None]
         for reply in replies:
-            n_out += emit(out, mo, rec, uid, T, reply, persona, details, user, level)
-if bodies_out:
-    bodies_out.close()
+            n_out += emit(out, mo, rec, uid, T, reply, persona, details, user, level, bodies_out)
 print(f"{n_out} requests of {len(moments)} moments; strata {dict(sorted(strata_counts.items()))}")

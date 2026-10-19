@@ -67,9 +67,12 @@ def safe(name):
 # may have (the second after the request's start; each reply row's time, which can be earlier), so that
 # what the build keeps is among them (its history start only narrows further).
 wanted = {}
+records = {}   # (a user's record read once: users have many moments)
 for line in open(raw / "moments.jsonl", encoding="utf-8"):
     mo = json.loads(line)
-    rec = json.loads((raw / "users" / f"{mo['user_id']}.json").read_text(encoding="utf-8"))
+    if mo["user_id"] not in records:
+        records[mo["user_id"]] = json.loads((raw / "users" / f"{mo['user_id']}.json").read_text(encoding="utf-8"))
+    rec = records[mo["user_id"]]
     T = when(mo["created_at"])
     gen_ids = {g for g in (mo.get("gen_ids") or [mo.get("gen_id")]) if g}
     cuts = {T + SECOND} | {min(T + SECOND, when(r["created_at"])) for r in rec["conversations"]

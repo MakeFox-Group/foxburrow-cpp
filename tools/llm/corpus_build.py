@@ -168,10 +168,18 @@ def newtonsoft(o):
             .replace("\u2029", "\\u2029").replace("\u0085", "\\u0085"))
 
 
+def json_parses(text):
+    try:
+        json.loads(text)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 def json_array(text):
     try:
         return isinstance(json.loads(text), list)
-    except ValueError:
+    except (ValueError, TypeError):
         return False
 
 
@@ -309,15 +317,21 @@ def history(rec, T, reply):
     for r in live[:2000]:
         role = r["role"] if r["role"] in ("user", "assistant") else "system"   # (the bot: an unknown role, System)
         m = {"role": role, "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
-        # (stored JSON the bot reads otherwise than this builder: "" or not an array, on which its
-        # JArray.Parse / JToken.Parse throws, failing the request; or "null", a JSON null it counts as tool
-        # calls. None in the 2026-10-19 dump: marked, should a later one have them.)
-        marks["odd_stored_json"] += sum(1 for v in (r.get("reasoning_details"), r.get("tool_calls"))
-                                        if v is not None and not json_array(v))
-        if r.get("reasoning_details") and r.get("model_name") and r["model_name"].lower() == args.model.lower():
-            m["reasoning_details"] = json.loads(r["reasoning_details"])
-        if r.get("tool_calls"):
-            m["tool_calls"] = repaired_tool_calls(r["tool_calls"], marks)
+        # (stored JSON the bot reads otherwise than this builder: the model's reasoning_details that are not
+        # an array, on which its JArray.Parse throws, failing the request; tool_calls that are not JSON, on
+        # which its JToken.Parse throws, or "null", a JSON null it counts as tool calls. Such a value is
+        # marked, and not attached. None in the 2026-10-19 dump.)
+        rd, tc = r.get("reasoning_details"), r.get("tool_calls")
+        if rd is not None and r.get("model_name") and r["model_name"].lower() == args.model.lower():
+            if json_array(rd):
+                m["reasoning_details"] = json.loads(rd)
+            else:
+                marks["odd_stored_json"] += 1
+        if tc is not None:
+            if json_parses(tc) and json.loads(tc) is not None:
+                m["tool_calls"] = repaired_tool_calls(tc, marks)
+            else:
+                marks["odd_stored_json"] += 1
         msgs.append(m)
     calls = [c for c in rec["function_calls"] if when(c["created_at"]) < time_cut
              and not (start and when(c["created_at"]) < start)]
@@ -344,9 +358,10 @@ def history(rec, T, reply):
             images.append({"role": "user", "content": "", "image": path.read_bytes(), "date": when(i["date_added"])})
     # results.OrderBy(m => m.Date): stable, over conversation rows, then tool results, then images
     allm = sorted(msgs + tool_msgs + images, key=lambda m: m["date"])
-    # (the bot's tc["id"]?.ToString(): an id that is not a string, as text)
-    covered = {str(tc["id"]) for m in allm if m["role"] == "assistant" for tc in (m.get("tool_calls") or [])
-               if isinstance(tc, dict) and tc.get("id") is not None}
+    # (the bot's tc["id"]?.ToString(): an id that is not a string, as text, and a JSON null as ""; no "id",
+    # none. A float or object id is written otherwise there, but only a string matches a tool row's id.)
+    covered = {"" if tc["id"] is None else str(tc["id"]) for m in allm if m["role"] == "assistant"
+               for tc in (m.get("tool_calls") or []) if isinstance(tc, dict) and "id" in tc}
     fixed = []
     for m in allm:
         if m["role"] == "tool" and m["tool_call_id"] not in covered:

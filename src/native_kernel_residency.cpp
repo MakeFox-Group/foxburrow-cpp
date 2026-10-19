@@ -37,6 +37,15 @@ struct RegisteredKernel {
     const char* name;
 };
 
+// (foxburrow::native_preload_probing)
+thread_local bool preload_probing = false;
+struct PreloadProbe {
+    PreloadProbe() noexcept { preload_probing = true; }
+    ~PreloadProbe() { preload_probing = false; }
+    PreloadProbe(const PreloadProbe&) = delete;
+    PreloadProbe& operator=(const PreloadProbe&) = delete;
+};
+
 constexpr std::size_t kAllocationRecords = 8192;
 constexpr std::size_t kAllocationFrames = 32;
 struct NativeAllocationRecord {
@@ -572,7 +581,11 @@ void preload_driver_modules(int device) {
         // remain alive. The registry lock is never held across driver calls.
         for (const auto library : libraries) {
             CUmodule module = nullptr;
-            const auto result = cuLibraryGetModule(&module, library);
+            CUresult result;
+            {
+                PreloadProbe probe;
+                result = cuLibraryGetModule(&module, library);
+            }
             if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) { ++unavailable; continue; }
             checked(result, "library module loading");
             load_module(module);
@@ -811,6 +824,7 @@ void preload_registered_cuda_kernels(int device) {
     auto& state = registry();
     std::unordered_set<const void*> visited;
     std::size_t loaded = 0, unsupported = 0;
+    std::vector<std::string> unsupported_names;   // (the first few, for the summary)
     const auto started = std::chrono::steady_clock::now();
     auto reported = started;
     spdlog::info("[native-code] cuda:{} loading registered CUDA functions before budget seal", device);
@@ -827,13 +841,18 @@ void preload_registered_cuda_kernels(int device) {
         if (pending.empty()) break;
         for (const auto& kernel : pending) {
             cudaFuncAttributes attributes{};
-            const auto result = cudaFuncGetAttributes(&attributes, kernel.host);
+            cudaError_t result;
+            {
+                PreloadProbe probe;
+                result = cudaFuncGetAttributes(&attributes, kernel.host);
+            }
             if (result == cudaSuccess) {
                 ++loaded;
             } else if (result == cudaErrorInvalidDeviceFunction || result == cudaErrorNoKernelImageForDevice) {
                 // A linked library can register kernels for other supported
                 // architectures. Such kernels cannot execute on this card.
                 ++unsupported;
+                if (unsupported_names.size() < 4 && kernel.name) unsupported_names.emplace_back(kernel.name);
                 (void)cudaGetLastError();
             } else {
                 throw std::runtime_error("native CUDA preload failed on cuda:" + std::to_string(device) +
@@ -857,6 +876,24 @@ void preload_registered_cuda_kernels(int device) {
     spdlog::info("[native-code] cuda:{} resident-functions={} unavailable-on-card={} elapsed={:.3f}s; "
                  "physical code storage included in following boot measurement",
                  device, loaded, unsupported, elapsed);
+    if (unsupported) {
+        std::string names;
+        for (const auto& name : unsupported_names) names += (names.empty() ? "" : ", ") + name;
+        spdlog::info("[native-code] cuda:{} {} registered function(s) carry no code for this card's architecture "
+                     "(built for others only; never launched here), e.g. {}", device, unsupported, names);
+    }
+}
+
+bool native_preload_probing() noexcept { return preload_probing; }
+
+bool driver_log_is_missing_image(std::string_view text) noexcept {
+    for (const std::string_view mark : {"NO_BINARY_FOR_GPU", "No device code available for GPU",
+                                        "No available relocatable PTX", "Error handling fatbinary",
+                                        "cannot be found in library due to compilation error",
+                                        "Failed to find device code due to compilation error",
+                                        "CU_JIT_ERROR_LOG_BUFFER"})
+        if (text.find(mark) != std::string_view::npos) return true;
+    return false;
 }
 
 } // namespace foxburrow

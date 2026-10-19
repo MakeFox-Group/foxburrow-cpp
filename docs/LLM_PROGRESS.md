@@ -1777,8 +1777,10 @@ in 19.75 s), beside the decodes; the cold reads overall ran at p50
 driver aimed at 60,795 tokens, refused for context (503: the daemon
 refuses a prompt whose tokens and max_tokens pass the 65,536 context): so
 built past 63,036 with the reply's 2,500 (its built length is not
-recorded; the answered turns overshoot by up to 2,185 tokens, the 8x run's
-own 60K read, 62,981 built for 60,796, and the prewarms by up to 3,916).
+recorded; in the 8x runs the answered turns overshoot by up to 2,185
+tokens, the run's own 60K read, 62,981 built for 60,796, and the prewarms
+by up to 1,220; elsewhere up to 3,271 for a turn, the 32K 1x, and 3,916 for
+a prewarm, the 64K 1x).
 
 **32K cap, thinking off** (the side by side's foxburrow half): 1x, all 68
 answered, at most 3 at once, replies p50 177 tok/s (p90 202), cached first
@@ -1802,8 +1804,9 @@ vLLM dies; post2 ran it:
 (vLLM's sampler reports no cached split; its 400, a request aimed at 27,808
 tokens, is not explained in its log: likely its 32,768 limit with the
 reply's 2,500.) foxburrow replies 1.66x faster alone and 1.64x at 4x, its
-first tokens at 4x are a twentieth of vLLM's at p50 (it never queued: vLLM
-holds 8 sequences), and it finished prod's 15 minutes at 4x in 255 s
+first tokens at 4x are about a thirty-fourth of vLLM's at p50 (0.35 s
+cached against 12.0; foxburrow never queued, while vLLM holds 8 sequences
+and the rest wait), and it finished prod's 15 minutes at 4x in 255 s
 against 396.
 
 **Greedy agreement with vLLM** (`quality_gate.py`, the first 40 bodies of
@@ -1820,14 +1823,18 @@ memory): to the card, the 3090 Ti 11.5 and the 5070 12.5 alone, 11.4 and
 12.3 together (the switch carried 21.7-23.8); back to the host 13.1 and
 10.5 alone, 10.6 and 10.6 together (20.2-21.1). The 640 KiB single-page
 figures are launch-limited in Python (no bus figure). The daemon's RAM-tier
-restores ran at 2.5-6 GB/s (post3's 4x and 8x: 26 restores, 4.6 GiB, 1.36
-s in all; the larger ones 2.5-3.7, the later 5-6), below what the bus
-carries. The LLM card's ring (2 buffers of 128 MiB) is not the limit: it
-waited 45 ms in all for a buffer. The CPU's copy out of the pageable
-segments into the ring is: 1,270 ms of it, with 376,318 minor page faults
-(the segments' pages faulted back in as they are read). A restore runs on
-the engine thread before the chunk, so each (5-133 ms) holds the step
-after it; a 32K conversation's against 6 s read cold (Open items).
+restores ran well below what the bus carries, and unevenly: post3's 4x and
+8x, 26 restores, 4.5 GiB, 1.36 s in all, at 1.2-4.0 GB/s each at 4x and
+2.1-6.3 at 8x; the same seed again (x4b) did 4x's same restores at
+3.7-7.0. The LLM card's ring (2 buffers of 128 MiB) is not the limit:
+through post3's drives, the x4b run and two short tests (the daemon's
+`staging_ring` status after them, `post3/staging_after_x4b.jsonl`) it
+waited 64 ms in all for a buffer. The CPU's copy out of the pageable
+segments into the ring took 1,621 ms of the restores' time, with 400,331
+minor page faults (the segments' pages faulted back in as they are read;
+the slow run took nearly all of them). A restore runs on the engine thread
+before the chunk, so each (0.8-262 ms) holds the step after it; a 32K
+conversation's against 6 s read cold (Open items).
 
 **Bug 1: the same prompt sent again was read whole when its length was a
 multiple of 64** (ab008fe8; audit fixes 67d4fb47, e1b08d2c, fbae7978,
@@ -1882,8 +1889,9 @@ some replies begin with a call, which is streamed once whole, so the
 client's first output waits for the call's arguments. A rerun with the
 driver telling them apart, the same seed: 10 of the 58 cached replies
 began with a call, client first output p50 2.60 s, at most 3.51; the
-daemon's cached first token p50 0.35, p90 0.98, p99 1.77. Unloaded and 8
-streams at once, no reply's first output came over 0.21 s after the
+daemon's cached first token p50 0.35, p90 0.98, p99 1.77. In two short
+tests of 32 recorded bodies each, 8 streams at once (ad hoc, their output
+not kept), no reply's first output came over 0.21 s after the
 daemon made it. The bot acts on a call once whole, so streaming its
 arguments as they come would show it nothing sooner.)
 
@@ -1981,10 +1989,11 @@ So at prod's peak of 4-5 at once, each conversation decodes at about
 
 ## Open items
 
-- The RAM tier's restores run at 2.5-6 GB/s against the bus's 11.5, the
-  CPU's copy out of the pageable segments the limit (minor faults), not
-  the ring (Block 12 part 2), and on the engine thread (each holds the
-  next step for its 5-133 ms). Remedies, none built: copy a restore's
+- The RAM tier's restores run at 1.2-7.0 GB/s against the bus's 11.5,
+  unevenly between runs of the same load, the time in the CPU's copy out
+  of the pageable segments (minor faults, most in the slow run), not the
+  ring (Block 12 part 2), and on the engine thread (each holds the next
+  step for its 0.8-262 ms). Remedies, none built: copy a restore's
   pages with the ring's copy workers (it copies one 640 KiB page at a time
   on the calling thread), and off the engine thread ahead of the chunk
   that needs them; §5.4's pinned tier stays the owner's to reconsider.

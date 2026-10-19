@@ -10,21 +10,26 @@ corpus_build.py rebuilds the bot's requests from them offline.
 The defaults file is a MariaDB client file naming the prod database. Read:
 - llm_stats over the window (idx_created_at), a day a statement. Each row is
   a completion; its created_at is the request's start (FoxLLMResponse.
-  SaveStatsAsync: RequestStartTime). Retries of one request (a rejected
-  reply, the next model of the chain) share that start: one moment per
-  (user, start), the first by gen_id. --moments of them are drawn uniformly
-  (in proportion to traffic).
+  SaveStatsAsync: RequestStartTime), stored to the second. Retries of one
+  request (a rejected reply, the next model of the chain) share that start,
+  and so may two requests of a round a second apart: one moment per (user,
+  start), with every completion's gen_id (corpus_build.py tells the
+  requests apart by their reply rows). --moments of them are drawn
+  uniformly (in proportion to traffic).
 - For each drawn user: llm_user_settings, users, telegram_users (primary
   keys); llm_conversations' live rows (deleted = 0, as the bot reads them:
   when a deleted row was deleted is not stored) and llm_function_calls, by
   (user_id, created_at): the span of the user's moments, an hour past it
   (the last moment's reply, which the rebuild's cutoff needs), and the
   2,000 before it (the bot's LIMIT); images by (user_id, date_added) with
-  images_tg_info (primary key): the span's, and the 50 newest usable before
-  it; llm_rounds' successes, by (user_id, outcome, started_at), for a user
-  not premium at every moment (the free trial's counts).
+  images_tg_info (primary key): the span's (and the hour past), and the 50
+  newest usable before it; llm_rounds' successes, by (user_id, outcome,
+  started_at), for a user not premium at every moment (the free trial's
+  counts). The span reads name the index (FORCE INDEX, the one SHOW INDEX
+  found).
 - llm_personalities, whole (a handful of rows).
-A span whose statement runs past the limit is read again in halves. Queries
+A span whose statement runs past the limit is read again in halves, at most
+three times halved; past that the read stops (--resume takes it up). Queries
 are paced (--pace seconds a user). --resume goes on from an interrupted read
 (its moments.jsonl, the user files already written; no meta.json yet)
 without reading llm_stats again. Image files are not read here
@@ -88,19 +93,23 @@ NEEDED = {
     "llm_rounds": [("user_id", "outcome", "started_at")],
     "llm_personalities": [("name",)],
 }
+INDEX = {}   # (table, leading columns) -> the index's name
 for table, wanted in NEEDED.items():
     with db.cursor() as c:
         c.execute(f"SHOW INDEX FROM `{table}`")
         indexes = {}
         for r in c.fetchall():
             indexes.setdefault(r["Key_name"], []).append((r["Seq_in_index"], r["Column_name"]))
-    have = [tuple(col for _, col in sorted(cols)) for cols in indexes.values()]
+    have = {name: tuple(col for _, col in sorted(cols)) for name, cols in indexes.items()}
     for w in wanted:
-        if not any(h[:len(w)] == w for h in have):
+        names = [name for name, cols in have.items() if cols[:len(w)] == w]
+        if not names:
             sys.exit(f"{table}: no index leading with {w} (have {have}): not reading it")
+        INDEX[(table, w)] = names[0]
 print("indexes as expected", flush=True)
 
 TIMEOUT = 1969   # ER_STATEMENT_TIMEOUT
+TICK = datetime.timedelta(microseconds=100)   # the columns' datetime(4) step
 
 
 def rows(sql, params=()):
@@ -109,17 +118,23 @@ def rows(sql, params=()):
         return list(c.fetchall())
 
 
-def span_rows(sql, uid, lo, hi):
-    """sql's rows for created/added times in [lo, hi] ("... >= %s AND ... <= %s" last in sql), the span
-    halved and read again if a statement runs past the limit."""
+def span_rows(sql, uid, lo, hi, depth=0):
+    """sql's rows for created/added times in [lo, hi) (sql ends "... >= %s AND ... < %s"), the span halved
+    (at a step of the column's) and read again if a statement runs past the limit, three times at most;
+    each row once (by id)."""
     try:
         return rows(sql, (uid, lo, hi))
     except pymysql.err.OperationalError as e:
-        if e.args[0] != TIMEOUT or hi - lo < datetime.timedelta(minutes=1):
+        if e.args[0] != TIMEOUT or depth >= 3:
             raise
-        mid = lo + (hi - lo) / 2
+        mid = lo + ((hi - lo) / 2) // TICK * TICK
         print(f"  a span of user {uid} took past {STATEMENT_SECONDS} s: read in halves", flush=True)
-        return span_rows(sql, uid, lo, mid) + span_rows(sql, uid, mid + datetime.timedelta(microseconds=1), hi)
+        seen, joined = set(), []
+        for r in span_rows(sql, uid, lo, mid, depth + 1) + span_rows(sql, uid, mid, hi, depth + 1):
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                joined.append(r)
+        return joined
 
 
 def plain(v):
@@ -164,22 +179,23 @@ else:
                       " WHERE created_at >= %s AND created_at < %s", (day, nxt))
         day = nxt
     completions = len(found)
-    first = {}
+    grouped = {}
     for m in sorted(found, key=lambda m: (m["user_id"], m["created_at"], m["gen_id"] or "")):
-        first.setdefault((m["user_id"], m["created_at"]), m)
-    moments = list(first.values())
-    print(f"{completions} completions from {start} to {end} UTC, {len(moments)} requests ({time.time() - t0:.0f} s)",
+        g = grouped.setdefault((m["user_id"], m["created_at"]), dict(m, gen_ids=[]))
+        g["gen_ids"].append(m["gen_id"])
+    moments = list(grouped.values())
+    print(f"{completions} completions from {start} to {end} UTC, {len(moments)} request starts ({time.time() - t0:.0f} s)",
           flush=True)
     rng = random.Random(args.seed)
     drawn = sorted(rng.sample(moments, min(args.moments, len(moments))),
-                   key=lambda m: (m["created_at"], m["gen_id"] or ""))
-    dump(out / "window.json", {"window_utc": [start, end], "completions": completions, "requests": len(moments)})
+                   key=lambda m: (m["created_at"], m["user_id"]))
     tmp = out / "moments.jsonl.part"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         for m in drawn:
             f.write(json.dumps(m, default=plain) + "\n")
     os.replace(tmp, out / "moments.jsonl")
+    dump(out / "window.json", {"window_utc": [start, end], "completions": completions, "request_starts": len(moments)})
 by_user = {}
 for m in drawn:
     by_user.setdefault(m["user_id"], []).append(m["created_at"])
@@ -206,11 +222,14 @@ telegram = by_ids("SELECT id, username, firstname, lastname FROM telegram_users 
                   {u["telegram_id"] for u in users.values() if u.get("telegram_id")}, "id")
 
 CONV = ("SELECT id, role, content, token_count, created_at, tool_calls, reasoning_details, model_name, gen_id"
-        " FROM llm_conversations WHERE user_id = %s AND deleted = 0")
-CALLS = "SELECT id, call_id, function_name, parameters, return_results, created_at FROM llm_function_calls WHERE user_id = %s"
+        f" FROM llm_conversations FORCE INDEX (`{INDEX[('llm_conversations', ('user_id', 'created_at'))]}`)"
+        " WHERE user_id = %s AND deleted = 0")
+CALLS = ("SELECT id, call_id, function_name, parameters, return_results, created_at"
+         f" FROM llm_function_calls FORCE INDEX (`{INDEX[('llm_function_calls', ('user_id', 'created_at'))]}`)"
+         " WHERE user_id = %s")
 IMAGES = ("SELECT i.id, i.type, i.media_type, i.image_file, i.width, i.height, i.sha1hash, i.date_added, i.hidden,"
-          " i.flagged, ti.telegram_chatid FROM images i LEFT JOIN images_tg_info ti ON ti.id = i.id"
-          " WHERE i.user_id = %s AND i.type IN ('INPUT', 'OUTPUT')")
+          f" i.flagged, ti.telegram_chatid FROM images i FORCE INDEX (`{INDEX[('images', ('user_id', 'date_added'))]}`)"
+          " LEFT JOIN images_tg_info ti ON ti.id = i.id WHERE i.user_id = %s AND i.type IN ('INPUT', 'OUTPUT')")
 MARGIN = datetime.timedelta(hours=1)
 t0 = time.time()
 done = 0
@@ -230,11 +249,11 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
         "settings": settings.get(uid),
         "user": user or None,
         "telegram": telegram.get(user.get("telegram_id")) if user else None,
-        "conversations": span_rows(CONV + " AND created_at >= %s AND created_at <= %s", uid, lo, hi + MARGIN)
+        "conversations": span_rows(CONV + " AND created_at >= %s AND created_at < %s", uid, lo, hi + MARGIN)
                          + rows(CONV + " AND created_at < %s ORDER BY created_at DESC LIMIT 2000", (uid, lo)),
-        "function_calls": span_rows(CALLS + " AND created_at >= %s AND created_at <= %s", uid, lo, hi + MARGIN)
+        "function_calls": span_rows(CALLS + " AND created_at >= %s AND created_at < %s", uid, lo, hi + MARGIN)
                           + rows(CALLS + " AND created_at < %s ORDER BY created_at DESC LIMIT 2000", (uid, lo)),
-        "images": span_rows(IMAGES + " AND i.date_added >= %s AND i.date_added <= %s", uid, lo, hi)
+        "images": span_rows(IMAGES + " AND i.date_added >= %s AND i.date_added < %s", uid, lo, hi + MARGIN)
                   + rows(IMAGES + " AND i.hidden = 0 AND i.flagged = 0 AND ti.telegram_chatid IS NULL"
                                   " AND i.date_added < %s ORDER BY i.date_added DESC LIMIT 50", (uid, lo)),
         # (the trial's successes; premium users, unlimited, need none)
@@ -246,7 +265,8 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
     if done % 100 == 0:
         print(f"  {n + 1} of {len(by_user)} users ({time.time() - t0:.0f} s)", flush=True)
     time.sleep(args.pace)
-meta = json.loads((out / "window.json").read_text(encoding="utf-8"))
+window = out / "window.json"   # (absent if a read stopped between it and moments.jsonl)
+meta = json.loads(window.read_text(encoding="utf-8")) if window.exists() else {"window_utc": None}
 meta.update({"days": args.days, "moments": len(drawn), "users": len(by_user), "seed": args.seed,
              "read_utc": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)})
 dump(out / "meta.json", meta)   # (last: the read is whole)

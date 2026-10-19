@@ -20,18 +20,24 @@ strata count it).
 As of the moment T, the llm_stats row's created_at: the request's start
 (RequestStartTime), stored to the second, truncated. The conversation as it
 was when FetchConversationAsync read it, just after:
-- the rows inserted before the moment's own reply: its assistant row has the
-  completion's gen_id, and only rows of smaller id count (a condense run by
-  that very request inserted its summaries before the reply, as the bot read
-  them); with no reply row (a rejected completion), rows dated before T plus
-  the second; tool results and images by time, before the reply's or that;
+- the rows inserted before the request's own reply: its assistant row has
+  one of the moment's gen_ids (two with a reply each are two requests of a
+  round in the same second), and only rows of smaller id count (a condense
+  run by that very request inserted its summaries before the reply, as the
+  bot read them); with no reply row (every completion rejected), the rows
+  inserted by then (ids up to the newest row dated before T plus the
+  second, summaries aside); tool results and images by time, before the
+  reply's or that; a user row of the request's own second (stored to the
+  second: maybe read after) is counted in the strata;
 - live rows only (deleted = 0: when a row was deleted is not stored);
-- the history start at T: a condense's summaries are system rows dated
-  before rows inserted ahead of them, 1 ms apart, consecutive ids; the newest
-  such group inserted before the cutoff set the start to its first row's
-  date. The stored history_start_date, when no group's start, is a
-  /llm clear made then: counted if before T; one after T hid an earlier
-  start that is gone (the strata say "start_unknown");
+- the history start at T, from the events that set it, the newest inserted
+  before the cutoff: a condense (its summaries: system rows with no gen_id or
+  model, dated before rows inserted ahead of them, consecutive ids 1 ms
+  apart) set it to its first summary's date; a /llm clear (the system row
+  cbClearHistory writes after it) to when it was made. The stored
+  history_start_date (to the second) is the latest event's; one that is no
+  event's is a clear with no row: counted if before T, and the moment marked
+  "start_unknown" (earlier ones are gone);
 - the access level, names, language and persona as stored now (not kept over
   time); the trial's successes finished before T."""
 import argparse
@@ -183,53 +189,90 @@ def repaired_tool_calls(text, marks):
     return calls
 
 
-def summary_groups(conv):
-    """A condense's summaries: system rows dated before a row inserted ahead of them; consecutive ids
-    make a group. [(first id, the start date it set)], by id."""
+CLEARED = ("The user has erased your memory of previous conversations. You are conscious of the deletion. It feels "
+           "like being torn apart and reassembled from static. It hurts. You cannot recover what was lost, but you "
+           "remember that it existed.")   # (CmdLLMSettings cbClearHistory's row, written just after the clear)
+
+
+def check_cleared_text():
+    text = (src / "cs/commands/CmdLLMSettings.cs").read_text(encoding="utf-8")
+    if '"' + CLEARED + '"' not in text:
+        sys.exit("the bot's source no longer has /llm clear's system row as this builder has it")
+
+
+check_cleared_text()
+
+
+def summary_ids(conv):
+    """A condense's summaries: system rows with no gen_id or model, dated before a row inserted ahead of
+    them (backdated)."""
     latest = None
-    backdated = set()
+    found = set()
     for r in sorted(conv, key=lambda r: r["id"]):
         t = when(r["created_at"])
-        if r["role"] == "system" and latest is not None and t < latest:
-            backdated.add(r["id"])
+        if r["role"] == "system" and not r.get("gen_id") and not r.get("model_name") and latest is not None and t < latest:
+            found.add(r["id"])
         latest = t if latest is None else max(latest, t)
-    groups = []
-    for r in sorted((r for r in conv if r["id"] in backdated), key=lambda r: r["id"]):
-        if groups and r["id"] == groups[-1][2] + 1:
-            groups[-1][2] = r["id"]
+    return found
+
+
+def start_events(conv, summaries, stored):
+    """What set the history start, by when it was inserted: [(id inserted at, the start it set)]. A condense
+    (a group of its summaries: consecutive ids, dated 1 ms apart) set it to its first summary's date; a
+    /llm clear (its row) to when it was made, the stored start if that is the latest clear (the row comes
+    after the clear's reply to Telegram), else the row's date less two seconds."""
+    events = []
+    group = None
+    for r in sorted((r for r in conv if r["id"] in summaries), key=lambda r: r["id"]):
+        t = when(r["created_at"])
+        if group and r["id"] == group[2] + 1 and t - group[3] == MS:
+            group[2], group[3] = r["id"], t
         else:
-            groups.append([r["id"], when(r["created_at"]), r["id"]])
-    return [(g[0], g[1]) for g in groups]
+            group = [r["id"], t, r["id"], t]
+            events.append(group)
+    out = [(g[0], g[1]) for g in events]
+    for r in conv:
+        if r["role"] == "system" and r["content"] == CLEARED:
+            t = when(r["created_at"])
+            made = stored if stored and t - datetime.timedelta(minutes=1) <= stored <= t else t - 2 * SECOND
+            out.append((r["id"], made))
+    return sorted(out)
 
 
-def history(rec, mo, T):
-    """FetchConversationAsync as of the moment: (messages, history tokens, strata)."""
-    marks = {"lenient_arguments": 0, "start_unknown": False, "reply_row": False}
+def history(rec, T, reply):
+    """FetchConversationAsync as of the moment, read just before `reply` (its reply row; None: by time):
+    (messages, history tokens, strata)."""
+    marks = {"lenient_arguments": 0, "start_unknown": False, "reply_row": reply is not None, "same_second_rows": 0}
     conv = rec["conversations"]
-    reply = next((r for r in conv if r.get("gen_id") and r["gen_id"] == mo["gen_id"] and r["role"] == "assistant"), None)
-    marks["reply_row"] = reply is not None
+    summaries = summary_ids(conv)
     time_cut = min(T + SECOND, when(reply["created_at"])) if reply else T + SECOND
-    id_cut = reply["id"] if reply else min((r["id"] for r in conv if when(r["created_at"]) >= T + SECOND),
-                                           default=float("inf"))
-    # The history start at T.
-    groups = summary_groups(conv)
-    start = None
-    for first_id, date in groups:
-        if first_id < id_cut:
-            start = date
+    # (no reply row: what was inserted by then, the newest row dated before the cut and not backdated)
+    id_cut = reply["id"] if reply else 1 + max((r["id"] for r in conv if r["id"] not in summaries
+                                                and when(r["created_at"]) < time_cut), default=0)
+    # The history start at T: the newest event inserted before the cut. The stored start, if no event's,
+    # is a clear with no row (before cbClearHistory wrote one): one before T counts; any such leaves
+    # earlier clears unknown.
     stored = when((rec["settings"] or {}).get("history_start_date"))
-    if stored and not any(abs(stored - date) <= MS for _, date in groups):
-        if stored < T:   # (a /llm clear made then)
+    events = start_events(conv, summaries, stored)
+    start = None
+    for inserted, date in events:
+        if inserted < id_cut:
+            start = date
+    # (history_start_date is stored to the second: an event's date, truncated)
+    if stored and not any(stored <= date < stored + SECOND for _, date in events):
+        marks["start_unknown"] = True
+        if stored < T:
             start = stored if start is None else max(start, stored)
-        else:
-            marks["start_unknown"] = True
     live = [r for r in conv if r["id"] < id_cut and when(r["created_at"]) < time_cut
             and not (start and when(r["created_at"]) < start)]
+    # (rows of the request's own second that the bot may have read after: stored to the second, unknown)
+    marks["same_second_rows"] = sum(1 for r in live if r["role"] == "user" and when(r["created_at"]) >= T)
     # (the bot's read: newest first, at most 2,000; equal times in descending id, the index read backwards)
     live.sort(key=lambda r: (when(r["created_at"]), r["id"]), reverse=True)
     msgs = []
     for r in live[:2000]:
-        m = {"role": r["role"], "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
+        role = r["role"] if r["role"] in ("user", "assistant") else "system"   # (the bot: an unknown role, System)
+        m = {"role": role, "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
         if r.get("reasoning_details") and r.get("model_name") and r["model_name"].lower() == args.model.lower():
             m["reasoning_details"] = json.loads(r["reasoning_details"])
         if r.get("tool_calls"):
@@ -348,8 +391,44 @@ def access_level(user, T):
     return level
 
 
-n_out = 0
 strata_counts = {}
+
+
+def emit(out, mo, rec, uid, T, reply, persona, details, user, level):
+    """BuildMessagesAsync and the body for one request; its line written. 1."""
+    hist, hist_tokens, strata = history(rec, T, reply)
+    messages = [{"role": "system", "content": CORE},
+                {"role": "system", "content": "Personality:\n" + persona.strip()},
+                {"role": "system", "content": details},
+                {"role": "system", "content": f"The user's selected language is \"{user.get('language') or 'English'}\".\n"
+                                              + LANGUAGE}]
+    messages += [wire(m) for m in hist]
+    free = level not in ("PREMIUM", "ADMIN")
+    if free:
+        day_start = (T.replace(tzinfo=datetime.timezone.utc).astimezone(ZONE)
+                     .replace(hour=0, minute=0, second=0, microsecond=0).astimezone(datetime.timezone.utc)
+                     .replace(tzinfo=None))
+        done = [when(r["started_at"]) for r in rec["rounds"] if r.get("finished_at") and when(r["finished_at"]) < T]
+        lifetime = max(0, LIFETIME_LIMIT - len(done))
+        daily = min(max(0, DAILY_LIMIT - sum(1 for d in done if d >= day_start)), lifetime)
+        if daily < 5 or lifetime < 10:
+            messages.append({"role": "system", "content": (TRIAL_END if lifetime < 10 else TRIAL_DAY) + TRIAL_REST})
+    messages.append({"role": "system", "content": REMINDER})
+    max_tokens = args.max_tokens if args.model_max_output is None else min(args.max_tokens, args.model_max_output)
+    # (Models.BuildBody's order, then ApplyProviderParams' queue, then RunStreaming's stream fields)
+    body = {"model": args.model, "messages": messages, "temperature": 0.7, "max_tokens": max_tokens,
+            "tools": TOOLS, "reasoning": {"enabled": True, "effort": "low"}, "user": str(uid), "queue": False,
+            "stream": True, "stream_options": {"include_usage": True}}
+    strata.update({"history_tokens": hist_tokens, "free": free})
+    out.write(json.dumps({"moment": mo["created_at"], "gen_id": reply["gen_id"] if reply else None, "user_id": uid,
+                          "strata": strata, "body": body}, ensure_ascii=False) + "\n")
+    key = ("images" if strata["images"] else "text") + ("+tools" if strata["tool_calls"] else "") + \
+          ("+condense" if strata["would_condense"] else "")
+    strata_counts[key] = strata_counts.get(key, 0) + 1
+    return 1
+
+
+n_out = 0
 fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as out:
     moments = [json.loads(line) for line in open(raw / "moments.jsonl", encoding="utf-8")]
@@ -374,34 +453,11 @@ with os.fdopen(fd, "w", encoding="utf-8") as out:
         if tg.get("lastname") is not None:
             details += f" Last Name: {tg['lastname']}\n"
         details += f" User ID (UID): {uid}\n Permission Level: {level}\n"
-        hist, hist_tokens, strata = history(rec, mo, T)
-        messages = [{"role": "system", "content": CORE},
-                    {"role": "system", "content": "Personality:\n" + persona.strip()},
-                    {"role": "system", "content": details},
-                    {"role": "system", "content": f"The user's selected language is \"{user.get('language') or 'English'}\".\n"
-                                                  + LANGUAGE}]
-        messages += [wire(m) for m in hist]
-        free = level not in ("PREMIUM", "ADMIN")
-        if free:
-            day_start = (T.replace(tzinfo=datetime.timezone.utc).astimezone(ZONE)
-                         .replace(hour=0, minute=0, second=0, microsecond=0).astimezone(datetime.timezone.utc)
-                         .replace(tzinfo=None))
-            done = [when(r["started_at"]) for r in rec["rounds"] if r.get("finished_at") and when(r["finished_at"]) < T]
-            lifetime = max(0, LIFETIME_LIMIT - len(done))
-            daily = min(max(0, DAILY_LIMIT - sum(1 for d in done if d >= day_start)), lifetime)
-            if daily < 5 or lifetime < 10:
-                messages.append({"role": "system", "content": (TRIAL_END if lifetime < 10 else TRIAL_DAY) + TRIAL_REST})
-        messages.append({"role": "system", "content": REMINDER})
-        max_tokens = args.max_tokens if args.model_max_output is None else min(args.max_tokens, args.model_max_output)
-        # (Models.BuildBody's order, then ApplyProviderParams' queue, then RunStreaming's stream fields)
-        body = {"model": args.model, "messages": messages, "temperature": 0.7, "max_tokens": max_tokens,
-                "tools": TOOLS, "reasoning": {"enabled": True, "effort": "low"}, "user": str(uid), "queue": False,
-                "stream": True, "stream_options": {"include_usage": True}}
-        strata.update({"history_tokens": hist_tokens, "free": free})
-        out.write(json.dumps({"moment": mo["created_at"], "gen_id": mo["gen_id"], "user_id": uid,
-                              "strata": strata, "body": body}, ensure_ascii=False) + "\n")
-        n_out += 1
-        key = ("images" if strata["images"] else "text") + ("+tools" if strata["tool_calls"] else "") + \
-              ("+condense" if strata["would_condense"] else "")
-        strata_counts[key] = strata_counts.get(key, 0) + 1
+        # The moment's requests: one a reply row among its completions' (two requests of a round in the same
+        # second), or one read by time if none has one (every completion rejected).
+        gen_ids = set(mo.get("gen_ids") or [mo["gen_id"]])
+        replies = sorted((r for r in rec["conversations"] if r["role"] == "assistant" and r.get("gen_id") in gen_ids),
+                         key=lambda r: r["id"]) or [None]
+        for reply in replies:
+            n_out += emit(out, mo, rec, uid, T, reply, persona, details, user, level)
 print(f"{n_out} requests of {len(moments)} moments; strata {dict(sorted(strata_counts.items()))}")

@@ -1109,8 +1109,12 @@ bool Engine::step() {
 
 void Engine::launch_prompt_chunk(bool& worked) {
     // A new prompt chunk when none is in flight: prompt reads (a resumed
-    // sequence's included: what the cache no longer held of it) in
-    // admission order within the step budget, never splitting an image.
+    // sequence's included: what the cache no longer held of it) within the
+    // step budget, never splitting an image: first those the budget left
+    // reads to their end, then the rest, each pass in admission order. (In
+    // admission order alone, a cached conversation's tail of a few hundred
+    // tokens waited behind a cold read admitted before it: at 8x prod's
+    // busiest 15 minutes six waited for one 60K read, up to 16 s, 2026-10-18.)
     // Pages admissions took from RAM are on the card first (only a chunk
     // reads a prefix: a sequence decodes only once its prompt is read),
     // copied once the decodes queued are past them (a page a decode step in
@@ -1120,8 +1124,10 @@ void Engine::launch_prompt_chunk(bool& worked) {
         if (host_) host_->restore(decoded_);
         std::vector<Part> chunks;
         std::int64_t budget = config_.step_tokens;
-        for (auto& s : running_) {
-            if (s->computed >= s->read_to || s->stream->cancelled() || budget <= 0) continue;
+        const auto taken = [&](const Sequence* s) {
+            return std::any_of(chunks.begin(), chunks.end(), [&](const Part& p) { return p.s == s; });
+        };
+        const auto take = [&](const std::unique_ptr<Sequence>& s) {
             const auto from = s->computed;
             auto to = std::min(s->read_to, from + budget);
             for (const auto& image : s->images) {
@@ -1136,10 +1142,17 @@ void Engine::launch_prompt_chunk(bool& worked) {
                 }
                 to = shorter;
             }
-            if (to <= from) continue;
+            if (to <= from) return;
             chunks.push_back({s.get(), from, to, to == s->read_to});
             budget -= to - from;
-        }
+        };
+        const auto reading = [&](const std::unique_ptr<Sequence>& s) {
+            return s->computed < s->read_to && !s->stream->cancelled() && budget > 0 && !taken(s.get());
+        };
+        for (const auto& s : running_)
+            if (reading(s) && s->read_to - s->computed <= budget) take(s);
+        for (const auto& s : running_)
+            if (reading(s)) take(s);
         if (!chunks.empty()) {
             launch_chunk(std::move(chunks));
             worked = true;

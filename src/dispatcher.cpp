@@ -41,6 +41,7 @@
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/text_embedder.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope/WeightTenantScope for warm_pinned_models
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/upscaler_cache.hpp"
@@ -175,11 +176,17 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                      [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
     }
     global_embedder_cache().set_dirs(config_.embedder_dirs);
+    // Text embedders live in the same directories (text_embedder.hpp).
+    global_text_embedder_cache().set_dirs(config_.embedder_dirs);
     if (!config_.embedder_dirs.empty()) {
         auto names = global_embedder_cache().available_names();
         spdlog::info("dispatcher: {} vision encoder(s) discovered: {}",
                      names.size(),
                      [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
+        auto texts = global_text_embedder_cache().available_names();
+        spdlog::info("dispatcher: {} text embedder(s) discovered: {}",
+                     texts.size(),
+                     [&]{ std::string s; for (auto& n : texts) { if (!s.empty()) s += ", "; s += n; } return s; }());
     }
     // Apply per-card pinning: foxburrow.ini may list model stems that must
     // stay resident on a specific GPU forever. We pin them in the cache
@@ -217,6 +224,11 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             if (std::find(embedders.begin(), embedders.end(), m) != embedders.end()) {
                 global_embedder_cache().pin_model(m, dev);
                 say("vision encoder", m, dev);
+            }
+            const auto texts = global_text_embedder_cache().available_names();
+            if (std::find(texts.begin(), texts.end(), m) != texts.end()) {
+                global_text_embedder_cache().pin_model(m, dev);
+                say("text embedder", m, dev);
             }
         }
     }
@@ -287,6 +299,8 @@ void Dispatcher::warm_pinned_models() {
         try { for (auto& n : global_tagger_cache().available_names())    taggers_avail.insert(n); } catch (...) {}
         try { for (auto& n : global_bgremover_cache().available_names()) bgrs_avail.insert(n); } catch (...) {}
         try { for (auto& n : global_embedder_cache().available_names())  embedders_avail.insert(n); } catch (...) {}
+        std::set<std::string> texts_avail;
+        try { for (auto& n : global_text_embedder_cache().available_names()) texts_avail.insert(n); } catch (...) {}
 
         std::vector<std::pair<std::string, std::string>> to_load;
         for (const auto& m : w->gpu.pinned_models)  to_load.emplace_back(m, "pinned");
@@ -308,11 +322,12 @@ void Dispatcher::warm_pinned_models() {
                 }
                 continue;
             }
-            if (upscalers_avail.count(m) || bgrs_avail.count(m) || embedders_avail.count(m)) {
+            if (upscalers_avail.count(m) || bgrs_avail.count(m) || embedders_avail.count(m) || texts_avail.count(m)) {
                 try {
                     if (upscalers_avail.count(m)) (void)global_upscaler_cache().prepare(m);
                     else if (bgrs_avail.count(m)) (void)global_bgremover_cache().prepare(m);
-                    else (void)global_embedder_cache().prepare(m);
+                    else if (embedders_avail.count(m)) (void)global_embedder_cache().prepare(m);
+                    else (void)global_text_embedder_cache().prepare(m);
                     spdlog::info("dispatcher: prepared {} auxiliary source '{}'", mode, m);
                 } catch (const std::exception& error) {
                     spdlog::warn("dispatcher: auxiliary source '{}' preparation failed: {}; stage preparation will retry",
@@ -2125,6 +2140,7 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
     fill("taggers",    global_tagger_cache().available_names());
     fill("bgremovers", global_bgremover_cache().available_names());
     fill("embedders",  global_embedder_cache().available_names());
+    fill("embedders",  global_text_embedder_cache().available_names());
 
     std::error_code ec;
     // Standalone override VAEs: .safetensors stems under [dirs] vaes, which is
@@ -3421,6 +3437,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     } catch (...) {}
     try {
         for (const auto& n : global_embedder_cache().available_names())
+            add_if_allowed("embedders", n);
+    } catch (...) {}
+    try {
+        for (const auto& n : global_text_embedder_cache().available_names())
             add_if_allowed("embedders", n);
     } catch (...) {}
     // VLMs and standalone VAEs don't have an enumerable cache today;

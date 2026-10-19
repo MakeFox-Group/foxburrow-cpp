@@ -80,6 +80,7 @@ enum class ModelSubkind : std::uint8_t {
     Bgremover      = 62,    // BiRefNet
     Gemma4Vision   = 64,    // the Gemma 4 vision tower (EMBED: image encodings for the LLM)
     Gemma4KvPages  = 65,    // a segment of the Gemma 4 engine's KV pages in RAM (the CPU KV tier)
+    Qwen3TextEmbedder = 66, // a Qwen3-Embedding model (EMBED: text vectors)
     Lora           = 70,
     // A checkpoint with a LoRA stack merged into its weights. It needs its own
     // subkind so ModelType::of can reach ModelRole::Bake: without one a baked

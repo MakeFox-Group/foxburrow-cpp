@@ -355,6 +355,20 @@ private:
     bool exclusive_;
 };
 
+// An EMBED of text (text_embedder.hpp): the text's vector from a
+// Qwen3-Embedding model, [width] fp32 of unit length, little-endian.
+class TextEmbedJob : public Job {
+public:
+    TextEmbedJob(JobId id, ModelRef embedder, std::string text);
+
+    ModelRef primary_model() const override { return embedder_; }
+    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
+
+private:
+    ModelRef embedder_;
+    std::string text_;
+};
+
 class UpscaleJob : public Job {
 public:
     UpscaleJob(JobId id, ModelRef upscaler,

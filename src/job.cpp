@@ -20,6 +20,7 @@
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/embed_local.hpp"   // kInvalidImage
 #include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/text_embedder.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/stage.hpp"
@@ -604,6 +605,98 @@ private:
     int max_soft_tokens_;
 };
 
+// A text EMBED's GPU stage: the text embedder over the text's tokens, under
+// the plan for exactly that many; the vector is copied to the host and is the
+// job's result.
+class TextEmbedStage final : public Stage {
+public:
+    TextEmbedStage(JobId jid, ModelRef model)
+        : Stage(std::move(jid), "embed", SchedulingClass::Embed, std::move(model)) {
+        declare_input(OutputRef{0, 0});
+    }
+    std::shared_ptr<ModelBase> prepared_model() const {
+        const auto storage = retain_host_preparation();
+        if (!storage || storage->owners.size() != 1)
+            throw std::logic_error("text embed stage has no prepared text embedder");
+        return storage->owners.front();
+    }
+    // Written by the preparation thread before it publishes; read by the
+    // planning and running threads (atomics: no ordering is assumed from the bus).
+    void set_text(std::int64_t chars, bool truncated) {
+        chars_.store(chars);
+        truncated_.store(truncated);
+    }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        const auto storage = retain_host_preparation();
+        return storage && !storage->owners.empty()
+            ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        if (inputs.size() != 1 || !inputs.front().defined() || inputs.front().dim() != 2)
+            throw std::logic_error("text embed planning has no prepared tokens");
+        return {text_embedder_resource_plan(prepared_model(), card, inputs.front().size(1))};
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        const auto device = lane.card().device();
+        const auto ids = take_or_cached(bus, 0, device);
+        const auto prepared = prepared_model();
+        const auto embedder = global_text_embedder_cache().get(prepared->key().ref.label, device);
+        const auto vector = transfer_prepared_tensor(text_embed(*embedder, ids), torch::Device(torch::kCPU)).contiguous();
+        JobResult result;
+        result.content_type = "application/octet-stream";
+        const auto* bytes = static_cast<const std::uint8_t*>(vector.data_ptr());
+        result.bytes.assign(bytes, bytes + vector.nbytes());
+        result.meta = nlohmann::json{
+            {"kind", "text"},
+            {"shape", {vector.size(0)}},
+            {"dtype", "f32"},
+            {"byte_order", "little"},
+            {"encoder", text_embedder_identity(prepared)},
+            {"model", prepared->key().ref.label},
+            {"preprocessing", {{"tokens", ids.size(1)},
+                               {"chars", chars_.load()},
+                               {"truncated", truncated_.load()},
+                               {"max_tokens", kTextEmbedMaxTokens},
+                               {"pooling", "last_token"},
+                               {"normalized", true}}}}.dump();
+        set_job_result(std::move(result));
+    }
+private:
+    std::atomic<std::int64_t> chars_{0};
+    std::atomic<bool> truncated_{false};
+};
+
+// A text EMBED's CPU preparation: the embedder's host master, and the text's
+// tokens as the embedder reads them (text_embedder_tokens).
+class TextEmbedHostPrepStage final : public Stage {
+public:
+    TextEmbedHostPrepStage(const std::shared_ptr<TextEmbedStage>& target, std::string text)
+        : Stage(target->job_id(), "embed_load", SchedulingClass::Embed, target->model_ref()),
+          target_(target), text_(std::move(text)) {
+        declare_output({0, 1});
+    }
+    StageRole role() const override { return StageRole::Prep; }
+    bool prep_is_warm() const override { return global_text_embedder_cache().is_warm(model_ref().label); }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    void run(Lane&, StageBus& bus) override {
+        const auto target = target_.lock();
+        if (!target) throw std::logic_error("text embed preparation lost its target stage");
+        auto storage = std::make_shared<PreparedHostStorage>();
+        storage->owners.push_back(global_text_embedder_cache().prepare(model_ref().label));
+        bool truncated = false;
+        auto ids = text_embedder_tokens(storage->owners.front(), text_, truncated);
+        target->set_text(static_cast<std::int64_t>(text_.size()), truncated);
+        target->set_host_preparation(std::move(storage));
+        auto tensor = torch::tensor(ids, torch::TensorOptions().dtype(torch::kLong)).unsqueeze(0).contiguous();
+        std::string().swap(text_);
+        bus.publish(id(), 0, std::move(tensor), torch::Device(torch::kCPU));
+    }
+private:
+    std::weak_ptr<TextEmbedStage> target_;
+    std::string text_;
+};
+
 class UpscaleStage final : public Stage {
 public:
     UpscaleStage(JobId jid, ModelRef model, int tile_size, int tile_pad, int tile_batch)
@@ -724,6 +817,16 @@ void EmbedJob::fund_request_storage() {
 std::vector<std::shared_ptr<Stage>> EmbedJob::decompose(const StageDecomposerCtx&) {
     auto encode = std::make_shared<EmbedStage>(id(), tower_, max_soft_tokens_);
     auto prepare = std::make_shared<EmbedHostPrepStage>(encode, std::move(image_), max_soft_tokens_);
+    return {std::move(prepare), std::move(encode)};
+}
+
+TextEmbedJob::TextEmbedJob(JobId id, ModelRef embedder, std::string text)
+    : Job(std::move(id), JobKind::Embed, SchedulingClass::Embed),
+      embedder_(std::move(embedder)), text_(std::move(text)) {}
+
+std::vector<std::shared_ptr<Stage>> TextEmbedJob::decompose(const StageDecomposerCtx&) {
+    auto encode = std::make_shared<TextEmbedStage>(id(), embedder_);
+    auto prepare = std::make_shared<TextEmbedHostPrepStage>(encode, std::move(text_));
     return {std::move(prepare), std::move(encode)};
 }
 

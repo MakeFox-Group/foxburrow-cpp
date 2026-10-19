@@ -18,6 +18,7 @@ ModelType ModelType::of(ModelFamily family, ModelSubkind subkind) noexcept {
         case ModelSubkind::Tagger:
             return {ModelFamily::Unknown, ModelRole::Tagger};
         case ModelSubkind::Gemma4Vision:
+        case ModelSubkind::Qwen3TextEmbedder:
             return {ModelFamily::Unknown, ModelRole::Embedder};
         case ModelSubkind::Gemma4KvPages:
             return {ModelFamily::Unknown, ModelRole::LlmKv};

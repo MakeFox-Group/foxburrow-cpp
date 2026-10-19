@@ -8,6 +8,8 @@
 //   <[dirs] embedders>/<name>/model.safetensors   (the tower's tensors, under
 //                                                   their checkpoint names)
 // tools/llm/extract_vision_tower.py writes that file from a Gemma 4 checkpoint.
+// A directory there that holds a text embedder (text_embedder.hpp: its
+// config.json of model_type "qwen3") is TextEmbedderCache's, not a tower.
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/gemma4_vision.hpp"

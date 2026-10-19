@@ -6,6 +6,7 @@
 
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/embedder_cache.hpp"
+#include "foxburrow/text_embedder.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/cpu_meter.hpp"
@@ -1273,6 +1274,31 @@ std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
                                                const std::unordered_map<std::string, std::string>& q,
                                                foxburrow::EncodedImageBytes image, std::string& code,
                                                std::string& message) {
+    // A text EMBED: `text` (the text itself, UTF-8) and `model` (a text
+    // embedder of this burrow; absent: the first). No binary attachment.
+    if (const auto text = q.find("text"); text != q.end()) {
+        if (!image.empty()) {
+            code = "bad_params";
+            message = "embed: a text embed takes no binary attachment";
+            return nullptr;
+        }
+        if (text->second.empty()) {
+            code = "bad_params";
+            message = "embed: text is empty";
+            return nullptr;
+        }
+        const auto embedders = foxburrow::global_text_embedder_cache().available_names();
+        auto model = get_or<std::string>(q, "model", "");
+        if (model.empty() && !embedders.empty()) model = embedders.front();
+        if (model.empty() || std::find(embedders.begin(), embedders.end(), model) == embedders.end()) {
+            code = "wont_fit_forever";
+            message = "embed: this burrow has no text embedder" + (model.empty() ? std::string() : " '" + model + "'");
+            return nullptr;
+        }
+        return std::make_shared<foxburrow::TextEmbedJob>(
+            id, foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Qwen3TextEmbedder, model},
+            text->second);
+    }
     if (image.empty()) {
         code = "missing_payload";
         message = "embed: expected binary attachment";

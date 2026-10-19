@@ -1270,7 +1270,7 @@ int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
 // bytes, `model` (a vision tower of this burrow; absent: the first) and
 // `max_soft_tokens` (70/140/280/560/1120; absent: 1120). On a bad request,
 // `code` and `message` say why and the result is null.
-// A claim's or submit's `priority` (true, "true", or a finite number not 0,
+// A claim's or submit's `priority` (true, "true", or a finite number above 0,
 // nothing else): Job::priority. (A JSON number arrives as its text: 1 as "1",
 // 1.0 as "1.000000".)
 bool is_priority_request(const std::unordered_map<std::string, std::string>& q) {
@@ -1283,7 +1283,7 @@ bool is_priority_request(const std::unordered_map<std::string, std::string>& q) 
     double number = 0.0;
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number,
                                               std::chars_format::general);
-    return error == std::errc{} && end == value.data() + value.size() && std::isfinite(number) && number != 0.0;
+    return error == std::errc{} && end == value.data() + value.size() && std::isfinite(number) && number > 0.0;
 }
 
 // The most PRIORITY jobs a burrow holds at once (queued or running): past it a

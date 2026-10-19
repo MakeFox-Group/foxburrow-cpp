@@ -2174,9 +2174,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     continue;
                 }
                 // (Only with no lane excluded is "won't fit" this stage's own:
-                // an excluded lane -- OOM-avoided, outside a cohort's, or held
-                // for a building priority stage -- may be the one it fits, so
-                // it waits for a later pass rather than failing.)
+                // any excluded lane -- OOM-avoided, given up on by plan replay,
+                // refused this pass, outside a cohort's, or held for a building
+                // priority stage -- may be the one it fits, so it waits for a
+                // later pass rather than failing.)
                 if (!reason.transient && excluded.empty()) {
                     ready_pool_.withdraw(original_stage->id());
                     wq.on_stage_failed(original_stage->id(), reason.text);

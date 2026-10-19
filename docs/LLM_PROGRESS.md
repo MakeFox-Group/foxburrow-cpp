@@ -1751,6 +1751,89 @@ them met the daemon restarting: "no burrow serves" it, the chain moved on.)
 The EMBED's stage rows are refused until `queue_stages.stage` has
 `LOAD_EMBED` and `EMBED` (Waiting on the owner).
 
+## Block 12, part 2: the matrix again, and two engine fixes it found (2026-10-18)
+
+`tools/llm/post_matrix.sh` (17:48-19:26), then a follow-up on the rebuilt
+daemon (post2, from 19:40). The endpoint smoke test: 46 of 47, then 47 of
+47 once e8d6a4e5 (the SAX fix) was in the daemon. The queue check and the
+KV tier check all ok (a 15,685-token conversation pushed off the card came
+back 15,680 cached from RAM, first token 0.20 s against 2.56 s cold).
+
+**The 64K set again**, with the driver's cap slack (1168d969), so the
+60K-plus prompts are in (before the fix below):
+
+| prod's busiest 15 min at | at once, at most (share at 0 / 1 / 2+) | reply rate p50 (p90) | first token, cached: p50 / p90 / p99 | cold reads: p50 / max | refused |
+|---|---|---|---|---|---|
+| 1x | 3 (58% / 33% / 9%) | 175 tok/s (204) | 0.35 / 1.55 / 2.04 s | 2.9 / 14.9 s | 0 |
+| 2x | 6 (25% / 39% / 36%) | 135 (193) | 0.37 / 1.32 / 2.93 s | 2.7 / 15.8 s | 0 |
+| 4x | 9 (4-6 for 53%) | 80 (127) | 0.47 / 5.00 / 12.54 s | 4.2 / 18.7 s | 0 |
+| 8x | 14 (8-11 for 47%) | 51 (133) | 0.48 / 9.30 / 16.35 s | 3.4 / 20.0 s | 1 (context) |
+
+The cold maxima are the 60K prompts read whole (4,100-6,600 tok/s). The
+one refusal at 8x is a prompt the driver built 2,185 tokens over its
+target: past 64K with the reply's 2,500.
+
+**32K cap, thinking off** (the side by side's foxburrow half): 1x, all 68
+answered, at most 3 at once, replies p50 177 tok/s (p90 202), cached first
+token p50 0.32 s (p99 1.41), cold p50 2.0 s (max 5.7 s, about 5,700
+tok/s); 4x, at most 9, replies p50 91 (129), cached p50 0.35 s (p99 5.27),
+cold p50 2.8 s (max 6.8). The vLLM half did not run in post_matrix: its
+serve script names an AutoRound model no longer on the VM (vLLM exited at
+once and the window waited out its 15 minutes); f8555cc1 serves our own
+w4g32 weights with a bf16 KV cache, the owner's, and ends the wait when
+vLLM dies; post2 ran it (below).
+
+**Bug 1: the same prompt sent again was read whole when its length was a
+multiple of 64** (ab008fe8; audit fixes 67d4fb47, e1b08d2c, fbae7978,
+5ba52609, 2bd6e326). The sweep's 4, 6 and 8 conversations of 32,000 tokens
+printed "0 tokens ... 0.0 tok/s" with rc 0 (the bench now fails such a run
+and says why, with each conversation's cached tokens and first token): the
+bench reads each prompt, then sends them all again; a prompt of n tokens
+resumes at most at ((n-1)/64)*64 (its last token is read again, for the
+logits), and for n a multiple of 64 that window starts 4 pages a group
+before the one warmed at its end. Those were cold, went with the next long
+read, and the resend found no window at all (the 10-conversation run's
+refusal showed it: 9 admitted, promised 755 pages each, a whole read).
+4 x 60,000 (not a multiple) ran. In prod: a retry of 1 prompt in 64, read
+whole. Now the window where the same prompt sent again resumes is kept as
+the prompt's end is: warm, so written back to RAM, or tepid for a prompt
+ending with system turns. `gemma4_kv_check`: resends() (cached 0 → 31,936),
+host_tier_resend() (through RAM after the card's pool turned over: cached
+0 → 2,944, all 366 pages restored), bot_layout's long system run (6,464 →
+7,616), each run against the old rule.
+
+**Bug 2: a cached conversation's first token waited behind another's
+cold read** (7aaad08c; audit fixes 0a6d1c3e with its message in 5780c5fe,
+06a377d2, dfaf2247, aff1afd1, b87def8b). Prompt chunks were filled in
+admission order, so at 8x six conversations back with 0.7-2.6K tokens left
+to read, sent at 142-151 s, got their first token together at 158.3 s,
+when a 60K read admitted at 138.3 s ended (one waited 16.35 s for 1,247
+tokens): the cached p90/p99 at 4x and 8x above. First fix (7aaad08c, the
+reads the budget ends first), measured with the same seeds: 4x cached
+p90 5.00 → 1.00 s, p99 12.54 → 3.13 s; 8x p90 9.30 → 3.62 s, but p99 16.35
+→ 18.66 s, a 2,176-token tail (past one chunk's 2,048) still behind the 60K
+read. Now: each chunk takes the reads shortest left first; a chunk that
+serves another ahead of the oldest read (Sequence::order), not finishing
+it, gives that read the first claim on the budget in the chunks after it
+until one serves it, the rest still shortest first; so the oldest gets at
+least every other chunk it can be funded in, and no tail waits in
+admission order. Measured: (below, once post2 is through).
+
+**The parallel sweep** (engine bench, the fixed KV, no speculation, 300
+tokens each; the bench's pool is 8,790 pages, the daemon's 10,102):
+
+| conversations | 32,000 tokens each: per conversation (all), step | 60,000 tokens each |
+|---|---|---|
+| 1 | 199.4 tok/s, 5.02 ms | 182.4, 5.48 ms |
+| 2 | 147.4 (294.7), 6.79 ms | 133.1 (266.2), 7.51 ms |
+| 4 | 106.8 (427.4), 9.36 ms | 93.6 (374.4), 10.68 ms |
+| 6 | 80.3 (481.6), 12.46 ms | 65.5 (392.8), 15.28 ms |
+| 8 | 73.4 (587.0), 13.63 ms | (7th refused: 6 fit) |
+| 10 | (10th refused: 9 fit) | |
+
+So at prod's peak of 4-5 at once, each conversation decodes at about
+94-107 tok/s at 32-60K, and 6-8 at once at 65-80.
+
 ## Waiting on the owner (2026-10-18)
 
 - **§6.5's two schema changes are on the test DB** (owner, 2026-10-18:
@@ -1831,8 +1914,8 @@ The EMBED's stage rows are refused until `queue_stages.stage` has
 - The streaming body parse of §4.2 (2297853c, fixes db086e3e, f733806d,
   406889bb) ran in the endpoint smoke test after the load matrix: 46 of 47,
   the one failure a real bug (a text part's image_embeds data string
-  refused 400 instead of left alone), fixed in e8d6a4e5; the smoke test
-  runs again once the daemon is rebuilt after post_matrix.
+  refused 400 instead of left alone), fixed in e8d6a4e5: 47 of 47 on the
+  rebuilt daemon (post2, 2026-10-18).
 - The bot's EMBED path (§6B.3) is built (bot 7c12b29d, audit fixes
   be39a7f5..53fc3cf1) and ran live (above). The VM's `[server] api_token`
   is commented out (local file, 2026-10-18): the bot's worker connection

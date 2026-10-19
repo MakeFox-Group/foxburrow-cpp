@@ -889,6 +889,15 @@ each read and write (`SocketDeadline`).
   36-39 tok/s each, and a new 23K prompt beside four conversations reaches its
   first token in 6.07 s (vLLM on the same card: 43.7 s). Do not merge the
   lanes back into one step.
+- **Built (2026-10-18): prompt chunks shortest read first.** Each chunk
+  takes the reads with the least left to read first, so a conversation back
+  with most of its prompt cached is not held behind a cold read admitted
+  before it (in admission order, at 8x prod's busiest 15 minutes, six such
+  waited for one 60K read, up to 16 s). A chunk that serves another ahead of
+  the oldest read (by admission) without finishing it gives that read the
+  first claim on the budget in the chunks after it until one serves it, the
+  rest still shortest first: the oldest gets at least every other chunk it
+  can be funded in (LLM_PROGRESS, Block 12 part 2).
 - **The CPU never stalls the GPU** (SGLang's zero-overhead scheduler, NanoFlow,
   TensorRT-LLM's overlap scheduler).
   - The engine runs one step ahead on the CPU: scheduling, block allocation,

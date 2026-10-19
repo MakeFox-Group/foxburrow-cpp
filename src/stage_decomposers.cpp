@@ -1660,12 +1660,15 @@ bool sdxl_denoise_fusion_candidate(const std::shared_ptr<Stage>& stage) {
         && !generate_needs_advanced_cond(request);
 }
 
-// Two fusion candidates' structure, from their requests as read once.
-static bool sdxl_denoise_structure_matches(const SdxlDenoiseStage& a, const SdxlDenoiseStage& b,
-                                          const GenerateParams& ar, const GenerateParams& br) {
-    if (a.fusion_hires() != b.fusion_hires()) return false;
-    if (a.fusion_width() != b.fusion_width() || a.fusion_height() != b.fusion_height())
-        return false;
+// Two fusion candidates' own pass and size: compared first, before either's
+// job is looked up (most pairs that differ, differ here).
+static bool sdxl_denoise_stages_match(const SdxlDenoiseStage& a, const SdxlDenoiseStage& b) {
+    return a.fusion_hires() == b.fusion_hires()
+        && a.fusion_width() == b.fusion_width() && a.fusion_height() == b.fusion_height();
+}
+
+// The rest of two fusion candidates' structure, from their requests as read once.
+static bool sdxl_denoise_structure_matches(const GenerateParams& ar, const GenerateParams& br) {
     if (!ar.prepared_sdxl || !br.prepared_sdxl
         || ar.prepared_sdxl->commitment() != br.prepared_sdxl->commitment()) return false;
     const auto as = ar.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(ar.sampler);
@@ -1710,8 +1713,9 @@ bool sdxl_denoise_fusion_structurally_compatible(
         return false;
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
+    if (!sdxl_denoise_stages_match(*a, *b)) return false;
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
-    return sdxl_denoise_structure_matches(*a, *b, params_copy_for(*aj, a.get()), params_copy_for(*bj, b.get()));
+    return sdxl_denoise_structure_matches(params_copy_for(*aj, a.get()), params_copy_for(*bj, b.get()));
 }
 
 bool sdxl_denoise_fusion_could_join(const std::shared_ptr<Stage>& left,
@@ -1720,9 +1724,10 @@ bool sdxl_denoise_fusion_could_join(const std::shared_ptr<Stage>& left,
         return false;
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
+    if (!sdxl_denoise_stages_match(*a, *b)) return false;
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
     const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
-    if (!sdxl_denoise_structure_matches(*a, *b, ar, br)) return false;
+    if (!sdxl_denoise_structure_matches(ar, br)) return false;
     // (a count not yet known may still match; a known one that differs never will)
     const auto ac = sdxl_padded_chunks(aj->attempt_id(), ar), bc = sdxl_padded_chunks(bj->attempt_id(), br);
     return !ac || !bc || *ac == *bc;
@@ -1734,9 +1739,10 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
         return false;
     const auto a = std::dynamic_pointer_cast<SdxlDenoiseStage>(left);
     const auto b = std::dynamic_pointer_cast<SdxlDenoiseStage>(right);
+    if (!sdxl_denoise_stages_match(*a, *b)) return false;
     const auto aj = generate_job_for(*a), bj = generate_job_for(*b);
     const auto ar = params_copy_for(*aj, a.get()), br = params_copy_for(*bj, b.get());
-    if (!sdxl_denoise_structure_matches(*a, *b, ar, br)) return false;
+    if (!sdxl_denoise_structure_matches(ar, br)) return false;
     const auto ac = sdxl_padded_chunks(aj->attempt_id(), ar), bc = sdxl_padded_chunks(bj->attempt_id(), br);
     return ac && bc && *ac == *bc;
 }

@@ -513,15 +513,23 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
     // the burrow has the embedder), `busy` the text embed jobs past Queued and
     // `queued` those not yet, and `free` = `idle` = `total` (another one is
     // always taken, never refused). A client picks the least busy burrow by
-    // busy + queued.
-    if (!foxburrow::global_text_embedder_cache().available_names().empty()) {
+    // busy + queued among those whose total is above 0 (0: no card can run
+    // one now, and it waits for one). A card counts when placement would put
+    // a text embed there: the embed op allowed and some text embedder within
+    // its model allow list.
+    if (const auto text_embedders = foxburrow::global_text_embedder_cache().available_names();
+        !text_embedders.empty()) {
         std::set<int> text_cards;
         if (foxburrow::Gpus::initialised()) {
             auto& gpus = foxburrow::Gpus::instance();
             for (std::size_t lane = 0; lane < gpus.lane_count(); ++lane) {
-                auto& card = gpus.lane(static_cast<int>(lane)).card();
+                const int index = static_cast<int>(lane);
+                auto& card = gpus.lane(index).card();
                 if (card.power_status() == foxburrow::Gpu::Power::Online &&
-                    foxburrow::gpu_op_allowed(static_cast<int>(lane), "embed"))
+                    foxburrow::gpu_op_allowed(index, "embed") &&
+                    std::any_of(text_embedders.begin(), text_embedders.end(), [index](const std::string& name) {
+                        return foxburrow::gpu_model_allowed(index, name);
+                    }))
                     text_cards.insert(card.cuda_index());
             }
         }

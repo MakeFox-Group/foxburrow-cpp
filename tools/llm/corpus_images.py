@@ -5,7 +5,10 @@ JPEG the bot sends (FoxImage.GetImageAsJpeg(60, 1280)), <image id>.jpg, mode
 0600, under --out (0700) on this host; the original is never kept. Read-only
 on the bot's host: tar at the lowest CPU and I/O priority reading the named
 files (taken verbatim, NUL-separated, each "./"-prefixed: no name can be an
-option), in paced batches.
+option; none with a ".." part; a symlinked file is archived as the link, not
+read, and said), in paced batches. That reads stay in the data directory
+assumes it has no symlinked directories (the bot writes plain directories;
+not checked here: walking it would read the whole library's metadata).
 
     corpus_images.py --raw DIR --out DIR [--host 10.0.2.30] [--data /home/makefoxbot/bot/data] [--batch 100]
                      [--pace 1.0]
@@ -78,7 +81,7 @@ for line in open(raw / "moments.jsonl", encoding="utf-8"):
 todo = [(iid, f) for iid, f in sorted(wanted.items()) if not (out / f"{iid}.jpg").exists()]
 unsafe = [iid for iid, f in todo if safe(f) is None]
 todo = [(iid, f) for iid, f in todo if safe(f) is not None]
-print(f"{len(wanted)} images wanted, {len(todo)} to read" + (f", {len(unsafe)} with a path not read: {unsafe[:10]}"
+print(f"{len(wanted)} images wanted, {len(todo)} to read" + (f", {len(unsafe)} with a path not read: {unsafe}"
                                                             if unsafe else ""), flush=True)
 
 
@@ -87,10 +90,8 @@ def bot_jpeg(data):
     1,280 (CalculateLimitedDimensions, truncated; bicubic, ImageSharp's default), quality 60, RGB colour
     (JpegEncodingColor.Rgb: no chroma subsampling), no metadata."""
     with Image.open(io.BytesIO(data)) as im:
-        if im.mode.startswith("I;16"):
-            im = im.convert("I")
-        if im.mode == "I":
-            im = im.point(lambda v: v / 256).convert("L")
+        if im.mode.startswith("I;16"):   # (a 16-bit picture: scaled to 8 bits; a 32-bit "I" one as Pillow takes it)
+            im = im.convert("I").point(lambda v: v / 256).convert("L")
         im = im.convert("RGB")
         if max(im.size) > 1280:
             scale = 1280 / max(im.size)
@@ -118,8 +119,10 @@ for b in range(0, len(todo), args.batch):
     err = proc.stderr.decode("utf-8", "replace").strip()
     if proc.returncode not in (0, 2) or not proc.stdout:   # (2: some file could not be read)
         sys.exit(f"tar on {args.host} failed ({proc.returncode}): {err[-500:]}")
-    if proc.returncode == 2:
-        print(f"  tar: {err.splitlines()[-1] if err else 'some files not read'}", flush=True)
+    # (--ignore-failed-read: a file not there is a warning and exit 0; said whatever the exit)
+    warnings = [w for w in err.splitlines() if w.strip()]
+    if warnings:
+        print(f"  tar: {len(warnings)} warnings, e.g. {warnings[0][:200]}", flush=True)
     try:
         tar = tarfile.open(fileobj=io.BytesIO(proc.stdout))
     except tarfile.ReadError as e:
@@ -127,7 +130,11 @@ for b in range(0, len(todo), args.batch):
     with tar:
         for member in tar:
             ids = by_name.get(member.name if member.name.startswith("./") else "./" + member.name)
-            if not ids or not member.isfile():
+            if not ids:
+                continue
+            if not member.isfile():   # (a symlink, archived as itself: its target not read)
+                print(f"  image {ids[0]}: its file is a {'link' if member.issym() else 'non-file'}, not read",
+                      flush=True)
                 continue
             try:
                 jpeg = bot_jpeg(tar.extractfile(member).read())
@@ -146,4 +153,4 @@ for b in range(0, len(todo), args.batch):
     print(f"  {b + len(part)} of {len(todo)} read ({done} kept, {failed} unusable, {missing} of this batch missing)",
           flush=True)
     time.sleep(args.pace)
-print(f"done: {done} kept, {failed} unusable, into {out}")
+print(f"done: {done} kept, {failed} unusable, {len(unsafe)} with a path not read, into {out}")

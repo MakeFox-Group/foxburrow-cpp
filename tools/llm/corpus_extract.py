@@ -292,6 +292,10 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
     time.sleep(args.pace)
 window = out / "window.json"   # (absent if a read stopped between it and moments.jsonl)
 meta = json.loads(window.read_text(encoding="utf-8")) if window.exists() else {"window_utc": None}
+for key in ("days", "seed"):   # (a window.json of before these were kept, or none: unknown, said)
+    if key not in meta:
+        meta[key] = None
+        print(f"  meta.json: the first read's {key} is not known", flush=True)
 meta.update({"moments": len(drawn), "users": len(by_user), "skipped": skipped,   # (days, seed: the first read's)
              "read_utc": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)})
 dump(out / "meta.json", meta)   # (last: the read is whole)

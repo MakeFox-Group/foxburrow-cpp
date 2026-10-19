@@ -2198,8 +2198,9 @@ counts this replay makes its worst: every prompt cold (prod's next turn
 finds its prefix warm), every image encoded anew (the bot keeps its
 encodings in RAM, §6B.3), and the thinking, which is prod's own: 62 of the
 74 replies thought, 45 to the end of the 1,024-token budget, before the
-reply's text or call (in the rerun, first text less first token per reply
-over the 46, by the replay's own percentiles: p50 9.7 s, p90 39.2 s), and
+reply's text or call (in the rerun, for the 46 that answered in text,
+first text less first token per reply, by the replay's own percentiles:
+p50 9.7 s, p90 39.2 s; the 28 that called a tool are not in it), and
 held the card that much longer; the three together keep up to 11 to 13 on
 the card at once. The budget is the owner's (Waiting on the owner).
 
@@ -2236,11 +2237,12 @@ the driver, not real requests).
   with thinking on and past 32K (prod keeps thinking on, the cap is 32-64K;
   vLLM's scripts serve 32,768 at most); `response_format` JSON validity on
   real requests (the gate ran on 250 of the §8A corpus's requests, Block 14,
-  greedy with thinking off, histories under 20K: KL, greedy agreement and
-  the calls' validity, arguments JSON, a declared tool and its required
-  parameters, not §8A's 10,000 moments; it counts JSON answers too, but
-  none of the 250 asks for one; calls are held to their schemas by the
-  grammar, §5.6); the owner's own test images through the bot.
+  greedy with thinking off, histories under 20K (18K with images): KL,
+  greedy agreement and the calls' validity, arguments JSON, a declared
+  tool and its required parameters, not §8A's 10,000 moments; it counts
+  JSON answers too, but none of the 250 asks for one; calls are held to
+  their schemas by the grammar, §5.6); the owner's own test images
+  through the bot.
 - **The switch itself, each step the owner's order:** prod's schema changes
   (below: the two of §6.5 and `queue_stages.stage`, all three on the test
   DB already); prod's rows: a `BURROW` provider for the local model,
@@ -2323,10 +2325,9 @@ the driver, not real requests).
   its arrival for 30 of those 45 (34 of the 74; its reasoning tokens at its
   own reply rate, against its total), and, with the replay's cold prompts
   and images encoded anew, up to 13 conversations at once at twice prod's
-  busiest rate. A
-  lower floor for this model (512 or 256: a quality change, to be gated
-  against the 1,024 replies) or thinking off for it would cut that; the
-  owner's call.
+  busiest rate. A lower floor for this model (512 or 256: a quality
+  change, to be gated against the 1,024 replies) or thinking off for it
+  would cut that; the owner's call.
 - **The local model's history budget: 44,000 proposed** (Block 14). The
   bot gives a model its `llm_models.context_length` as the history's
   budget, counted in the model's tiktoken encoding, the system blocks, the

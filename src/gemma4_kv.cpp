@@ -647,10 +647,13 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
     // to query q iff q - k < window, so page i is dead once 16i + 16 <= from - 1023.
     // Those of the window ending where a later turn resumes (resume_at: the
     // prompt's end, or where its trailing system turns begin) go warm; for a
-    // prompt ending with system turns, those of the window at its end tepid,
-    // and for every prompt those of the window where the same prompt sent
-    // again resumes (resend_point); the rest cold (release() raises the
-    // windows at the sequence's end).
+    // prompt ending with system turns, those of the window at its end tepid;
+    // those of the window where the same prompt sent again resumes
+    // (resend_point: a retry; apart from those only for a prompt whose
+    // length is a multiple of the global page, 4 pages a group before the
+    // end's) as the prompt's end is, warm or, ending with system turns,
+    // tepid; the rest cold (release() raises the windows at the sequence's
+    // end).
     const std::int64_t dead = (from - (limits_.window - 1)) / kSlidingPageTokens;
     const auto window_of = [&](std::int64_t end) {
         return std::pair{std::max<std::int64_t>(0, end - limits_.window) / kSlidingPageTokens, end / kSlidingPageTokens};
@@ -664,8 +667,10 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
         for (std::int64_t i = 0; i < std::min<std::int64_t>(dead, static_cast<std::int64_t>(table.size())); ++i) {
             auto& page = table[static_cast<std::size_t>(i)];
             if (page >= 0) {
-                const bool tepid = (i >= first_tepid && i < end_tepid) || (i >= first_resend && i < end_resend);
-                drop(page, i >= first_warm && i < end_warm ? kWarm : tepid ? kTepid : kCold);
+                const bool resend = i >= first_resend && i < end_resend;
+                const bool warm = (i >= first_warm && i < end_warm) || (resend && !s.trailing_system);
+                const bool tepid = (i >= first_tepid && i < end_tepid) || resend;
+                drop(page, warm ? kWarm : tepid ? kTepid : kCold);
                 page = -1;
             }
         }
@@ -734,7 +739,8 @@ void KvManager::release(int sequence, bool parked) {
     // turns begin) warm, once it read that far (already warm if passed while
     // reading, still held if the reply was short); for a prompt that ends
     // with system turns, its prompt's end tepid; where the same prompt sent
-    // again resumes (resend_point; a retry), tepid; and, once it read its prompt
+    // again resumes (resend_point; a retry) as its prompt's end is (warm, and
+    // so written back to RAM, or tepid); and, once it read its prompt
     // to its last full 16-token block, the end of what it committed, warm
     // (tepid for a prompt ending with system turns). (A window page passed
     // during the reply was cold until now; under page pressure it may be
@@ -751,7 +757,8 @@ void KvManager::release(int sequence, bool parked) {
     const std::int64_t committed_end = committed / kGlobalPageTokens * kGlobalPageTokens;
     if (committed >= s.resume_at) warm_window(s, s.resume_at, kWarm);
     if (s.trailing_system && committed >= prompt_end) warm_window(s, prompt_end, kTepid);
-    if (const auto resend = resend_point(s.prompt_tokens); committed >= resend) warm_window(s, resend, kTepid);
+    if (const auto resend = resend_point(s.prompt_tokens); committed >= resend)
+        warm_window(s, resend, s.trailing_system ? kTepid : kWarm);
     if (parked)
         warm_window(s, committed_end, kWarm);
     else if (committed >= s.prompt_tokens / kHashBlock * kHashBlock)

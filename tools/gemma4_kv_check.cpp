@@ -203,11 +203,15 @@ void conversations() {
         kv.release(r.sequence);
         kv.verify();
         // Warm: its global pages, and in each sliding group the union of the
-        // windows ending at its prompt's end and at its end.
+        // windows ending at its prompt's end and at its end, and for a prompt
+        // whose length is a multiple of the global page (the 8,000) the 4
+        // pages a group of the window it is sent again at, a page before.
         const std::int64_t window = limits.window / 16;
         const std::int64_t p_end = static_cast<std::int64_t>(lengths[c]) / 64 * 64;
         const std::int64_t c_end = static_cast<std::int64_t>(t.size()) / 64 * 64;
-        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1 + 5 * (window + std::min(window, (c_end - p_end) / 16));
+        const std::int64_t resend = lengths[c] % 64 == 0 ? 4 : 0;
+        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1
+                    + 5 * (window + std::min(window, (c_end - p_end) / 16) + resend);
     }
     const auto st = kv.stats();
     check(st.warm <= warm_bound, "the warm tier holds only global pages and reuse windows: " + std::to_string(st.warm)
@@ -247,12 +251,12 @@ void conversations() {
 // after another in the 3090 Ti's pool, then all five sent again together.
 // Each 32,000 resumes at 31,936 (its last token is read again): the window
 // ending there, from 30,912, is the end's (warm, from 30,976) and 4 pages a
-// group before it, tepid (kept after every cold page). The 32,040 resumes at
-// its end's window, 32,000, nothing tepid of its own. Warm: 500 global pages
-// and 320 a prompt; tepid: 20 for each 32,000. (The end's window alone kept,
-// those 4 pages a group were cold and went with the next long read: the
-// first three were read whole, cached 0, and the 4-conversation sweep at
-// 32,000 timed nothing. Run against this test.)
+// group before it, warm as the end's is (and so written back to RAM). The
+// 32,040 resumes at its end's window, 32,000, nothing more of its own. Warm:
+// 500 global pages and 320 a prompt, and 20 for each 32,000; nothing tepid.
+// (The end's window alone kept, those 4 pages a group were cold and went
+// with the next long read: the first three were read whole, cached 0, and
+// the 4-conversation sweep at 32,000 timed nothing. Run against this test.)
 void resends() {
     KvLimits limits;
     limits.pages = 8523;
@@ -271,9 +275,9 @@ void resends() {
         kv.release(r.sequence);
         kv.verify();
     }
-    check(kv.stats().warm == 5 * (500 + 320) && kv.stats().tepid == 4 * 20,
-          "resend: warm " + std::to_string(kv.stats().warm) + " (want 4,100), tepid " + std::to_string(kv.stats().tepid)
-          + " (want 80)");
+    check(kv.stats().warm == 5 * (500 + 320) + 4 * 20 && kv.stats().tepid == 0,
+          "resend: warm " + std::to_string(kv.stats().warm) + " (want 4,180), tepid " + std::to_string(kv.stats().tepid)
+          + " (want 0)");
     std::vector<int> live;
     for (std::size_t c = 0; c < prompts.size(); ++c) {
         auto r = kv.admit(prompts[c], {}, {}, 300);
@@ -454,6 +458,39 @@ void bot_layout() {
         r = kv.admit(back, {}, {}, 100);
         check(r.refusal == Refusal::None && r.cached_tokens == 7488, "the parked reply resumes at its end: cached "
               + std::to_string(r.cached_tokens) + " of 7488");
+        kv.release(r.sequence);
+        kv.verify();
+    }
+    {
+        // Sent again, with a long system run and a length that is a multiple
+        // of the global page: a 6,472-token history, 1,200 tokens of system
+        // turn, the reply's turn: 7,680 tokens. It resumes at 7,616, the
+        // window from 6,592 (pages 412-475), which neither the warm window
+        // where the run begins (6,464: pages 340-403) nor the tepid one at
+        // its end (416-479) holds whole: those 4 pages a group are tepid, as
+        // its end's window. Warm 440 (120 global + 320), tepid 340 (320 + 20).
+        // After another conversation's 8,000-token read takes the cold pages,
+        // the retry resumes at 7,616. (The 4 pages cold, they went with that
+        // read and it resumed at 6,464. Run against this test.)
+        KvManager kv(limits);
+        auto e = prompt(6472, 940);
+        turn(e, kRoleSystem, prompt(1200, 941));
+        reply_turn(e);
+        check(e.size() == 7680, "the long-run prompt is 7,680 tokens, got " + std::to_string(e.size()));
+        auto r = kv.admit(e, {}, {}, 1);
+        check(r.refusal == Refusal::None && run(kv, r.sequence, e, 0, 2048, 0), "the long-run prompt read");
+        kv.release(r.sequence);
+        kv.verify();
+        check(kv.stats().warm == 440 && kv.stats().tepid == 340, "the long-run prompt: warm "
+              + std::to_string(kv.stats().warm) + " (want 440), tepid " + std::to_string(kv.stats().tepid) + " (want 340)");
+        const auto other = prompt(8000, 942);
+        auto ro = kv.admit(other, {}, {}, 1);
+        check(ro.refusal == Refusal::None && run(kv, ro.sequence, other, 0, 2048, 1), "a read beside the long-run prompt");
+        kv.release(ro.sequence);
+        kv.verify();
+        r = kv.admit(e, {}, {}, 10);
+        check(r.refusal == Refusal::None && r.cached_tokens == 7616, "the long-run prompt sent again resumes at 7,616: "
+              "cached " + std::to_string(r.cached_tokens));
         kv.release(r.sequence);
         kv.verify();
     }

@@ -2145,16 +2145,19 @@ condense model's context. Now:
   upsert. Each pass checked in the database row by row: no row both
   summarised and visible, none hidden unsummarised.
 
-**The §8A gate on prod's requests** (`quality_gate.py`; 250 drawn from the
-corpus, 150 text and 100 with images, histories under 20K (18K with
-images) tokens, `gate-sample-250.jsonl`, drawn inline: the bodies whose
-strata `history_tokens` is under the cap, from `corpus-noimg-65536-fixed`
-for text and `corpus-img-65536` for images, shuffled by
-`random.Random(19)` and `(20)`, the first 150 and 100 kept in corpus
-order, each one's kind and corpus line in `gate-sample-250.idx`; greedy,
-thinking off, 256 tokens). vLLM 0.31 on the same w4g32 weights with a bf16
-cache the reference, foxburrow the candidate, each recorded in turn on the
-3090 Ti (vLLM through an SSH tunnel: the VM's firewall keeps its port from
+**The §8A gate on prod's requests** (`quality_gate.py`; 250 from the
+corpus, 150 text and 100 with images, histories under 20K tokens (18K
+with images), `gate-sample-250.jsonl`; greedy, thinking off, 256 tokens).
+The sample was drawn inline, not by a committed script: from
+`corpus-noimg-65536-fixed` for text and `corpus-img-65536` for images,
+each line with its body on the same line of `bodies-noimg-65536-fixed`
+and `bodies-img-65536`, the lines whose strata `history_tokens` is under
+the cap and whose `images` is empty for text, non-empty for images,
+shuffled by `random.Random(19)` and `(20)`, the first 150 and 100 kept in
+corpus order; `gate-sample-250.idx` holds each one's kind and 0-based
+corpus line. vLLM 0.31 on the same w4g32 weights with a bf16 cache the
+reference, foxburrow the candidate, each recorded in turn on the 3090 Ti
+(vLLM through an SSH tunnel: the VM's firewall keeps its port from
 glucose):
 - KL(vLLM || foxburrow) mean 2.71e-3 over 21,178 positions (p99 4.4e-2),
   pooled by position as the gate computes it: text 1.60e-3 (13,259
@@ -2204,10 +2207,11 @@ finds its prefix warm), every image encoded anew (the bot keeps its
 encodings in RAM, §6B.3), and the thinking, which is prod's own: 62 of the
 74 replies thought, 45 to the end of the 1,024-token budget, before the
 reply's text or call, and held the card that much longer. The three
-together keep up to 11 to 13 on the card at once. In the rerun, for the 46
-that answered in text, first text less first token per reply was p50
-9.7 s and p90 39.2 s, by the replay's own percentiles; the 28 that called
-a tool are not in it. The budget is the owner's (Waiting on the owner).
+together keep up to 11 to 13 on the card at once. The thinking's length
+in time: in the rerun, for the 46 that answered in text, first text less
+first token per reply was p50 9.7 s and p90 39.2 s, by the replay's own
+percentiles; the 28 that called a tool are not in it. The budget is the
+owner's (Waiting on the owner).
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 

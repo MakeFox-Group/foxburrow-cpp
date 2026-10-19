@@ -1526,9 +1526,16 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // multiplies by, made ONCE here (int8_convrot_transposed), so no forward
     // transposes it again: each call otherwise copied the whole weight. The
     // buffer holds that form from here on; the scale is unchanged.
+    // ONE-WAY: weight_int8 is [Kp, Np] from here on, not the [N, K] its name
+    // and use_int8_convrot describe, so nothing may capture or re-read it as a
+    // file weight. The scale must be per output channel: with a transposed
+    // weight int8_convrot_linear reads N from its length (a scalar's would
+    // leave N the padded width).
     void hold_int8_transposed() {
         TORCH_CHECK(int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0 && !int8_weight_transposed_,
                     "hold_int8_transposed needs a resident, untransposed INT8 weight");
+        TORCH_CHECK(weight_int8_scale.defined() && weight_int8_scale.numel() == weight_int8.size(0),
+                    "hold_int8_transposed needs a per-output-channel scale");
         bind_inference_tensor(weight_int8, foxburrow::int8cr::int8_convrot_transposed(weight_int8));
         int8_weight_transposed_ = true;
     }

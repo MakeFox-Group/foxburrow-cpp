@@ -127,7 +127,8 @@ DirClass classify(const std::filesystem::path& dir) {
     if (ec) return {};
     // (classified once per state of the files it reads: config.json's time,
     // and whether the sentence-transformers markers are there. It runs on the
-    // claim path.)
+    // claim path; the three stat calls a call makes are what keeps the cache
+    // true, accepted as their cost.)
     std::error_code ec_st, ec_pool;
     const bool st_marker = fs::exists(dir / "config_sentence_transformers.json", ec_st);
     const bool pooling = fs::is_directory(dir / "1_Pooling", ec_pool);
@@ -350,9 +351,9 @@ std::vector<std::int64_t> text_embedder_tokens(const std::shared_ptr<ModelBase>&
     // read from a prefix far longer than they can come from (64 bytes a token
     // first), growing fourfold while it gives too few, the whole text last: a
     // huge text's tail is never tokenised. A prefix is cut back to the last
-    // whitespace before its end (on a UTF-8 boundary, should it hold none), so
-    // no word is split there, and the tokens kept, thousands before the cut,
-    // are the whole text's.
+    // whitespace in its second half, else (a script without spaces) on a UTF-8
+    // boundary, which may split a word there; either way the tokens kept come
+    // thousands before the cut and are the whole text's.
     std::vector<std::int64_t> ids;
     for (std::size_t prefix = static_cast<std::size_t>(kTextEmbedMaxTokens) * 64;; prefix *= 4) {
         if (text.size() <= prefix) {
@@ -427,6 +428,15 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
         plan.resident_weights_bytes = weights.live_bytes();
     }
     plan.initial_h2d_bytes = source->bytes();
+    if (model->shape().int8) {
+        // (the load's own transient: hold_int8_transposed builds a linear's
+        // held form before its [N, K] form is freed, the largest linear's
+        // weight twice for that moment)
+        const auto& g = model->shape().geometry;
+        const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
+        plan.transient_load_bytes = std::max(plan.transient_load_bytes, aligned_device_tensor_bytes(
+            static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
+    }
     // The forward (every layer and the final norm, as plan_qwen3_text_forward
     // replays Qwen3Model), then the last token's vector in fp32, its length,
     // and the unit vector: the stage's output.
@@ -450,7 +460,10 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
         // activation's int8 rows (rotated and quantised in one pass: the rotated
         // bf16 is never written) and their scales, the rows padded to the
         // GEMM's multiples, and the int32 product, padded and then its narrowed
-        // copy. Added at the largest linear's, one linear's live at a time.
+        // copy; and a bf16 copy of the input, should it come as a view the
+        // linear makes contiguous (counted for every linear: the trace's
+        // reshapes do not say which). Added at the largest linear's, one
+        // linear's live at a time.
         const auto& g = model->shape().geometry;
         const std::int64_t rows = tokens, padded = (tokens + 31) / 32 * 32;
         const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
@@ -459,7 +472,8 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
             {g.intermediate, g.hidden}, {g.heads * g.head_width, g.hidden}};
         std::size_t extra = 0;
         for (const auto& [k, n] : linears) {
-            const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
+            const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k * 2)) +
+                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
                 aligned_device_tensor_bytes(static_cast<std::size_t>(rows * 4)) +
                 aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(k))) +
                 aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(n) * 4)) +

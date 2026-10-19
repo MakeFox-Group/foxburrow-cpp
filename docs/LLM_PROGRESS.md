@@ -2151,13 +2151,15 @@ corpus, 150 text and 100 with images, histories under 20K and 18K tokens,
 same w4g32 weights with a bf16 cache the reference, foxburrow the
 candidate, each recorded in turn on the 3090 Ti (vLLM through an SSH tunnel:
 the VM's firewall keeps its port from glucose):
-- KL(vLLM || foxburrow) mean 2.71e-3 (p99 4.4e-2): text 3.6e-3 (p50
-  2.0e-3), images 2.1e-2 (p50 5.2e-3, p90 4.3e-2), where vLLM's V2 runner
-  reads an image of more than 1,024 tokens causally and foxburrow, as the
-  reference does, does not (Block 12, part 2). The two engines' own
-  difference, as on the driver's text (3.6e-3): no loss.
+- KL(vLLM || foxburrow) mean 2.71e-3 over 21,178 positions (p99 4.4e-2),
+  pooled by position as the gate computes it: text 1.60e-3 (13,259
+  positions), images 4.58e-3 (7,919), where vLLM's V2 runner reads an image
+  of more than 1,024 tokens causally and foxburrow, as the reference does,
+  does not (Block 12, part 2). Text below the engines' difference on the
+  driver's stand-in text (3.6e-3) and the engine's own warm-cache noise
+  (1.9e-3, Block 13): no loss.
 - Greedy agreement: leading tokens p50 65 (text 70, images 60); 15 of 250
-  the same over all 256.
+  identical (every token through each reply's end, at most 256).
 - Tool calls: foxburrow's 90 all valid (its grammar); vLLM's 118, 4 not.
 - One request at a time (the foxburrow half, from the daemon's own log):
   text, prompts p50 7.6K (at most 22.9K), first token p50 0.73 s (p90 2.60,

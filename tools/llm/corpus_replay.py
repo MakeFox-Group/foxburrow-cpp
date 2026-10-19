@@ -220,7 +220,7 @@ print(f"answered {len(ok)} of {len(results)} ({only_calls} only a call, no first
       f"{no_text} with no text and no call); not: {bad or 'none'}")
 print(f"first token (client) p50 {q(ttft, .5):.2f} s, p90 {q(ttft, .9):.2f}, p99 {q(ttft, .99):.2f}, max {q(ttft, 1):.2f} "
       f"(with images p50 {q(img, .5):.2f}, max {q(img, 1):.2f})")
-print(f"first token of the reply's own text, after its thinking (what the bot shows; {len(ttfc)} replies): "
+print(f"first token of the reply's own text, after its thinking if any (what the bot shows; {len(ttfc)} replies): "
       f"p50 {q(ttfc, .5):.2f} s, p90 {q(ttfc, .9):.2f}, p99 {q(ttfc, .99):.2f}, max {q(ttfc, 1):.2f}")
 print(f"reply rate p50 {q(rate, .5):.0f} tok/s, p10 {q(rate, .1):.0f}")
 print(f"prompts p50 {q(prompt, .5)}, p90 {q(prompt, .9)}, max {q(prompt, 1)}; cached p50 {q(cached, .5)}")

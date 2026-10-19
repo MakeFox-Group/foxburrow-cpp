@@ -2215,10 +2215,10 @@ percentiles; the 28 that called a tool are not in it.
 **The thinking budget: kept as it is, effort low and the 1,024 floor
 (owner, 2026-10-19).** The bot asks for effort low; the daemon maps an
 effort as OpenRouter does (20% of max_tokens for low, held between 1,024
-and 32,000: 1,024 for the bot's 2,500; an explicit
-`reasoning.max_tokens` is taken as given, at least 1). In the first 1x
-replay the thinking was more than half of a request's time from its
-arrival for 30 of the 45 that spent the whole budget (34 of the 74; its
+and 32,000: 1,024 for the bot's 2,500; an explicit `reasoning.max_tokens`
+is taken as given, at least 1). In the first 1x replay the thinking was
+more than half of a request's time from its arrival for 30 of the 45 that
+spent the whole budget, and for 34 of all 74 requests (each one's
 reasoning tokens at its own reply rate, against its total). A lower floor
 for this model (512 or 256) or thinking off for it would have cut that;
 the owner declined both, on the speed and the replies' quality seen on

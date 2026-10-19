@@ -639,8 +639,10 @@ std::vector<std::int64_t> token_counts(const std::vector<TextEmbedText>& texts) 
 // geometries its plan declared), whatever a config reload changed meanwhile.
 std::int64_t committed_text_embed_batch_tokens() {
     const auto plan = StageResourcePlanScope::current();
-    if (!plan || plan->text_embed_batch_tokens <= 0)
-        throw std::logic_error("text embed runs without its committed plan's batch budget");
+    if (!plan) throw std::logic_error("text embed runs without a committed plan");
+    if (plan->text_embed_batch_tokens <= 0)
+        throw std::logic_error("text embed runs under a plan with no batch budget (representation '" +
+                               plan->representation + "')");
     return plan->text_embed_batch_tokens;
 }
 

@@ -1278,15 +1278,12 @@ bool is_priority_request(const std::unordered_map<std::string, std::string>& q) 
     if (found == q.end() || found->second.empty()) return false;
     const auto& value = found->second;
     if (value == "true") return true;
-    // (strtod alone would take "nan", "inf", hex and leading blanks)
-    if (!std::all_of(value.begin(), value.end(), [](char c) {
-            return std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '+' || c == 'e' ||
-                   c == 'E';
-        }))
-        return false;
-    char* end = nullptr;
-    const double number = std::strtod(value.c_str(), &end);
-    return end == value.c_str() + value.size() && std::isfinite(number) && number != 0.0;
+    // (from_chars: no locale, no blanks, no hex; "nan"/"inf" parse but are
+    // not finite; an underflow is a range error)
+    double number = 0.0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number,
+                                              std::chars_format::general);
+    return error == std::errc{} && end == value.data() + value.size() && std::isfinite(number) && number != 0.0;
 }
 
 // The most PRIORITY jobs a burrow holds at once (queued or running): past it a

@@ -1915,6 +1915,13 @@ never started, the bench being rebuilt under the sweep):
 So at prod's peak of 4-5 at once, each conversation decodes at about
 94-107 tok/s at 32-60K, and 6-8 at once at 65-80.
 
+**A 16-stream burst** (§8 Admission; `tools/llm/burst_check.py`, the 32K
+run's 16 last users' last bodies, all sent at once, cold: post3's daemon
+had not seen them): 16 answered, none refused, none waited (queued 0.00 s),
+no reply parked; 192,240 prompt tokens (p50 11,160, max 28,330), first
+tokens at p50 13.5 s and at most 41.2 s, the card reading them all at
+about 4,700 tok/s, the shortest first (`post3/burst16.{txt,jsonl}`).
+
 ## Waiting on the owner (2026-10-18)
 
 - **§6.5's two schema changes are on the test DB** (owner, 2026-10-18:

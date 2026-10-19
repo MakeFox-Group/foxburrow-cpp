@@ -307,8 +307,9 @@ def history(rec, T, reply):
     live.sort(key=lambda r: (when(r["created_at"]), r["id"]), reverse=True)
     msgs = []
     for r in live[:2000]:
-        # (the bot: an unknown role, System. Its Enum.TryParse ignores case, and takes "tool" and numbers;
-        # the column, enum('system','user','assistant'), gives none of them)
+        # (the bot: an unknown role, System. Its Enum.TryParse ignores case, and takes "tool", "function"
+        # and numbers; the column, enum('system','user','assistant'), gives none of them, nor anything else
+        # but '' for a value a server not in strict mode refused, which both read as System)
         role = r["role"] if r["role"] in ("user", "assistant") else "system"
         m = {"role": role, "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
         # (stored JSON the bot reads otherwise than this builder, counted per value: the model's

@@ -2063,8 +2063,84 @@ it, live rows only, the read resumable and its spans split on a timeout.
 Its second audit (77f00fd7): /llm clears seen by the row the bot writes
 after one, the no-reply cutoff by insertion order, two requests of one
 second told apart by their reply rows, the halving bounded and the span
-reads naming their index. The prod read has not run yet: it waits on the
-third audit.
+reads naming their index. The prod read ran on 2026-10-19 (Block 14).
+
+## Block 14: the corpus from prod, and what it found in the bot (2026-10-19)
+
+**The read** (owner, 2026-10-18: "YOU look at prod to get the numbers,
+ONCE, then test"): `corpus_extract.py`, one read-only pass. Thirty days of
+`llm_stats` (42,368 completions, 41,171 requests by their start), 10,000
+moments drawn from them (the seed in `window.json`) over 1,224 users, the
+users' rows read in 164 s (330 MB, none skipped); then `corpus_images.py`
+read the moments' images from the bot's host, 20,730, all kept, each made
+as the bot sends it (JPEG q60, 1280 px). On glucose alone,
+`~/llm_corpus/prod-2026-10-19` (0700, files 0600).
+
+**The requests rebuilt** (`corpus_build.py`, at 984f37ef), at a 64K
+budget: 10,000 requests; 7,997 send images (the newest four before each),
+7,017 have tool calls in their history, 1,205 are past the budget (the
+bot would condense first).
+
+**What it found: the bot's history budget did not count tool calls.**
+Tokenized by the VM's daemon (`tokenize_parity.py`, all 10,000), Gemma's
+prompt was 10.1K + 1.44 x the budget's count, and 1,488 (15%) passed
+65,536 with the reply, the largest 244K. `ChatMessage.GetTokenCount`
+counted a message's text alone; an assistant turn's `tool_calls`, which
+the bot replays, went uncounted (the worst conversations: 47K counted
+tokens, about 640K characters of tool-call arguments besides). Fixed in
+the bot (bb976f13, 94c9dfc4, 253be4c7): the tool calls are counted, and the
+replayed reasoning too, except where foxburrow's template drops it (every
+turn but the tool-call turns after the last user message). With the count
+as fixed (the builder mirrors it from 6dbfd323): **Gemma's prompt = 2,869 +
+1.027 x the count** (residual p99 3.8K, p99.9 10.8K); on histories of 30K
+and more, (prompt - 2,714) / count p50 1.027, p99 1.161, p99.9 1.220 (the
+largest 1.448); the prompt with under 200 tokens of history (the system
+blocks, tools and reminder) p50 2,714, p99.9 3,455.
+
+**The local model's history budget** (`llm_models.context_length`, in
+o200k, the history alone; the reply, the system blocks and the images are
+on top, the images uncounted by the bot): with the bot's 2,500-token
+reply, 3,455 of system blocks and four images at the 1,120-token cap,
+**44,000** keeps 99.9% of requests inside the card's 65,536 (3,455 + 1.22 x
+44,000 + 4,480 + 2,500 = 64,115); text alone, 48,854 at p99.9 and 51,352 at
+p99. A request past it is refused, and the bot moves down its chain. The
+test DB's row has 20,000; prod's is the owner's (Waiting on the owner).
+
+**Condense, reworked** (bot 253be4c7 to f6f5c751, eleven commits, each
+audited and its findings fixed). It counted a history of tool calls by its
+text, kept the newest old messages that fit (so the earlier summaries, the
+conversation's memory, were the ones dropped), and could overflow a local
+condense model's context. Now:
+- The summariser's lines are counted as sent (with a measured 10 tokens
+  each of Gemma's framing and the time's digits), the whole request within
+  the condense model's context_length less its 8,000-token reply, and a
+  pass at most three times the reply (what, at the 70% compression its
+  prompt asks for, makes a summary that fits). Tool calls and results reach
+  it (the name and its arguments or result, cut to 500 characters).
+- From the oldest: the earlier summaries first, at most half the reply's
+  tokens of them (past that, the oldest are let go, and the newest cut to
+  the cap), then the newer messages; the history read oldest first, so
+  nothing past the bot's 2,000-row read is lost. The cut never parts one
+  time or a tool exchange, nor leaves a tool row (`llm_function_calls`, which
+  cannot be hidden) in the 2 s before it; the first group it cannot part
+  goes together, its lines cut to share the room.
+- A reply cut off at its cap is not taken in part: the pass runs again on
+  the earlier summaries and the older half of the rest, twice at most.
+- The summaries are dated just before the cut (1 ms apart, closer and
+  joined when needed, within 900 ms), the start moved to their second (the
+  column keeps seconds), the rows in that second hidden; never before the
+  start read, and not at all if a `/llm clear` came meanwhile. One condense
+  at a time a user. A clear writes the start itself (forward only), and a
+  settings save no longer writes it (`UpdateOnDuplicate = false`).
+- Tested on the test bot through Arden (`/llm condense`, on seeded
+  histories, the local model): 400 seeded rows in passes of 202, 215, 190;
+  the 2,000-row read (2,376 rows) clipped and the recent window read apart;
+  a cut moved back onto a tool exchange's call; a reply cut off at 8,000
+  tokens retried on half (193 messages, then 96); the earlier summaries
+  capped (196 messages to 30 summaries, 2 let go); an 18K-token tool-call
+  reply sent cut with its tool rows; a `/llm clear` written by its own
+  upsert. Each pass checked in the database row by row: no row both
+  summarised and visible, none hidden unsummarised.
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
@@ -2164,31 +2240,29 @@ the driver, not real requests).
     COMMENT 'the burrow''s StageKind of this row (stage.cpp to_string): a load (LOAD_*), a step of a job, or UNKNOWN; LOAD_EMBED/EMBED are the LLM''s image encoding'
     , ALGORITHM=INSTANT, LOCK=NONE;
   ```
-- **The prod bot's restart, to take the burrow writer's send-stall fix**
-  (bot 32382ad2 and its audit fixes 41c3bba7, master's head; the test bot
-  runs them since 2026-10-18). Prod takes whatever else master holds past
-  the version it runs too (not looked at here: the prod bot is not
-  touched).
+- **The prod bot's restart**, to take: the burrow writer's send-stall fix
+  (bot 32382ad2, 41c3bba7); the history budget that counts tool calls
+  (bb976f13, 94c9dfc4, 253be4c7); and condense reworked, with the clear's
+  and the settings' writes of the start (af294390, afb3f831, 6bcc0798,
+  696ebd65, 96029208, b4ef8926, b868ded5, cc574e2b, 5dfd5f4f, f6f5c751;
+  Block 14). The test bot runs master's head. Prod takes whatever else
+  master holds past the version it runs too (not looked at here: the prod
+  bot is not touched).
 - **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
   a later date ... come back to it only after ALL other work is
   complete."** Not built.
-- **The local model's input budget under the cap.** The bot gives a model
-  its `llm_models.context_length` as the history's budget, counted in the
-  model's tiktoken encoding (gpt-4o unless its row names one), the system
-  blocks and the reply on top; and the card refuses a prompt whose tokens and max_tokens pass
-  its context (64K): with the cap at 32-64K the local model's row needs a
-  budget that leaves the reply's 2,500 and the system blocks room in
-  Gemma's tokens (the corpus measures the ratio; a figure is proposed with
-  it). A prod setting, on the owner's word.
-- **The quality gates (§8, §8A)** wait on the corpus builder. Built on the
-  bot's own prompt building against prod, it must not write: the bot's
-  `FetchConversationAsync` condenses past its budget (a write) unless
-  called with `recursionsAllowed: 0`, and the request path stamps the
-  model's `date_last_accessed` (`MarkAccessedAsync`) and the provider's
-  last-used and last-errored times.
-  Either a read-only database login for it (a prod change, the owner's
-  order) or a builder of SELECTs alone sharing only the bot's pure
-  message-building code. The
+- **The local model's history budget: 44,000 proposed** (Block 14). The
+  bot gives a model its `llm_models.context_length` as the history's
+  budget, counted in the model's tiktoken encoding, the system blocks, the
+  images and the reply on top; the card refuses a prompt whose tokens and
+  max_tokens pass its 65,536. Measured on prod's requests with the bot's
+  count as fixed: 44,000 keeps 99.9% of them inside it with four images at
+  the cap (48,854 for text alone); the rest are refused and the bot moves
+  down its chain. Needs the prod bot's restart (the count) first; a prod
+  setting, on the owner's word.
+- **The quality gates (§8, §8A)** run on the corpus's requests (Block 14:
+  the builder is SELECTs alone, offline, as the bot builds its requests;
+  the read a read-only session, approved). The
   quality-gated speedups wait on the gates: INT8 attention and W4A8 for
   prompt reads (a cold 30K read, 6.2 s of kernels on 2026-10-18: global
   attention 1.94 s at about 38 TFLOPS, the experts' grouped GEMMs 1.73 s

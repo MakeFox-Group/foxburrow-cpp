@@ -899,10 +899,11 @@ int main(int argc, char** argv) {
                     // result (native_preload_capture). (The driver calls this
                     // on the thread whose call it reports; were it ever called
                     // from another, no probe is open there and the line is
-                    // written now, at its own level.)
-                    if (foxburrow::native_preload_capture(level == CU_LOG_LEVEL_ERROR, text)) return;
-                    logger->log(level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
-                                "[cuda-driver] {}", text);
+                    // written now, at its own level. Either way the trace
+                    // below still runs.)
+                    if (!foxburrow::native_preload_capture(level == CU_LOG_LEVEL_ERROR, text))
+                        logger->log(level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
+                                    "[cuda-driver] {}", text);
                     // The driver reports context probes made inside libraries,
                     // too. Preserve the caller stack before deciding whether a
                     // failed probe is an initialization fallback or a real bug.

@@ -49,24 +49,38 @@ thread_local std::vector<ProbeLine>* probe_lines = nullptr;
 class PreloadProbe {
 public:
     PreloadProbe() noexcept : outer_(probe_lines) { probe_lines = &lines_; }
-    ~PreloadProbe() { release(false); }
+    ~PreloadProbe() { release(); }
     PreloadProbe(const PreloadProbe&) = delete;
     PreloadProbe& operator=(const PreloadProbe&) = delete;
-    // The probe's result: `missing_image` when it found no code for this card.
-    void finish(bool missing_image) noexcept { release(missing_image); }
+    // The probe's result: `missing_image` when its call reported no code for
+    // this card. Its lines go at debug only if the driver said so itself too
+    // (its CUDA_ERROR_NO_BINARY_FOR_GPU among them, or no lines at all): a JIT
+    // failure answered with a like runtime code keeps its account visible.
+    void finish(bool missing_image) noexcept {
+        missing_image_ = missing_image &&
+            (lines_.empty() || std::any_of(lines_.begin(), lines_.end(), [](const ProbeLine& line) {
+                 return line.text.find("CUDA_ERROR_NO_BINARY_FOR_GPU") != std::string::npos;
+             }));
+        release();
+    }
 private:
-    void release(bool missing_image) noexcept {
-        if (probe_lines != &lines_) return;   // (already released)
+    void release() noexcept {
+        // (an inner probe still open: released, with this verdict, when the
+        // destructor runs after it)
+        if (probe_lines != &lines_) return;
         probe_lines = outer_;
         try {
+            // (the process's default logger: the one the driver log callback
+            // writes through)
             for (const auto& line : lines_)
-                spdlog::log(missing_image ? spdlog::level::debug : line.error ? spdlog::level::err : spdlog::level::warn,
+                spdlog::log(missing_image_ ? spdlog::level::debug : line.error ? spdlog::level::err : spdlog::level::warn,
                             "[cuda-driver] {}", line.text);
         } catch (...) {}
         lines_.clear();
     }
     std::vector<ProbeLine>* outer_;
     std::vector<ProbeLine> lines_;
+    bool missing_image_ = false;
 };
 
 constexpr std::size_t kAllocationRecords = 8192;
@@ -568,6 +582,8 @@ void preload_driver_modules(int device) {
     std::unordered_set<std::uint64_t> libraries_seen, modules_seen;
     std::unordered_set<CUfunction> functions_seen;
     std::size_t unavailable = 0;
+    std::string unavailable_names;   // (the first few)
+    std::size_t named = 0;
     auto reported = std::chrono::steady_clock::now();
     const auto load_module = [&](CUmodule module) {
         unsigned count = 0;
@@ -582,8 +598,15 @@ void preload_driver_modules(int device) {
                 result = cuFuncLoad(function);
                 probe.finish(result == CUDA_ERROR_NO_BINARY_FOR_GPU);
             }
-            if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) ++unavailable;
-            else checked(result, "driver function load");
+            if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) {
+                ++unavailable;
+                const char* name = nullptr;
+                if (named < 4 && cuFuncGetName(&name, function) == CUDA_SUCCESS && name) {
+                    unavailable_names += (named++ ? "; " : "") + std::string(name);
+                }
+            } else {
+                checked(result, "driver function load");
+            }
             const auto now = std::chrono::steady_clock::now();
             if (now - reported >= std::chrono::seconds(5)) {
                 spdlog::info("[native-code] cuda:{} driver-functions={} libraries={} modules={} loading",
@@ -624,8 +647,9 @@ void preload_driver_modules(int device) {
         // point before the caller measures and publishes physical capacity.
     }
     spdlog::info("[native-code] cuda:{} driver-functions={} libraries={} context-modules={} "
-                 "unavailable-on-card={} prepared before budget seal",
-                 device, functions_seen.size(), libraries_seen.size(), modules_seen.size(), unavailable);
+                 "unavailable-on-card={} unavailable-names=[{}] prepared before budget seal",
+                 device, functions_seen.size(), libraries_seen.size(), modules_seen.size(), unavailable,
+                 unavailable_names);
 }
 
 } // namespace
@@ -906,8 +930,9 @@ void preload_registered_cuda_kernels(int device) {
     // (unavailable: functions built for other architectures only, e.g. the
     // compute_120a SageAttention3 kernels on a 4070; never launched here)
     std::string names;
-    for (const auto& name : unsupported_names) names += (names.empty() ? " e.g. " : ", ") + name;
-    spdlog::info("[native-code] cuda:{} resident-functions={} unavailable-on-card={}{} elapsed={:.3f}s; "
+    for (const auto& name : unsupported_names) names += (names.empty() ? "" : "; ") + name;
+    spdlog::info("[native-code] cuda:{} resident-functions={} unavailable-on-card={} unavailable-names=[{}] "
+                 "elapsed={:.3f}s; "
                  "physical code storage included in following boot measurement",
                  device, loaded, unsupported, names, elapsed);
 }

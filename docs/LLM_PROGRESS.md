@@ -1769,13 +1769,15 @@ back 15,680 cached from RAM, first token 0.20 s against 2.56 s cold).
 | 4x | 9 (4-6 for 53%) | 80 (127) | 0.47 / 5.00 / 12.54 s | 4.2 / 18.7 s | 0 |
 | 8x | 14 (8-11 for 47%) | 51 (133) | 0.48 / 9.30 / 16.35 s | 3.4 / 20.0 s | 1 (context) |
 
-The cold maxima are the 60K prompts read whole, at about 4,100 tok/s at 1x
-falling to 3,000 at 8x (the daemon's first-token times: 59,875 tokens in
-14.66 s; 60,421 in 19.75 s), beside the decodes; the cold reads overall
-ran at p50 4,100-5,150 tok/s, at most 6,600. The one refusal at 8x is a
-prompt the driver aimed at 60,795 tokens and built past 64K with the
-reply's 2,500 (503 context; its built length is not recorded; the driver
-overshoots its target by up to 2,185 tokens, an answered request's).
+(This table and the figures under it are post1's.) The cold maxima are the
+60K prompts read whole, at about 3,900 tok/s at 1x falling to 3,050 at 8x
+(tokens read over the daemon's first-token time: 57,315 in 14.66 s; 60,421
+in 19.75 s), beside the decodes; the cold reads overall ran at p50
+4,100-5,150 tok/s, at most 6,600. The one refusal at 8x is a request the
+driver aimed at 60,795 tokens, refused for context (503): built past
+63,036, so its prompt and the reply's 2,500 passed 64K (its built length
+is not recorded; the driver overshoots by up to 2,185 tokens, the 8x run's
+own 60K read, 62,981 built for 60,796).
 
 **32K cap, thinking off** (the side by side's foxburrow half): 1x, all 68
 answered, at most 3 at once, replies p50 177 tok/s (p90 202), cached first

@@ -6,7 +6,8 @@ JPEG the bot sends (FoxImage.GetImageAsJpeg(60, 1280)), <image id>.jpg, mode
 on the bot's host: tar at the lowest CPU and I/O priority reading the named
 files (taken verbatim, NUL-separated, each "./"-prefixed: no name can be an
 option; none with a ".." part; a symlinked file is archived as the link, not
-read, and said), in paced batches. That reads stay in the data directory
+read, and said; a hard-linked one read in full, --hard-dereference), in paced
+batches. That reads stay in the data directory
 assumes it has no symlinked directories (the bot writes plain directories;
 not checked here: walking it would read the whole library's metadata).
 
@@ -101,14 +102,14 @@ def bot_jpeg(data):
         return buf.getvalue()
 
 
-done = failed = 0
+done = failed = links = 0
 for b in range(0, len(todo), args.batch):
     part = todo[b:b + args.batch]
     by_name = {}
     for iid, f in part:   # (two images may share a file)
         by_name.setdefault(safe(f), []).append(iid)
     cmd = (f"cd {shlex.quote(args.data)} && nice -n 19 ionice -c 3 "
-           "tar --ignore-failed-read --verbatim-files-from --null -cf - -T -")
+           "tar --ignore-failed-read --hard-dereference --verbatim-files-from --null -cf - -T -")
     names = b"".join(n.encode() + b"\0" for n in by_name)
     where = (["bash", "-c", cmd] if args.host == "local"
              else ["ssh", "-o", "BatchMode=yes", args.host, cmd])
@@ -119,10 +120,11 @@ for b in range(0, len(todo), args.batch):
     err = proc.stderr.decode("utf-8", "replace").strip()
     if proc.returncode not in (0, 2) or not proc.stdout:   # (2: some file could not be read)
         sys.exit(f"tar on {args.host} failed ({proc.returncode}): {err[-500:]}")
-    # (--ignore-failed-read: a file not there is a warning and exit 0; said whatever the exit)
-    warnings = [w for w in err.splitlines() if w.strip()]
+    # (--ignore-failed-read: a file not there is a warning and exit 0; said whatever the exit, tar's
+    # closing "Exiting with failure status" line not counted)
+    warnings = [w for w in err.splitlines() if w.strip() and "Exiting with failure status" not in w]
     if warnings:
-        print(f"  tar: {len(warnings)} warnings, e.g. {warnings[0][:200]}", flush=True)
+        print(f"  tar: {len(warnings)} warning(s), e.g. {warnings[0][:200]}", flush=True)
     try:
         tar = tarfile.open(fileobj=io.BytesIO(proc.stdout))
     except tarfile.ReadError as e:
@@ -133,8 +135,9 @@ for b in range(0, len(todo), args.batch):
             if not ids:
                 continue
             if not member.isfile():   # (a symlink, archived as itself: its target not read)
-                print(f"  image {ids[0]}: its file is a {'link' if member.issym() else 'non-file'}, not read",
-                      flush=True)
+                print(f"  image {', '.join(map(str, ids))}: its file is a {'symlink' if member.issym() else 'non-file'},"
+                      " not read", flush=True)
+                links += len(ids)
                 continue
             try:
                 jpeg = bot_jpeg(tar.extractfile(member).read())
@@ -153,4 +156,5 @@ for b in range(0, len(todo), args.batch):
     print(f"  {b + len(part)} of {len(todo)} read ({done} kept, {failed} unusable, {missing} of this batch missing)",
           flush=True)
     time.sleep(args.pace)
-print(f"done: {done} kept, {failed} unusable, {len(unsafe)} with a path not read, into {out}")
+print(f"done: {done} kept, {failed} unusable, {links} symlinks or non-files, {len(unsafe)} with a path not read,"
+      f" {len(todo) - done - failed - links} not on the host, into {out}")

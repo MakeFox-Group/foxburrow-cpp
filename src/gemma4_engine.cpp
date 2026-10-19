@@ -1111,15 +1111,17 @@ void Engine::launch_prompt_chunk(bool& worked) {
     // A new prompt chunk when none is in flight: prompt reads (a resumed
     // sequence's included: what the cache no longer held of it) within the
     // step budget, never splitting an image, the one with the least left to
-    // read first (ties in admission order). (In admission order alone, a
-    // cached conversation's tail of a few hundred tokens waited behind a cold
-    // read admitted before it: at 8x prod's busiest 15 minutes six waited
-    // for one 60K read, up to 16 s, 2026-10-18; first those the budget
-    // ended, 7aaad08c, a tail of 2,176 still waited for it, 18.7 s.) A chunk
-    // that served another ahead of the oldest read, not finishing it, is
-    // followed by one in admission order, so reads arriving without end hold
-    // the oldest to every other chunk at worst (every read becomes the oldest
-    // in turn), and a short one waits a chunk at most behind it.
+    // read first (ties in admission order: Sequence::order, which a resumed
+    // sequence keeps). (In admission order alone, a cached conversation's
+    // tail of a few hundred tokens waited behind a cold read admitted before
+    // it: at 8x prod's busiest 15 minutes six waited for one 60K read, up to
+    // 16 s, 2026-10-18; first those the budget ended, 7aaad08c, a tail of
+    // 2,176 still waited for it, 18.7 s.) A chunk that served another ahead
+    // of the oldest read, not finishing it, is followed by chunks in
+    // admission order until one serves the oldest (one the pool cannot fund
+    // keeps them so), so reads arriving without end hold the oldest to every
+    // other chunk it can be funded in at worst (each read becomes the oldest
+    // in turn), and the reads shorter than it keep at least every other chunk.
     // Pages admissions took from RAM are on the card first (only a chunk
     // reads a prefix: a sequence decodes only once its prompt is read),
     // copied once the decodes queued are past them (a page a decode step in
@@ -1127,9 +1129,13 @@ void Engine::launch_prompt_chunk(bool& worked) {
     // among those taken for them).
     if (!chunk_) {
         if (host_) host_->restore(decoded_);
-        std::vector<Sequence*> reads;   // (admission order, then the chunk's)
+        // The reads in admission order (running_ is not: a resumed sequence
+        // goes to its end), then, but in the chunks after one that passed the
+        // oldest over, shortest left first.
+        std::vector<Sequence*> reads;
         for (const auto& s : running_)
             if (s->computed < s->read_to && !s->stream->cancelled()) reads.push_back(s.get());
+        std::sort(reads.begin(), reads.end(), [](const Sequence* a, const Sequence* b) { return a->order < b->order; });
         const Sequence* oldest = reads.empty() ? nullptr : reads.front();
         if (!passed_over_)
             std::stable_sort(reads.begin(), reads.end(), [](const Sequence* a, const Sequence* b) {
@@ -1157,14 +1163,16 @@ void Engine::launch_prompt_chunk(bool& worked) {
             chunks.push_back({s, from, to, to == s->read_to});
             budget -= to - from;
         }
-        // (the oldest read not first in the chunk and not finished by it: the
-        // next chunk in admission order)
-        bool passed_over = false;
-        if (!passed_over_ && oldest) {
-            const auto at = std::find_if(chunks.begin(), chunks.end(), [&](const Part& p) { return p.s == oldest; });
-            passed_over = at != chunks.begin() && !(at != chunks.end() && at->to == oldest->read_to);
-        }
-        passed_over_ = passed_over;
+        // (shortest first: the oldest read neither first in the chunk nor
+        // finished by it passes it over; in admission order: it stays passed
+        // over until a chunk serves it, or nothing is left to read)
+        const auto at = std::find_if(chunks.begin(), chunks.end(), [&](const Part& p) { return p.s == oldest; });
+        if (!oldest)
+            passed_over_ = false;
+        else if (passed_over_)
+            passed_over_ = at == chunks.end();
+        else
+            passed_over_ = at != chunks.begin() && !(at != chunks.end() && at->to == oldest->read_to);
         if (!chunks.empty()) {
             launch_chunk(std::move(chunks));
             worked = true;

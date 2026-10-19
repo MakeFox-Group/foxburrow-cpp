@@ -26,7 +26,9 @@ was when FetchConversationAsync read it, just after:
   run by that very request inserted its summaries before the reply, as the
   bot read them); with no reply row (every completion rejected), the rows
   inserted by then (ids up to the newest row dated before T plus the
-  second, summaries aside); tool results and images by time, before the
+  second, summaries aside, and a condense's summaries straight after it,
+  taken as the request's own: marked "own_condense_assumed", since a
+  /llm condense run just after looks the same); tool results and images by time, before the
   reply's or that; a user row of the request's own second (stored to the
   second: maybe read after) is counted in the strata;
 - live rows only (deleted = 0: when a row was deleted is not stored);

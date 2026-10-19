@@ -34,7 +34,8 @@ meta.json's "skipped" (a --resume tries them again), the rest read. Queries
 are paced (--pace seconds a user). --resume goes on from an interrupted read
 (its moments.jsonl, the user files already written; no meta.json yet), or
 reads again the users a finished one left out, without reading llm_stats
-again. Image files are not read here
+again (the small lookups, personalities and the users' rows by key, are read
+again: personalities.json as it is then). Image files are not read here
 (corpus_images.py)."""
 import argparse
 import datetime
@@ -200,7 +201,8 @@ else:
         for m in drawn:
             f.write(json.dumps(m, default=plain) + "\n")
     os.replace(tmp, out / "moments.jsonl")
-    dump(out / "window.json", {"window_utc": [start, end], "completions": completions, "request_starts": len(moments)})
+    dump(out / "window.json", {"window_utc": [start, end], "days": args.days, "seed": args.seed,
+                               "completions": completions, "request_starts": len(moments)})
 by_user = {}
 for m in drawn:
     by_user.setdefault(m["user_id"], []).append(m["created_at"])
@@ -290,7 +292,7 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
     time.sleep(args.pace)
 window = out / "window.json"   # (absent if a read stopped between it and moments.jsonl)
 meta = json.loads(window.read_text(encoding="utf-8")) if window.exists() else {"window_utc": None}
-meta.update({"days": args.days, "moments": len(drawn), "users": len(by_user), "seed": args.seed, "skipped": skipped,
+meta.update({"moments": len(drawn), "users": len(by_user), "skipped": skipped,   # (days, seed: the first read's)
              "read_utc": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)})
 dump(out / "meta.json", meta)   # (last: the read is whole)
 print(f"done: {len(by_user)} users ({done} read now, {len(skipped)} left out) in {time.time() - t0:.0f} s, into {out}",

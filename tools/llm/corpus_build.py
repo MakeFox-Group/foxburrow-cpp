@@ -203,14 +203,19 @@ def check_cleared_text():
 check_cleared_text()
 
 
+ADMIN_NOTE = "Note from ADMIN: "   # (CmdAdminGeneral HandleSendSysMsg's rows)
+
+
 def summary_ids(conv):
-    """A condense's summaries: system rows with no gen_id or model, dated before a row inserted ahead of
-    them (backdated)."""
+    """A condense's summaries: system rows with no gen_id or model, dated at least a millisecond before a
+    row inserted ahead of them (backdated); never the bot's other system rows (a clear's, an admin's
+    note), which take the time they are written and look backdated only if an insert raced them."""
     latest = None
     found = set()
     for r in sorted(conv, key=lambda r: r["id"]):
         t = when(r["created_at"])
-        if r["role"] == "system" and not r.get("gen_id") and not r.get("model_name") and latest is not None and t < latest:
+        if (r["role"] == "system" and not r.get("gen_id") and not r.get("model_name") and latest is not None
+                and t <= latest - MS and r["content"] != CLEARED and not r["content"].startswith(ADMIN_NOTE)):
             found.add(r["id"])
         latest = t if latest is None else max(latest, t)
     return found
@@ -231,11 +236,14 @@ def start_events(conv, summaries, stored):
             group = [r["id"], t, r["id"], t]
             events.append(group)
     out = [(g[0], g[1]) for g in events]
+    # (the stored start is the clear's only if no condense set it: one right after a clear keeps the
+    # clear's row, and its start falls in the minute before it)
+    stored_condense = stored is not None and any(stored <= date < stored + SECOND for _, date in out)
     for r in conv:
         if r["role"] == "system" and r["content"] == CLEARED:
             t = when(r["created_at"])
-            made = stored if stored and t - datetime.timedelta(minutes=1) <= stored <= t else t - 2 * SECOND
-            out.append((r["id"], made))
+            ours = stored and not stored_condense and t - datetime.timedelta(minutes=1) <= stored <= t
+            out.append((r["id"], stored if ours else t - 2 * SECOND))
     return sorted(out)
 
 
@@ -246,9 +254,15 @@ def history(rec, T, reply):
     conv = rec["conversations"]
     summaries = summary_ids(conv)
     time_cut = min(T + SECOND, when(reply["created_at"])) if reply else T + SECOND
-    # (no reply row: what was inserted by then, the newest row dated before the cut and not backdated)
-    id_cut = reply["id"] if reply else 1 + max((r["id"] for r in conv if r["id"] not in summaries
-                                                and when(r["created_at"]) < time_cut), default=0)
+    # (no reply row: what was inserted by then, the newest row dated before the cut and not backdated, and
+    # the summaries of a condense straight after it: the request's own, before its read)
+    if reply:
+        id_cut = reply["id"]
+    else:
+        id_cut = 1 + max((r["id"] for r in conv if r["id"] not in summaries and when(r["created_at"]) < time_cut),
+                         default=0)
+        while id_cut in summaries:
+            id_cut += 1
     # The history start at T: the newest event inserted before the cut. The stored start, if no event's,
     # is a clear with no row (before cbClearHistory wrote one): one before T counts; any such leaves
     # earlier clears unknown.
@@ -454,8 +468,9 @@ with os.fdopen(fd, "w", encoding="utf-8") as out:
             details += f" Last Name: {tg['lastname']}\n"
         details += f" User ID (UID): {uid}\n Permission Level: {level}\n"
         # The moment's requests: one a reply row among its completions' (two requests of a round in the same
-        # second), or one read by time if none has one (every completion rejected).
-        gen_ids = set(mo.get("gen_ids") or [mo["gen_id"]])
+        # second), or one read by time if none has one (every completion rejected). (One answered and one
+        # wholly rejected request of the same second: the answered one alone.)
+        gen_ids = {g for g in (mo.get("gen_ids") or [mo["gen_id"]]) if g}   # (a null gen_id names no reply)
         replies = sorted((r for r in rec["conversations"] if r["role"] == "assistant" and r.get("gen_id") in gen_ids),
                          key=lambda r: r["id"]) or [None]
         for reply in replies:

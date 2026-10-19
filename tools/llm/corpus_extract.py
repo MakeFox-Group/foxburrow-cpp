@@ -29,7 +29,8 @@ The defaults file is a MariaDB client file naming the prod database. Read:
   found).
 - llm_personalities, whole (a handful of rows).
 A span whose statement runs past the limit is read again in halves, at most
-three times halved; past that the read stops (--resume takes it up). Queries
+three times halved; a user whose reads still do is left out and named in
+meta.json's "skipped" (a --resume tries them again), the rest read. Queries
 are paced (--pace seconds a user). --resume goes on from an interrupted read
 (its moments.jsonl, the user files already written; no meta.json yet)
 without reading llm_stats again. Image files are not read here
@@ -231,19 +232,11 @@ IMAGES = ("SELECT i.id, i.type, i.media_type, i.image_file, i.width, i.height, i
           f" i.flagged, ti.telegram_chatid FROM images i FORCE INDEX (`{INDEX[('images', ('user_id', 'date_added'))]}`)"
           " LEFT JOIN images_tg_info ti ON ti.id = i.id WHERE i.user_id = %s AND i.type IN ('INPUT', 'OUTPUT')")
 MARGIN = datetime.timedelta(hours=1)
-t0 = time.time()
-done = 0
-for n, (uid, times) in enumerate(sorted(by_user.items())):
-    path = out / "users" / f"{uid}.json"
-    if path.exists():
-        continue
-    lo, hi = min(times), max(times)
-    user = users.get(uid) or {}
-    # (premium at every moment of the user's: FoxUser.GetAccessLevel)
-    premium = (user.get("access_level") in ("PREMIUM", "ADMIN")
-               or (user.get("access_level") == "BASIC"
-                   and (user.get("lifetime_subscription") or (user.get("date_premium_expires") or datetime.datetime.min) >= hi)))
-    record = {
+
+
+def read_user(uid, times, lo, hi, premium, user):
+    """A drawn user's rows (the module docstring), as one record."""
+    return {
         "user_id": uid,
         "moments": times,
         "settings": settings.get(uid),
@@ -260,6 +253,31 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
         "rounds": [] if premium else rows("SELECT started_at, finished_at FROM llm_rounds WHERE user_id = %s"
                                           " AND outcome = 'success' AND started_at <= %s", (uid, hi)),
     }
+
+
+t0 = time.time()
+done = 0
+skipped = []
+for n, (uid, times) in enumerate(sorted(by_user.items())):
+    path = out / "users" / f"{uid}.json"
+    if path.exists():
+        continue
+    lo, hi = min(times), max(times)
+    user = users.get(uid) or {}
+    # (premium at every moment of the user's: FoxUser.GetAccessLevel)
+    premium = (user.get("access_level") in ("PREMIUM", "ADMIN")
+               or (user.get("access_level") == "BASIC"
+                   and (user.get("lifetime_subscription") or (user.get("date_premium_expires") or datetime.datetime.min) >= hi)))
+    try:
+        record = read_user(uid, times, lo, hi, premium, user)
+    except pymysql.err.OperationalError as e:
+        if e.args[0] != TIMEOUT:
+            raise
+        # (a user whose reads take past the limit even halved: left out, named, the read goes on; a
+        # --resume tries them again)
+        skipped.append(uid)
+        print(f"  user {uid}: a read took past {STATEMENT_SECONDS} s even halved: left out", flush=True)
+        continue
     dump(path, record)
     done += 1
     if done % 100 == 0:
@@ -267,7 +285,8 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
     time.sleep(args.pace)
 window = out / "window.json"   # (absent if a read stopped between it and moments.jsonl)
 meta = json.loads(window.read_text(encoding="utf-8")) if window.exists() else {"window_utc": None}
-meta.update({"days": args.days, "moments": len(drawn), "users": len(by_user), "seed": args.seed,
+meta.update({"days": args.days, "moments": len(drawn), "users": len(by_user), "seed": args.seed, "skipped": skipped,
              "read_utc": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)})
 dump(out / "meta.json", meta)   # (last: the read is whole)
-print(f"done: {len(by_user)} users ({done} read now) in {time.time() - t0:.0f} s, into {out}", flush=True)
+print(f"done: {len(by_user)} users ({done} read now, {len(skipped)} left out) in {time.time() - t0:.0f} s, into {out}",
+      flush=True)

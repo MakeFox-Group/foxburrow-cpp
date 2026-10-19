@@ -851,7 +851,9 @@ void host_tier_resend() {
           "tier resend: the prompt sent again resumes at 2,944 (" + std::to_string(b.cached_tokens) + ")");
     // (every page of it from RAM: 46 global and the window from 1,920, pages
     // 120-183, in each of 5 groups: none was left on the card, so its 4 pages
-    // a group before the end's window came back from RAM, not the card)
+    // a group before the end's window came back from RAM, not the card. The
+    // card evicts by heat, then age (evict_key): its warm pages, the oldest,
+    // went before the others' 3,660)
     const auto restores = kv.take_restores();
     check(restores.size() == 46 + 5 * 64, "tier resend: 366 pages restored from RAM, got "
           + std::to_string(restores.size()));

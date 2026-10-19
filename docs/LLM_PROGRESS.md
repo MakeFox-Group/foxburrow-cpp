@@ -2183,22 +2183,22 @@ not kept):
 | 1x again, the same 74 bodies | 74 of 74 | 6.9 / 24.0 / 53.9 s | 19.8 / 47.5 / 78.9 s (the 46 with text; the other 28 called a tool, 20 of them after streamed thinking) | 92 tok/s | 11 (48% / 16%) |
 | 2x (121) | 115 of 121; 6 refused, "503 blocks" (no KV room at the time) | 12.2 / 40.9 / 88.3 s | not measured | 32 tok/s | 13 (82% / 70%) |
 
-At 1x, by the daemon's own log of the first run, over all 74 (its first
-token counts from the request's hand-off to the engine, after the images
-are encoded and any wait for its turn, so it is the client's less both):
-the images encoded in 2.26 s p50 (the 69 with images), the first token
-4.6 s p50 (15 s p50 for the 23 with more than 30,000 tokens to read past
-the cached prefix), replies 1,192 tokens p50 and their thinking 1,025 p50
-(each its own median: 45 of the 74 at the budget), a whole reply 20 s p50
-(65 s p90), from the request's arrival. That 20 s is
-not comparable with the rerun's 19.8 s: other run, all 74 against the 46
-with text, the daemon's clock against the client's. Far worse than Block
+At 1x, by the daemon's own log of the first run, over all 74 unless named
+(its first token counts from the request's hand-off to the engine, after
+the images are encoded and any wait for its turn, so it is the client's
+less both): the images encoded in 2.26 s p50 (the 69 with images), the
+first token 4.6 s p50 (15 s p50 for the 23 with more than 30,000 tokens to
+read past the cached prefix), replies 1,192 tokens p50 and their thinking
+1,025 p50 (each its own median: 45 of the 74 at the budget), a whole reply
+20 s p50 (65 s p90), from the request's arrival. That 20 s is not
+comparable with the rerun's 19.8 s: other run, all 74 against the 46 with
+text, the daemon's clock against the client's. Far worse than Block
 12's driver at 1x (cached first token 0.36 s, 4 at once at most) on three
 counts this replay makes its worst: every prompt cold (prod's next turn
 finds its prefix warm), every image encoded anew (the bot keeps its
 encodings in RAM, §6B.3), and the thinking, which is prod's own: 62 of the
 74 replies thought, 45 to the end of the 1,024-token budget, before the
-text its user sees (in the rerun, first text less first token per reply
+reply's text or call (in the rerun, first text less first token per reply
 over the 46, by the replay's own percentiles: p50 9.7 s, p90 39.2 s), and
 held the card that much longer; the three together keep up to 11 to 13 on
 the card at once. The budget is the owner's (Waiting on the owner).
@@ -2235,10 +2235,12 @@ the driver, not real requests).
 - **Not yet measured, before the bot's traffic moves:** the side by side
   with thinking on and past 32K (prod keeps thinking on, the cap is 32-64K;
   vLLM's scripts serve 32,768 at most); `response_format` JSON validity on
-  real requests (the §8A gate ran on 250 of prod's requests, Block 14: KL,
-  greedy agreement and tool-call validity, not §8A's 10,000 moments; calls
-  are held to their schemas by the grammar, §5.6); the owner's own test
-  images through the bot.
+  real requests (the gate ran on 250 of the §8A corpus's requests, Block 14,
+  greedy with thinking off, histories under 20K: KL, greedy agreement and
+  the calls' validity, arguments JSON, a declared tool and its required
+  parameters, not §8A's 10,000 moments; it counts JSON answers too, but
+  none of the 250 asks for one; calls are held to their schemas by the
+  grammar, §5.6); the owner's own test images through the bot.
 - **The switch itself, each step the owner's order:** prod's schema changes
   (below: the two of §6.5 and `queue_stages.stage`, all three on the test
   DB already); prod's rows: a `BURROW` provider for the local model,
@@ -2317,9 +2319,11 @@ the driver, not real requests).
   2,500; an explicit `reasoning.max_tokens` is taken as given, at least
   1), and in the first 1x replay Gemma spent all of it on 45 of the 74
   requests (1,025 tokens before the reply's text or call), 193 to 1,003 on
-  17 more, and 3 on the other 12: the most of a request's time on the card
-  for most of them, and, with the replay's cold prompts and images encoded
-  anew, up to 13 conversations at once at twice prod's busiest rate. A
+  17 more, and 3 on the other 12: more than half of a request's time from
+  its arrival for 30 of those 45 (34 of the 74; its reasoning tokens at its
+  own reply rate, against its total), and, with the replay's cold prompts
+  and images encoded anew, up to 13 conversations at once at twice prod's
+  busiest rate. A
   lower floor for this model (512 or 256: a quality change, to be gated
   against the 1,024 replies) or thinking off for it would cut that; the
   owner's call.

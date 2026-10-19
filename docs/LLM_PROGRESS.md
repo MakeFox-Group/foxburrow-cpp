@@ -2172,33 +2172,36 @@ the VM's firewall keeps its port from glucose):
 rebuilt at the proposed 44,000, `corpus-img-44000.jsonl`; one body each of
 distinct users, so each prompt read cold but for the shared system blocks,
 93% with images, each encoded anew; thinking as the bot asks it, effort low:
-a 1,024-token budget, which every reply of the first 1x run spent, 1,025
-reasoning tokens with the channel's close, by the daemon's log; the rerun's
-reasoning counts were not kept):
+a 1,024-token budget. By the daemon's log of the first 1x run, 45 of the 74
+replies spent all of it (1,025 reasoning tokens with the channel's close),
+17 spent 193 to 1,003, and 12 spent 3; the rerun's reasoning counts were
+not kept):
 
 | prod's busiest 15 minutes at | answered | first token, its thinking's: p50 / p90 / max | first token of the reply's own text (what its user waits for) | reply rate p50 | at once, at most (2+ / 4+ of the time) |
 |---|---|---|---|---|---|
 | 1x (74 requests) | 74 of 74 | 6.6 / 19.5 / 39.7 s | not measured (rerun below) | 93 tok/s | 11 (47% / 17%) |
-| 1x again, the same 74 bodies | 74 of 74 | 6.9 / 24.0 / 53.9 s | 19.8 / 47.5 / 78.9 s (the 46 with text; the other 28 called a tool, 20 of them after thinking) | 92 tok/s | 11 (48% / 16%) |
+| 1x again, the same 74 bodies | 74 of 74 | 6.9 / 24.0 / 53.9 s | 19.8 / 47.5 / 78.9 s (the 46 with text; the other 28 called a tool, 20 of them after streamed thinking) | 92 tok/s | 11 (48% / 16%) |
 | 2x (121) | 115 of 121; 6 refused, "503 blocks" (no KV room at the time) | 12.2 / 40.9 / 88.3 s | not measured | 32 tok/s | 13 (82% / 70%) |
 
 At 1x, by the daemon's own log of the first run, over all 74 (its first
 token counts from the request's hand-off to the engine, after the images
 are encoded and any wait for its turn, so it is the client's less both):
-the images encoded in 2.25 s p50, the first token 4.6 s p50 (for cold reads
-past 30K, 15 s p50), replies 1,192 tokens p50 of which 1,025 thinking, a
-whole reply 20 s p50 (65 s p90), from the request's arrival. That 20 s is
+the images encoded in 2.26 s p50 (the 69 with images), the first token
+4.6 s p50 (15 s p50 for the 23 with more than 30,000 tokens to read past
+the cached prefix), replies 1,192 tokens p50 and their thinking 1,025 p50
+(each its own median: 45 of the 74 at the budget), a whole reply 20 s p50
+(65 s p90), from the request's arrival. That 20 s is
 not comparable with the rerun's 19.8 s: other run, all 74 against the 46
 with text, the daemon's clock against the client's. Far worse than Block
 12's driver at 1x (cached first token 0.36 s, 4 at once at most) on three
 counts this replay makes its worst: every prompt cold (prod's next turn
 finds its prefix warm), every image encoded anew (the bot keeps its
-encodings in RAM, §6B.3), and the thinking, which is prod's own: every reply
-spends its whole 1,024-token budget before the text its user sees (in the
-rerun, first text less first token per reply over the 46, by the replay's
-own percentiles: p50 9.7 s, p90 39.2 s), and holds the card that much
-longer; the three together keep up to 11 to 13 on the card at once. The budget is the owner's
-(Waiting on the owner).
+encodings in RAM, §6B.3), and the thinking, which is prod's own: 62 of the
+74 replies thought, 45 to the end of the 1,024-token budget, before the
+text its user sees (in the rerun, first text less first token per reply
+over the 46, by the replay's own percentiles: p50 9.7 s, p90 39.2 s), and
+held the card that much longer; the three together keep up to 11 to 13 on
+the card at once. The budget is the owner's (Waiting on the owner).
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
@@ -2231,12 +2234,10 @@ the driver, not real requests).
   encodings (twice the text's KL, its leading agreement).
 - **Not yet measured, before the bot's traffic moves:** the side by side
   with thinking on and past 32K (prod keeps thinking on, the cap is 32-64K;
-  vLLM's scripts serve 32,768 at most); the §8A gates on real requests
-  (10,000 prod moments: KL and greedy agreement, tool-call and argument
-  validity, `response_format` JSON validity; the owner, 2026-10-18: "YOU
-  look at prod to get the numbers, ONCE, then test": the corpus tools are
-  built, Block 13, and the one prod read is next; calls are held to their schemas by the
-  grammar, §5.6, but not yet counted on real traffic); the owner's own test
+  vLLM's scripts serve 32,768 at most); `response_format` JSON validity on
+  real requests (the §8A gate ran on 250 of prod's requests, Block 14: KL,
+  greedy agreement and tool-call validity, not §8A's 10,000 moments; calls
+  are held to their schemas by the grammar, §5.6); the owner's own test
   images through the bot.
 - **The switch itself, each step the owner's order:** prod's schema changes
   (below: the two of §6.5 and `queue_stages.stage`, all three on the test
@@ -2314,13 +2315,14 @@ the driver, not real requests).
   effort low; the daemon maps an effort as OpenRouter does (20% of
   max_tokens for low, held between 1,024 and 32,000: 1,024 for the bot's
   2,500; an explicit `reasoning.max_tokens` is taken as given, at least
-  1), and Gemma spent all of it on every request of the first 1x replay
-  (74 of 74): 1,025 tokens before the reply's text or call, the most of a
-  request's time on the card, and, with the replay's cold prompts and
-  images encoded anew, up to 13 conversations at once at twice prod's
-  busiest rate. A lower floor for this model (512 or 256: a quality
-  change, to be gated against the 1,024 replies) or thinking off for it
-  would cut that; the owner's call.
+  1), and in the first 1x replay Gemma spent all of it on 45 of the 74
+  requests (1,025 tokens before the reply's text or call), 193 to 1,003 on
+  17 more, and 3 on the other 12: the most of a request's time on the card
+  for most of them, and, with the replay's cold prompts and images encoded
+  anew, up to 13 conversations at once at twice prod's busiest rate. A
+  lower floor for this model (512 or 256: a quality change, to be gated
+  against the 1,024 replies) or thinking off for it would cut that; the
+  owner's call.
 - **The local model's history budget: 44,000 proposed** (Block 14). The
   bot gives a model its `llm_models.context_length` as the history's
   budget, counted in the model's tiktoken encoding, the system blocks, the

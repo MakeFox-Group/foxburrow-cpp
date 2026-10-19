@@ -111,38 +111,64 @@ Qwen3Model shape_model(const TextEmbedderShape& shape) {
 
 }  // namespace
 
-bool is_text_embedder_dir(const std::filesystem::path& dir) {
+namespace {
+
+// What a directory's files say, as far as these two predicates read them.
+struct DirClass {
+    bool qwen3 = false;      // config.json's model_type "qwen3"
+    bool embedder = false;   // and a text embedder (is_text_embedder_dir)
+};
+
+DirClass classify(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto config = dir / "config.json";
     const auto modified = fs::last_write_time(config, ec);
-    if (ec) return false;
-    // (classified once per config.json as written: this runs on the claim path)
+    if (ec) return {};
+    // (classified once per state of the files it reads: config.json's time,
+    // and whether the sentence-transformers markers are there. It runs on the
+    // claim path.)
+    std::error_code ec_st, ec_pool;
+    const bool st_marker = fs::exists(dir / "config_sentence_transformers.json", ec_st);
+    const bool pooling = fs::is_directory(dir / "1_Pooling", ec_pool);
+    using Key = std::tuple<fs::file_time_type, bool, bool>;
     static std::mutex mutex;
-    static std::map<std::string, std::pair<fs::file_time_type, bool>> known;
+    static std::map<std::string, std::pair<Key, DirClass>> known;
+    const Key state{modified, st_marker, pooling};
     {
         std::lock_guard lock(mutex);
         const auto found = known.find(config.string());
-        if (found != known.end() && found->second.first == modified) return found->second.second;
+        if (found != known.end() && found->second.first == state) return found->second.second;
     }
-    // A Qwen3 decoder laid out as sentence-transformers keeps an embedding
-    // model (its pooling described beside it): a Qwen3 LLM or reranker in the
-    // directory is not one, and is not served as one.
-    bool embedder = false;
+    DirClass result;
     try {
         const auto parsed = read_config(dir);
+        result.qwen3 = parsed.value("model_type", std::string()) == "qwen3";
         bool architecture = false;
         if (parsed.contains("architectures") && parsed.at("architectures").is_array())
             for (const auto& a : parsed.at("architectures"))
                 architecture = architecture || (a.is_string() && (a == "Qwen3ForCausalLM" || a == "Qwen3Model"));
-        embedder = parsed.value("model_type", std::string()) == "qwen3" && architecture &&
-                   (fs::exists(dir / "config_sentence_transformers.json", ec) || fs::is_directory(dir / "1_Pooling", ec));
+        result.embedder = result.qwen3 && architecture && (st_marker || pooling);
     } catch (...) {
-        embedder = false;
+        result = {};
     }
     std::lock_guard lock(mutex);
-    known[config.string()] = {modified, embedder};
-    return embedder;
+    known[config.string()] = {state, result};
+    return result;
+}
+
+}  // namespace
+
+// A Qwen3 decoder laid out as sentence-transformers keeps an embedding model
+// (its pooling described beside it): a Qwen3 LLM or reranker in the directory
+// is not one, and is not served as one.
+bool is_text_embedder_dir(const std::filesystem::path& dir) {
+    return classify(dir).embedder;
+}
+
+// Any Qwen3 (an embedder or not): never a vision tower (EmbedderCache).
+bool is_qwen3_dir(const std::filesystem::path& dir) {
+    return classify(dir).qwen3;
 }
 
 // The embedder's master: one per weight file, in the embedder pool, with the
@@ -242,6 +268,10 @@ protected:
         const auto stats = restore_module_from_host(*loaded->model, *master(), dev, c10::kBFloat16);
         if (!stats.missing.empty() || !stats.shape_mismatches.empty())
             throw std::runtime_error("text embedder host master and device structure disagree");
+        // (an INT8 linear's weight held as the GEMM multiplies by it, once:
+        // otherwise every forward transposes every weight again)
+        if (shape_.int8)
+            for (auto& [name, linear] : decoder_linears(loaded->model)) linear->hold_int8_transposed();
         loaded->model->eval();
         loaded->bytes = resident_module_bytes(*loaded->model, dev);
         const std::size_t footprint = loaded->bytes;
@@ -317,18 +347,24 @@ std::vector<std::int64_t> text_embedder_tokens(const std::shared_ptr<ModelBase>&
                                                bool& truncated) {
     const auto model = as_text_embedder(prepared);
     // Only the first kTextEmbedMaxTokens - 1 tokens are kept, so a long text is
-    // read from a prefix far longer than they can come from (64 bytes a token;
-    // cut on a UTF-8 boundary), its tail never tokenised; should the prefix
-    // give too few, the whole text is. The tokens kept are the same either way.
-    constexpr std::size_t kPrefixBytes = static_cast<std::size_t>(kTextEmbedMaxTokens) * 64;
+    // read from a prefix far longer than they can come from (64 bytes a token
+    // first), growing fourfold while it gives too few, the whole text last: a
+    // huge text's tail is never tokenised. A prefix is cut back to the last
+    // whitespace before its end (on a UTF-8 boundary, should it hold none), so
+    // no word is split there, and the tokens kept, thousands before the cut,
+    // are the whole text's.
     std::vector<std::int64_t> ids;
-    if (text.size() > kPrefixBytes) {
-        std::size_t cut = kPrefixBytes;
+    for (std::size_t prefix = static_cast<std::size_t>(kTextEmbedMaxTokens) * 64;; prefix *= 4) {
+        if (text.size() <= prefix) {
+            ids = model->tokenizer().encode(text);
+            break;
+        }
+        std::size_t cut = prefix;
         while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+        const auto space = text.find_last_of(" \t\r\n", cut);
+        if (space != std::string::npos && space > cut / 2) cut = space;
         ids = model->tokenizer().encode(text.substr(0, cut));
-        if (static_cast<std::int64_t>(ids.size()) < kTextEmbedMaxTokens) ids = model->tokenizer().encode(text);
-    } else {
-        ids = model->tokenizer().encode(text);
+        if (static_cast<std::int64_t>(ids.size()) >= kTextEmbedMaxTokens) break;
     }
     truncated = static_cast<std::int64_t>(ids.size()) > kTextEmbedMaxTokens - 1;
     if (truncated) ids.resize(static_cast<std::size_t>(kTextEmbedMaxTokens - 1));
@@ -385,6 +421,9 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
         const auto loaded = restore_module_from_host(*shape, *source, torch::kMeta, c10::kBFloat16);
         TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
                     "text embedder prepared source does not match its module");
+        // (held as materialise holds them: an INT8 weight transposed and padded)
+        if (model->shape().int8)
+            for (auto& [name, linear] : decoder_linears(shape)) linear->hold_int8_transposed();
         plan.resident_weights_bytes = weights.live_bytes();
     }
     plan.initial_h2d_bytes = source->bytes();
@@ -407,10 +446,11 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     plan.activation_bytes = memory.peak_bytes() > output ? memory.peak_bytes() - output : 0;
     if (model->shape().int8) {
         // An INT8 linear's own temporaries beside what the trace counts (its
-        // output): the rotated activation (bf16) and its int8 rows with their
-        // scales, both padded to the GEMM's multiples, and the int32 product,
-        // padded and then its narrowed copy (int8_convrot_linear). Added at the
-        // largest linear's, one linear's live at a time.
+        // output), int8_convrot_linear's with its weight held transposed: the
+        // activation's int8 rows (rotated and quantised in one pass: the rotated
+        // bf16 is never written) and their scales, the rows padded to the
+        // GEMM's multiples, and the int32 product, padded and then its narrowed
+        // copy. Added at the largest linear's, one linear's live at a time.
         const auto& g = model->shape().geometry;
         const std::int64_t rows = tokens, padded = (tokens + 31) / 32 * 32;
         const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
@@ -419,8 +459,7 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
             {g.intermediate, g.hidden}, {g.heads * g.head_width, g.hidden}};
         std::size_t extra = 0;
         for (const auto& [k, n] : linears) {
-            const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k * 2)) +
-                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
+            const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
                 aligned_device_tensor_bytes(static_cast<std::size_t>(rows * 4)) +
                 aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(k))) +
                 aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(n) * 4)) +
@@ -489,8 +528,11 @@ std::shared_ptr<ModelBase> TextEmbedderCache::prepare(const std::string& request
     const ModelSource source(dir / "model.safetensors");
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Qwen3TextEmbedder, name};
-    // (the file's content names the representation: an INT8 file is another file)
-    key.hash = component_representation_hash(payload_hash_of(source.content_tag()), c10::kBFloat16, "qwen3_text_embedder");
+    // (the file's content names it; the label says which of the two forms it is)
+    const auto first = source.get("layers.0.self_attn.q_proj.weight");
+    const bool int8 = first && first->dtype == "I8";
+    key.hash = component_representation_hash(payload_hash_of(source.content_tag()), c10::kBFloat16,
+                                             int8 ? "qwen3_text_embedder_int8" : "qwen3_text_embedder");
     {
         std::unique_lock lk(meta_mu_);
         prepared_keys_[name] = key;

@@ -15,7 +15,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or
 #include "foxburrow/stage_resource_plan.hpp"
-#include "foxburrow/text_embedder.hpp"   // is_text_embedder_dir: those directories are not towers
+#include "foxburrow/text_embedder.hpp"   // is_qwen3_dir: those directories are not towers
 #include "foxburrow/weights.hpp"
 
 #include <ATen/Context.h>
@@ -138,8 +138,8 @@ std::filesystem::path resolve(const std::vector<std::filesystem::path>& dirs, co
         std::error_code ec;
         if (!fs::is_directory(d, ec)) continue;
         auto candidate = d / name / "model.safetensors";
-        // (a text embedder's directory is TextEmbedderCache's, not a tower)
-        if (fs::exists(candidate, ec) && !is_text_embedder_dir(d / name)) return candidate;
+        // (a Qwen3's directory, a text embedder's or not, is never a tower)
+        if (fs::exists(candidate, ec) && !is_qwen3_dir(d / name)) return candidate;
     }
     return {};
 }
@@ -232,7 +232,7 @@ std::vector<std::string> EmbedderCache::available_names() const {
         for (auto& entry : fs::directory_iterator(d, ec)) {
             std::error_code ec2;
             if (entry.is_directory(ec2) && fs::exists(entry.path() / "model.safetensors", ec2) &&
-                !is_text_embedder_dir(entry.path()))
+                !is_qwen3_dir(entry.path()))
                 names.insert(entry.path().filename().string());
         }
     }

@@ -56,8 +56,12 @@ struct LoadedTextEmbedder {
     std::size_t bytes = 0;
 };
 
-// Whether `dir` holds a text embedder (its config.json of model_type "qwen3").
+// Whether `dir` holds a text embedder (above: a Qwen3 in sentence-transformers'
+// layout).
 bool is_text_embedder_dir(const std::filesystem::path& dir);
+// Whether `dir` holds any Qwen3 (config.json's model_type "qwen3"), an
+// embedder or not: never a vision tower, whatever else it is.
+bool is_qwen3_dir(const std::filesystem::path& dir);
 
 // The encode stage's exact plan for a text of `tokens` tokens on `card`.
 StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,

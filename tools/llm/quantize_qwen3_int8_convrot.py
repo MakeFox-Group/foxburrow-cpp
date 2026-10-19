@@ -55,8 +55,11 @@ def main():
     out, worst = {}, 0.0
     for key, tensor in tensors(src):
         name = key.removeprefix("model.")
-        is_linear = name.startswith("layers.") and name.endswith(".weight") and \
-            name.removesuffix(".weight").split(".", 2)[2] in LINEARS
+        # (an LM head is never read by an embedder: a source that has one untied leaves it out)
+        if name.startswith("lm_head."):
+            continue
+        parts = name.removesuffix(".weight").split(".", 2)
+        is_linear = name.startswith("layers.") and name.endswith(".weight") and len(parts) == 3 and parts[2] in LINEARS
         if not is_linear:
             out[name] = tensor.to(torch.bfloat16).contiguous()
             continue
@@ -79,8 +82,10 @@ def main():
                  "modules.json"):
         if (src / name).exists():
             shutil.copy2(src / name, dst / name)
-    if (src / "1_Pooling").is_dir():
-        shutil.copytree(src / "1_Pooling", dst / "1_Pooling", dirs_exist_ok=True)
+    # (sentence-transformers' module directories, which modules.json names)
+    for module in ("1_Pooling", "2_Normalize"):
+        if (src / module).is_dir():
+            shutil.copytree(src / module, dst / module, dirs_exist_ok=True)
     print(f"{len(out)} tensors to {dst / 'model.safetensors'}; worst row rounding error {worst:.4f}")
 
 

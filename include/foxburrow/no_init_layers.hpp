@@ -306,7 +306,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // multiplying an unrotated activation against it computes a different
             // function. See int8_convrot.hpp.
             out = foxburrow::int8cr::int8_convrot_linear(
-                input, weight_int8, weight_int8_scale, bias, int8_convrot_group_);
+                input, weight_int8, weight_int8_scale, bias, int8_convrot_group_,
+                /*weight_transposed=*/int8_weight_transposed_);
         } else if (nvfp4_w4a16_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
             // Weight-only: 4-bit weights stay packed and resident, activations
             // stay bf16. See use_nvfp4_weight_only for why this and not the
@@ -1518,6 +1519,18 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         }
         int8_convrot_group_ = group_size;
         int8_convrot_       = true;
+        int8_weight_transposed_ = false;
+    }
+
+    // A resident INT8 linear's weight held as the [K, N] (padded) the GEMM
+    // multiplies by, made ONCE here (int8_convrot_transposed), so no forward
+    // transposes it again: each call otherwise copied the whole weight. The
+    // buffer holds that form from here on; the scale is unchanged.
+    void hold_int8_transposed() {
+        TORCH_CHECK(int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0 && !int8_weight_transposed_,
+                    "hold_int8_transposed needs a resident, untransposed INT8 weight");
+        bind_inference_tensor(weight_int8, foxburrow::int8cr::int8_convrot_transposed(weight_int8));
+        int8_weight_transposed_ = true;
     }
 
     // W4A8 (asym_w4a8_int8, symmetric): packed nibbles stay RESIDENT at 4 bits;
@@ -1604,6 +1617,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     torch::Tensor weight_int8_scale;       // [N] or [N, 1] fp32, per-output-channel
     bool int8_convrot_registered_ = false;
     bool int8_convrot_ = false;
+    bool int8_weight_transposed_ = false;   // (hold_int8_transposed)
     int64_t int8_convrot_group_ = 256;
 
     torch::Tensor weight_scale_plain;      // [N, K/16] e4m3, unswizzled

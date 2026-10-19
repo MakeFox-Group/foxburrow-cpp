@@ -414,7 +414,7 @@ private:
     std::optional<Chunk> chunk_;
     // (engine thread) A chunk served another read ahead of the oldest (by
     // Sequence::order) and did not finish that one, and none has served the
-    // oldest since: the next is taken in admission order.
+    // oldest since: the next offers the oldest its budget first.
     bool passed_over_ = false;
     // (under mu_) chunks launched (each counted before its landing host
     // function is queued), and the count as of the last landing or

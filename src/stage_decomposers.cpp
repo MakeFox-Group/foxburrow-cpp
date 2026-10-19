@@ -1702,9 +1702,17 @@ bool sdxl_denoise_fusion_compatible(const std::shared_ptr<Stage>& left,
     const auto an = actx->encoded.by_text.find(ar.negative_prompt);
     const auto bp = bctx->encoded.by_text.find(br.positive_prompt);
     const auto bn = bctx->encoded.by_text.find(br.negative_prompt);
-    return ap != actx->encoded.by_text.end() && an != actx->encoded.by_text.end()
-        && bp != bctx->encoded.by_text.end() && bn != bctx->encoded.by_text.end()
-        && actx->encoded.by_text.contains("") && bctx->encoded.by_text.contains("");
+    if (ap == actx->encoded.by_text.end() || an == actx->encoded.by_text.end()
+        || bp == bctx->encoded.by_text.end() || bn == bctx->encoded.by_text.end()
+        || !actx->encoded.by_text.contains("") || !bctx->encoded.by_text.contains(""))
+        return false;
+    // The same padded chunk count. The cohort's plan is its first member's
+    // (that member's prompts padded to the longer of the two), while the
+    // fused run pads every member to the longest across the cohort: a member
+    // with more chunks made a cross-attention geometry the plan never
+    // declared ("attention geometry was not declared before stage admission").
+    return std::max(ap->second.num_chunks, an->second.num_chunks)
+        == std::max(bp->second.num_chunks, bn->second.num_chunks);
 }
 
 std::shared_ptr<Stage> make_sdxl_denoise_composite(

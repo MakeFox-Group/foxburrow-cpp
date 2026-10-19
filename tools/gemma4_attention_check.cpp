@@ -156,18 +156,60 @@ double max_diff(const torch::Tensor& a, const torch::Tensor& b) {
 // A tensor's bits, for comparing pools of any element exactly.
 torch::Tensor bits(const torch::Tensor& t) { return t.view(t.element_size() == 1 ? torch::kUInt8 : torch::kInt16); }
 
-// The kernels' fp8 decode against torch's (both exact), every byte that is a
-// finite value (the pool never holds another: the writes saturate).
+// The kernels' fp8 decode against torch's (both exact), every byte: a finite
+// value or an infinity bit for bit, a NaN a NaN (its payload aside).
 void decode_check(torch::ScalarType dtype, const torch::Device& device) {
     const auto bytes = torch::arange(256, torch::TensorOptions().dtype(torch::kInt32)).to(torch::kUInt8).to(device);
     const auto fp8 = bytes.view(dtype);
     const auto want = fp8.to(torch::kBFloat16);
-    const auto finite = torch::isfinite(want);
     const auto got = kv_widen(fp8);
-    const bool same = torch::equal(bits(got).masked_select(finite), bits(want).masked_select(finite));
+    const auto nan = torch::isnan(want);
+    const bool same = torch::equal(nan, torch::isnan(got))
+                   && torch::equal(bits(got).masked_select(nan.logical_not()), bits(want).masked_select(nan.logical_not()));
     if (!same) ++failures;
-    std::printf("decode of the %lld finite values: %s\n", static_cast<long long>(finite.sum().item<std::int64_t>()),
+    std::printf("decode of all 256 bytes (%lld NaN): %s\n", static_cast<long long>(nan.sum().item<std::int64_t>()),
                 same ? "identical to torch's" : "DIFFERS from torch's");
+}
+
+// The kernels' fp8 encode (a KV write) against torch's rounding of the same
+// bf16 values (round to nearest even), one token a row; then a value past
+// the largest finite one, which must saturate (torch's does not: checked
+// alone).
+void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device& device) {
+    Step s;
+    for (int b = 0; b < 4; ++b) s.add_run(b, 100 + 977 * b, 1);
+    const auto step = upload(s, f.tables);
+    const auto opts = torch::TensorOptions().device(device);
+    auto k = (torch::randn({4, 8, 256}, opts) * 2.0).to(torch::kBFloat16);
+    const auto v = (torch::randn({4, 8, 256}, opts) * 2.0).to(torch::kBFloat16);
+    const float big = dtype == torch::kFloat8_e4m3fn ? 1000.f : 1e6f;
+    k.index_put_({0, 0, 0}, big);
+    k.index_put_({0, 0, 1}, -big);
+    auto pool = torch::zeros({kPoolPages, 5, kRegion}, opts.dtype(dtype));
+    kv_write_sliding(pool, kSlidingGroup, kSlidingSlot, k, v, step);
+    const auto flat = pool.view({-1});
+    bool same = true;
+    for (int b = 0; b < 4; ++b) {
+        const int pos = s.positions[static_cast<std::size_t>(b)];
+        const auto page = f.host_tables[static_cast<std::size_t>((kSlidingGroup * kRows + b) * kMaxPages + pos / 16)];
+        const long long base = (static_cast<long long>(page) * 5 + kSlidingSlot) * kRegion;
+        for (int head = 0; head < 8; ++head) {
+            const long long kat = base + (static_cast<long long>(head) * 16 + pos % 16) * 256;
+            const auto got_k = flat.narrow(0, kat, 256), got_v = flat.narrow(0, kat + 8 * 16 * 256, 256);
+            auto want_k = k[b][head].to(dtype), want_v = v[b][head].to(dtype);
+            if (b == 0 && head == 0) {   // the saturated two, alone
+                const auto top = torch::tensor({big, -big}).to(device).clamp(-448.f, 448.f);
+                const auto largest = dtype == torch::kFloat8_e4m3fn ? top : torch::tensor({57344.f, -57344.f}).to(device);
+                same = same && torch::equal(bits(got_k.narrow(0, 0, 2).contiguous()), bits(largest.to(dtype)));
+                want_k = torch::cat({got_k.narrow(0, 0, 2), want_k.narrow(0, 2, 254)});
+            }
+            same = same && torch::equal(bits(got_k.contiguous()), bits(want_k.contiguous()))
+                        && torch::equal(bits(got_v.contiguous()), bits(want_v.contiguous()));
+        }
+    }
+    if (!same) ++failures;
+    std::printf("encode of 4 tokens' K and V, two values past the largest among them: %s\n",
+                same ? "identical to torch's rounding, the two saturated" : "DIFFERS");
 }
 
 // An fp8 pool's output against the bf16 pool's: the rounding's cost.
@@ -424,7 +466,10 @@ int main(int argc, char** argv) {
         std::printf("\n== pool of %s ==\n", c10::toString(dtype));
         f.pool = dtype == torch::kBFloat16 ? f.bf16 : f.bf16.to(dtype);
         f.wide = f.pool.to(torch::kBFloat16);
-        if (dtype != torch::kBFloat16) decode_check(dtype, device);
+        if (dtype != torch::kBFloat16) {
+            decode_check(dtype, device);
+            encode_check(f, dtype, device);
+        }
         checks(f, rng, device);
         times(f);
     }

@@ -553,8 +553,8 @@ int main(int argc, char** argv) {
         return free;
     };
     c10::cuda::CUDACachingAllocator::emptyCache();
-    const std::int64_t page_bytes = kLayersPerGroup * kRegion * 2;
     EngineConfig config;
+    const std::int64_t page_bytes = kv_page_bytes(config.kv_dtype);
     config.slots = 32;
     config.context = 65536;
     config.step_tokens = 2048;

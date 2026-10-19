@@ -2301,8 +2301,9 @@ int main(int argc, char** argv) {
         // The LLM card is no Gpu of the scheduler's, but its KV pages move to
         // and from RAM through a ring of its own (the CPU KV tier, LLM_DESIGN
         // §6A.3: that card has no other traffic). Two buffers (a quarter of
-        // an image card's ring's pinned RAM): its copies are a page (640 KiB)
-        // at a time, a write-back's and a restore's, from one free list (two
+        // an image card's ring's pinned RAM): its copies are a page (640 KiB
+        // of bf16, 320 of fp8, [llm] kv_dtype) at a time, a write-back's and a
+        // restore's, from one free list (two
         // restores may hold both; a copy waits for a buffer, never fails).
         std::vector<std::size_t> device_buffers;
         if (llm_card) {

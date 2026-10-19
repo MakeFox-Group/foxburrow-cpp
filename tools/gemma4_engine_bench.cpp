@@ -93,7 +93,11 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--no-speculate") {
             speculate = false;
             drop(i--, 1);
-        } else if (std::string(argv[i]) == "--kv" && i + 1 < argc) {
+        } else if (std::string(argv[i]) == "--kv") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--kv needs a value: bf16, fp8_e4m3 or fp8_e5m2\n");
+                return 2;
+            }
             kv = argv[i + 1];
             drop(i--, 2);
         }

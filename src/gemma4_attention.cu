@@ -40,9 +40,9 @@ constexpr float kLog2e = 1.4426950408889634f;
 
 // The pool's element (LLM_DESIGN §5.2, [llm] kv_dtype): bf16 as the step
 // computes it, or fp8 (e4m3 or e5m2), twice the tokens in the same bytes. A
-// value is rounded to fp8 once, as it is written (round to nearest, finite
-// values saturating), and read back widened to bf16, exactly: every fp8
-// value is a bf16 value. The card has no fp8 arithmetic (sm_86): the
+// value is rounded to fp8 once, as it is written (round to nearest; past the
+// largest finite value, infinities included, saturating; a NaN stays one),
+// and read back widened to bf16, exactly: every fp8 value is a bf16 value. The card has no fp8 arithmetic (sm_86): the
 // kernels compute in bf16 and fp32 as with bf16 pages.
 struct KvBf16 {
     using T = __nv_bfloat16;
@@ -57,17 +57,27 @@ struct KvFp8 {
     // Exponent and mantissa bits, and the exponent bias's difference from bf16's.
     static constexpr unsigned kMant = I == __NV_E4M3 ? 3 : 2;
     static constexpr unsigned kRebias = I == __NV_E4M3 ? 127 - 7 : 127 - 15;
+    // (an infinity or a value past the largest saturates to the largest; a
+    // NaN stays a NaN)
     __device__ static T enc(__nv_bfloat16 x) { return __nv_cvt_float_to_fp8(__bfloat162float(x), __NV_SATFINITE, I); }
     // The bf16 of the same value, in integer operations (the card has no fp8
     // conversion; cuda_fp8.h's went by way of fp16 and fp32): a normal value's
     // exponent rebiased and mantissa moved up; a subnormal one, m units of
     // the least step, is m times that step, exactly representable in fp32 and
-    // in bf16. (No infinity or NaN is ever written: enc saturates.)
+    // in bf16. A NaN (e4m3fn's S.1111.111, e5m2's exponent 31 with a
+    // mantissa) is a bf16 NaN, e5m2's infinity an infinity: a NaN that
+    // reached the cache must surface as it does from a bf16 pool, not read
+    // back as 480 (e4m3fn) or 114,688 (e5m2) taking the softmax over.
     __device__ static __nv_bfloat16 dec(T v) {
         const unsigned b = v, sign = (b & 0x80u) << 8, em = b & 0x7Fu;
         constexpr float kStep = I == __NV_E4M3 ? 0x1p-9f : 0x1p-16f;   // 2^(1 - bias - mantissa bits)
-        const unsigned bits = em >> kMant ? sign | ((em << (7 - kMant)) + (kRebias << 7))
-                                          : sign | (__float_as_uint(static_cast<float>(em) * kStep) >> 16);
+        unsigned bits = em >> kMant ? sign | ((em << (7 - kMant)) + (kRebias << 7))
+                                    : sign | (__float_as_uint(static_cast<float>(em) * kStep) >> 16);
+        if constexpr (I == __NV_E4M3) {
+            if (em == 0x7Fu) bits = sign | 0x7FC0u;
+        } else {
+            if (em >= 0x7Cu) bits = sign | (em == 0x7Cu ? 0x7F80u : 0x7FC0u);
+        }
         return __ushort_as_bfloat16(static_cast<unsigned short>(bits));
     }
 };
@@ -319,8 +329,9 @@ __device__ __forceinline__ int swz(int row, int col) {
 }
 
 // The shape of one kernel instantiation. MT query tokens per tile, N keys per
-// KV tile, eight warps.
-template <bool kGlobal, int MT, int N>
+// KV tile, eight warps; kRegs: an fp8 pool's next tile fetched into
+// registers while this one computes (flash_kernel), one stage then.
+template <bool kGlobal, int MT, int N, bool kRegs = false>
 struct Flash {
     static constexpr int D = kGlobal ? kGlobalD : kSlidingD;
     static constexpr int KV = kGlobal ? kGlobalKv : kSlidingKv;
@@ -349,8 +360,9 @@ struct Flash {
     // sliding prompt kernel: 0.848 → 0.785 ms a 2048-token chunk at 28,672);
     // else one at a time. (The global prompt kernel, two stages of 16 keys:
     // 52.0 → 52.7 ms, no faster, its MMAs and softmax taking turns behind
-    // the block's barriers; it keeps one stage of 32.)
-    static constexpr int STAGES = MT > 1 && Q_BYTES + 4 * KV_BYTES + M * 16 + 2 * N * 4 <= 99 * 1024 ? 2 : 1;
+    // the block's barriers; it keeps one stage of 32.) A kernel prefetching
+    // into registers has the next tile in them, not in a second stage.
+    static constexpr int STAGES = MT > 1 && !kRegs && Q_BYTES + 4 * KV_BYTES + M * 16 + 2 * N * 4 <= 99 * 1024 ? 2 : 1;
     // per row lo, hi, alpha, l; per stage's key: present
     static constexpr int META_BYTES = M * 4 * 4 + STAGES * N * 4;
     // Q | per stage: K (S and P once QK^T is done), V (n for a global layer) | row metadata
@@ -385,9 +397,14 @@ struct FlashArgs {
     int device;                    // host side: the card the launch runs on
 };
 
+// Whether flash_kernel<kGlobal, MT, N, C> fetches its next tile into
+// registers (Flash's kRegs; why not the global prompt kernel: kPrefetch).
+template <bool kGlobal, int MT, class C>
+constexpr bool kPrefetches = !C::kWide && !(kGlobal && MT > 1);
+
 template <bool kGlobal, int MT, int N, class C>
 __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
-    using F = Flash<kGlobal, MT, N>;
+    using F = Flash<kGlobal, MT, N, kPrefetches<kGlobal, MT, C>>;
     constexpr int D = F::D, G = F::G, M = F::M;
     extern __shared__ __align__(128) unsigned char smem[];
     auto* sq = reinterpret_cast<__nv_bfloat16*>(smem);
@@ -507,7 +524,7 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     // that took it from 66.5 to 73.3 ms a 2048-token chunk at 28K (the
     // decode kernels at 4 x 64K, 0.94 → 0.86 ms; a 5070); it fetches and
     // widens a tile in one go, where the bf16 kernel loads one.
-    constexpr bool kPrefetch = !C::kWide && !(kGlobal && MT > 1);
+    constexpr bool kPrefetch = kPrefetches<kGlobal, MT, C>;
     [[maybe_unused]] uint4 raw[kLoadPairs][kParts];   // fp8: a fetched tile's bytes, this thread's
     [[maybe_unused]] bool raw_present[kLoadPairs];
     // Chunk c's key, its 8 elements from ch * 8, and its source in the region
@@ -1019,7 +1036,7 @@ int splits_for(std::int64_t blocks) {
 
 template <bool kGlobal, int MT, int N, class C>
 void launch_flash(FlashArgs a, std::int64_t tiles) {
-    using F = Flash<kGlobal, MT, N>;
+    using F = Flash<kGlobal, MT, N, kPrefetches<kGlobal, MT, C>>;   // (the kernel's own shape)
     // The shared-memory opt-in is per card: set once on each.
     static std::atomic<std::uint64_t> configured{0};
     const int device = a.device;

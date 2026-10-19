@@ -507,6 +507,16 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         const std::size_t tag_total = dispatcher.total_for_kind("tag");
         slots["tag"] = entry("tag", tag_total, tag_total, 0, 0, 0);
     }
+    // Text embeds hold no slot (Job::counts_toward_main_lane: never refused at
+    // a cap, fused into shared forwards), so their lane only reports: total
+    // and idle are the cards that can run them, busy and queued the text embed
+    // jobs placed and waiting -- how a client picks the least busy burrow.
+    if (!foxburrow::global_text_embedder_cache().available_names().empty()) {
+        const std::size_t text_total = dispatcher.total_for_capability("embed", /*subtract_running=*/false);
+        const auto text_lane = lane_busy.find("text_embed");
+        slots["text_embed"] = entry("text_embed", text_total, text_total, 0, 0,
+                                    text_lane == lane_busy.end() ? std::size_t{0} : text_lane->second.queued);
+    }
     // cpu_bake is the bounded off-GPU CPU LoRA-bake lane — a daemon-global resource, NOT a per-card
     // capability (so it's NEVER in capabilities_union / the per-cap loop / required_capability routing).
     // Its busy count is the live bake-in-flight from the SchedulerDriver, NOT TrafficStats.lane_occupancy

@@ -1571,9 +1571,8 @@ WorkQueue::live_lane_counts() const {
         if (st == JobState::Done || st == JobState::Failed
             || st == JobState::Cancelled) continue;
         // Tag runs on the tagger thread, off the shared GPU pool, and keeps its
-        // own inline admit/release -- same exclusion main_lane_in_flight makes
-        // (and for a text embed: Job::counts_toward_main_lane).
-        if (!job->counts_toward_main_lane()) continue;
+        // own inline admit/release -- same exclusion main_lane_in_flight makes.
+        if (job->sched_class() == SchedulingClass::Tag) continue;
 
         // Queued = admitted but not yet placed. That IS the overcommit holding
         // area, so it is reported as backlog rather than as an occupied slot.
@@ -1582,6 +1581,13 @@ WorkQueue::live_lane_counts() const {
             if (held) ++out[lane].queued;
             else      ++out[lane].busy;
         };
+        // A text embed holds no main-lane or embed slot
+        // (Job::counts_toward_main_lane): its own lane, so a client can still
+        // see how busy the burrow's text embedders are.
+        if (!job->counts_toward_main_lane()) {
+            bump("text_embed");
+            continue;
+        }
 
         bump("main_lane");
 

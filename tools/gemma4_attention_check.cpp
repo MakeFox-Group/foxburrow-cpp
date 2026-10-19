@@ -173,12 +173,15 @@ void decode_check(torch::ScalarType dtype, const torch::Device& device) {
 }
 
 // The kernels' fp8 encode (a KV write) against torch's rounding of the same
-// bf16 values (round to nearest even), one token a row. The first six of
+// bf16 values (round to nearest even), one token a row. The first seven of
 // the first row's first head are checked alone (torch's conversion does not
 // saturate): far past the largest finite value, both signs; a NaN, which
-// must stay one; an infinity; and two just past the largest, in the band
-// where rounding, not clamping, would go over: all but the NaN saturate.
-// Nothing else in the pool may have been written.
+// must stay one; both infinities; and two just past the largest, past the
+// midpoint to the next step where rounding, not clamping, goes over (e4m3:
+// 448's next step, 480, is NaN's pattern; 464, the midpoint, ties to even
+// 448, so 472 and 476; e5m2: 61440, the midpoint, ties to even 65536,
+// infinity, and 65024): all but the NaN saturate. No nonzero byte of the
+// pool is written outside the spans checked.
 void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device& device) {
     Step s;
     for (int b = 0; b < 4; ++b) s.add_run(b, 100 + 977 * b, 1);
@@ -190,9 +193,9 @@ void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device
     const float largest = e4m3 ? 448.f : 57344.f;
     // (each exact in bf16; the last two between the largest and the next
     // step past it)
-    const std::vector<float> edge = {e4m3 ? 1000.f : 1e6f, e4m3 ? -1000.f : -1e6f, std::nanf(""),
-                                     std::numeric_limits<float>::infinity(), e4m3 ? 456.f : 61440.f,
-                                     e4m3 ? 460.f : 65024.f};
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<float> edge = {e4m3 ? 1000.f : 1e6f, e4m3 ? -1000.f : -1e6f, std::nanf(""), inf, -inf,
+                                     e4m3 ? 472.f : 61440.f, e4m3 ? 476.f : 65024.f};
     for (std::size_t i = 0; i < edge.size(); ++i) k.index_put_({0, 0, static_cast<std::int64_t>(i)}, edge[i]);
     auto pool = torch::zeros({kPoolPages, 5, kRegion}, opts.dtype(dtype));
     kv_write_sliding(pool, kSlidingGroup, kSlidingSlot, k, v, step);
@@ -211,7 +214,7 @@ void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device
             auto want_k = k[b][head].to(dtype);
             if (b == 0 && head == 0) {
                 const auto got = got_k.narrow(0, 0, edges).to(torch::kFloat32).cpu();
-                const float expect[] = {largest, -largest, 0.f, largest, largest, largest};
+                const float expect[] = {largest, -largest, 0.f, largest, -largest, largest, largest};
                 for (long long i = 0; i < edges; ++i)
                     same = same && (i == 2 ? std::isnan(got[i].item<float>()) : got[i].item<float>() == expect[i]);
                 want_k = torch::cat({got_k.narrow(0, 0, edges), want_k.narrow(0, edges, 256 - edges)});
@@ -223,8 +226,8 @@ void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device
     const long long pool_nonzero = bits(pool).ne(0).sum().item<std::int64_t>();
     same = same && pool_nonzero == written_nonzero;
     if (!same) ++failures;
-    std::printf("encode of 4 tokens' K and V (past the largest, NaN, infinity among them): %s\n",
-                same ? "identical to torch's rounding, the edges saturated or NaN, nothing else written" : "DIFFERS");
+    std::printf("encode of 4 tokens' K and V (past the largest, NaN, infinities among them): %s\n",
+                same ? "identical to torch's rounding, the edges saturated or NaN, no stray write" : "DIFFERS");
 }
 
 // An fp8 pool's output against the bf16 pool's: the rounding's cost.

@@ -459,8 +459,9 @@ The Gemma 4 family (<https://ai.google.dev/gemma/docs/core>) is E2B, E4B, 12B
 Layer counts are from each model's `config.json` (`layer_types`), read
 2026-10-16.
 
-**Per-conversation KV** in *our* layout (§5.2: fp8, global layers storing only
-`n`, sliding layers holding only the window):
+**Per-conversation KV** in *our* layout (global layers storing only `n`,
+sliding layers holding only the window), sized here in fp8 as first planned;
+the cache built and shipped is bf16 (§5.2), twice these bytes:
 
 | Model | Global bytes / token | Sliding window per conversation | 32K conversation | 64K conversation |
 |---|---|---|---|---|
@@ -489,6 +490,11 @@ usable, not 24 GiB.
 
 For comparison, today's vLLM fits 4.67 conversations at 32K and measures
 146 tok/s single-stream.
+
+(These conversation counts are fp8's, as planned. With the bf16 cache built
+(§5.2) they halve, and measured, the daemon's pool of 10,102 pages held 11
+conversations of 32K at once and 10 of up to 60K in the driver's runs, none
+refused for room: LLM_PROGRESS, Block 12.)
 
 **Decision: keep 26B-A4B.**
 - It is by far the fastest per conversation (about 2.6× the 12B, 7× the 31B),
@@ -945,7 +951,8 @@ each read and write (`SocketDeadline`).
 ### 5.2 KV cache
 
 - **Block and slot sizes:**
-  - **A block is 16 tokens** in both groups. One block in fp8 is:
+  - **A block is 16 tokens** in both groups. One block in fp8 (as first
+    planned; bf16, built, is twice these) is:
     - global: 16 × 2 heads × 512 = 16 KiB per layer, 80 KiB for the 5 layers;
     - sliding: 16 × 8 × 256 × 2 = 64 KiB per layer, 1.6 MiB for the 25 layers.
   - **Built differently, kept (a better decision, 2026-10-16):** one pool of
@@ -988,22 +995,26 @@ each read and write (`SocketDeadline`).
     gate (§8) fp8 is not indistinguishable from bf16. Greedy, thinking off,
     each server fresh, KL(bf16 || fp8) and the leading tokens agreeing (p50):
     e4m3 7.6e-3 / 27 on 40 bot-shaped bodies up to 32K, 3.4e-3 / 21 on the
-    16 vision bodies, 1.17e-2 / 10 on 16 bodies of 52K and more; e5m2 1.6e-2
+    16 vision bodies, 1.2e-2 / 10 on 16 bodies of 52K and more; e5m2 1.6e-2
     / 15, 6.9e-3 / 33, 1.8e-2 / 14. For scale: bf16 against itself fresh is
     0 / 256 (40 of 40 identical); bf16 with a warm prefix cache against a
     fresh run 1.9e-3 / 55; foxburrow against vLLM 3.6e-3 / 43. So e4m3 moves
     the model twice as far as changing the engine does, and more the longer
-    the context. (The VM's vLLM stopgap serves with an fp8_e5m2 cache.)
-  - **Nor is it faster on this card:** an fp8 tile is half the bytes, but
-    the kernels are bound by the bytes in flight and the widening; with the
-    tiles loaded 16 bytes at a time and fetched a tile ahead (8bc0eb53), on
-    the 5070 the global decode at 4 x 64K is 0.86 ms to bf16's 0.83, the
-    sliding decode of 16 at 8K 0.12 to 0.15, a 2048-token prompt chunk at
-    28K 66.5 to 61.7 ms (global) and 1.05 to 0.87 (sliding).
+    the context. (The VM's vLLM stopgap, `serve-gemma26b-mainoff.sh`, served
+    with an fp8_e5m2 cache.)
+  - **Mostly not faster on this card:** an fp8 tile is half the bytes, but
+    the kernels are bound by the bytes in flight and the widening. With the
+    tiles loaded 16 bytes at a time and fetched a tile ahead (8bc0eb53) and
+    the NaN-keeping decode (ff70b6e6), e4m3 on the 5070, against bf16: the
+    global decode at 4 x 64K 0.89 to 0.83 ms; a 2048-token prompt chunk at
+    28K 68.4 to 61.6 ms (global) and 1.09 to 0.88 (sliding); only the
+    sliding decode of 16 at 8K faster, 0.13 to 0.15.
   - **What it gives is capacity:** 20,203 pages on the VM's 3090 Ti to
-    bf16's 10,102, which the measured load does not need (bf16 holds 9 x 32K
-    and 6 x 60K, a burst of 16 cold conversations admitted, §8A). It stays an
-    option for a capacity crunch, at its measured quality cost.
+    bf16's 10,102, which the measured load does not need (bf16's pool held
+    11 conversations of 32K at once and 10 of up to 60K in the driver's
+    runs, and admitted a burst of 16 cold ones: LLM_PROGRESS, Block 12 and
+    its part 2's admission check). It stays an option for a capacity crunch,
+    at its measured quality cost.
 - **Prefix caching:** a hash chain over full blocks, per group. A new turn of a
   conversation reuses everything up to its first changed block.
   - **Image positions must be part of the hash.** Every image's placeholder
@@ -1898,8 +1909,8 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
 1. **Global-layer attention, hd512.**
    - **Prompt read:** FlashAttention-2-style online softmax. The 512-wide head
      dimension is split across warp groups so the Q/K/V tiles fit in 99 KB of
-     shared memory at full width, reading fp8_e5m2 (or INT8, item 7) blocks
-     directly from the paged cache.
+     shared memory at full width, reading the paged cache's blocks directly
+     (bf16, built; fp8, an option widened as it is read, §5.2; INT8, item 7).
    - **K = V is exploited.** The global layers have one projection `t` for
      both (§2A), and the cache holds only `n = t / rms(t)`. One tile load of
      `n` serves both products:
@@ -2006,16 +2017,16 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
      may also take one token.
 7. **KV quantisation and the cache write:** RoPE (partial, proportional),
    quantisation and the paged write fused into one kernel.
-   - fp8_e5m2 (2 mantissa bits) is compared against **INT8 KV with per-token,
-     per-head scales** at the same size: INT8 is more precise and feeds item 3's
-     INT8 MMA directly.
-   - The more accurate one at equal size wins (§8).
+   - **INT8 KV with per-token, per-head scales**, the same size as fp8 and
+     more precise (and it feeds item 3's INT8 MMA directly), gated as fp8
+     was: against the bf16 cache (§8), shipping only if indistinguishable.
+     fp8 was not (§5.2).
    - **Built for bf16 (2026-10-16):** a decode layer's prologue, q's norm and
      RoPE and the step's keys and values (sliding: K normed and rotated, V
      normed; global: `n`) into their pages, in one launch, bit for bit the op
-     chain. With an fp8 pool (2026-10-18) the write rounds as it stores;
-     fp8 failed its gate (§5.2), so the INT8 comparison has no fp8 to beat
-     and waits on a capacity need.
+     chain. With an fp8 pool (2026-10-18) the write rounds as it stores.
+     INT8 KV is not built: the measured load does not need the room (§5.2),
+     and it waits on that need.
 8. **LM head:**
    - **int4, lossless, from QAT** (§2C): the embedding table is 100% on the
      learned grid. 1.48 GB → 0.42 GB per step, about 30% of decode traffic,
@@ -2109,10 +2120,9 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
   are planned from these numbers.
 - **Quality gates** for every precision-lowering option:
   - **fp8 KV against the bf16 cache: run 2026-10-18, failed** (§5.2: e4m3
-    KL 7.6e-3 at up to 32K, 1.17e-2 past 52K, against 1.9e-3 for bf16's own
+    KL 7.6e-3 at up to 32K, 1.2e-2 past 52K, against 1.9e-3 for bf16's own
     cache-state noise); the cache is bf16;
-  - INT8 attention, W4A8 prompt reading, e4m3-in-software and INT8 KV
-    (§7 items 3, 5, 7).
+  - INT8 attention, W4A8 prompt reading and INT8 KV (§7 items 3, 5, 7).
 
   The int4 LM head needs no gate: it is lossless from QAT within bf16 rounding
   (§2C). Each option is compared against this engine's full-precision

@@ -1990,13 +1990,16 @@ which the VM runs.
 - **Kernels** (`gemma4_attention_check`, every case for each element: the
   kernels against the emulation on the values the pool holds, the
   prologues bit for bit, the decode of all 256 bytes and a KV write's
-  rounding against torch's): all agree. Speed on the 5070, fp8 / bf16:
-  global decode 4 x 64K 0.86 / 0.83 ms, sliding decode 16 x 8K 0.12 /
-  0.15, a 2048-token prompt chunk at 28K 66.5 / 61.7 ms global and
-  1.05 / 0.87 sliding. The first fp8 path (a chunk loaded and widened at a
+  rounding against torch's, NaN and infinities and the band past the
+  largest among the values): all agree. Speed on the 5070, e4m3 / bf16,
+  the tree as of ff70b6e6 (`~/llm_bench/attn_fp8h.txt`): global decode
+  4 x 64K 0.89 / 0.83 ms, a 2048-token prompt chunk at 28K 68.4 / 61.6 ms
+  global and 1.09 / 0.88 sliding; only the sliding decode of 16 at 8K
+  faster, 0.13 / 0.15. The first fp8 path (a chunk loaded and widened at a
   time) took 1.2-1.6x; 16-byte loads and fetching a tile ahead into
-  registers brought it to this, not past bf16: the tiles are bound by the
-  bytes in flight and the widening, not the bytes.
+  registers (8bc0eb53: 0.86, 66.5, 1.05, 0.12) brought it near, not past
+  bf16, and the NaN-keeping decode (ff70b6e6) cost 3-5% more: the tiles are
+  bound by the bytes in flight and the widening, not the bytes.
 - **The gate** (`~/llm_bench/fp8/` on the VM: `record.sh`, recordings and
   `cmp-*.txt`): greedy, thinking off, 256 tokens, each run after a fresh
   restart. First, the floor: two fresh bf16 runs are identical (40 of 40
@@ -2009,15 +2012,15 @@ which the VM runs.
   | KV | text, 40 to 32K | vision, 16 | long, 16 of 52K+ |
   |---|---|---|---|
   | bf16 again | 0 / 256 | 1.3e-5 / 256 | 0 / 256 |
-  | fp8 e4m3 | 7.6e-3 / 27 | 3.4e-3 / 21 | 1.17e-2 / 10 |
+  | fp8 e4m3 | 7.6e-3 / 27 | 3.4e-3 / 21 | 1.2e-2 / 10 |
   | fp8 e5m2 | 1.6e-2 / 15 | 6.9e-3 / 33 | 1.8e-2 / 14 |
 
   foxburrow against vLLM on the same 40 was 3.6e-3 / 43: e4m3 is twice an
   engine change, and grows with the context. Not indistinguishable, so it
   does not ship (LLM_DESIGN §5.2). Its gain is capacity alone (20,203 pages
   to 10,102 on the 3090 Ti), which the measured load does not need. The
-  VM's vLLM stopgap serves with fp8_e5m2: the switch to foxburrow's bf16
-  cache would be a quality gain on its own.
+  VM's vLLM stopgap (`serve-gemma26b-mainoff.sh`, not running now) served
+  with fp8_e5m2: foxburrow's bf16 cache is a quality gain on its own.
 - **Long bodies** for the gate: `~/llm_bench/fp8/bodies-long.jsonl`, 26
   bot-shaped bodies the driver wrote with `--size 52000 --cap 65536
   --no-thinking` (the first 16 gated).
@@ -2049,8 +2052,11 @@ checks first, files mode 0700 on glucose), and `corpus_build.py`, the
 offline rebuild of the bot's requests as of each moment. Dry-run on the
 test DB (134 moments, 4 users). Its audit found the rebuild unfaithful in
 places (the as-of-T history start, the cutoff, deleted rows, condense
-summaries, tool-call content, the trial count); being fixed before the
-prod read, which has not run yet.
+summaries, tool-call content, the trial count); rewritten (1807c8d2): the
+cutoff at the moment's own reply row (by gen_id: 126 of the dry run's 134
+have one), the start from the condense summary groups inserted before it,
+live rows only, the read resumable and its spans split on a timeout. The
+prod read has not run yet: it waits on the rewrite's own audit.
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 

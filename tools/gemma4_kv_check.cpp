@@ -849,8 +849,12 @@ void host_tier_resend() {
     const auto b = kv.admit(conversation, {}, {}, 16);
     check(b.refusal == Refusal::None && b.cached_tokens == 2944,
           "tier resend: the prompt sent again resumes at 2,944 (" + std::to_string(b.cached_tokens) + ")");
+    // (every page of it from RAM: 46 global and the window from 1,920, pages
+    // 120-183, in each of 5 groups: none was left on the card, so its 4 pages
+    // a group before the end's window came back from RAM, not the card)
     const auto restores = kv.take_restores();
-    check(!restores.empty(), "tier resend: pages restored from RAM (" + std::to_string(restores.size()) + ")");
+    check(restores.size() == 46 + 5 * 64, "tier resend: 366 pages restored from RAM, got "
+          + std::to_string(restores.size()));
     kv.restored(restores);
     kv.verify();
     if (b.refusal == Refusal::None) kv.release(b.sequence);

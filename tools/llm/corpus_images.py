@@ -85,7 +85,7 @@ for line in open(raw / "moments.jsonl", encoding="utf-8"):
         for i in pics[:4]:
             if not (i.get("media_type") or "").upper().startswith("VIDEO") and i.get("image_file"):
                 wanted[i["id"]] = i["image_file"]
-del records   # (the records parsed take a few times their 330 MB on disk: not kept past here)
+del records, rec   # (the records parsed take a few times their 330 MB on disk: not kept past here)
 todo = [(iid, f) for iid, f in sorted(wanted.items()) if not (out / f"{iid}.jpg").exists()]
 unsafe = [iid for iid, f in todo if safe(f) is None]
 todo = [(iid, f) for iid, f in todo if safe(f) is not None]

@@ -452,17 +452,31 @@ def emit(out, mo, rec, uid, T, reply, persona, details, user, level, bodies_out)
     return 1
 
 
+@contextlib.contextmanager
 def private(path):
-    """A file written fresh, mode 0600."""
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+    """A file written fresh, mode 0600, as path.part, renamed to path only when the build ends well: one
+    that fails, or cannot open its other output, leaves both as they were."""
+    tmp = path + ".part"
+    f = os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+    try:
+        yield f
+    except BaseException:
+        f.close()
+        os.remove(tmp)
+        raise
+    f.close()
+    renames.append((tmp, path))
+
+
+renames = []   # (each output's .part and its name: renamed once both are written)
 
 
 if args.bodies and (os.path.realpath(args.bodies) == os.path.realpath(args.out)
                     or (os.path.exists(args.bodies) and os.path.exists(args.out) and os.path.samefile(args.bodies, args.out))):
     sys.exit("--bodies and --out name the same file")
 n_out = 0
-# (--bodies opened first: one that cannot be opened leaves --out as it was)
-with (private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodies_out, private(args.out) as out:
+# (each written as .part and renamed at the end: a build that fails leaves both as they were)
+with(private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodies_out, private(args.out) as out:
     moments = [json.loads(line) for line in open(raw / "moments.jsonl", encoding="utf-8")]
     records = {}
     for mo in moments:
@@ -493,4 +507,6 @@ with (private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodi
                          key=lambda r: r["id"]) or [None]
         for reply in replies:
             n_out += emit(out, mo, rec, uid, T, reply, persona, details, user, level, bodies_out)
+for tmp, path in renames:   # (both written whole: now under their names)
+    os.replace(tmp, path)
 print(f"{n_out} requests of {len(moments)} moments; strata {dict(sorted(strata_counts.items()))}")

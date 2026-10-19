@@ -253,8 +253,10 @@ int main(int argc, char** argv) {
     std::vector<std::int64_t> got(static_cast<std::size_t>(n), 0), at_start;
     std::vector<bool> done(static_cast<std::size_t>(n), false);
     std::vector<Seen> seen(static_cast<std::size_t>(n));
-    // Each conversation's prompt tokens cached at its admission, and when its
-    // first token came (and it finished), from the submissions.
+    // Each conversation's prompt tokens cached at its admission, when the
+    // engine made its first token, and when its end was read here (up to the
+    // polling's millisecond and the other streams' draining later), from the
+    // submissions; printed on every way out of the timed run.
     const auto report = [&] {
         const auto since = [&](Clock::time_point t) { return std::chrono::duration<double>(t - submitted).count(); };
         for (std::size_t i = 0; i < seen.size(); ++i) {
@@ -265,54 +267,44 @@ int main(int argc, char** argv) {
             std::printf("conversation %zu: %lld of %lld prompt tokens cached, first token at %.2f s", i,
                         static_cast<long long>(seen[i].cached), static_cast<long long>(prompts[i].size()),
                         since(seen[i].first));
-            if (done[i]) std::printf(", finished at %.2f s", since(seen[i].finished));
+            if (done[i]) std::printf(", its end read at %.2f s", since(seen[i].finished));
             std::printf("\n");
         }
     };
+    const auto fail = [&](const std::string& why) {
+        stop_all();
+        report();
+        if (!why.empty()) std::fprintf(stderr, "%s\n", why.c_str());
+        return 1;
+    };
+    const std::string finished_early = "a conversation finished before every one was decoding: no timed decode";
     while (*std::min_element(got.begin(), got.end()) < kWarmTokens) {
-        if (!drain(streams, got, done, &seen)) {
-            stop_all();
-            return 1;
-        }
+        if (!drain(streams, got, done, &seen)) return fail("");   // (drain said why)
         for (int i = 0; i < n; ++i) {
-            if (done[static_cast<std::size_t>(i)] && got[static_cast<std::size_t>(i)] < kWarmTokens + decode) {
-                std::fprintf(stderr, "conversation %d stopped after %lld tokens (an end token): no timed decode\n", i,
-                             static_cast<long long>(got[static_cast<std::size_t>(i)]));
-                stop_all();
-                return 1;
-            }
+            if (done[static_cast<std::size_t>(i)] && got[static_cast<std::size_t>(i)] < kWarmTokens + decode)
+                return fail("conversation " + std::to_string(i) + " stopped after "
+                            + std::to_string(got[static_cast<std::size_t>(i)]) + " tokens (an end token): no timed decode");
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     at_start = got;
     // (one that finished before the last began decoding -- the others still
     // reading their prompts -- leaves no steps with all of them decoding)
-    if (std::find(done.begin(), done.end(), true) != done.end()) {
-        stop_all();
-        report();
-        std::printf("a conversation finished before every one was decoding: no timed decode\n");
-        return 1;
-    }
+    if (std::find(done.begin(), done.end(), true) != done.end()) return fail(finished_early);
     capture.start();
     const auto t0 = Clock::now();
     while (std::find(done.begin(), done.end(), true) == done.end()) {
-        if (!drain(streams, got, done, &seen)) {
-            stop_all();
-            return 1;
-        }
+        if (!drain(streams, got, done, &seen)) return fail("");
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
     capture.stop();
     const auto first = static_cast<std::size_t>(std::find(done.begin(), done.end(), true) - done.begin());
     const std::int64_t tokens = n * (got[first] - at_start[first]);
+    // (all its tokens in before the timing began, its end in an event of its own read after: the same case)
+    if (tokens <= 0) return fail(finished_early);
     stop_all();
     report();
-    // (its end said in an event of its own, no token in it, after the timing began)
-    if (tokens <= 0) {
-        std::printf("conversation %zu decoded no token in the timed steps: no timed decode\n", first);
-        return 1;
-    }
     std::printf("%d conversations at %lld tokens: %lld tokens in %.2f s: %.1f tok/s each, %.1f in total, %.2f ms a step\n",
                 n, static_cast<long long>(prompt_tokens), static_cast<long long>(tokens), seconds,
                 static_cast<double>(tokens) / n / seconds, static_cast<double>(tokens) / seconds,

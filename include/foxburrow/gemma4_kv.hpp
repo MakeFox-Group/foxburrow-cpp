@@ -342,15 +342,9 @@ private:
     void drop(std::int32_t page, Heat heat);
     // A live sequence's limit by `delta`, its share of the totals with it.
     void adjust_limit(Sequence& s, std::int64_t delta);
-    // The first token of the window a request resuming at `end` (a multiple
-    // of the global page) reads: the window ending there, and at the
-    // prompt's own end (its length a multiple of the global page) the one
-    // ending a global page before it as well, where the same prompt sent
-    // again resumes (its last token is read again, for the logits).
-    std::int64_t window_from(const Sequence& s, std::int64_t end) const;
-    // Raises to `heat` the cached sliding pages of the window(s) ending at
-    // `end` (window_from on; within the sequence's full blocks), wherever
-    // they are: held, or already passed and evictable.
+    // Raises to `heat` the cached sliding pages of the window ending at `end`
+    // (a multiple of the global page, within the sequence's full blocks),
+    // wherever they are: held, or already passed and evictable.
     void warm_window(const Sequence& s, std::int64_t end, Heat heat);
     void promote(std::int32_t page, Heat heat);
     void touch(std::int32_t page);

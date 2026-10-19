@@ -203,15 +203,11 @@ void conversations() {
         kv.release(r.sequence);
         kv.verify();
         // Warm: its global pages, and in each sliding group the union of the
-        // windows ending at its prompt's end and at its end, and for a prompt
-        // whose length is a multiple of the global page (the 8,000) the 4
-        // pages a group of the window it is sent again at, a page before.
+        // windows ending at its prompt's end and at its end.
         const std::int64_t window = limits.window / 16;
         const std::int64_t p_end = static_cast<std::int64_t>(lengths[c]) / 64 * 64;
         const std::int64_t c_end = static_cast<std::int64_t>(t.size()) / 64 * 64;
-        const std::int64_t resend = lengths[c] % 64 == 0 ? 4 : 0;
-        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1
-                    + 5 * (window + std::min(window, (c_end - p_end) / 16) + resend);
+        warm_bound += static_cast<std::int64_t>(t.size()) / 64 + 1 + 5 * (window + std::min(window, (c_end - p_end) / 16));
     }
     const auto st = kv.stats();
     check(st.warm <= warm_bound, "the warm tier holds only global pages and reuse windows: " + std::to_string(st.warm)
@@ -247,11 +243,14 @@ void conversations() {
 }
 
 // The same prompts sent again, the engine bench's shape: four 32,000-token
-// prompts (a multiple of the global page) read one after another in the 3090
-// Ti's pool, then all four sent again together. Each resumes at 31,936 (its
-// last token is read again): the window ending there, from 30,912, warm with
-// the one at its end, from 30,976. (The window at its end alone warm, the 4
-// pages a group before it were cold and went with the next long read: the
+// prompts (a multiple of the global page) and a 32,040-token one read one
+// after another in the 3090 Ti's pool, then all five sent again together.
+// Each 32,000 resumes at 31,936 (its last token is read again): the window
+// ending there, from 30,912, is the end's (warm, from 30,976) and 4 pages a
+// group before it, tepid (kept after every cold page). The 32,040 resumes at
+// its end's window, 32,000, nothing tepid of its own. Warm: 500 global pages
+// and 320 a prompt; tepid: 20 for each 32,000. (The end's window alone kept,
+// those 4 pages a group were cold and went with the next long read: the
 // first three were read whole, cached 0, and the 4-conversation sweep at
 // 32,000 timed nothing. Run against this test.)
 void resends() {
@@ -261,20 +260,25 @@ void resends() {
     limits.context = 65536;
     limits.step_tokens = 2048;
     KvManager kv(limits);
+    const std::size_t lengths[] = {32000, 32000, 32000, 32000, 32040};
+    const std::int64_t want[] = {31936, 31936, 31936, 31936, 32000};
     std::vector<std::vector<std::int32_t>> prompts;
-    for (int c = 0; c < 4; ++c) {
-        prompts.push_back(prompt(32000, 800 + c));
+    for (std::size_t c = 0; c < std::size(lengths); ++c) {
+        prompts.push_back(prompt(lengths[c], static_cast<std::int32_t>(800 + c)));
         auto r = kv.admit(prompts.back(), {}, {}, 1);
         check(r.refusal == Refusal::None && run(kv, r.sequence, prompts.back(), 0, 2048, 0),
               "resend: prompt " + std::to_string(c) + " read");
         kv.release(r.sequence);
         kv.verify();
     }
+    check(kv.stats().warm == 5 * (500 + 320) && kv.stats().tepid == 4 * 20,
+          "resend: warm " + std::to_string(kv.stats().warm) + " (want 4,100), tepid " + std::to_string(kv.stats().tepid)
+          + " (want 80)");
     std::vector<int> live;
-    for (int c = 0; c < 4; ++c) {
-        auto r = kv.admit(prompts[static_cast<std::size_t>(c)], {}, {}, 300);
-        check(r.refusal == Refusal::None && r.cached_tokens == 31936, "resend: prompt " + std::to_string(c)
-              + " sent again resumes at 31,936: cached " + std::to_string(r.cached_tokens));
+    for (std::size_t c = 0; c < prompts.size(); ++c) {
+        auto r = kv.admit(prompts[c], {}, {}, 300);
+        check(r.refusal == Refusal::None && r.cached_tokens == want[c], "resend: prompt " + std::to_string(c)
+              + " sent again resumes at " + std::to_string(want[c]) + ": cached " + std::to_string(r.cached_tokens));
         if (r.refusal == Refusal::None) live.push_back(r.sequence);
     }
     kv.verify();

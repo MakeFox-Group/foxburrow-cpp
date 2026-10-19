@@ -2145,6 +2145,26 @@ condense model's context. Now:
   upsert. Each pass checked in the database row by row: no row both
   summarised and visible, none hidden unsummarised.
 
+**The §8A gate on prod's requests** (`quality_gate.py`; 250 drawn from the
+corpus, 150 text and 100 with images, histories under 20K and 18K tokens,
+`gate-sample-250.jsonl`; greedy, thinking off, 256 tokens). vLLM 0.31 on the
+same w4g32 weights with a bf16 cache the reference, foxburrow the
+candidate, each recorded in turn on the 3090 Ti (vLLM through an SSH tunnel:
+the VM's firewall keeps its port from glucose):
+- KL(vLLM || foxburrow) mean 2.71e-3 (p99 4.4e-2): text 3.6e-3 (p50
+  2.0e-3), images 2.1e-2 (p50 5.2e-3, p90 4.3e-2), where vLLM's V2 runner
+  reads an image of more than 1,024 tokens causally and foxburrow, as the
+  reference does, does not (Block 12, part 2). The two engines' own
+  difference, as on the driver's text (3.6e-3): no loss.
+- Greedy agreement: leading tokens p50 65 (text 70, images 60); 15 of 250
+  the same over all 256.
+- Tool calls: foxburrow's 90 all valid (its grammar); vLLM's 118, 4 not.
+- One request at a time (the foxburrow half, from the daemon's own log):
+  text, prompts p50 7.6K (at most 22.9K), first token p50 0.73 s (p90 2.60,
+  at most 3.74), read at about 6,300 tok/s; with images, prompts p50 12.6K
+  (at most 25.3K), first token p50 1.69 s (at most 4.30), the images'
+  encoding p50 2.27 s beside it; replies 188-190 tok/s.
+
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
 Step 6: "side by side with vLLM on maltose-gpuvm, then the bot switches

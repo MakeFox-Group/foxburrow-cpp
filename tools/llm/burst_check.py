@@ -14,8 +14,9 @@ The daemon must serve the burst alone: its park line names no request, so a
 park in the window is counted as the burst's. Idle before (refused to start
 otherwise) and after, on its models list, and no other request's end line
 in the window; the log not rotated or truncated during the burst (the 4 KiB
-before the mark unchanged); every answered request's end line found.
-Otherwise the counts are said to be incomplete and the exit status is 1.
+before the mark unchanged); every answered request's end line found, and
+named (its stream's id); no send or read failed. Otherwise the counts are
+said to be incomplete and the exit status is 1.
 
     burst_check.py <base url> <ini> <bodies.jsonl> <n> <out.jsonl> <daemon log>
 
@@ -91,7 +92,7 @@ def send(i, body):
                     if not s.startswith("data:") or s == "data: [DONE]":
                         continue
                     ev = json.loads(s[5:])
-                    rec["id"] = ev.get("id", rec["id"])
+                    rec["id"] = ev.get("id") or rec["id"]
                     if ev.get("usage"):
                         rec["usage"] = ev["usage"]
                     for ch in ev.get("choices", []):
@@ -140,13 +141,15 @@ refused = [r for r in results if r["status"] not in (200, -1)]
 failed = [r for r in results if r["status"] == -1]
 found = [r for r in ok if r["id"] in ends]
 ours = {r["id"] for r in results if r["id"]}
-others = sorted(set(ends) - ours)   # (another client's requests ended in the window)
+unnamed = [r for r in ok if not r["id"]]   # (answered, its stream naming no id: its end line cannot be told apart)
+# (another client's requests ended in the window; not judged when one of ours is unnamed)
+others = sorted(set(ends) - ours) if not unnamed else []
 prompts = [r["usage"]["prompt_tokens"] for r in ok if r["usage"]]
 queued = [ends[r["id"]][0] for r in found]
 first_daemon = [ends[r["id"]][1] for r in found if ends[r["id"]][1] >= 0]
 first_client = [r["first"] for r in ok if r["first"] is not None]
 idle_after = load()
-complete = not rotated and len(found) == len(ok) and not failed and not others and idle_after == (0, 0)
+complete = not rotated and len(found) == len(ok) and not failed and not unnamed and not others and idle_after == (0, 0)
 
 
 def med(v):
@@ -157,6 +160,7 @@ print(f"{n} conversations at once: {len(ok)} answered, {len(refused)} refused"
       + (f" {sorted({(r['status'], r.get('error')) for r in refused})}" if refused else "")
       + (f", {len(failed)} failed to send or read: {sorted({r.get('error') for r in failed})}" if failed else ""))
 print(f"  the daemon's log: {'ROTATED or truncated during the burst, not read' if rotated else f'{len(found)} of {len(ok)} answered requests end lines found'}"
+      + (f"; {len(unnamed)} answered requests whose stream named no id (other clients not judged)" if unnamed else "")
       + (f"; {len(others)} other requests ended in the window" if others else "")
       + (f"; not idle after (running, waiting: {idle_after})" if idle_after != (0, 0) else ""))
 if prompts:

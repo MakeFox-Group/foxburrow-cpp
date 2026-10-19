@@ -89,7 +89,8 @@ RTX 3090 Ti (the LLM card), GPU 1 the RTX 5070.
 3090 Ti pins `gemma-4-26b-heretic`, the id and key the bot used for the vLLM
 stopgap; the 5070 is enabled with no models yet), port 15888 (opened in the
 VM's firewall; vLLM's 8000 closed), log `logs/foxburrowd.log`. Started by
-hand; a systemd unit is still to do. The test bot's provider row 4 (test DB)
+hand at first; under systemd (`foxburrow.service`) since later on
+2026-10-16 (Step 4b). The test bot's provider row 4 (test DB)
 points at `http://10.0.2.120:15888/api/v1/llm`.
 The LLM loads in about 12 s (13.46 GiB of weights, a 5.20 GiB KV pool of
 8,523 pages, 32 slots, 64K context) and captures five decode graphs in
@@ -1803,7 +1804,7 @@ vLLM dies; post2 ran it:
 
 (vLLM's sampler reports no cached split; its 400, a request aimed at 27,808
 tokens, is not explained in its log: likely its 32,768 limit with the
-reply's 2,500.) foxburrow replies 1.66x faster alone and 1.64x at 4x, its
+reply's 2,500.) foxburrow replies 1.67x faster alone and 1.63x at 4x, its
 first tokens at 4x are about a thirtieth of vLLM's at p50 (foxburrow's
 over all its requests 0.39 s, 0.35 cached and 2.8 read, against vLLM's
 12.0 over all; foxburrow never queued, while vLLM holds 8 sequences and
@@ -1841,16 +1842,26 @@ window, 1,024: an image of more tokens is read causally, with none of the
 bidirectional attention among its tokens that the reference gives it on the
 sliding layers (HF's `create_masks_for_vision_model`: AND(sliding window,
 OR(causal, same image)), the window one-sided). At `max_soft_tokens` 1120
-every image here is 1,080-1,092 tokens, and nearly every image is, so vLLM
-reads them all causally. Its classic runner (`gpu_model_runner.py`) keeps
-the range for Gemma 4 (`mm_prefix_clamp_sliding_window`) and the kernel
-bounds it per query, as HF does; run with `VLLM_USE_V2_MODEL_RUNNER=0`, vLLM
-agrees with foxburrow at the text's level (7.3e-3, 41 tokens, with the same
-encodings), and its own two runners disagree as much as foxburrow and the
-default did. So foxburrow reads images as the reference does and vLLM's
-default does not; what is left between foxburrow and vLLM's classic runner
-(1.1e-2 against 7.3e-3) is the two towers' bf16 arithmetic, ours within
-HF's own bf16 error of HF's fp32 tower (Step 4a).
+the processor scales an image up to fill the budget: all 8 here, from
+638x704 to 1535x1059 pixels, are 1,080-1,092 tokens, so vLLM read them all
+causally (whether some real images come out under 1,024, the corpus will
+tell). Its classic runner (`gpu_model_runner.py`) keeps the range for
+Gemma 4 (`mm_prefix_clamp_sliding_window`) and the kernel bounds it per
+query, as HF does (vLLM's and HF's sources, read on the VM); run with
+`VLLM_USE_V2_MODEL_RUNNER=0` it is 7.3e-3 / 41 tokens from foxburrow fed
+the same fp32 encodings (twice the text's KL, close to its leading
+agreement), while its own two runners differ by 3.1e-2. The control, since
+the switch changes the whole runner and not only the mask: the same 16
+bodies with `max_soft_tokens` 560 (563-570 prompt tokens, every image
+under the window, so the default runner keeps its range too): its two
+runners agree to 1.0e-3, leading agreement p50 58 (`cmp-560-classic-vs-v2.txt`).
+So the skip is what differs. foxburrow's mask is HF's (`gemma4_attention.cu`
+lo/hi: keys from q - 1023 to the image's end, the `<|image>`/`<image|>`
+markers causal; global layers causal), and it agrees with vLLM's classic
+runner, whose mask is HF's too; it was not compared with HF's own text
+model here. What is left between foxburrow and the classic runner (1.1e-2
+with its own tower, 7.3e-3 with HF's encodings) is the towers' bf16
+arithmetic, ours within HF's own bf16 error of HF's fp32 tower (Step 4a).
 
 **The bus** (`bus_bandwidth.py`, both servers stopped; GB/s, pinned host
 memory): to the card, the 3090 Ti 11.5 and the 5070 12.5 alone, 11.4 and
@@ -1961,40 +1972,58 @@ prompts went through at about 4,650 tok/s over the burst, the first
 replies' decodes interleaved with the later reads
 (`post3/burst16b.{txt,jsonl}`, the tool's checks all passed: idle before
 and after, no other request in the window, the log whole, 16 of 16 end
-lines; a first run, `post3/burst16`, before those checks, alike).
+lines; a first run, `post3/burst16`, before those checks, on 14 of the
+same 16 users, the tool then taking them in first-seen order: 192,240
+prompt tokens, 16 answered, none refused, queued or parked).
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
 Step 6: "side by side with vLLM on maltose-gpuvm, then the bot switches
 over; vLLM is removed only after foxburrow matches it on quality and beats
-it on speed." The side by side is done (Block 12 part 2: one card, the same
-w4g32 weights, a bf16 KV cache on both).
+it on speed." The side by side ran once, in one shape (Block 12 part 2:
+one card, the same w4g32 weights, a bf16 KV cache on both; the 32K cap,
+thinking off, prod's busiest 15 minutes at 1x and 4x; the stand-in text of
+the driver, not real requests).
 
-- **Speed: beaten.** Replies 1.66x faster alone and 1.64x at 4x prod's
-  busiest 15 minutes; first tokens at 4x 0.39 s p50 against vLLM's 12.0
-  (vLLM queued up to 6 of the run's requests, foxburrow none); the 15
-  minutes at 4x in 255 s against 396. Conversations at once: at prod's
-  peak of 4-5, 94-107 tok/s each at 32-60K; the daemon's pool held 11 of
-  32K at once and 10 of up to 60K in the driver's runs, none refused for
-  room (the bench's smaller pool, 9 of 32,000 and 6 of 60,000); a
-  16-stream burst all admitted, none parked.
-- **Quality: matched where measured.** Tokenizer and template 68 of 68
-  bodies identical; text greedy agreement with vLLM p50 43 leading tokens,
-  KL mean 3.6e-3; vision: foxburrow reads images as the reference does,
-  vLLM's default runner does not (above), and with its classic runner the
-  two agree at the text's level.
-- **Not yet measured, before the bot's traffic moves:** the §8A gates on
-  real requests (10,000 prod moments; the corpus builder waits on the
-  owner's choice, below); tool-call and argument validity on real
-  conversations (structurally guaranteed by the grammar, §5.6, but not yet
-  counted on real traffic); the owner's own test images through the bot.
-- **The switch itself, each step the owner's order:** prod's three schema
-  changes (below); prod's rows: a `BURROW` provider for the local model and
-  its model row's `context_length`, the history budget (below); the VM's
-  burrow as a prod worker; the prod bot's restart. Going back is a provider
-  row (a settings reload, no restart). vLLM on the VM is not running
-  (foxburrow has held the card since 2026-10-16), so its removal is only
-  the files.
+- **Speed, in that shape: beaten.** Replies 1.67x faster alone and 1.63x at
+  4x (p50 177 against 106 tok/s, 91 against 56); first tokens at 4x 0.39 s
+  p50 against vLLM's 12.0 (vLLM had up to 6 requests waiting at once, in
+  59% of the samples; foxburrow none); the 15 minutes at 4x in 255 s
+  against 396. Conversations at once (foxburrow alone): 4 at once decode at
+  94-107 tok/s each at 32-60K in the engine bench (5 was not run), the
+  driver's 1x runs had at most 7 at once; the daemon's pool held 11 of 32K
+  at once and 10 of up to 60K in the driver's runs, none refused for room
+  (but 2 refused for context at 60K 1x, and 1 at 8x: prompts past 64K with
+  the reply, which the history budget below keeps out); the bench's smaller
+  pool held 9 of 32,000 and 6 of 60,000; a 16-stream burst, cold, all
+  admitted, none parked, first tokens a median 11.6 s and at most 43.3 s.
+- **Quality, where measured: matched.** Tokenizer and template 68 of 68
+  bodies identical; text greedy decoding against vLLM: 0 of 40 identical
+  over 256 tokens, the leading tokens agreeing p50 43 (p10 4, two differing
+  at the first), KL mean 3.6e-3; vision: vLLM's default runner reads images
+  over 1,024 tokens causally (above); against its classic runner foxburrow
+  is 1.1e-2 / 19 tokens with its own tower and 7.3e-3 / 41 with HF's fp32
+  encodings (twice the text's KL, its leading agreement).
+- **Not yet measured, before the bot's traffic moves:** the side by side
+  with thinking on and past 32K (prod keeps thinking on, the cap is 32-64K;
+  vLLM's scripts serve 32,768 at most); the §8A gates on real requests
+  (10,000 prod moments: KL and greedy agreement, tool-call and argument
+  validity, `response_format` JSON validity; the corpus builder waits on
+  the owner's choice, below; calls are held to their schemas by the
+  grammar, §5.6, but not yet counted on real traffic); the owner's own test
+  images through the bot.
+- **The switch itself, each step the owner's order:** prod's schema changes
+  (below: the two of §6.5, on the test DB already, and `queue_stages.stage`,
+  run on neither); prod's rows: a `BURROW` provider for the local model,
+  and its model row's `context_length` (the history budget, below); the
+  VM's burrow as a prod worker (it runs under systemd, `foxburrow.service`);
+  the prod bot's restart. Going back means the model's provider row set back;
+  whether the bot picks that up without a restart is not checked here, and
+  once vLLM is removed, back is the cloud chain. vLLM on the VM is not
+  enabled as a service: it ran only in this work's test windows (post2's,
+  the vision gate's), each stopped after. Per §10 step 6 and §12 it is
+  removed only after foxburrow passes §8's gates, not before. Left out on
+  purpose: §6B.2a's image markers (the owner: after all other work).
 
 ## Waiting on the owner (2026-10-18)
 

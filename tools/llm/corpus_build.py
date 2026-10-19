@@ -307,15 +307,18 @@ def history(rec, T, reply):
     live.sort(key=lambda r: (when(r["created_at"]), r["id"]), reverse=True)
     msgs = []
     for r in live[:2000]:
-        role = r["role"] if r["role"] in ("user", "assistant") else "system"   # (the bot: an unknown role, System)
+        # (the bot: an unknown role, System. Its Enum.TryParse ignores case, and takes "tool" and numbers;
+        # the column, enum('system','user','assistant'), gives none of them)
+        role = r["role"] if r["role"] in ("user", "assistant") else "system"
         m = {"role": role, "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
         # (stored JSON the bot reads otherwise than this builder, counted per value: the model's
         # reasoning_details that are not an array, on which its JArray.Parse throws, failing the request;
         # tool_calls that Python's json does not read (Newtonsoft's reader takes some it does not: comments,
         # single quotes, bare names), on which its JToken.Parse may throw; "null", a JSON null it attaches
         # and counts as tool calls, with its turn's reasoning, where this builder attaches nothing; and an
-        # assistant's array with an entry that is not an object, on whose id its orphan pass throws. The
-        # first three are not attached. None in the 2026-10-19 dump.)
+        # assistant's array with an entry that is not an object, on which its orphan pass's tc["id"] throws.
+        # The first three are not attached; the fourth is, as the bot attaches it. None in the 2026-10-19
+        # dump.)
         rd, tc = r.get("reasoning_details"), r.get("tool_calls")
         if rd is not None and r.get("model_name") and r["model_name"].lower() == args.model.lower():
             ok, value = json_value(rd)

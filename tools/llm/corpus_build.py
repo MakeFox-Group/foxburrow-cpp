@@ -169,7 +169,7 @@ def newtonsoft(o):
 
 
 def json_value(text):
-    """(True, the value) for text that is strict JSON, else (False, None)."""
+    """(True, the value) for text that Python's json reads, else (False, None)."""
     try:
         return True, json.loads(text)
     except (ValueError, TypeError):
@@ -309,13 +309,13 @@ def history(rec, T, reply):
     for r in live[:2000]:
         role = r["role"] if r["role"] in ("user", "assistant") else "system"   # (the bot: an unknown role, System)
         m = {"role": role, "content": r["content"], "date": when(r["created_at"]), "tokens": r["token_count"]}
-        # (stored JSON the bot reads otherwise than this builder, marked: the model's reasoning_details that
-        # are not an array, on which its JArray.Parse throws, failing the request; tool_calls that are not
-        # strict JSON (Newtonsoft's reader takes some that Python's does not: comments, single quotes, bare
-        # names), on which its JToken.Parse may throw; "null", a JSON null it attaches and counts as tool
-        # calls, with its turn's reasoning, where this builder attaches nothing; and an array with an entry
-        # that is not an object, on whose id its orphan pass throws. The first three are not attached. None
-        # in the 2026-10-19 dump.)
+        # (stored JSON the bot reads otherwise than this builder, counted per value: the model's
+        # reasoning_details that are not an array, on which its JArray.Parse throws, failing the request;
+        # tool_calls that Python's json does not read (Newtonsoft's reader takes some it does not: comments,
+        # single quotes, bare names), on which its JToken.Parse may throw; "null", a JSON null it attaches
+        # and counts as tool calls, with its turn's reasoning, where this builder attaches nothing; and an
+        # assistant's array with an entry that is not an object, on whose id its orphan pass throws. The
+        # first three are not attached. None in the 2026-10-19 dump.)
         rd, tc = r.get("reasoning_details"), r.get("tool_calls")
         if rd is not None and r.get("model_name") and r["model_name"].lower() == args.model.lower():
             ok, value = json_value(rd)
@@ -327,7 +327,7 @@ def history(rec, T, reply):
             ok, value = json_value(tc)
             if ok and value is not None:
                 m["tool_calls"] = repaired_tool_calls(value, marks)
-                if isinstance(value, list) and not all(isinstance(e, dict) for e in value):
+                if role == "assistant" and isinstance(value, list) and not all(isinstance(e, dict) for e in value):
                     marks["odd_stored_json"] += 1
             else:
                 marks["odd_stored_json"] += 1

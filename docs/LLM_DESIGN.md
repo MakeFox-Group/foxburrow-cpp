@@ -978,17 +978,32 @@ each read and write (`SocketDeadline`).
     `n = t / rms(t)` (§2A), half of K+V. K is formed from it on load.
 - **Chunked prompt reading never splits an image's token span,** because
   sliding layers attend bidirectionally inside it (§2A).
-- **fp8_e5m2 storage** (Ampere has no native e4m3), read and widened inside
-  the attention kernels; the query stays bf16.
-  - **fp8 is the baseline, but it has not yet been checked against bf16 KV.**
-    The bf16 cache gets its own quality gate (§8), alongside the e4m3-in-software
-    and INT8 options.
-  - **If fp8 fails that gate, the cache is bf16 and capacity halves:** about 13
-    conversations at 32K and 8 at 64K (§2C), still above the goal of 3-4.
-  - **Owner, 2026-10-17: discussed, the cache stays bf16 as built.** Quality
-    matters more than capacity for now, and bf16 is the reference's own
-    precision. This fp8 item and its gate stay in the design, not built, and
-    are not an audit deviation.
+- **The cache's element: bf16, as built and as shipped.** fp8 is an option
+  (`[llm] kv_dtype = fp8_e4m3 | fp8_e5m2`, built 2026-10-18, 7e385f4c ..
+  ff70b6e6): each value rounded once as it is written, widened to bf16
+  inside the attention kernels (sm_86 has no fp8 arithmetic), twice the
+  pages in the same memory.
+  - **Owner, 2026-10-17: the cache stays bf16 as built; 2026-10-18: "test
+    it. If it looks good, ship it."** Tested, and it does not ship: by the
+    gate (§8) fp8 is not indistinguishable from bf16. Greedy, thinking off,
+    each server fresh, KL(bf16 || fp8) and the leading tokens agreeing (p50):
+    e4m3 7.6e-3 / 27 on 40 bot-shaped bodies up to 32K, 3.4e-3 / 21 on the
+    16 vision bodies, 1.17e-2 / 10 on 16 bodies of 52K and more; e5m2 1.6e-2
+    / 15, 6.9e-3 / 33, 1.8e-2 / 14. For scale: bf16 against itself fresh is
+    0 / 256 (40 of 40 identical); bf16 with a warm prefix cache against a
+    fresh run 1.9e-3 / 55; foxburrow against vLLM 3.6e-3 / 43. So e4m3 moves
+    the model twice as far as changing the engine does, and more the longer
+    the context. (The VM's vLLM stopgap serves with an fp8_e5m2 cache.)
+  - **Nor is it faster on this card:** an fp8 tile is half the bytes, but
+    the kernels are bound by the bytes in flight and the widening; with the
+    tiles loaded 16 bytes at a time and fetched a tile ahead (8bc0eb53), on
+    the 5070 the global decode at 4 x 64K is 0.86 ms to bf16's 0.83, the
+    sliding decode of 16 at 8K 0.12 to 0.15, a 2048-token prompt chunk at
+    28K 66.5 to 61.7 ms (global) and 1.05 to 0.87 (sliding).
+  - **What it gives is capacity:** 20,203 pages on the VM's 3090 Ti to
+    bf16's 10,102, which the measured load does not need (bf16 holds 9 x 32K
+    and 6 x 60K, a burst of 16 cold conversations admitted, §8A). It stays an
+    option for a capacity crunch, at its measured quality cost.
 - **Prefix caching:** a hash chain over full blocks, per group. A new turn of a
   conversation reuses everything up to its first changed block.
   - **Image positions must be part of the hash.** Every image's placeholder
@@ -1998,7 +2013,9 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
    - **Built for bf16 (2026-10-16):** a decode layer's prologue, q's norm and
      RoPE and the step's keys and values (sliding: K normed and rotated, V
      normed; global: `n`) into their pages, in one launch, bit for bit the op
-     chain. The quantisation waits with fp8 (§5.2, owner 2026-10-17).
+     chain. With an fp8 pool (2026-10-18) the write rounds as it stores;
+     fp8 failed its gate (§5.2), so the INT8 comparison has no fp8 to beat
+     and waits on a capacity need.
 8. **LM head:**
    - **int4, lossless, from QAT** (§2C): the embedding table is 100% on the
      learned grid. 1.48 GB → 0.42 GB per step, about 30% of decode traffic,
@@ -2091,9 +2108,9 @@ endpoint (REQUIREMENTS 29), with its roofline stated:
   switch, alone and with both cards busy. The CPU KV tier and embedding staging
   are planned from these numbers.
 - **Quality gates** for every precision-lowering option:
-  - **the fp8_e5m2 KV cache itself against a bf16 KV cache.** fp8 is the
-    baseline, but it was never checked against full precision. If it fails,
-    the cache is bf16, at about half the capacity (§5.2);
+  - **fp8 KV against the bf16 cache: run 2026-10-18, failed** (§5.2: e4m3
+    KL 7.6e-3 at up to 32K, 1.17e-2 past 52K, against 1.9e-3 for bf16's own
+    cache-state noise); the cache is bf16;
   - INT8 attention, W4A8 prompt reading, e4m3-in-software and INT8 KV
     (§7 items 3, 5, 7).
 

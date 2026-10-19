@@ -1981,6 +1981,77 @@ same 16 users (the tool's first version, 03ce943a, kept the users in the
 order first seen): 192,240
 prompt tokens, 16 answered, none refused, queued or parked).
 
+## Block 13: fp8 KV tested, the bot's writer, the corpus tools (2026-10-18/19)
+
+**fp8 KV: built, gated, not shipped** (owner, 2026-10-18: "test it. If it
+looks good, ship it."). `[llm] kv_dtype = bf16 | fp8_e4m3 | fp8_e5m2`
+(7e385f4c; load path 8bc0eb53; audit fixes ff70b6e6), bf16 the default,
+which the VM runs.
+- **Kernels** (`gemma4_attention_check`, every case for each element: the
+  kernels against the emulation on the values the pool holds, the
+  prologues bit for bit, the decode of all 256 bytes and a KV write's
+  rounding against torch's): all agree. Speed on the 5070, fp8 / bf16:
+  global decode 4 x 64K 0.86 / 0.83 ms, sliding decode 16 x 8K 0.12 /
+  0.15, a 2048-token prompt chunk at 28K 66.5 / 61.7 ms global and
+  1.05 / 0.87 sliding. The first fp8 path (a chunk loaded and widened at a
+  time) took 1.2-1.6x; 16-byte loads and fetching a tile ahead into
+  registers brought it to this, not past bf16: the tiles are bound by the
+  bytes in flight and the widening, not the bytes.
+- **The gate** (`~/llm_bench/fp8/` on the VM: `record.sh`, recordings and
+  `cmp-*.txt`): greedy, thinking off, 256 tokens, each run after a fresh
+  restart. First, the floor: two fresh bf16 runs are identical (40 of 40
+  text, 16 of 16 long, 16 of 16 vision greedy-identical; KL 0, 0, 1.3e-5).
+  bf16 against post2's earlier bf16 recording of the same 40 bodies (which
+  met caches the driver runs had warmed) is 1.9e-3 / 55 leading tokens:
+  that is the engine's own cache-state noise. Then (KL mean / leading
+  tokens agreeing, p50):
+
+  | KV | text, 40 to 32K | vision, 16 | long, 16 of 52K+ |
+  |---|---|---|---|
+  | bf16 again | 0 / 256 | 1.3e-5 / 256 | 0 / 256 |
+  | fp8 e4m3 | 7.6e-3 / 27 | 3.4e-3 / 21 | 1.17e-2 / 10 |
+  | fp8 e5m2 | 1.6e-2 / 15 | 6.9e-3 / 33 | 1.8e-2 / 14 |
+
+  foxburrow against vLLM on the same 40 was 3.6e-3 / 43: e4m3 is twice an
+  engine change, and grows with the context. Not indistinguishable, so it
+  does not ship (LLM_DESIGN §5.2). Its gain is capacity alone (20,203 pages
+  to 10,102 on the 3090 Ti), which the measured load does not need. The
+  VM's vLLM stopgap serves with fp8_e5m2: the switch to foxburrow's bf16
+  cache would be a quality gain on its own.
+- **Long bodies** for the gate: `~/llm_bench/fp8/bodies-long.jsonl`, 26
+  bot-shaped bodies the driver wrote with `--size 52000 --cap 65536
+  --no-thinking` (the first 16 gated).
+
+**The bot's unbounded send stall: fixed** (bot 32382ad2, audit fixes
+41c3bba7; test bot restarted on both). Every message to a burrow goes out
+through one writer, in 64 KiB fragments, each given 30 s to be taken; a
+burrow that has stopped reading leaves one untaken and the socket is
+aborted, which fails every send behind it and reconnects as after any
+drop. Checked with a scratch harness of the same code (a peer reading
+nothing: aborted at the deadline, the next send failing in 0 ms; a slow
+reader: a 4 MiB message in 5.4 s untripped), and by use: the test bot
+reconnected to all four burrows through the new writer, and an img2img
+(Arden's, a ~1 MB input: 15 fragments) ran on Glucose. The daemon's Beast
+reads whole messages, fragments joined; its own reads pause only while a
+session's handlers work, short work by the code (the audit's MEDIUM,
+checked and written into the comment). **Prod bot: needs the owner's
+restart to take it** (see Waiting on the owner).
+
+**Also:** `queue_stages.stage` takes `LOAD_EMBED`/`EMBED` on the test DB
+(below); `tools/llm/bot_tools.json` now in the bot's own order (the bot's
+schema exported from its built assembly: same four tools, sorted by name;
+the copy's order differed, so the driver's and gate's prompts were not the
+bot's token for token).
+
+**The §8A corpus tools** (30fa8d25): `corpus_extract.py`, the one read of
+prod (SELECTs in a read-only session, 20 s statements, each on an index it
+checks first, files mode 0700 on glucose), and `corpus_build.py`, the
+offline rebuild of the bot's requests as of each moment. Dry-run on the
+test DB (134 moments, 4 users). Its audit found the rebuild unfaithful in
+places (the as-of-T history start, the cutoff, deleted rows, condense
+summaries, tool-call content, the trial count); being fixed before the
+prod read, which has not run yet.
+
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
 Step 6: "side by side with vLLM on maltose-gpuvm, then the bot switches
@@ -2019,8 +2090,8 @@ the driver, not real requests).
   grammar, §5.6, but not yet counted on real traffic); the owner's own test
   images through the bot.
 - **The switch itself, each step the owner's order:** prod's schema changes
-  (below: the two of §6.5, on the test DB already, and `queue_stages.stage`,
-  run on neither); prod's rows: a `BURROW` provider for the local model,
+  (below: the two of §6.5 and `queue_stages.stage`, all three on the test
+  DB already); prod's rows: a `BURROW` provider for the local model,
   and its model row's `context_length` (the history budget, below); the
   VM's burrow as a prod worker (it runs under systemd, `foxburrow.service`);
   the prod bot's restart. Going back means the model's provider row set back;
@@ -2063,13 +2134,14 @@ the driver, not real requests).
 - **A third change, found by the live test: `queue_stages.stage` lacks the
   daemon's `LOAD_EMBED` and `EMBED`** (the only two of its 41 stage names it
   lacks), so each EMBED's timing rows are refused ("stage_timing insert
-  failed", nothing else breaks). Not covered by the 2026-10-18 approval
-  (§6.5's two changes), so not run on test either. For test, then prod, on
-  the owner's order: `SHOW CREATE TABLE queue_stages` first (the column
-  must be exactly the 42 values below, NOT NULL, no comment; the table is
-  partitioned by `started_at`, and `stage` is indexed: if the server cannot
-  append in place, INSTANT refuses rather than rebuilding), then, as above
-  (`lock_wait_timeout = 5`, retry on 1205):
+  failed", nothing else breaks). **On the test DB since 2026-10-18** (the
+  owner: "You should always apply these to test as needed"; the column was
+  the 42 values below, NOT NULL, no comment, and took the change in place).
+  **Prod needs its own order:** `SHOW CREATE TABLE queue_stages` first (the
+  column must be exactly the 42 values below, NOT NULL, no comment; the
+  table is partitioned by `started_at`, and `stage` is indexed: if the
+  server cannot append in place, INSTANT refuses rather than rebuilding),
+  then, as above (`lock_wait_timeout = 5`, retry on 1205):
 
   ```sql
   ALTER TABLE queue_stages MODIFY COLUMN stage

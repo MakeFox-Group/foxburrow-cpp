@@ -16,6 +16,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -172,9 +173,12 @@ void decode_check(torch::ScalarType dtype, const torch::Device& device) {
 }
 
 // The kernels' fp8 encode (a KV write) against torch's rounding of the same
-// bf16 values (round to nearest even), one token a row; then a value past
-// the largest finite one, which must saturate (torch's does not: checked
-// alone).
+// bf16 values (round to nearest even), one token a row. The first six of
+// the first row's first head are checked alone (torch's conversion does not
+// saturate): far past the largest finite value, both signs; a NaN, which
+// must stay one; an infinity; and two just past the largest, in the band
+// where rounding, not clamping, would go over: all but the NaN saturate.
+// Nothing else in the pool may have been written.
 void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device& device) {
     Step s;
     for (int b = 0; b < 4; ++b) s.add_run(b, 100 + 977 * b, 1);
@@ -182,34 +186,45 @@ void encode_check(const Fixture& f, torch::ScalarType dtype, const torch::Device
     const auto opts = torch::TensorOptions().device(device);
     auto k = (torch::randn({4, 8, 256}, opts) * 2.0).to(torch::kBFloat16);
     const auto v = (torch::randn({4, 8, 256}, opts) * 2.0).to(torch::kBFloat16);
-    const float big = dtype == torch::kFloat8_e4m3fn ? 1000.f : 1e6f;
-    k.index_put_({0, 0, 0}, big);
-    k.index_put_({0, 0, 1}, -big);
+    const bool e4m3 = dtype == torch::kFloat8_e4m3fn;
+    const float largest = e4m3 ? 448.f : 57344.f;
+    // (each exact in bf16; the last two between the largest and the next
+    // step past it)
+    const std::vector<float> edge = {e4m3 ? 1000.f : 1e6f, e4m3 ? -1000.f : -1e6f, std::nanf(""),
+                                     std::numeric_limits<float>::infinity(), e4m3 ? 456.f : 61440.f,
+                                     e4m3 ? 460.f : 65024.f};
+    for (std::size_t i = 0; i < edge.size(); ++i) k.index_put_({0, 0, static_cast<std::int64_t>(i)}, edge[i]);
     auto pool = torch::zeros({kPoolPages, 5, kRegion}, opts.dtype(dtype));
     kv_write_sliding(pool, kSlidingGroup, kSlidingSlot, k, v, step);
     const auto flat = pool.view({-1});
+    const auto edges = static_cast<long long>(edge.size());
     bool same = true;
+    long long written_nonzero = 0;
     for (int b = 0; b < 4; ++b) {
         const int pos = s.positions[static_cast<std::size_t>(b)];
         const auto page = f.host_tables[static_cast<std::size_t>((kSlidingGroup * kRows + b) * kMaxPages + pos / 16)];
         const long long base = (static_cast<long long>(page) * 5 + kSlidingSlot) * kRegion;
         for (int head = 0; head < 8; ++head) {
             const long long kat = base + (static_cast<long long>(head) * 16 + pos % 16) * 256;
-            const auto got_k = flat.narrow(0, kat, 256), got_v = flat.narrow(0, kat + 8 * 16 * 256, 256);
-            auto want_k = k[b][head].to(dtype), want_v = v[b][head].to(dtype);
-            if (b == 0 && head == 0) {   // the saturated two, alone
-                const auto top = torch::tensor({big, -big}).to(device).clamp(-448.f, 448.f);
-                const auto largest = dtype == torch::kFloat8_e4m3fn ? top : torch::tensor({57344.f, -57344.f}).to(device);
-                same = same && torch::equal(bits(got_k.narrow(0, 0, 2).contiguous()), bits(largest.to(dtype)));
-                want_k = torch::cat({got_k.narrow(0, 0, 2), want_k.narrow(0, 2, 254)});
+            const auto got_k = flat.narrow(0, kat, 256).contiguous(), got_v = flat.narrow(0, kat + 8 * 16 * 256, 256).contiguous();
+            for (const auto* t : {&got_k, &got_v}) written_nonzero += bits(*t).ne(0).sum().item<std::int64_t>();
+            auto want_k = k[b][head].to(dtype);
+            if (b == 0 && head == 0) {
+                const auto got = got_k.narrow(0, 0, edges).to(torch::kFloat32).cpu();
+                const float expect[] = {largest, -largest, 0.f, largest, largest, largest};
+                for (long long i = 0; i < edges; ++i)
+                    same = same && (i == 2 ? std::isnan(got[i].item<float>()) : got[i].item<float>() == expect[i]);
+                want_k = torch::cat({got_k.narrow(0, 0, edges), want_k.narrow(0, edges, 256 - edges)});
             }
-            same = same && torch::equal(bits(got_k.contiguous()), bits(want_k.contiguous()))
-                        && torch::equal(bits(got_v.contiguous()), bits(want_v.contiguous()));
+            same = same && torch::equal(bits(got_k), bits(want_k.contiguous()))
+                        && torch::equal(bits(got_v), bits(v[b][head].to(dtype).contiguous()));
         }
     }
+    const long long pool_nonzero = bits(pool).ne(0).sum().item<std::int64_t>();
+    same = same && pool_nonzero == written_nonzero;
     if (!same) ++failures;
-    std::printf("encode of 4 tokens' K and V, two values past the largest among them: %s\n",
-                same ? "identical to torch's rounding, the two saturated" : "DIFFERS");
+    std::printf("encode of 4 tokens' K and V (past the largest, NaN, infinity among them): %s\n",
+                same ? "identical to torch's rounding, the edges saturated or NaN, nothing else written" : "DIFFERS");
 }
 
 // An fp8 pool's output against the bf16 pool's: the rounding's cost.

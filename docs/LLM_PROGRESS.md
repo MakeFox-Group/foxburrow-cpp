@@ -2092,19 +2092,21 @@ the bot (bb976f13, 94c9dfc4, 253be4c7): the tool calls are counted, and the
 replayed reasoning too, except where foxburrow's template drops it (every
 turn but the tool-call turns after the last user message). With the count
 as fixed (the builder mirrors it from 6dbfd323): **Gemma's prompt = 2,869 +
-1.027 x the count** (residual p99 3.8K, p99.9 10.8K); on histories of 30K
-and more, (prompt - 2,714) / count p50 1.027, p99 1.161, p99.9 1.220 (the
-largest 1.448); the prompt with under 200 tokens of history (the system
-blocks, tools and reminder) p50 2,714, p99.9 3,455.
+1.027 x the count** (residual p99 3.8K, p99.9 10.8K); on the 3,159
+histories of 30K and more, (prompt - 2,714) / count p50 1.027, p99 1.1609,
+p99.9 1.2196 (the largest 1.4483); the prompt with under 200 tokens of
+history (the system blocks, tools and reminder) p50 2,714, p99.9 3,455.
 
 **The local model's history budget** (`llm_models.context_length`, in
 o200k, the history alone; the reply, the system blocks and the images are
-on top, the images uncounted by the bot): with the bot's 2,500-token
-reply, 3,455 of system blocks and four images at the 1,120-token cap,
-**44,000** keeps 99.9% of requests inside the card's 65,536 (3,455 + 1.22 x
-44,000 + 4,480 + 2,500 = 64,115); text alone, 48,854 at p99.9 and 51,352 at
-p99. A request past it is refused, and the bot moves down its chain. The
-test DB's row has 20,000; prod's is the owner's (Waiting on the owner).
+on top, the images uncounted by the bot). Each of those 3,159 long
+histories taken to a full budget at its own ratio, with the bot's
+2,500-token reply and four images at the 1,120-token cap (their markers a
+few tokens more): at **44,000**, 3,158 fit the card's 65,536 (99.97%); at
+46,000 99.78%, at 48,000 99.21%. Text alone, the p99.9 ratio allows 49,462
+and the p99 51,962. A request past the card's context is refused, and the
+bot moves down its chain. The test DB's row has 20,000; prod's is the
+owner's (Waiting on the owner).
 
 **Condense, reworked** (bot 253be4c7 to f6f5c751, eleven commits, each
 audited and its findings fixed). It counted a history of tool calls by its
@@ -2118,8 +2120,8 @@ condense model's context. Now:
   prompt asks for, makes a summary that fits). Tool calls and results reach
   it (the name and its arguments or result, cut to 500 characters).
 - From the oldest: the earlier summaries first, at most half the reply's
-  tokens of them (past that, the oldest are let go, and the newest cut to
-  the cap), then the newer messages; the history read oldest first, so
+  tokens of them (or half the pass, if smaller; past that, the oldest are
+  let go, and the newest cut to the cap), then the newer messages; the history read oldest first, so
   nothing past the bot's 2,000-row read is lost. The cut never parts one
   time or a tool exchange, nor leaves a tool row (`llm_function_calls`, which
   cannot be hidden) in the 2 s before it; the first group it cannot part
@@ -2242,10 +2244,11 @@ the driver, not real requests).
   ```
 - **The prod bot's restart**, to take: the burrow writer's send-stall fix
   (bot 32382ad2, 41c3bba7); the history budget that counts tool calls
-  (bb976f13, 94c9dfc4, 253be4c7); and condense reworked, with the clear's
-  and the settings' writes of the start (af294390, afb3f831, 6bcc0798,
-  696ebd65, 96029208, b4ef8926, b868ded5, cc574e2b, 5dfd5f4f, f6f5c751;
-  Block 14). The test bot runs master's head. Prod takes whatever else
+  (bb976f13, 94c9dfc4, 253be4c7, the last also condense's first); and
+  condense reworked, with the clear's and the settings' writes of the
+  start (af294390, afb3f831, 6bcc0798,
+  696ebd65, 96029208, b4ef8926, b868ded5, cc574e2b, 5dfd5f4f, f6f5c751,
+  52206d71; Block 14). The test bot runs master's head. Prod takes whatever else
   master holds past the version it runs too (not looked at here: the prod
   bot is not touched).
 - **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
@@ -2256,9 +2259,10 @@ the driver, not real requests).
   budget, counted in the model's tiktoken encoding, the system blocks, the
   images and the reply on top; the card refuses a prompt whose tokens and
   max_tokens pass its 65,536. Measured on prod's requests with the bot's
-  count as fixed: 44,000 keeps 99.9% of them inside it with four images at
-  the cap (48,854 for text alone); the rest are refused and the bot moves
-  down its chain. Needs the prod bot's restart (the count) first; a prod
+  count as fixed: at 44,000, 3,158 of the 3,159 long histories, taken to a
+  full budget with four images at the cap, fit (99.97%; 49,462 at the p99.9
+  ratio for text alone); the rest are refused and the bot moves down its
+  chain. Needs the prod bot's restart (the count) first; a prod
   setting, on the owner's word.
 - **The quality gates (§8, §8A)** run on the corpus's requests (Block 14:
   the builder is SELECTs alone, offline, as the bot builds its requests;

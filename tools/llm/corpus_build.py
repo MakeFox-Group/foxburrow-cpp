@@ -71,6 +71,9 @@ ap.add_argument("--model-max-output", type=int, help="its llm_models.max_output_
 ap.add_argument("--images")
 ap.add_argument("--no-vision", action="store_true", help="the model does not take images (supportsVision false)")
 ap.add_argument("--default-persona", default="PROFESSOR", help="FoxSettings DefaultLLMPersona")
+ap.add_argument("--text-only-budget", action="store_true",
+                help="the history budget as the bot counted it before bb976f13: the text alone, not the tool calls "
+                     "sent with it")
 args = ap.parse_args()
 
 raw = pathlib.Path(args.raw)
@@ -156,11 +159,11 @@ def tokens(text):
     return len(ENC.encode(text, disallowed_special=()))
 
 
-def newtonsoft(s):
-    """JsonConvert.SerializeObject of a string: JSON with the characters Newtonsoft escapes and Python's
-    json does not escaped too."""
-    return (json.dumps(s, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-            .replace("\u0085", "\\u0085"))
+def newtonsoft(o):
+    """JsonConvert.SerializeObject of a string, or JToken.ToString(Formatting.None): compact JSON with the
+    characters Newtonsoft escapes and Python's json does not escaped too."""
+    return (json.dumps(o, ensure_ascii=False, separators=(",", ":")).replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029").replace("\u0085", "\\u0085"))
 
 
 def strict_object(text):
@@ -340,13 +343,16 @@ def history(rec, T, reply):
                                                        "arguments": args_text}}]})
             covered.add(m["tool_call_id"])
         fixed.append(m)
-    kept, total, condense = [], 0, False
+    # (the model is foxburrow's, whose template keeps the reasoning of the tool-call turns after the last user
+    # message only: FetchConversationAsync's reasoningAfterLastUserOnly)
+    kept, total, condense, past_last_user = [], 0, False, False
     for m in reversed(fixed):
-        t = message_tokens(m)
+        t = message_tokens(m, with_reasoning=not past_last_user and m.get("tool_calls") is not None)
         if total + t > args.budget:
             condense = True
             break
         total += t
+        past_last_user = past_last_user or m["role"] == "user"
         kept.append(m)
     kept.reverse()
     while kept and kept[0]["role"] == "tool":
@@ -364,16 +370,25 @@ def history(rec, T, reply):
     return final, total, marks
 
 
-def message_tokens(m):
-    """ChatMessage.GetTokenCount: the stored count, else Content's, else JsonContent serialized (a tool
-    message's: its content string; an assistant's with no content: "")."""
+def message_tokens(m, with_reasoning):
+    """ChatMessage.GetTokenCount: the text's (the stored count, else Content's, else JsonContent serialized:
+    a tool message's content string, an assistant's with no content ""), and, as of bot af294390 (unless
+    --text-only-budget, the bot before bb976f13), its tool calls' and, when with_reasoning, its replayed
+    reasoning's, each as compact JSON."""
     if m.get("tokens") is not None:
-        return m["tokens"]
-    if m["role"] == "tool":
-        return tokens(newtonsoft(tool_content(m)))
-    if m["content"] is None:
-        return tokens(newtonsoft(""))
-    return tokens(m["content"])
+        text = m["tokens"]
+    elif m["role"] == "tool":
+        text = tokens(newtonsoft(tool_content(m)))
+    elif m["content"] is None:
+        text = tokens(newtonsoft(""))
+    else:
+        text = tokens(m["content"])
+    if args.text_only_budget:
+        return text
+    for key in ("tool_calls",) + (("reasoning_details",) if with_reasoning else ()):
+        if m.get(key) is not None:
+            text += tokens(newtonsoft(m[key]))
+    return text
 
 
 def tool_content(m):
@@ -477,10 +492,15 @@ renames = []   # (each output's temporary and its name: renamed once both are wr
 
 @atexit.register
 def _leftovers():
-    """A temporary written whole but not renamed (the build failed after it): removed."""
+    """A temporary written whole but not renamed (the build failed after it): removed. (One that cannot be
+    is named, and does not keep the next from it.)"""
     for tmp, _ in renames:
-        if os.path.exists(tmp):
+        try:
             os.remove(tmp)
+        except FileNotFoundError:
+            pass   # (renamed: the build ended well)
+        except OSError as e:
+            print(f"left {tmp}: {e}", file=sys.stderr)
 
 
 if args.bodies and (os.path.realpath(args.bodies) == os.path.realpath(args.out)

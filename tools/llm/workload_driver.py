@@ -438,6 +438,7 @@ def send(c, r, kind, max_tokens=MAX_TOKENS, scheduled=None):
     req = urllib.request.Request(url("chat/completions"), data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
     content, calls, first, usage, finish, done, texted = [], {}, None, {}, None, False, False
+    first_call = False   # (its first output a call: streamed once whole, after all its arguments)
     try:
         with urllib.request.urlopen(req, timeout=3600) as resp:
             for raw in resp:
@@ -455,6 +456,7 @@ def send(c, r, kind, max_tokens=MAX_TOKENS, scheduled=None):
                     d = ch.get("delta", {})
                     if first is None and (d.get("content") or d.get("reasoning_content") or d.get("tool_calls")):
                         first = time.time() - T0
+                        first_call = not (d.get("content") or d.get("reasoning_content"))
                     if d.get("content") or d.get("reasoning_content"):
                         texted = True
                     if d.get("content"):
@@ -488,6 +490,7 @@ def send(c, r, kind, max_tokens=MAX_TOKENS, scheduled=None):
     rec["reasoning"] = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
     rec["finish"] = finish
     rec["calls"] = len(calls)
+    rec["first_call"] = first_call
     if rec["prompt"]:
         c.correction = rec["prompt"] - estimate   # (the next sizes start from the real count)
     # A reply that is only a call arrives whole at its end (the call is streamed once complete): its
@@ -649,7 +652,11 @@ line("prompt less intended", [r["prompt"] - r["intended"] for r in ok], "{:.0f}"
 line("completion tokens", [r["completion"] for r in ok], "{:.0f}")
 line("round start late against prod (s)", [r["sent"] - r["scheduled"] for r in timed if r["scheduled"] is not None])
 line("first token, mostly cached, waits included (s)", [r["ttft"] for r in warm_ok])
+# (a reply whose first output is a call is first seen when the call is whole: its arguments' time is in its
+# first token; the server's own first token, the daemon lines below, is the scheduling's)
+line("  of those, a call first (s)", [r["ttft"] for r in warm_ok if r.get("first_call")])
 line("first token, mostly read, waits included (s)", [r["ttft"] for r in cold_ok])
+line("  of those, a call first (s)", [r["ttft"] for r in cold_ok if r.get("first_call")])
 line("reply rate after the first token (tok/s)", [r["rate"] for r in ok if r.get("rate")], "{:.1f}")
 line("replies that were only a call, sent to end (s)", [r["end"] - r["sent"] for r in ok if r.get("ttft") is None])
 print(f"  replies with calls: {sum(1 for r in ok if r['calls'])} (prod's ended with calls: "
@@ -676,6 +683,7 @@ if args.log:
     ends = [(int(p), int(c), float(q), float(ft)) for p, c, q, ft in
             re.findall(r" end: .*?; prompt (\d+) \((\d+) cached\).*?queued ([0-9.]+) s, first token (-?[0-9.]+) s", tail)]
     line("daemon: queued (s)", [q for _, _, q, _ in ends])
+    line("daemon: first token, mostly cached (s)", [ft for p, c, _, ft in ends if c >= 0.5 * p and ft >= 0])
     line("daemon: first token, mostly read (s)", [ft for p, c, _, ft in ends if c < 0.5 * p and ft >= 0])
     line("daemon: read rate of those (tok/s)", [(p - c) / ft for p, c, _, ft in ends if c < 0.5 * p and ft > 0], "{:.0f}")
     restores = re.findall(r"kv tier: (\d+) pages \(([0-9.]+) MiB\) back from RAM in ([0-9.]+) ms", tail)

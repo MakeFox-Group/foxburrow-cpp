@@ -1788,7 +1788,46 @@ cold p50 2.8 s (max 6.8). The vLLM half did not run in post_matrix: its
 serve script names an AutoRound model no longer on the VM (vLLM exited at
 once and the window waited out its 15 minutes); f8555cc1 serves our own
 w4g32 weights with a bf16 KV cache, the owner's, and ends the wait when
-vLLM dies; post2 ran it (below).
+vLLM dies; post2 ran it:
+
+| 32K cap, thinking off, same weights | foxburrow 1x | vLLM 1x | foxburrow 4x | vLLM 4x |
+|---|---|---|---|---|
+| answered | 68 of 68 | 67 of 68 (one 400) | 68 of 68 | 68 of 68 |
+| the window took | 1,000 s | 995 s | 255 s | 396 s |
+| reply rate p50 (p90) | 177 tok/s (202) | 106 (137) | 91 (129) | 56 (80) |
+| first token p50 / p90 / p99 | cached 0.32 / 0.53 / 1.41 s, read 2.0 / 5.2 / 5.7 | 1.22 / 3.09 / 6.18 (all) | cached 0.35 / 0.58 / 5.27, read 2.8 / 6.4 / 6.8 | 12.0 / 23.4 / 30.2 (all) |
+| waiting (most at once, share of samples) | none | none | none | 6, 59% |
+| rounds late against prod p90 | 0 | 0 | 13.5 s | 144 s |
+
+(vLLM's sampler reports no cached split; its 400, a request aimed at 27,808
+tokens, is not explained in its log: likely its 32,768 limit with the
+reply's 2,500.) foxburrow replies 1.66x faster alone and 1.64x at 4x, its
+first tokens at 4x are a twentieth of vLLM's at p50 (it never queued: vLLM
+holds 8 sequences), and it finished prod's 15 minutes at 4x in 255 s
+against 396.
+
+**Greedy agreement with vLLM** (`quality_gate.py`, the first 40 bodies of
+the 32K run, 256 tokens each, vLLM the reference, both recorded on post2's
+daemon and vLLM): 40 of 40 compared, no failures; none identical over all
+256 tokens, the leading tokens agreeing p50 43 (p10 4; two differ at the
+first token, near-tied logits); KL(vLLM || foxburrow) mean 3.6e-3, p99
+0.042, max 0.35 over 1,927 positions. **Tokenizer and chat template**
+(`tokenize_parity.py`, the run's 68 bodies, each rendered and tokenized by
+both servers): 68 of 68 identical.
+
+**The bus** (`bus_bandwidth.py`, both servers stopped; GB/s, pinned host
+memory): to the card, the 3090 Ti 11.5 and the 5070 12.5 alone, 11.4 and
+12.3 together (the switch carried 21.7-23.8); back to the host 13.1 and
+10.5 alone, 10.6 and 10.6 together (20.2-21.1). The 640 KiB single-page
+figures are launch-limited in Python (no bus figure). The daemon's RAM-tier
+restores ran at 2.5-6 GB/s (post3's 4x and 8x: 26 restores, 4.6 GiB, 1.36
+s in all; the larger ones 2.5-3.7, the later 5-6), below what the bus
+carries. The LLM card's ring (2 buffers of 128 MiB) is not the limit: it
+waited 45 ms in all for a buffer. The CPU's copy out of the pageable
+segments into the ring is: 1,270 ms of it, with 376,318 minor page faults
+(the segments' pages faulted back in as they are read). A restore runs on
+the engine thread before the chunk, so each (5-133 ms) holds the step
+after it; a 32K conversation's against 6 s read cold (Open items).
 
 **Bug 1: the same prompt sent again was read whole when its length was a
 multiple of 64** (ab008fe8; audit fixes 67d4fb47, e1b08d2c, fbae7978,
@@ -1825,7 +1864,28 @@ serves another ahead of the oldest read (Sequence::order), not finishing
 it, gives that read the first claim on the budget in the chunks after it
 until one serves it, the rest still shortest first; so the oldest gets at
 least every other chunk it can be funded in, and no tail waits in
-admission order. Measured: (below, once post2 is through).
+admission order. Measured (post1, post2, post3: the same seeds; the
+daemon's own first token of the mostly-cached requests, the scheduling's
+alone, without the client's view of the reply, below):
+
+| cached first token (daemon), p50 / p90 / p99 / max | in admission order (post1) | the reads the budget ends first (7aaad08c, post2) | shortest first, the oldest's claim (aff1afd1, post3) |
+|---|---|---|---|
+| 4x | 0.36 / 4.93 / 12.41 / 12.41 s | 0.35 / 0.63 / 1.96 / 1.96 | 0.35 / 1.25 / 3.01 / 3.01 |
+| 8x | 0.37 / 9.12 / 16.18 / 16.18 | 0.37 / 0.93 / 18.49 / 18.49 | 0.39 / 1.07 / 3.85 / 3.85 |
+
+Kept: shortest first with the claim. The rule before it is a little faster
+at 4x (one chunk the claim gives a long read: about a second at 58K) but
+leaves a tail longer than a chunk's budget (2,176 tokens) behind a long
+read (18.49 s at 8x); with the claim nothing waited more than 3.85 s.
+(The driver's own cached first tokens are higher, 4x p90 2.47 s in post3:
+some replies begin with a call, which is streamed once whole, so the
+client's first output waits for the call's arguments. A rerun with the
+driver telling them apart, the same seed: 10 of the 58 cached replies
+began with a call, client first output p50 2.60 s, at most 3.51; the
+daemon's cached first token p50 0.35, p90 0.98, p99 1.77. Unloaded and 8
+streams at once, no reply's first output came over 0.21 s after the
+daemon made it. The bot acts on a call once whole, so streaming its
+arguments as they come would show it nothing sooner.)
 
 **The parallel sweep** (engine bench, the fixed KV, no speculation, 300
 tokens each; the bench's pool is 8,790 pages, the daemon's 10,102; post2's
@@ -1920,6 +1980,14 @@ So at prod's peak of 4-5 at once, each conversation decodes at about
   sixth of the 12.85 ms unprofiled step).
 
 ## Open items
+
+- The RAM tier's restores run at 2.5-6 GB/s against the bus's 11.5, the
+  CPU's copy out of the pageable segments the limit (minor faults), not
+  the ring (Block 12 part 2), and on the engine thread (each holds the
+  next step for its 5-133 ms). Remedies, none built: copy a restore's
+  pages with the ring's copy workers (it copies one 640 KiB page at a time
+  on the calling thread), and off the engine thread ahead of the chunk
+  that needs them; §5.4's pinned tier stays the owner's to reconsider.
 
 - The streaming body parse of §4.2 (2297853c, fixes db086e3e, f733806d,
   406889bb) ran in the endpoint smoke test after the load matrix: 46 of 47,

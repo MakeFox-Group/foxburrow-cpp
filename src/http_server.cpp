@@ -1295,9 +1295,10 @@ std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
             message = "embed: this burrow has no text embedder" + (model.empty() ? std::string() : " '" + model + "'");
             return nullptr;
         }
+        // (max_soft_tokens, an image's, means nothing to a text and is not read)
         return std::make_shared<foxburrow::TextEmbedJob>(
             id, foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Qwen3TextEmbedder, model},
-            text->second);
+            foxburrow::EncodedImageBytes(std::vector<std::uint8_t>(text->second.begin(), text->second.end())));
     }
     if (image.empty()) {
         code = "missing_payload";
@@ -3374,6 +3375,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         jk["upscale"]         = ad.job_kinds.upscale;
         jk["bgremove"]        = ad.job_kinds.bgremove;
         jk["embed"]           = ad.job_kinds.embed;
+        jk["text_embed"]      = ad.job_kinds.text_embed;
         jk["video"]           = ad.job_kinds.video;
         out["job_kinds"] = std::move(jk);
 

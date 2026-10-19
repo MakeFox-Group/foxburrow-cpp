@@ -359,14 +359,18 @@ private:
 // Qwen3-Embedding model, [width] fp32 of unit length, little-endian.
 class TextEmbedJob : public Job {
 public:
-    TextEmbedJob(JobId id, ModelRef embedder, std::string text);
+    // The text's UTF-8 bytes are held as a request's bytes are (an image's
+    // container: funded from the host pool while the request holds them).
+    TextEmbedJob(JobId id, ModelRef embedder, EncodedImageBytes text);
 
     ModelRef primary_model() const override { return embedder_; }
+    void fund_request_storage() override;
+    void release_request_storage() noexcept override { text_.release_storage(); }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
     ModelRef embedder_;
-    std::string text_;
+    EncodedImageBytes text_;
 };
 
 class UpscaleJob : public Job {

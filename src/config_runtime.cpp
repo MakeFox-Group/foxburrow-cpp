@@ -191,16 +191,25 @@ void apply_gpu_model_gates(
                          "no MiniMax-H3 DiT is installed ([dirs] h3)", g.name);
         }
     }
-    // EMBED likewise: no vision tower file ([dirs] embedders), no encoding.
-    // The roster is a directory listing, complete when this runs.
+    // EMBED likewise: no vision tower and no text embedder ([dirs] embedders),
+    // nothing to encode. The roster is a directory listing, complete when this
+    // runs. (Which of the two a burrow has is the bot's to read: job kinds
+    // embed and text_embed, groups "embedders" and "text_embedders".)
     if (g.capabilities_derived.count("embed")) {
         const auto towers = groups.find("embedders");
-        if (towers == groups.end() || towers->second.empty()) {
+        const auto texts = groups.find("text_embedders");
+        const bool any_tower = towers != groups.end() && !towers->second.empty();
+        const bool any_text = texts != groups.end() && !texts->second.empty();
+        if (!any_tower && !any_text) {
             g.capabilities_derived.erase("embed");
             if (warn) {
-                spdlog::info("gpu '{}': not advertising 'embed' — no vision tower is installed "
-                             "([dirs] embedders)", g.name);
+                spdlog::info("gpu '{}': not advertising 'embed' — no vision tower or text embedder is "
+                             "installed ([dirs] embedders)", g.name);
             }
+        } else if (warn && !any_tower) {
+            spdlog::info("gpu '{}': 'embed' for text only — no vision tower is installed ([dirs] embedders)", g.name);
+        } else if (warn && !any_text) {
+            spdlog::info("gpu '{}': 'embed' for images only — no text embedder is installed ([dirs] embedders)", g.name);
         }
     }
     // Expansion is destructive, so it must always run against the ORIGINAL

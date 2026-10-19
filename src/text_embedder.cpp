@@ -6,6 +6,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/model_cache.hpp"
@@ -19,6 +20,7 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/weights.hpp"
 
+#include <ATen/Context.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
@@ -37,7 +39,20 @@ struct TextEmbedderShape {
     Qwen3Geometry geometry;
     double rope_theta = 1000000.0;
     int max_positions = 32768;
+    // The decoder's linears INT8 with ConvRot (int8_convrot.hpp: a linear's
+    // `.weight` I8 [N, K] and `.weight_scale` F32 [N, 1], group 256, as
+    // tools/llm/quantize_qwen3_int8_convrot.py writes them); the embedding
+    // table and the norms bf16.
+    bool int8 = false;
 };
+
+// Every decoder linear of a Qwen3Model, by its name under `layers`.
+std::vector<std::pair<std::string, foxburrow::nn::LinearImpl*>> decoder_linears(Qwen3Model& model) {
+    std::vector<std::pair<std::string, foxburrow::nn::LinearImpl*>> out;
+    for (auto& entry : model->layers->named_modules())
+        if (auto* linear = entry.value()->as<foxburrow::nn::LinearImpl>()) out.emplace_back("layers." + entry.key(), linear);
+    return out;
+}
 
 nlohmann::json read_config(const std::filesystem::path& dir) {
     std::ifstream in(dir / "config.json");
@@ -76,20 +91,58 @@ TextEmbedderShape shape_of(const std::filesystem::path& dir) {
 Qwen3Model shape_model(const TextEmbedderShape& shape) {
     ShapeModuleConstructionScope construction;
     const auto& g = shape.geometry;
-    return Qwen3Model(static_cast<int>(g.vocabulary), static_cast<int>(g.hidden), g.layers, g.heads, g.kv_heads,
-                      g.head_width, static_cast<int>(g.intermediate), shape.rope_theta, shape.max_positions);
+    Qwen3Model model(static_cast<int>(g.vocabulary), static_cast<int>(g.hidden), g.layers, g.heads, g.kv_heads,
+                     g.head_width, static_cast<int>(g.intermediate), shape.rope_theta, shape.max_positions);
+    if (shape.int8) {
+        // INT8: each decoder linear's weight is its int8 buffers (shape-only
+        // here, as every tensor of this module is), its bf16 Parameter empty,
+        // so a restore binds the buffers and skips the Parameter.
+        torch::NoGradGuard no_grad;
+        const auto meta = torch::TensorOptions().device(torch::kMeta);
+        for (auto& [name, linear] : decoder_linears(model)) {
+            const auto n = linear->weight.size(0), k = linear->weight.size(1);
+            linear->use_int8_convrot(torch::empty({n, k}, meta.dtype(torch::kInt8)),
+                                     torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+            bind_inference_tensor(linear->weight, torch::empty({0}, linear->weight.options()));
+        }
+    }
+    return model;
 }
 
 }  // namespace
 
 bool is_text_embedder_dir(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
     std::error_code ec;
-    if (!std::filesystem::exists(dir / "config.json", ec)) return false;
-    try {
-        return read_config(dir).value("model_type", std::string()) == "qwen3";
-    } catch (...) {
-        return false;
+    const auto config = dir / "config.json";
+    const auto modified = fs::last_write_time(config, ec);
+    if (ec) return false;
+    // (classified once per config.json as written: this runs on the claim path)
+    static std::mutex mutex;
+    static std::map<std::string, std::pair<fs::file_time_type, bool>> known;
+    {
+        std::lock_guard lock(mutex);
+        const auto found = known.find(config.string());
+        if (found != known.end() && found->second.first == modified) return found->second.second;
     }
+    // A Qwen3 decoder laid out as sentence-transformers keeps an embedding
+    // model (its pooling described beside it): a Qwen3 LLM or reranker in the
+    // directory is not one, and is not served as one.
+    bool embedder = false;
+    try {
+        const auto parsed = read_config(dir);
+        bool architecture = false;
+        if (parsed.contains("architectures") && parsed.at("architectures").is_array())
+            for (const auto& a : parsed.at("architectures"))
+                architecture = architecture || (a.is_string() && (a == "Qwen3ForCausalLM" || a == "Qwen3Model"));
+        embedder = parsed.value("model_type", std::string()) == "qwen3" && architecture &&
+                   (fs::exists(dir / "config_sentence_transformers.json", ec) || fs::is_directory(dir / "1_Pooling", ec));
+    } catch (...) {
+        embedder = false;
+    }
+    std::lock_guard lock(mutex);
+    known[config.string()] = {modified, embedder};
+    return embedder;
 }
 
 // The embedder's master: one per weight file, in the embedder pool, with the
@@ -100,35 +153,74 @@ public:
     TextEmbedderModel(ContentKey key, ModelSource source, std::filesystem::path dir, std::string label,
                       PinPredicate pinned)
         : Model<LoadedTextEmbedder>(std::move(key)), source_(std::move(source)), dir_(std::move(dir)),
-          label_(std::move(label)), pinned_(std::move(pinned)), shape_(shape_of(dir_)) {}
+          label_(std::move(label)), pinned_(std::move(pinned)), shape_(shape_of(dir_)) {
+        // (INT8 when its first decoder linear is: the file is one format throughout)
+        const auto first = source_.get("layers.0.self_attn.q_proj.weight");
+        shape_.int8 = first && first->dtype == "I8";
+    }
 
     const std::string& identity() const noexcept { return identity_; }
     const TextEmbedderShape& shape() const noexcept { return shape_; }
     const Qwen3Tokenizer& tokenizer() const { return *tokenizer_; }
 
+    std::int64_t end_token() const noexcept { return end_token_; }
+
     void produce_host_master() {
         tokenizer_ = std::make_shared<Qwen3Tokenizer>(Qwen3Tokenizer::load(dir_ / "tokenizer.json"));
+        // The pooling token as this tokenizer reads it, which must be the one
+        // the model expects and inside its vocabulary (an index past it would
+        // fault the card).
+        const auto end = tokenizer_->encode("<|endoftext|>");
+        if (end.size() != 1 || end.front() != kTextEmbedEndToken || end.front() >= shape_.geometry.vocabulary)
+            throw std::runtime_error("text embedder '" + label_ + "': its tokenizer's <|endoftext|> is not token " +
+                                     std::to_string(kTextEmbedEndToken) + " inside its vocabulary");
+        end_token_ = end.front();
+        // Floating tensors to bf16, but an INT8 linear's scale, which stays fp32.
+        const auto is_scale = [](const std::string& name) {
+            return name.size() > 13 && name.compare(name.size() - 13, 13, ".weight_scale") == 0;
+        };
         SafetensorsFile::TensorPreparations transforms;
         for (const auto& name : source_.keys()) {
             const auto entry = source_.get(name);
-            if (c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype))) transforms.emplace_back(name, c10::kBFloat16);
+            if (c10::isFloatingType(safetensors_dtype_to_torch(entry->dtype)) && !is_scale(name))
+                transforms.emplace_back(name, c10::kBFloat16);
         }
         auto source_owner = source_.prepare(key().ref, transforms);
         const auto file = source_.read();
-        const auto shape = shape_model(shape_);
+        auto shape = shape_model(shape_);
         auto weights = std::make_shared<Weights>(label_, "", c10::kBFloat16, file->home_node());
-        for (const auto& kv : shape->named_parameters(true)) {
-            const auto entry = file->get(kv.key());
-            if (!entry || entry->shape != kv.value().sizes().vec())
-                throw std::runtime_error("text embedder tensor missing or of the wrong shape: " + kv.key());
-            auto tensor = file->materialize_ready(kv.key(), c10::kBFloat16);
+        const auto take = [&](const std::string& module_key, const std::string& file_key, const torch::Tensor& like,
+                              c10::ScalarType dtype) {
+            const auto entry = file->get(file_key);
+            if (!entry || entry->shape != like.sizes().vec())
+                throw std::runtime_error("text embedder tensor missing or of the wrong shape: " + file_key);
+            auto tensor = file->materialize_ready(file_key, dtype);
             weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
-            weights->insert(kv.key(), std::move(tensor));
+            weights->insert(module_key, std::move(tensor));
+        };
+        for (const auto& kv : shape->named_parameters(true))
+            if (kv.value().numel() > 0) take(kv.key(), kv.key(), kv.value(), c10::kBFloat16);
+        if (shape_.int8) {
+            // Each linear's int8 weight and fp32 scale, from the file's `.weight`
+            // and `.weight_scale`, under the module's buffer names; a group other
+            // than the kernel's is refused, not computed wrong.
+            for (auto& [name, linear] : decoder_linears(shape)) {
+                if (const auto quant = file->get(name + ".comfy_quant")) {
+                    const auto blob = file->materialize_ready(name + ".comfy_quant", c10::kByte).contiguous();
+                    const auto group = int8cr::convrot_group_from_json(
+                        reinterpret_cast<const char*>(blob.const_data_ptr()), static_cast<std::size_t>(blob.numel()), name);
+                    if (group != int8cr::kGroupSize)
+                        throw std::runtime_error("text embedder " + name + ": ConvRot group " + std::to_string(group) +
+                                                 " is not the kernel's " + std::to_string(int8cr::kGroupSize));
+                }
+                take(name + ".weight_int8", name + ".weight", linear->weight_int8, c10::kChar);
+                take(name + ".weight_int8_scale", name + ".weight_scale", linear->weight_int8_scale, c10::kFloat);
+            }
         }
         weights->finalize();
         identity_ = "qwen3-text:" + key().hash.digest.hex();
-        spdlog::info("text embedder: '{}' prepared ({} wide, {} layers), identity {}", label_,
-                     shape_.geometry.hidden, shape_.geometry.layers, identity_);
+        spdlog::info("text embedder: '{}' prepared ({} wide, {} layers, {}), identity {}", label_,
+                     shape_.geometry.hidden, shape_.geometry.layers, shape_.int8 ? "INT8 ConvRot" : "bf16", identity_);
         set_master(std::move(weights));
     }
 
@@ -142,6 +234,8 @@ protected:
         spdlog::info("text embedder: loading '{}' on {}", label_, dev.str());
         ComponentLoadScope load_scope(StageKind::LOAD_EMBED, stage_model_or(label_));
         TORCH_CHECK(master(), "text embedder '", label_, "': host master is absent");
+        if (shape_.int8 && !int8cr::has_int8_tensorcores(dev))
+            throw std::runtime_error("text embedder '" + label_ + "' is INT8, and " + dev.str() + " has no int8 tensor cores");
 
         auto loaded = std::make_shared<LoadedTextEmbedder>();
         loaded->model = shape_model(shape_);
@@ -180,6 +274,7 @@ private:
     PinPredicate pinned_;
     TextEmbedderShape shape_;
     std::shared_ptr<const Qwen3Tokenizer> tokenizer_;
+    std::int64_t end_token_ = kTextEmbedEndToken;
     std::string identity_;
 };
 
@@ -220,10 +315,24 @@ std::int64_t text_embedder_width(const std::shared_ptr<ModelBase>& prepared) {
 
 std::vector<std::int64_t> text_embedder_tokens(const std::shared_ptr<ModelBase>& prepared, const std::string& text,
                                                bool& truncated) {
-    auto ids = as_text_embedder(prepared)->tokenizer().encode(text);
+    const auto model = as_text_embedder(prepared);
+    // Only the first kTextEmbedMaxTokens - 1 tokens are kept, so a long text is
+    // read from a prefix far longer than they can come from (64 bytes a token;
+    // cut on a UTF-8 boundary), its tail never tokenised; should the prefix
+    // give too few, the whole text is. The tokens kept are the same either way.
+    constexpr std::size_t kPrefixBytes = static_cast<std::size_t>(kTextEmbedMaxTokens) * 64;
+    std::vector<std::int64_t> ids;
+    if (text.size() > kPrefixBytes) {
+        std::size_t cut = kPrefixBytes;
+        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+        ids = model->tokenizer().encode(text.substr(0, cut));
+        if (static_cast<std::int64_t>(ids.size()) < kTextEmbedMaxTokens) ids = model->tokenizer().encode(text);
+    } else {
+        ids = model->tokenizer().encode(text);
+    }
     truncated = static_cast<std::int64_t>(ids.size()) > kTextEmbedMaxTokens - 1;
     if (truncated) ids.resize(static_cast<std::size_t>(kTextEmbedMaxTokens - 1));
-    ids.push_back(kTextEmbedEndToken);
+    ids.push_back(model->end_token());
     return ids;
 }
 
@@ -242,7 +351,11 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     if (tokens <= 0 || tokens > kTextEmbedMaxTokens)
         throw std::logic_error("text embed planning requires 1 to kTextEmbedMaxTokens tokens");
     const auto source = model->master();
-    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(tokens);
+    // (keyed as the vision tower's: what the attention plan may depend on included)
+    const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(tokens) + ":" +
+        std::to_string(limit) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
+        std::to_string(at::globalContext().allowTF32CuDNN());
     // Per device, by token count. Bounded: past it the cache starts afresh.
     using Cached = std::map<std::string, StageResourcePlan>;
     static constexpr std::size_t kCachedPlans = 256;
@@ -263,7 +376,7 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     }
     torch::NoGradGuard no_grad;
     StageResourcePlan plan;
-    plan.representation = "qwen3-text-embedder-bf16";
+    plan.representation = model->shape().int8 ? "qwen3-text-embedder-int8-convrot" : "qwen3-text-embedder-bf16";
     plan.prepared_models = {prepared};
     plan.retained_components = {prepared->key()};
     {
@@ -292,6 +405,30 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     }
     plan.output_bytes = output;
     plan.activation_bytes = memory.peak_bytes() > output ? memory.peak_bytes() - output : 0;
+    if (model->shape().int8) {
+        // An INT8 linear's own temporaries beside what the trace counts (its
+        // output): the rotated activation (bf16) and its int8 rows with their
+        // scales, both padded to the GEMM's multiples, and the int32 product,
+        // padded and then its narrowed copy (int8_convrot_linear). Added at the
+        // largest linear's, one linear's live at a time.
+        const auto& g = model->shape().geometry;
+        const std::int64_t rows = tokens, padded = (tokens + 31) / 32 * 32;
+        const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
+        const std::vector<std::pair<std::int64_t, std::int64_t>> linears{
+            {g.hidden, g.heads * g.head_width}, {g.hidden, g.kv_heads * g.head_width}, {g.hidden, g.intermediate},
+            {g.intermediate, g.hidden}, {g.heads * g.head_width, g.hidden}};
+        std::size_t extra = 0;
+        for (const auto& [k, n] : linears) {
+            const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k * 2)) +
+                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
+                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * 4)) +
+                aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(k))) +
+                aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(n) * 4)) +
+                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * n * 4));
+            extra = std::max(extra, bytes);
+        }
+        plan.activation_bytes = checked_resource_add(plan.activation_bytes, extra);
+    }
     plan.workspace_reuse_bytes = memory.graph_pool_bytes();
     plan.complete = true;
     auto stored = plan;
@@ -352,6 +489,7 @@ std::shared_ptr<ModelBase> TextEmbedderCache::prepare(const std::string& request
     const ModelSource source(dir / "model.safetensors");
     ContentKey key;
     key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Qwen3TextEmbedder, name};
+    // (the file's content names the representation: an INT8 file is another file)
     key.hash = component_representation_hash(payload_hash_of(source.content_tag()), c10::kBFloat16, "qwen3_text_embedder");
     {
         std::unique_lock lk(meta_mu_);

@@ -772,6 +772,7 @@ public:
             bool upscale         = false;
             bool bgremove        = false;
             bool embed           = false;   // image encodings for the LLM (EMBED)
+            bool text_embed      = false;   // text vectors (an EMBED of text: text_embedder.hpp)
             // Wan 2.2 text/image-to-video. Its own kind: the ops (NVENC) and the
             // result (MP4) both differ from `generate`.
             bool video           = false;

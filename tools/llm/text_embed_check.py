@@ -3,7 +3,7 @@
 the burrow's planned path (its tokenizer, managed attention, resource plan) as
 a client sees it.
 
-    text_embed_check.py <foxburrow.ini> <model dir> [model name]
+    text_embed_check.py <foxburrow.ini> <reference model dir> [burrow model name] [least cosine]
 
 Claims one `embed` job per test text over the burrow's websocket (params
 `text` and `model`, no binary), the way the bot does, and compares each vector
@@ -11,6 +11,8 @@ with a reference computed on the CPU in fp32 by transformers the way
 sentence-transformers and Arden's embedder pool Qwen3-Embedding: the text's
 tokens, <|endoftext|> appended, the last token's last hidden state,
 L2-normalised. Also checks the token count, the shape and the unit length.
+The reference is the full-precision model; the burrow's may be its INT8
+build (name it, and give the least cosine it must reach: 0.999 by default).
 Needs `websockets`, `torch` and `transformers` (the vLLM venv has them).
 """
 
@@ -77,13 +79,14 @@ async def claim(url, token, text, model):
 async def main():
     ini, model_dir = sys.argv[1], Path(sys.argv[2])
     name = sys.argv[3] if len(sys.argv) > 3 else model_dir.name
+    least = float(sys.argv[4]) if len(sys.argv) > 4 else 0.999
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read(ini)
     port = cfg["server"].get("port", "15888")
     token = cfg["server"].get("api_token", "")
     url = f"ws://127.0.0.1:{port}/api/v1/ws"
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    model = AutoModel.from_pretrained(model_dir, torch_dtype=torch.float32).eval()
+    model = AutoModel.from_pretrained(model_dir, dtype=torch.float32).eval()
     ok = True
     for text in TEXTS:
         ref, ref_tokens = reference(model, tokenizer, text)
@@ -97,7 +100,7 @@ async def main():
         tokens_ok = pre.get("tokens") == ref_tokens
         cosine = float(numpy.dot(ours, ref)) if shape_ok else float("nan")
         length = float(numpy.linalg.norm(ours)) if shape_ok else float("nan")
-        good = shape_ok and tokens_ok and numpy.isfinite(ours).all() and abs(length - 1) < 1e-3 and cosine > 0.999
+        good = shape_ok and tokens_ok and numpy.isfinite(ours).all() and abs(length - 1) < 1e-3 and cosine > least
         ok = ok and good
         print(f"{'ok  ' if good else 'FAIL'} {ref_tokens:5d} tokens (burrow {pre.get('tokens')}, truncated "
               f"{pre.get('truncated')}) in {seconds:.2f} s: cosine to fp32 {cosine:.6f}, length {length:.6f}; "

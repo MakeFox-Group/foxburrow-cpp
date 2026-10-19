@@ -2140,7 +2140,9 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
     fill("taggers",    global_tagger_cache().available_names());
     fill("bgremovers", global_bgremover_cache().available_names());
     fill("embedders",  global_embedder_cache().available_names());
-    fill("embedders",  global_text_embedder_cache().available_names());
+    // (apart from the vision towers: "embedders" means one, to the bot and to
+    // the embed capability's gating, and an image is never sent to a text model)
+    fill("text_embedders", global_text_embedder_cache().available_names());
 
     std::error_code ec;
     // Standalone override VAEs: .safetensors stems under [dirs] vaes, which is
@@ -3441,7 +3443,7 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     } catch (...) {}
     try {
         for (const auto& n : global_text_embedder_cache().available_names())
-            add_if_allowed("embedders", n);
+            add_if_allowed("text_embedders", n);
     } catch (...) {}
     // VLMs and standalone VAEs don't have an enumerable cache today;
     // they're config-resolved per request. Leave those groups empty
@@ -3485,6 +3487,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     ad.job_kinds.embed =
         have_op("embed")
         && !ad.models_available["embedders"].empty();
+    // Text vectors: the same op, its own models, its own kind.
+    ad.job_kinds.text_embed =
+        have_op("embed")
+        && !ad.models_available["text_embedders"].empty();
     // Video (Wan) is its OWN job kind, not a flavour of generate: it needs the
     // NVENC leaf on top of the diffusion ops, and it produces an MP4. Deriving it
     // from job_kinds.generate would advertise video on cards that can denoise but

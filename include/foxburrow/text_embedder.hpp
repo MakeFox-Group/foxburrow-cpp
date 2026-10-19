@@ -13,8 +13,14 @@
 //                                                 checkpoint names: embed_tokens,
 //                                                 layers.N..., norm)
 //   <[dirs] embedders>/<name>/tokenizer.json
-// The name is the model's (the queue's `model`). A tower's directory has no
-// config.json of model_type "qwen3"; EmbedderCache leaves these out.
+//   <[dirs] embedders>/<name>/config_sentence_transformers.json or 1_Pooling/
+//                                                (sentence-transformers' layout:
+//                                                 what makes a Qwen3 an embedder)
+// The name is the model's (the queue's `model`). Its config.json must say
+// model_type "qwen3" and an architecture Qwen3ForCausalLM or Qwen3Model.
+// EmbedderCache leaves these directories out. They are advertised apart from
+// the vision towers ("text_embedders"; job kind text_embed), so a burrow with
+// text embedders alone is never sent an image to encode.
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/qwen3_encoder.hpp"

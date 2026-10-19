@@ -622,8 +622,8 @@ public:
     }
     // Written by the preparation thread before it publishes; read by the
     // planning and running threads (atomics: no ordering is assumed from the bus).
-    void set_text(std::int64_t chars, bool truncated) {
-        chars_.store(chars);
+    void set_text(std::int64_t bytes, bool truncated) {
+        bytes_.store(bytes);
         truncated_.store(truncated);
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -655,7 +655,7 @@ public:
             {"encoder", text_embedder_identity(prepared)},
             {"model", prepared->key().ref.label},
             {"preprocessing", {{"tokens", ids.size(1)},
-                               {"chars", chars_.load()},
+                               {"bytes", bytes_.load()},
                                {"truncated", truncated_.load()},
                                {"max_tokens", kTextEmbedMaxTokens},
                                {"pooling", "last_token"},
@@ -663,7 +663,7 @@ public:
         set_job_result(std::move(result));
     }
 private:
-    std::atomic<std::int64_t> chars_{0};
+    std::atomic<std::int64_t> bytes_{0};   // (the text's UTF-8 bytes)
     std::atomic<bool> truncated_{false};
 };
 
@@ -671,7 +671,7 @@ private:
 // tokens as the embedder reads them (text_embedder_tokens).
 class TextEmbedHostPrepStage final : public Stage {
 public:
-    TextEmbedHostPrepStage(const std::shared_ptr<TextEmbedStage>& target, std::string text)
+    TextEmbedHostPrepStage(const std::shared_ptr<TextEmbedStage>& target, EncodedImageBytes text)
         : Stage(target->job_id(), "embed_load", SchedulingClass::Embed, target->model_ref()),
           target_(target), text_(std::move(text)) {
         declare_output({0, 1});
@@ -682,19 +682,28 @@ public:
     void run(Lane&, StageBus& bus) override {
         const auto target = target_.lock();
         if (!target) throw std::logic_error("text embed preparation lost its target stage");
-        auto storage = std::make_shared<PreparedHostStorage>();
-        storage->owners.push_back(global_text_embedder_cache().prepare(model_ref().label));
+        std::vector<std::int64_t> ids;
         bool truncated = false;
-        auto ids = text_embedder_tokens(storage->owners.front(), text_, truncated);
-        target->set_text(static_cast<std::int64_t>(text_.size()), truncated);
+        const auto bytes = static_cast<std::int64_t>(text_.size());
+        auto storage = std::make_shared<PreparedHostStorage>();
+        try {
+            storage->owners.push_back(global_text_embedder_cache().prepare(model_ref().label));
+            ids = text_embedder_tokens(storage->owners.front(),
+                                       std::string(reinterpret_cast<const char*>(text_.data()), text_.size()), truncated);
+        } catch (...) {
+            text_.reset();
+            throw;
+        }
+        // (the text's bytes released on every path once read)
+        text_.reset();
+        target->set_text(bytes, truncated);
         target->set_host_preparation(std::move(storage));
         auto tensor = torch::tensor(ids, torch::TensorOptions().dtype(torch::kLong)).unsqueeze(0).contiguous();
-        std::string().swap(text_);
         bus.publish(id(), 0, std::move(tensor), torch::Device(torch::kCPU));
     }
 private:
     std::weak_ptr<TextEmbedStage> target_;
-    std::string text_;
+    EncodedImageBytes text_;
 };
 
 class UpscaleStage final : public Stage {
@@ -820,9 +829,13 @@ std::vector<std::shared_ptr<Stage>> EmbedJob::decompose(const StageDecomposerCtx
     return {std::move(prepare), std::move(encode)};
 }
 
-TextEmbedJob::TextEmbedJob(JobId id, ModelRef embedder, std::string text)
+TextEmbedJob::TextEmbedJob(JobId id, ModelRef embedder, EncodedImageBytes text)
     : Job(std::move(id), JobKind::Embed, SchedulingClass::Embed),
       embedder_(std::move(embedder)), text_(std::move(text)) {}
+
+void TextEmbedJob::fund_request_storage() {
+    fund_encoded_image(text_, ModelType::of(embedder_));
+}
 
 std::vector<std::shared_ptr<Stage>> TextEmbedJob::decompose(const StageDecomposerCtx&) {
     auto encode = std::make_shared<TextEmbedStage>(id(), embedder_);

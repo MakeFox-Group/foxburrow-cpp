@@ -1110,13 +1110,15 @@ bool Engine::step() {
 void Engine::launch_prompt_chunk(bool& worked) {
     // A new prompt chunk when none is in flight: prompt reads (a resumed
     // sequence's included: what the cache no longer held of it) within the
-    // step budget, never splitting an image, the one with the least left to
-    // read first (ties in admission order: Sequence::order, which a resumed
-    // sequence keeps). (In admission order alone, a cached conversation's
-    // tail of a few hundred tokens waited behind a cold read admitted before
-    // it: at 8x prod's busiest 15 minutes six waited for one 60K read, up to
-    // 16 s, 2026-10-18; first those the budget ended, 7aaad08c, a tail of
-    // 2,176 still waited for it, 18.7 s.) A chunk that served another ahead
+    // step budget, never splitting an image (one a read is inside goes
+    // whole, past the budget if it must, and ends the chunk), the one with
+    // the least left to read first but for a passed-over oldest (below; ties
+    // in admission order: Sequence::order, which a resumed sequence keeps).
+    // (In admission order alone, a cached conversation's tail of a few
+    // hundred tokens waited behind a cold read admitted before it: at 8x
+    // prod's busiest 15 minutes six waited for one 60K read, up to 16 s,
+    // 2026-10-18; first those the budget ended, 7aaad08c, a tail of 2,176
+    // still waited for it, 18.7 s.) A chunk that served another ahead
     // of the oldest read, not finishing it, is followed by chunks that offer
     // the oldest the budget first, the rest still shortest first, until one
     // serves it (one the pool cannot fund for it keeps them so, and the
@@ -1139,8 +1141,9 @@ void Engine::launch_prompt_chunk(bool& worked) {
             if (s->computed < s->read_to && !s->stream->cancelled()) reads.push_back(s.get());
         std::sort(reads.begin(), reads.end(), [](const Sequence* a, const Sequence* b) { return a->order < b->order; });
         const Sequence* oldest = reads.empty() ? nullptr : reads.front();
+        const bool claim = oldest && passed_over_ == oldest->order;
         if (oldest)
-            std::stable_sort(reads.begin() + (passed_over_ ? 1 : 0), reads.end(), [](const Sequence* a, const Sequence* b) {
+            std::stable_sort(reads.begin() + (claim ? 1 : 0), reads.end(), [](const Sequence* a, const Sequence* b) {
                 return a->read_to - a->computed < b->read_to - b->computed;
             });
         std::vector<Part> chunks;
@@ -1165,17 +1168,17 @@ void Engine::launch_prompt_chunk(bool& worked) {
             chunks.push_back({s, from, to, to == s->read_to});
             budget -= to - from;
         }
-        // (shortest first: the oldest read neither first in the chunk nor
-        // finished by it passes it over; the oldest offered first: it stays
-        // passed over until a chunk serves it, the oldest then being
-        // whichever read is oldest; with no read at all, nothing is)
+        // (the oldest read neither first in the chunk nor finished by it is
+        // passed over; offered first, it stays so until a chunk serves it;
+        // a claim whose read is no longer the oldest, gone or parked, lapses)
         const auto at = std::find_if(chunks.begin(), chunks.end(), [&](const Part& p) { return p.s == oldest; });
+        const bool served = at != chunks.end();
         if (!oldest)
-            passed_over_ = false;
-        else if (passed_over_)
-            passed_over_ = at == chunks.end();
+            passed_over_.reset();
+        else if (claim ? !served : (at != chunks.begin() && !(served && at->to == oldest->read_to)))
+            passed_over_ = oldest->order;
         else
-            passed_over_ = at != chunks.begin() && !(at != chunks.end() && at->to == oldest->read_to);
+            passed_over_.reset();
         if (!chunks.empty()) {
             launch_chunk(std::move(chunks));
             worked = true;

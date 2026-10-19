@@ -412,10 +412,12 @@ private:
         at::cuda::CUDAEvent done;
     };
     std::optional<Chunk> chunk_;
-    // (engine thread) A chunk served another read ahead of the oldest (by
-    // Sequence::order) and did not finish that one, and none has served the
-    // oldest since: the next offers the oldest its budget first.
-    bool passed_over_ = false;
+    // (engine thread) The Sequence::order of the read a chunk passed over
+    // (served another ahead of it, the oldest, and did not finish it), until
+    // a chunk serves it: while it is still the oldest read, each chunk offers
+    // it the budget first. (A read, not a flag: one cancelled or parked meanwhile
+    // hands no claim to the next oldest, never passed over.)
+    std::optional<std::uint64_t> passed_over_;
     // (under mu_) chunks launched (each counted before its landing host
     // function is queued), and the count as of the last landing or
     // settle_lanes: the chunk in flight has landed exactly when the two are

@@ -2210,8 +2210,18 @@ reply's text or call, and held the card that much longer. The three
 together keep up to 11 to 13 on the card at once. The thinking's length
 in time: in the rerun, for the 46 that answered in text, first text less
 first token per reply was p50 9.7 s and p90 39.2 s, by the replay's own
-percentiles; the 28 that called a tool are not in it. The owner kept
-the budget as it is (2026-10-19, Waiting on the owner).
+percentiles; the 28 that called a tool are not in it.
+
+**The thinking budget: kept as it is (owner, 2026-10-19).** The bot asks
+for effort low; the daemon maps an effort as OpenRouter does (20% of
+max_tokens for low, held between 1,024 and 32,000: 1,024 for the bot's
+2,500; an explicit `reasoning.max_tokens` is taken as given, at least 1).
+In the first 1x replay that was more than half of a request's time from
+its arrival for 30 of the 45 that spent all of it (34 of the 74; its
+reasoning tokens at its own reply rate, against its total). A lower floor
+for this model (512 or 256) or thinking off for it would have cut that;
+the owner declined both, on the speed and the replies' quality seen on
+the test bot.
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
@@ -2324,20 +2334,6 @@ the driver, not real requests).
 - **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
   a later date ... come back to it only after ALL other work is
   complete."** Not built.
-- **The local model's thinking budget** (Block 14). The bot asks for
-  effort low; the daemon maps an effort as OpenRouter does (20% of
-  max_tokens for low, held between 1,024 and 32,000: 1,024 for the bot's
-  2,500; an explicit `reasoning.max_tokens` is taken as given, at least
-  1), and in the first 1x replay Gemma spent all of it on 45 of the 74
-  requests (1,025 tokens before the reply's text or call), 193 to 1,003 on
-  17 more, and 3 on the other 12: more than half of a request's time from
-  its arrival for 30 of those 45 (34 of the 74; its reasoning tokens at its
-  own reply rate, against its total), and, with the replay's cold prompts
-  and images encoded anew, up to 13 conversations at once at twice prod's
-  busiest rate. A lower floor for this model (512 or 256) or thinking off
-  for it would cut that. **Decided, owner 2026-10-19: kept as it is**
-  (effort low, the 1,024 floor), on the speed and the replies' quality
-  the owner saw on the test bot.
 - **The local model's history budget: 44,000 proposed** (Block 14). The
   bot gives a model its `llm_models.context_length` as the history's
   budget, counted in the model's tiktoken encoding, the system blocks, the

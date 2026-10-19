@@ -1835,9 +1835,10 @@ host-to-card copies (the restores, and the smoke test's few images; the
 write-backs go the other way and count apart) spent 1,621 ms in the CPU's
 copy out of the pageable segments, with 400,331 minor page faults (the
 segments' pages faulted back in as they are read; not split by run), over
-the restores, the smoke test's images and the two short tests' restores,
-against the 1,739 ms the drives' restores logged in all. A restore runs on
-the engine thread
+the restores of post3's drives and of x4b, the smoke test's images and the
+two short tests' restores; the restores of post3's drives and x4b logged
+1,739 ms in all (two counts of different sets, neither a part of the
+other). A restore runs on the engine thread
 before the chunk, so each (0.8-262 ms) holds the step after it; a 32K
 conversation's against 6 s read cold (Open items).
 

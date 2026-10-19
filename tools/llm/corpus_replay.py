@@ -7,15 +7,17 @@ once, and the bot moves down its chain), arriving at random (Poisson) at --per-m
 moment, so each reads its prompt cold but for the static system blocks the bodies share: the worst case
 for the prefix cache, where workload_driver.py replays the conversations themselves with stand-in text.
 
-A body is taken only if its prompt, estimated from the corpus's history count (Block 14: 2,714 + 1.03 x
-the count, 1,124 an image) and its max_tokens, fits --cap.
+A body is taken only if its prompt, estimated from the corpus's history count at its p99.9 ratio (Block
+14: 2,714 + 1.2196 x the count, 1,124 an image) and its max_tokens, fits --cap; one body a user (each a
+different user's: no two share a cached history), drawn at random.
 
     corpus_replay.py --corpus FILE --base URL --key-file F [--per-minute 4.53] [--minutes 15]
-        [--cap 65536] [--seed N] [--out FILE]
+        [--cap 65536] [--model NAME] [--seed N] [--out FILE]
 
-Prints the first token's time as the client sees it (replies that streamed text), the reply rates, the
-prompts' sizes and what was cached, refusals by code, and the requests running and waiting on the card
-(its /models, twice a second)."""
+Prints the first token's time as the client sees it (replies that streamed text; those that were only a
+call counted apart), the reply rates, the prompts' sizes and what was cached, refusals and failed streams
+by cause, and the requests running and waiting on the card (its /models, twice a second; failed polls
+counted)."""
 import argparse
 import json
 import pathlib
@@ -33,16 +35,19 @@ ap.add_argument("--key-file", required=True)
 ap.add_argument("--per-minute", type=float, default=68 / 15)
 ap.add_argument("--minutes", type=float, default=15)
 ap.add_argument("--cap", type=int, default=65536, help="the card's context: bodies estimated past it are left out")
+ap.add_argument("--model", help="the model's name, in place of the bodies' own")
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--out")
 args = ap.parse_args()
+if args.per_minute <= 0 or args.minutes <= 0:
+    sys.exit("--per-minute and --minutes must be more than 0")
 
 KEY = pathlib.Path(args.key_file).read_text(encoding="utf-8").strip()
 HEADERS = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
 
 
 def estimate(strata, body):
-    return 2714 + 1.03 * strata["history_tokens"] + 1124 * strata.get("images", 0) + body.get("max_tokens", 2500)
+    return 2714 + 1.2196 * strata["history_tokens"] + 1124 * strata.get("images", 0) + body.get("max_tokens", 2500)
 
 
 rng = random.Random(args.seed)
@@ -53,23 +58,36 @@ while True:
         break
     arrivals.append(t)
 
-# (the bodies: a reservoir of as many as there are arrivals, among those that fit, read a line at a time)
-picked, seen = [], 0
-with open(args.corpus, encoding="utf-8") as f:
-    for line in f:
+# The bodies: one a user, drawn at random among the user's that fit (reservoir), then as many users as
+# there are arrivals. A first pass keeps each line's offset alone; the second reads the lines drawn.
+chosen, seen = {}, {}
+with open(args.corpus, "rb") as f:
+    while True:
+        offset = f.tell()
+        line = f.readline()
+        if not line:
+            break
         rec = json.loads(line)
         if estimate(rec["strata"], rec["body"]) > args.cap:
             continue
-        seen += 1
-        if len(picked) < len(arrivals):
-            picked.append(rec)
-        elif (j := rng.randrange(seen)) < len(arrivals):
-            picked[j] = rec
-rng.shuffle(picked)
-if len(picked) < len(arrivals):
-    sys.exit(f"{len(picked)} bodies fit --cap, for {len(arrivals)} arrivals")
-print(f"{len(arrivals)} requests over {args.minutes:g} minutes ({args.per_minute:.2f} a minute), from {seen} bodies "
-      f"that fit {args.cap}; {sum(1 for r in picked if r['strata'].get('images'))} with images", flush=True)
+        user = rec["user_id"]
+        seen[user] = seen.get(user, 0) + 1
+        if rng.randrange(seen[user]) == 0:
+            chosen[user] = offset
+users = sorted(chosen)
+rng.shuffle(users)
+if len(users) < len(arrivals):
+    sys.exit(f"{len(users)} users have a body that fits --cap, for {len(arrivals)} arrivals")
+picked = []
+with open(args.corpus, "rb") as f:
+    for user in users[:len(arrivals)]:
+        f.seek(chosen[user])
+        picked.append(json.loads(f.readline()))
+        if args.model:
+            picked[-1]["body"]["model"] = args.model
+print(f"{len(arrivals)} requests over {args.minutes:g} minutes ({args.per_minute:.2f} a minute), one each of "
+      f"{len(arrivals)} users of the {len(users)} with a body that fits {args.cap}; "
+      f"{sum(1 for r in picked if r['strata'].get('images'))} with images", flush=True)
 
 results, lock, samples = [], threading.Lock(), []
 out = open(args.out, "w", encoding="utf-8") if args.out else None
@@ -103,6 +121,8 @@ def send(i, rec):
                     calls += len(d.get("tool_calls") or [])
                     finish = ch.get("finish_reason") or finish
         r["status"] = 200 if done and usage and finish != "error" else "stream"
+        if r["status"] != 200:
+            r["error"] = f"finish {finish}, usage {'yes' if usage else 'no'}, [DONE] {'yes' if done else 'no'}"
     except urllib.error.HTTPError as e:
         r["status"] = e.code
         try:
@@ -128,6 +148,9 @@ def send(i, rec):
             out.flush()
 
 
+failed_polls = [0]
+
+
 def sample(stop):
     req = urllib.request.Request(args.base + "/api/v1/llm/models", headers=HEADERS)
     while not stop.is_set():
@@ -136,7 +159,7 @@ def sample(stop):
                 d = json.load(resp)["data"][0]
             samples.append((d["running"], d["waiting"]))
         except Exception:
-            pass
+            failed_polls[0] += 1   # (a busy card's own: counted, as they skew the shares)
         stop.wait(0.5)
 
 
@@ -155,6 +178,8 @@ for th in threads:
     th.join()
 stop.set()
 sampler.join()
+if out:
+    out.close()
 
 q = lambda xs, p: xs[min(len(xs) - 1, int(p * (len(xs) - 1)))] if xs else float("nan")
 ok = [r for r in results if r["status"] == 200]
@@ -169,7 +194,9 @@ prompt = sorted(r["prompt"] for r in ok if r.get("prompt"))
 cached = sorted(r["cached"] or 0 for r in ok if r.get("prompt"))
 img = sorted(r["ttft"] for r in ok if "ttft" in r and r["images"])
 running = sorted(s[0] for s in samples)
-print(f"answered {len(ok)} of {len(results)}; not: {bad or 'none'}")
+only_calls = sum(1 for r in ok if "ttft" not in r)
+print(f"answered {len(ok)} of {len(results)} ({only_calls} only a call: no first token of theirs to see); "
+      f"not: {bad or 'none'}")
 print(f"first token (client) p50 {q(ttft, .5):.2f} s, p90 {q(ttft, .9):.2f}, p99 {q(ttft, .99):.2f}, max {q(ttft, 1):.2f} "
       f"(with images p50 {q(img, .5):.2f}, max {q(img, 1):.2f})")
 print(f"reply rate p50 {q(rate, .5):.0f} tok/s, p10 {q(rate, .1):.0f}")
@@ -178,3 +205,4 @@ if running:
     share = lambda k: 100 * sum(1 for x in running if x >= k) / len(running)
     print(f"running on the card: at most {running[-1]}; >=1 {share(1):.0f}% of the time, >=2 {share(2):.0f}%, "
           f">=4 {share(4):.0f}%; waiting at most {max(s[1] for s in samples)}")
+print(f"load polls: {len(samples)} read, {failed_polls[0]} failed")

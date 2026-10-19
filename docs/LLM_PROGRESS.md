@@ -2123,10 +2123,10 @@ condense model's context. Now:
   tokens of them (or half the pass, if smaller; past that, the oldest are
   let go, and the newest cut to the cap), then the newer messages; the
   history read oldest first, so nothing past the bot's 2,000-row read is
-  lost. The cut never parts one
-  time or a tool exchange, nor leaves a tool row (`llm_function_calls`, which
-  cannot be hidden) in the 2 s before it; the first group it cannot part
-  goes together, its lines cut to share the room.
+  lost. The cut never parts one time or a tool exchange, nor leaves a tool
+  row (`llm_function_calls`, which cannot be hidden) in the 2 s before it;
+  the first group it cannot part goes together, its lines cut to share the
+  room.
 - A reply cut off at its cap is not taken in part: the pass runs again on
   the earlier summaries and the older half of the rest, twice at most.
 - The summaries are dated just before the cut (1 ms apart, closer and

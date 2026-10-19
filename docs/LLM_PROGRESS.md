@@ -2103,12 +2103,12 @@ on top, the images uncounted by the bot). Each of those 3,159 long
 histories taken to a full budget at its own ratio, with the bot's
 2,500-token reply and four images at the 1,120-token cap (their markers a
 few tokens more): at **44,000**, 3,158 fit the card's 65,536 (99.97%); at
-46,000 99.78%, at 48,000 99.21%. Text alone, the p99.9 ratio allows 49,462
-and the p99 51,962. A request past the card's context is refused, and the
+46,000 99.78%, at 48,000 99.21%. Text alone, the p99.9 ratio allows 49,460
+and the p99 51,961. A request past the card's context is refused, and the
 bot moves down its chain. The test DB's row has 20,000; prod's is the
 owner's (Waiting on the owner).
 
-**Condense, reworked** (bot 253be4c7 to f6f5c751, eleven commits, each
+**Condense, reworked** (bot 253be4c7 to 52206d71, twelve commits, each
 audited and its findings fixed). It counted a history of tool calls by its
 text, kept the newest old messages that fit (so the earlier summaries, the
 conversation's memory, were the ones dropped), and could overflow a local
@@ -2121,8 +2121,9 @@ condense model's context. Now:
   it (the name and its arguments or result, cut to 500 characters).
 - From the oldest: the earlier summaries first, at most half the reply's
   tokens of them (or half the pass, if smaller; past that, the oldest are
-  let go, and the newest cut to the cap), then the newer messages; the history read oldest first, so
-  nothing past the bot's 2,000-row read is lost. The cut never parts one
+  let go, and the newest cut to the cap), then the newer messages; the
+  history read oldest first, so nothing past the bot's 2,000-row read is
+  lost. The cut never parts one
   time or a tool exchange, nor leaves a tool row (`llm_function_calls`, which
   cannot be hidden) in the 2 s before it; the first group it cannot part
   goes together, its lines cut to share the room.
@@ -2260,7 +2261,7 @@ the driver, not real requests).
   images and the reply on top; the card refuses a prompt whose tokens and
   max_tokens pass its 65,536. Measured on prod's requests with the bot's
   count as fixed: at 44,000, 3,158 of the 3,159 long histories, taken to a
-  full budget with four images at the cap, fit (99.97%; 49,462 at the p99.9
+  full budget with four images at the cap, fit (99.97%; 49,460 at the p99.9
   ratio for text alone); the rest are refused and the bot moves down its
   chain. Needs the prod bot's restart (the count) first; a prod
   setting, on the owner's word.

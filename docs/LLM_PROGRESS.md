@@ -1833,9 +1833,11 @@ through post3's drives, the x4b run and two short tests (the daemon's
 waited 64 ms in all for a buffer, write-backs' waits included. Its
 host-to-card copies (the restores, and the smoke test's few images; the
 write-backs go the other way and count apart) spent 1,621 ms in the CPU's
-copy out of the pageable segments, of the restores' 1,739 ms logged, with
-400,331 minor page faults (the segments' pages faulted back in as they are
-read; not split by run). A restore runs on the engine thread
+copy out of the pageable segments, with 400,331 minor page faults (the
+segments' pages faulted back in as they are read; not split by run), over
+the restores, the smoke test's images and the two short tests' restores,
+against the 1,739 ms the drives' restores logged in all. A restore runs on
+the engine thread
 before the chunk, so each (0.8-262 ms) holds the step after it; a 32K
 conversation's against 6 s read cold (Open items).
 
@@ -1918,9 +1920,12 @@ So at prod's peak of 4-5 at once, each conversation decodes at about
 **A 16-stream burst** (§8 Admission; `tools/llm/burst_check.py`, the 32K
 run's 16 last users' last bodies, all sent at once, cold: post3's daemon
 had not seen them): 16 answered, none refused, none waited (queued 0.00 s),
-no reply parked; 192,240 prompt tokens (p50 11,160, max 28,330), first
-tokens at p50 13.5 s and at most 41.2 s, the card reading them all at
-about 4,700 tok/s, the shortest first (`post3/burst16.{txt,jsonl}`).
+no reply parked; 192,240 prompt tokens (p50 11,160, max 28,330), the
+daemon's first tokens at p50 13.5 s and at most 41.2 s (the client's p50
+14.5), the shortest first: the prompts went through at about 4,700 tok/s
+over the burst, the first replies' decodes interleaved with the later reads
+(`post3/burst16.{txt,jsonl}`; the daemon was otherwise idle, as the tool
+now checks, since its park line names no request).
 
 ## Waiting on the owner (2026-10-18)
 

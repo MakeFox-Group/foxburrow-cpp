@@ -61,9 +61,11 @@ wait_ready() {   # <url> <key> <tries, 2 s apart>: a 200 (foxburrow's LLM routes
     done
     return 1
 }
-vllm_ready() {   # <tries, 2 s apart>: vLLM's models route answers 200; false at once when its session is gone
+vllm_ready() {   # <tries, 2 s apart>: vLLM's models route answers 200; false at once when it has exited
     for _ in $(seq 1 "$1"); do
-        pgrep -g "$vllm_pid" > /dev/null || return 1
+        # (its own pid, there from the fork through nohup's, setsid's and the
+        # serve script's execs; its process group exists only once setsid ran)
+        kill -0 "$vllm_pid" 2>/dev/null || return 1
         [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat "$vkey_file")" \
             http://127.0.0.1:8000/v1/models)" = 200 ] && return 0
         sleep 2

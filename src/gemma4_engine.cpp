@@ -1110,11 +1110,16 @@ bool Engine::step() {
 void Engine::launch_prompt_chunk(bool& worked) {
     // A new prompt chunk when none is in flight: prompt reads (a resumed
     // sequence's included: what the cache no longer held of it) within the
-    // step budget, never splitting an image: first those the budget left
-    // reads to their end, then the rest, each pass in admission order. (In
-    // admission order alone, a cached conversation's tail of a few hundred
-    // tokens waited behind a cold read admitted before it: at 8x prod's
-    // busiest 15 minutes six waited for one 60K read, up to 16 s, 2026-10-18.)
+    // step budget, never splitting an image, the one with the least left to
+    // read first (ties in admission order). (In admission order alone, a
+    // cached conversation's tail of a few hundred tokens waited behind a cold
+    // read admitted before it: at 8x prod's busiest 15 minutes six waited
+    // for one 60K read, up to 16 s, 2026-10-18; first those the budget
+    // ended, 7aaad08c, a tail of 2,176 still waited for it, 18.7 s.) A chunk
+    // that served another ahead of the oldest read, not finishing it, is
+    // followed by one in admission order, so reads arriving without end hold
+    // the oldest to every other chunk at worst (every read becomes the oldest
+    // in turn), and a short one waits a chunk at most behind it.
     // Pages admissions took from RAM are on the card first (only a chunk
     // reads a prefix: a sequence decodes only once its prompt is read),
     // copied once the decodes queued are past them (a page a decode step in
@@ -1122,12 +1127,18 @@ void Engine::launch_prompt_chunk(bool& worked) {
     // among those taken for them).
     if (!chunk_) {
         if (host_) host_->restore(decoded_);
+        std::vector<Sequence*> reads;   // (admission order, then the chunk's)
+        for (const auto& s : running_)
+            if (s->computed < s->read_to && !s->stream->cancelled()) reads.push_back(s.get());
+        const Sequence* oldest = reads.empty() ? nullptr : reads.front();
+        if (!passed_over_)
+            std::stable_sort(reads.begin(), reads.end(), [](const Sequence* a, const Sequence* b) {
+                return a->read_to - a->computed < b->read_to - b->computed;
+            });
         std::vector<Part> chunks;
         std::int64_t budget = config_.step_tokens;
-        const auto taken = [&](const Sequence* s) {
-            return std::any_of(chunks.begin(), chunks.end(), [&](const Part& p) { return p.s == s; });
-        };
-        const auto take = [&](const std::unique_ptr<Sequence>& s) {
+        for (auto* s : reads) {
+            if (budget <= 0) break;
             const auto from = s->computed;
             auto to = std::min(s->read_to, from + budget);
             for (const auto& image : s->images) {
@@ -1142,17 +1153,18 @@ void Engine::launch_prompt_chunk(bool& worked) {
                 }
                 to = shorter;
             }
-            if (to <= from) return;
-            chunks.push_back({s.get(), from, to, to == s->read_to});
+            if (to <= from) continue;
+            chunks.push_back({s, from, to, to == s->read_to});
             budget -= to - from;
-        };
-        const auto reading = [&](const std::unique_ptr<Sequence>& s) {
-            return s->computed < s->read_to && !s->stream->cancelled() && budget > 0 && !taken(s.get());
-        };
-        for (const auto& s : running_)
-            if (reading(s) && s->read_to - s->computed <= budget) take(s);
-        for (const auto& s : running_)
-            if (reading(s)) take(s);
+        }
+        // (the oldest read not first in the chunk and not finished by it: the
+        // next chunk in admission order)
+        bool passed_over = false;
+        if (!passed_over_ && oldest) {
+            const auto at = std::find_if(chunks.begin(), chunks.end(), [&](const Part& p) { return p.s == oldest; });
+            passed_over = at != chunks.begin() && !(at != chunks.end() && at->to == oldest->read_to);
+        }
+        passed_over_ = passed_over;
         if (!chunks.empty()) {
             launch_chunk(std::move(chunks));
             worked = true;

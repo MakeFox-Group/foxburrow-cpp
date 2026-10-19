@@ -412,6 +412,9 @@ private:
         at::cuda::CUDAEvent done;
     };
     std::optional<Chunk> chunk_;
+    // (engine thread) The last chunk served another read ahead of the oldest
+    // and did not finish that one: the next is taken in admission order.
+    bool passed_over_ = false;
     // (under mu_) chunks launched (each counted before its landing host
     // function is queued), and the count as of the last landing or
     // settle_lanes: the chunk in flight has landed exactly when the two are

@@ -2152,7 +2152,7 @@ The sample was drawn inline, not by a committed script: from
 `corpus-noimg-65536-fixed` for text and `corpus-img-65536` for images,
 each line with its body on the same line of `bodies-noimg-65536-fixed`
 and `bodies-img-65536`, the lines whose strata `history_tokens` is under
-the cap and whose `images` is empty for text, non-empty for images,
+the cap and whose `images` count is 0 for text, above 0 for images,
 shuffled by `random.Random(19)` and `(20)`, the first 150 and 100 kept in
 corpus order; `gate-sample-250.idx` holds each one's kind and 0-based
 corpus line. vLLM 0.31 on the same w4g32 weights with a bf16 cache the

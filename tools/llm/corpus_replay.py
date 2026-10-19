@@ -8,7 +8,8 @@ moment, so each reads its prompt cold but for the static system blocks the bodie
 for the prefix cache, where workload_driver.py replays the conversations themselves with stand-in text.
 
 A body is taken only if its prompt, estimated from the corpus's history count at Block 14's p99.9s
-(3,455 of system blocks + 1.2196 x the count, 1,124 an image) and its max_tokens, fits --cap; one body a user (each a
+(3,455 of system blocks + 1.2196 x the count, 1,124 an image; the ratio was measured over the 2,714 base,
+so this is on the safe side by up to 741) and its max_tokens, fits --cap; one body a user (each a
 different user's: no two share a cached history), drawn at random.
 
     corpus_replay.py --corpus FILE --base URL --key-file F [--per-minute 4.53] [--minutes 15]
@@ -53,11 +54,15 @@ def estimate(strata, body):
 
 rng = random.Random(args.seed)
 arrivals, t = [], 0.0
+expected = args.per_minute * args.minutes
 while True:
     t += rng.expovariate(args.per_minute / 60)
     if t > args.minutes * 60:
         break
     arrivals.append(t)
+    # (no corpus has a million users: a rate past what any could feed is stopped here, not run out of memory)
+    if len(arrivals) > 10 * expected + 1000 or len(arrivals) > 1_000_000:
+        sys.exit(f"{expected:.0f} requests expected: more than any corpus's users could feed")
 
 # The bodies: one a user, drawn at random among the user's that fit (reservoir), then as many users as
 # there are arrivals. A first pass keeps each line's offset alone; the second reads the lines drawn.
@@ -69,10 +74,10 @@ with open(args.corpus, "rb") as f:
         if not line:
             break
         rec = json.loads(line)
-        if estimate(rec["strata"], rec["body"]) > args.cap:
-            continue
         if rec.get("user_id") is None:
             no_user += 1
+            continue
+        if estimate(rec["strata"], rec["body"]) > args.cap:
             continue
         user = str(rec["user_id"])
         seen[user] = seen.get(user, 0) + 1
@@ -102,7 +107,7 @@ T0 = time.time()
 
 def send(i, rec):
     body = rec["body"]
-    r = {"i": i, "user": rec["user_id"], "images": rec["strata"].get("images", 0),
+    r = {"i": i, "user": str(rec["user_id"]), "images": rec["strata"].get("images", 0),
          "history": rec["strata"]["history_tokens"], "sent": time.time() - T0}
     req = urllib.request.Request(args.base + "/api/v1/llm/chat/completions", data=json.dumps(body).encode(),
                                  headers=HEADERS)
@@ -145,7 +150,7 @@ def send(i, rec):
     r["completion"] = usage.get("completion_tokens")
     r["finish"], r["calls"] = finish, calls
     # (a reply that is only a call arrives whole at its end: its first token is not the client's to see)
-    if first is not None and texted:
+    if first is not None:   # (set by text alone)
         r["ttft"] = first - r["sent"]
         if r["status"] == 200 and (r["completion"] or 0) > 1 and r["end"] > first:
             r["rate"] = (r["completion"] - 1) / (r["end"] - first)

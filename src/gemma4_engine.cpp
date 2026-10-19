@@ -1133,9 +1133,9 @@ void Engine::launch_prompt_chunk(bool& worked) {
     if (!chunk_) {
         if (host_) host_->restore(decoded_);
         // The reads in admission order (running_ is not: a resumed sequence
-        // goes to its end), then shortest left first: all of them, or, in the
-        // chunks after one that passed the oldest over, all but the oldest,
-        // which comes first.
+        // goes to its end), then shortest left first: all of them, or, while
+        // the read a chunk passed over is still the oldest, all but it, which
+        // comes first.
         std::vector<Sequence*> reads;
         for (const auto& s : running_)
             if (s->computed < s->read_to && !s->stream->cancelled()) reads.push_back(s.get());

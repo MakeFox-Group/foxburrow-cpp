@@ -468,10 +468,12 @@ void bot_layout() {
         // window from 6,592 (pages 412-475), which neither the warm window
         // where the run begins (6,464: pages 340-403) nor the tepid one at
         // its end (416-479) holds whole: those 4 pages a group are tepid, as
-        // its end's window. Warm 440 (120 global + 320), tepid 340 (320 + 20).
-        // After another conversation's 8,000-token read takes the cold pages,
-        // the retry resumes at 7,616. (The 4 pages cold, they went with that
-        // read and it resumed at 6,464. Run against this test.)
+        // its end's window (not warm: what pins the trailing-system branch).
+        // Warm 440 (120 global + 320), tepid 340 (320 + 20). After another
+        // conversation's 8,000-token read takes the cold pages, the retry
+        // resumes at 7,616. (With no resend window, before ab008fe8, the 4
+        // pages were cold, went with that read, and it resumed at 6,464. Run
+        // against this test.)
         KvManager kv(limits);
         auto e = prompt(6472, 940);
         turn(e, kRoleSystem, prompt(1200, 941));
@@ -722,6 +724,28 @@ void random_rounds(int rounds) {
     check(st.held == 0 && st.live == 0, "everything released");
 }
 
+// The write-back thread's work, done here: every page queued copied to
+// "RAM" in segments of at most 64 (kept alive by `owner`), each segment's
+// pages noted in `segments`.
+using Segments = std::vector<std::pair<std::uint64_t, std::vector<std::pair<int, Digest>>>>;
+void write_back(KvManager& kv, const std::shared_ptr<int>& owner, Segments& segments) {
+    for (;;) {
+        const auto candidates = kv.take_writebacks(64);
+        if (candidates.empty()) break;
+        const auto batch = kv.claim_writebacks(candidates);
+        check(batch.size() == candidates.size(), "tier: every candidate claimed (nothing changed between)");
+        std::vector<std::pair<int, Digest>> meta;
+        for (const auto& w : batch) {
+            kv.copied(w.page);
+            meta.emplace_back(w.group, w.key);
+        }
+        const auto id = static_cast<std::uint64_t>(segments.size() + 1);
+        kv.finish_writebacks(batch, id, owner);
+        segments.emplace_back(id, std::move(meta));
+        kv.verify();
+    }
+}
+
 // The CPU tier (§5.4): a conversation's warm pages written back to "RAM"
 // (a segment kept alive here), pushed off the card by others, then matched
 // again from RAM: its whole prefix, the pages the card lacks restored;
@@ -740,25 +764,8 @@ void host_tier() {
     kv.release(a.sequence);
     kv.verify();
     const auto owner = std::make_shared<int>(0);
-    std::vector<std::pair<std::uint64_t, std::vector<std::pair<int, Digest>>>> segments;
-    const auto write_back = [&] {
-        for (;;) {
-            const auto candidates = kv.take_writebacks(64);
-            if (candidates.empty()) break;
-            const auto batch = kv.claim_writebacks(candidates);
-            check(batch.size() == candidates.size(), "tier: every candidate claimed (nothing changed between)");
-            std::vector<std::pair<int, Digest>> meta;
-            for (const auto& w : batch) {
-                kv.copied(w.page);
-                meta.emplace_back(w.group, w.key);
-            }
-            const auto id = static_cast<std::uint64_t>(segments.size() + 1);
-            kv.finish_writebacks(batch, id, owner);
-            segments.emplace_back(id, std::move(meta));
-            kv.verify();
-        }
-    };
-    write_back();
+    Segments segments;
+    write_back(kv, owner, segments);
     check(!segments.empty(), "tier: warm pages written back");
     for (int k = 0; k < 10; ++k) {
         const auto other = prompt(3000, 100 + k);
@@ -810,6 +817,46 @@ void host_tier() {
     kv.verify();
 }
 
+// The same prompt sent again after the card's pool turned over, its length a
+// multiple of the global page (3,008): it resumes at 2,944, whose window
+// starts 4 pages a group before the end's. Those are warm as the end's
+// window is, so written back, and the retry finds its whole prefix in RAM.
+// (Tepid, as 67d4fb47 made them, they never reached RAM and went with the
+// card's pool behind ten others' reads, warm 366 pages each in 2,000: the
+// retry matched nothing, cached 0, nothing restored. Run against this test.)
+void host_tier_resend() {
+    KvLimits limits;
+    limits.pages = 2000;
+    limits.slots = 8;
+    KvManager kv(limits);
+    kv.enable_host_tier();
+    const auto owner = std::make_shared<int>(0);
+    Segments segments;
+    const auto conversation = prompt(3008, 78);
+    const auto a = kv.admit(conversation, {}, {}, 1);
+    check(a.refusal == Refusal::None && run(kv, a.sequence, conversation, 0, 1024, 0), "tier resend: the prompt is read");
+    kv.release(a.sequence);
+    kv.verify();
+    write_back(kv, owner, segments);
+    for (int k = 0; k < 10; ++k) {
+        const auto other = prompt(3000, 400 + k);
+        const auto o = kv.admit(other, {}, {}, 16);
+        check(o.refusal == Refusal::None && run(kv, o.sequence, other, o.cached_tokens, 1024, 0),
+              "tier resend: another conversation is read");
+        kv.release(o.sequence);
+        kv.verify();
+    }
+    const auto b = kv.admit(conversation, {}, {}, 16);
+    check(b.refusal == Refusal::None && b.cached_tokens == 2944,
+          "tier resend: the prompt sent again resumes at 2,944 (" + std::to_string(b.cached_tokens) + ")");
+    const auto restores = kv.take_restores();
+    check(!restores.empty(), "tier resend: pages restored from RAM (" + std::to_string(restores.size()) + ")");
+    kv.restored(restores);
+    kv.verify();
+    if (b.refusal == Refusal::None) kv.release(b.sequence);
+    kv.verify();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -823,6 +870,7 @@ int main(int argc, char** argv) {
         credited_chunks();
         capacity();
         host_tier();
+        host_tier_resend();
         random_rounds(rounds);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

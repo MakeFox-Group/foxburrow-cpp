@@ -669,7 +669,7 @@ bool KvManager::prepare(int sequence, std::int64_t from, std::int64_t to) {
             if (page >= 0) {
                 const bool resend = i >= first_resend && i < end_resend;
                 const bool warm = (i >= first_warm && i < end_warm) || (resend && !s.trailing_system);
-                const bool tepid = (i >= first_tepid && i < end_tepid) || resend;
+                const bool tepid = (i >= first_tepid && i < end_tepid) || (resend && s.trailing_system);
                 drop(page, warm ? kWarm : tepid ? kTepid : kCold);
                 page = -1;
             }

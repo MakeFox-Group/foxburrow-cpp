@@ -1963,6 +1963,39 @@ replies' decodes interleaved with the later reads
 and after, no other request in the window, the log whole, 16 of 16 end
 lines; a first run, `post3/burst16`, before those checks, alike).
 
+## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
+
+Step 6: "side by side with vLLM on maltose-gpuvm, then the bot switches
+over; vLLM is removed only after foxburrow matches it on quality and beats
+it on speed." The side by side is done (Block 12 part 2: one card, the same
+w4g32 weights, a bf16 KV cache on both).
+
+- **Speed: beaten.** Replies 1.66x faster alone and 1.64x at 4x prod's
+  busiest 15 minutes; first tokens at 4x 0.39 s p50 against vLLM's 12.0
+  (vLLM queued up to 6 of the run's requests, foxburrow none); the 15
+  minutes at 4x in 255 s against 396. Conversations at once: at prod's
+  peak of 4-5, 94-107 tok/s each at 32-60K; the daemon's pool held 11 of
+  32K at once and 10 of up to 60K in the driver's runs, none refused for
+  room (the bench's smaller pool, 9 of 32,000 and 6 of 60,000); a
+  16-stream burst all admitted, none parked.
+- **Quality: matched where measured.** Tokenizer and template 68 of 68
+  bodies identical; text greedy agreement with vLLM p50 43 leading tokens,
+  KL mean 3.6e-3; vision: foxburrow reads images as the reference does,
+  vLLM's default runner does not (above), and with its classic runner the
+  two agree at the text's level.
+- **Not yet measured, before the bot's traffic moves:** the §8A gates on
+  real requests (10,000 prod moments; the corpus builder waits on the
+  owner's choice, below); tool-call and argument validity on real
+  conversations (structurally guaranteed by the grammar, §5.6, but not yet
+  counted on real traffic); the owner's own test images through the bot.
+- **The switch itself, each step the owner's order:** prod's three schema
+  changes (below); prod's rows: a `BURROW` provider for the local model and
+  its model row's `context_length`, the history budget (below); the VM's
+  burrow as a prod worker; the prod bot's restart. Going back is a provider
+  row (a settings reload, no restart). vLLM on the VM is not running
+  (foxburrow has held the card since 2026-10-16), so its removal is only
+  the files.
+
 ## Waiting on the owner (2026-10-18)
 
 - **§6.5's two schema changes are on the test DB** (owner, 2026-10-18:

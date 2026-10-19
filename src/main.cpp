@@ -895,13 +895,13 @@ int main(int argc, char** argv) {
                     auto& logger = *static_cast<std::shared_ptr<spdlog::logger>*>(data);
                     while (length && (message[length - 1] == '\0' || message[length - 1] == '\n')) --length;
                     const std::string_view text(message, length);
-                    // The boot preload's probe of a kernel built only for other
-                    // architectures fails by design (it counts and names them);
-                    // the driver's account of that is detail, not an error.
-                    const bool expected = foxburrow::native_preload_probing() &&
-                                          foxburrow::driver_log_is_missing_image(text);
-                    logger->log(expected ? spdlog::level::debug
-                                         : level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
+                    // Inside a boot preload probe the line waits for the probe's
+                    // result (native_preload_capture). (The driver calls this
+                    // on the thread whose call it reports; were it ever called
+                    // from another, no probe is open there and the line is
+                    // written now, at its own level.)
+                    if (foxburrow::native_preload_capture(level == CU_LOG_LEVEL_ERROR, text)) return;
+                    logger->log(level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
                                 "[cuda-driver] {}", text);
                     // The driver reports context probes made inside libraries,
                     // too. Preserve the caller stack before deciding whether a

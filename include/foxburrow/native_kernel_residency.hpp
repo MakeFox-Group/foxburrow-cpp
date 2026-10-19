@@ -25,15 +25,13 @@ void report_native_module_inventory() noexcept;
 // model tensors. Future JIT libraries still require explicit preparation.
 void preload_registered_cuda_kernels(int device);
 
-// Whether this thread is inside that preload's probe of a registered kernel or
-// library. A kernel built only for other architectures (SageAttention3:
-// compute_120a only) is an expected "unavailable on this card" there, counted
-// and named by the preload; the driver's error log of that probe is not an
-// error of the burrow's.
-bool native_preload_probing() noexcept;
-// Whether a driver log line is one of the driver's reports of an image with no
-// code for this GPU (what the preload's probe expects of such a kernel).
-bool driver_log_is_missing_image(std::string_view text) noexcept;
+// A driver log line (`error`: at the driver's error level), taken by that
+// preload when this thread is inside one of its probes: held until the probe's
+// result, then written at debug if the probe found no code for this card (a
+// function built for other architectures only, e.g. SageAttention3's
+// compute_120a kernels: expected, counted and named by the preload), else at
+// its own level. False when no probe is open: log it as usual.
+bool native_preload_capture(bool error, std::string_view text) noexcept;
 
 // Boot-owned native handle used only for immutable algorithm metadata queries.
 // Its storage is measured with the rest of the card's native boot resources.

@@ -37,13 +37,36 @@ struct RegisteredKernel {
     const char* name;
 };
 
-// (foxburrow::native_preload_probing)
-thread_local bool preload_probing = false;
-struct PreloadProbe {
-    PreloadProbe() noexcept { preload_probing = true; }
-    ~PreloadProbe() { preload_probing = false; }
+// One boot preload probe's driver log lines (foxburrow::native_preload_capture),
+// held until the probe's own result says what they were: a probe that found no
+// code for this card (expected of a function built for other architectures
+// only) writes them at debug; any other result, or none, at their own level.
+struct ProbeLine {
+    bool error;
+    std::string text;
+};
+thread_local std::vector<ProbeLine>* probe_lines = nullptr;
+class PreloadProbe {
+public:
+    PreloadProbe() noexcept : outer_(probe_lines) { probe_lines = &lines_; }
+    ~PreloadProbe() { release(false); }
     PreloadProbe(const PreloadProbe&) = delete;
     PreloadProbe& operator=(const PreloadProbe&) = delete;
+    // The probe's result: `missing_image` when it found no code for this card.
+    void finish(bool missing_image) noexcept { release(missing_image); }
+private:
+    void release(bool missing_image) noexcept {
+        if (probe_lines != &lines_) return;   // (already released)
+        probe_lines = outer_;
+        try {
+            for (const auto& line : lines_)
+                spdlog::log(missing_image ? spdlog::level::debug : line.error ? spdlog::level::err : spdlog::level::warn,
+                            "[cuda-driver] {}", line.text);
+        } catch (...) {}
+        lines_.clear();
+    }
+    std::vector<ProbeLine>* outer_;
+    std::vector<ProbeLine> lines_;
 };
 
 constexpr std::size_t kAllocationRecords = 8192;
@@ -553,7 +576,12 @@ void preload_driver_modules(int device) {
         if (count) checked(cuModuleEnumerateFunctions(functions.data(), count, module), "module function enumeration");
         for (const auto function : functions) {
             if (!functions_seen.insert(function).second) continue;
-            const auto result = cuFuncLoad(function);
+            CUresult result;
+            {
+                PreloadProbe probe;
+                result = cuFuncLoad(function);
+                probe.finish(result == CUDA_ERROR_NO_BINARY_FOR_GPU);
+            }
             if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) ++unavailable;
             else checked(result, "driver function load");
             const auto now = std::chrono::steady_clock::now();
@@ -585,6 +613,7 @@ void preload_driver_modules(int device) {
             {
                 PreloadProbe probe;
                 result = cuLibraryGetModule(&module, library);
+                probe.finish(result == CUDA_ERROR_NO_BINARY_FOR_GPU);
             }
             if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) { ++unavailable; continue; }
             checked(result, "library module loading");
@@ -845,6 +874,7 @@ void preload_registered_cuda_kernels(int device) {
             {
                 PreloadProbe probe;
                 result = cudaFuncGetAttributes(&attributes, kernel.host);
+                probe.finish(result == cudaErrorInvalidDeviceFunction || result == cudaErrorNoKernelImageForDevice);
             }
             if (result == cudaSuccess) {
                 ++loaded;
@@ -873,27 +903,23 @@ void preload_registered_cuda_kernels(int device) {
         throw std::runtime_error("native CUDA preload found no usable registered functions; registration interception failed");
     preload_driver_modules(device);
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    spdlog::info("[native-code] cuda:{} resident-functions={} unavailable-on-card={} elapsed={:.3f}s; "
+    // (unavailable: functions built for other architectures only, e.g. the
+    // compute_120a SageAttention3 kernels on a 4070; never launched here)
+    std::string names;
+    for (const auto& name : unsupported_names) names += (names.empty() ? " e.g. " : ", ") + name;
+    spdlog::info("[native-code] cuda:{} resident-functions={} unavailable-on-card={}{} elapsed={:.3f}s; "
                  "physical code storage included in following boot measurement",
-                 device, loaded, unsupported, elapsed);
-    if (unsupported) {
-        std::string names;
-        for (const auto& name : unsupported_names) names += (names.empty() ? "" : ", ") + name;
-        spdlog::info("[native-code] cuda:{} {} registered function(s) carry no code for this card's architecture "
-                     "(built for others only; never launched here), e.g. {}", device, unsupported, names);
-    }
+                 device, loaded, unsupported, names, elapsed);
 }
 
-bool native_preload_probing() noexcept { return preload_probing; }
-
-bool driver_log_is_missing_image(std::string_view text) noexcept {
-    for (const std::string_view mark : {"NO_BINARY_FOR_GPU", "No device code available for GPU",
-                                        "No available relocatable PTX", "Error handling fatbinary",
-                                        "cannot be found in library due to compilation error",
-                                        "Failed to find device code due to compilation error",
-                                        "CU_JIT_ERROR_LOG_BUFFER"})
-        if (text.find(mark) != std::string_view::npos) return true;
-    return false;
+bool native_preload_capture(bool error, std::string_view text) noexcept {
+    if (!probe_lines) return false;
+    try {
+        probe_lines->push_back({error, std::string(text)});
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace foxburrow

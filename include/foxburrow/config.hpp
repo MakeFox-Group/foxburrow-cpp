@@ -291,6 +291,13 @@ struct DefaultsConfig {
     // as vae_tile_batch — pack N tiles into one net->forward(). Cards with
     // small L2 / few SMs benefit most because per-launch overhead dominates.
     int upscale_tile_batch    = 1;
+    // Text EMBED batching: the most padded tokens one text-embedder forward
+    // reads on a card (its texts times its longest text's tokens). Texts
+    // waiting together, from one request's `texts` or from several requests on
+    // the same embedder, share forwards up to this. At least 3072 (one longest
+    // text, kTextEmbedMaxTokens): the default, which already puts ~100 short
+    // texts in one forward.
+    int text_embed_batch_tokens = 3072;
     // Headroom reserved on each GPU for cuDNN convolution workspaces.
     // 256 MiB suits typical SDXL/Z-Image conv stacks at fp16; bump higher if
     // you hit OOM during a forward pass.
@@ -1245,6 +1252,7 @@ struct GpuConfig {
     // fleet-wide ones. An unlisted type stays uncapped (= parallel_stages).
     std::map<std::string, int> max_parallel;
     std::optional<int> upscale_tile_batch;
+    std::optional<int> text_embed_batch_tokens;
     std::optional<int> cudnn_workspace_mib;
     std::optional<int> max_input_edge;
     std::optional<int> max_output_edge;
@@ -1488,6 +1496,9 @@ eff_max_parallel(const GpuConfig& g, const DefaultsConfig& d) {
 }
 inline int eff_upscale_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.upscale_tile_batch.value_or(d.upscale_tile_batch);
+}
+inline int eff_text_embed_batch_tokens(const GpuConfig& g, const DefaultsConfig& d) {
+    return g.text_embed_batch_tokens.value_or(d.text_embed_batch_tokens);
 }
 inline int eff_cudnn_workspace_mib(const GpuConfig& g, const DefaultsConfig& d) {
     return g.cudnn_workspace_mib.value_or(d.cudnn_workspace_mib);

@@ -1759,22 +1759,28 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     const auto plans = start_plan_builds(pending);
     const auto now = std::chrono::steady_clock::now();
     // Urgency is applied to every stage, including tails and auxiliary work.
-    // Stable ordering preserves FIFO when urgency ties.
+    // Stable ordering preserves FIFO when urgency ties. A PRIORITY job's
+    // stages (Job::priority) come before all others, whatever their urgency.
     std::stable_sort(pending.begin(), pending.end(), [&](const auto& a, const auto& b) {
         auto rank = [&](const auto& item) {
             const auto job = wq.get_job_for_stage(item.stage->id());
-            if (!job) return std::pair{false, 0.0};
+            if (!job) return std::tuple{false, false, 0.0};
             auto anchor = job->timings().enqueued_at;
             if (anchor.time_since_epoch().count() == 0) anchor = item.enqueued_at;
             const auto wait = std::chrono::duration<double, std::milli>(now - anchor).count();
             const auto urgency = broker_instance().urgency(wait, job->service_tier(), job->urgency_budget_ms());
-            return std::pair{urgency.force, urgency.bonus_ms + wait};
+            return std::tuple{job->priority(), urgency.force, urgency.bonus_ms + wait};
         };
         return rank(a) > rank(b);
     });
+    // A priority stage whose plans are still being built is waited for: no
+    // other stage is placed this pass, so none takes the lane it is about to
+    // need (the last replay wakes the next pass).
+    bool priority_building = false;
     for (const auto& item : pending) {
         auto stage = item.stage;
         auto owner = wq.get_job_for_stage(stage->id());
+        if (priority_building && !(owner && owner->priority())) continue;
         const auto pooled_item = ready_pool_.get(stage->id());
         if (!pooled_item || pooled_item->status != ClaimStatus::Pooled
             || pooled_item->enqueued_epoch != item.enqueued_epoch) continue;
@@ -1792,7 +1798,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             wq.on_stage_failed(stage->id(), "stage planning failed: " + failed->second);
             continue;
         }
-        if (plans.building.count(stage->id())) continue;
+        if (plans.building.count(stage->id())) {
+            if (owner && owner->priority()) priority_building = true;
+            continue;
+        }
         // Whatever still holds this thread is reported: nothing else is
         // placed while one stage's placement runs.
         struct HeldScheduler {
@@ -1990,6 +1999,71 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 }
             }
         }
+        // Text EMBED fusion: peers ready now on the same embedder run in this
+        // stage's forwards. Nothing waits for a peer (no window); a peer joins
+        // only if the cohort's texts still take no more forwards than without
+        // it, so it rides along at no wait for those already in.
+        const bool text_cohort = text_embed_fusion_candidate(original_stage);
+        if (text_cohort) {
+            const auto pending = ready_pool_.all_claimable();
+            std::vector<PooledStage> best_members;
+            std::set<int> cards_seen;
+            for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                const int lane = static_cast<int>(lane_index);
+                if (excluded.count(lane) || !gpu_stage_allowed(lane, *original_stage)) continue;
+                if (const auto pin = owner->pinned_gpu(); pin && *pin != lane) continue;
+                auto& card = Gpus::instance().lane(lane).card();
+                if (original_stage->oom_devices().count(card.cuda_index())) continue;
+                if (!cards_seen.insert(card.cuda_index()).second) continue;
+                std::vector<PooledStage> members{item};
+                std::vector<std::shared_ptr<Stage>> stages{original_stage};
+                const auto forwards = text_embed_forward_count(stages, card);
+                for (const auto& peer : pending) {
+                    if (peer.stage->id() == original_stage->id()
+                        || !text_embed_fusion_compatible(original_stage, peer.stage)
+                        || !gpu_stage_allowed(lane, *peer.stage)) continue;
+                    const auto peer_owner = wq.get_job_for_stage(peer.stage->id());
+                    if (terminal_job(peer_owner) || peer.stage->oom_devices().count(card.cuda_index())) continue;
+                    if (const auto pin = peer_owner->pinned_gpu(); pin && *pin != lane) continue;
+                    stages.push_back(peer.stage);
+                    if (text_embed_forward_count(stages, card) > forwards) {
+                        stages.pop_back();
+                        continue;
+                    }
+                    members.push_back(peer);
+                }
+                if (members.size() > best_members.size()) best_members = std::move(members);
+            }
+            if (best_members.size() > 1) {
+                for (const auto& member : best_members) {
+                    cohort_members.push_back(member.stage);
+                    cohort_epochs.push_back(member.enqueued_epoch);
+                    cohort_claims.emplace_back(member.stage->id(), member.enqueued_epoch);
+                }
+                stage = make_text_embed_composite(cohort_members, cohort_epochs);
+                inputs = stage->retained_inputs(bus_);
+                // Placement may choose only a lane every member may run on.
+                for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
+                    const int lane = static_cast<int>(lane_index);
+                    auto& card = Gpus::instance().lane(lane).card();
+                    bool allowed = true;
+                    for (const auto& member : cohort_members) {
+                        const auto member_owner = wq.get_job_for_stage(member->id());
+                        allowed = allowed && !terminal_job(member_owner) && gpu_stage_allowed(lane, *member)
+                            && !member->oom_devices().count(card.cuda_index())
+                            && (!member_owner->pinned_gpu() || *member_owner->pinned_gpu() == lane);
+                    }
+                    if (!allowed) excluded.insert(lane);
+                }
+            }
+        }
+        // A narrower cohort of the same kind (placement's and the claim's
+        // fallbacks below).
+        const auto make_cohort = [text_cohort](std::vector<std::shared_ptr<Stage>> members,
+                                               std::vector<std::uint64_t> epochs) {
+            return text_cohort ? make_text_embed_composite(std::move(members), std::move(epochs))
+                               : make_sdxl_denoise_composite(std::move(members), std::move(epochs));
+        };
 
         auto planned_stage = stage;
         auto planned_inputs = inputs;
@@ -2005,9 +2079,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
                 const int lane = static_cast<int>(lane_index);
                 const auto cfg = dispatcher->gpu_config(lane);
-                bool allowed = eff_batch_window_ms(cfg, dispatcher->defaults()) > 0
+                // (a text cohort runs on any card: a narrower one, more forwards)
+                bool allowed = text_cohort || (eff_batch_window_ms(cfg, dispatcher->defaults()) > 0
                     && eff_batch_max(cfg, dispatcher->defaults()) >=
-                        static_cast<int>(planned_members.size());
+                        static_cast<int>(planned_members.size()));
                 auto& card = Gpus::instance().lane(lane).card();
                 for (const auto& member : planned_members) {
                     const auto member_owner = wq.get_job_for_stage(member->id());
@@ -2063,8 +2138,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         for (std::size_t i = 0; i < planned_members.size(); ++i)
                             planned_claims.emplace_back(
                                 planned_members[i]->id(), planned_epochs[i]);
-                        planned_stage = make_sdxl_denoise_composite(
-                            planned_members, planned_epochs);
+                        planned_stage = make_cohort(planned_members, planned_epochs);
                         planned_inputs = planned_stage->retained_inputs(bus_);
                     } else {
                         planned_stage = original_stage;
@@ -2157,7 +2231,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 for (std::size_t i = 0; i < cohort_members.size(); ++i)
                     cohort_claims.emplace_back(cohort_members[i]->id(), cohort_epochs[i]);
                 try {
-                    stage = make_sdxl_denoise_composite(cohort_members, cohort_epochs);
+                    stage = make_cohort(cohort_members, cohort_epochs);
                 } catch (const SdxlCohortUnavailable& error) {
                     spdlog::info("scheduler: narrower SDXL cohort skipped: {}", error.what());
                     cohort_claims.clear();

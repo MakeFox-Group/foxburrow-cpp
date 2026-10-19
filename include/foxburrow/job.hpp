@@ -171,6 +171,20 @@ public:
     void             set_pinned_gpu(int gpu_index);
     void             set_service_tier(ServiceTier t) { std::lock_guard lk(mu_); service_tier_ = t; }
 
+    // PRIORITY (owner, 2026-10-19: Arden's embeds): a claim's `priority`. Its
+    // stages go first at the next stage boundary, ahead of every other waiting
+    // stage (none running is interrupted), and the claim is admitted past the
+    // burrow's main-lane cap rather than refused (kMaxPriorityInFlight such
+    // jobs at most). Set before the job is submitted.
+    bool             priority() const noexcept { return priority_.load(std::memory_order_acquire); }
+    void             set_priority(bool p) noexcept { priority_.store(p, std::memory_order_release); }
+
+    // Whether the job holds one of the burrow's main-lane slots (its hard cap,
+    // main_lane_in_flight). A tag runs on the tagger's own thread; a text embed
+    // is milliseconds of shared forwards, fused with its peers, whose waiting
+    // texts are funded from the host pool: neither holds a slot.
+    virtual bool     counts_toward_main_lane() const { return sched_class() != SchedulingClass::Tag; }
+
     // §U.7 per-job forcing budget (ms of wait before this job force-places), sent by the bot as
     // urgency_budget_ms. How long a user may be left queued is a service promise the BOT owns, so
     // it travels with the job rather than being compiled in or set per-host in foxburrow.ini —
@@ -276,6 +290,7 @@ private:
     std::optional<int>    pinned_gpu_;
     ServiceTier           service_tier_ = ServiceTier::Premium;
     std::optional<double> urgency_budget_ms_{};   // §U.7 bot-supplied SLA ceiling
+    std::atomic<bool>     priority_{false};       // (priority())
     int                   home_gpu_ = -1;
     JobTimings            timings_{};
     std::string           error_;
@@ -355,23 +370,38 @@ private:
     bool exclusive_;
 };
 
-// An EMBED of text (text_embedder.hpp): the text's vector from a
-// Qwen3-Embedding model, [width] fp32 of unit length, little-endian.
+// An EMBED of text (text_embedder.hpp): each text's vector from a
+// Qwen3-Embedding model, fp32 of unit length, little-endian: [width] for a
+// request's `text`, [N, width] for its `texts`.
 class TextEmbedJob : public Job {
 public:
-    // The text's UTF-8 bytes are held as a request's bytes are (an image's
-    // container: funded from the host pool while the request holds them).
-    TextEmbedJob(JobId id, ModelRef embedder, EncodedImageBytes text);
+    // The texts' UTF-8 bytes, one after another (`sizes`: each text's), are
+    // held as a request's bytes are (an image's container: funded from the host
+    // pool while the request holds them). `list`: the request gave `texts`.
+    TextEmbedJob(JobId id, ModelRef embedder, EncodedImageBytes texts, std::vector<std::size_t> sizes, bool list);
 
     ModelRef primary_model() const override { return embedder_; }
+    bool counts_toward_main_lane() const override { return false; }
     void fund_request_storage() override;
-    void release_request_storage() noexcept override { text_.release_storage(); }
+    void release_request_storage() noexcept override { texts_.release_storage(); }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
     ModelRef embedder_;
-    EncodedImageBytes text_;
+    EncodedImageBytes texts_;
+    std::vector<std::size_t> sizes_;
+    bool list_;
 };
+
+// Text EMBED fusion (the scheduler's, as SDXL denoise cohorts): ready text
+// embed stages on one prepared embedder run as one stage, their texts in
+// shared forwards (text_embed_batch_tokens).
+bool text_embed_fusion_candidate(const std::shared_ptr<Stage>& stage);
+bool text_embed_fusion_compatible(const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right);
+// How many forwards these text embed stages' texts take together on `card`.
+std::size_t text_embed_forward_count(const std::vector<std::shared_ptr<Stage>>& stages, const Gpu& card);
+std::shared_ptr<Stage> make_text_embed_composite(std::vector<std::shared_ptr<Stage>> members,
+                                                 std::vector<std::uint64_t> claim_epochs);
 
 class UpscaleJob : public Job {
 public:

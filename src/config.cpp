@@ -502,6 +502,14 @@ std::vector<std::string> split_csv(const std::string& s) {
     throw std::runtime_error("config: " + key + " expects " + expected + ", got '" + value + "'");
 }
 
+// text_embed_batch_tokens below one longest text (3072 tokens) would leave
+// such a text no forward to run in.
+void check_text_embed_batch_tokens(const std::string& section, int tokens) {
+    if (tokens < 3072)
+        throw std::runtime_error("config: [" + section + "] text_embed_batch_tokens must be at least 3072 "
+                                 "(one longest text), got " + std::to_string(tokens));
+}
+
 bool parse_bool(const std::string& key, const std::string& value) {
     const auto text = to_lower(trim(value));
     if (text == "true" || text == "yes" || text == "1" || text == "on") return true;
@@ -1088,6 +1096,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         }
         c.defaults.max_parallel          = parse_max_parallel(*s, "defaults");
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
+        c.defaults.text_embed_batch_tokens = get_or<int>(*s, "text_embed_batch_tokens", c.defaults.text_embed_batch_tokens);
+        check_text_embed_batch_tokens("defaults", c.defaults.text_embed_batch_tokens);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
         c.defaults.vram_emptycache_min_reclaim_mib = get_or<int>(*s, "vram_emptycache_min_reclaim_mib", c.defaults.vram_emptycache_min_reclaim_mib);
         c.defaults.vram_admission_reject = get_or<bool>(*s, "vram_admission_reject", c.defaults.vram_admission_reject);
@@ -1486,6 +1496,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // untiled decode fits? Default (from [defaults]) is evict.
         g.max_parallel          = parse_max_parallel(s, name);
         g.upscale_tile_batch    = get_opt_int(s, "upscale_tile_batch");
+        g.text_embed_batch_tokens = get_opt_int(s, "text_embed_batch_tokens");
+        if (g.text_embed_batch_tokens) check_text_embed_batch_tokens(name, *g.text_embed_batch_tokens);
         g.cudnn_workspace_mib   = get_opt_int(s, "cudnn_workspace_mib");
         g.prefetch_depth        = get_opt_int(s, "prefetch_depth");
         g.max_input_edge        = get_opt_int(s, "max_input_edge");

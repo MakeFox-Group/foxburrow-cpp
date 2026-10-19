@@ -24,10 +24,12 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <set>
 
 namespace foxburrow {
@@ -373,27 +375,49 @@ std::vector<std::int64_t> text_embedder_tokens(const std::shared_ptr<ModelBase>&
     return ids;
 }
 
-torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids) {
+torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids, const torch::Tensor& last) {
     torch::NoGradGuard no_grad;
-    // Every layer, then the final norm: the last hidden state.
+    // Every layer, then the final norm: the last hidden state, each row's at
+    // its own last token. A row's padding comes after that token: causal
+    // attention keeps it from reaching the row's real tokens.
     const auto hidden = embedder.model->norm->forward(embedder.model->encode_penultimate(ids));
-    const auto last = hidden.select(1, hidden.size(1) - 1).to(torch::kFloat32);       // [1, width]
-    const auto length = last.norm(2, /*dim=*/{-1}, /*keepdim=*/true).clamp_min(1e-12);
-    return last.div(length).squeeze(0);
+    const auto rows = torch::arange(ids.size(0), last.options());
+    const auto vectors = hidden.index({rows, last}).to(torch::kFloat32);                // [B, width]
+    const auto length = vectors.norm(2, /*dim=*/{-1}, /*keepdim=*/true).clamp_min(1e-12);
+    return vectors.div(length);
+}
+
+std::vector<std::vector<std::size_t>> text_embed_forwards(const std::vector<std::int64_t>& tokens,
+                                                          std::int64_t budget) {
+    // Longest first, so a forward's texts are near one length and pad little.
+    std::vector<std::size_t> order(tokens.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::size_t a, std::size_t b) { return tokens[a] > tokens[b]; });
+    std::vector<std::vector<std::size_t>> forwards;
+    for (const auto index : order) {
+        // (the forward's first text is its longest: its rows pad to it)
+        if (forwards.empty() || static_cast<std::int64_t>(forwards.back().size() + 1) *
+                                    tokens[forwards.back().front()] > budget)
+            forwards.emplace_back();
+        forwards.back().push_back(index);
+    }
+    return forwards;
 }
 
 StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
-                                              std::int64_t tokens) {
+                                              std::int64_t batch, std::int64_t tokens) {
     const auto model = as_text_embedder(prepared);
-    if (tokens <= 0 || tokens > kTextEmbedMaxTokens)
-        throw std::logic_error("text embed planning requires 1 to kTextEmbedMaxTokens tokens");
+    if (tokens <= 0 || tokens > kTextEmbedMaxTokens || batch <= 0)
+        throw std::logic_error("text embed planning requires 1 to kTextEmbedMaxTokens tokens and a batch");
     const auto source = model->master();
     // (keyed as the vision tower's: what the attention plan may depend on included)
     const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(tokens) + ":" +
+    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(batch) + "x" +
+        std::to_string(tokens) + ":" +
         std::to_string(limit) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
         std::to_string(at::globalContext().allowTF32CuDNN());
-    // Per device, by token count. Bounded: past it the cache starts afresh.
+    // Per device, by shape. Bounded: past it the cache starts afresh.
     using Cached = std::map<std::string, StageResourcePlan>;
     static constexpr std::size_t kCachedPlans = 256;
     static std::mutex cache_mutex;
@@ -438,16 +462,19 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
             static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
     }
     // The forward (every layer and the final norm, as plan_qwen3_text_forward
-    // replays Qwen3Model), then the last token's vector in fp32, its length,
-    // and the unit vector: the stage's output.
+    // replays Qwen3Model), then each row's last-token vector (gathered, then in
+    // fp32), its length, and the unit vectors: the stage's output.
     ResourceLiveness memory(true);
-    const auto ids = memory.tensor({1, tokens}, c10::kLong);
+    const auto ids = memory.tensor({batch, tokens}, c10::kLong);
+    const auto last_index = memory.tensor({batch}, c10::kLong);
     std::size_t output = 0;
     {
-        const auto hidden = plan_qwen3_text_forward(memory, plan, card.cuda_index(), model->shape().geometry, 1, tokens,
-                                                    c10::kBFloat16, {}, /*final_norm=*/true);
-        const auto last = memory.tensor({1, model->shape().geometry.hidden}, c10::kFloat);
-        const auto length = memory.tensor({1, 1}, c10::kFloat);
+        const auto hidden = plan_qwen3_text_forward(memory, plan, card.cuda_index(), model->shape().geometry, batch,
+                                                    tokens, c10::kBFloat16, {}, /*final_norm=*/true);
+        const auto rows = memory.tensor({batch}, c10::kLong);
+        const auto gathered = memory.tensor({batch, model->shape().geometry.hidden}, c10::kBFloat16);
+        const auto last = memory.tensor({batch, model->shape().geometry.hidden}, c10::kFloat);
+        const auto length = memory.tensor({batch, 1}, c10::kFloat);
         const auto clamped = memory.like(length);
         const auto unit = memory.like(last);
         output = unit.bytes();
@@ -465,7 +492,7 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
         // reshapes do not say which). Added at the largest linear's, one
         // linear's live at a time.
         const auto& g = model->shape().geometry;
-        const std::int64_t rows = tokens, padded = (tokens + 31) / 32 * 32;
+        const std::int64_t rows = batch * tokens, padded = (rows + 31) / 32 * 32;
         const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
         const std::vector<std::pair<std::int64_t, std::int64_t>> linears{
             {g.hidden, g.heads * g.head_width}, {g.hidden, g.kv_heads * g.head_width}, {g.hidden, g.intermediate},
@@ -484,6 +511,10 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     }
     plan.workspace_reuse_bytes = memory.graph_pool_bytes();
     plan.complete = true;
+    spdlog::info("[text-embed-plan] {} cuda={} {}x{} tokens: activations {:.1f} MiB, output {:.1f} MiB, "
+                 "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), batch, tokens,
+                 plan.activation_bytes / 1048576.0, plan.output_bytes / 1048576.0,
+                 plan.workspace_reuse_bytes / 1048576.0);
     auto stored = plan;
     stored.prepared_models.clear();
     {

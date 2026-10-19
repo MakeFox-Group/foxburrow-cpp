@@ -1270,21 +1270,64 @@ int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
 // bytes, `model` (a vision tower of this burrow; absent: the first) and
 // `max_soft_tokens` (70/140/280/560/1120; absent: 1120). On a bad request,
 // `code` and `message` say why and the result is null.
+// A claim's or submit's `priority` (true, "true" or 1): Job::priority.
+bool is_priority_request(const std::unordered_map<std::string, std::string>& q) {
+    const auto found = q.find("priority");
+    return found != q.end() && (found->second == "true" || found->second == "1");
+}
+
+// The most PRIORITY jobs a burrow holds at once (queued or running): past it a
+// priority claim is refused for a moment, so priority traffic cannot take the
+// whole burrow from everything else.
+constexpr std::size_t kMaxPriorityInFlight = 4;
+
 std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
                                                const std::unordered_map<std::string, std::string>& q,
                                                foxburrow::EncodedImageBytes image, std::string& code,
                                                std::string& message) {
-    // A text EMBED: `text` (the text itself, UTF-8) and `model` (a text
-    // embedder of this burrow; absent: the first). No binary attachment.
-    if (const auto text = q.find("text"); text != q.end()) {
+    // A text EMBED: `text` (the text itself, UTF-8) or `texts` (an array of
+    // them: one vector each, in one result), and `model` (a text embedder of
+    // this burrow; absent: the first). No binary attachment.
+    const auto text = q.find("text");
+    const auto texts = q.find("texts");
+    if (text != q.end() || texts != q.end()) {
         if (!image.empty()) {
             code = "bad_params";
             message = "embed: a text embed takes no binary attachment";
             return nullptr;
         }
-        if (text->second.empty()) {
+        if (text != q.end() && texts != q.end()) {
             code = "bad_params";
-            message = "embed: text is empty";
+            message = "embed: give text or texts, not both";
+            return nullptr;
+        }
+        std::vector<std::uint8_t> bytes;
+        std::vector<std::size_t> sizes;
+        const auto add = [&](const std::string& one) {
+            bytes.insert(bytes.end(), one.begin(), one.end());
+            sizes.push_back(one.size());
+        };
+        if (text != q.end()) {
+            add(text->second);
+        } else {
+            const auto list = nlohmann::json::parse(texts->second, nullptr, /*allow_exceptions=*/false);
+            if (!list.is_array() || list.empty()) {
+                code = "bad_params";
+                message = "embed: texts must be a non-empty array of strings";
+                return nullptr;
+            }
+            for (const auto& one : list) {
+                if (!one.is_string()) {
+                    code = "bad_params";
+                    message = "embed: texts must be a non-empty array of strings";
+                    return nullptr;
+                }
+                add(one.get_ref<const std::string&>());
+            }
+        }
+        if (std::find(sizes.begin(), sizes.end(), std::size_t{0}) != sizes.end()) {
+            code = "bad_params";
+            message = text != q.end() ? "embed: text is empty" : "embed: a text of texts is empty";
             return nullptr;
         }
         const auto embedders = foxburrow::global_text_embedder_cache().available_names();
@@ -1300,7 +1343,7 @@ std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
         // with the request it came in, as an image's frame does.)
         return std::make_shared<foxburrow::TextEmbedJob>(
             id, foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Qwen3TextEmbedder, model},
-            foxburrow::EncodedImageBytes(std::vector<std::uint8_t>(text->second.begin(), text->second.end())));
+            foxburrow::EncodedImageBytes(std::move(bytes)), std::move(sizes), texts != q.end());
     }
     if (image.empty()) {
         code = "missing_payload";
@@ -2130,6 +2173,8 @@ void ws_handle_submit(WSSession& session,
     job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
+    // (Job::priority: first at the next stage boundary)
+    job->set_priority(is_priority_request(q));
     if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
         return err("wont_fit", held);
     const std::string id = job->id();
@@ -2828,17 +2873,36 @@ void ws_handle_claim(WSSession& session,
     // invariant regardless of any bot-side timing race.
     //
     // (A job this burrow already has never gets here: it is taken up at the
-    // top of this function.)
-    if (job->sched_class() != foxburrow::SchedulingClass::Tag) {
+    // top of this function. A text embed holds no slot either:
+    // Job::counts_toward_main_lane.)
+    if (job->counts_toward_main_lane()) {
         const int ovp = dispatcher.config().overprovision_slots;
         const std::size_t cap = dispatcher.total_main_lane()
             + static_cast<std::size_t>(ovp > 0 ? ovp : 0);
         const std::size_t inflight = foxburrow::WorkQueue::instance().main_lane_in_flight();
-        if (inflight >= cap)
+        // A PRIORITY claim (Job::priority) is admitted past the cap: it runs
+        // after the stage now running, not after the queue. kMaxPriorityInFlight
+        // of them at most, so priority cannot become the whole burrow.
+        if (job->priority()) {
+            std::size_t priority_inflight = 0;
+            for (const auto& live : foxburrow::WorkQueue::instance().list_jobs()) {
+                if (!live || !live->priority()) continue;
+                const auto st = live->state();
+                if (st != foxburrow::JobState::Done && st != foxburrow::JobState::Failed &&
+                    st != foxburrow::JobState::Cancelled)
+                    ++priority_inflight;
+            }
+            if (priority_inflight >= kMaxPriorityInFlight)
+                return err("wont_fit",
+                    "burrow at its priority capacity (" + std::to_string(priority_inflight) +
+                    " priority jobs in flight, cap " + std::to_string(kMaxPriorityInFlight) + ")",
+                    /*retry_after_ms=*/100);
+        } else if (inflight >= cap) {
             return err("wont_fit",
                 "burrow at capacity (" + std::to_string(inflight) + " main-lane jobs in flight, cap "
                 + std::to_string(cap) + ")",
                 /*retry_after_ms=*/5000);
+        }
 
         if (const auto held = refused_for_training(dispatcher, *job); !held.empty())
             return err("wont_fit", held, /*retry_after_ms=*/30000);
@@ -2945,6 +3009,8 @@ void ws_handle_claim(WSSession& session,
     job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
+    // (Job::priority: first at the next stage boundary, admitted past the cap below)
+    job->set_priority(is_priority_request(q));
     const std::string id = job->id();
 
     std::lock_guard delivery_lock(job_delivery_mutex(id));

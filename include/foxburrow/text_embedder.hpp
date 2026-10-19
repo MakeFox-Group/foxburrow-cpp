@@ -63,9 +63,14 @@ bool is_text_embedder_dir(const std::filesystem::path& dir);
 // embedder or not: never a vision tower, whatever else it is.
 bool is_qwen3_dir(const std::filesystem::path& dir);
 
-// The encode stage's exact plan for a text of `tokens` tokens on `card`.
+// The exact plan for one forward of `batch` texts padded to `tokens` on `card`.
 StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
-                                              std::int64_t tokens);
+                                              std::int64_t batch, std::int64_t tokens);
+// Texts of these token counts split into forwards (indices into `tokens`),
+// each reading at most `budget` padded tokens (its texts times its longest),
+// longest texts first. A text longer than the budget is a forward of its own.
+std::vector<std::vector<std::size_t>> text_embed_forwards(const std::vector<std::int64_t>& tokens,
+                                                          std::int64_t budget);
 // The embedder's identity, which its vectors carry: a digest of its weight
 // file's content (vectors compare only with vectors of the same identity).
 const std::string& text_embedder_identity(const std::shared_ptr<ModelBase>& prepared);
@@ -75,9 +80,11 @@ std::int64_t text_embedder_width(const std::shared_ptr<ModelBase>& prepared);
 // says, the end token last. `truncated`: whether the text was cut.
 std::vector<std::int64_t> text_embedder_tokens(const std::shared_ptr<ModelBase>& prepared, const std::string& text,
                                                bool& truncated);
-// The text's vector: [width] fp32, unit length, on the ids' device. `ids` is
-// [1, T] int64 on the card. Runs under the stage's admitted plan.
-torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids);
+// The texts' vectors: [B, width] fp32, unit length, on the ids' device. `ids`
+// is [B, T] int64 on the card, each row a text's tokens padded after its end
+// token; `last` [B] int64 on the card, each row's end token's position. Runs
+// under the stage's admitted plan.
+torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids, const torch::Tensor& last);
 
 class TextEmbedderCache {
 public:

@@ -2950,7 +2950,8 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     // could hide the 5080 opening for a 5090-only H3 job while still advertising
     // the 5090 to unrelated traffic.
     for (const auto& job : WorkQueue::instance().list_jobs()) {
-        if (!job || job->sched_class() == SchedulingClass::Tag) continue;
+        // (a tag or a text embed holds no slot: Job::counts_toward_main_lane)
+        if (!job || !job->counts_toward_main_lane()) continue;
         const auto state = job->state();
         if (state == JobState::Done || state == JobState::Failed
             || state == JobState::Cancelled) continue;

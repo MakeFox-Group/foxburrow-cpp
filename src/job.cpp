@@ -34,8 +34,13 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
+#include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -605,13 +610,162 @@ private:
     int max_soft_tokens_;
 };
 
-// A text EMBED's GPU stage: the text embedder over the text's tokens, under
-// the plan for exactly that many; the vector is copied to the host and is the
-// job's result.
+// One text of a text EMBED as prepared: its tokens (the end token included),
+// its UTF-8 bytes, and whether it was cut (text_embedder_tokens).
+struct TextEmbedText {
+    std::int64_t tokens = 0;
+    std::int64_t bytes = 0;
+    bool truncated = false;
+};
+
+// The most padded tokens one forward reads on `card`
+// (text_embed_batch_tokens: [defaults], or the card's own).
+std::int64_t text_embed_batch_tokens(const Gpu& card) {
+    auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher || card.lane_indices().empty())
+        throw std::logic_error("text embed batching has no device configuration");
+    return eff_text_embed_batch_tokens(dispatcher->gpu_config(card.lane_indices().front()), dispatcher->defaults());
+}
+
+std::vector<std::int64_t> token_counts(const std::vector<TextEmbedText>& texts) {
+    std::vector<std::int64_t> tokens;
+    tokens.reserve(texts.size());
+    for (const auto& text : texts) tokens.push_back(text.tokens);
+    return tokens;
+}
+
+// The exact plan for texts of these token counts on `card`: their forwards
+// (text_embed_forwards) run one after another, so each memory term is the
+// largest forward's, the compute terms add up, and every forward's operator
+// plans are declared (attention runs only geometries its stage declared).
+StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
+                                  const std::vector<std::int64_t>& tokens) {
+    if (tokens.empty()) throw std::logic_error("text embed planning has no prepared texts");
+    std::optional<StageResourcePlan> merged;
+    std::map<std::pair<std::size_t, std::int64_t>, StageResourcePlan> shapes;
+    std::map<std::pair<std::size_t, std::int64_t>, std::uint64_t> repeats;
+    for (const auto& forward : text_embed_forwards(tokens, text_embed_batch_tokens(card))) {
+        const std::pair shape{forward.size(), tokens[forward.front()]};
+        if (++repeats[shape] == 1)
+            shapes.emplace(shape, text_embedder_resource_plan(prepared, card, static_cast<std::int64_t>(shape.first),
+                                                              shape.second));
+    }
+    for (auto& [shape, plan] : shapes) {
+        const auto times = repeats.at(shape);
+        plan.compute_ms *= static_cast<double>(times);
+        plan.compute_operations *= static_cast<double>(times);
+        plan.operator_invocations *= times;
+        plan.forward_count *= times;
+        if (!merged) {
+            merged = std::move(plan);
+            continue;
+        }
+        auto& into = *merged;
+        into.activation_bytes = std::max(into.activation_bytes, plan.activation_bytes);
+        into.output_bytes = std::max(into.output_bytes, plan.output_bytes);
+        into.workspace_reuse_bytes = std::max(into.workspace_reuse_bytes, plan.workspace_reuse_bytes);
+        into.library_workspace_bytes = std::max(into.library_workspace_bytes, plan.library_workspace_bytes);
+        into.input_copy_bytes = std::max(into.input_copy_bytes, plan.input_copy_bytes);
+        into.external_bytes = std::max(into.external_bytes, plan.external_bytes);
+        into.transient_load_bytes = std::max(into.transient_load_bytes, plan.transient_load_bytes);
+        into.compute_ms += plan.compute_ms;
+        into.compute_operations += plan.compute_operations;
+        into.operator_invocations += plan.operator_invocations;
+        into.forward_count += plan.forward_count;
+        const auto unite = [](auto& to, const auto& from) {
+            for (const auto& item : from)
+                if (std::find(to.begin(), to.end(), item) == to.end()) to.push_back(item);
+        };
+        unite(into.attention_plans, plan.attention_plans);
+        unite(into.convolution_plans, plan.convolution_plans);
+        unite(into.nvfp4_plans, plan.nvfp4_plans);
+        unite(into.sage_plans, plan.sage_plans);
+        unite(into.workspace_prewarm, plan.workspace_prewarm);
+    }
+    return std::move(*merged);
+}
+
+// The vectors of texts given as their token rows ([tokens] int64 each, on the
+// host), in their order: [width] fp32 each on the host. Each forward pads its
+// rows to its longest with the end token, after every row's own end token.
+std::vector<torch::Tensor> text_embed_rows(Lane& lane, const std::shared_ptr<ModelBase>& prepared,
+                                           const std::vector<torch::Tensor>& rows) {
+    const auto device = lane.card().device();
+    const auto embedder = global_text_embedder_cache().get(prepared->key().ref.label, device);
+    std::vector<std::int64_t> tokens;
+    tokens.reserve(rows.size());
+    for (const auto& row : rows) tokens.push_back(row.size(0));
+    std::vector<torch::Tensor> vectors(rows.size());
+    for (const auto& forward : text_embed_forwards(tokens, text_embed_batch_tokens(lane.card()))) {
+        const auto batch = static_cast<std::int64_t>(forward.size());
+        auto ids = torch::full({batch, tokens[forward.front()]}, kTextEmbedEndToken,
+                               torch::TensorOptions().dtype(torch::kLong));
+        auto last = torch::empty({batch}, torch::TensorOptions().dtype(torch::kLong));
+        auto* last_data = last.data_ptr<std::int64_t>();
+        for (std::int64_t row = 0; row < batch; ++row) {
+            const auto index = forward[static_cast<std::size_t>(row)];
+            ids[row].narrow(0, 0, tokens[index]).copy_(rows[index]);
+            last_data[row] = tokens[index] - 1;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        const auto out = transfer_prepared_tensor(
+            text_embed(*embedder, transfer_prepared_tensor(ids, device), transfer_prepared_tensor(last, device)),
+            torch::Device(torch::kCPU)).contiguous();
+        spdlog::info("[text-embed] {} cuda={} forward of {}x{} tokens in {:.1f} ms", prepared->key().ref.label,
+                     lane.card().cuda_index(), batch, tokens[forward.front()],
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+        for (std::int64_t row = 0; row < batch; ++row) vectors[forward[static_cast<std::size_t>(row)]] = out[row];
+    }
+    return vectors;
+}
+
+// A text EMBED's result: `list` (the request's `texts`), [N, width] and each
+// text's preprocessing; else (its `text`) [width] and the one text's.
+JobResult text_embed_result(const std::shared_ptr<ModelBase>& prepared, const std::vector<TextEmbedText>& texts,
+                            bool list, const std::vector<torch::Tensor>& vectors) {
+    if (vectors.size() != texts.size() || vectors.empty())
+        throw std::logic_error("text embed result does not match its texts");
+    const auto width = vectors.front().size(0);
+    JobResult result;
+    result.content_type = "application/octet-stream";
+    result.bytes.reserve(vectors.size() * static_cast<std::size_t>(width) * sizeof(float));
+    for (const auto& vector : vectors) {
+        const auto* bytes = static_cast<const std::uint8_t*>(vector.data_ptr());
+        result.bytes.insert(result.bytes.end(), bytes, bytes + vector.nbytes());
+    }
+    const auto preprocessing = [](const TextEmbedText& text) {
+        return nlohmann::json{{"tokens", text.tokens}, {"bytes", text.bytes}, {"truncated", text.truncated}};
+    };
+    nlohmann::json shared{{"max_tokens", kTextEmbedMaxTokens}, {"pooling", "last_token"}, {"normalized", true}};
+    nlohmann::json shape;
+    if (list) {
+        shape = {static_cast<std::int64_t>(vectors.size()), width};
+        shared["texts"] = nlohmann::json::array();
+        for (const auto& text : texts) shared["texts"].push_back(preprocessing(text));
+    } else {
+        shape = {width};
+        shared.update(preprocessing(texts.front()));
+    }
+    result.meta = nlohmann::json{
+        {"kind", "text"},
+        {"shape", std::move(shape)},
+        {"dtype", "f32"},
+        {"byte_order", "little"},
+        {"encoder", text_embedder_identity(prepared)},
+        {"model", prepared->key().ref.label},
+        {"preprocessing", std::move(shared)}}.dump();
+    return result;
+}
+
+// A text EMBED's GPU stage: the text embedder over the texts' tokens, in as
+// few forwards as text_embed_batch_tokens allows, under the plan for exactly
+// those; the vectors are copied to the host and are the job's result. Peers
+// waiting beside it on the same embedder may run in its forwards
+// (TextEmbedComposite).
 class TextEmbedStage final : public Stage {
 public:
-    TextEmbedStage(JobId jid, ModelRef model)
-        : Stage(std::move(jid), "embed", SchedulingClass::Embed, std::move(model)) {
+    TextEmbedStage(JobId jid, ModelRef model, bool list)
+        : Stage(std::move(jid), "embed", SchedulingClass::Embed, std::move(model)), list_(list) {
         declare_input(OutputRef{0, 0});
     }
     std::shared_ptr<ModelBase> prepared_model() const {
@@ -620,11 +774,31 @@ public:
             throw std::logic_error("text embed stage has no prepared text embedder");
         return storage->owners.front();
     }
+    bool list() const noexcept { return list_; }
     // Written by the preparation thread before it publishes; read by the
-    // planning and running threads (atomics: no ordering is assumed from the bus).
-    void set_text(std::int64_t bytes, bool truncated) {
-        bytes_.store(bytes);
-        truncated_.store(truncated);
+    // planning and running threads (under the mutex: no ordering is assumed
+    // from the bus).
+    void set_texts(std::vector<TextEmbedText> texts) {
+        std::lock_guard lock(texts_mutex_);
+        texts_ = std::move(texts);
+    }
+    std::vector<TextEmbedText> texts() const {
+        std::lock_guard lock(texts_mutex_);
+        return texts_;
+    }
+    // The texts' token rows, from the preparation's one flat tensor.
+    std::vector<torch::Tensor> take_rows(StageBus& bus) {
+        const auto flat = take_or_cached(bus, 0, torch::Device(torch::kCPU));
+        const auto texts = this->texts();
+        std::vector<torch::Tensor> rows;
+        rows.reserve(texts.size());
+        std::int64_t offset = 0;
+        for (const auto& text : texts) {
+            rows.push_back(flat.narrow(0, offset, text.tokens));
+            offset += text.tokens;
+        }
+        if (offset != flat.size(0)) throw std::logic_error("text embed tokens do not match their texts");
+        return rows;
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         const auto storage = retain_host_preparation();
@@ -632,48 +806,120 @@ public:
             ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
-        const std::vector<torch::Tensor>& inputs) const override {
-        if (inputs.size() != 1 || !inputs.front().defined() || inputs.front().dim() != 2)
-            throw std::logic_error("text embed planning has no prepared tokens");
-        return {text_embedder_resource_plan(prepared_model(), card, inputs.front().size(1))};
+        const std::vector<torch::Tensor>&) const override {
+        return {text_embed_plan(prepared_model(), card, token_counts(texts()))};
     }
     void run(Lane& lane, StageBus& bus) override {
-        const auto device = lane.card().device();
-        const auto ids = take_or_cached(bus, 0, device);
         const auto prepared = prepared_model();
-        const auto embedder = global_text_embedder_cache().get(prepared->key().ref.label, device);
-        const auto vector = transfer_prepared_tensor(text_embed(*embedder, ids), torch::Device(torch::kCPU)).contiguous();
-        JobResult result;
-        result.content_type = "application/octet-stream";
-        const auto* bytes = static_cast<const std::uint8_t*>(vector.data_ptr());
-        result.bytes.assign(bytes, bytes + vector.nbytes());
-        result.meta = nlohmann::json{
-            {"kind", "text"},
-            {"shape", {vector.size(0)}},
-            {"dtype", "f32"},
-            {"byte_order", "little"},
-            {"encoder", text_embedder_identity(prepared)},
-            {"model", prepared->key().ref.label},
-            {"preprocessing", {{"tokens", ids.size(1)},
-                               {"bytes", bytes_.load()},
-                               {"truncated", truncated_.load()},
-                               {"max_tokens", kTextEmbedMaxTokens},
-                               {"pooling", "last_token"},
-                               {"normalized", true}}}}.dump();
-        set_job_result(std::move(result));
+        const auto vectors = text_embed_rows(lane, prepared, take_rows(bus));
+        set_job_result(text_embed_result(prepared, texts(), list_, vectors));
     }
 private:
-    std::atomic<std::int64_t> bytes_{0};   // (the text's UTF-8 bytes)
-    std::atomic<bool> truncated_{false};
+    const bool list_;
+    mutable std::mutex texts_mutex_;
+    std::vector<TextEmbedText> texts_;
 };
 
-// A text EMBED's CPU preparation: the embedder's host master, and the text's
-// tokens as the embedder reads them (text_embedder_tokens).
+// Text EMBED stages of several jobs on one embedder as ONE stage: their texts
+// in shared forwards, each job's vectors its own result. Built by the scheduler
+// before placement, as an SDXL denoise cohort is.
+class TextEmbedComposite final : public Stage {
+public:
+    TextEmbedComposite(std::vector<std::shared_ptr<TextEmbedStage>> members, std::vector<std::uint64_t> epochs)
+        : Stage(members.front()->job_id(), members.front()->op_tag(), members.front()->sched_class(),
+                members.front()->model_ref()),
+          members_(std::move(members)), epochs_(std::move(epochs)) {
+        if (members_.size() < 2 || members_.size() != epochs_.size())
+            throw std::invalid_argument("invalid text embed composite");
+        std::string cohort_id = members_.front()->id() + "~text-embed-cohort";
+        for (const auto& member : members_) cohort_id += ":" + member->id();
+        set_id(std::move(cohort_id));
+        set_attempt_id(members_.front()->attempt_id());
+        set_service_tier(members_.front()->service_tier());
+        set_model_identity(members_.front()->model_identity());
+        if (!set_state(StageState::Ready)) throw std::logic_error("cannot ready text embed composite");
+    }
+    std::vector<std::shared_ptr<Stage>> composite_members() const override {
+        return {members_.begin(), members_.end()};
+    }
+    std::vector<std::uint64_t> composite_claim_epochs() const override { return epochs_; }
+    std::vector<StageExecutionMember> execution_members() const override {
+        std::vector<StageExecutionMember> result;
+        for (const auto& member : members_) result.push_back({member->id(), member->job_id(), member->attempt_id()});
+        return result;
+    }
+    std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const override {
+        std::vector<torch::Tensor> result;
+        for (const auto& member : members_) {
+            auto inputs = member->retained_inputs(bus);
+            result.insert(result.end(), inputs.begin(), inputs.end());
+        }
+        return result;
+    }
+    std::vector<std::shared_ptr<PreparedHostStorage>> retain_host_preparations() const override {
+        std::vector<std::shared_ptr<PreparedHostStorage>> result;
+        std::unordered_set<const PreparedHostStorage*> seen;
+        for (const auto& member : members_)
+            for (auto& storage : member->retain_host_preparations())
+                if (storage && seen.insert(storage.get()).second) result.push_back(std::move(storage));
+        return result;
+    }
+    std::vector<ContentKey> keep_set(const Gpu& card) const override { return members_.front()->keep_set(card); }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>&) const override {
+        std::vector<std::int64_t> tokens;
+        for (const auto& member : members_)
+            for (const auto& text : member->texts()) tokens.push_back(text.tokens);
+        return {text_embed_plan(members_.front()->prepared_model(), card, tokens)};
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        // A member cancelled meanwhile is left out: its rows may be gone.
+        const auto live = [](const Stage& member) {
+            const auto state = member.state();
+            return state != StageState::Cancelled && state != StageState::Failed;
+        };
+        std::vector<torch::Tensor> rows;
+        std::vector<std::pair<std::size_t, std::size_t>> spans(members_.size(), {0, 0});
+        for (std::size_t i = 0; i < members_.size(); ++i) {
+            if (!live(*members_[i])) continue;
+            std::vector<torch::Tensor> own;
+            try {
+                own = members_[i]->take_rows(bus);
+            } catch (...) {
+                if (live(*members_[i])) throw;
+                continue;
+            }
+            spans[i] = {rows.size(), own.size()};
+            rows.insert(rows.end(), std::make_move_iterator(own.begin()), std::make_move_iterator(own.end()));
+        }
+        spdlog::info("[text-embed-cohort] physical_stage={} jobs={} texts={} cuda={}", id(), members_.size(),
+                     rows.size(), lane.card().cuda_index());
+        if (rows.empty()) return;
+        const auto prepared = members_.front()->prepared_model();
+        const auto vectors = text_embed_rows(lane, prepared, rows);
+        for (std::size_t i = 0; i < members_.size(); ++i) {
+            const auto [first, count] = spans[i];
+            if (count == 0) continue;
+            members_[i]->set_job_result(text_embed_result(
+                prepared, members_[i]->texts(), members_[i]->list(),
+                {vectors.begin() + static_cast<std::ptrdiff_t>(first),
+                 vectors.begin() + static_cast<std::ptrdiff_t>(first + count)}));
+        }
+    }
+private:
+    std::vector<std::shared_ptr<TextEmbedStage>> members_;
+    std::vector<std::uint64_t> epochs_;
+};
+
+// A text EMBED's CPU preparation: the embedder's host master, and the texts'
+// tokens as the embedder reads them (text_embedder_tokens), published as one
+// flat [all tokens] tensor.
 class TextEmbedHostPrepStage final : public Stage {
 public:
-    TextEmbedHostPrepStage(const std::shared_ptr<TextEmbedStage>& target, EncodedImageBytes text)
+    TextEmbedHostPrepStage(const std::shared_ptr<TextEmbedStage>& target, EncodedImageBytes texts,
+                           std::vector<std::size_t> sizes)
         : Stage(target->job_id(), "embed_load", SchedulingClass::Embed, target->model_ref()),
-          target_(target), text_(std::move(text)) {
+          target_(target), texts_(std::move(texts)), sizes_(std::move(sizes)) {
         declare_output({0, 1});
     }
     StageRole role() const override { return StageRole::Prep; }
@@ -683,27 +929,39 @@ public:
         const auto target = target_.lock();
         if (!target) throw std::logic_error("text embed preparation lost its target stage");
         std::vector<std::int64_t> ids;
-        bool truncated = false;
-        const auto bytes = static_cast<std::int64_t>(text_.size());
+        std::vector<TextEmbedText> texts;
         auto storage = std::make_shared<PreparedHostStorage>();
         try {
             storage->owners.push_back(global_text_embedder_cache().prepare(model_ref().label));
-            ids = text_embedder_tokens(storage->owners.front(),
-                                       std::string(reinterpret_cast<const char*>(text_.data()), text_.size()), truncated);
+            const auto* data = reinterpret_cast<const char*>(texts_.data());
+            std::size_t offset = 0;
+            texts.reserve(sizes_.size());
+            for (const auto size : sizes_) {
+                if (offset + size > texts_.size()) throw std::logic_error("text embed texts overrun their bytes");
+                TextEmbedText text;
+                const auto own = text_embedder_tokens(storage->owners.front(), std::string(data + offset, size),
+                                                      text.truncated);
+                text.tokens = static_cast<std::int64_t>(own.size());
+                text.bytes = static_cast<std::int64_t>(size);
+                ids.insert(ids.end(), own.begin(), own.end());
+                texts.push_back(text);
+                offset += size;
+            }
         } catch (...) {
-            text_.reset();
+            texts_.reset();
             throw;
         }
-        // (the text's bytes released on every path once read)
-        text_.reset();
-        target->set_text(bytes, truncated);
+        // (the texts' bytes released on every path once read)
+        texts_.reset();
+        target->set_texts(std::move(texts));
         target->set_host_preparation(std::move(storage));
-        auto tensor = torch::tensor(ids, torch::TensorOptions().dtype(torch::kLong)).unsqueeze(0).contiguous();
+        auto tensor = torch::tensor(ids, torch::TensorOptions().dtype(torch::kLong)).contiguous();
         bus.publish(id(), 0, std::move(tensor), torch::Device(torch::kCPU));
     }
 private:
     std::weak_ptr<TextEmbedStage> target_;
-    EncodedImageBytes text_;
+    EncodedImageBytes texts_;
+    std::vector<std::size_t> sizes_;
 };
 
 class UpscaleStage final : public Stage {
@@ -829,18 +1087,53 @@ std::vector<std::shared_ptr<Stage>> EmbedJob::decompose(const StageDecomposerCtx
     return {std::move(prepare), std::move(encode)};
 }
 
-TextEmbedJob::TextEmbedJob(JobId id, ModelRef embedder, EncodedImageBytes text)
+TextEmbedJob::TextEmbedJob(JobId id, ModelRef embedder, EncodedImageBytes texts, std::vector<std::size_t> sizes,
+                           bool list)
     : Job(std::move(id), JobKind::Embed, SchedulingClass::Embed),
-      embedder_(std::move(embedder)), text_(std::move(text)) {}
+      embedder_(std::move(embedder)), texts_(std::move(texts)), sizes_(std::move(sizes)), list_(list) {}
 
 void TextEmbedJob::fund_request_storage() {
-    fund_encoded_image(text_, ModelType::of(embedder_));
+    fund_encoded_image(texts_, ModelType::of(embedder_));
 }
 
 std::vector<std::shared_ptr<Stage>> TextEmbedJob::decompose(const StageDecomposerCtx&) {
-    auto encode = std::make_shared<TextEmbedStage>(id(), embedder_);
-    auto prepare = std::make_shared<TextEmbedHostPrepStage>(encode, std::move(text_));
+    auto encode = std::make_shared<TextEmbedStage>(id(), embedder_, list_);
+    auto prepare = std::make_shared<TextEmbedHostPrepStage>(encode, std::move(texts_), sizes_);
     return {std::move(prepare), std::move(encode)};
+}
+
+bool text_embed_fusion_candidate(const std::shared_ptr<Stage>& stage) {
+    const auto text = std::dynamic_pointer_cast<TextEmbedStage>(stage);
+    return text && text->state() == StageState::Ready && text->retain_host_preparation() && !text->texts().empty();
+}
+
+bool text_embed_fusion_compatible(const std::shared_ptr<Stage>& left, const std::shared_ptr<Stage>& right) {
+    if (!text_embed_fusion_candidate(left) || !text_embed_fusion_candidate(right)) return false;
+    const auto a = std::static_pointer_cast<TextEmbedStage>(left);
+    const auto b = std::static_pointer_cast<TextEmbedStage>(right);
+    return a->prepared_model()->key() == b->prepared_model()->key();
+}
+
+std::size_t text_embed_forward_count(const std::vector<std::shared_ptr<Stage>>& stages, const Gpu& card) {
+    std::vector<std::int64_t> tokens;
+    for (const auto& stage : stages) {
+        const auto text = std::dynamic_pointer_cast<TextEmbedStage>(stage);
+        if (!text) throw std::invalid_argument("non-text stage in a text embed cohort");
+        for (const auto& own : text->texts()) tokens.push_back(own.tokens);
+    }
+    return text_embed_forwards(tokens, text_embed_batch_tokens(card)).size();
+}
+
+std::shared_ptr<Stage> make_text_embed_composite(std::vector<std::shared_ptr<Stage>> members,
+                                                 std::vector<std::uint64_t> claim_epochs) {
+    std::vector<std::shared_ptr<TextEmbedStage>> texts;
+    texts.reserve(members.size());
+    for (auto& member : members) {
+        auto cast = std::dynamic_pointer_cast<TextEmbedStage>(member);
+        if (!cast) throw std::invalid_argument("non-text stage in a text embed cohort");
+        texts.push_back(std::move(cast));
+    }
+    return std::make_shared<TextEmbedComposite>(std::move(texts), std::move(claim_epochs));
 }
 
 UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,

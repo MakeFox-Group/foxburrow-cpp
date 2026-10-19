@@ -1519,8 +1519,9 @@ std::size_t WorkQueue::main_lane_in_flight() const {
     std::size_t n = 0;
     for (const auto& [id, job] : jobs_) {
         if (!job) continue;
-        // Tag runs on the separate tagger thread — off the shared main GPU lane — so it doesn't count.
-        if (job->sched_class() == SchedulingClass::Tag) continue;
+        // Tag runs on the separate tagger thread — off the shared main GPU lane — so it doesn't count;
+        // nor does a text embed (Job::counts_toward_main_lane).
+        if (!job->counts_toward_main_lane()) continue;
         const JobState st = job->state();
         if (st != JobState::Done && st != JobState::Failed && st != JobState::Cancelled)
             ++n;   // Queued / Assigned / Running on the main GPU pool
@@ -1570,8 +1571,9 @@ WorkQueue::live_lane_counts() const {
         if (st == JobState::Done || st == JobState::Failed
             || st == JobState::Cancelled) continue;
         // Tag runs on the tagger thread, off the shared GPU pool, and keeps its
-        // own inline admit/release -- same exclusion main_lane_in_flight makes.
-        if (job->sched_class() == SchedulingClass::Tag) continue;
+        // own inline admit/release -- same exclusion main_lane_in_flight makes
+        // (and for a text embed: Job::counts_toward_main_lane).
+        if (!job->counts_toward_main_lane()) continue;
 
         // Queued = admitted but not yet placed. That IS the overcommit holding
         // area, so it is reported as backlog rather than as an occupied slot.

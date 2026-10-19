@@ -1754,7 +1754,7 @@ The EMBED's stage rows are refused until `queue_stages.stage` has
 ## Block 12, part 2: the matrix again, and two engine fixes it found (2026-10-18)
 
 `tools/llm/post_matrix.sh` (17:48-19:26), then a follow-up on the rebuilt
-daemon (post2, from 19:40). The endpoint smoke test: 46 of 47, then 47 of
+daemon (post2, from 19:30). The endpoint smoke test: 46 of 47, then 47 of
 47 once e8d6a4e5 (the SAX fix) was in the daemon. The queue check and the
 KV tier check all ok (a 15,685-token conversation pushed off the card came
 back 15,680 cached from RAM, first token 0.20 s against 2.56 s cold).
@@ -1769,14 +1769,18 @@ back 15,680 cached from RAM, first token 0.20 s against 2.56 s cold).
 | 4x | 9 (4-6 for 53%) | 80 (127) | 0.47 / 5.00 / 12.54 s | 4.2 / 18.7 s | 0 |
 | 8x | 14 (8-11 for 47%) | 51 (133) | 0.48 / 9.30 / 16.35 s | 3.4 / 20.0 s | 1 (context) |
 
-The cold maxima are the 60K prompts read whole (4,100-6,600 tok/s). The
-one refusal at 8x is a prompt the driver built 2,185 tokens over its
-target: past 64K with the reply's 2,500.
+The cold maxima are the 60K prompts read whole, at about 4,100 tok/s at 1x
+falling to 3,000 at 8x (the daemon's first-token times: 59,875 tokens in
+14.66 s; 60,421 in 19.75 s), beside the decodes; the cold reads overall
+ran at p50 4,100-5,150 tok/s, at most 6,600. The one refusal at 8x is a
+prompt the driver aimed at 60,795 tokens and built past 64K with the
+reply's 2,500 (503 context; its built length is not recorded; the driver
+overshoots its target by up to 2,185 tokens, an answered request's).
 
 **32K cap, thinking off** (the side by side's foxburrow half): 1x, all 68
 answered, at most 3 at once, replies p50 177 tok/s (p90 202), cached first
-token p50 0.32 s (p99 1.41), cold p50 2.0 s (max 5.7 s, about 5,700
-tok/s); 4x, at most 9, replies p50 91 (129), cached p50 0.35 s (p99 5.27),
+token p50 0.32 s (p99 1.41), cold p50 2.0 s (max 5.7 s; read rate p50
+5,700 tok/s); 4x, at most 9, replies p50 91 (129), cached p50 0.35 s (p99 5.27),
 cold p50 2.8 s (max 6.8). The vLLM half did not run in post_matrix: its
 serve script names an AutoRound model no longer on the VM (vLLM exited at
 once and the window waited out its 15 minutes); f8555cc1 serves our own
@@ -1806,9 +1810,10 @@ host_tier_resend() (through RAM after the card's pool turned over: cached
 cold read** (7aaad08c; audit fixes 0a6d1c3e with its message in 5780c5fe,
 06a377d2, dfaf2247, aff1afd1, b87def8b). Prompt chunks were filled in
 admission order, so at 8x six conversations back with 0.7-2.6K tokens left
-to read, sent at 142-151 s, got their first token together at 158.3 s,
-when a 60K read admitted at 138.3 s ended (one waited 16.35 s for 1,247
-tokens): the cached p90/p99 at 4x and 8x above. First fix (7aaad08c, the
+to read, sent at 142-151 s, got their first tokens at 158.7-160.0 s, just
+after a 60K read admitted at 138.3 s made its own at 158.3 s (one waited
+16.35 s for 1,247 tokens; a seventh, sent at 156.3 s with 1,443, waited to
+160.2 s): the cached p90/p99 at 4x and 8x above. First fix (7aaad08c, the
 reads the budget ends first), measured with the same seeds: 4x cached
 p90 5.00 → 1.00 s, p99 12.54 → 3.13 s; 8x p90 9.30 → 3.62 s, but p99 16.35
 → 18.66 s, a 2,176-token tail (past one chunk's 2,048) still behind the 60K
@@ -1820,7 +1825,9 @@ least every other chunk it can be funded in, and no tail waits in
 admission order. Measured: (below, once post2 is through).
 
 **The parallel sweep** (engine bench, the fixed KV, no speculation, 300
-tokens each; the bench's pool is 8,790 pages, the daemon's 10,102):
+tokens each; the bench's pool is 8,790 pages, the daemon's 10,102; post2's
+run: in post1's, besides the 0-token runs of bug 1, the 6 and 7 x 60,000
+never started, the bench being rebuilt under the sweep):
 
 | conversations | 32,000 tokens each: per conversation (all), step | 60,000 tokens each |
 |---|---|---|

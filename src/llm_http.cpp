@@ -554,12 +554,14 @@ bool thinking_requested(const Json& body) {
 // The thought channel's token budget (LLM_DESIGN §5.6: the bot's effort is
 // honoured). Gemma has no effort levels of its own, so OpenRouter's mapping
 // is used, the shape the bot sends: an integer reasoning.max_tokens as given
-// (at least 1), or the effort's share of max_tokens (low and minimal 20%,
-// high 80%; medium, enabled without an effort and any other effort 50%), held
-// between 1,024 and 32,000 tokens; max_tokens is the context the prompt leaves
-// when the request gives none. When the budget is spent the engine closes the
-// channel and the answer follows. -1 (no budget) for the vLLM-style
-// chat_template_kwargs switch.
+// (at least 1; one past INT64_MAX reads as negative, so 1), or the effort's
+// share of max_tokens (low and minimal 20%, high 80%; medium, enabled without
+// an effort and any other effort 50%), held between 1,024 and 32,000 tokens;
+// max_tokens is the request's max_completion_tokens, else its max_tokens, an
+// integer either (one that is not counts as none), else the context the
+// prompt leaves. When the budget is spent the engine closes the channel and
+// the answer follows. -1 (no budget) for the vLLM-style chat_template_kwargs
+// switch.
 std::int64_t thinking_budget(const Json& body, std::int64_t max_tokens) {
     if (!body.contains("reasoning") || !body["reasoning"].is_object()) return -1;
     const auto& r = body["reasoning"];

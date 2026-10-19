@@ -764,19 +764,22 @@ each read and write (`SocketDeadline`).
   - Gemma has no effort levels, so the request's thinking gets a budget as
     OpenRouter gives one (`llm_http.cpp` `thinking_budget`):
     an integer `reasoning.max_tokens` as given (at least 1, not clamped; one
-    that is not an integer is passed over); else the
-    effort's share of max_tokens (low and minimal 20%, high 80%, medium,
-    `enabled` without an effort or any other effort 50%), held between 1,024
-    and 32,000. A request without max_tokens takes its share of the context
-    the prompt leaves. The vLLM-style `chat_template_kwargs` switch has no
-    budget. When the budget is spent the channel is closed and the answer
-    follows. The budget can pass max_tokens itself, the floor (an effort's
-    share of 800 is 1,024) or a `reasoning.max_tokens` given larger, leaving
-    no room for an answer. The bot's two thinking requests do not: the
-    chat's (2,500 under the model row's cap, effort low: 1,024) and moderation's (effort
-    medium, no max_tokens of its own: half the model row's
-    `max_output_tokens`, 4,096 on the test DB's local rows, or, with none
-    set, half the context the prompt leaves); prompt-assist does not think.
+    that is not an integer is passed over, one past INT64_MAX reads as 1);
+    else the effort's share of max_tokens (low and minimal 20%, high 80%,
+    medium, `enabled` without an effort or any other effort 50%), held
+    between 1,024 and 32,000. Max_tokens is the request's
+    `max_completion_tokens`, else its `max_tokens`, an integer either (one
+    that is not counts as none), else the context the prompt leaves. The
+    vLLM-style `chat_template_kwargs` switch has no budget. When the budget
+    is spent the channel is closed and the answer follows. The budget can
+    pass max_tokens itself, the floor (an effort's share of 800 is 1,024) or
+    a `reasoning.max_tokens` given larger, leaving no room for an answer.
+    The bot's two thinking requests do not, while their model rows' caps
+    are 1,024 or more: the chat's (2,500, or the row's cap if smaller;
+    effort low: 1,024) and moderation's (effort medium, no max_tokens of its
+    own: half the model row's `max_output_tokens`, 4,096 on the test DB's
+    local rows, or, with none set, half the context the prompt leaves);
+    prompt-assist does not think.
   - The bot's "low" is thus 1,024 tokens, and on prod's requests Gemma spent
     all of it on every request of the 1x replay (LLM_PROGRESS Block 14): a
     lower floor for this model is the owner's call.

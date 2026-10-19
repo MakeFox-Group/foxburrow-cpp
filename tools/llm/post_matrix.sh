@@ -61,6 +61,15 @@ wait_ready() {   # <url> <key> <tries, 2 s apart>: a 200 (foxburrow's LLM routes
     done
     return 1
 }
+vllm_ready() {   # <tries, 2 s apart>: vLLM's models route answers 200; false at once when its session is gone
+    for _ in $(seq 1 "$1"); do
+        pgrep -g "$vllm_pid" > /dev/null || return 1
+        [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat "$vkey_file")" \
+            http://127.0.0.1:8000/v1/models)" = 200 ] && return 0
+        sleep 2
+    done
+    return 1
+}
 key=$(python3 -c "import configparser, sys; c = configparser.ConfigParser(strict=False, interpolation=None); c.read(sys.argv[1]); print(c['llm']['api_key'])" "$ini")
 drive() {   # <name> <extra driver args...>
     local name=$1
@@ -109,16 +118,18 @@ echo "gate record foxburrow rc=$gate_foxburrow"
 gate_vllm=1   # (only a recording made in this run is compared)
 
 echo "== vLLM"
+# (our w4g32 weights, as foxburrow serves them, and a bf16 KV cache: the
+# side by side of one model; serve-gemma26b-qat.sh's AutoRound model is gone)
 vkey_file=$HOME/vllm/conf/api_key
 if pgrep -f "vllm serve" > /dev/null || [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/v1/models)" != 000 ]; then
     echo "a vLLM is already running or port 8000 answers: not starting another" >&2
     exit 1
 fi
 sudo -n systemctl stop foxburrow || { echo "could not stop foxburrow"; exit 1; }
-nohup setsid "$HOME/vllm/serve-gemma26b-qat.sh" > /dev/null 2>&1 < /dev/null &
+nohup setsid "$HOME/vllm/serve-gemma26b-w4.sh" > /dev/null 2>&1 < /dev/null &
 vllm_pid=$!
-if ! wait_ready "http://127.0.0.1:8000/v1/models" "$(cat "$vkey_file")" 450; then
-    echo "vLLM did not come up (see ~/logs/vllm-gemma26b-qat.log)"
+if ! vllm_ready 450; then
+    echo "vLLM did not come up (see ~/logs/vllm-gemma26b-w4.log)"
 else
     for speed in 1 4; do
         drive "vllm-x$speed-cap32768" --base http://127.0.0.1:8000 --api openai --key-file "$vkey_file" \

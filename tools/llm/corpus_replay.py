@@ -53,16 +53,17 @@ def estimate(strata, body):
 
 
 rng = random.Random(args.seed)
-arrivals, t = [], 0.0
 expected = args.per_minute * args.minutes
+# (no corpus has a million users: a rate past what any could feed is refused before its arrivals are drawn)
+if expected > 1_000_000:
+    sys.exit(f"{expected:.0f} requests expected: more than any corpus's users could feed")
+
+arrivals, t = [], 0.0
 while True:
     t += rng.expovariate(args.per_minute / 60)
     if t > args.minutes * 60:
         break
     arrivals.append(t)
-    # (no corpus has a million users: a rate past what any could feed is stopped here, not run out of memory)
-    if len(arrivals) > 10 * expected + 1000 or len(arrivals) > 1_000_000:
-        sys.exit(f"{expected:.0f} requests expected: more than any corpus's users could feed")
 
 # The bodies: one a user, drawn at random among the user's that fit (reservoir), then as many users as
 # there are arrivals. A first pass keeps each line's offset alone; the second reads the lines drawn.
@@ -112,6 +113,7 @@ def send(i, rec):
     req = urllib.request.Request(args.base + "/api/v1/llm/chat/completions", data=json.dumps(body).encode(),
                                  headers=HEADERS)
     first, usage, finish, done, texted, calls = None, {}, None, False, False, 0
+    first_content = None   # (the reply's own text: what the bot shows, its thinking hidden)
     try:
         with urllib.request.urlopen(req, timeout=3600) as resp:
             for raw in resp:
@@ -129,6 +131,8 @@ def send(i, rec):
                     # (text alone: a call arrives whole once its arguments are, its first token not the client's)
                     if first is None and (d.get("content") or d.get("reasoning_content")):
                         first = time.time() - T0
+                    if first_content is None and d.get("content"):
+                        first_content = time.time() - T0
                     texted = texted or bool(d.get("content") or d.get("reasoning_content"))
                     calls += len(d.get("tool_calls") or [])
                     finish = ch.get("finish_reason") or finish
@@ -152,6 +156,8 @@ def send(i, rec):
     # (a reply that is only a call arrives whole at its end: its first token is not the client's to see)
     if first is not None:   # (set by text alone)
         r["ttft"] = first - r["sent"]
+        if first_content is not None:
+            r["ttfc"] = first_content - r["sent"]
         if r["status"] == 200 and (r["completion"] or 0) > 1 and r["end"] > first:
             r["rate"] = (r["completion"] - 1) / (r["end"] - first)
     with lock:
@@ -202,6 +208,7 @@ for r in results:
         key = f"{r['status']} {r.get('error')}"
         bad[key] = bad.get(key, 0) + 1
 ttft = sorted(r["ttft"] for r in ok if "ttft" in r)
+ttfc = sorted(r["ttfc"] for r in ok if "ttfc" in r)
 rate = sorted(r["rate"] for r in ok if "rate" in r)
 prompt = sorted(r["prompt"] for r in ok if r.get("prompt"))
 cached = sorted(r["cached"] or 0 for r in ok if r.get("prompt"))
@@ -213,6 +220,8 @@ print(f"answered {len(ok)} of {len(results)} ({only_calls} only a call, no first
       f"{no_text} with no text and no call); not: {bad or 'none'}")
 print(f"first token (client) p50 {q(ttft, .5):.2f} s, p90 {q(ttft, .9):.2f}, p99 {q(ttft, .99):.2f}, max {q(ttft, 1):.2f} "
       f"(with images p50 {q(img, .5):.2f}, max {q(img, 1):.2f})")
+print(f"first token of the reply's own text, after its thinking (what the bot shows; {len(ttfc)} replies): "
+      f"p50 {q(ttfc, .5):.2f} s, p90 {q(ttfc, .9):.2f}, p99 {q(ttfc, .99):.2f}, max {q(ttfc, 1):.2f}")
 print(f"reply rate p50 {q(rate, .5):.0f} tok/s, p10 {q(rate, .1):.0f}")
 print(f"prompts p50 {q(prompt, .5)}, p90 {q(prompt, .9)}, max {q(prompt, 1)}; cached p50 {q(cached, .5)}")
 if running:

@@ -156,6 +156,20 @@ double max_diff(const torch::Tensor& a, const torch::Tensor& b) {
 // A tensor's bits, for comparing pools of any element exactly.
 torch::Tensor bits(const torch::Tensor& t) { return t.view(t.element_size() == 1 ? torch::kUInt8 : torch::kInt16); }
 
+// The kernels' fp8 decode against torch's (both exact), every byte that is a
+// finite value (the pool never holds another: the writes saturate).
+void decode_check(torch::ScalarType dtype, const torch::Device& device) {
+    const auto bytes = torch::arange(256, torch::TensorOptions().dtype(torch::kInt32)).to(torch::kUInt8).to(device);
+    const auto fp8 = bytes.view(dtype);
+    const auto want = fp8.to(torch::kBFloat16);
+    const auto finite = torch::isfinite(want);
+    const auto got = kv_widen(fp8);
+    const bool same = torch::equal(bits(got).masked_select(finite), bits(want).masked_select(finite));
+    if (!same) ++failures;
+    std::printf("decode of the %lld finite values: %s\n", static_cast<long long>(finite.sum().item<std::int64_t>()),
+                same ? "identical to torch's" : "DIFFERS from torch's");
+}
+
 // An fp8 pool's output against the bf16 pool's: the rounding's cost.
 void rounding(const std::string& what, const torch::Tensor& fp8, const torch::Tensor& bf16) {
     const auto diff = (fp8.to(torch::kFloat32) - bf16.to(torch::kFloat32)).abs();
@@ -410,6 +424,7 @@ int main(int argc, char** argv) {
         std::printf("\n== pool of %s ==\n", c10::toString(dtype));
         f.pool = dtype == torch::kBFloat16 ? f.bf16 : f.bf16.to(dtype);
         f.wide = f.pool.to(torch::kBFloat16);
+        if (dtype != torch::kBFloat16) decode_check(dtype, device);
         checks(f, rng, device);
         times(f);
     }

@@ -54,24 +54,45 @@ template <__nv_fp8_interpretation_t I>
 struct KvFp8 {
     using T = __nv_fp8_storage_t;
     static constexpr bool kWide = false;
+    // Exponent and mantissa bits, and the exponent bias's difference from bf16's.
+    static constexpr unsigned kMant = I == __NV_E4M3 ? 3 : 2;
+    static constexpr unsigned kRebias = I == __NV_E4M3 ? 127 - 7 : 127 - 15;
     __device__ static T enc(__nv_bfloat16 x) { return __nv_cvt_float_to_fp8(__bfloat162float(x), __NV_SATFINITE, I); }
-    __device__ static __nv_bfloat16 dec(T v) { return __float2bfloat16(__half2float(__half(__nv_cvt_fp8_to_halfraw(v, I)))); }
+    // The bf16 of the same value, in integer operations (the card has no fp8
+    // conversion; cuda_fp8.h's went by way of fp16 and fp32): a normal value's
+    // exponent rebiased and mantissa moved up; a subnormal one, m units of
+    // the least step, is m times that step, exactly representable in fp32 and
+    // in bf16. (No infinity or NaN is ever written: enc saturates.)
+    __device__ static __nv_bfloat16 dec(T v) {
+        const unsigned b = v, sign = (b & 0x80u) << 8, em = b & 0x7Fu;
+        constexpr float kStep = I == __NV_E4M3 ? 0x1p-9f : 0x1p-16f;   // 2^(1 - bias - mantissa bits)
+        const unsigned bits = em >> kMant ? sign | ((em << (7 - kMant)) + (kRebias << 7))
+                                          : sign | (__float_as_uint(static_cast<float>(em) * kStep) >> 16);
+        return __ushort_as_bfloat16(static_cast<unsigned short>(bits));
+    }
 };
 using KvE4m3 = KvFp8<__NV_E4M3>;
 using KvE5m2 = KvFp8<__NV_E5M2>;
 
-// Eight consecutive elements at `src` (8-element aligned, as every tile
-// chunk is) widened to eight bf16, the 16 bytes a bf16 chunk is.
+// A chunk's eight elements (8 bytes, loaded as one) widened to eight bf16,
+// the 16 bytes a bf16 chunk is.
 template <class C>
-__device__ __forceinline__ uint4 widen8(const typename C::T* src) {
+__device__ __forceinline__ uint4 widen8(uint2 raw) {
     static_assert(sizeof(typename C::T) == 1, "the bf16 pool copies its chunks as they are");
-    const uint2 raw = *reinterpret_cast<const uint2*>(src);
     const auto* b = reinterpret_cast<const typename C::T*>(&raw);
     uint4 out;
     auto* o = reinterpret_cast<__nv_bfloat16*>(&out);
 #pragma unroll
     for (int k = 0; k < 8; ++k) o[k] = C::dec(b[k]);
     return out;
+}
+
+// The pool's elements widened as the kernels read them, for the checks.
+template <class C>
+__global__ void widen_kernel(const typename C::T* in, __nv_bfloat16* out, long long n) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<long long>(gridDim.x) * blockDim.x)
+        out[i] = C::dec(in[i]);
 }
 
 template <class C>
@@ -462,49 +483,113 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     [[maybe_unused]] const int koff =
         kGlobal && a.keys && hi_t < a.key_counts[a.rows[t0]] ? a.key_offsets[a.rows[t0]] : -1;
     // KV tile kt's keys and values into stage s, by cp.async (the caller
-    // commits them); an fp8 pool's chunks through registers, widened to
-    // bf16 on their way (cp.async copies bytes as they are), done by the
-    // caller's barrier.
-    const auto chunk = [&](__nv_bfloat16* dst, long long src, bool present) {
-        if constexpr (C::kWide) {
-            if (present) cp_async16(dst, region + src);
-            else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
-        } else {
-            *reinterpret_cast<uint4*>(dst) = present ? widen8<C>(region + src) : make_uint4(0, 0, 0, 0);
+    // commits them). An fp8 pool's chunks go through registers instead,
+    // widened to bf16 on their way (cp.async copies bytes as they are):
+    // fetched into registers (fetch), the next tile's while this one
+    // computes, and widened into its stage once this one is done with (put).
+    // (Loaded and widened in one go, a tile at a time, half the bf16 tile's
+    // bytes were in flight in the same time, and the fp8 kernels were the
+    // slower: 1.13x the global decode's time at 4 x 64K, 1.08x the prompt
+    // read's at 28K; a chunk at a time, one load in flight a thread, 1.2-1.6x.)
+    // Keys outside the tile's range are zero, never read: a page there may
+    // already belong to another sequence. A key without a page is masked as
+    // well as zeroed (never expected: the KV manager holds every page of a
+    // step's range).
+    constexpr int kPer = N * (D / 8) / F::THREADS;   // chunks a thread, of K and of V (n)
+    static_assert(kPer * F::THREADS == N * (D / 8), "a tile's chunks divide over the threads");
+    constexpr long long kValue = static_cast<long long>(F::KV) * F::PAGE * D;   // a sliding slot's V, past its K
+    // fp8: two chunks a load, 16 bytes as a bf16 chunk's cp.async is.
+    constexpr int kLoadPairs = kPer / 2;
+    static_assert(kLoadPairs * 2 == kPer && (D / 8) % 2 == 0, "a thread's chunks go in pairs");
+    constexpr int kParts = kGlobal ? 1 : 2;   // n; or K and V
+    // fp8: the next tile fetched while this one computes, but in the global
+    // prompt kernel, which forms keys between: its registers held across
+    // that took it from 66.5 to 73.3 ms a 2048-token chunk at 28K (the
+    // decode kernels at 4 x 64K, 0.94 → 0.86 ms; a 5070); it fetches and
+    // widens a tile in one go, where the bf16 kernel loads one.
+    constexpr bool kPrefetch = !C::kWide && !(kGlobal && MT > 1);
+    [[maybe_unused]] uint4 raw[kLoadPairs][kParts];   // fp8: a fetched tile's bytes, this thread's
+    [[maybe_unused]] bool raw_present[kLoadPairs];
+    // Chunk c's key, its 8 elements from ch * 8, and its source in the region
+    // (-1 page: none).
+    const auto where = [&](int key0, int c, int& j, int& ch, int& page) {
+        j = c / (D / 8);
+        ch = c % (D / 8);
+        const int key = key0 + j;
+        page = key >= lo_t && key <= hi_t ? table[key / F::PAGE] : -1;
+        return static_cast<long long>(page) * kSlots * kRegion + (static_cast<long long>(kvh) * F::PAGE + key % F::PAGE) * D
+             + ch * 8;
+    };
+    // fp8: tile kt's bytes into raw, its loads left in flight.
+    [[maybe_unused]] const auto fetch = [&](int kt) {
+#pragma unroll
+        for (int i = 0; i < kLoadPairs; ++i) {
+            int j, ch, page;
+            // (pair c is chunks 2c and 2c + 1 of a key: both its, consecutive)
+            const long long src = where(kt * N, 2 * (tid + i * F::THREADS), j, ch, page);
+            raw_present[i] = page >= 0;
+#pragma unroll
+            for (int p = 0; p < kParts; ++p)   // (a zero byte is a zero in either fp8)
+                raw[i][p] = raw_present[i] ? *reinterpret_cast<const uint4*>(region + src + p * kValue)
+                                           : make_uint4(0u, 0u, 0u, 0u);
         }
     };
-    const auto load = [&](int kt, int s) {
+    // The tile's keys' presence, then (fp8) its fetched bytes widened into
+    // stage s, or (bf16) its chunks by cp.async; a global layer's keys
+    // formed ahead by cp.async, as they are.
+    const auto load = [&](int kt, int s, bool fetched) {
         auto* sk = reinterpret_cast<__nv_bfloat16*>(stage(s));
         auto* sv = reinterpret_cast<__nv_bfloat16*>(stage(s) + F::KV_BYTES);
         const int key0 = kt * N;
-        // Keys outside the tile's range are zero, never read: a page there
-        // may already belong to another sequence. A key without a page is
-        // masked as well as zeroed (never expected: the KV manager holds every
-        // page of a step's range).
         for (int j = tid; j < N; j += F::THREADS) {
             const int key = key0 + j;
             key_present[s * N + j] = key >= lo_t && key <= hi_t && table[key / F::PAGE] >= 0;
         }
-        for (int c = tid; c < N * (D / 8); c += F::THREADS) {
-            const int j = c / (D / 8), ch = c % (D / 8);
-            const int key = key0 + j;
-            const int page = key >= lo_t && key <= hi_t ? table[key / F::PAGE] : -1;
-            const long long src = static_cast<long long>(page) * kSlots * kRegion
-                                + (static_cast<long long>(kvh) * F::PAGE + key % F::PAGE) * D + ch * 8;
-            if constexpr (kGlobal) {
-                chunk(sv + swz<D>(j, ch * 8), src, page >= 0);
-                if (koff >= 0) {
-                    auto* kd = sk + swz<D>(j, ch * 8);
-                    if (page >= 0) cp_async16(kd, a.keys + (static_cast<long long>(koff + key) * F::KV + kvh) * D + ch * 8);
-                    else *reinterpret_cast<uint4*>(kd) = make_uint4(0, 0, 0, 0);
+        const auto formed_key = [&](int j, int ch, bool present) {
+            auto* kd = sk + swz<D>(j, ch * 8);
+            if (present) cp_async16(kd, a.keys + (static_cast<long long>(koff + key0 + j) * F::KV + kvh) * D + ch * 8);
+            else *reinterpret_cast<uint4*>(kd) = make_uint4(0, 0, 0, 0);
+        };
+        (void)fetched;
+        if constexpr (C::kWide) {
+            const auto copy = [&](__nv_bfloat16* dst, long long src, bool present) {
+                if (present) cp_async16(dst, region + src);
+                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            };
+            for (int c = tid; c < N * (D / 8); c += F::THREADS) {
+                int j, ch, page;
+                const long long src = where(key0, c, j, ch, page);
+                if constexpr (kGlobal) {
+                    copy(sv + swz<D>(j, ch * 8), src, page >= 0);
+                    if (koff >= 0) formed_key(j, ch, page >= 0);
+                } else {
+                    copy(sk + swz<D>(j, ch * 8), src, page >= 0);
+                    copy(sv + swz<D>(j, ch * 8), src + kValue, page >= 0);
                 }
-            } else {
-                chunk(sk + swz<D>(j, ch * 8), src, page >= 0);
-                chunk(sv + swz<D>(j, ch * 8), src + static_cast<long long>(F::KV) * F::PAGE * D, page >= 0);
+            }
+        } else {
+            if (!fetched) fetch(kt);
+#pragma unroll
+            for (int i = 0; i < kLoadPairs; ++i) {
+                const int c = 2 * (tid + i * F::THREADS), j = c / (D / 8), ch = c % (D / 8);
+                const auto put = [&](__nv_bfloat16* dst, const uint4& r) {
+                    *reinterpret_cast<uint4*>(dst + swz<D>(j, ch * 8)) = widen8<C>(make_uint2(r.x, r.y));
+                    *reinterpret_cast<uint4*>(dst + swz<D>(j, ch * 8 + 8)) = widen8<C>(make_uint2(r.z, r.w));
+                };
+                if constexpr (kGlobal) {
+                    put(sv, raw[i][0]);
+                    if (koff >= 0) {
+                        formed_key(j, ch, raw_present[i]);
+                        formed_key(j, ch + 1, raw_present[i]);
+                    }
+                } else {
+                    put(sk, raw[i][0]);
+                    put(sv, raw[i][1]);
+                }
             }
         }
     };
-    if (kb < ke) load(kb, 0);
+    if (kb < ke) load(kb, 0, false);
     cp_async_commit();
     for (int kt = kb; kt < ke; ++kt) {
         const int key0 = kt * N;
@@ -516,8 +601,14 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
         const int* present = key_present + s * N;
         // The next tile in flight beside this one (its stage's last tile was
         // done with at the end of the iteration before); then this one's.
-        if constexpr (F::STAGES > 1) {
-            if (kt + 1 < ke) load(kt + 1, (s + 1) % F::STAGES);
+        // (fp8 prefetching: the next tile's bytes into registers, widened
+        // into its stage at the end, below; this one's were, at the end of
+        // the iteration before.)
+        if constexpr (kPrefetch) {
+            if (kt + 1 < ke) fetch(kt + 1);
+            cp_async_wait<0>();
+        } else if constexpr (F::STAGES > 1) {
+            if (kt + 1 < ke) load(kt + 1, (s + 1) % F::STAGES, false);
             cp_async_commit();
             cp_async_wait<1>();
         } else {
@@ -634,9 +725,14 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
             }
         }
         __syncthreads();
-        // One stage: the next tile once this one is done with.
-        if constexpr (F::STAGES == 1) {
-            if (kt + 1 < ke) load(kt + 1, 0);
+        // One stage: the next tile once this one is done with. (fp8
+        // prefetching: its fetched bytes, into the stage the next iteration
+        // reads.)
+        if constexpr (kPrefetch) {
+            if (kt + 1 < ke) load(kt + 1, (s + 1) % F::STAGES, true);
+            cp_async_commit();
+        } else if constexpr (F::STAGES == 1) {
+            if (kt + 1 < ke) load(kt + 1, 0, false);
             cp_async_commit();
         }
     }
@@ -1282,6 +1378,24 @@ torch::Tensor attention_global_reference(const torch::Tensor& q, const torch::Te
             bf_mut(out), bf(q), kv<C>(pool), 0, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
             step.visible_end.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
             static_cast<int>(step.page_tables.size(2)), 0, bf(k_norm), inv_freq.data_ptr<float>());
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor kv_widen(const torch::Tensor& elements) {
+    const auto dtype = elements.scalar_type();
+    if ((dtype != torch::kBFloat16 && dtype != torch::kFloat8_e4m3fn && dtype != torch::kFloat8_e5m2) || !elements.is_cuda()
+        || !elements.is_contiguous())
+        throw std::invalid_argument("gemma4 kv_widen: elements must be contiguous bf16, fp8 e4m3fn or fp8 e5m2 on the card");
+    auto out = torch::empty(elements.sizes(), elements.options().dtype(torch::kBFloat16));
+    const long long n = elements.numel();
+    if (n == 0) return out;
+    const c10::cuda::CUDAGuard guard(elements.device());
+    with_codec(elements, [&](auto codec) {
+        using C = decltype(codec);
+        widen_kernel<C><<<static_cast<unsigned>(std::min<long long>((n + 255) / 256, 4096)), 256, 0,
+                          at::cuda::getCurrentCUDAStream()>>>(kv<C>(elements), bf_mut(out), n);
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;

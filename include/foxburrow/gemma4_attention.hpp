@@ -129,4 +129,8 @@ torch::Tensor attention_global_reference(const torch::Tensor& q, const torch::Te
                                          const torch::Tensor& k_norm, const torch::Tensor& inv_freq,
                                          const AttentionStep& step);
 
+// Pool elements (any shape, contiguous, on the card) as bf16, widened as the
+// kernels read them: the checks' test of the fp8 decode.
+torch::Tensor kv_widen(const torch::Tensor& elements);
+
 }  // namespace foxburrow::gemma4

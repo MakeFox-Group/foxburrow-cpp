@@ -2172,25 +2172,28 @@ the VM's firewall keeps its port from glucose):
 rebuilt at the proposed 44,000, `corpus-img-44000.jsonl`; one body each of
 distinct users, so each prompt read cold but for the shared system blocks,
 93% with images, each encoded anew; thinking as the bot asks it, effort low:
-a 1,024-token budget, which every reply spent, 1,025 reasoning tokens with
-the channel's close):
+a 1,024-token budget, which every reply of the 1x run spent, 1,025 reasoning
+tokens with the channel's close):
 
-| prod's busiest 15 minutes at | answered | first token (its thinking's) p50 / p90 / max | reply rate p50 | at once, at most (2+ / 4+ of the time) |
-|---|---|---|---|---|
-| 1x (74 requests) | 74 of 74 | 6.6 / 19.5 / 39.7 s | 93 tok/s | 11 (47% / 17%) |
-| 2x (121) | 115; 6 refused for KV room | 12.2 / 40.9 / 88.3 s | 32 tok/s | 13 (82% / 70%) |
+| prod's busiest 15 minutes at | answered | first token, its thinking's: p50 / p90 / max | first token of the reply's own text (what its user waits for) | reply rate p50 | at once, at most (2+ / 4+ of the time) |
+|---|---|---|---|---|---|
+| 1x (74 requests) | 74 of 74 | 6.6 / 19.5 / 39.7 s | not measured (rerun below) | 93 tok/s | 11 (47% / 17%) |
+| 1x again, the same 74 bodies | 74 of 74 | 6.9 / 24.0 / 53.9 s | 19.8 / 47.5 / 78.9 s (the 46 with text) | 92 tok/s | 11 (48% / 16%) |
+| 2x (121) | 115 of 121; 6 refused, "503 blocks" (KV room) | 12.2 / 40.9 / 88.3 s | not measured | 32 tok/s | 13 (82% / 70%) |
 
-At 1x, by the daemon's own log: the images encoded in 2.25 s p50, the first
-token 4.6 s p50 (cold reads past 30K, 15 s), replies 1,192 tokens p50 of
+At 1x, by the daemon's own log (its first token counts from the request's
+hand-off to the engine, after the images are encoded, so it is the client's
+less about the encoding): the images encoded in 2.25 s p50, the first token
+4.6 s p50 (for cold reads past 30K, 15 s p50), replies 1,192 tokens p50 of
 which 1,025 thinking, a whole reply 20 s p50 (65 s p90). Far worse than Block
 12's driver at 1x (cached first token 0.36 s, 4 at once at most) on three
 counts this replay makes its worst: every prompt cold (prod's next turn
 finds its prefix warm), every image encoded anew (the bot keeps its
-encodings, §6B.3), and the thinking, which is prod's own: every reply
-spends its whole 1,024-token budget before the text its user sees, and
-holds the card that much longer (the replay reports the reply's own text's
-first token apart from c381c051 on). The budget is the owner's (Waiting on
-the owner).
+encodings in RAM, §6B.3), and the thinking, which is prod's own: every reply
+spends its whole 1,024-token budget before the text its user sees (about 13
+s of the 19.8 s p50 above), and holds the card that much longer; the three
+together keep up to 11 to 13 on the card at once. The budget is the owner's
+(Waiting on the owner).
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
@@ -2303,11 +2306,12 @@ the driver, not real requests).
   a later date ... come back to it only after ALL other work is
   complete."** Not built.
 - **The local model's thinking budget** (Block 14). The bot asks for
-  effort low; the daemon maps it as OpenRouter does (20% of max_tokens, at
-  least 1,024: 1,024 for the bot's 2,500), and Gemma spends all of it on
-  every real request: 1,025 tokens before the reply's text, the most of a
-  request's time on the card, and at prod's busiest rate replayed cold, up
-  to 13 conversations at once. A lower floor for this model (512 or 256: a
+  effort low; the daemon maps it as OpenRouter does (20% of max_tokens, held
+  between 1,024 and 32,000: 1,024 for the bot's 2,500), and Gemma spent all
+  of it on every request of the 1x replay (74 of 74): 1,025 tokens before
+  the reply's text, the most of a request's time on the card, and, with the
+  replay's cold prompts and images encoded anew, up to 13 conversations at
+  once at twice prod's busiest rate. A lower floor for this model (512 or 256: a
   quality change, to be gated against the 1,024 replies) or thinking off
   for it would cut that; the owner's call.
 - **The local model's history budget: 44,000 proposed** (Block 14). The

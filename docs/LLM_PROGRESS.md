@@ -1804,9 +1804,10 @@ vLLM dies; post2 ran it:
 (vLLM's sampler reports no cached split; its 400, a request aimed at 27,808
 tokens, is not explained in its log: likely its 32,768 limit with the
 reply's 2,500.) foxburrow replies 1.66x faster alone and 1.64x at 4x, its
-first tokens at 4x are about a thirty-fourth of vLLM's at p50 (0.35 s
-cached against 12.0; foxburrow never queued, while vLLM holds 8 sequences
-and the rest wait), and it finished prod's 15 minutes at 4x in 255 s
+first tokens at 4x are about a thirtieth of vLLM's at p50 (foxburrow's
+over all its requests 0.39 s, 0.35 cached and 2.8 read, against vLLM's
+12.0 over all; foxburrow never queued, while vLLM holds 8 sequences and
+the rest wait), and it finished prod's 15 minutes at 4x in 255 s
 against 396.
 
 **Greedy agreement with vLLM** (`quality_gate.py`, the first 40 bodies of
@@ -1825,14 +1826,16 @@ memory): to the card, the 3090 Ti 11.5 and the 5070 12.5 alone, 11.4 and
 figures are launch-limited in Python (no bus figure). The daemon's RAM-tier
 restores ran well below what the bus carries, and unevenly: post3's 4x and
 8x, 26 restores, 4.5 GiB, 1.36 s in all, at 1.2-4.0 GB/s each at 4x and
-2.1-6.3 at 8x; the same seed again (x4b) did 4x's same restores at
+1.0-6.3 at 8x; the same seed again (x4b) did 4x's same restores at
 3.7-7.0. The LLM card's ring (2 buffers of 128 MiB) is not the limit:
 through post3's drives, the x4b run and two short tests (the daemon's
 `staging_ring` status after them, `post3/staging_after_x4b.jsonl`) it
-waited 64 ms in all for a buffer. The CPU's copy out of the pageable
-segments into the ring took 1,621 ms of the restores' time, with 400,331
-minor page faults (the segments' pages faulted back in as they are read;
-the slow run took nearly all of them). A restore runs on the engine thread
+waited 64 ms in all for a buffer, write-backs' waits included. Its
+host-to-card copies (the restores, and the smoke test's few images; the
+write-backs go the other way and count apart) spent 1,621 ms in the CPU's
+copy out of the pageable segments, of the restores' 1,739 ms logged, with
+400,331 minor page faults (the segments' pages faulted back in as they are
+read; not split by run). A restore runs on the engine thread
 before the chunk, so each (0.8-262 ms) holds the step after it; a 32K
 conversation's against 6 s read cold (Open items).
 
@@ -1991,7 +1994,7 @@ So at prod's peak of 4-5 at once, each conversation decodes at about
 
 - The RAM tier's restores run at 1.2-7.0 GB/s against the bus's 11.5,
   unevenly between runs of the same load, the time in the CPU's copy out
-  of the pageable segments (minor faults, most in the slow run), not the
+  of the pageable segments (minor faults), not the
   ring (Block 12 part 2), and on the engine thread (each holds the next
   step for its 0.8-262 ms). Remedies, none built: copy a restore's
   pages with the ring's copy workers (it copies one 640 KiB page at a time

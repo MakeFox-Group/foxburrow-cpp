@@ -59,6 +59,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--raw", required=True)
 ap.add_argument("--bot-src", required=True, help="the bot's src/makefoxsrv")
 ap.add_argument("--out", required=True)
+ap.add_argument("--bodies", help="also the bodies alone, a JSON line each in --out's order (quality_gate.py's and "
+                                 "tokenize_parity.py's --bodies), mode 0600")
 ap.add_argument("--budget", type=int, default=32768, help="the model's context_length: the history's budget (MaxInputTokens)")
 ap.add_argument("--model", default="gemma-4-26b-heretic", help="its llm_models.model_name")
 ap.add_argument("--max-tokens", type=int, default=2500, help="FoxLLMRequest.MaxOutputTokens")
@@ -441,13 +443,17 @@ def emit(out, mo, rec, uid, T, reply, persona, details, user, level):
     strata.update({"history_tokens": hist_tokens, "free": free})
     out.write(json.dumps({"moment": mo["created_at"], "gen_id": reply["gen_id"] if reply else None, "user_id": uid,
                           "strata": strata, "body": body}, ensure_ascii=False) + "\n")
-    key = ("images" if strata["images"] else "text") + ("+tools" if strata["tool_calls"] else "") + \
+    if bodies_out:
+        bodies_out.write(json.dumps(body, ensure_ascii=False) + "\n")
+    key =("images" if strata["images"] else "text") + ("+tools" if strata["tool_calls"] else "") + \
           ("+condense" if strata["would_condense"] else "")
     strata_counts[key] = strata_counts.get(key, 0) + 1
     return 1
 
 
 n_out = 0
+bodies_out = (os.fdopen(os.open(args.bodies, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
+              if args.bodies else None)
 fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as out:
     moments = [json.loads(line) for line in open(raw / "moments.jsonl", encoding="utf-8")]
@@ -480,4 +486,6 @@ with os.fdopen(fd, "w", encoding="utf-8") as out:
                          key=lambda r: r["id"]) or [None]
         for reply in replies:
             n_out += emit(out, mo, rec, uid, T, reply, persona, details, user, level)
+if bodies_out:
+    bodies_out.close()
 print(f"{n_out} requests of {len(moments)} moments; strata {dict(sorted(strata_counts.items()))}")

@@ -426,8 +426,6 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     struct Cached {
         std::map<std::string, StageResourcePlan> plans;
         std::deque<std::string> order;   // (oldest first)
-        auto find(const std::string& key) { return plans.find(key); }
-        auto end() { return plans.end(); }
     };
     static constexpr std::size_t kCachedPlans = 256;
     static std::mutex cache_mutex;
@@ -436,8 +434,8 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
         std::lock_guard lock(cache_mutex);
         const auto device = device_cache.find(card.cuda_index());
         if (device != device_cache.end()) {
-            const auto found = device->second.find(cache_key);
-            if (found != device->second.end()) {
+            const auto found = device->second.plans.find(cache_key);
+            if (found != device->second.plans.end()) {
                 auto result = found->second;
                 result.prepared_models = {prepared};
                 result.retained_components = {prepared->key()};

@@ -1777,6 +1777,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // A priority stage whose plans are still being built is waited for: no
     // other stage is placed this pass on a lane it may run on, so none takes
     // the lane it is about to need (the last replay wakes the next pass).
+    // Every such lane: which it lands on is placement's choice, made after.
     std::set<int> priority_held;
     for (const auto& item : pending) {
         auto stage = item.stage;
@@ -2172,6 +2173,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     rebuild_cohort_exclusions();
                     continue;
                 }
+                // (Only with no lane excluded is "won't fit" this stage's own:
+                // a lane held for a building priority stage may be the one it
+                // fits, so it waits for that pass rather than failing.)
                 if (!reason.transient && excluded.empty()) {
                     ready_pool_.withdraw(original_stage->id());
                     wq.on_stage_failed(original_stage->id(), reason.text);

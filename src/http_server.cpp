@@ -1270,16 +1270,23 @@ int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
 // bytes, `model` (a vision tower of this burrow; absent: the first) and
 // `max_soft_tokens` (70/140/280/560/1120; absent: 1120). On a bad request,
 // `code` and `message` say why and the result is null.
-// A claim's or submit's `priority` (true, "true", or a number not 0):
-// Job::priority. (A JSON number arrives as its text: 1 as "1", 1.0 as
-// "1.000000".)
+// A claim's or submit's `priority` (true, "true", or a finite number not 0,
+// nothing else): Job::priority. (A JSON number arrives as its text: 1 as "1",
+// 1.0 as "1.000000".)
 bool is_priority_request(const std::unordered_map<std::string, std::string>& q) {
     const auto found = q.find("priority");
-    if (found == q.end()) return false;
-    if (found->second == "true") return true;
+    if (found == q.end() || found->second.empty()) return false;
+    const auto& value = found->second;
+    if (value == "true") return true;
+    // (strtod alone would take "nan", "inf", hex and leading blanks)
+    if (!std::all_of(value.begin(), value.end(), [](char c) {
+            return std::isdigit(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '+' || c == 'e' ||
+                   c == 'E';
+        }))
+        return false;
     char* end = nullptr;
-    const double number = std::strtod(found->second.c_str(), &end);
-    return end != found->second.c_str() && *end == '\0' && number != 0.0;
+    const double number = std::strtod(value.c_str(), &end);
+    return end == value.c_str() + value.size() && std::isfinite(number) && number != 0.0;
 }
 
 // The most PRIORITY jobs a burrow holds at once (queued or running): past it a

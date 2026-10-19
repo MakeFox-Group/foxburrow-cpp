@@ -297,7 +297,7 @@ struct DefaultsConfig {
     // the same embedder, share forwards up to this. At least 3072 (one longest
     // text, kTextEmbedMaxTokens): the default, which already puts ~100 short
     // texts in one forward.
-    static constexpr int kTextEmbedBatchTokensMin = 3072;   // (== kTextEmbedMaxTokens)
+    static constexpr int kTextEmbedBatchTokensMin = 3072;
     int text_embed_batch_tokens = kTextEmbedBatchTokensMin;
     // Headroom reserved on each GPU for cuDNN convolution workspaces.
     // 256 MiB suits typical SDXL/Z-Image conv stacks at fp16; bump higher if

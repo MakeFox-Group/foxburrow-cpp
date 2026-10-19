@@ -134,6 +134,9 @@ struct StageResourcePlan {
     std::int64_t attention_query_tile = 0;
     int prefetch_depth = 0;
     std::int64_t linear_output_tile = 0;
+    // A text EMBED plan's batch budget (text_embed_batch_tokens when planned):
+    // the run splits its texts into exactly the planned forwards. 0 otherwise.
+    std::int64_t text_embed_batch_tokens = 0;
     std::uint64_t forward_count = 1;
     std::size_t initial_h2d_bytes = 0;
     std::size_t h2d_bytes_per_forward = 0;

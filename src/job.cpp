@@ -634,28 +634,15 @@ std::vector<std::int64_t> token_counts(const std::vector<TextEmbedText>& texts) 
     return tokens;
 }
 
-// The batch budget a stage was planned with, per card: its run splits its
-// texts exactly as its plan did (attention runs only the geometries its plan
-// declared), whatever a config reload changed between the two.
-class PlannedBudgets {
-public:
-    std::int64_t plan(const Gpu& card) const {
-        const auto budget = text_embed_batch_tokens(card);
-        std::lock_guard lock(mutex_);
-        planned_[card.cuda_index()] = budget;
-        return budget;
-    }
-    std::int64_t run(const Gpu& card) const {
-        {
-            std::lock_guard lock(mutex_);
-            if (const auto found = planned_.find(card.cuda_index()); found != planned_.end()) return found->second;
-        }
-        return text_embed_batch_tokens(card);
-    }
-private:
-    mutable std::mutex mutex_;
-    mutable std::map<int, std::int64_t> planned_;
-};
+// The batch budget of the plan the running stage was admitted under: its run
+// splits its texts exactly as that plan did (attention runs only the
+// geometries its plan declared), whatever a config reload changed meanwhile.
+std::int64_t committed_text_embed_batch_tokens() {
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan || plan->text_embed_batch_tokens <= 0)
+        throw std::logic_error("text embed runs without its committed plan's batch budget");
+    return plan->text_embed_batch_tokens;
+}
 
 // The exact plan for texts of these token counts on `card`: their forwards
 // (text_embed_forwards) run one after another, so each memory term is the
@@ -705,6 +692,7 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
         unite(into.sage_plans, plan.sage_plans);
         unite(into.workspace_prewarm, plan.workspace_prewarm);
     }
+    merged->text_embed_batch_tokens = budget;
     return std::move(*merged);
 }
 
@@ -837,18 +825,17 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
-        return {text_embed_plan(prepared_model(), card, token_counts(texts()), budgets_.plan(card))};
+        return {text_embed_plan(prepared_model(), card, token_counts(texts()), text_embed_batch_tokens(card))};
     }
     void run(Lane& lane, StageBus& bus) override {
         const auto prepared = prepared_model();
-        const auto vectors = text_embed_rows(lane, prepared, take_rows(bus), budgets_.run(lane.card()));
+        const auto vectors = text_embed_rows(lane, prepared, take_rows(bus), committed_text_embed_batch_tokens());
         set_job_result(text_embed_result(prepared, texts(), list_, vectors));
     }
 private:
     const bool list_;
     mutable std::mutex texts_mutex_;
     std::vector<TextEmbedText> texts_;
-    PlannedBudgets budgets_;
 };
 
 // Text EMBED stages of several jobs on one embedder as ONE stage: their texts
@@ -901,7 +888,7 @@ public:
         std::vector<std::int64_t> tokens;
         for (const auto& member : members_)
             for (const auto& text : member->texts()) tokens.push_back(text.tokens);
-        return {text_embed_plan(members_.front()->prepared_model(), card, tokens, budgets_.plan(card))};
+        return {text_embed_plan(members_.front()->prepared_model(), card, tokens, text_embed_batch_tokens(card))};
     }
     void run(Lane& lane, StageBus& bus) override {
         // Every member's texts run, as planned (the forwards' shapes are the
@@ -929,7 +916,7 @@ public:
         spdlog::info("[text-embed-cohort] physical_stage={} jobs={} texts={} cuda={}", id(), members_.size(),
                      rows.size(), lane.card().cuda_index());
         const auto prepared = members_.front()->prepared_model();
-        const auto vectors = text_embed_rows(lane, prepared, rows, budgets_.run(lane.card()));
+        const auto vectors = text_embed_rows(lane, prepared, rows, committed_text_embed_batch_tokens());
         for (std::size_t i = 0; i < members_.size(); ++i) {
             const auto [first, count] = spans[i];
             if (count == 0 || !live(*members_[i])) continue;
@@ -942,7 +929,6 @@ public:
 private:
     std::vector<std::shared_ptr<TextEmbedStage>> members_;
     std::vector<std::uint64_t> epochs_;
-    PlannedBudgets budgets_;
 };
 
 // A text EMBED's CPU preparation: the embedder's host master, and the texts'

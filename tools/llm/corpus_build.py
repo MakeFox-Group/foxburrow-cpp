@@ -457,10 +457,12 @@ def private(path):
     return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8")
 
 
-if args.bodies and os.path.realpath(args.bodies) == os.path.realpath(args.out):
+if args.bodies and (os.path.realpath(args.bodies) == os.path.realpath(args.out)
+                    or (os.path.exists(args.bodies) and os.path.exists(args.out) and os.path.samefile(args.bodies, args.out))):
     sys.exit("--bodies and --out name the same file")
 n_out = 0
-with private(args.out) as out, (private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodies_out:
+# (--bodies opened first: one that cannot be opened leaves --out as it was)
+with (private(args.bodies) if args.bodies else contextlib.nullcontext()) as bodies_out, private(args.out) as out:
     moments = [json.loads(line) for line in open(raw / "moments.jsonl", encoding="utf-8")]
     records = {}
     for mo in moments:

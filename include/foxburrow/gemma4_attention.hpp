@@ -3,8 +3,10 @@
 // Paged attention for the Gemma 4 engine (LLM_DESIGN §5.2, §7 items 1-2):
 // the KV pool layout, the cache write, and attention over a step's tokens.
 //
-// Pool. One tensor [pages, 5 slots, kRegion] (bf16 for now; fp8 is a later,
-// quality-gated option), a page holding one group's five layers (gemma4_kv.hpp):
+// Pool. One tensor [pages, 5 slots, kRegion] of bf16, fp8 e4m3fn or fp8 e5m2
+// ([llm] kv_dtype: an fp8 value is the step's bf16 rounded once as it is
+// written, read back exactly), a page holding one group's five layers
+// (gemma4_kv.hpp):
 //   sliding slot: K [8 heads][16 tokens][256], then V with the same shape;
 //   global slot:  n [2 heads][64 tokens][512], where n = t / rms(t) and the
 //                 key is formed on load as RoPE(n * k_norm) -- K and V of a

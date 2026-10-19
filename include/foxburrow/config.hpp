@@ -1297,6 +1297,9 @@ struct LlmConfig {
     std::filesystem::path dir;         // checkpoint directory
     std::string api_key;               // required; header only (Authorization: Bearer)
     std::int64_t step_tokens = 2048;   // most new tokens one engine step reads
+    // The KV cache's element (LLM_DESIGN §5.2): "bf16", "fp8_e4m3" or
+    // "fp8_e5m2"; fp8 holds twice the tokens in the same card memory.
+    std::string kv_dtype = "bf16";
     bool speculate = true;             // model-free speculation at a small batch (LLM_DESIGN §5.7)
 };
 

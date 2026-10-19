@@ -1,7 +1,11 @@
 // gemma4_attention_check — the tensor-core attention kernels against the
 // reference kernels on random paged data: decode steps (split key ranges),
 // a mixed prompt step with an image span, then the time of each on an 8K
-// context.
+// context. All of it for each pool element ([llm] kv_dtype): bf16, fp8
+// e4m3fn and fp8 e5m2, an fp8 pool holding the bf16 pool's values rounded;
+// the kernels are judged against the arithmetic on the values the pool
+// holds, and an fp8 pool's outputs are shown against the bf16 pool's (what
+// the rounding costs; not judged here, the quality gate judges it).
 //
 //   gemma4_attention_check [cuda index]
 
@@ -75,20 +79,23 @@ AttentionStep upload(const Step& s, const torch::Tensor& tables, bool form_keys 
 }
 
 struct Fixture {
-    torch::Tensor pool, tables, k_norm, inv_freq;
+    // pool: the kernels'; wide: its values as bf16 (every fp8 value is one),
+    // the emulation's; bf16: the bf16 pool an fp8 one was rounded from
+    // (itself, for the bf16 pool)
+    torch::Tensor pool, wide, bf16, tables, k_norm, inv_freq;
     std::vector<std::int32_t> host_tables;
 };
 
 // The verified reference forward pass's arithmetic (gemma4_model.cpp,
-// ReferenceModel::attention): keys and values as the bf16 cache holds them --
-// a global key is RoPE(n * k_norm) rounded to bf16 -- then fp32 scores,
+// ReferenceModel::attention): keys and values as the cache holds them -- a
+// global key is RoPE(n * k_norm) rounded to bf16 -- then fp32 scores,
 // softmax and value sums. Computed run by run from the pool's pages.
 torch::Tensor emulate(const Fixture& f, const Step& s, const torch::Tensor& q, bool global) {
     const int D = global ? 512 : 256, KV = global ? 2 : 8, PAGE = global ? 64 : 16;
     const int group = global ? 0 : kSlidingGroup, slot = global ? kGlobalSlot : kSlidingSlot;
     const auto dev = q.device();
     const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(dev);
-    const auto flat = f.pool.view({-1});
+    const auto flat = f.wide.view({-1});
     auto out = torch::empty({q.size(0), 16, D}, q.options().dtype(torch::kFloat32));
     for (const auto& [first, count] : s.runs) {
         const int row = s.rows[static_cast<std::size_t>(first)];
@@ -146,6 +153,17 @@ double max_diff(const torch::Tensor& a, const torch::Tensor& b) {
     return (a.to(torch::kFloat32) - b.to(torch::kFloat32)).abs().max().item<double>();
 }
 
+// A tensor's bits, for comparing pools of any element exactly.
+torch::Tensor bits(const torch::Tensor& t) { return t.view(t.element_size() == 1 ? torch::kUInt8 : torch::kInt16); }
+
+// An fp8 pool's output against the bf16 pool's: the rounding's cost.
+void rounding(const std::string& what, const torch::Tensor& fp8, const torch::Tensor& bf16) {
+    const auto diff = (fp8.to(torch::kFloat32) - bf16.to(torch::kFloat32)).abs();
+    std::printf("%-36s vs the bf16 pool: max|d| %.2e  mean|d| %.2e  (%.2f%% of mean|out|)\n", what.c_str(),
+                diff.max().item<double>(), diff.mean().item<double>(),
+                100.0 * diff.mean().item<double>() / bf16.to(torch::kFloat32).abs().mean().item<double>());
+}
+
 void compare(const std::string& what, const torch::Tensor& got, const torch::Tensor& old_kernel, const torch::Tensor& want) {
     const auto diff = (got.to(torch::kFloat32) - want).abs();
     const double max_abs = diff.max().item<double>();
@@ -167,13 +185,16 @@ void run_case(const Fixture& f, const std::string& name, const Step& s, double q
     torch::manual_seed(rng());
     const auto qs = (torch::randn({T, 16, 256}, opts.dtype(torch::kFloat32)) * q_scale).to(torch::kBFloat16);
     const auto qg = (torch::randn({T, 16, 512}, opts.dtype(torch::kFloat32)) * q_scale).to(torch::kBFloat16);
-    compare(name + " sliding",
-            attention_sliding(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow),
-            attention_sliding_reference(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow),
+    const auto sliding = attention_sliding(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow);
+    compare(name + " sliding", sliding, attention_sliding_reference(qs, f.pool, kSlidingGroup, kSlidingSlot, step, kWindow),
             emulate(f, s, qs, false));
     const auto global = attention_global(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step);
     compare(name + " global", global, attention_global_reference(qg, f.pool, kGlobalSlot, f.k_norm, f.inv_freq, step),
             emulate(f, s, qg, true));
+    if (f.pool.scalar_type() != torch::kBFloat16) {
+        rounding(name + " sliding", sliding, attention_sliding(qs, f.bf16, kSlidingGroup, kSlidingSlot, step, kWindow));
+        rounding(name + " global", global, attention_global(qg, f.bf16, kGlobalSlot, f.k_norm, f.inv_freq, step));
+    }
     if (s.prompt) {
         // Keys formed ahead (form_keys_kernel) against each tile forming its
         // own: the same keys, so the same output, bit for bit. Again with a
@@ -223,11 +244,12 @@ void time_case(const Fixture& f, const std::string& name, const Step& s, int rep
     // its arithmetic, so no rate is printed for it.
     double s_bytes = 0, g_bytes = 0;
     bool decode = true;
+    const auto element = static_cast<double>(f.pool.element_size());
     for (const auto& [first, count] : s.runs) {
         decode = decode && count == 1;
         const int pos = s.positions[static_cast<std::size_t>(first)];
-        s_bytes += static_cast<double>(pos - std::max(0, pos - (kWindow - 1)) + 1) * 8 * 256 * 2 * 2;
-        g_bytes += static_cast<double>(pos + 1) * 2 * 512 * 2;
+        s_bytes += static_cast<double>(pos - std::max(0, pos - (kWindow - 1)) + 1) * 8 * 256 * 2 * element;
+        g_bytes += static_cast<double>(pos + 1) * 2 * 512 * element;
     }
     const auto rate = [&](double bytes, double ms) {
         char buf[32];
@@ -245,33 +267,9 @@ void time_case(const Fixture& f, const std::string& name, const Step& s, int rep
     }
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    const int index = argc > 1 ? std::stoi(argv[1]) : 0;
-    const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
-    const c10::cuda::CUDAGuard guard(device);
-    torch::NoGradGuard no_grad;
-    if (!attention_tensor_cores_supported(device)) {
-        std::fprintf(stderr, "this card cannot run the tensor-core kernels\n");
-        return 2;
-    }
-    std::mt19937_64 rng(20261016);
-    torch::manual_seed(7);
-    Fixture f;
-    // Unit-scale keys and values, as the cache holds (n has unit RMS).
-    f.pool = torch::randn({kPoolPages, 5, kRegion}, torch::TensorOptions().device(device).dtype(torch::kBFloat16));
-    std::vector<std::int32_t> tables(static_cast<std::size_t>(6 * kRows * kMaxPages));
-    std::uniform_int_distribution<std::int32_t> page(0, kPoolPages - 1);
-    for (auto& t : tables) t = page(rng);
-    f.host_tables = tables;
-    f.tables = torch::tensor(tables, torch::kInt32).view({6, kRows, kMaxPages}).to(device);
-    f.k_norm = (1.0 + 0.2 * torch::randn({512}, torch::TensorOptions().device(device))).to(torch::kBFloat16);
-    // Proportional RoPE: 64 of the 256 pairs rotate.
-    std::vector<float> inv(256, 0.f);
-    for (int p = 0; p < 64; ++p) inv[static_cast<std::size_t>(p)] = static_cast<float>(std::pow(1e6, -2.0 * p / 512.0));
-    f.inv_freq = torch::tensor(inv).to(device);
-
+// The kernels against the emulation, then the prologues against the
+// launches they replace, on f's pool.
+void checks(const Fixture& f, std::mt19937_64& rng, const torch::Device& device) {
     // Decodes: one token per sequence at assorted positions (split key ranges).
     for (const double q_scale : {0.04, 0.3}) {
         const std::string tag = q_scale < 0.1 ? " (soft)" : " (sharp)";
@@ -336,13 +334,15 @@ int main(int argc, char** argv) {
                                      norm_rope(kp.view({B, KV, D}), k_norm, pos64, freq, 1e-6),
                                      ops::rms_norm(vp.view({B, KV, D}), torch::Tensor(), 1e-6).contiguous(), step);
                 }
-                const bool same = torch::equal(fused_q, chain_q) && torch::equal(fused_pool, chain_pool);
+                const bool same = torch::equal(fused_q, chain_q) && torch::equal(bits(fused_pool), bits(chain_pool));
                 std::printf("prologue %s B=%d: %s\n", global ? "global" : "sliding", B, same ? "identical" : "DIFFER");
                 if (!same) ++failures;
             }
         }
     }
+}
 
+void times(const Fixture& f) {
     std::printf("\ntimes (mean of 10):\n");
     {
         Step s;
@@ -376,6 +376,42 @@ int main(int argc, char** argv) {
         Step s;   // a 30K prompt's last chunk
         s.add_run(6, 28672, 2048);
         time_case(f, "prompt 2048 at 28672", s, 10);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int index = argc > 1 ? std::stoi(argv[1]) : 0;
+    const torch::Device device(torch::kCUDA, static_cast<c10::DeviceIndex>(index));
+    const c10::cuda::CUDAGuard guard(device);
+    torch::NoGradGuard no_grad;
+    if (!attention_tensor_cores_supported(device)) {
+        std::fprintf(stderr, "this card cannot run the tensor-core kernels\n");
+        return 2;
+    }
+    std::mt19937_64 rng(20261016);
+    torch::manual_seed(7);
+    Fixture f;
+    // Unit-scale keys and values, as the cache holds (n has unit RMS).
+    f.bf16 = torch::randn({kPoolPages, 5, kRegion}, torch::TensorOptions().device(device).dtype(torch::kBFloat16));
+    std::vector<std::int32_t> tables(static_cast<std::size_t>(6 * kRows * kMaxPages));
+    std::uniform_int_distribution<std::int32_t> page(0, kPoolPages - 1);
+    for (auto& t : tables) t = page(rng);
+    f.host_tables = tables;
+    f.tables = torch::tensor(tables, torch::kInt32).view({6, kRows, kMaxPages}).to(device);
+    f.k_norm = (1.0 + 0.2 * torch::randn({512}, torch::TensorOptions().device(device))).to(torch::kBFloat16);
+    // Proportional RoPE: 64 of the 256 pairs rotate.
+    std::vector<float> inv(256, 0.f);
+    for (int p = 0; p < 64; ++p) inv[static_cast<std::size_t>(p)] = static_cast<float>(std::pow(1e6, -2.0 * p / 512.0));
+    f.inv_freq = torch::tensor(inv).to(device);
+
+    for (const auto dtype : {torch::kBFloat16, torch::kFloat8_e4m3fn, torch::kFloat8_e5m2}) {
+        std::printf("\n== pool of %s ==\n", c10::toString(dtype));
+        f.pool = dtype == torch::kBFloat16 ? f.bf16 : f.bf16.to(dtype);
+        f.wide = f.pool.to(torch::kBFloat16);
+        checks(f, rng, device);
+        times(f);
     }
     std::printf("\n%s\n", failures ? "FAILED" : "all agree");
     return failures ? 1 : 0;

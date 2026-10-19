@@ -819,11 +819,14 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.llm.dir         = get_or<std::string>(*s, "dir", "");
         c.llm.api_key     = get_or<std::string>(*s, "api_key", "");
         c.llm.step_tokens = get_or<int>(*s, "step_tokens", static_cast<int>(c.llm.step_tokens));
+        c.llm.kv_dtype    = to_lower(get_or<std::string>(*s, "kv_dtype", c.llm.kv_dtype));
         c.llm.speculate   = get_or<bool>(*s, "speculate", c.llm.speculate);
         if (c.llm.name.empty() || c.llm.dir.empty())
             throw std::runtime_error("[llm]: name and dir are required");
         if (c.llm.step_tokens < 256)
             throw std::runtime_error("[llm]: step_tokens must be at least 256");
+        if (c.llm.kv_dtype != "bf16" && c.llm.kv_dtype != "fp8_e4m3" && c.llm.kv_dtype != "fp8_e5m2")
+            throw std::runtime_error("[llm]: kv_dtype must be bf16, fp8_e4m3 or fp8_e5m2");
     }
 
     if (auto* s = find_section(ini, "vae")) {

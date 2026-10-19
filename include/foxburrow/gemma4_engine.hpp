@@ -136,6 +136,10 @@ struct EngineConfig {
     // the graphs), then serves nothing. What the card gave them beyond the
     // pool is the working set the real pool leaves room for (LlmService).
     bool measure = false;
+    // The KV pool's element (LLM_DESIGN §5.2, [llm] kv_dtype): bf16, or fp8
+    // (kFloat8_e4m3fn, kFloat8_e5m2) at half the bytes a page, so twice the
+    // pages in the same room (kv_page_bytes).
+    torch::ScalarType kv_dtype = torch::kBFloat16;
     // Model-free speculation (LLM_DESIGN §5.7): a reply whose last tokens
     // occurred earlier in its conversation is given what followed them there
     // as a draft, read with its next token in the same decode step and kept
@@ -153,6 +157,12 @@ struct EngineConfig {
     // go (needs a host pool for `llm-kv`; the service's engine only).
     bool host_tier = false;
 };
+
+// The KV pool's element by its [llm] kv_dtype name: "bf16", "fp8_e4m3" or
+// "fp8_e5m2" (std::invalid_argument for any other).
+torch::ScalarType kv_dtype_named(const std::string& name);
+// The bytes one KV page takes with that element (its five layer slots).
+std::int64_t kv_page_bytes(torch::ScalarType kv_dtype);
 
 class Engine {
 public:

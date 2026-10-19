@@ -18,6 +18,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,7 +38,44 @@ constexpr int kSlots = 5;
 constexpr int kWarps = 4;
 constexpr float kLog2e = 1.4426950408889634f;
 
-__global__ void write_sliding_kernel(__nv_bfloat16* pool, int group, int slot, const __nv_bfloat16* k,
+// The pool's element (LLM_DESIGN §5.2, [llm] kv_dtype): bf16 as the step
+// computes it, or fp8 (e4m3 or e5m2), twice the tokens in the same bytes. A
+// value is rounded to fp8 once, as it is written (round to nearest, finite
+// values saturating), and read back widened to bf16, exactly: every fp8
+// value is a bf16 value. The card has no fp8 arithmetic (sm_86): the
+// kernels compute in bf16 and fp32 as with bf16 pages.
+struct KvBf16 {
+    using T = __nv_bfloat16;
+    static constexpr bool kWide = true;
+    __device__ static T enc(__nv_bfloat16 x) { return x; }
+    __device__ static __nv_bfloat16 dec(T v) { return v; }
+};
+template <__nv_fp8_interpretation_t I>
+struct KvFp8 {
+    using T = __nv_fp8_storage_t;
+    static constexpr bool kWide = false;
+    __device__ static T enc(__nv_bfloat16 x) { return __nv_cvt_float_to_fp8(__bfloat162float(x), __NV_SATFINITE, I); }
+    __device__ static __nv_bfloat16 dec(T v) { return __float2bfloat16(__half2float(__half(__nv_cvt_fp8_to_halfraw(v, I)))); }
+};
+using KvE4m3 = KvFp8<__NV_E4M3>;
+using KvE5m2 = KvFp8<__NV_E5M2>;
+
+// Eight consecutive elements at `src` (8-element aligned, as every tile
+// chunk is) widened to eight bf16, the 16 bytes a bf16 chunk is.
+template <class C>
+__device__ __forceinline__ uint4 widen8(const typename C::T* src) {
+    static_assert(sizeof(typename C::T) == 1, "the bf16 pool copies its chunks as they are");
+    const uint2 raw = *reinterpret_cast<const uint2*>(src);
+    const auto* b = reinterpret_cast<const typename C::T*>(&raw);
+    uint4 out;
+    auto* o = reinterpret_cast<__nv_bfloat16*>(&out);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) o[k] = C::dec(b[k]);
+    return out;
+}
+
+template <class C>
+__global__ void write_sliding_kernel(typename C::T* pool, int group, int slot, const __nv_bfloat16* k,
                                      const __nv_bfloat16* v, const int* positions, const int* rows,
                                      const int* tables, int table_rows, int table_pages) {
     const int i = blockIdx.x;
@@ -45,32 +83,34 @@ __global__ void write_sliding_kernel(__nv_bfloat16* pool, int group, int slot, c
     const int page = tables[(static_cast<long long>(group) * table_rows + rows[i]) * table_pages + pos / kSlidingPage];
     if (page < 0) return;
     const int t = pos % kSlidingPage;
-    __nv_bfloat16* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion;
+    typename C::T* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion;
     for (int e = threadIdx.x; e < kSlidingKv * kSlidingD; e += blockDim.x) {
         const int head = e / kSlidingD, d = e % kSlidingD;
         const long long off = (static_cast<long long>(head) * kSlidingPage + t) * kSlidingD + d;
-        base[off] = k[static_cast<long long>(i) * kSlidingKv * kSlidingD + e];
-        base[kSlidingKv * kSlidingPage * kSlidingD + off] = v[static_cast<long long>(i) * kSlidingKv * kSlidingD + e];
+        base[off] = C::enc(k[static_cast<long long>(i) * kSlidingKv * kSlidingD + e]);
+        base[kSlidingKv * kSlidingPage * kSlidingD + off] = C::enc(v[static_cast<long long>(i) * kSlidingKv * kSlidingD + e]);
     }
 }
 
-__global__ void write_global_kernel(__nv_bfloat16* pool, int slot, const __nv_bfloat16* n, const int* positions,
+template <class C>
+__global__ void write_global_kernel(typename C::T* pool, int slot, const __nv_bfloat16* n, const int* positions,
                                     const int* rows, const int* tables, int table_rows, int table_pages) {
     const int i = blockIdx.x;
     const int pos = positions[i];
     const int page = tables[static_cast<long long>(rows[i]) * table_pages + pos / kGlobalPage];   // group 0
     if (page < 0) return;
     const int t = pos % kGlobalPage;
-    __nv_bfloat16* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion;
+    typename C::T* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion;
     for (int e = threadIdx.x; e < kGlobalKv * kGlobalD; e += blockDim.x) {
         const int head = e / kGlobalD, d = e % kGlobalD;
-        base[(static_cast<long long>(head) * kGlobalPage + t) * kGlobalD + d] = n[static_cast<long long>(i) * kGlobalKv * kGlobalD + e];
+        base[(static_cast<long long>(head) * kGlobalPage + t) * kGlobalD + d] =
+            C::enc(n[static_cast<long long>(i) * kGlobalKv * kGlobalD + e]);
     }
     (void)table_rows;
 }
 
-template <bool kGlobal>
-__global__ void reference_kernel(__nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* pool,
+template <bool kGlobal, class C>
+__global__ void reference_kernel(__nv_bfloat16* out, const __nv_bfloat16* q, const typename C::T* pool,
                                  int group, int slot, const int* positions, const int* rows,
                                  const int* visible_end, const int* tables, int table_rows, int table_pages,
                                  int window, const __nv_bfloat16* k_norm, const float* inv_freq) {
@@ -102,12 +142,12 @@ __global__ void reference_kernel(__nv_bfloat16* out, const __nv_bfloat16* q, con
     for (int key = lo + warp; key <= hi; key += kWarps) {
         const int page = table[key / PAGE];
         const int t = key % PAGE;
-        const __nv_bfloat16* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion;
+        const typename C::T* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion;
         float kx[E], vx[E];
         if constexpr (kGlobal) {
-            const __nv_bfloat16* nrow = base + (static_cast<long long>(kv) * PAGE + t) * D;
+            const typename C::T* nrow = base + (static_cast<long long>(kv) * PAGE + t) * D;
             for (int j = 0; j < E; ++j) {
-                vx[j] = __bfloat162float(nrow[lane + 32 * j]);
+                vx[j] = __bfloat162float(C::dec(nrow[lane + 32 * j]));
                 kx[j] = vx[j] * w[j];
             }
             // rotate_half pairing: d with d + 256, i.e. register j with j + E/2.
@@ -120,11 +160,11 @@ __global__ void reference_kernel(__nv_bfloat16* out, const __nv_bfloat16* q, con
                 kx[j + E / 2] = b * c + a * s;
             }
         } else {
-            const __nv_bfloat16* krow = base + (static_cast<long long>(kv) * PAGE + t) * D;
-            const __nv_bfloat16* vrow = krow + static_cast<long long>(KV) * PAGE * D;
+            const typename C::T* krow = base + (static_cast<long long>(kv) * PAGE + t) * D;
+            const typename C::T* vrow = krow + static_cast<long long>(KV) * PAGE * D;
             for (int j = 0; j < E; ++j) {
-                kx[j] = __bfloat162float(krow[lane + 32 * j]);
-                vx[j] = __bfloat162float(vrow[lane + 32 * j]);
+                kx[j] = __bfloat162float(C::dec(krow[lane + 32 * j]));
+                vx[j] = __bfloat162float(C::dec(vrow[lane + 32 * j]));
             }
         }
         float s = 0.f;
@@ -230,7 +270,8 @@ __device__ __forceinline__ void form_key_pair(__nv_bfloat16 n_lo, __nv_bfloat16 
 // head), a thread a pair. A key without a page is zeros (the flash kernel
 // masks it). Formed in the flash kernel instead, every key was formed again
 // for every 4-token query tile that read it.
-__global__ void __launch_bounds__(kGlobalD / 2) form_keys_kernel(const __nv_bfloat16* __restrict__ pool, int slot,
+template <class C>
+__global__ void __launch_bounds__(kGlobalD / 2) form_keys_kernel(const typename C::T* __restrict__ pool, int slot,
                                                                   const int* __restrict__ table,
                                                                   const __nv_bfloat16* __restrict__ k_norm,
                                                                   const float* __restrict__ inv_freq,
@@ -242,10 +283,11 @@ __global__ void __launch_bounds__(kGlobalD / 2) form_keys_kernel(const __nv_bflo
         dst[p] = dst[p + kGlobalD / 2] = __float2bfloat16(0.f);
         return;
     }
-    const __nv_bfloat16* n = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion
+    const typename C::T* n = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion
                            + (static_cast<long long>(kvh) * kGlobalPage + key % kGlobalPage) * kGlobalD;
-    form_key_pair(n[p], n[p + kGlobalD / 2], __bfloat162float(k_norm[p]), __bfloat162float(k_norm[p + kGlobalD / 2]),
-                  inv_freq[p], static_cast<float>(key), dst[p], dst[p + kGlobalD / 2]);
+    form_key_pair(C::dec(n[p]), C::dec(n[p + kGlobalD / 2]), __bfloat162float(k_norm[p]),
+                  __bfloat162float(k_norm[p + kGlobalD / 2]), inv_freq[p], static_cast<float>(key), dst[p],
+                  dst[p + kGlobalD / 2]);
 }
 
 // Element offset in a [rows][D] bf16 tile whose 16-byte chunks are XOR-swizzled
@@ -304,7 +346,7 @@ struct FlashArgs {
     float* part_o;                 // [splits, T, 16, D], when splits > 1
     float* part_lse;               // [splits, T, 16]: log2-sum-exp of each part, -inf when empty
     const __nv_bfloat16* q;
-    const __nv_bfloat16* pool;
+    const void* pool;              // the codec's elements (flash_kernel's C)
     const int* positions;
     const int* rows;
     const int* visible_end;
@@ -322,7 +364,7 @@ struct FlashArgs {
     int device;                    // host side: the card the launch runs on
 };
 
-template <bool kGlobal, int MT, int N>
+template <bool kGlobal, int MT, int N, class C>
 __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
     using F = Flash<kGlobal, MT, N>;
     constexpr int D = F::D, G = F::G, M = F::M;
@@ -413,14 +455,24 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
         }
     }
 
-    const __nv_bfloat16* region = a.pool + static_cast<long long>(a.slot) * kRegion;
+    const auto* region = static_cast<const typename C::T*>(a.pool) + static_cast<long long>(a.slot) * kRegion;
     // A global tile whose sequence's keys were formed ahead, all it reads,
     // copies them as it copies V (the tile's tokens share one sequence);
     // else it forms them.
     [[maybe_unused]] const int koff =
         kGlobal && a.keys && hi_t < a.key_counts[a.rows[t0]] ? a.key_offsets[a.rows[t0]] : -1;
     // KV tile kt's keys and values into stage s, by cp.async (the caller
-    // commits them).
+    // commits them); an fp8 pool's chunks through registers, widened to
+    // bf16 on their way (cp.async copies bytes as they are), done by the
+    // caller's barrier.
+    const auto chunk = [&](__nv_bfloat16* dst, long long src, bool present) {
+        if constexpr (C::kWide) {
+            if (present) cp_async16(dst, region + src);
+            else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        } else {
+            *reinterpret_cast<uint4*>(dst) = present ? widen8<C>(region + src) : make_uint4(0, 0, 0, 0);
+        }
+    };
     const auto load = [&](int kt, int s) {
         auto* sk = reinterpret_cast<__nv_bfloat16*>(stage(s));
         auto* sv = reinterpret_cast<__nv_bfloat16*>(stage(s) + F::KV_BYTES);
@@ -440,24 +492,15 @@ __global__ void __launch_bounds__(256) flash_kernel(FlashArgs a) {
             const long long src = static_cast<long long>(page) * kSlots * kRegion
                                 + (static_cast<long long>(kvh) * F::PAGE + key % F::PAGE) * D + ch * 8;
             if constexpr (kGlobal) {
-                auto* dst = sv + swz<D>(j, ch * 8);
-                if (page >= 0) cp_async16(dst, region + src);
-                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                chunk(sv + swz<D>(j, ch * 8), src, page >= 0);
                 if (koff >= 0) {
                     auto* kd = sk + swz<D>(j, ch * 8);
                     if (page >= 0) cp_async16(kd, a.keys + (static_cast<long long>(koff + key) * F::KV + kvh) * D + ch * 8);
                     else *reinterpret_cast<uint4*>(kd) = make_uint4(0, 0, 0, 0);
                 }
             } else {
-                auto* kd = sk + swz<D>(j, ch * 8);
-                auto* vd = sv + swz<D>(j, ch * 8);
-                if (page >= 0) {
-                    cp_async16(kd, region + src);
-                    cp_async16(vd, region + src + static_cast<long long>(F::KV) * F::PAGE * D);
-                } else {
-                    *reinterpret_cast<uint4*>(kd) = make_uint4(0, 0, 0, 0);
-                    *reinterpret_cast<uint4*>(vd) = make_uint4(0, 0, 0, 0);
-                }
+                chunk(sk + swz<D>(j, ch * 8), src, page >= 0);
+                chunk(sv + swz<D>(j, ch * 8), src + static_cast<long long>(F::KV) * F::PAGE * D, page >= 0);
             }
         }
     };
@@ -654,10 +697,12 @@ __device__ __forceinline__ float norm_block_sum(float value, float* red) {
 // The norm sums as the fused norm kernels do (256 threads, the shared block
 // sum; the narrow RMSNorm reproduces that sum): without w and rotation it is
 // rms_norm's row bit for bit. Every kernel that norms a head row calls this.
-template <int D>
+// dst takes the codec's elements: a pool row of fp8 gets each bf16 result
+// rounded once more (C::enc), a bf16 row the result itself.
+template <int D, class C = KvBf16>
 __device__ __forceinline__ void norm_rope_row(const __nv_bfloat16* __restrict__ xr, const __nv_bfloat16* __restrict__ w,
                                               bool rotate, float pos, const float* __restrict__ inv_freq,
-                                              __nv_bfloat16* __restrict__ dst, float eps, float* red,
+                                              typename C::T* __restrict__ dst, float eps, float* red,
                                               __nv_bfloat16* normed) {
     constexpr int E = D / 256;
     float v[E];
@@ -680,7 +725,7 @@ __device__ __forceinline__ void norm_rope_row(const __nv_bfloat16* __restrict__ 
     for (int e = 0; e < E; ++e) {
         const int d = threadIdx.x + 256 * e;
         if (!rotate) {
-            dst[d] = normed[d];
+            dst[d] = C::enc(normed[d]);
             continue;
         }
         const int pair = d % (D / 2);
@@ -689,7 +734,7 @@ __device__ __forceinline__ void norm_rope_row(const __nv_bfloat16* __restrict__ 
         const float own = __bfloat162float(normed[d]);
         const float other = __bfloat162float(normed[d < D / 2 ? d + D / 2 : d - D / 2]);
         const float rotated = d < D / 2 ? -other : other;
-        dst[d] = __float2bfloat16(__fadd_rn(__fmul_rn(own, c), __fmul_rn(rotated, s)));
+        dst[d] = C::enc(__float2bfloat16(__fadd_rn(__fmul_rn(own, c), __fmul_rn(rotated, s))));
     }
 }
 
@@ -712,12 +757,12 @@ __global__ void __launch_bounds__(256) norm_rope_kernel(const __nv_bfloat16* __r
 //   global:  n = t / rms(t) per head (no weight, no RoPE: keys form at read).
 // What norm_rope, rms_norm and the write kernels did as four launches (three
 // on a global layer).
-template <bool kGlobal>
+template <bool kGlobal, class C>
 __global__ void __launch_bounds__(256) prologue_kernel(
     const __nv_bfloat16* __restrict__ qp, const __nv_bfloat16* __restrict__ kp, const __nv_bfloat16* __restrict__ vp,
     const __nv_bfloat16* __restrict__ q_norm, const __nv_bfloat16* __restrict__ k_norm,
     const std::int64_t* __restrict__ positions64, const float* __restrict__ inv_freq, __nv_bfloat16* __restrict__ q_out,
-    __nv_bfloat16* __restrict__ pool, int group, int slot, const int* __restrict__ positions, const int* __restrict__ rows,
+    typename C::T* __restrict__ pool, int group, int slot, const int* __restrict__ positions, const int* __restrict__ rows,
     const int* __restrict__ tables, int table_rows, int table_pages, float eps) {
     constexpr int D = kGlobal ? kGlobalD : kSlidingD;
     constexpr int KV = kGlobal ? kGlobalKv : kSlidingKv;
@@ -739,13 +784,13 @@ __global__ void __launch_bounds__(256) prologue_kernel(
     const long long table_row = kGlobal ? rows[i] : static_cast<long long>(group) * table_rows + rows[i];
     const int page = tables[table_row * table_pages + pos / PAGE];
     if (page < 0) return;
-    __nv_bfloat16* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion
+    typename C::T* base = pool + (static_cast<long long>(page) * kSlots + slot) * kRegion
                         + (value ? static_cast<long long>(KV) * PAGE * D : 0)
                         + (static_cast<long long>(head) * PAGE + pos % PAGE) * D;
     const __nv_bfloat16* src = (value ? vp : kp) + (static_cast<long long>(i) * KV + head) * D;
-    if constexpr (kGlobal) norm_rope_row<D>(src, nullptr, false, 0.f, nullptr, base, eps, red, normed);
-    else if (value) norm_rope_row<D>(src, nullptr, false, 0.f, nullptr, base, eps, red, normed);
-    else norm_rope_row<D>(src, k_norm, true, rope_pos, inv_freq, base, eps, red, normed);
+    if constexpr (kGlobal) norm_rope_row<D, C>(src, nullptr, false, 0.f, nullptr, base, eps, red, normed);
+    else if (value) norm_rope_row<D, C>(src, nullptr, false, 0.f, nullptr, base, eps, red, normed);
+    else norm_rope_row<D, C>(src, k_norm, true, rope_pos, inv_freq, base, eps, red, normed);
 }
 
 // Merges the split parts of each (token, head) by their log-sum-exp. A block
@@ -830,13 +875,30 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
 }
 
 void check_pool(const torch::Tensor& pool) {
-    if (pool.scalar_type() != torch::kBFloat16 || pool.dim() != 3 || pool.size(1) != kSlots || pool.size(2) != kRegion
-        || !pool.is_contiguous())
-        throw std::invalid_argument("gemma4 attention: pool must be contiguous bf16 [pages, 5, 65536]");
+    const auto dtype = pool.scalar_type();
+    if ((dtype != torch::kBFloat16 && dtype != torch::kFloat8_e4m3fn && dtype != torch::kFloat8_e5m2) || pool.dim() != 3
+        || pool.size(1) != kSlots || pool.size(2) != kRegion || !pool.is_contiguous())
+        throw std::invalid_argument("gemma4 attention: pool must be contiguous bf16, fp8 e4m3fn or fp8 e5m2 [pages, 5, 65536]");
 }
 
 const __nv_bfloat16* bf(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 __nv_bfloat16* bf_mut(torch::Tensor& t) { return reinterpret_cast<__nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
+
+// The pool's elements as its codec's (check_pool has seen its dtype).
+template <class C>
+const typename C::T* kv(const torch::Tensor& pool) { return static_cast<const typename C::T*>(pool.data_ptr()); }
+template <class C>
+typename C::T* kv_mut(torch::Tensor& pool) { return static_cast<typename C::T*>(pool.data_ptr()); }
+
+// f called with the codec of the pool's dtype.
+template <class Fn>
+decltype(auto) with_codec(const torch::Tensor& pool, Fn&& f) {
+    switch (pool.scalar_type()) {
+    case torch::kFloat8_e4m3fn: return f(KvE4m3{});
+    case torch::kFloat8_e5m2: return f(KvE5m2{});
+    default: return f(KvBf16{});
+    }
+}
 
 // Keys a KV tile, by kernel: decode and prompt, sliding and global.
 constexpr int kSlidingDecodeN = 32, kSlidingPromptN = 32, kGlobalDecodeN = 16, kGlobalPromptN = 32;
@@ -859,7 +921,7 @@ int splits_for(std::int64_t blocks) {
     return static_cast<int>(std::min<std::int64_t>(kMaxSplits, target / blocks));
 }
 
-template <bool kGlobal, int MT, int N>
+template <bool kGlobal, int MT, int N, class C>
 void launch_flash(FlashArgs a, std::int64_t tiles) {
     using F = Flash<kGlobal, MT, N>;
     // The shared-memory opt-in is per card: set once on each.
@@ -867,16 +929,17 @@ void launch_flash(FlashArgs a, std::int64_t tiles) {
     const int device = a.device;
     if (device < 0 || device >= 64) throw std::out_of_range("gemma4 attention: card index outside 0-63");
     if (!(configured.load(std::memory_order_acquire) & (1ull << device))) {
-        C10_CUDA_CHECK(cudaFuncSetAttribute(flash_kernel<kGlobal, MT, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, F::SMEM));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(flash_kernel<kGlobal, MT, N, C>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            F::SMEM));
         configured.fetch_or(1ull << device, std::memory_order_acq_rel);
     }
-    flash_kernel<kGlobal, MT, N><<<dim3(static_cast<unsigned>(tiles), F::KV, static_cast<unsigned>(a.splits)), F::THREADS,
-                                   F::SMEM, at::cuda::getCurrentCUDAStream()>>>(a);
+    flash_kernel<kGlobal, MT, N, C><<<dim3(static_cast<unsigned>(tiles), F::KV, static_cast<unsigned>(a.splits)),
+                                      F::THREADS, F::SMEM, at::cuda::getCurrentCUDAStream()>>>(a);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // Decode steps (no tiles: one token each) and prompt steps (tiles of MT tokens).
-template <bool kGlobal, int kDecodeN, int kPromptMT, int kPromptN>
+template <bool kGlobal, int kDecodeN, int kPromptMT, int kPromptN, class C>
 torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot, const AttentionStep& step,
                     int window, const torch::Tensor& k_norm, const torch::Tensor& inv_freq) {
     constexpr int D = kGlobal ? kGlobalD : kSlidingD;
@@ -888,7 +951,7 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     const std::int64_t n = tiles.defined() ? tiles.size(0) : T;
     FlashArgs a{};
     a.q = bf(q);
-    a.pool = bf(pool);
+    a.pool = pool.data_ptr();
     a.positions = step.positions.data_ptr<int>();
     a.rows = step.rows.data_ptr<int>();
     a.visible_end = step.visible_end.data_ptr<int>();
@@ -912,9 +975,9 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
         const auto& last = step.prompt_keys.back();
         keys = torch::empty({last.first + last.count, kGlobalKv, kGlobalD}, q.options());
         for (const auto& pk : step.prompt_keys) {
-            form_keys_kernel<<<dim3(static_cast<unsigned>(pk.count), kGlobalKv), kGlobalD / 2, 0,
-                               at::cuda::getCurrentCUDAStream()>>>(
-                a.pool, slot, a.tables + static_cast<long long>(pk.row) * a.table_pages, a.k_norm, a.inv_freq,
+            form_keys_kernel<C><<<dim3(static_cast<unsigned>(pk.count), kGlobalKv), kGlobalD / 2, 0,
+                                  at::cuda::getCurrentCUDAStream()>>>(
+                kv<C>(pool), slot, a.tables + static_cast<long long>(pk.row) * a.table_pages, a.k_norm, a.inv_freq,
                 bf_mut(keys) + pk.first * kGlobalKv * kGlobalD);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
@@ -931,8 +994,8 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     } else {
         a.out = bf_mut(out);
     }
-    if (tiles.defined()) launch_flash<kGlobal, kPromptMT, kPromptN>(a, n);
-    else launch_flash<kGlobal, 1, kDecodeN>(a, n);
+    if (tiles.defined()) launch_flash<kGlobal, kPromptMT, kPromptN, C>(a, n);
+    else launch_flash<kGlobal, 1, kDecodeN, C>(a, n);
     if (a.splits > 1) {
         // (the merge's shared arrays hold kMaxSplits parts)
         TORCH_CHECK(a.splits <= kMaxSplits, "gemma4 attention: more splits than the merge holds");
@@ -1088,12 +1151,15 @@ torch::Tensor sliding_prologue(const torch::Tensor& qp, const torch::Tensor& kp,
     auto q = torch::empty({T, kHeads, kSlidingD}, qp.options());
     if (T == 0) return q;
     const c10::cuda::CUDAGuard guard(qp.device());
-    prologue_kernel<false><<<dim3(static_cast<unsigned>(T), kHeads + 2 * kSlidingKv), 256, 0,
-                             at::cuda::getCurrentCUDAStream()>>>(
-        bf(qp), bf(kp), bf(vp), bf(q_norm), bf(k_norm), positions64.data_ptr<std::int64_t>(), inv_freq.data_ptr<float>(),
-        bf_mut(q), bf_mut(pool), group, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
-        step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
-        static_cast<int>(step.page_tables.size(2)), static_cast<float>(eps));
+    with_codec(pool, [&](auto codec) {
+        using C = decltype(codec);
+        prologue_kernel<false, C><<<dim3(static_cast<unsigned>(T), kHeads + 2 * kSlidingKv), 256, 0,
+                                    at::cuda::getCurrentCUDAStream()>>>(
+            bf(qp), bf(kp), bf(vp), bf(q_norm), bf(k_norm), positions64.data_ptr<std::int64_t>(),
+            inv_freq.data_ptr<float>(), bf_mut(q), kv_mut<C>(pool), group, slot, step.positions.data_ptr<int>(),
+            step.rows.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+            static_cast<int>(step.page_tables.size(2)), static_cast<float>(eps));
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return q;
 }
@@ -1108,11 +1174,15 @@ torch::Tensor global_prologue(const torch::Tensor& qp, const torch::Tensor& kp, 
     auto q = torch::empty({T, kHeads, kGlobalD}, qp.options());
     if (T == 0) return q;
     const c10::cuda::CUDAGuard guard(qp.device());
-    prologue_kernel<true><<<dim3(static_cast<unsigned>(T), kHeads + kGlobalKv), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-        bf(qp), bf(kp), nullptr, bf(q_norm), nullptr, positions64.data_ptr<std::int64_t>(), inv_freq.data_ptr<float>(),
-        bf_mut(q), bf_mut(pool), 0, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
-        step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
-        static_cast<int>(step.page_tables.size(2)), static_cast<float>(eps));
+    with_codec(pool, [&](auto codec) {
+        using C = decltype(codec);
+        prologue_kernel<true, C><<<dim3(static_cast<unsigned>(T), kHeads + kGlobalKv), 256, 0,
+                                   at::cuda::getCurrentCUDAStream()>>>(
+            bf(qp), bf(kp), nullptr, bf(q_norm), nullptr, positions64.data_ptr<std::int64_t>(),
+            inv_freq.data_ptr<float>(), bf_mut(q), kv_mut<C>(pool), 0, slot, step.positions.data_ptr<int>(),
+            step.rows.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+            static_cast<int>(step.page_tables.size(2)), static_cast<float>(eps));
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return q;
 }
@@ -1127,9 +1197,13 @@ void kv_write_sliding(torch::Tensor& pool, int group, int slot, const torch::Ten
         throw std::invalid_argument("gemma4 attention: sliding k/v must be contiguous bf16 [T, 8, 256]");
     if (T == 0) return;
     const c10::cuda::CUDAGuard guard(pool.device());
-    write_sliding_kernel<<<static_cast<unsigned>(T), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-        bf_mut(pool), group, slot, bf(k), bf(v), step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
-        step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)), static_cast<int>(step.page_tables.size(2)));
+    with_codec(pool, [&](auto codec) {
+        using C = decltype(codec);
+        write_sliding_kernel<C><<<static_cast<unsigned>(T), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            kv_mut<C>(pool), group, slot, bf(k), bf(v), step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
+            step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+            static_cast<int>(step.page_tables.size(2)));
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1141,9 +1215,13 @@ void kv_write_global(torch::Tensor& pool, int slot, const torch::Tensor& n, cons
         throw std::invalid_argument("gemma4 attention: global n must be contiguous bf16 [T, 2, 512]");
     if (T == 0) return;
     const c10::cuda::CUDAGuard guard(pool.device());
-    write_global_kernel<<<static_cast<unsigned>(T), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-        bf_mut(pool), slot, bf(n), step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
-        step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)), static_cast<int>(step.page_tables.size(2)));
+    with_codec(pool, [&](auto codec) {
+        using C = decltype(codec);
+        write_global_kernel<C><<<static_cast<unsigned>(T), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            kv_mut<C>(pool), slot, bf(n), step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
+            step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+            static_cast<int>(step.page_tables.size(2)));
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1152,8 +1230,10 @@ torch::Tensor attention_sliding(const torch::Tensor& q, const torch::Tensor& poo
     check_sliding(q, pool, step);
     if (!attention_tensor_cores_supported(q.device())) return attention_sliding_reference(q, pool, group, slot, step, window);
     const c10::cuda::CUDAGuard guard(pool.device());
-    return flash<false, kSlidingDecodeN, kSlidingTileTokens, kSlidingPromptN>(q, pool, group, slot, step, window,
-                                                                               torch::Tensor(), torch::Tensor());
+    return with_codec(pool, [&](auto codec) {
+        return flash<false, kSlidingDecodeN, kSlidingTileTokens, kSlidingPromptN, decltype(codec)>(
+            q, pool, group, slot, step, window, torch::Tensor(), torch::Tensor());
+    });
 }
 
 torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool, int slot,
@@ -1162,7 +1242,10 @@ torch::Tensor attention_global(const torch::Tensor& q, const torch::Tensor& pool
     check_global(q, pool, k_norm, inv_freq, step);
     if (!attention_tensor_cores_supported(q.device())) return attention_global_reference(q, pool, slot, k_norm, inv_freq, step);
     const c10::cuda::CUDAGuard guard(pool.device());
-    return flash<true, kGlobalDecodeN, kGlobalTileTokens, kGlobalPromptN>(q, pool, 0, slot, step, 0, k_norm, inv_freq);
+    return with_codec(pool, [&](auto codec) {
+        return flash<true, kGlobalDecodeN, kGlobalTileTokens, kGlobalPromptN, decltype(codec)>(q, pool, 0, slot, step, 0,
+                                                                                              k_norm, inv_freq);
+    });
 }
 
 torch::Tensor attention_sliding_reference(const torch::Tensor& q, const torch::Tensor& pool, int group, int slot,
@@ -1172,10 +1255,14 @@ torch::Tensor attention_sliding_reference(const torch::Tensor& q, const torch::T
     auto out = torch::empty_like(q);
     if (T == 0) return out;
     const c10::cuda::CUDAGuard guard(pool.device());
-    reference_kernel<false><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0, at::cuda::getCurrentCUDAStream()>>>(
-        bf_mut(out), bf(q), bf(pool), group, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
-        step.visible_end.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
-        static_cast<int>(step.page_tables.size(2)), window, nullptr, nullptr);
+    with_codec(pool, [&](auto codec) {
+        using C = decltype(codec);
+        reference_kernel<false, C><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0,
+                                     at::cuda::getCurrentCUDAStream()>>>(
+            bf_mut(out), bf(q), kv<C>(pool), group, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
+            step.visible_end.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+            static_cast<int>(step.page_tables.size(2)), window, nullptr, nullptr);
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }
@@ -1188,10 +1275,14 @@ torch::Tensor attention_global_reference(const torch::Tensor& q, const torch::Te
     auto out = torch::empty_like(q);
     if (T == 0) return out;
     const c10::cuda::CUDAGuard guard(pool.device());
-    reference_kernel<true><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0, at::cuda::getCurrentCUDAStream()>>>(
-        bf_mut(out), bf(q), bf(pool), 0, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
-        step.visible_end.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
-        static_cast<int>(step.page_tables.size(2)), 0, bf(k_norm), inv_freq.data_ptr<float>());
+    with_codec(pool, [&](auto codec) {
+        using C = decltype(codec);
+        reference_kernel<true, C><<<dim3(static_cast<unsigned>(T), kHeads), 32 * kWarps, 0,
+                                    at::cuda::getCurrentCUDAStream()>>>(
+            bf_mut(out), bf(q), kv<C>(pool), 0, slot, step.positions.data_ptr<int>(), step.rows.data_ptr<int>(),
+            step.visible_end.data_ptr<int>(), step.page_tables.data_ptr<int>(), static_cast<int>(step.page_tables.size(1)),
+            static_cast<int>(step.page_tables.size(2)), 0, bf(k_norm), inv_freq.data_ptr<float>());
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }

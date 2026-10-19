@@ -224,13 +224,24 @@ constexpr std::uintptr_t kLandingIds = std::uintptr_t{1} << (64 - kLandingChunkB
 static_assert(sizeof(std::uintptr_t) == 8, "a landing's argument packs 64 bits");
 }
 
+torch::ScalarType kv_dtype_named(const std::string& name) {
+    if (name == "bf16") return torch::kBFloat16;
+    if (name == "fp8_e4m3") return torch::kFloat8_e4m3fn;
+    if (name == "fp8_e5m2") return torch::kFloat8_e5m2;
+    throw std::invalid_argument("kv_dtype must be bf16, fp8_e4m3 or fp8_e5m2, not '" + name + "'");
+}
+
+std::int64_t kv_page_bytes(torch::ScalarType kv_dtype) {
+    return kLayersPerGroup * kRegion * static_cast<std::int64_t>(c10::elementSize(kv_dtype));
+}
+
 Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineConfig config)
     : w_(weights), tok_(tokenizer), config_(config),
       kv_(KvLimits{config.pages, config.slots, config.context, config.step_tokens, weights.config.window}),
       slots_(layer_slots(weights.config.global_layer)) {
     const auto device = w_.final_norm.device();
     pool_ = torch::empty({config_.pages + 1, kLayersPerGroup, kRegion},
-                         torch::TensorOptions().dtype(torch::kBFloat16).device(device));
+                         torch::TensorOptions().dtype(config_.kv_dtype).device(device));
     if (config_.host_tier) {
         try {
             host_ = std::make_unique<KvHostTier>(kv_, pool_);

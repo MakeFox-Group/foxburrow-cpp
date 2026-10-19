@@ -8,7 +8,8 @@
 // its first sampled token and the 1 ms polling; the first read also carries
 // the process's warm-up: the later ones are the steady rate).
 //
-//   gemma4_engine_bench [--no-speculate] <model dir> <cuda index> <conversations> <prompt tokens> <decode tokens> <text file>...
+//   gemma4_engine_bench [--no-speculate] [--kv bf16|fp8_e4m3|fp8_e5m2] <model dir> <cuda index> <conversations>
+//                       <prompt tokens> <decode tokens> <text file>...
 
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_engine.hpp"
@@ -79,18 +80,33 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     // (--no-speculate, anywhere: no drafts, the decode a step a token, as a
     // chat reply mostly is; raw text continued repeats itself and drafts far)
+    // (--kv <dtype>, anywhere: the KV pool's element as [llm] kv_dtype
+    // names it, bf16 by default)
     bool speculate = true;
+    std::string kv = "bf16";
+    const auto drop = [&](int i, int count) {
+        for (int j = i; j + count < argc; ++j) argv[j] = argv[j + count];
+        argc -= count;
+        argv[argc] = nullptr;
+    };
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--no-speculate") {
             speculate = false;
-            for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
-            --argc;
-            argv[argc] = nullptr;
-            --i;
+            drop(i--, 1);
+        } else if (std::string(argv[i]) == "--kv" && i + 1 < argc) {
+            kv = argv[i + 1];
+            drop(i--, 2);
         }
     if (argc < 7) {
-        std::fprintf(stderr, "usage: gemma4_engine_bench [--no-speculate] <model dir> <cuda index> <conversations> "
-                             "<prompt tokens> <decode tokens> <text file>...\n");
+        std::fprintf(stderr, "usage: gemma4_engine_bench [--no-speculate] [--kv bf16|fp8_e4m3|fp8_e5m2] <model dir> "
+                             "<cuda index> <conversations> <prompt tokens> <decode tokens> <text file>...\n");
+        return 2;
+    }
+    torch::ScalarType kv_dtype;
+    try {
+        kv_dtype = kv_dtype_named(kv);
+    } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "--kv: %s\n", e.what());
         return 2;
     }
     const std::filesystem::path dir = argv[1];
@@ -133,11 +149,12 @@ int main(int argc, char** argv) {
         return free;
     };
     c10::cuda::CUDACachingAllocator::emptyCache();
-    const std::int64_t page_bytes = kLayersPerGroup * kRegion * 2;
+    const std::int64_t page_bytes = kv_page_bytes(kv_dtype);
     EngineConfig config;
     config.slots = std::max(32, n);
     config.context = 65536;
     config.step_tokens = 2048;
+    config.kv_dtype = kv_dtype;
     config.speculate = speculate;
     // (no CPU tier, unlike the daemon: it needs the burrow's host memory
     // domain, which this process has not; it uses no card memory either)

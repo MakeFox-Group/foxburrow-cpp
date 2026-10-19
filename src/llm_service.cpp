@@ -114,12 +114,13 @@ void LlmService::load() {
             if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cudaMemGetInfo failed");
             return free;
         };
-        const std::int64_t page_bytes = gemma4::kLayersPerGroup * gemma4::kRegion * 2;
         gemma4::EngineConfig config;
         config.slots = settings_.slots;
         config.context = settings_.context;
         config.step_tokens = settings_.step_tokens;
+        config.kv_dtype = gemma4::kv_dtype_named(settings_.kv_dtype);
         config.speculate = settings_.speculate;
+        const std::int64_t page_bytes = gemma4::kv_page_bytes(config.kv_dtype);
         std::size_t working = 0;
         {
             auto probe = config;
@@ -144,11 +145,12 @@ void LlmService::load() {
         spdlog::info("llm: the steps' working set measured at {} MiB beside the KV pool", working >> 20);
         config.host_tier = true;   // (the probe had none: it uses no card memory)
         engine_ = std::make_unique<gemma4::Engine>(*weights_, *tokenizer_, config);
-        spdlog::info("llm: '{}' ready on cuda:{} in {:.0f} s: weights {:.2f} GiB, KV pool {} pages ({:.2f} GiB), "
+        spdlog::info("llm: '{}' ready on cuda:{} in {:.0f} s: weights {:.2f} GiB, KV pool {} pages ({:.2f} GiB, {}), "
                      "{} slots, context {}", settings_.name, settings_.cuda_index,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                      static_cast<double>(weights_->device_bytes()) / (1u << 30), config.pages,
-                     static_cast<double>(config.pages * page_bytes) / (1u << 30), config.slots, config.context);
+                     static_cast<double>(config.pages * page_bytes) / (1u << 30), settings_.kv_dtype, config.slots,
+                     config.context);
         state_.store(State::Ready, std::memory_order_release);
     } catch (const std::exception& e) {
         spdlog::error("llm: '{}' failed to load: {}", settings_.name, e.what());

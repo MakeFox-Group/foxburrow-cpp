@@ -1,26 +1,34 @@
 """The §8A corpus's one read of prod (LLM_DESIGN §8A; the owner, 2026-10-18:
 "YOU look at prod to get the numbers, ONCE, then test"). SELECTs only, in a
 READ ONLY session with a statement time limit, every lookup by an index this
-script checks is there first, into files under --out (mode 0700) on this host,
-never published: it is real users' data. corpus_build.py rebuilds the bot's
-requests from them offline.
+script checks is there first, into files under --out (directories 0700,
+files 0600) on this host, never published: it is real users' data.
+corpus_build.py rebuilds the bot's requests from them offline.
 
-    corpus_extract.py --defaults-file F --out DIR [--days 30] [--moments 10000] [--seed 0]
+    corpus_extract.py --defaults-file F --out DIR [--days 30] [--moments 10000] [--seed 0] [--resume]
 
 The defaults file is a MariaDB client file naming the prod database. Read:
-- llm_stats over the window (idx_created_at), a day a statement: every
-  completion that did not fail is a request moment; --moments of them are
-  drawn uniformly (in proportion to traffic).
+- llm_stats over the window (idx_created_at), a day a statement. Each row is
+  a completion; its created_at is the request's start (FoxLLMResponse.
+  SaveStatsAsync: RequestStartTime). Retries of one request (a rejected
+  reply, the next model of the chain) share that start: one moment per
+  (user, start), the first by gen_id. --moments of them are drawn uniformly
+  (in proportion to traffic).
 - For each drawn user: llm_user_settings, users, telegram_users (primary
-  keys); llm_conversations and llm_function_calls ((user_id, created_at)),
-  the rows in the span of the user's moments and the 4,000 before it (the
-  bot reads up to 2,000 live rows; deleted ones are read too, for the
-  as-of-T rebuild); images ((user_id, date_added)) with images_tg_info
-  (primary key), the span's and the 50 before; llm_rounds' successes
-  ((user_id, outcome, started_at)) for a user who is not premium (the free
-  trial's counts).
+  keys); llm_conversations' live rows (deleted = 0, as the bot reads them:
+  when a deleted row was deleted is not stored) and llm_function_calls, by
+  (user_id, created_at): the span of the user's moments, an hour past it
+  (the last moment's reply, which the rebuild's cutoff needs), and the
+  2,000 before it (the bot's LIMIT); images by (user_id, date_added) with
+  images_tg_info (primary key): the span's, and the 50 newest usable before
+  it; llm_rounds' successes, by (user_id, outcome, started_at), for a user
+  not premium at every moment (the free trial's counts).
 - llm_personalities, whole (a handful of rows).
-Image files are not read here (corpus_images.py)."""
+A span whose statement runs past the limit is read again in halves. Queries
+are paced (--pace seconds a user). --resume goes on from an interrupted read
+(its moments.jsonl, the user files already written; no meta.json yet)
+without reading llm_stats again. Image files are not read here
+(corpus_images.py)."""
 import argparse
 import datetime
 import json
@@ -38,14 +46,22 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--days", type=int, default=30)
 ap.add_argument("--moments", type=int, default=10000)
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--pace", type=float, default=0.05, help="seconds between users")
+ap.add_argument("--resume", action="store_true")
 args = ap.parse_args()
 
 out = pathlib.Path(args.out)
-if out.exists() and any(out.iterdir()):
-    sys.exit(f"{out} is not empty: one read, into an empty directory")
+if out.exists() and not out.is_dir():
+    sys.exit(f"{out} is not a directory")
+if args.resume:
+    if not (out / "moments.jsonl").exists() or (out / "meta.json").exists():
+        sys.exit(f"{out}: nothing to resume (no moments.jsonl, or the read finished: meta.json)")
+elif out.exists() and any(out.iterdir()):
+    sys.exit(f"{out} is not empty: one read, into an empty directory (or --resume an interrupted one)")
 out.mkdir(parents=True, exist_ok=True)
 os.chmod(out, 0o700)
 (out / "users").mkdir(exist_ok=True)
+os.chmod(out / "users", 0o700)
 
 STATEMENT_SECONDS = 20
 db = pymysql.connect(read_default_file=args.defaults_file, charset="utf8mb4",
@@ -84,11 +100,26 @@ for table, wanted in NEEDED.items():
             sys.exit(f"{table}: no index leading with {w} (have {have}): not reading it")
 print("indexes as expected", flush=True)
 
+TIMEOUT = 1969   # ER_STATEMENT_TIMEOUT
+
 
 def rows(sql, params=()):
     with db.cursor() as c:
         c.execute(sql, params)
         return list(c.fetchall())
+
+
+def span_rows(sql, uid, lo, hi):
+    """sql's rows for created/added times in [lo, hi] ("... >= %s AND ... <= %s" last in sql), the span
+    halved and read again if a statement runs past the limit."""
+    try:
+        return rows(sql, (uid, lo, hi))
+    except pymysql.err.OperationalError as e:
+        if e.args[0] != TIMEOUT or hi - lo < datetime.timedelta(minutes=1):
+            raise
+        mid = lo + (hi - lo) / 2
+        print(f"  a span of user {uid} took past {STATEMENT_SECONDS} s: read in halves", flush=True)
+        return span_rows(sql, uid, lo, mid) + span_rows(sql, uid, mid + datetime.timedelta(microseconds=1), hi)
 
 
 def plain(v):
@@ -102,28 +133,53 @@ def plain(v):
 
 
 def dump(path, obj):
-    path.write_text(json.dumps(obj, default=plain, ensure_ascii=False), encoding="utf-8")
+    """Written whole or not at all (a temporary file renamed), mode 0600."""
+    tmp = path.with_name(path.name + ".part")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(obj, default=plain, ensure_ascii=False))
+    os.replace(tmp, path)
 
 
-# The window, in UTC (the bot's stored times, FoxClock.Now); never the server's clock.
-end = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
-start = end - datetime.timedelta(days=args.days)
-t0 = time.time()
-moments = []
-day = start
-while day < end:
-    nxt = min(end, day + datetime.timedelta(days=1))
-    moments += rows("SELECT gen_id, user_id, created_at, input_tokens, output_tokens, reasoning_tokens, model, provider,"
-                    " round_uuid, latency, generation_time FROM llm_stats"
-                    " WHERE created_at >= %s AND created_at < %s AND error_str IS NULL",
-                    (day, nxt))
-    day = nxt
-print(f"{len(moments)} completions from {start} to {end} UTC ({time.time() - t0:.0f} s)", flush=True)
-rng = random.Random(args.seed)
-drawn = sorted(rng.sample(moments, min(args.moments, len(moments))), key=lambda m: (m["created_at"], m["gen_id"]))
-with open(out / "moments.jsonl", "w", encoding="utf-8") as f:
+def when(s):
+    return datetime.datetime.fromisoformat(s)
+
+
+if args.resume:
+    drawn = [json.loads(line) for line in open(out / "moments.jsonl", encoding="utf-8")]
     for m in drawn:
-        f.write(json.dumps(m, default=plain) + "\n")
+        m["created_at"] = when(m["created_at"])
+    print(f"resuming: {len(drawn)} moments", flush=True)
+else:
+    # The window, in UTC (the bot's stored times, FoxClock.Now); never the server's clock.
+    end = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
+    start = end - datetime.timedelta(days=args.days)
+    t0 = time.time()
+    found = []
+    day = start
+    while day < end:
+        nxt = min(end, day + datetime.timedelta(days=1))
+        found += rows("SELECT gen_id, user_id, created_at, input_tokens, output_tokens, reasoning_tokens, model,"
+                      " provider, round_uuid, latency, generation_time FROM llm_stats"
+                      " WHERE created_at >= %s AND created_at < %s", (day, nxt))
+        day = nxt
+    completions = len(found)
+    first = {}
+    for m in sorted(found, key=lambda m: (m["user_id"], m["created_at"], m["gen_id"] or "")):
+        first.setdefault((m["user_id"], m["created_at"]), m)
+    moments = list(first.values())
+    print(f"{completions} completions from {start} to {end} UTC, {len(moments)} requests ({time.time() - t0:.0f} s)",
+          flush=True)
+    rng = random.Random(args.seed)
+    drawn = sorted(rng.sample(moments, min(args.moments, len(moments))),
+                   key=lambda m: (m["created_at"], m["gen_id"] or ""))
+    dump(out / "window.json", {"window_utc": [start, end], "completions": completions, "requests": len(moments)})
+    tmp = out / "moments.jsonl.part"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for m in drawn:
+            f.write(json.dumps(m, default=plain) + "\n")
+    os.replace(tmp, out / "moments.jsonl")
 by_user = {}
 for m in drawn:
     by_user.setdefault(m["user_id"], []).append(m["created_at"])
@@ -149,14 +205,19 @@ users = by_ids("SELECT id, type, access_level, telegram_id, username, language, 
 telegram = by_ids("SELECT id, username, firstname, lastname FROM telegram_users WHERE id IN ({})",
                   {u["telegram_id"] for u in users.values() if u.get("telegram_id")}, "id")
 
-CONV = ("SELECT id, role, content, token_count, created_at, tool_calls, reasoning_details, model_name, deleted"
-        " FROM llm_conversations WHERE user_id = %s")
+CONV = ("SELECT id, role, content, token_count, created_at, tool_calls, reasoning_details, model_name, gen_id"
+        " FROM llm_conversations WHERE user_id = %s AND deleted = 0")
 CALLS = "SELECT id, call_id, function_name, parameters, return_results, created_at FROM llm_function_calls WHERE user_id = %s"
 IMAGES = ("SELECT i.id, i.type, i.media_type, i.image_file, i.width, i.height, i.sha1hash, i.date_added, i.hidden,"
           " i.flagged, ti.telegram_chatid FROM images i LEFT JOIN images_tg_info ti ON ti.id = i.id"
           " WHERE i.user_id = %s AND i.type IN ('INPUT', 'OUTPUT')")
+MARGIN = datetime.timedelta(hours=1)
 t0 = time.time()
+done = 0
 for n, (uid, times) in enumerate(sorted(by_user.items())):
+    path = out / "users" / f"{uid}.json"
+    if path.exists():
+        continue
     lo, hi = min(times), max(times)
     user = users.get(uid) or {}
     # (premium at every moment of the user's: FoxUser.GetAccessLevel)
@@ -169,20 +230,24 @@ for n, (uid, times) in enumerate(sorted(by_user.items())):
         "settings": settings.get(uid),
         "user": user or None,
         "telegram": telegram.get(user.get("telegram_id")) if user else None,
-        "conversations": rows(CONV + " AND created_at >= %s AND created_at <= %s", (uid, lo, hi))
-                         + rows(CONV + " AND created_at < %s ORDER BY created_at DESC LIMIT 4000", (uid, lo)),
-        "function_calls": rows(CALLS + " AND created_at >= %s AND created_at <= %s", (uid, lo, hi))
-                          + rows(CALLS + " AND created_at < %s ORDER BY created_at DESC LIMIT 4000", (uid, lo)),
-        "images": rows(IMAGES + " AND i.date_added >= %s AND i.date_added <= %s", (uid, lo, hi))
-                  + rows(IMAGES + " AND i.date_added < %s ORDER BY i.date_added DESC LIMIT 50", (uid, lo)),
+        "conversations": span_rows(CONV + " AND created_at >= %s AND created_at <= %s", uid, lo, hi + MARGIN)
+                         + rows(CONV + " AND created_at < %s ORDER BY created_at DESC LIMIT 2000", (uid, lo)),
+        "function_calls": span_rows(CALLS + " AND created_at >= %s AND created_at <= %s", uid, lo, hi + MARGIN)
+                          + rows(CALLS + " AND created_at < %s ORDER BY created_at DESC LIMIT 2000", (uid, lo)),
+        "images": span_rows(IMAGES + " AND i.date_added >= %s AND i.date_added <= %s", uid, lo, hi)
+                  + rows(IMAGES + " AND i.hidden = 0 AND i.flagged = 0 AND ti.telegram_chatid IS NULL"
+                                  " AND i.date_added < %s ORDER BY i.date_added DESC LIMIT 50", (uid, lo)),
         # (the trial's successes; premium users, unlimited, need none)
-        "rounds": [] if premium else rows("SELECT started_at FROM llm_rounds WHERE user_id = %s AND outcome = 'success'"
-                                          " AND started_at <= %s", (uid, hi)),
+        "rounds": [] if premium else rows("SELECT started_at, finished_at FROM llm_rounds WHERE user_id = %s"
+                                          " AND outcome = 'success' AND started_at <= %s", (uid, hi)),
     }
-    dump(out / "users" / f"{uid}.json", record)
-    if (n + 1) % 100 == 0:
+    dump(path, record)
+    done += 1
+    if done % 100 == 0:
         print(f"  {n + 1} of {len(by_user)} users ({time.time() - t0:.0f} s)", flush=True)
-dump(out / "meta.json", {"window_utc": [start, end], "days": args.days, "completions": len(moments),
-                         "moments": len(drawn), "users": len(by_user), "seed": args.seed,
-                         "read_utc": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)})
-print(f"done: {len(by_user)} users in {time.time() - t0:.0f} s, into {out}", flush=True)
+    time.sleep(args.pace)
+meta = json.loads((out / "window.json").read_text(encoding="utf-8"))
+meta.update({"days": args.days, "moments": len(drawn), "users": len(by_user), "seed": args.seed,
+             "read_utc": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)})
+dump(out / "meta.json", meta)   # (last: the read is whole)
+print(f"done: {len(by_user)} users ({done} read now) in {time.time() - t0:.0f} s, into {out}", flush=True)

@@ -1858,8 +1858,9 @@ runners agree to 1.0e-3, leading agreement p50 58 (`cmp-560-classic-vs-v2.txt`).
 So the skip is enough to explain the difference; the control also halves
 the prompts (563-570 tokens against 1,115-1,130), so a difference of the
 runners' own past 1,000 tokens is not ruled out (a text-only control at
-1,100 tokens would rule it out; not run). foxburrow's mask is HF's (`gemma4_attention.cu`
-lo/hi: keys from q - 1023 to the image's end, the `<|image>`/`<image|>`
+1,100 tokens would rule it out; not run). foxburrow's mask is HF's
+(`gemma4_attention.cu` lo/hi: keys from q - 1023 to the image's end, the
+`<|image>`/`<image|>`
 markers causal; global layers causal), and it agrees with vLLM's classic
 runner, whose mask is HF's too; it was not compared with HF's own text
 model here. What is left between foxburrow and the classic runner (1.1e-2
@@ -2027,8 +2028,9 @@ the driver, not real requests).
   once vLLM is removed, back is the cloud chain. vLLM on the VM is not
   enabled as a service: it ran only in this work's test windows (post2's,
   the vision gate's two, the 560 control's two), each stopped after, on
-  port 8000, which the VM's firewall closes to everything outside it. Per §10 step 6 and §12 it is
-  removed only after foxburrow passes §8's gates, not before. Left out on
+  port 8000, which the VM's firewall closes to everything outside it.
+  Per §10 step 6 and §12 it is removed only after foxburrow passes §8's
+  gates, not before. Left out on
   purpose: §6B.2a's image markers (the owner: after all other work).
 
 ## Waiting on the owner (2026-10-18)

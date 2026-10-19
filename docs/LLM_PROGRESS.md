@@ -2156,16 +2156,41 @@ the VM's firewall keeps its port from glucose):
   positions), images 4.58e-3 (7,919), where vLLM's V2 runner reads an image
   of more than 1,024 tokens causally and foxburrow, as the reference does,
   does not (Block 12, part 2). Text below the engines' difference on the
-  driver's stand-in text (3.6e-3) and the engine's own warm-cache noise
-  (1.9e-3, Block 13): no loss.
+  driver's stand-in text (3.6e-3) and the engine's own warm-cache noise on
+  the driver's 40 (1.9e-3, Block 13): no loss.
 - Greedy agreement: leading tokens p50 65 (text 70, images 60); 15 of 250
-  identical (every token through each reply's end, at most 256).
+  identical (every token of the shorter answer, the longer at most one end
+  token more, at most 256).
 - Tool calls: foxburrow's 90 all valid (its grammar); vLLM's 118, 4 not.
 - One request at a time (the foxburrow half, from the daemon's own log):
   text, prompts p50 7.6K (at most 22.9K), first token p50 0.73 s (p90 2.60,
   at most 3.74), read at about 6,300 tok/s; with images, prompts p50 12.6K
   (at most 25.3K), first token p50 1.69 s (at most 4.30), the images'
   encoding p50 2.27 s beside it; replies 188-190 tok/s.
+
+**Prod's real requests at prod's rate** (`corpus_replay.py` on the corpus
+rebuilt at the proposed 44,000, `corpus-img-44000.jsonl`; one body each of
+distinct users, so each prompt read cold but for the shared system blocks,
+93% with images, each encoded anew; thinking as the bot asks it, effort low:
+a 1,024-token budget, which every reply spent, 1,025 reasoning tokens with
+the channel's close):
+
+| prod's busiest 15 minutes at | answered | first token (its thinking's) p50 / p90 / max | reply rate p50 | at once, at most (2+ / 4+ of the time) |
+|---|---|---|---|---|
+| 1x (74 requests) | 74 of 74 | 6.6 / 19.5 / 39.7 s | 93 tok/s | 11 (47% / 17%) |
+| 2x (121) | 115; 6 refused for KV room | 12.2 / 40.9 / 88.3 s | 32 tok/s | 13 (82% / 70%) |
+
+At 1x, by the daemon's own log: the images encoded in 2.25 s p50, the first
+token 4.6 s p50 (cold reads past 30K, 15 s), replies 1,192 tokens p50 of
+which 1,025 thinking, a whole reply 20 s p50 (65 s p90). Far worse than Block
+12's driver at 1x (cached first token 0.36 s, 4 at once at most) on three
+counts this replay makes its worst: every prompt cold (prod's next turn
+finds its prefix warm), every image encoded anew (the bot keeps its
+encodings, §6B.3), and the thinking, which is prod's own: every reply
+spends its whole 1,024-token budget before the text its user sees, and
+holds the card that much longer (the replay reports the reply's own text's
+first token apart from c381c051 on). The budget is the owner's (Waiting on
+the owner).
 
 ## The switchover: where it stands (LLM_DESIGN §10 step 6, 2026-10-18)
 
@@ -2277,6 +2302,14 @@ the driver, not real requests).
 - **§6B.2a's image markers: owner, 2026-10-18: "We need to discuss this at
   a later date ... come back to it only after ALL other work is
   complete."** Not built.
+- **The local model's thinking budget** (Block 14). The bot asks for
+  effort low; the daemon maps it as OpenRouter does (20% of max_tokens, at
+  least 1,024: 1,024 for the bot's 2,500), and Gemma spends all of it on
+  every real request: 1,025 tokens before the reply's text, the most of a
+  request's time on the card, and at prod's busiest rate replayed cold, up
+  to 13 conversations at once. A lower floor for this model (512 or 256: a
+  quality change, to be gated against the 1,024 replies) or thinking off
+  for it would cut that; the owner's call.
 - **The local model's history budget: 44,000 proposed** (Block 14). The
   bot gives a model its `llm_models.context_length` as the history's
   budget, counted in the model's tiktoken encoding, the system blocks, the

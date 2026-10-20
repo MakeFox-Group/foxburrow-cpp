@@ -43,7 +43,11 @@ class Gemma4Tokenizer;
 struct Gemma4ChatOptions {
     bool add_generation_prompt = true;
     bool enable_thinking = false;      // template default
-    bool preserve_thinking = true;     // template default
+    // The shipped template's default is true (every tool-call turn's thinking replayed); Google's Gemma 4 prompt
+    // formatting strips thoughts between turns and keeps them only between the function calls of the turn
+    // under way (after the last user message), which false gives. A request asks for true by
+    // chat_template_kwargs.preserve_thinking (llm_http.cpp).
+    bool preserve_thinking = false;
 };
 
 // OpenAI request messages -> the reference's template input. Throws

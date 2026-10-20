@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
                 foxburrow::Gemma4ChatOptions options;
                 options.enable_thinking = in.value("enable_thinking", false);
                 options.add_generation_prompt = in.value("add_generation_prompt", true);
+                // (the reference template's default, which this check compares against; the endpoint's is false)
+                options.preserve_thinking = in.value("preserve_thinking", true);
                 const auto messages = foxburrow::normalize_chat_messages(in.at("messages"));
                 const auto tools = in.contains("tools") ? in["tools"] : nlohmann::ordered_json();
                 const auto prompt = foxburrow::render_chat_prompt(messages, tools, options);

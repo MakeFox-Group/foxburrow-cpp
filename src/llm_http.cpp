@@ -635,8 +635,10 @@ Rendered render(const Json& body) {
     // (earlier turns' thinking stays out unless asked for: Gemma4ChatOptions::preserve_thinking)
     if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
         const auto& kw = body["chat_template_kwargs"];
-        if (kw.contains("preserve_thinking") && kw["preserve_thinking"].is_boolean())
+        if (kw.contains("preserve_thinking")) {
+            if (!kw["preserve_thinking"].is_boolean()) bad_request("chat_template_kwargs.preserve_thinking must be a boolean");
             options.preserve_thinking = kw["preserve_thinking"].get<bool>();
+        }
     }
     options.add_generation_prompt = body.value("add_generation_prompt", true);
     bool held = false;

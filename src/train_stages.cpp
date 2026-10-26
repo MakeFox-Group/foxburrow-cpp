@@ -1163,14 +1163,17 @@ std::string train_plan_overrun_key(const TrainParams& params, int cuda_index) {
     return params.request_digest + ":cuda=" + std::to_string(cuda_index);
 }
 
-// The alternative the stage's committed plan names. (Its graph form as the
-// representation names it, as train_plan_modes made it: committed_plan_graphs
-// also asks that the plan bought graph storage, which says whether the stage
-// captures, not which alternative it is.)
-TrainPlanMode committed_plan_mode() {
-    const auto plan = StageResourcePlanScope::current();
-    const bool graph = plan && plan->representation.find(std::string(kGraphTag) + "1") != std::string::npos;
-    return {graph, committed_plan_checkpoints(), committed_plan_micro_batch()};
+// The alternative a segment plan's representation names. (Its graph form as
+// the representation names it, as train_plan_modes made it:
+// committed_plan_graphs also asks that the plan bought graph storage, which
+// says whether the stage captures, not which alternative it is.)
+TrainPlanMode plan_mode_of(const std::string& representation) {
+    const auto number_after = [&](const char* tag) {
+        const auto at = representation.find(tag);
+        return at == std::string::npos ? 0 : std::atoi(representation.c_str() + at + std::strlen(tag));
+    };
+    return {representation.find(std::string(kGraphTag) + "1") != std::string::npos,
+            number_after(kCheckpointTag), number_after(kMicroTag)};
 }
 
 // Called with the exception a segment's steps ended in: an allocation the card
@@ -1178,14 +1181,34 @@ TrainPlanMode committed_plan_mode() {
 void note_train_plan_overran(const TrainJob& job, int cuda_index, const std::exception& error) {
     if (std::string_view(error.what()).find("exceeds its committed resource plan") == std::string_view::npos)
         return;
+    const auto plan = StageResourcePlanScope::current();
+    if (!plan) return;
     const auto& params = job.train();
-    const auto mode = committed_plan_mode();
+    const auto mode = plan_mode_of(plan->representation);
     const auto rung = train_plan_rung(params, mode);
+    bool again = false;
     {
         std::lock_guard lock(graph_driver_mu);
-        if (overran_plan_rungs.size() >= 4096) overran_plan_rungs.clear();
-        auto [entry, inserted] = overran_plan_rungs.try_emplace(train_plan_overrun_key(params, cuda_index), rung);
+        const auto key = train_plan_overrun_key(params, cuda_index);
+        // Bounded: one entry per request and card that ever overran. One
+        // other entry makes room, never all of them (a cleared record would
+        // offer every request its outgrown alternatives again at once).
+        if (overran_plan_rungs.size() >= 4096 && !overran_plan_rungs.count(key))
+            overran_plan_rungs.erase(overran_plan_rungs.begin());
+        auto [entry, inserted] = overran_plan_rungs.try_emplace(key, rung);
+        again = !inserted && entry->second >= rung;
         if (!inserted) entry->second = std::max(entry->second, rung);
+    }
+    if (again) {
+        // A rung already outgrown: the last alternative, which
+        // without_outgrown_plans offers when every one is outgrown (a
+        // deterministic request's only one among them), or a plan committed
+        // before the rung was.
+        spdlog::error("[train-plan] job={} cuda={} outgrew its plan (checkpoint={} graph={} micro={}) on a rung "
+                      "request {} had already outgrown on this card; if it is the last alternative, none fits",
+                      job.id(), cuda_index, mode.checkpoint, mode.graph ? 1 : 0, mode.micro,
+                      params.request_digest);
+        return;
     }
     spdlog::error("[train-plan] job={} cuda={} outgrew its plan (checkpoint={} graph={} micro={}) and the card "
                   "could not fund the excess; request {} is offered nothing that keeps as much on this card again",
@@ -2745,21 +2768,11 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 // micro-batches of half the batch, a quarter, down to one sample, whose
 // gradients accumulate before the one update (every block checkpointed: the
 // alternatives a card takes only when the whole batch fits it in no form).
-//
-// Less every alternative on a rung the request has outgrown on this card
-// (note_train_plan_overran). When that is every one, the last stays: a segment
-// offered no plan is never placed. A deterministic request's one alternative
-// stays the same way.
+// (The stage offers them less the rungs outgrown: without_outgrown_plans.)
 std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu& card,
                                             std::size_t graph_shapes) {
     std::vector<TrainPlanMode> modes;
-    const auto outgrown = train_plan_outgrown_rung(params, card.cuda_index());
-    if (params.deterministic) {
-        if (outgrown >= 0)
-            spdlog::error("[train-plan] deterministic request {} has outgrown its one alternative on cuda={}; "
-                          "offering it again", params.request_digest, card.cuda_index());
-        return {{false, 1, 0}};
-    }
+    if (params.deterministic) return {{false, 1, 0}};
     // (No captured step with Anima's text encoder or LLM adapter in it: the
     // text rows a step reads are as long as its captions, and a graph's inputs
     // are fixed. And
@@ -2802,17 +2815,27 @@ std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu
             spdlog::warn("[train] plan_only = {} names no alternative of this request (batch {}); offering all",
                          only, params.batch);
     }
-    if (outgrown < 0) return modes;
-    // (The last offered keeps least, unless [training] plan_only left one.)
-    const auto last = modes.back();
-    std::erase_if(modes, [&](const auto& mode) { return train_plan_rung(params, mode) <= outgrown; });
-    if (modes.empty()) {
-        spdlog::error("[train-plan] request {} has outgrown every alternative offered on cuda={}; offering the "
-                      "last again (checkpoint={} graph={} micro={})", params.request_digest, card.cuda_index(),
-                      last.checkpoint, last.graph ? 1 : 0, last.micro);
-        modes.push_back(last);
-    }
     return modes;
+}
+
+// A segment's alternatives as its stage offers them: the cached plans, less
+// every one on a rung the request has outgrown on this card
+// (note_train_plan_overran). Filtered here, on each read, and not in the
+// replay: the cache keeps every alternative under a key that does not change
+// when a rung is outgrown, so a stage whose plans were built ahead is not
+// rebuilt on the scheduler's thread. When every one is outgrown, the last
+// (the one that keeps least, and a deterministic request's only one) stays: a
+// segment offered no plan is never placed.
+std::vector<StageResourcePlan> without_outgrown_plans(const TrainParams& params, const Gpu& card,
+                                                      std::vector<StageResourcePlan> plans) {
+    const auto outgrown = train_plan_outgrown_rung(params, card.cuda_index());
+    if (outgrown < 0 || plans.empty()) return plans;
+    auto last = plans.back();
+    std::erase_if(plans, [&](const auto& plan) {
+        return train_plan_rung(params, plan_mode_of(plan.representation)) <= outgrown;
+    });
+    if (plans.empty()) plans.push_back(std::move(last));
+    return plans;
 }
 
 // The body of every segment plan, inside the caller's pooled Meta trace and
@@ -3088,12 +3111,10 @@ public:
             + ":" + std::to_string(weighted)
             + ":"+ std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN())
-            // (the alternatives offered change once the request outgrows a rung)
-            + ":outgrown=" + std::to_string(train_plan_outgrown_rung(job->train(), card.cuda_index()));
-        return cached_resource_plans(key, [&] {
+            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
+        return without_outgrown_plans(job->train(), card, cached_resource_plans(key, [&] {
             return sdxl_train_segment_plans(*prepared, *job, card, begin_, end_, sdxl_clip_keys(*this));
-        });
+        }));
     }
 
     void run(Lane& lane, StageBus&) override {
@@ -4561,9 +4582,7 @@ public:
         }
         auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
             + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)
-            + ":te=" + std::to_string(te)
-            // (the alternatives offered change once the request outgrows a rung)
-            + ":outgrown=" + std::to_string(train_plan_outgrown_rung(params, card.cuda_index()))), [&] {
+            + ":te=" + std::to_string(te)), [&] {
             std::vector<StageResourcePlan> alternatives;
             // The text encoder's shape twin, made outside the replay so that
             // its weights are not counted as the stage's activations (the
@@ -4649,6 +4668,7 @@ public:
             log_training_plans(*job, "train_anima_segment", card, alternatives);
             return alternatives;
         });
+        cached = without_outgrown_plans(params, card, std::move(cached));
         if (encoder) cached = with_anima_text_encoder(std::move(cached), *encoder);
         return with_anima_dit_weights(std::move(cached), *host);
     }

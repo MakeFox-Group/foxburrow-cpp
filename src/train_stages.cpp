@@ -1117,6 +1117,56 @@ bool train_graph_failed(const TrainParams& params) {
     return graph_failed_requests.count(params.request_digest) != 0;
 }
 
+// One alternative of a segment (train_plan_modes).
+struct TrainPlanMode {
+    bool graph = false;
+    int checkpoint = 0;     // train::CheckpointingScope's period
+    int micro = 0;          // samples per micro-batch; 0 = the whole batch
+};
+
+// Alternatives of a request that outgrew their plan in this process on a card
+// that could not fund the excess: the request is offered none of them again.
+// A re-run rebuilds the same plans and picks the same alternative, so the
+// request failed the same way on every retry (glucose 2026-10-26: SDXL LoRA
+// jobs whose uncheckpointed segment ran past 8.6 GiB live against a 7.3 GiB
+// plan, on a card with 0.8 GiB to spare; 109 failures from 03:49 to 09:04,
+// one job up to 15 times, a checkpointed alternative never tried).
+std::set<std::string> overran_plan_modes;   // guarded by graph_driver_mu
+
+std::string train_plan_mode_key(const TrainParams& params, const TrainPlanMode& mode) {
+    return params.request_digest + kCheckpointTag + std::to_string(mode.checkpoint) + kGraphTag
+        + (mode.graph ? "1" : "0") + kMicroTag + std::to_string(mode.micro);
+}
+
+// The alternative the stage's committed plan names.
+TrainPlanMode committed_plan_mode() {
+    const auto plan = StageResourcePlanScope::current();
+    const bool graph = plan && plan->representation.find(std::string(kGraphTag) + "1") != std::string::npos;
+    return {graph, committed_plan_checkpoints(), committed_plan_micro_batch()};
+}
+
+// Called with the exception a segment's steps ended in: an allocation the card
+// refused beyond the committed plan marks that alternative.
+void note_train_plan_overran(const TrainJob& job, const std::exception& error) {
+    if (std::string_view(error.what()).find("exceeds its committed resource plan") == std::string_view::npos)
+        return;
+    const auto& params = job.train();
+    const auto mode = committed_plan_mode();
+    {
+        std::lock_guard lock(graph_driver_mu);
+        if (overran_plan_modes.size() >= 4096) overran_plan_modes.clear();
+        overran_plan_modes.insert(train_plan_mode_key(params, mode));
+    }
+    spdlog::error("[train-plan] job={} outgrew its plan (checkpoint={} graph={} micro={}) and the card could not "
+                  "fund the excess; request {} is offered that alternative no more",
+                  job.id(), mode.checkpoint, mode.graph ? 1 : 0, mode.micro, params.request_digest);
+}
+
+bool train_plan_overran(const TrainParams& params, const TrainPlanMode& mode) {
+    std::lock_guard lock(graph_driver_mu);
+    return overran_plan_modes.count(train_plan_mode_key(params, mode)) != 0;
+}
+
 // How many step graphs each card has instantiated since the burrow started.
 // Destroying a graph does not always return all of its driver memory:
 // measured 2026-10-07 on an RTX 5090 (CUDA 13), the driver's free memory
@@ -1211,7 +1261,24 @@ void prewarm_pool(const std::vector<std::size_t>& sizes, const at::TensorOptions
 // scaler does. The host learns of it when it next reads the status words --
 // every tenth step and at the end of the segment -- which is also the only
 // time it waits for the card.
+void run_segment_steps(const TrainJob& job, const train::TrainModules& models, const torch::Device& device,
+    c10::ScalarType dtype, int begin, int end, int cuda_index,
+    const std::function<StepInputs(const TrainStep&)>& make_inputs, const StepObjective& family_objective);
+
+// run_segment_steps, and a segment that outgrew its plan marks that
+// alternative so the request's re-run takes another (note_train_plan_overran).
 void run_training_steps(const TrainJob& job, const train::TrainModules& models, const torch::Device& device,
+    c10::ScalarType dtype, int begin, int end, int cuda_index,
+    const std::function<StepInputs(const TrainStep&)>& make_inputs, const StepObjective& family_objective) {
+    try {
+        run_segment_steps(job, models, device, dtype, begin, end, cuda_index, make_inputs, family_objective);
+    } catch (const std::exception& error) {
+        note_train_plan_overran(job, error);
+        throw;
+    }
+}
+
+void run_segment_steps(const TrainJob& job, const train::TrainModules& models, const torch::Device& device,
     c10::ScalarType dtype, int begin, int end, int cuda_index,
     const std::function<StepInputs(const TrainStep&)>& make_inputs, const StepObjective& family_objective) {
     const auto& params = job.train();
@@ -2647,11 +2714,6 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 // alternatives a card takes only when the whole batch fits it in no form).
 constexpr int kCheckpointPeriods[] = {0, 4, 2, -4, 1};
 
-struct TrainPlanMode {
-    bool graph = false;
-    int checkpoint = 0;     // train::CheckpointingScope's period
-    int micro = 0;          // samples per micro-batch; 0 = the whole batch
-};
 
 std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu& card,
                                             std::size_t graph_shapes) {
@@ -2699,6 +2761,12 @@ std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu
             spdlog::warn("[train] plan_only = {} names no alternative of this request (batch {}); offering all",
                          only, params.batch);
     }
+    // Less the alternatives this request has outgrown (note_train_plan_overran).
+    // The last, which keeps the least, stays when every one has: a segment
+    // offered no plan is never placed.
+    const auto least = modes.back();
+    std::erase_if(modes, [&](const auto& mode) { return train_plan_overran(params, mode); });
+    if (modes.empty()) modes.push_back(least);
     return modes;
 }
 

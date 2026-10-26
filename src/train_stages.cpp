@@ -63,6 +63,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <random>
@@ -1158,6 +1159,7 @@ int train_plan_rung(const TrainParams& params, const TrainPlanMode& mode) {
 // (run_training_steps): the resident weights and everything the stage loads
 // before its steps are the same on every rung, so another rung would not help.
 std::map<std::string, int> overran_plan_rungs;   // guarded by graph_driver_mu
+std::deque<std::string> overran_plan_order;      // its keys, oldest first; guarded by graph_driver_mu
 
 std::string train_plan_overrun_key(const TrainParams& params, int cuda_index) {
     return params.request_digest + ":cuda=" + std::to_string(cuda_index);
@@ -1190,12 +1192,15 @@ void note_train_plan_overran(const TrainJob& job, int cuda_index, const std::exc
     {
         std::lock_guard lock(graph_driver_mu);
         const auto key = train_plan_overrun_key(params, cuda_index);
-        // Bounded: one entry per request and card that ever overran. One
-        // other entry makes room, never all of them (a cleared record would
-        // offer every request its outgrown alternatives again at once).
-        if (overran_plan_rungs.size() >= 4096 && !overran_plan_rungs.count(key))
-            overran_plan_rungs.erase(overran_plan_rungs.begin());
+        // Bounded: one entry per request and card that ever overran. The
+        // oldest makes room, never all of them (a cleared record would offer
+        // every request its outgrown alternatives again at once).
+        if (overran_plan_rungs.size() >= 4096 && !overran_plan_rungs.count(key)) {
+            overran_plan_rungs.erase(overran_plan_order.front());
+            overran_plan_order.pop_front();
+        }
         auto [entry, inserted] = overran_plan_rungs.try_emplace(key, rung);
+        if (inserted) overran_plan_order.push_back(key);
         again = !inserted && entry->second >= rung;
         if (!inserted) entry->second = std::max(entry->second, rung);
     }
@@ -1210,8 +1215,11 @@ void note_train_plan_overran(const TrainJob& job, int cuda_index, const std::exc
                       params.request_digest);
         return;
     }
+    // (Its later [train-plan] lines list every alternative: the stage leaves
+    // out the outgrown ones when it offers them, after the plans are built.)
     spdlog::error("[train-plan] job={} cuda={} outgrew its plan (checkpoint={} graph={} micro={}) and the card "
-                  "could not fund the excess; request {} is offered nothing that keeps as much on this card again",
+                  "could not fund the excess; request {} is offered nothing that keeps as much on this card again "
+                  "(unless this is its last alternative)",
                   job.id(), cuda_index, mode.checkpoint, mode.graph ? 1 : 0, mode.micro, params.request_digest);
 }
 

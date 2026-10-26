@@ -1131,7 +1131,10 @@ constexpr int kCheckpointPeriods[] = {0, 4, 2, -4, 1};
 // Where an alternative stands on the ladder train_plan_modes offers, keeping
 // the most first: the checkpointing periods in order, then micro-batches from
 // the largest down. Captured or not, the same steps keep the same activations
-// (the captured form keeps a graph pool beside them), so the two share a rung.
+// (the captured form keeps a graph pool beside them), so the two share a rung:
+// an overrun of the captured form drops the uncaptured one beside it too, the
+// safe side, since which of the two outgrew the plan is not known. The rungs
+// are an order, not consecutive (micro-batches start at 7).
 int train_plan_rung(const TrainParams& params, const TrainPlanMode& mode) {
     constexpr int periods = static_cast<int>(std::size(kCheckpointPeriods));
     if (mode.micro > 0) return periods + std::max(1, params.batch) / mode.micro;
@@ -2750,7 +2753,13 @@ std::vector<std::size_t> segment_pool_prewarm(const TrainDataset& dataset, int b
 std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu& card,
                                             std::size_t graph_shapes) {
     std::vector<TrainPlanMode> modes;
-    if (params.deterministic) return {{false, 1, 0}};
+    const auto outgrown = train_plan_outgrown_rung(params, card.cuda_index());
+    if (params.deterministic) {
+        if (outgrown >= 0)
+            spdlog::error("[train-plan] deterministic request {} has outgrown its one alternative on cuda={}; "
+                          "offering it again", params.request_digest, card.cuda_index());
+        return {{false, 1, 0}};
+    }
     // (No captured step with Anima's text encoder or LLM adapter in it: the
     // text rows a step reads are as long as its captions, and a graph's inputs
     // are fixed. And
@@ -2793,15 +2802,15 @@ std::vector<TrainPlanMode> train_plan_modes(const TrainParams& params, const Gpu
             spdlog::warn("[train] plan_only = {} names no alternative of this request (batch {}); offering all",
                          only, params.batch);
     }
-    const auto outgrown = train_plan_outgrown_rung(params, card.cuda_index());
     if (outgrown < 0) return modes;
-    const auto least = modes.back();
+    // (The last offered keeps least, unless [training] plan_only left one.)
+    const auto last = modes.back();
     std::erase_if(modes, [&](const auto& mode) { return train_plan_rung(params, mode) <= outgrown; });
     if (modes.empty()) {
-        spdlog::error("[train-plan] request {} has outgrown every alternative on cuda={}; offering the one "
-                      "that keeps least again (checkpoint={} micro={})",
-                      params.request_digest, card.cuda_index(), least.checkpoint, least.micro);
-        modes.push_back(least);
+        spdlog::error("[train-plan] request {} has outgrown every alternative offered on cuda={}; offering the "
+                      "last again (checkpoint={} graph={} micro={})", params.request_digest, card.cuda_index(),
+                      last.checkpoint, last.graph ? 1 : 0, last.micro);
+        modes.push_back(last);
     }
     return modes;
 }
@@ -3079,7 +3088,9 @@ public:
             + ":" + std::to_string(weighted)
             + ":"+ std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
+            + ":" + std::to_string(at::globalContext().allowTF32CuDNN())
+            // (the alternatives offered change once the request outgrows a rung)
+            + ":outgrown=" + std::to_string(train_plan_outgrown_rung(job->train(), card.cuda_index()));
         return cached_resource_plans(key, [&] {
             return sdxl_train_segment_plans(*prepared, *job, card, begin_, end_, sdxl_clip_keys(*this));
         });
@@ -4550,7 +4561,9 @@ public:
         }
         auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
             + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)
-            + ":te=" + std::to_string(te)), [&] {
+            + ":te=" + std::to_string(te)
+            // (the alternatives offered change once the request outgrows a rung)
+            + ":outgrown=" + std::to_string(train_plan_outgrown_rung(params, card.cuda_index()))), [&] {
             std::vector<StageResourcePlan> alternatives;
             // The text encoder's shape twin, made outside the replay so that
             // its weights are not counted as the stage's activations (the

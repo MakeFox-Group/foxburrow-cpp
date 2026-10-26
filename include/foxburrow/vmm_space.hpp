@@ -993,11 +993,20 @@ private:
                                             ExecutionKind kind, std::size_t bytes) const noexcept;
     bool fund_span_locked_(Span span, const std::string& resource,
                            std::optional<ExecutionKind> kind = std::nullopt) noexcept;
+    // Says why execution_fits_locked_ or fund_span_locked_ refused `bytes` to
+    // `owner`, with the card-wide commitment `held` it was refused against.
+    void log_execution_refusal_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
+                                       std::size_t kind, std::size_t bytes, std::size_t held) const noexcept;
     // Records `bytes` charged against `planned` remaining plan (bytes > planned).
     void note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, std::size_t bytes,
                                 std::size_t planned) noexcept;
     void refund_span_locked_(std::uintptr_t base) noexcept;
     void refund_settled_span_locked_(Span span) noexcept;
+    // log_execution_refusal_locked_'s pace (guarded by mu_): a card committed
+    // past its budget refuses every allocation, so one line a second, with
+    // the count of refusals since the last.
+    mutable std::chrono::steady_clock::time_point last_refusal_log_{};
+    mutable std::size_t refusals_unlogged_ = 0;
 
     std::atomic<DeferredRelease*> deferred_releases_{nullptr};
     std::atomic<std::size_t> external_bytes_{0};

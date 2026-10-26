@@ -2527,13 +2527,54 @@ std::size_t VmmSpace::execution_held_locked_(const ExecutionClaim* candidate,
     return add(demand.total(), failed_release_bytes_.load(std::memory_order_relaxed));
 }
 
+void VmmSpace::log_execution_refusal_locked_(const char* why, const std::shared_ptr<const std::string>& owner,
+                                             std::size_t kind, std::size_t bytes, std::size_t held) const noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_refusal_log_ < std::chrono::seconds(1)) {
+        ++refusals_unlogged_;
+        return;
+    }
+    const auto unlogged = refusals_unlogged_;
+    last_refusal_log_ = now;
+    refusals_unlogged_ = 0;
+    try {
+        // What held is made of (execution_held_locked_): every funded span,
+        // the external charges, the other claims' unspent commitments, each
+        // population's granule floor, and frees the driver failed.
+        std::size_t unspent = 0;
+        for (const auto& [name, claim] : execution_claims_) {
+            (void)name;
+            const auto remaining = execution_remaining_locked_(claim);
+            unspent += remaining.total();
+        }
+        spdlog::error("[execution-plan] dev={} owner={} kind={} requested={} REFUSED ({}): held={} budget={} "
+                      "funded durable={} workspace={} external={} granule durable={} workspace={} "
+                      "unspent_claims={} across {} claim(s) failed_release={} (+{} refusal(s) unlogged)",
+            device_, owner ? *owner : std::string("-"), kind, bytes, why, held, budget(),
+            funded_span_bytes_.bytes[0], funded_span_bytes_.bytes[1],
+            external_bytes_.load(std::memory_order_relaxed), funded_granule_bytes_[0], funded_granule_bytes_[1],
+            unspent, execution_claims_.size(), failed_release_bytes_.load(std::memory_order_relaxed), unlogged);
+    } catch (...) {}
+}
+
 bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
                                       ExecutionKind kind, std::size_t bytes) const noexcept {
     const auto held = execution_held_locked_();
-    if (abandoned() || held > budget()) return false;
+    if (abandoned()) return false;
+    if (held > budget()) {
+        // The card is committed past its budget already: nothing more is
+        // funded, inside a plan or not.
+        log_execution_refusal_locked_("card already committed past its budget", owner,
+                                      static_cast<std::size_t>(kind), bytes, held);
+        return false;
+    }
     if (!owner) return true; // The selected span is checked before its mapping can begin.
     const auto found = execution_claims_.find(*owner);
-    if (found == execution_claims_.end() || found->second.owner != owner) return false;
+    if (found == execution_claims_.end() || found->second.owner != owner) {
+        log_execution_refusal_locked_("owner holds no execution claim on this card", owner,
+                                      static_cast<std::size_t>(kind), bytes, held);
+        return false;
+    }
     const auto remaining = execution_remaining_locked_(found->second);
     const auto index = static_cast<std::size_t>(kind);
     if (bytes <= remaining.bytes[index]) return true;
@@ -2595,7 +2636,11 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
         }
         // Recheck the actual selected VA, including its edge granules, while
         // the same mutex still excludes every other admission/allocation.
-        if (execution_held_locked_() > budget()) {
+        if (const auto held = execution_held_locked_(); held > budget()) {
+            // Refused after the charge: this span's edge granules, or another
+            // population's granule floor, took held past the budget.
+            log_execution_refusal_locked_("funding the span and its edge granules passes the budget", owner,
+                                          index, span.bytes, held);
             refund_span_locked_(span.base);
             return false;
         }

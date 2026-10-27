@@ -1195,12 +1195,24 @@ void note_train_plan_overran(const TrainJob& job, int cuda_index, const std::exc
         // Bounded: one entry per request and card that ever overran. The
         // oldest makes room, never all of them (a cleared record would offer
         // every request its outgrown alternatives again at once).
-        if (overran_plan_rungs.size() >= 4096 && !overran_plan_rungs.count(key)) {
-            overran_plan_rungs.erase(overran_plan_order.front());
-            overran_plan_order.pop_front();
+        const bool known = overran_plan_rungs.count(key) != 0;
+        if (!known) {
+            if (overran_plan_rungs.size() >= 4096 && !overran_plan_order.empty()) {
+                overran_plan_rungs.erase(overran_plan_order.front());
+                overran_plan_order.pop_front();
+            }
+            // The order first: a map entry that failed to join it could never
+            // be evicted. (A failed insert below takes its key back out.)
+            overran_plan_order.push_back(key);
         }
-        auto [entry, inserted] = overran_plan_rungs.try_emplace(key, rung);
-        if (inserted) overran_plan_order.push_back(key);
+        auto [entry, inserted] = [&] {
+            try {
+                return overran_plan_rungs.try_emplace(key, rung);
+            } catch (...) {
+                if (!known) overran_plan_order.pop_back();
+                throw;
+            }
+        }();
         again = !inserted && entry->second >= rung;
         if (!inserted) entry->second = std::max(entry->second, rung);
     }
@@ -1337,7 +1349,10 @@ void run_training_steps(const TrainJob& job, const train::TrainModules& models, 
     try {
         run_segment_steps(job, models, device, dtype, begin, end, cuda_index, make_inputs, family_objective);
     } catch (const std::exception& error) {
-        note_train_plan_overran(job, cuda_index, error);
+        // (The record never replaces the error the steps ended in.)
+        try {
+            note_train_plan_overran(job, cuda_index, error);
+        } catch (...) {}
         throw;
     }
 }

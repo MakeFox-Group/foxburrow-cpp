@@ -989,10 +989,13 @@ private:
         const std::vector<std::shared_ptr<const std::string>>* completed = nullptr) const noexcept;
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,
         const std::vector<SharedAllocation>& resources) const;
+    // `quiet`: a probe whose caller falls back on refusal (reclaim_span) logs
+    // nothing; the allocation that then fails says why.
     [[nodiscard]] bool execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
-                                            ExecutionKind kind, std::size_t bytes) const noexcept;
+                                            ExecutionKind kind, std::size_t bytes,
+                                            bool quiet = false) const noexcept;
     bool fund_span_locked_(Span span, const std::string& resource,
-                           std::optional<ExecutionKind> kind = std::nullopt) noexcept;
+                           std::optional<ExecutionKind> kind = std::nullopt, bool quiet = false) noexcept;
     // Says why execution_fits_locked_ or fund_span_locked_ refused `bytes` to
     // `owner`, with the card-wide commitment `held` it was refused against.
     void log_execution_refusal_locked_(const char* why, const std::shared_ptr<const std::string>& owner,

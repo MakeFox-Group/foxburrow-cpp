@@ -990,7 +990,8 @@ private:
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,
         const std::vector<SharedAllocation>& resources) const;
     // `quiet`: a probe whose caller falls back on refusal (reclaim_span) logs
-    // nothing; the allocation that then fails says why.
+    // nothing and is not counted among the refusals unlogged; the allocation
+    // that then fails says why.
     [[nodiscard]] bool execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
                                             ExecutionKind kind, std::size_t bytes,
                                             bool quiet = false) const noexcept;

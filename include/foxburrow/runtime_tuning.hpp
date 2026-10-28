@@ -116,6 +116,10 @@ struct SdxlTuning {
     // [sdxl] fp8_kernels = handwritten: the promoted master stores the GEGLU projection's
     // rows interleaved for the fused epilogue (sdxl_fp8::interleave_geglu_rows).
     bool fp8_geglu_interleave = false;
+    // [sdxl] sage: the UNet's self-attention on SageAttention2++ (INT8 QK, FP8 PV, fp32
+    // online softmax; sage_attention.hpp) where the card has e4m3 tensor cores. Cross-
+    // attention (77 text tokens) stays on fp16 flash. Near-exact, not exact: off by default.
+    bool sage_enabled = false;
 };
 
 struct RuntimeTuning {

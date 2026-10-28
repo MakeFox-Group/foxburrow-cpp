@@ -14,6 +14,8 @@
 #include "foxburrow/dit_common.hpp"
 
 #include "foxburrow/regional.hpp"
+#include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/sage_attention.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/train_autograd.hpp"
@@ -351,8 +353,15 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
     }
 
-    auto out = foxburrow::managed_attention(
-        q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
+    // [sdxl] sage: self-attention on SageAttention2++ where the card has e4m3 tensor cores,
+    // as Anima runs it (cosmos_dit.cpp). Never inside a training step: the quantised kernel
+    // records no backward. Cross-attention keeps fp16 flash.
+    const bool sage = !context.defined() && foxburrow::runtime_tuning().sdxl.sage_enabled
+        && !train::StageThreadAutograd::active() && !(at::GradMode::is_enabled() && q.requires_grad())
+        && foxburrow::sage_fp8_supported(q.device())
+        && (q.scalar_type() == torch::kHalf || q.scalar_type() == torch::kBFloat16) && (D == 64 || D == 128);
+    auto out = sage ? foxburrow::sage_attn_fp8(q, k, v, /*is_causal=*/false)
+                    : foxburrow::managed_attention(q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
 
     out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
     // to_out = [Linear, Dropout(0)]: the linear alone, with the skip in its epilogue

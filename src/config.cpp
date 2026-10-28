@@ -1174,6 +1174,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (kernels != "cublas" && kernels != "handwritten")
             throw std::runtime_error("[sdxl] fp8_kernels must be cublas or handwritten, not " + kernels);
         c.sdxl.fp8_handwritten = kernels == "handwritten";
+        c.sdxl.sage = get_or<bool>(*s, "sage", c.sdxl.sage);
         c.sdxl.fp8_kernel_table = get_or<std::string>(*s, "fp8_kernel_table", "");
         // (a relative table path is the INI's neighbour, not the daemon's working directory's)
         if (!c.sdxl.fp8_kernel_table.empty() && c.sdxl.fp8_kernel_table.is_relative())

@@ -701,6 +701,7 @@ struct SdxlConfig {
     // different promoted master (its own cache key).
     bool fp8_handwritten      = false;
     std::filesystem::path fp8_kernel_table;
+    bool sage                 = false;  // self-attention on SageAttention2++ (SdxlTuning::sage_enabled)
 };
 
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).

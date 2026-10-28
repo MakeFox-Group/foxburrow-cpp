@@ -36,8 +36,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <type_traits>
+#include <vector>
 
 namespace foxburrow {
 
@@ -330,12 +332,13 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, cons
         && !(tuning.fp8_protect_ffn_down && name.ends_with(".ff.net.2.weight"));
 }
 namespace {
-// The per-tensor quantise in two fused passes over the source, split across a
-// few threads: |x| max, then x / scale, clamp, e4m3 cast per element. The torch
+// The per-tensor quantise in two passes over the source, split across a few
+// threads: |x| max, then x / scale, clamp, e4m3 cast per element. The torch
 // expression it replaces made six single-threaded fp32 passes (the preparation
 // thread runs ATen at one thread); with fp8 on, the sdxl_gpu_bake stage spent
-// 11-13 s per new LoRA stack on maltose, nearly all of it here. Same arithmetic in the same order, so the same bytes: fp32 divide
-// by the fp32 scale, NaN kept by the clamp, c10's own e4m3 conversion.
+// 11-13 s per new LoRA stack on maltose, nearly all of it here. Same
+// arithmetic, so the same bytes: fp32 divide by the fp32 scale, NaN kept by
+// the clamp, c10's own e4m3 conversion.
 //
 // Four workers, fixed, as parallel_memcpy's three in the GPU bake beside it:
 // the preparation scope holds ATen to one thread, and these plain threads add
@@ -369,24 +372,50 @@ std::array<torch::Tensor, 3> quantize_sdxl_per_tensor(const torch::Tensor& sourc
         for (auto& helper : helpers)
             if (helper.joinable()) helper.join();
     };
+    // Half and bf16 are 16-bit patterns, which makes both passes cheap without
+    // changing a result. With the sign cleared, a pattern's integer order IS
+    // its magnitude order (NaNs sort above Inf), so the max is an integer max.
+    // And x / scale, clamp, e4m3 is a function of the pattern alone, so it is
+    // evaluated once per magnitude that occurs (at most 32768, about 16k for
+    // weights within +-1) through c10's own conversion and then looked up:
+    // c10's float -> e4m3 is scalar bit work (~15 ns an element on maltose)
+    // and was most of this function's time. Negation commutes with the divide,
+    // the clamp and the cast (each is sign-symmetric), so a negative pattern's
+    // byte is its magnitude's with the sign bit set.
+    constexpr bool kSixteenBit = !std::is_same_v<T, float>;
+    constexpr std::uint16_t kInfinity = std::is_same_v<T, c10::Half> ? 0x7c00 : 0x7f80;
     std::array<float, kWorkers> maxima{};
+    std::array<std::uint16_t, kWorkers> patterns{};
     std::array<bool, kWorkers> nan{};
     split([&](std::size_t w, std::size_t begin, std::size_t end) {
-        float maximum = 0;
-        bool seen_nan = false;
-        for (std::size_t i = begin; i < end; ++i) {
-            const float magnitude = std::fabs(static_cast<float>(values[i]));
-            seen_nan |= magnitude != magnitude;
-            maximum = magnitude > maximum ? magnitude : maximum;
+        if constexpr (kSixteenBit) {
+            std::uint16_t largest = 0;
+            for (std::size_t i = begin; i < end; ++i)
+                largest = std::max<std::uint16_t>(largest, values[i].x & 0x7fff);
+            patterns[w] = largest;
+        } else {
+            float maximum = 0;
+            bool seen_nan = false;
+            for (std::size_t i = begin; i < end; ++i) {
+                const float magnitude = std::fabs(values[i]);
+                seen_nan |= magnitude != magnitude;
+                maximum = magnitude > maximum ? magnitude : maximum;
+            }
+            maxima[w] = maximum;
+            nan[w] = seen_nan;
         }
-        maxima[w] = maximum;
-        nan[w] = seen_nan;
     });
     float maximum = 0;
     bool seen_nan = false;
+    std::uint16_t largest = 0;
     for (std::size_t w = 0; w < workers; ++w) {
         maximum = std::max(maximum, maxima[w]);
         seen_nan |= nan[w];
+        largest = std::max(largest, patterns[w]);
+    }
+    if constexpr (kSixteenBit) {
+        seen_nan = largest > kInfinity;
+        maximum = static_cast<float>(T(largest, T::from_bits()));
     }
     // As ATen's max: a NaN anywhere is the maximum, and a NaN scale becomes 1.
     double scale = seen_nan ? 1 : (maximum > 0 ? maximum / fp8::kE4M3Max : 1);
@@ -395,13 +424,28 @@ std::array<torch::Tensor, 3> quantize_sdxl_per_tensor(const torch::Tensor& sourc
     auto matrix = torch::empty(source.sizes(), source.options().dtype(torch::kFloat8_e4m3fn));
     const float divisor = scalar.item<float>();
     const auto limit = static_cast<float>(fp8::kE4M3Max);
+    const auto quantise = [&](float x) {
+        const float v = x / divisor;
+        return c10::Float8_e4m3fn(v != v ? v : std::min(std::max(v, -limit), limit));
+    };
     auto* out = matrix.data_ptr<c10::Float8_e4m3fn>();
-    split([&](std::size_t, std::size_t begin, std::size_t end) {
-        for (std::size_t i = begin; i < end; ++i) {
-            const float v = static_cast<float>(values[i]) / divisor;
-            out[i] = c10::Float8_e4m3fn(v != v ? v : std::min(std::max(v, -limit), limit));
-        }
-    });
+    if constexpr (kSixteenBit) {
+        // Every magnitude up to the largest present, or all of them past a NaN.
+        std::vector<std::uint8_t> table(static_cast<std::size_t>(largest) + 1);
+        for (std::size_t bits = 0; bits < table.size(); ++bits)
+            table[bits] = quantise(static_cast<float>(T(static_cast<std::uint16_t>(bits), T::from_bits()))).x;
+        auto* bytes = reinterpret_cast<std::uint8_t*>(out);
+        split([&](std::size_t, std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                const std::uint16_t bits = values[i].x;
+                bytes[i] = table[bits & 0x7fff] | static_cast<std::uint8_t>((bits >> 8) & 0x80);
+            }
+        });
+    } else {
+        split([&](std::size_t, std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) out[i] = quantise(values[i]);
+        });
+    }
     return std::array<torch::Tensor, 3>{matrix, scalar, torch::Tensor{}};
 }
 }  // namespace

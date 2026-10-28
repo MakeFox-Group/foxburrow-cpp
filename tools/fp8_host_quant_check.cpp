@@ -108,6 +108,17 @@ int main() {
         tiny[0][1] = -0.0;
         check(type + " subnormals and -0", tiny.to(dtype));
         check(type + " only subnormals", (torch::randn({1280, 1280}) * (dtype == torch::kHalf ? 1e-6 : 1e-39)).to(dtype));
+        if (dtype != torch::kFloat) {
+            // Every 16-bit pattern, so every entry of the fused pass's lookup
+            // table is compared: once with NaN and Inf present (scale 1), once
+            // with every finite pattern only (scale = largest finite / 448).
+            const auto every = torch::arange(65536, torch::kInt32).to(torch::kInt16).view(dtype).reshape({256, 256});
+            check(type + " every pattern", every.clone());
+            const auto infinity = dtype == torch::kHalf ? 0x7c00 : 0x7f80;
+            const auto magnitude = torch::arange(65536, torch::kInt32).bitwise_and(0x7fff);
+            const auto finite = every.reshape({-1}).index({magnitude.lt(infinity)}).reshape({-1, 2});
+            check(type + " every finite pattern", finite.clone());
+        }
     }
     std::printf("%s\n", failures ? "FAILED" : "all identical");
     return failures ? 1 : 0;

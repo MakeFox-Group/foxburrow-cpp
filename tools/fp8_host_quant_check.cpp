@@ -113,11 +113,12 @@ struct CheckClaim final : foxburrow::HostStorageClaim {
 // The promote end to end, as prepare_sdxl_fp8_host runs it: plan a small
 // UNet-shaped bag, reserve exactly the plan, fill it (the worker pool and, per
 // channel, the torch path), then compare every output with its reference.
-void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel) {
+void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel, bool interleave = false) {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
     tuning.fp8_per_channel = per_channel;
     tuning.fp8_protect_ffn_down = false;
+    tuning.fp8_geglu_interleave = interleave;
     const std::string block = "down_blocks.2.attentions.0.transformer_blocks.3.";
     foxburrow::Weights clean("check.clean", "", dtype, -1);
     const auto add = [&](const std::string& key, std::vector<std::int64_t> shape, double spread) {
@@ -127,6 +128,8 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     add(block + "attn2.to_k.weight", {1280, 2048}, 0.03);
     add(block + "ff.net.0.proj.weight", {10240, 1280}, 0.02);
     add(block + "ff.net.2.weight", {1280, 5120}, 0.02);
+    add(block + "ff.net.0.proj.weight", {10240, 1280}, 0.02);   // the GEGLU projection
+    add(block + "ff.net.0.proj.bias", {10240}, 0.01);
     add(block + "attn1.to_out.0.bias", {1280}, 0.01);              // kept: not a 2-D weight
     add(block + "norm1.weight", {1280}, 1.0);                       // kept
     add("down_blocks.2.resnets.0.conv1.weight", {1280, 640, 3, 3}, 0.02);   // kept: not in a block
@@ -159,11 +162,17 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
         return;
     }
     std::size_t outputs = 0;
+    // With interleave, the GEGLU projection's rows (weight and bias) must come out in
+    // exactly the order the hand-written epilogue reads: interleave_geglu_rows'.
+    const auto order = [&](const std::string& key, const torch::Tensor& t) {
+        return interleave && (key.ends_with("ff.net.0.proj.weight") || key.ends_with("ff.net.0.proj.bias"))
+            ? foxburrow::sdxl_fp8::interleave_geglu_rows(t) : t;
+    };
     for (const auto& key : clean.keys()) {
         const auto& source = *clean.get(key);
         if (!foxburrow::sdxl_fp8_selected(key, source, tuning)) {
             const auto* kept = storage.get(key);
-            ok = ok && kept && same_bytes(*kept, source.contiguous());
+            ok = ok && kept && same_bytes(*kept, order(key, source.contiguous()));
             ++outputs;
             continue;
         }
@@ -179,7 +188,7 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
             : per_channel ? foxburrow::quantize_sdxl_host_tensor(source, tuning)
                           : [&] { const auto r = reference(source);
                                   return std::array<torch::Tensor, 3>{r[0], r[1], torch::Tensor{}}; }();
-        ok = ok && matrix && scale && same_bytes(*matrix, expected[0]) && same_bytes(*scale, expected[1])
+        ok = ok && matrix && scale && same_bytes(*matrix, order(key, expected[0])) && same_bytes(*scale, expected[1])
             && (residual != nullptr) == expected[2].defined() && (!residual || same_bytes(*residual, expected[2]));
         outputs += expected[2].defined() ? 3 : 2;
     }
@@ -287,6 +296,8 @@ int main() {
     check_fill("fill: bf16, per-tensor", torch::kBFloat16, false);
     check_fill("fill: half, per-channel", torch::kHalf, true);
     check_fill("fill: float, per-tensor", torch::kFloat, false);
+    check_fill("fill: half, GEGLU interleaved", torch::kHalf, false, true);
+    check_fill("fill: bf16, GEGLU interleaved", torch::kBFloat16, false, true);
     check_strided_refused();
     std::printf("%s\n", failures ? "FAILED" : "all identical");
     return failures ? 1 : 0;

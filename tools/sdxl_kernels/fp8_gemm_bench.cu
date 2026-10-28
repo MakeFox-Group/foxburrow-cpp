@@ -1,0 +1,234 @@
+// fp8_gemm_bench: every hand-written FP8 GEMM variant (fp8_gemm.cuh) against cuBLASLt's best
+// FP8 algorithm, on every shape in a census file ("M N K bias" per line). Each variant's
+// output is checked against cuBLASLt's before its time counts. Output: one TSV line per
+// (shape, variant) plus a per-shape winner line.
+//
+// nvcc -O3 -std=c++20 -arch=sm_89 fp8_gemm_bench.cu -o fp8_gemm_bench -lcublasLt
+// fp8_gemm_bench <cuda index> <shapes file> [min M]
+#include "../../src/sdxl_fp8_gemm_kernels.cuh"
+
+#include <cublasLt.h>
+#include <cuda_fp8.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+
+#define CHECK(x)                                                                            \
+    do {                                                                                    \
+        auto e_ = (x);                                                                      \
+        if (e_ != cudaSuccess) {                                                            \
+            std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); \
+            std::exit(1);                                                                   \
+        }                                                                                   \
+    } while (0)
+
+using Launch = std::function<cudaError_t(const uint8_t*, const uint8_t*, __half*, const __half*, const float*,
+                                         const float*, int, int, int, cudaStream_t)>;
+struct Variant {
+    const char* name;
+    Launch run;
+};
+
+template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
+Variant variant(const char* name) {
+    return {name, [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const float* sa,
+                     const float* sb, int M, int N, int K, cudaStream_t s) {
+                return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(
+                    A, B, D, bias, nullptr, sa, sb, M, N, K, s);
+            }};
+}
+
+static float time_ms(const std::function<void()>& run) {
+    for (int i = 0; i < 3; ++i) run();
+    CHECK(cudaDeviceSynchronize());
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    std::vector<float> v;
+    for (int r = 0; r < 7; ++r) {
+        cudaEventRecord(a);
+        for (int i = 0; i < 20; ++i) run();
+        cudaEventRecord(b);
+        cudaEventSynchronize(b);
+        float ms;
+        cudaEventElapsedTime(&ms, a, b);
+        v.push_back(ms / 20);
+    }
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    std::sort(v.begin(), v.end());
+    return v[3];
+}
+
+// cuBLASLt reference: D[M,N] (row-major) = A[M,K] . B[N,K]^T, fp32 accumulate, fp16 out, + bias.
+// Column-major view: D^T[N,M] = B[N,K] . A^T, i.e. op(B)=T on a K x N matrix, op(A)=N on K x M.
+struct Lt {
+    cublasLtHandle_t h;
+    Lt() { cublasLtCreate(&h); }
+    float best(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, int M, int N, int K) {
+        cublasLtMatmulDesc_t desc;
+        cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+        if (bias) {
+            const cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+            const cudaDataType_t bt = CUDA_R_16F;
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt));
+        }
+        cublasLtMatrixLayout_t la, lb, lc;
+        cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, K, N, K);
+        cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, K, M, K);
+        cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, N, M, N);
+        cublasLtMatmulPreference_t pref;
+        cublasLtMatmulPreferenceCreate(&pref);
+        const size_t ws = 0;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+        std::vector<cublasLtMatmulHeuristicResult_t> r(32);
+        int found = 0;
+        cublasLtMatmulAlgoGetHeuristic(h, desc, la, lb, lc, lc, pref, 32, r.data(), &found);
+        const float alpha = 1.f, beta = 0.f;
+        float best = 1e30f;
+        int best_i = -1;
+        for (int i = 0; i < found; ++i) {
+            if (r[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            const auto run = [&] {
+                cublasLtMatmul(h, desc, &alpha, B, la, A, lb, &beta, D, lc, D, lc, &r[i].algo, nullptr, 0, 0);
+            };
+            if (cublasLtMatmul(h, desc, &alpha, B, la, A, lb, &beta, D, lc, D, lc, &r[i].algo, nullptr, 0, 0) !=
+                CUBLAS_STATUS_SUCCESS)
+                continue;
+            const float t = time_ms(run);
+            if (t < best) best = t, best_i = i;
+        }
+        // Leave the best algorithm's output in D for the correctness reference.
+        if (best_i >= 0)
+            cublasLtMatmul(h, desc, &alpha, B, la, A, lb, &beta, D, lc, D, lc, &r[best_i].algo, nullptr, 0, 0);
+        cudaDeviceSynchronize();
+        cublasLtMatmulPreferenceDestroy(pref);
+        cublasLtMatrixLayoutDestroy(la);
+        cublasLtMatrixLayoutDestroy(lb);
+        cublasLtMatrixLayoutDestroy(lc);
+        cublasLtMatmulDescDestroy(desc);
+        return best;
+    }
+};
+
+int main(int argc, char** argv) {
+    const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
+    const char* shapes_file = argc > 2 ? argv[2] : "sdxl_gemm_shapes.txt";
+    const int min_m = argc > 3 ? std::atoi(argv[3]) : 16;
+    CHECK(cudaSetDevice(dev));
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, dev);
+    std::printf("# %s sm%d%d x%d\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+
+    const std::vector<Variant> variants = {
+#define V(BM, BN, BK, WM, WN, ST, PR, GR, MB)                                                               \
+    variant<BM, BN, BK, WM, WN, ST, PR, GR, MB>("t" #BM "x" #BN "_k" #BK "_w" #WM "x" #WN "_s" #ST "_p" #PR \
+                                                "_g" #GR "_b" #MB),
+#include "fp8_variants.inc"
+#undef V
+    };
+
+    std::ifstream in(shapes_file);
+    struct Shape { int m, n, k, bias; };
+    std::vector<Shape> shapes;
+    for (Shape s; in >> s.m >> s.n >> s.k >> s.bias;)
+        if (s.m >= min_m && s.k % 64 == 0 && s.n % 8 == 0) shapes.push_back(s);
+    std::printf("# %zu shapes\n", shapes.size());
+
+    size_t max_a = 0, max_b = 0, max_d = 0;
+    for (const auto& s : shapes) {
+        max_a = std::max(max_a, size_t(s.m) * s.k);
+        max_b = std::max(max_b, size_t(s.n) * s.k);
+        max_d = std::max(max_d, size_t(s.m) * s.n);
+    }
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-2.f, 2.f);
+    std::vector<__nv_fp8_e4m3> ha(max_a), hb(max_b);
+    for (auto& x : ha) x = __nv_fp8_e4m3(u(rng));
+    for (auto& x : hb) x = __nv_fp8_e4m3(u(rng) * 0.05f);
+    std::vector<__half> hbias(16384);
+    for (auto& x : hbias) x = __float2half(u(rng) * 0.1f);
+    uint8_t *A, *B;
+    __half *D, *Dref, *bias;
+    float* one;
+    CHECK(cudaMalloc(&A, max_a));
+    CHECK(cudaMalloc(&B, max_b));
+    CHECK(cudaMalloc(&D, max_d * 2));
+    CHECK(cudaMalloc(&Dref, max_d * 2));
+    CHECK(cudaMalloc(&bias, hbias.size() * 2));
+    CHECK(cudaMalloc(&one, 4));
+    CHECK(cudaMemcpy(A, ha.data(), max_a, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(B, hb.data(), max_b, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(bias, hbias.data(), hbias.size() * 2, cudaMemcpyHostToDevice));
+    const float f1 = 1.f;
+    CHECK(cudaMemcpy(one, &f1, 4, cudaMemcpyHostToDevice));
+
+    // Exact reference on 4096 sampled outputs: the dot product in double from the same fp8
+    // bytes, plus bias. Both cuBLAS and every variant are scored against it; a variant
+    // passes if it is no further from exact than cuBLAS is (plus half an fp16 ulp's worth).
+    std::vector<float> fa(max_a), fb(max_b);
+    for (size_t i = 0; i < max_a; ++i) fa[i] = float(ha[i]);
+    for (size_t i = 0; i < max_b; ++i) fb[i] = float(hb[i]);
+    const auto exact_error = [&](const std::vector<__half>& out, const Shape& s, const std::vector<size_t>& at,
+                                 double& scale) {
+        double worst = 0;
+        scale = 0;
+        for (const auto idx : at) {
+            const size_t r = idx / s.n, c = idx % s.n;
+            double v = s.bias ? __half2float(hbias[c]) : 0.0;
+            for (int k = 0; k < s.k; ++k) v += double(fa[r * s.k + k]) * fb[c * s.k + k];
+            scale = std::max(scale, std::fabs(v));
+            worst = std::max(worst, std::fabs(double(__half2float(out[idx])) - v));
+        }
+        return worst;
+    };
+
+    Lt lt;
+    std::vector<__half> got(max_d), ref(max_d);
+    std::printf("M\tN\tK\tbias\tvariant\tms\tcublas_ms\tspeedup\terr_ours\terr_cublas\n");
+    double total_cublas = 0, total_best = 0;
+    for (const auto& s : shapes) {
+        const __half* b = s.bias ? bias : nullptr;
+        const float tc = lt.best(A, B, Dref, b, s.m, s.n, s.k);
+        const size_t nd = size_t(s.m) * s.n;
+        CHECK(cudaMemcpy(ref.data(), Dref, nd * 2, cudaMemcpyDeviceToHost));
+        std::vector<size_t> at(4096);
+        std::uniform_int_distribution<size_t> pick(0, nd - 1);
+        for (auto& i : at) i = pick(rng);
+        double scale = 0;
+        const double cublas_err = exact_error(ref, s, at, scale) / std::max(scale, 1e-9);
+        float best = 1e30f;
+        const char* best_name = "-";
+        for (const auto& v : variants) {
+            CHECK(cudaMemset(D, 0, nd * 2));
+            if (v.run(A, B, D, b, one, one, s.m, s.n, s.k, 0) != cudaSuccess) continue;
+            CHECK(cudaDeviceSynchronize());
+            CHECK(cudaMemcpy(got.data(), D, nd * 2, cudaMemcpyDeviceToHost));
+            const double ours_err = exact_error(got, s, at, scale) / std::max(scale, 1e-9);
+            float t = 1e30f;
+            if (ours_err <= cublas_err + 3e-4) t = time_ms([&] { v.run(A, B, D, b, one, one, s.m, s.n, s.k, 0); });
+            std::printf("%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%.2e\n", s.m, s.n, s.k, s.bias, v.name,
+                        t < 1e29f ? t : -1.f, tc, t < 1e29f ? tc / t : 0.f, ours_err, cublas_err);
+            if (t < best) best = t, best_name = v.name;
+        }
+        std::printf("BEST\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.m, s.n, s.k, s.bias, best_name, best, tc,
+                    tc / best);
+        std::fflush(stdout);
+        total_cublas += tc;
+        total_best += std::min(best, tc);
+    }
+    std::printf("# sum over shapes: cublas %.3f ms, best-of(ours,cublas) %.3f ms\n", total_cublas, total_best);
+    return 0;
+}

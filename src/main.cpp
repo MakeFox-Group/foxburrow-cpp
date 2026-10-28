@@ -34,6 +34,7 @@
 #include "foxburrow/fp8_calib_cache.hpp"
 #include "foxburrow/fp8_weight_cache.hpp"
 #include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/sdxl_fp8_gemm.hpp"
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
@@ -1030,6 +1031,8 @@ int main(int argc, char** argv) {
             rt.sdxl.fp8_act_headroom        = static_cast<float>(ini.sdxl.fp8_act_headroom);
             rt.sdxl.fp8_dynamic_act         = ini.sdxl.fp8_dynamic_act;
             rt.sdxl.fp8_calib_forwards      = ini.sdxl.fp8_calib_forwards;
+            rt.sdxl.fp8_geglu_interleave    = ini.sdxl.fp8_handwritten;
+            foxburrow::sdxl_fp8::configure(ini.sdxl.fp8_handwritten, ini.sdxl.fp8_kernel_table);
             rt.safetensors_read_threads     = ini.defaults.safetensors_read_threads;
             rt.safetensors_read_chunk_mib   = ini.defaults.safetensors_read_chunk_mib;
             rt.checkpoints_dir              = ini.dirs.checkpoints.string();

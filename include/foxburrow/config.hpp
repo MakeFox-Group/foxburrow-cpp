@@ -694,6 +694,13 @@ struct SdxlConfig {
     double fp8_act_headroom   = 8.0;    // padding on the frozen activation scale
     bool fp8_dynamic_act      = false;  // per-call activation amax instead
     int  fp8_calib_forwards   = 64;     // forwards observed before auto-leaving calibration
+    // fp8_kernels: "cublas" (default) or "handwritten" -- the hand-written GEMMs with the
+    // block's residual adds and GEGLU in their epilogues (sdxl_fp8_gemm.hpp). Their choices
+    // per card and shape come from fp8_kernel_table (a relative path is the INI's
+    // neighbour). Handwritten also stores the GEGLU projection's rows interleaved, a
+    // different promoted master (its own cache key).
+    bool fp8_handwritten      = false;
+    std::filesystem::path fp8_kernel_table;
 };
 
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).

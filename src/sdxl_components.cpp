@@ -6,6 +6,7 @@
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
 #include "foxburrow/host_parallel.hpp"
+#include "foxburrow/sdxl_fp8_gemm.hpp"
 #include "foxburrow/cpu_preparation_scope.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
@@ -297,10 +298,24 @@ namespace {
 ContentKey unet_fp8_key(const ContentKey& base, const SdxlTuning& tuning) {
     ContentKey k;
     k.ref  = base.ref;   // same family + subkind => same pool, same evict priority class
+    // (":geglu=1" -- the GEGLU projections' rows interleaved for the hand-written epilogue
+    // -- is a different master: absent, the key is exactly what it always was.)
     k.hash = payload_hash_of(base.hash.digest.hex() + ":fp8:pc="
         + (tuning.fp8_per_channel ? "1" : "0") + ":protect="
-        + (tuning.fp8_protect_ffn_down ? "1" : "0"));
+        + (tuning.fp8_protect_ffn_down ? "1" : "0")
+        + (tuning.fp8_geglu_interleave ? ":geglu=1" : ""));
     return k;
+}
+
+// The GEGLU projection ([value W | gate W] rows) as the hand-written epilogue reads it:
+// output row r holds source row geglu_source_row(r, W) (sdxl_fp8::interleave_geglu_rows).
+bool geglu_projection(const std::string& name) {
+    return name.ends_with(".ff.net.0.proj.weight") || name.ends_with(".ff.net.0.proj.bias");
+}
+std::size_t geglu_source_row(std::size_t row, std::size_t width) {
+    constexpr std::size_t group = sdxl_fp8::kGegluGroup;
+    const std::size_t pair = row / (2 * group), half = (row / group) % 2, j = row % group;
+    return half * width + pair * group + j;
 }
 // Walk the UNet's transformer linears exactly as the promotion does, so the shell pass
 // and the quantise pass can never disagree about WHICH layers are fp8.
@@ -353,8 +368,12 @@ bool fused_sdxl_quantise(c10::ScalarType type) {
 // any thread (prepare_sdxl_fp8_host runs whole tensors on a worker pool).
 // Writes count e4m3 bytes to `out`, split over `workers` threads (1: this
 // thread only), and returns the fp32 divisor, the stored weight scale.
+// geglu_row_len > 0: the matrix is a GEGLU projection of rows that long, written in the
+// interleaved row order (geglu_source_row). The scale is a max, which row order cannot
+// change, so every byte is the plain pass's byte, moved.
 template <class T>
-float quantize_e4m3(const T* values, std::size_t count, std::uint8_t* out, std::size_t workers) {
+float quantize_e4m3(const T* values, std::size_t count, std::uint8_t* out, std::size_t workers,
+                    std::size_t geglu_row_len = 0) {
     constexpr std::size_t kWorkers = kFp8HostWorkers, kMinSplit = std::size_t{1} << 20;
     workers = std::min(count < kMinSplit ? std::size_t{1} : workers, kWorkers);
     const auto split = [&](auto&& fn) { host_parallel_for(count, workers, kMinSplit, fn); };
@@ -417,34 +436,45 @@ float quantize_e4m3(const T* values, std::size_t count, std::uint8_t* out, std::
         const float v = x / divisor;
         return c10::Float8_e4m3fn(v != v ? v : std::min(std::max(v, -limit), limit)).x;
     };
-    if constexpr (kSixteenBit) {
-        // Every magnitude up to the largest present, or all of them past a NaN.
-        // On the stack, not the heap: this runs on pool workers, which must
-        // not throw.
-        std::array<std::uint8_t, 0x8000> table;
+    // Every magnitude up to the largest present, or all of them past a NaN. On the
+    // stack, not the heap: this runs on pool workers, which must not throw.
+    std::array<std::uint8_t, 0x8000> table;
+    if constexpr (kSixteenBit)
         for (std::size_t bits = 0; bits <= largest; ++bits)
             table[bits] = quantise(static_cast<float>(T(static_cast<std::uint16_t>(bits), T::from_bits())));
-        split([&](std::size_t, std::size_t begin, std::size_t end) {
-            for (std::size_t i = begin; i < end; ++i) {
-                const std::uint16_t bits = values[i].x;
-                out[i] = table[bits & 0x7fff] | static_cast<std::uint8_t>((bits >> 8) & 0x80);
+    const auto convert = [&](std::size_t from, std::size_t to, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            if constexpr (kSixteenBit) {
+                const std::uint16_t bits = values[from + i].x;
+                out[to + i] = table[bits & 0x7fff] | static_cast<std::uint8_t>((bits >> 8) & 0x80);
+            } else {
+                out[to + i] = quantise(values[from + i]);
             }
-        });
+        }
+    };
+    if (geglu_row_len == 0) {
+        split([&](std::size_t, std::size_t begin, std::size_t end) { convert(begin, begin, end - begin); });
     } else {
-        split([&](std::size_t, std::size_t begin, std::size_t end) {
-            for (std::size_t i = begin; i < end; ++i) out[i] = quantise(values[i]);
+        const std::size_t rows = count / geglu_row_len;
+        host_parallel_for(rows, workers, 1, [&](std::size_t, std::size_t begin, std::size_t end) {
+            for (std::size_t r = begin; r < end; ++r)
+                convert(geglu_source_row(r, rows / 2) * geglu_row_len, r * geglu_row_len, geglu_row_len);
         });
     }
     return divisor;
 }
 
 // quantize_e4m3 over a contiguous half / bf16 / float tensor's memory.
-float quantize_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, std::size_t workers) {
+float quantize_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, std::size_t workers,
+                           std::size_t geglu_row_len = 0) {
     const auto count = static_cast<std::size_t>(source.numel());
     switch (source.scalar_type()) {
-        case torch::kHalf: return quantize_e4m3(source.const_data_ptr<c10::Half>(), count, out, workers);
-        case torch::kBFloat16: return quantize_e4m3(source.const_data_ptr<c10::BFloat16>(), count, out, workers);
-        case torch::kFloat: return quantize_e4m3(source.const_data_ptr<float>(), count, out, workers);
+        case torch::kHalf:
+            return quantize_e4m3(source.const_data_ptr<c10::Half>(), count, out, workers, geglu_row_len);
+        case torch::kBFloat16:
+            return quantize_e4m3(source.const_data_ptr<c10::BFloat16>(), count, out, workers, geglu_row_len);
+        case torch::kFloat:
+            return quantize_e4m3(source.const_data_ptr<float>(), count, out, workers, geglu_row_len);
         default: throw std::logic_error("SDXL fp8 host quantise: no fused pass for this dtype");
     }
 }
@@ -601,16 +631,25 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
         float* scale;
         void* copy;              // or, when `copying`, copy the source here
         bool copying;
+        std::size_t geglu_row_len;   // > 0: a GEGLU projection, rows written interleaved
     };
     std::vector<Job> jobs;
     std::size_t quantized = 0, copied_bytes = 0;
     for (const auto& name : clean.keys()) {
         const auto& source = *clean.get(name);
+        // The GEGLU projection's rows (and its bias) interleaved for the hand-written
+        // epilogue; the module side reads tuning.fp8_geglu_interleave the same way.
+        const bool interleave = tuning.fp8_geglu_interleave && geglu_projection(name);
+        const std::size_t row_len = !interleave ? 0
+            : source.dim() == 1 ? 1 : static_cast<std::size_t>(source.numel() / source.size(0));
+        if (interleave && (source.size(0) % (2 * sdxl_fp8::kGegluGroup) || !source.is_contiguous()))
+            throw std::logic_error("GEGLU projection cannot be interleaved: " + name);
         if (!sdxl_fp8_selected(name, source, tuning)) {
             if (source.is_contiguous()) {
                 auto destination = storage.allocate_host(source.sizes(), source.scalar_type());
                 // (An empty tensor has nothing to copy, and no pointer to copy to.)
-                if (source.nbytes()) jobs.push_back({&source, nullptr, nullptr, destination.data_ptr(), true});
+                if (source.nbytes())
+                    jobs.push_back({&source, nullptr, nullptr, destination.data_ptr(), true, row_len});
                 storage.insert(name, std::move(destination));
             } else {
                 storage.insert_host(name, source);
@@ -628,12 +667,14 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
             TORCH_CHECK(source.is_contiguous(), "SDXL fp8 host quantise needs a contiguous source: ", name);
             auto scale = storage.allocate_host({1}, torch::kFloat32);
             jobs.push_back({&source, reinterpret_cast<std::uint8_t*>(matrix.data_ptr<c10::Float8_e4m3fn>()),
-                            scale.data_ptr<float>(), nullptr, false});
+                            scale.data_ptr<float>(), nullptr, false, row_len});
             storage.insert(stem + "weight_fp8", std::move(matrix));
             storage.insert(stem + "weight_scale", std::move(scale));
             continue;
         }
         // Per-channel scales and other dtypes: the torch expression, here.
+        if (interleave)
+            throw std::logic_error("an interleaved GEGLU projection needs per-tensor scales on half/bf16/float: " + name);
         if (!scratch) throw std::logic_error("SDXL FP8 transform has no funded scratch layout");
         HostTensorAllocationScope expression(*scratch);
         const auto values = quantize_sdxl_host_tensor(source, tuning, matrix);
@@ -650,10 +691,17 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
         for (auto i = next.fetch_add(1, std::memory_order_relaxed); i < jobs.size();
              i = next.fetch_add(1, std::memory_order_relaxed)) {
             const auto& job = jobs[i];
-            if (job.copying) {
+            if (job.copying && job.geglu_row_len) {
+                const auto row_bytes = job.geglu_row_len * job.source->element_size();
+                const auto rows = static_cast<std::size_t>(job.source->numel()) / job.geglu_row_len;
+                const auto* from = static_cast<const std::uint8_t*>(job.source->const_data_ptr());
+                for (std::size_t r = 0; r < rows; ++r)
+                    std::memcpy(static_cast<std::uint8_t*>(job.copy) + r * row_bytes,
+                                from + geglu_source_row(r, rows / 2) * row_bytes, row_bytes);
+            } else if (job.copying) {
                 std::memcpy(job.copy, job.source->const_data_ptr(), job.source->nbytes());
             } else {
-                *job.scale = quantize_e4m3_tensor(*job.source, job.matrix, 1);
+                *job.scale = quantize_e4m3_tensor(*job.source, job.matrix, 1, job.geglu_row_len);
             }
         }
     });
@@ -672,9 +720,17 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
                              const SdxlTuning& tuning) {
     ShapeModuleConstructionScope shape_scope;
     SDXLUNet model;
-    if (master_holds_fp8(std::shared_ptr<const Weights>(&representation, [](const Weights*) {})))
+    if (master_holds_fp8(std::shared_ptr<const Weights>(&representation, [](const Weights*) {}))) {
         for_each_promotable_linear(*model, tuning.fp8_protect_ffn_down,
             [&](foxburrow::nn::LinearImpl& layer) { layer.prepare_fp8_shell(tuning.fp8_per_channel); });
+        // The promoted master stored the GEGLU projections' rows interleaved
+        // (fill_sdxl_fp8_host, same tuning): their layers read them that way.
+        if (tuning.fp8_geglu_interleave)
+            for (auto& entry : model->named_modules())
+                if (entry.key().ends_with(".ff.net.0.proj"))
+                    if (auto* layer = entry.value()->as<foxburrow::nn::LinearImpl>())
+                        layer->set_geglu_rows_interleaved(true);
+    }
     const auto shape = [&](auto entries) {
         for (auto& entry : entries) {
             auto& target = entry.value();

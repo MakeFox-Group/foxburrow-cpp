@@ -113,6 +113,9 @@ struct SdxlTuning {
     // this bound is the ONLY thing that moves a layer off the blocking .item() path.
     // ~64 forwards is roughly one job; after that the layer is frozen for good.
     int  fp8_calib_forwards   = 64;
+    // [sdxl] fp8_kernels = handwritten: the promoted master stores the GEGLU projection's
+    // rows interleaved for the fused epilogue (sdxl_fp8::interleave_geglu_rows).
+    bool fp8_geglu_interleave = false;
 };
 
 struct RuntimeTuning {

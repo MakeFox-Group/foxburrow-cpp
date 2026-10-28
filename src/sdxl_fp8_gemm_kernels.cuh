@@ -1,0 +1,300 @@
+#pragma once
+// Hand-written FP8 (e4m3) GEMM for Ada (sm_89): D[M,N] = alpha * A[M,K] . B[N,K]^T (+ bias[N]) (+ R[M,N]),
+// fp32 accumulate, fp16 out. A = activations (row-major, K contiguous), B = weights (row-major
+// [N,K], K contiguous) -- the layout every SDXL linear has.
+//
+// Multi-stage cp.async pipeline, XOR-swizzled shared memory, ldmatrix fragments double-
+// buffered across the k32 steps, mma.sync.m16n8k32.e4m3, partial sums promoted to true fp32
+// (see PROMOTE), grouped block order for L2 reuse, and an epilogue staged through shared
+// memory so every global store (and residual load) is a coalesced 16-byte access.
+//
+// No torch or foxburrow headers: tools/sdxl_kernels' benchmarks build it standalone, and
+// sdxl_fp8_gemm.cu instantiates the variants the per-card tables name.
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace sdxlk {
+
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+// 16-byte async copy; src_bytes 0 zero-fills (rows past M or N).
+__device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, int src_bytes) {
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(src_bytes));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    // No e4m3 tensor cores below sm_89; the dispatcher never launches there.
+    __trap();
+#endif
+}
+
+// A tile row is BK bytes = BK/16 chunks of 16 bytes. Chunk c of row r is stored at a
+// swizzled chunk so the eight rows one ldmatrix phase reads cover all 32 banks once:
+// 128-byte rows XOR with (r & 7); 64-byte rows (two per 128-byte line) with ((r >> 1) & 3).
+template <int BK>
+__device__ __forceinline__ int swz(int row, int chunk) {
+    if constexpr (BK == 128) return row * 128 + ((chunk ^ (row & 7)) << 4);
+    else return row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4);
+}
+
+// kGeglu: the GEMM is SDXL's GEGLU projection (K -> 2W) with its weight rows interleaved in
+// groups of kGegluGroup -- [value 0..63 | gate 0..63 | value 64..127 | gate 64..127 | ...] --
+// so every 128-column tile holds whole value/gate pairs. The epilogue rounds both halves to
+// fp16 exactly as the separate linear stores them, applies geglu_kernel's arithmetic
+// (fused_norm.cu) and writes only D[M, W]: the 2W-wide intermediate never reaches DRAM.
+enum Epilogue : int { kPlain = 0, kResidual = 1, kGeglu = 2 };
+constexpr int kGegluGroup = 64;
+
+// geglu_kernel's arithmetic, element for element (fused_norm.cu): exact GELU with its
+// fp16-rounded intermediate, then value * gelu(gate) rounded to fp16.
+__device__ __forceinline__ __half geglu_value(__half value, __half gate) {
+    const float g = __half2float(gate);
+    const __half activated = __float2half_rn(g * 0.5f * (1.f + erff(g * 0.70710678118654752440f)));
+    return __float2half_rn(__half2float(value) * __half2float(activated));
+}
+
+// PROMOTE: k32 mma steps the tensor cores accumulate before the partial sum is added into
+// true fp32 registers. Ada's e4m3 mma keeps fewer bits than fp32 across a long accumulate
+// chain (measured: 10x cuBLAS's error at K=5120 without promotion), as Hopper's does
+// (DeepSeek-V3's "promotion to CUDA cores"). 0 = never promote.
+// GROUP: block rows (of BM) walked together before moving to the next BN column, so the
+// weight tiles a group shares stay in L2.
+// MINB: blocks per SM the register budget must allow (__launch_bounds__' second argument);
+// two or more resident blocks hide the ldmatrix->mma and barrier latency one block cannot.
+template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1>
+__global__ void __launch_bounds__((BM / WM) * (BN / WN) * 32, MINB)
+fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __half* __restrict__ D,
+                const __half* __restrict__ bias, const __half* __restrict__ R, const float* __restrict__ scale_a,
+                const float* __restrict__ scale_b, int M, int N, int K) {
+    constexpr int CHUNKS = BK / 16;
+    constexpr int KSTEPS = BK / 32;
+    constexpr int WARPS_N = BN / WN;
+    constexpr int THREADS = (BM / WM) * WARPS_N * 32;
+    constexpr int MT = WM / 16;  // m16 tiles per warp
+    constexpr int NT = WN / 8;   // n8 tiles per warp
+    static_assert(NT % 2 == 0, "B fragments load two n-tiles per ldmatrix.x4");
+    constexpr int A_CHUNKS = BM * CHUNKS, B_CHUNKS = BN * CHUNKS;
+    static_assert(A_CHUNKS % THREADS == 0 && B_CHUNKS % THREADS == 0, "tile/thread mismatch");
+
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* sA = smem;
+    uint8_t* sB = smem + STAGES * BM * BK;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int warp_m = warp / WARPS_N, warp_n = warp % WARPS_N;
+
+    // Grouped block order: consecutive blocks walk GROUP block-rows down one block-column.
+    const int tiles_m = (M + BM - 1) / BM, tiles_n = (N + BN - 1) / BN;
+    const int linear = blockIdx.x;
+    const int per_group = GROUP * tiles_n;
+    const int group = linear / per_group, first_m = group * GROUP;
+    const int group_rows = min(tiles_m - first_m, GROUP);
+    const int tile_m = first_m + (linear % per_group) % group_rows;
+    const int tile_n = (linear % per_group) / group_rows;
+    const int block_m = tile_m * BM, block_n = tile_n * BN;
+    const int k_tiles = K / BK;
+
+    const auto load_stage = [&](int stage, int kt) {
+        const int k0 = kt * BK;
+        uint8_t* a = sA + stage * BM * BK;
+        uint8_t* b = sB + stage * BN * BK;
+#pragma unroll
+        for (int i = 0; i < A_CHUNKS / THREADS; ++i) {
+            const int idx = tid + i * THREADS, row = idx / CHUNKS, chunk = idx % CHUNKS;
+            const int gm = block_m + row;
+            const uint8_t* src = A + static_cast<size_t>(gm < M ? gm : 0) * K + k0 + chunk * 16;
+            cp_async16(smem_u32(a + swz<BK>(row, chunk)), src, gm < M ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = 0; i < B_CHUNKS / THREADS; ++i) {
+            const int idx = tid + i * THREADS, row = idx / CHUNKS, chunk = idx % CHUNKS;
+            const int gn = block_n + row;
+            const uint8_t* src = B + static_cast<size_t>(gn < N ? gn : 0) * K + k0 + chunk * 16;
+            cp_async16(smem_u32(b + swz<BK>(row, chunk)), src, gn < N ? 16 : 0);
+        }
+    };
+
+    float acc[MT][NT][4];    // the tensor cores' running partial sum
+    float total[MT][NT][4];  // true fp32 sum (PROMOTE > 0)
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = total[i][j][e] = 0.f;
+
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < k_tiles) load_stage(s, s);
+        cp_async_commit();
+    }
+
+    uint32_t af[2][MT][4];
+    uint32_t bf[2][NT][2];
+    const auto load_frags = [&](int buf, const uint8_t* a, const uint8_t* b, int kk) {
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            const int row = warp_m * WM + i * 16 + (lane & 15);
+            ldmatrix_x4(af[buf][i], smem_u32(a + swz<BK>(row, 2 * kk + (lane >> 4))));
+        }
+#pragma unroll
+        for (int j = 0; j < NT; j += 2) {
+            const int row = warp_n * WN + j * 8 + ((lane >> 4) << 3) + (lane & 7);
+            uint32_t r[4];
+            ldmatrix_x4(r, smem_u32(b + swz<BK>(row, 2 * kk + ((lane >> 3) & 1))));
+            bf[buf][j][0] = r[0];
+            bf[buf][j][1] = r[1];
+            bf[buf][j + 1][0] = r[2];
+            bf[buf][j + 1][1] = r[3];
+        }
+    };
+
+    int steps = 0;  // k32 steps since the last promotion
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        cp_async_wait<STAGES - 2>();
+        __syncthreads();
+        // Refill the stage consumed STAGES-1 tiles ago (everyone has passed the barrier).
+        const int next = kt + STAGES - 1;
+        if (next < k_tiles) load_stage(next % STAGES, next);
+        cp_async_commit();
+
+        const int stage = kt % STAGES;
+        const uint8_t* a = sA + stage * BM * BK;
+        const uint8_t* b = sB + stage * BN * BK;
+        load_frags(0, a, b, 0);
+#pragma unroll
+        for (int kk = 0; kk < KSTEPS; ++kk) {
+            if (kk + 1 < KSTEPS) load_frags((kk + 1) & 1, a, b, kk + 1);
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < NT; ++j) mma_e4m3(acc[i][j], af[kk & 1][i], bf[kk & 1][j][0], bf[kk & 1][j][1]);
+            if constexpr (PROMOTE > 0) {
+                if (++steps == PROMOTE) {
+                    steps = 0;
+#pragma unroll
+                    for (int i = 0; i < MT; ++i)
+#pragma unroll
+                        for (int j = 0; j < NT; ++j)
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                total[i][j][e] += acc[i][j][e];
+                                acc[i][j][e] = 0.f;
+                            }
+                }
+            }
+        }
+    }
+    cp_async_wait<0>();
+    __syncthreads();  // every warp is done reading the pipeline: its smem becomes the epilogue's
+
+    const float alpha = scale_a[0] * scale_b[0];
+    const int g = lane >> 2, t = lane & 3;
+    // Stage alpha * sum + bias as fp16 in shared memory, [BM][BN + 8] (the pad breaks
+    // bank conflicts between the row pairs a thread writes).
+    constexpr int SP = BN + 8;
+    static_assert(BM * SP * 2 <= STAGES * (BM + BN) * BK, "epilogue tile must fit the pipeline smem");
+    __half* sD = reinterpret_cast<__half*>(smem);
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        const int cl = warp_n * WN + j * 8 + 2 * t;
+        float b0 = 0.f, b1 = 0.f;
+        if (bias && block_n + cl < N) {
+            const __half2 bb = *reinterpret_cast<const __half2*>(bias + block_n + cl);
+            b0 = __low2float(bb);
+            b1 = __high2float(bb);
+        }
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int rl = warp_m * WM + i * 16 + g + h * 8;
+                const float s0 = PROMOTE > 0 ? total[i][j][2 * h] + acc[i][j][2 * h] : acc[i][j][2 * h];
+                const float s1 = PROMOTE > 0 ? total[i][j][2 * h + 1] + acc[i][j][2 * h + 1] : acc[i][j][2 * h + 1];
+                *reinterpret_cast<__half2*>(sD + rl * SP + cl) = __floats2half2_rn(s0 * alpha + b0, s1 * alpha + b1);
+            }
+    }
+    __syncthreads();
+    if constexpr (EPI == kGeglu) {
+        static_assert(BN % (2 * kGegluGroup) == 0, "a GEGLU tile holds whole value/gate groups");
+        // Output columns of this tile: BN/2, starting at block_n/2, in D[M, N/2].
+        constexpr int OUT = BN / 2, OVEC = OUT / 8;
+        const int width = N / 2;
+#pragma unroll 4
+        for (int idx = tid; idx < BM * OVEC; idx += THREADS) {
+            const int rl = idx / OVEC, oc = (idx % OVEC) * 8;
+            const int row = block_m + rl, col = block_n / 2 + oc;
+            if (row >= M || col >= width) continue;
+            const int group = oc / kGegluGroup, j = oc % kGegluGroup;
+            const __half* value = sD + rl * SP + group * 2 * kGegluGroup + j;
+            const __half* gate = value + kGegluGroup;
+            uint4 v;
+            __half* out = reinterpret_cast<__half*>(&v);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out[e] = geglu_value(value[e], gate[e]);
+            *reinterpret_cast<uint4*>(D + static_cast<size_t>(row) * width + col) = v;
+        }
+        return;
+    }
+    // Coalesced: each thread moves 8 halves (16 bytes) per step.
+    constexpr int VEC = BN / 8;
+#pragma unroll 4
+    for (int idx = tid; idx < BM * VEC; idx += THREADS) {
+        const int rl = idx / VEC, cl = (idx % VEC) * 8;
+        const int row = block_m + rl, col = block_n + cl;
+        if (row >= M || col >= N) continue;
+        uint4 v = *reinterpret_cast<const uint4*>(sD + rl * SP + cl);
+        const size_t o = static_cast<size_t>(row) * N + col;
+        if constexpr (EPI == kResidual) {
+            // fp16 + fp16 summed in fp32 and rounded to fp16: ATen's eager add of two fp16
+            // tensors, so the fused residual gives the same bytes as the separate add.
+            const uint4 r = *reinterpret_cast<const uint4*>(R + o);
+            __half2* hv = reinterpret_cast<__half2*>(&v);
+            const __half2* hr = reinterpret_cast<const __half2*>(&r);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 x = __half22float2(hv[e]), y = __half22float2(hr[e]);
+                hv[e] = __floats2half2_rn(x.x + y.x, x.y + y.y);
+            }
+        }
+        *reinterpret_cast<uint4*>(D + o) = v;
+    }
+}
+
+template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1>
+cudaError_t launch_fp8_gemm(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R,
+                            const float* sa, const float* sb, int M, int N, int K, cudaStream_t stream) {
+    constexpr int threads = (BM / WM) * (BN / WN) * 32;
+    constexpr int smem = STAGES * (BM + BN) * BK;
+    if (K % BK || N % 8) return cudaErrorInvalidValue;
+    auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB>;
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        configured = true;
+    }
+    const int blocks = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
+    kernel<<<blocks, threads, smem, stream>>>(A, B, D, bias, R, sa, sb, M, N, K);
+    return cudaGetLastError();
+}
+
+}  // namespace sdxlk

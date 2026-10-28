@@ -81,7 +81,10 @@ SDXLUNet make_sdxl_unet_shape(const HostBlockManifest& manifest, c10::ScalarType
             representation.insert(tensor.identity.weight_key, at::empty(tensor.shape,
                 at::TensorOptions().device(at::kMeta).dtype(tensor.identity.dtype)));
     }
-    return make_sdxl_unet_shape(representation, dtype, tuning);
+    // Streamed blocks quantise their linears in the file's row order: no GEGLU interleave.
+    auto plain = tuning;
+    plain.fp8_geglu_interleave = false;
+    return make_sdxl_unet_shape(representation, dtype, plain);
 }
 
 SdxlHostBlockScope::SdxlHostBlockScope(std::shared_ptr<HostBlockSource> source)

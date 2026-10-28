@@ -1170,6 +1170,14 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.sdxl.fp8_act_headroom       = get_or<double>(*s, "fp8_act_headroom",     c.sdxl.fp8_act_headroom);
         c.sdxl.fp8_dynamic_act        = get_or<bool>(*s, "fp8_dynamic_act",        c.sdxl.fp8_dynamic_act);
         c.sdxl.fp8_calib_forwards     = get_or<int>(*s, "fp8_calib_forwards",      c.sdxl.fp8_calib_forwards);
+        const auto kernels = get_or<std::string>(*s, "fp8_kernels", "cublas");
+        if (kernels != "cublas" && kernels != "handwritten")
+            throw std::runtime_error("[sdxl] fp8_kernels must be cublas or handwritten, not " + kernels);
+        c.sdxl.fp8_handwritten = kernels == "handwritten";
+        c.sdxl.fp8_kernel_table = get_or<std::string>(*s, "fp8_kernel_table", "");
+        // (a relative table path is the INI's neighbour, not the daemon's working directory's)
+        if (!c.sdxl.fp8_kernel_table.empty() && c.sdxl.fp8_kernel_table.is_relative())
+            c.sdxl.fp8_kernel_table = path.parent_path() / c.sdxl.fp8_kernel_table;
     }
 
     if (auto* s = find_section(ini, "kernel_tuning")) {

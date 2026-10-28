@@ -35,6 +35,7 @@
 #include <utility>
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/fp8_quant.hpp"
+#include "foxburrow/sdxl_fp8_gemm.hpp"
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
@@ -347,6 +348,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // and for anything it cannot take, it is at::linear itself.
             out = kernel_tuning::linear(input, weight, bias);
         }
+        // A GEGLU projection stored with its rows interleaved for the hand-written epilogue
+        // (geglu_rows_interleaved_; fp8 or expanded from it) produced its columns in that
+        // order: back to [value | gate] here, before any LoRA, adapter or caller sees them,
+        // so everything below and above is exactly as for an uninterleaved projection.
+        if (geglu_rows_interleaved_) out = deinterleave_geglu_(out);
 
         // At-output LoRA: each record adds `scale * (x @ A.T) @ B.T` to
         // the relevant rows of `out`. Mathematically identical to the
@@ -420,8 +426,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // gets the dequantised one for the length of the call.
         if (const auto* adapter = train::AdapterScope::find(this)) {
             const bool dense = weight.defined() && weight.dim() == 2 && weight.numel() > 0;
-            out = train::apply_linear_adapter(*adapter, input, out,
-                dense || !adapter->magnitude.defined() ? weight : true_weight_fp32(), bias);
+            // (An interleaved projection's weight and bias in [value | gate] order, as its
+            // output now is: true_weight_fp32 reorders the rows itself.)
+            const auto frozen = !adapter->magnitude.defined() ? weight
+                : geglu_rows_interleaved_ || !dense ? true_weight_fp32() : weight;
+            const auto ordered_bias = geglu_rows_interleaved_ && bias.defined() && bias.numel()
+                ? deinterleave_geglu_(bias) : bias;
+            out = train::apply_linear_adapter(*adapter, input, out, frozen, ordered_bias);
         }
         return out;
     }
@@ -580,10 +591,61 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // GEMM + epilogue against an activation someone else already quantised.
     torch::Tensor fp8_gemm_pre(const QuantAct& q) { return fp8_gemm_pre_(q, /*count=*/true); }
 
+    // The promoted GEMM with its consumer folded in, for the SDXL transformer block:
+    //   residual defined -- forward(input) + residual, the same bytes (the add is fp32,
+    //                       rounded once to fp16, as ATen's add of two fp16 tensors);
+    //   geglu            -- this is the GEGLU projection, its rows interleaved at
+    //                       promotion (geglu_rows_interleaved_): value * gelu(gate) of its
+    //                       two halves, [..., out/2], geglu_kernel's arithmetic.
+    // With [sdxl] fp8_kernels = handwritten the hand-written kernels do it in the GEMM's
+    // epilogue; otherwise, or for a call they do not cover, cuBLASLt runs the GEMM and the
+    // residual / GEGLU follow as separate operations. Only on the plain promoted path:
+    // fused_eligible() says when.
+    bool fused_eligible() const {
+        return fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0 && loras.empty()
+            && !train::AdapterScope::find(this) && !train::StageThreadAutograd::active()
+            && !(weight_scale_res.defined() && weight_scale_res.numel() > 0);
+    }
+    torch::Tensor forward_fused(const torch::Tensor& input, const torch::Tensor& residual, bool geglu) {
+        if (!fused_eligible()) {
+            // The ordinary forward (training step, LoRA or adapter, per-channel scales, an
+            // unpromoted layer) -- which returns [value | gate] even for an interleaved
+            // projection -- then the consumer as separate operations.
+            auto out = forward(input);
+            if (geglu) out = train::geglu_recorded(out, out.size(-1) / 2);
+            return residual.defined() ? residual + out : out;
+        }
+        const int64_t K = input.size(-1);
+        const auto in_dt = input.scalar_type();
+        const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16) ? in_dt : torch::kBFloat16;
+        auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
+        QuantAct q;
+        q.sizes = input.sizes().vec();
+        q.work_dt = work_dt;
+        quantize_act_(x, q.x_fp8, q.x_scale);
+        return fp8_gemm_pre_(q, /*count=*/false, residual, geglu);
+    }
+    // An interleaved projection's [.., 2W] (value/gate groups of kGegluGroup along the last
+    // dimension) back to [value | gate].
+    static torch::Tensor deinterleave_geglu_(const torch::Tensor& h) {
+        const int64_t width = h.size(-1) / 2, groups = width / sdxl_fp8::kGegluGroup;
+        auto sizes = h.sizes().vec();
+        return h.reshape({-1, groups, 2, sdxl_fp8::kGegluGroup}).transpose(1, 2).reshape(sizes);
+    }
+    // ... and its GEGLU, as GEGLUImpl computes it for an uninterleaved projection.
+    static torch::Tensor geglu_of_interleaved_(const torch::Tensor& h) {
+        return train::geglu_recorded(deinterleave_geglu_(h), h.size(-1) / 2);
+    }
+    // Set by the SDXL UNet's shape pass when its promoted master carries the GEGLU
+    // projection's rows interleaved (sdxl_fp8::interleave_geglu_rows).
+    void set_geglu_rows_interleaved(bool interleaved) { geglu_rows_interleaved_ = interleaved; }
+    bool geglu_rows_interleaved() const { return geglu_rows_interleaved_; }
+
     // count=false is the path fp8_forward takes: quantize_act_ has ALREADY advanced this
     // layer's calibration for the call, and counting again here made every forward
     // increment twice (the guard test caught it as 512 observed against 256 expected).
-    torch::Tensor fp8_gemm_pre_(const QuantAct& q, bool count) {
+    torch::Tensor fp8_gemm_pre_(const QuantAct& q, bool count, const torch::Tensor& residual = {},
+                                bool geglu = false) {
         // CALIBRATION STILL HAS TO ADVANCE HERE.
         //
         // A layer reached through this entry point never runs quantize_act_, so it never
@@ -676,7 +738,29 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         const bool poison = foxburrow::fp8::nan_trace_amax_on()
                             && tr_p.armed.load(std::memory_order_relaxed)
                             && work_dt == torch::kHalf;
-        if (q.x_fp8.is_meta()) {
+        if (geglu && !geglu_rows_interleaved_)
+            throw std::logic_error("fused GEGLU asked of a projection whose rows are not interleaved");
+        // THE HAND-WRITTEN KERNELS: the same GEMM with the residual or GEGLU in its
+        // epilogue (sdxl_fp8_gemm.hpp). Not under the NaN poison probe, per-channel
+        // scales or a bf16 graph; a call they do not cover keeps cuBLASLt below.
+        bool fused = false;
+        if (sdxl_fp8::enabled() && !poison && !per_ch && work_dt == torch::kHalf && !q.x_fp8.is_meta()) {
+            auto shape = sizes_out;
+            if (geglu) shape.back() /= 2;
+            auto candidate = at::empty(shape, q.x_fp8.options().dtype(torch::kHalf));
+            const auto epilogue = geglu ? sdxl_fp8::Epilogue::Geglu
+                                : residual.defined() ? sdxl_fp8::Epilogue::Residual : sdxl_fp8::Epilogue::Plain;
+            const auto b = has_bias ? (bias.scalar_type() == torch::kHalf ? bias : bias.to(torch::kHalf))
+                                    : torch::Tensor{};
+            const auto r = residual.defined() ? residual.reshape({-1, weight_fp8.size(0)}) : torch::Tensor{};
+            if (sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, w_scale_f32, b, r, epilogue, candidate)) {
+                out2 = std::move(candidate);
+                fused = true;
+            }
+        }
+        if (fused) {
+            // done in the epilogue
+        } else if (q.x_fp8.is_meta()) {
             out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
         } else if (poison) {
             out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
@@ -704,7 +788,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         }
         auto sizes = q.sizes;
         sizes.back() = weight_fp8.size(0);
+        if (fused && geglu) sizes.back() /= 2;
         auto ret = out2.reshape(sizes);
+        if (!fused && geglu) ret = geglu_of_interleaved_(ret);
+        if (!fused && residual.defined()) ret = residual + ret;
 
         // NaN BIRTHPLACE TRACE — see fp8_quant.hpp. It lives HERE, not in
         // fp8_forward, because fp8_forward is not the path attention takes.
@@ -1053,15 +1140,19 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if ((w4a8_ && weight_w4.defined() && weight_w4.numel()) ||
             (int8_convrot_ && weight_int8.defined() && weight_int8.numel()) ||
             (weight_fp4.defined() && weight_fp4.numel())) return {};
+        // (Rows in [value | gate] order even for an interleaved GEGLU projection.)
+        const auto ordered = [&](torch::Tensor w) {
+            return geglu_rows_interleaved_ ? deinterleave_geglu_(w.t()).t().contiguous() : w;
+        };
         if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel()) {
             auto w = weight_fp8.to(torch::kFloat32);
             w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
             if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
                 w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
-            return w;
+            return ordered(w);
         }
         if (weight.defined() && weight.numel() && at::isFloatingType(weight.scalar_type()))
-            return weight.to(torch::kFloat32);
+            return ordered(weight.to(torch::kFloat32));
         return {};
     }
 
@@ -1646,6 +1737,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_res_registered_ = false;  // ditto for the per-channel residual buffer
     bool  nvfp4_gemm_      = false;   // native NVFP4 GEMM path (set by use_nvfp4)
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
+    bool  geglu_rows_interleaved_ = false;   // GEGLU projection, rows interleaved (forward_fused)
     // CopyableAtomic, not std::atomic and not atomic_ref over a plain member. These
     // are genuinely concurrent -- this module is a SHARED per-card copy and two lanes
     // forward it at once under parallel_stages > 1, with the calibration path

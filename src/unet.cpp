@@ -133,8 +133,9 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
 
 struct CrossAttentionImpl : torch::nn::Module {
     CrossAttentionImpl(int query_dim, int context_dim, int num_heads, int head_dim);
-    // context: empty optional treats as self-attn (kv from x).
-    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context);
+    // context: empty optional treats as self-attn (kv from x). residual, when defined, is
+    // added to to_out's result (the block's skip; LinearImpl::forward_fused).
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context, const torch::Tensor& residual = {});
 
     // Per-region attention for a single CFG half. Returns pre-to_out output
     // [1, seq_len, inner_dim] composited across regions via the spatial
@@ -212,7 +213,10 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     return regional_composite(attn, state->mask_for_seq_len(seq_len).reshape({N, seq_len}));
 }
 
-torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context) {
+torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context,
+                                          const torch::Tensor& residual) {
+    // The regional paths keep to_out and the skip as separate operations.
+    const auto with_residual = [&](torch::Tensor out) { return residual.defined() ? residual + out : out; };
     // Regional cross-attention only kicks in when (a) we're a cross-attn
     // call (context provided), (b) regional state is set up by the
     // pipeline. Self-attn (context empty) always falls through.
@@ -277,7 +281,7 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
                                    .view({1, Tq, H * D});
                 }
                 auto merged = torch::cat({uncond_out, cond_out}, /*dim=*/0);
-                return to_out->forward(merged);
+                return with_residual(to_out->forward(merged));
             }
             // Single-sample fallback (no CFG batching).
             if (B == 1) {
@@ -287,7 +291,7 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
                     const float r = state->base_ratio;
                     out = out * (1.0f - r) + base_out * r;
                 }
-                return to_out->forward(out);
+                return with_residual(to_out->forward(out));
             }
             // Anything else (B>2) doesn't happen in this pipeline; fall
             // through to the standard path rather than misbehave silently.
@@ -351,6 +355,10 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
 
     out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
+    // to_out = [Linear, Dropout(0)]: the linear alone, with the skip in its epilogue
+    // where the hand-written kernels take it (otherwise linear + add, as before).
+    if (residual.defined())
+        return to_out[0]->as<foxburrow::nn::LinearImpl>()->forward_fused(out, residual, /*geglu=*/false);
     return to_out->forward(out);
 }
 
@@ -369,6 +377,9 @@ GEGLUImpl::GEGLUImpl(int dim_in, int dim_out) : dim_out_(dim_out) {
 }
 
 torch::Tensor GEGLUImpl::forward(const torch::Tensor& x) {
+    // A promoted projection with interleaved rows: the GEGLU in the GEMM's epilogue
+    // (LinearImpl::forward_fused), or after it in the uninterleaved order.
+    if (proj->geglu_rows_interleaved()) return proj->forward_fused(x, torch::Tensor{}, /*geglu=*/true);
     auto h = proj->forward(x);                         // [..., 2*dim_out]
     // One kernel; a training step records its backward kernel.
     return train::geglu_recorded(h, dim_out_);
@@ -376,7 +387,8 @@ torch::Tensor GEGLUImpl::forward(const torch::Tensor& x) {
 
 struct FeedForwardImpl : torch::nn::Module {
     FeedForwardImpl(int dim, int mult = 4);
-    torch::Tensor forward(const torch::Tensor& x);
+    // residual, when defined, is added to the down projection's result (the block's skip).
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& residual = {});
     torch::nn::Sequential net{nullptr};
 };
 TORCH_MODULE(FeedForward);
@@ -390,8 +402,11 @@ FeedForwardImpl::FeedForwardImpl(int dim, int mult) {
     ));
 }
 
-torch::Tensor FeedForwardImpl::forward(const torch::Tensor& x) {
-    return net->forward(x);
+torch::Tensor FeedForwardImpl::forward(const torch::Tensor& x, const torch::Tensor& residual) {
+    if (!residual.defined()) return net->forward(x);
+    // net = [GEGLU, Dropout(0), Linear]: the down projection takes the skip in its epilogue.
+    const auto hidden = net[0]->as<GEGLUImpl>()->forward(x);
+    return net[2]->as<foxburrow::nn::LinearImpl>()->forward_fused(hidden, residual, /*geglu=*/false);
 }
 
 // ---------- BasicTransformerBlock (self-attn → cross-attn → FFN, all with norms) ----------
@@ -440,9 +455,11 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
             h, {}, update, norm3->weight, norm3->bias, norm3->eps_, /*affine=*/true);
         return h + ff->forward(normalised);
     }
-    auto h = x + attn1->forward(norm1->forward(x), torch::Tensor{});
-    h = h + attn2->forward(norm2->forward(h), context);
-    h = h + ff->forward(norm3->forward(h));
+    // Each skip rides into the GEMM that produces its update (forward_fused): the same
+    // bytes as `h + update`, one kernel fewer where the hand-written kernels run.
+    auto h = attn1->forward(norm1->forward(x), torch::Tensor{}, x);
+    h = attn2->forward(norm2->forward(h), context, h);
+    h = ff->forward(norm3->forward(h), h);
     return h;
 }
 

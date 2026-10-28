@@ -436,6 +436,7 @@ add_library(foxburrow_core STATIC
     src/anima_fused.cu
     src/group_norm_nhwc.cu
     src/fp8_quant.cu
+    src/sdxl_fp8_gemm.cu
     src/nvfp4_quant.cu
     src/rgb_to_nv12.cu
     src/sage/fused/fused.cu

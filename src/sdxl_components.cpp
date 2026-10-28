@@ -409,9 +409,12 @@ std::array<torch::Tensor, 3> quantize_sdxl_per_tensor(const torch::Tensor& sourc
     bool seen_nan = false;
     std::uint16_t largest = 0;
     for (std::size_t w = 0; w < workers; ++w) {
-        maximum = std::max(maximum, maxima[w]);
-        seen_nan |= nan[w];
-        largest = std::max(largest, patterns[w]);
+        if constexpr (kSixteenBit) {
+            largest = std::max(largest, patterns[w]);
+        } else {
+            maximum = std::max(maximum, maxima[w]);
+            seen_nan |= nan[w];
+        }
     }
     if constexpr (kSixteenBit) {
         seen_nan = largest > kInfinity;
@@ -554,23 +557,41 @@ std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
             if (!backing) throw std::bad_alloc();
             scratch = std::make_unique<HostTensorScratch>(std::move(backing));
         }
-        const auto started = std::chrono::steady_clock::now();
-        std::size_t quantized = 0;
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        Clock::duration quantising{}, copying{};
+        std::size_t quantized = 0, copied_bytes = 0;
         for (const auto& name : clean.keys()) {
             const auto& source = *clean.get(name);
-            if (!sdxl_fp8_selected(name, source, tuning)) { storage.insert_host(name, source); continue; }
+            if (!sdxl_fp8_selected(name, source, tuning)) {
+                const auto t0 = Clock::now();
+                storage.insert_host(name, source);
+                copying += Clock::now() - t0;
+                copied_bytes += source.nbytes();
+                continue;
+            }
             if (!scratch) throw std::logic_error("SDXL FP8 transform has no funded scratch layout");
             HostTensorAllocationScope expression(*scratch);
+            const auto t0 = Clock::now();
             const auto values = quantize_sdxl_host_tensor(source, tuning);
+            const auto t1 = Clock::now();
             const auto stem = name.substr(0, name.size() - std::string("weight").size());
             storage.insert_host(stem + "weight_fp8", values[0]);
             storage.insert_host(stem + "weight_scale", values[1]);
             if (values[2].defined()) storage.insert_host(stem + "weight_scale_res", values[2]);
+            quantising += t1 - t0;
+            copying += Clock::now() - t1;
+            copied_bytes += values[0].nbytes();
             ++quantized;
         }
+        const auto finalizing = Clock::now();
         storage.finalize();
-        spdlog::info("[fp8] '{}' host weights: {} linears quantised in {} ms", label, quantized,
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+        const auto ms = [](Clock::duration d) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+        };
+        spdlog::info("[fp8] '{}' host weights: {} linears quantised in {} ms; copied {} MiB in {} ms; "
+                     "finalised in {} ms; {} ms in all", label, quantized, ms(quantising), copied_bytes >> 20,
+                     ms(copying), ms(Clock::now() - finalizing), ms(Clock::now() - started));
         return std::make_shared<LoraMasterModel>(key, unet_fp8_tenant(label), std::make_shared<const Weights>(std::move(storage)));
     });
 }

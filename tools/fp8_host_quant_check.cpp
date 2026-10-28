@@ -109,15 +109,26 @@ int main() {
         check(type + " subnormals and -0", tiny.to(dtype));
         check(type + " only subnormals", (torch::randn({1280, 1280}) * (dtype == torch::kHalf ? 1e-6 : 1e-39)).to(dtype));
         if (dtype != torch::kFloat) {
-            // Every 16-bit pattern, so every entry of the fused pass's lookup
-            // table is compared: once with NaN and Inf present (scale 1), once
-            // with every finite pattern only (scale = largest finite / 448).
+            // Every 16-bit pattern through the fused pass's lookup table. With
+            // NaN present the scale is 1, so this exercises the clamp, the NaN
+            // pass-through and the cast but no rounding divide. The bounded sets
+            // below give real divisors: every pattern up to a magnitude bound
+            // (both signs), so the scale is bound / 448 and every table entry
+            // is a divide that rounds. Weights sit near the 1.0 bound.
             const auto every = torch::arange(65536, torch::kInt32).to(torch::kInt16).view(dtype).reshape({256, 256});
-            check(type + " every pattern", every.clone());
-            const auto infinity = dtype == torch::kHalf ? 0x7c00 : 0x7f80;
+            check(type + " every pattern (scale 1)", every.clone());
             const auto magnitude = torch::arange(65536, torch::kInt32).bitwise_and(0x7fff);
-            const auto finite = every.reshape({-1}).index({magnitude.lt(infinity)}).reshape({-1, 2});
-            check(type + " every finite pattern", finite.clone());
+            const auto bounded = [&](double bound) {
+                const auto limit = static_cast<std::int32_t>(
+                    torch::full({1}, bound).to(dtype).view(torch::kInt16).to(torch::kInt32).item<std::int32_t>());
+                return every.reshape({-1}).index({magnitude.le(limit)}).clone();
+            };
+            const auto infinity = dtype == torch::kHalf ? 65504.0 : 3.3895313892515355e38;
+            for (const double bound : {infinity, 8.0, 1.0, 0.0625, 1e-3}) {
+                char label[64];
+                std::snprintf(label, sizeof label, " every pattern <= %g", bound);
+                check(type + label, bounded(bound));
+            }
         }
     }
     std::printf("%s\n", failures ? "FAILED" : "all identical");

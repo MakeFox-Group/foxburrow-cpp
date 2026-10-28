@@ -32,10 +32,16 @@ void check_group_norm(const torch::Device& device, int64_t n, int64_t c, int64_t
     const auto [q, scale] = foxburrow::fused::group_norm_silu_nhwc_fp8(x, weight, bias, 32, 1e-5);
     const auto v = foxburrow::fused::group_norm_nhwc(x, weight, bias, 32, 1e-5, true).to(torch::kFloat);
     const float s = scale.item<float>();
-    const auto expected = (v / s).clamp(-448, 448).to(torch::kFloat8_e4m3fn).contiguous(kChannelsLast);
+    // (By the [1] device tensor: a true division, as the kernel's. Dividing by the float
+    // multiplies by its reciprocal, which differs in the last bit and flips rare ties.)
+    const auto expected = (v / scale).clamp(-448, 448).to(torch::kFloat8_e4m3fn).contiguous(kChannelsLast);
     const auto got = q.contiguous(kChannelsLast);
     const bool same = got.sizes() == expected.sizes() &&
                       torch::equal(got.view(torch::kUInt8), expected.view(torch::kUInt8));
+    if (!same)
+        std::printf("  %ld of %ld bytes differ\n",
+                    static_cast<long>(got.view(torch::kUInt8).ne(expected.view(torch::kUInt8)).sum().item<int64_t>()),
+                    static_cast<long>(got.numel()));
     const float peak = v.abs().max().item<float>();
     // The bound is the stored values' (to the fp32 divide's last bit).
     const bool covered = peak <= s * 448.0f * (1.0f + 1e-6f);

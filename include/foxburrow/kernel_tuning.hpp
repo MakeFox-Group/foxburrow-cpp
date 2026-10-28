@@ -11,23 +11,20 @@
 // 14-39% each. cuBLAS's heuristic list (8 entries per shape) never contained
 // the winners, and every winner needed zero workspace.
 //
-// So a linear inside a Scope looks its exact shape up per card model. The first
-// time a shape is seen on a card model, every zero-workspace cuBLASLt
-// configuration and ATen's own path are timed on the call's real buffers (no
-// allocation beyond the output ATen would allocate), the fastest is kept, and
-// the choice is appended to the persisted file so a restart does not measure
-// again. A choice that is ATen's own path stays ATen's path.
+// So a linear inside a Scope looks its exact shape up per card model in a
+// table of choices made offline (TABLE MODE below, the default way on): the
+// fastest zero-workspace cuBLASLt configuration, or ATen's own path where none
+// beat it. Nothing is timed during a job unless `measure` is set.
 //
 // Zero workspace only: the stage resource plan and the allocator need no new
 // knowledge, and the output is the same single allocation at::linear makes.
-// Outside a Scope, for metadata planning, autograd, a capturing stream, a
-// foreign capture in progress, unaligned or strided operands, or another dtype,
-// this is at::linear exactly.
+// Outside a Scope, for metadata planning, autograd, unaligned or strided
+// operands, or another dtype, this is at::linear exactly.
 //
-// Choices are per card MODEL (name, compute capability, SM count), so every
-// card of one model on a host shares one measurement. A host mixing unlocked
-// and locked cards of one model would share choices measured on whichever
-// card measured first; both remain correct, only the speed differs.
+// Choices are per card MODEL (name, compute capability, SM count) and per
+// cuBLASLt version: a library update needs a new table (tools/kernel_tuning).
+// Unlocked and locked cards of one model would share one model's choices; both
+// remain correct, only the speed differs.
 
 #include <ATen/core/Tensor.h>
 

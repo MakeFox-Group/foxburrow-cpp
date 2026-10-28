@@ -601,12 +601,15 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         // Candidate [0] preserves ordinary non-benchmark ATen convolution
         // selection: instant heuristics, then fallback, with the same numerical
         // eligibility.
+        // (its numerical notes only where they bound the measured candidates: the
+        // ordinary path makes no query it never made before)
+        const bool measuring = kernel_tuning::measuring() && kernel_tuning::active();
         std::vector<Descriptor> selected;
         std::uint64_t first_notes = 0;
         for (const auto heuristic_mode : {CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_FALLBACK}) {
             for (const auto& config : heuristic_configs(heuristic_mode))
                 if (auto plan = executable(config, limit)) {
-                    first_notes = numerical_notes(config);
+                    if (measuring) first_notes = numerical_notes(config);
                     selected.push_back(std::move(*plan));
                     break;
                 }
@@ -618,7 +621,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         // workspace and adds no numerical note beyond [0]'s and tensor cores.
         std::string tuning_key;
         int choice = 0;
-        if (kernel_tuning::measuring() && kernel_tuning::active()) {
+        if (measuring) {
             constexpr std::size_t kMaxCandidates = 64;
             const auto bound = workspace_size(selected.front());
             const auto permitted = first_notes | (std::uint64_t{1} << CUDNN_NUMERICAL_NOTE_TENSOR_CORE);

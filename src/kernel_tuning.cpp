@@ -4,6 +4,7 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/core/GradMode.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -396,12 +397,14 @@ bool eligible(const at::Tensor& input, const at::Tensor& weight, const at::Tenso
 
 // The nearest choice for a shape not in the table: the same card model, dtype,
 // N, K and bias, at the M closest on a log scale (a UNet layer at another
-// image size). The configuration is checked for this exact shape when its
-// plan is built (build_algo); one the library refuses falls back to ATen's.
+// image size), and no further than a factor of two: a choice for a very
+// different M says little about this one, so beyond that ATen's path. The
+// configuration is checked for this exact shape when its plan is built
+// (build_algo); one the library refuses falls back to ATen's.
 std::optional<Config> nearest(const Key& key) {
     std::shared_lock lock(g_mutex);
     std::optional<Config> best;
-    double distance = std::numeric_limits<double>::infinity();
+    double distance = std::log(2.0) + 1e-9;
     for (const auto& [k, config] : g_choices) {
         if (k.card != key.card || k.dtype != key.dtype || k.n != key.n || k.k != key.k || k.bias != key.bias) continue;
         const double d = std::abs(std::log(static_cast<double>(k.m)) - std::log(static_cast<double>(key.m)));
@@ -414,6 +417,7 @@ std::optional<Config> nearest(const Key& key) {
 }
 
 struct Loaded {
+    bool opened = false;
     std::size_t gemm = 0, convolutions = 0, other_library = 0;
 };
 
@@ -423,6 +427,7 @@ Loaded load(const std::filesystem::path& path) {
     Loaded n;
     if (path.empty()) return n;
     std::ifstream in(path);
+    n.opened = static_cast<bool>(in);
     const auto version = version_tag();
     const auto cudnn_version = cudnn_version_tag();
     std::string line;
@@ -475,7 +480,8 @@ Loaded load(const std::filesystem::path& path) {
                     std::uint32_t inner = 0, cluster = 0;
                     choice >> config.algo_id >> config.tile >> config.stages >> config.splitk >> config.reduction >>
                         config.swizzle >> config.custom >> inner >> cluster;
-                    if (!choice) continue;
+                    std::string extra;
+                    if (!choice || (choice >> extra)) continue;   // (exactly the nine fields)
                     config.inner = static_cast<std::uint16_t>(inner);
                     config.cluster = static_cast<std::uint16_t>(cluster);
                 } else if (kind != "aten") {
@@ -508,6 +514,14 @@ void configure(bool enabled, bool measure, const std::filesystem::path& table, s
                      : "",
                  g_file.empty() ? std::string("not used") : g_file.string(), from_cache.gemm,
                  from_cache.convolutions);
+    // On with nothing to use is a mistake to say out loud: every linear then
+    // quietly takes ATen's path.
+    if (enabled && !measure && !table.empty() && !from_table.opened)
+        spdlog::warn("[kernel-tuning] on, but the table {} cannot be read: every linear takes ATen's choice",
+                     table.string());
+    else if (enabled && !measure && from_table.gemm == 0)
+        spdlog::warn("[kernel-tuning] on, but no table line is for this cuBLASLt ({}): every linear takes ATen's "
+                     "choice (tools/kernel_tuning makes a table for it)", version_tag());
 }
 
 bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
@@ -551,6 +565,9 @@ bool active() noexcept { return t_active && g_enabled.load(std::memory_order_rel
 
 at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias) {
     if (!active() || !eligible(input, weight, bias)) return at::linear(input, weight, bias);
+    // (the Lt handle is the current device's: make that the input's, as the
+    // dispatcher does for at::linear)
+    const c10::cuda::CUDAGuard device_guard(input.device());
     const int device = input.device().index();
     const auto n = weight.size(0), k = weight.size(1);
     Key key{card_index(device), input.scalar_type(), input.numel() / k, n, k, bias.defined()};

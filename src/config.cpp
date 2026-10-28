@@ -1176,6 +1176,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.kernel_tuning.enabled = get_or<bool>(*s, "enabled", c.kernel_tuning.enabled);
         c.kernel_tuning.measure = get_or<bool>(*s, "measure", c.kernel_tuning.measure);
         c.kernel_tuning.table   = get_or<std::string>(*s, "table", "");
+        // (a relative table path is the INI's neighbour, not the daemon's working directory's)
+        if (!c.kernel_tuning.table.empty() && c.kernel_tuning.table.is_relative())
+            c.kernel_tuning.table = path.parent_path() / c.kernel_tuning.table;
     }
 
     // [anima] — Cosmos DiT family tunables (all formerly env vars).

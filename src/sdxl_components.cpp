@@ -494,6 +494,8 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
         // declares its one-element result itself.)
         const auto maximum = source.is_meta() ? torch::empty({}, rows.options()) : rows.max();
         if (!source.is_meta()) scale = maximum.item<double>();
+    } else if (!source.is_meta() && source.numel() == 0) {
+        scale = 1;   // (as the fused pass: the full max has no empty case)
     } else if (!source.is_meta()) {
         const auto maximum = fp32.abs().max().item<double>();
         scale = maximum > 0 ? maximum / fp8::kE4M3Max : 1;

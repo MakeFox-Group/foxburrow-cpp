@@ -132,8 +132,11 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     add("down_blocks.2.resnets.0.conv1.weight", {1280, 640, 3, 3}, 0.02);   // kept: not in a block
     add("conv_in.weight", {320, 4, 3, 3}, 0.1);
     clean.insert("empty.weight", torch::empty({0}, dtype));        // kept, zero bytes
-    // Selected but empty: no rows, so the fused path even per channel; scale 1.
+    // Selected but empty, both ways: no rows, and rows with no columns (which
+    // per channel would once have taken the torch path and thrown). Either way
+    // the fused path: no bytes, scale 1, no residual.
     clean.insert(block + "attn2.to_v.weight", torch::empty({0, 1280}, dtype));
+    clean.insert(block + "attn1.to_k.weight", torch::empty({1280, 0}, dtype));
     // Kept and strided (a transposed view): copied through insert_host.
     clean.insert("down_blocks.2.downsamplers.0.conv.weight", (torch::randn({640, 1280}) * 0.02).to(dtype).t());
     clean.finalize();
@@ -191,6 +194,7 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
 void check_strided_refused() {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
+    tuning.fp8_per_channel = false;   // the fused path is the one that refuses
     const std::string key = "up_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q.weight";
     foxburrow::Weights clean("check.strided", "", torch::kHalf, -1);
     clean.insert(key, (torch::randn({1280, 1280}) * 0.03).to(torch::kHalf).t());

@@ -1127,7 +1127,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             weight_scale = register_buffer("weight_scale", construction_empty({1},    f32));
             fp8_registered_ = true;
         }
-        if (per_channel && !fp8_res_registered_) {
+        // The residual exists exactly when the promote stores one: per-channel,
+        // more than one row, and any elements (sdxl_fp8_rowwise's rule).
+        if (per_channel && N > 1 && N * K > 0 && !fp8_res_registered_) {
             weight_scale_res = register_buffer(
                 "weight_scale_res",
                 construction_empty({N}, torch::TensorOptions().dtype(torch::kBFloat16)));

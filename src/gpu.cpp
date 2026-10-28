@@ -664,15 +664,18 @@ std::vector<std::string> vram_map_lines(int device) {
 // atomic retirement check protect active lifetimes; recency only changes cost.
 //
 // `upcoming` (WorkQueue::upcoming_component_uses for this card) counts the queued
-// stages that will need each resident next. Each is a certain request, in the
-// same units as the tracker's decayed demand, so it adds to the victim's demand
-// undecayed: a job's hires pass no longer loses the UNet its base pass just used
-// (15 % of maltose's hires stages reloaded it, 2026-10-28). The allocator's own
-// reclaim hook passes none: it must not walk the work queue from inside a claim.
+// stages that will need each resident next. Each is a certain request: one is
+// added to the victim's heat per stage, undecayed (the heat's recent-demand part
+// decays with the resident's idle time; a queued stage's need does not). A job's
+// hires pass no longer loses the UNet its base pass just used (15 % of maltose's
+// hires stages reloaded it, 2026-10-28). The allocator's own reclaim hook passes
+// none: it must not walk the work queue from inside a claim. Applied after the
+// video-active override on purpose: a queued stage's certain need outranks that
+// preference.
 static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                                       const std::unordered_set<TenantId>& keep,
                                       std::size_t* held_bytes = nullptr,
-                                      const std::unordered_map<std::string, int>* upcoming = nullptr) {
+                                      const UpcomingComponentUses* upcoming = nullptr) {
     if (held_bytes) *held_bytes = 0;
     const auto covered = [&] {
         const auto* arena = card.arena();
@@ -687,13 +690,13 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         if (resident.pinned || resident.policy_pinned || keep.count(resident.token)) continue;
         const double rate = resident.label.empty() ? 0.0 : demand.demand(resident.label);
         double heat = std::max(1e-3, (0.1 + rate) * std::exp2(-resident.idle_s / 60.0));
-        if (upcoming && resident.payload.valid())
-            if (const auto queued = upcoming->find(resident.payload.digest.hex()); queued != upcoming->end())
-                heat += queued->second;
         if (card.video_stages_active()) {
             const auto family = family_from_string(resident.family);
             if (family != ModelFamily::Unknown && !family_is_video(family)) heat = 1e-3;
         }
+        if (upcoming && resident.payload.valid())
+            if (const auto queued = upcoming->find(resident.payload); queued != upcoming->end())
+                heat += queued->second;
         eligible.push_back(&resident);
         candidates.push_back({resident.bytes, heat});
     }
@@ -907,8 +910,7 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         if (keep.count(row.token)) resident_keep += row.bytes;
     const auto additional = need - std::min(need, resident_keep);
     if (additional) {
-        const auto upcoming = WorkQueue::instance().upcoming_component_uses(card);
-        (void)evict_unpinned_for(card, additional, keep, nullptr, &upcoming);
+        (void)evict_unpinned_for(card, additional, keep);
         (void)fb::FbCudaAllocator::make_room(dev.index(), additional);
     }
     spdlog::debug("[cuda:{}] stage resources {}/{}: envelope={} MiB, additional={} MiB, pins={}",
@@ -1099,8 +1101,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
     // The claim is the authority: a streamed plan this card may use only when
     // clearly best is not used unless it is now (stream_clearly_best).
+    // The queued stages' next uses of this card's residents, once for the whole claim (the
+    // selection below may run several times).
+    const auto upcoming = WorkQueue::instance().upcoming_component_uses(*this, stage.id());
     gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op_tag(), copy_lane,
-                        transfer_demand.get(), alternatives);
+                        transfer_demand.get(), alternatives, &upcoming);
     if (alternatives.empty()) { reason = "streaming here is not clearly best now"; return false; }
     StageClaim claim;
     claim.stage = stage.id();
@@ -1244,7 +1249,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         // cannot indefinitely conceal a fitting streamed or tiled alternative.
         while (!alternatives.empty()) {
             auto selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, true,
-                transfer_demand.get(), stage.id());
+                transfer_demand.get(), stage.id(), &upcoming);
             if (!selection) break;
             if (selection->completion_wait_ms > 0.0) {
                 bool first_wait = false;
@@ -1258,7 +1263,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 // The original deadline expired. Price only work that can be
                 // admitted now; repeated quotes cannot extend the wait.
                 selection = select_stage_resource_plan(*this, alternatives, copy_lane, {}, false,
-                    transfer_demand.get(), stage.id());
+                    transfer_demand.get(), stage.id(), &upcoming);
                 if (!selection) break;
             }
             auto plan = selection->plan;
@@ -1420,7 +1425,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                          selection->demand_consumers, selection->demand_minimum_forward_bound);
             // A baked model's use, under the label its residency carries: placement's heat and the
             // eviction market's demand both look it up by that label, and the claim only ever
-            // recorded the bare checkpoint. Once per job (its base and hires passes are one use).
+            // recorded the bare checkpoint. Once per job, at its first claimed stage that carries
+            // the label (normally its text encode: the bake's CLIPs share it).
             if (const auto model = stage.model_ref(); is_bake_label(model.label)) {
                 const double now_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());

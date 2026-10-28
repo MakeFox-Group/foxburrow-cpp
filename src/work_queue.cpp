@@ -5,6 +5,7 @@
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/lane.hpp"
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/gpus.hpp"          // an assigned stage's card, for upcoming_component_uses
 #include "foxburrow/model_cache.hpp"
 
 #include <unordered_set>
@@ -416,9 +417,12 @@ std::vector<ComponentDemandSnapshot::Entry> WorkQueue::unfinished_component_cons
     return result;
 }
 
-std::unordered_map<std::string, int> WorkQueue::upcoming_component_uses(const Gpu& card,
-                                                                       const StageId& exclude_stage) const {
-    std::unordered_map<std::string, int> uses;
+UpcomingComponentUses WorkQueue::upcoming_component_uses(const Gpu& card, const StageId& exclude_stage,
+                                                        const JobId& exclude_job) const {
+    UpcomingComponentUses uses;
+    const auto residency = card.residency_snapshot();
+    if (std::none_of(residency.begin(), residency.end(), [](const auto& row) { return row.payload.valid(); }))
+        return uses;
     // The keep-sets are read outside the queue lock, as capture_component_demand does: a stage's
     // keep_set may resolve its model, which must not run under mu_.
     for (const auto& entry : unfinished_component_consumers()) {
@@ -426,8 +430,14 @@ std::unordered_map<std::string, int> WorkQueue::upcoming_component_uses(const Gp
         if (state != StageState::Pending && state != StageState::Ready && state != StageState::Assigned)
             continue;
         if (!exclude_stage.empty() && entry.stage->id() == exclude_stage) continue;
+        if (!exclude_job.empty() && entry.stage->job_id() == exclude_job) continue;
+        // An assigned stage waits for its own card, not this one.
+        if (state == StageState::Assigned
+            && (entry.assigned_lane < 0 || !Gpus::initialised()
+                || &Gpus::instance().lane(entry.assigned_lane).card() != &card))
+            continue;
         for (const auto& key : entry.stage->keep_set(card))
-            if (key.hash.valid()) ++uses[key.hash.digest.hex()];
+            if (key.hash.valid()) ++uses[key.hash];
     }
     return uses;
 }

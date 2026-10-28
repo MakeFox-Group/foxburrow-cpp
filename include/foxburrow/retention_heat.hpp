@@ -31,6 +31,9 @@ public:
         ++s.uses;
     }
 
+    // Drop M's record (heat and reuse statistics) entirely.
+    void forget(const std::string& logical_id) { state_.erase(logical_id); }
+
     // Current decayed heat for M (dimensionless).
     [[nodiscard]] double heat(const std::string& logical_id, double now_ms) const {
         auto it = state_.find(logical_id);

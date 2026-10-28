@@ -129,6 +129,17 @@ public:
         }
         heat_.on_use(baked_label, now_ms);
         if (prewarmed_.erase(baked_label) > 0) gov_[baked_label].on_touch(2000.0);
+        // Every LoRA stack is its own label, so unlike the bounded set of checkpoints they would
+        // accumulate in the heat table forever, and keepers sort that whole table on every
+        // placement. A bake whose heat has decayed away is forgotten.
+        bake_labels_.insert(baked_label);
+        for (auto it = bake_labels_.begin(); it != bake_labels_.end();) {
+            if (heat_.heat(*it, now_ms) >= kBakeHeatForgotten) { ++it; continue; }
+            heat_.forget(*it);
+            gov_.erase(*it);
+            prewarmed_.erase(*it);
+            it = bake_labels_.erase(it);
+        }
         return true;
     }
     double heat_bias_ms(const std::string& logical_id, double now_ms, bool forced) {
@@ -265,6 +276,10 @@ private:
     static constexpr std::size_t kBakeUsesKept = 4096;
     std::unordered_set<std::string> bake_uses_;
     std::deque<std::string> bake_use_order_;
+    // Bake labels in heat_, and the heat below which one is forgotten: one use decayed by 2^-20
+    // (twenty half-lives, 20 minutes at the default 60 s), far under any warmth that ranks a card.
+    static constexpr double kBakeHeatForgotten = 1.0 / (1 << 20);
+    std::unordered_set<std::string> bake_labels_;
 };
 
 // Process-lifetime daemon broker singleton — the one place the live scheduler,

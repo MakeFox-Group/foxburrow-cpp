@@ -127,9 +127,11 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
 // best now (priced as the card would select among them), logging
 // [stream-decision] when the verdict for the stage changes. Placement, the
 // claim and the video drain all filter through this.
+// `upcoming`: the card's queued component uses, when the caller already worked them out.
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
                          const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
-                         std::vector<StageResourcePlan>& plans);
+                         std::vector<StageResourcePlan>& plans,
+                         const UpcomingComponentUses* upcoming = nullptr);
 
 void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn);
 bool gpu_model_allowed(int lane, const std::string& model);

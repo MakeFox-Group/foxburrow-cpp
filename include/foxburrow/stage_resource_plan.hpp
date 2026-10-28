@@ -34,6 +34,10 @@ struct ComponentTransferDemand {
     bool minimum_forward_bound = true;
     int copy_lane = -1;
 };
+// The queued stages' certain next uses of one card's residents: for each payload, how many
+// stages that have not started yet declare it in their keep-set (WorkQueue::upcoming_component_uses).
+using UpcomingComponentUses = std::unordered_map<ComponentPayloadHash, int>;
+
 struct ComponentDemandSnapshot {
     struct Entry {
         std::shared_ptr<Stage> stage;
@@ -207,7 +211,10 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     const std::unordered_set<std::uint64_t>& protected_tokens = {},
     bool consider_peer_completion = false,
     const ComponentDemandSnapshot* demand = nullptr,
-    const std::string& stage_id = {});
+    const std::string& stage_id = {},
+    // The card's upcoming component uses, worked out once by the caller for a decision that
+    // prices several lanes or alternatives; null works them out here (this stage excluded).
+    const UpcomingComponentUses* upcoming = nullptr);
 
 void observe_stage_resource_cost(int cuda_index, const StageResourcePlan& plan,
                                  double elapsed_compute_ms);
@@ -218,7 +225,7 @@ double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes);
 double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
     const std::unordered_set<std::uint64_t>& protected_tokens = {},
     bool stage_pins_released = false,
-    const std::unordered_map<std::string, int>* upcoming = nullptr);
+    const UpcomingComponentUses* upcoming = nullptr);
 
 // The executor installs the already committed plan on its own thread. Loaders
 // and tilers consume it instead of choosing a second mode during allocation.

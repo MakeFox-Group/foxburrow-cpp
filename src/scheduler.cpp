@@ -150,7 +150,7 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
 
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
                          const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
-                         std::vector<StageResourcePlan>& plans) {
+                         std::vector<StageResourcePlan>& plans, const UpcomingComponentUses* upcoming) {
     const auto gated = [](const StageResourcePlan& plan) { return plan.streamed && plan.stream_when_best; };
     if (std::none_of(plans.begin(), plans.end(), gated)) return;
     // The stream's price: the gated plans alone, as the card would select one.
@@ -158,7 +158,8 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
     for (const auto& plan : plans)
         if (gated(plan) && plan.complete) streamed.push_back(plan);
     double streamed_ms = 0.0;
-    if (const auto selection = select_stage_resource_plan(card, streamed, copy_lane, {}, false, demand, stage_id))
+    if (const auto selection = select_stage_resource_plan(card, streamed, copy_lane, {}, false, demand, stage_id,
+                                                          upcoming))
         streamed_ms = selection->plan.compute_ms + selection->transfer_cost_ms + selection->eviction_cost_ms;
     std::string why;
     const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why);
@@ -672,6 +673,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const int cap = gpus.lane(idx).card().max_output_edge();
         return cap <= 0 || sch.output_edge <= static_cast<std::size_t>(cap);
     };
+    // The queued stages' next uses of each card's residents, for eviction pricing (this stage
+    // excluded; its own job's later stages count, since evicting their UNet costs them a reload).
+    // Worked out once per card for this decision, before the per-lane selections (which run in
+    // parallel below) read them.
+    std::unordered_map<int, UpcomingComponentUses> upcoming_evict;
+    for (std::size_t j = 0; j < gpus.lane_count(); ++j) {
+        const auto& card = gpus.lane(static_cast<int>(j)).card();
+        if (!upcoming_evict.count(card.cuda_index()))
+            upcoming_evict.emplace(card.cuda_index(),
+                                   WorkQueue::instance().upcoming_component_uses(card, sch.stage_id));
+    }
+    const auto upcoming_for_evict = [&](const Gpu& card) { return &upcoming_evict.at(card.cuda_index()); };
     std::unordered_map<int, std::optional<StagePlanSelection>> selected_plans;
     auto selection_for = [&](int lane) -> const std::optional<StagePlanSelection>& {
         const auto& card = gpus.lane(lane).card();
@@ -681,10 +694,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // dropped unless it is; structural fit still counts it)
             auto plans = sch.plans_for(card);
             gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
-                                sch.component_demand.get(), plans);
+                                sch.component_demand.get(), plans, upcoming_for_evict(card));
             entry->second = select_stage_resource_plan(card, plans,
                                                        gpus.lane(lane).split_slot(), {}, false,
-                                                       sch.component_demand.get(), sch.stage_id);
+                                                       sch.component_demand.get(), sch.stage_id,
+                                                       upcoming_for_evict(card));
         }
         return entry->second;
     };
@@ -789,9 +803,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     const auto& card = gpus.lane(lane).card();
                     auto plans = sch.plans_for(card);
                     gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
-                                        sch.component_demand.get(), plans);
+                                        sch.component_demand.get(), plans, upcoming_for_evict(card));
                     results[index] = select_stage_resource_plan(card, plans, gpus.lane(lane).split_slot(), {}, false,
-                        sch.component_demand.get(), sch.stage_id);
+                        sch.component_demand.get(), sch.stage_id, upcoming_for_evict(card));
                 } catch (...) { failures[index] = std::current_exception(); }
             };
             for (std::size_t index = 1; index < candidates.size(); ++index)
@@ -819,12 +833,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (&gpus.lane(static_cast<int>(j)).card() == &card) ++lanes;
         return lanes;
     };
-    std::unordered_map<int, std::unordered_map<std::string, int>> upcoming_by_card;
-    const auto upcoming_on = [&](const Gpu& card) -> const std::unordered_map<std::string, int>& {
+    // (Not this stage's own job: its later stages cannot start before this one finishes, so this
+    // stage holding the lane delays them by nothing.)
+    std::unordered_map<int, UpcomingComponentUses> upcoming_by_card;
+    const auto upcoming_on = [&](const Gpu& card) -> const UpcomingComponentUses& {
         auto found = upcoming_by_card.find(card.cuda_index());
         if (found == upcoming_by_card.end())
             found = upcoming_by_card.emplace(card.cuda_index(),
-                WorkQueue::instance().upcoming_component_uses(card, sch.stage_id)).first;
+                WorkQueue::instance().upcoming_component_uses(card, sch.stage_id, sch.job_id)).first;
         return found->second;
     };
     for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
@@ -1001,26 +1017,29 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             layout_dwell_penalty_ms(static_cast<int>(i), sch.model_ref.family,
                                     sch.wait_ms);
 
-        // OCCUPYING THE LANE A QUEUED STAGE WAITS FOR. On a card with one lane, a
-        // stage that does not use a resident a queued stage needs next (a VAE
-        // decode on the lane holding another job's UNet before its hires pass)
-        // holds that stage off its warm card, and it loads the resident cold
-        // elsewhere: one measured reload per waiting stage (268 of maltose's
-        // cold hires passes, 2026-10-28). A card with several lanes still has
-        // one free for it.
+        // OCCUPYING THE LANE ANOTHER JOB'S QUEUED STAGE WAITS FOR. On a card with
+        // one lane, a stage that does not use a resident another job's queued
+        // stage needs next (a VAE decode on the lane holding another job's UNet
+        // before its hires pass) holds that stage off its warm card, and it loads
+        // the resident cold elsewhere: one measured reload per waiting stage (268
+        // of maltose's cold hires passes, 2026-10-28). This only ranks idle lanes:
+        // a busy lane is never a candidate, and the only idle lane still wins, so
+        // nothing waits for it. A card with several lanes still has one free for
+        // it. An unmeasured link (an infinite reload) prices nothing: it must not
+        // rank a warm card below every cold one.
         double occupy_pen = 0.0;
         if (lanes_on_card(g) == 1) {
             const auto& upcoming = upcoming_on(g);
             if (!upcoming.empty()) {
-                std::unordered_set<std::string> own;
+                std::unordered_set<ComponentPayloadHash> own;
                 for (const auto& key : sch.keep_keys_for(g))
-                    if (key.hash.valid()) own.insert(key.hash.digest.hex());
+                    if (key.hash.valid()) own.insert(key.hash);
                 for (const auto& row : g.residency_snapshot()) {
-                    if (!row.payload.valid()) continue;
-                    const auto hex = row.payload.digest.hex();
-                    if (own.count(hex)) continue;
-                    if (const auto waiting = upcoming.find(hex); waiting != upcoming.end())
-                        occupy_pen += waiting->second * stage_transfer_cost_ms(g, row.bytes);
+                    if (!row.payload.valid() || own.count(row.payload)) continue;
+                    const auto waiting = upcoming.find(row.payload);
+                    if (waiting == upcoming.end()) continue;
+                    const double reload = stage_transfer_cost_ms(g, row.bytes);
+                    if (std::isfinite(reload)) occupy_pen += waiting->second * reload;
                 }
             }
         }

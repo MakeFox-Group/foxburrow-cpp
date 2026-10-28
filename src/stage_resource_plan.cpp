@@ -315,15 +315,15 @@ double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes) {
 }
 
 // How many queued stages still need this resident on the card (0 without a count).
-static int upcoming_uses_of(const ResidentComponent& row, const std::unordered_map<std::string, int>* upcoming) {
+static int upcoming_uses_of(const ResidentComponent& row, const UpcomingComponentUses* upcoming) {
     if (!upcoming || !row.payload.valid()) return 0;
-    const auto found = upcoming->find(row.payload.digest.hex());
+    const auto found = upcoming->find(row.payload);
     return found == upcoming->end() ? 0 : found->second;
 }
 
 double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
     const std::unordered_set<std::uint64_t>& protected_tokens, bool stage_pins_released,
-    const std::unordered_map<std::string, int>* upcoming) {
+    const UpcomingComponentUses* upcoming) {
     if (!bytes) return 0.0;
     struct Option { std::size_t bytes; double cost; };
     std::vector<Option> frontier{{0, 0.0}};
@@ -373,7 +373,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     int copy_lane,
     const std::unordered_set<std::uint64_t>& protected_tokens,
     bool consider_peer_completion, const ComponentDemandSnapshot* demand,
-    const std::string& stage_id) {
+    const std::string& stage_id, const UpcomingComponentUses* upcoming_given) {
     auto* arena = fb::FbCudaAllocator::instance().arena(card.cuda_index());
     if (!arena) return std::nullopt;
     StagePlanSelection best;
@@ -385,8 +385,11 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         priced_operators = operator_priors.count(card.cuda_index()) != 0;
     }
     const auto residency = card.residency_snapshot();
-    // The queued stages' certain next uses of this card's residents, counted once per decision.
-    const auto upcoming = WorkQueue::instance().upcoming_component_uses(card, stage_id);
+    // The queued stages' certain next uses of this card's residents, counted once per decision
+    // (by the caller when it prices several lanes or alternatives).
+    const auto upcoming_own = upcoming_given ? UpcomingComponentUses{}
+                                             : WorkQueue::instance().upcoming_component_uses(card, stage_id);
+    const auto& upcoming = upcoming_given ? *upcoming_given : upcoming_own;
     // Resolve each row's physical references at most once for this decision.
     // Tiling and streaming alternatives often name the same component dozens
     // of times. Keep this snapshot local: actual claim admission still checks

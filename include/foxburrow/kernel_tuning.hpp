@@ -39,9 +39,18 @@
 
 namespace foxburrow::kernel_tuning {
 
-// Once at startup, before any GPU work. `file` holds the persisted choices
-// (created on first measurement); empty keeps choices in memory only.
-void configure(bool enabled, std::filesystem::path file);
+// TABLE MODE (owner, 2026-10-28). Measuring a shape inside a job held its first
+// job seconds (glucose: 5-10 s for each new image size per card model), which
+// is not acceptable. The choices are made offline instead: production's image
+// sizes benchmarked on an idle card of each model, every candidate checked
+// against ATen's result, the winners shipped as `table`. A shape not in it
+// takes the nearest size's choice for the same layer (same N, K and bias), or
+// ATen's path. `measure` (off by default) keeps the old behaviour of timing an
+// unseen shape during its job and appending it to `file`; convolutions are
+// tuned only then.
+//
+// Once at startup, before any GPU work.
+void configure(bool enabled, bool measure, const std::filesystem::path& table, std::filesystem::path file);
 
 // Linears (and convolutions) executed by this thread while a Scope is alive
 // may use measured kernel choices. Nests.
@@ -70,6 +79,8 @@ at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::T
 // model, geometry and workspace limit, and persists with the GEMM choices.
 // `geometry` is the device-independent key of a convolution.
 [[nodiscard]] bool enabled() noexcept;
+// Unseen shapes are timed during their job ([kernel_tuning] measure).
+[[nodiscard]] bool measuring() noexcept;
 [[nodiscard]] std::optional<std::size_t> convolution_choice(int device, const std::string& geometry,
                                                             std::size_t candidates);
 void record_convolution_choice(int device, const std::string& geometry, std::size_t candidates, std::size_t chosen);

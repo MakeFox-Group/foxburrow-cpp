@@ -1097,8 +1097,8 @@ int main(int argc, char** argv) {
                 foxburrow::warm_header_cache(ini.dirs.vaes);
                 // Measured kernel choices live beside the other measurements
                 // made once per host and kept across restarts.
-                foxburrow::kernel_tuning::configure(ini.kernel_tuning.enabled,
-                    cdir.empty() ? std::filesystem::path{} : cdir / "kernel_tuning.tsv");
+                foxburrow::kernel_tuning::configure(ini.kernel_tuning.enabled, ini.kernel_tuning.measure,
+                    ini.kernel_tuning.table, cdir.empty() ? std::filesystem::path{} : cdir / "kernel_tuning.tsv");
             }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;

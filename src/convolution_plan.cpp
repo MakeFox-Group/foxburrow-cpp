@@ -618,7 +618,7 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         // workspace and adds no numerical note beyond [0]'s and tensor cores.
         std::string tuning_key;
         int choice = 0;
-        if (kernel_tuning::enabled() && kernel_tuning::active()) {
+        if (kernel_tuning::measuring() && kernel_tuning::active()) {
             constexpr std::size_t kMaxCandidates = 64;
             const auto bound = workspace_size(selected.front());
             const auto permitted = first_notes | (std::uint64_t{1} << CUDNN_NUMERICAL_NOTE_TENSOR_CORE);
@@ -708,7 +708,8 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
     if (choice < 0) {
         choice = 0;
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        measure = kernel_tuning::active() && cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+        measure = kernel_tuning::measuring() && kernel_tuning::active() &&
+                  cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
                   capture == cudaStreamCaptureStatusNone && !fb::VmmSpace::capture_gate_up() &&
                   !state.measuring.exchange(true, std::memory_order_acq_rel);
     }

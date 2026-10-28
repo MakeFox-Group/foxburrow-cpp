@@ -697,11 +697,16 @@ struct SdxlConfig {
 };
 
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).
-// The SDXL UNet's linears use the fastest zero-workspace cuBLASLt configuration
-// measured on this card model, persisted to <dirs.cache>/kernel_tuning.tsv.
-// Off until it has passed the daemon workload; a host turns it on in its INI.
+// The SDXL UNet's linears use the zero-workspace cuBLASLt configuration chosen
+// offline for this card model (`table`, a kernel_tuning.tsv made from
+// production's sizes on an idle card). Off by default; a host turns it on in
+// its INI. `measure` times unseen shapes during their jobs (and tunes
+// convolutions), persisted to <dirs.cache>/kernel_tuning.tsv: off by default,
+// since it held each new size's first job seconds.
 struct KernelTuningConfig {
     bool enabled = false;
+    bool measure = false;
+    std::filesystem::path table;
 };
 
 // LoRA training — INI [training] section. Limits and targets only: nothing is

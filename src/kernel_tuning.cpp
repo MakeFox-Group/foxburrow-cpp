@@ -32,6 +32,7 @@ namespace foxburrow::kernel_tuning {
 namespace {
 
 std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_measure{false};
 std::filesystem::path g_file;   // set once by configure(), before any GPU work
 thread_local bool t_active = false;
 
@@ -393,17 +394,43 @@ bool eligible(const at::Tensor& input, const at::Tensor& weight, const at::Tenso
     return true;
 }
 
-}  // namespace
+// The nearest choice for a shape not in the table: the same card model, dtype,
+// N, K and bias, at the M closest on a log scale (a UNet layer at another
+// image size). The configuration is checked for this exact shape when its
+// plan is built (build_algo); one the library refuses falls back to ATen's.
+std::optional<Config> nearest(const Key& key) {
+    std::shared_lock lock(g_mutex);
+    std::optional<Config> best;
+    double distance = std::numeric_limits<double>::infinity();
+    for (const auto& [k, config] : g_choices) {
+        if (k.card != key.card || k.dtype != key.dtype || k.n != key.n || k.k != key.k || k.bias != key.bias) continue;
+        const double d = std::abs(std::log(static_cast<double>(k.m)) - std::log(static_cast<double>(key.m)));
+        if (d < distance) {
+            distance = d;
+            best = config;
+        }
+    }
+    return best;
+}
 
-void configure(bool enabled, std::filesystem::path file) {
-    g_file = std::move(file);
-    std::size_t loaded = 0, loaded_convolutions = 0, other_library = 0;
-    if (!g_file.empty()) {
-        std::ifstream in(g_file);
-        const auto version = version_tag();
-        const auto cudnn_version = cudnn_version_tag();
-        std::string line;
-        std::unique_lock lock(g_mutex);
+struct Loaded {
+    std::size_t gemm = 0, convolutions = 0, other_library = 0;
+};
+
+// One choices file (the shipped table or the measured cache) into g_choices
+// and g_convolutions; a later line for the same shape wins.
+Loaded load(const std::filesystem::path& path) {
+    Loaded n;
+    if (path.empty()) return n;
+    std::ifstream in(path);
+    const auto version = version_tag();
+    const auto cudnn_version = cudnn_version_tag();
+    std::string line;
+    std::unique_lock lock(g_mutex);
+    std::size_t& loaded = n.gemm;
+    std::size_t& loaded_convolutions = n.convolutions;
+    std::size_t& other_library = n.other_library;
+    {
         while (std::getline(in, line)) {
             std::vector<std::string> fields;
             std::string field;
@@ -461,14 +488,30 @@ void configure(bool enabled, std::filesystem::path file) {
             ++loaded;
         }
     }
+    return n;
+}
+
+}  // namespace
+
+void configure(bool enabled, bool measure, const std::filesystem::path& table, std::filesystem::path file) {
+    g_file = measure ? std::move(file) : std::filesystem::path{};
+    const auto from_table = load(table);
+    const auto from_cache = load(g_file);
+    g_measure.store(enabled && measure, std::memory_order_release);
     g_enabled.store(enabled, std::memory_order_release);
-    spdlog::info("[kernel-tuning] {}: {} measured GEMM and {} convolution choices from {}{}", enabled ? "on" : "off",
-                 loaded, loaded_convolutions, g_file.empty() ? std::string("(no file)") : g_file.string(),
-                 other_library ? " (" + std::to_string(other_library) + " from another library version ignored)"
-                               : "");
+    spdlog::info("[kernel-tuning] {}{}: table {} ({} GEMM choices{}), measured cache {} ({} GEMM, {} convolution)",
+                 enabled ? "on" : "off", enabled && measure ? ", measuring unseen shapes" : "",
+                 table.empty() ? std::string("none") : table.string(), from_table.gemm,
+                 from_table.other_library + from_cache.other_library
+                     ? ", " + std::to_string(from_table.other_library + from_cache.other_library) +
+                           " lines for another library version ignored"
+                     : "",
+                 g_file.empty() ? std::string("not used") : g_file.string(), from_cache.gemm,
+                 from_cache.convolutions);
 }
 
 bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
+bool measuring() noexcept { return g_measure.load(std::memory_order_relaxed); }
 
 std::optional<std::size_t> convolution_choice(int device, const std::string& geometry, std::size_t candidates) {
     const auto key = card_identity(device) + '\t' + geometry;
@@ -523,6 +566,10 @@ at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::T
             std::shared_lock lock(g_mutex);
             if (const auto it = g_choices.find(key); it != g_choices.end()) config = it->second;
         }
+        // Not in the table: the nearest size's choice for the same layer; with none,
+        // ATen's own path. Measured during a job only where [kernel_tuning] measure
+        // is set (off by default: timing a new shape held its first job seconds).
+        if (!config && !measuring()) config = nearest(key).value_or(Config{});
         if (!config) {
             // Unmeasured: measure now, on this call's buffers, unless this stream is
             // capturing, another thread holds a capture (an event wait would break it),

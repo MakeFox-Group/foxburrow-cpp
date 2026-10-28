@@ -216,6 +216,8 @@ private:
     struct DecodeGraph;
     const Weights& w_;
     const Gemma4Tokenizer& tok_;
+    // The special tokens as grammar-bitmask words and their bits (forced_length).
+    std::vector<std::pair<std::size_t, std::uint32_t>> special_bits_;
     EngineConfig config_;
     KvManager kv_;
     // config.pages pages for the manager, then one scratch page the padding
@@ -474,7 +476,7 @@ private:
     // accepted (jump-forward, §5.6), accepted by its matcher: at most `room`,
     // none where the token boundary they would make is not the tokenizer's own.
     std::vector<std::int32_t> forced_after(Sequence& s, std::int32_t token, std::int64_t room) const;
-    std::size_t forced_length(Sequence& s, const std::string& text) const;
+    std::size_t forced_length(Sequence& s, const std::string& text, std::int64_t room) const;
     torch::Tensor forward(const StepBatch& batch, Lane& lane);
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.

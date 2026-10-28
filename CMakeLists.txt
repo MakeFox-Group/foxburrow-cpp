@@ -337,6 +337,9 @@ FetchContent_MakeAvailable(cutlass_attention)
 # code, so it is exempt from the warnings-as-errors contract like CUTLASS.
 FetchContent_Declare(xgrammar
     GIT_REPOSITORY https://github.com/mlc-ai/xgrammar.git
+    # On the next release (with upstream PR #980: jump-forward stops at token
+    # alternatives), delete Engine::forced_length and use the matcher's own
+    # jump-forward tokens (gemma4_engine.cpp, REVISIT; owner 2026-10-28).
     GIT_TAG        v0.2.8
     GIT_SHALLOW    TRUE
     GIT_SUBMODULES 3rdparty/dlpack

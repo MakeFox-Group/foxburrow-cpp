@@ -239,6 +239,12 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
     : w_(weights), tok_(tokenizer), config_(config),
       kv_(KvLimits{config.pages, config.slots, config.context, config.step_tokens, weights.config.window}),
       slots_(layer_slots(weights.config.global_layer)) {
+    for (std::size_t id = 0; id < tok_.vocab_size(); ++id) {
+        if (!tok_.is_special(static_cast<std::int32_t>(id))) continue;
+        const auto bit = std::uint32_t{1} << (id % 32);
+        if (!special_bits_.empty() && special_bits_.back().first == id / 32) special_bits_.back().second |= bit;
+        else special_bits_.emplace_back(id / 32, bit);
+    }
     const auto device = w_.final_norm.device();
     pool_ = torch::empty({config_.pages + 1, kLayersPerGroup, kRegion},
                          torch::TensorOptions().dtype(config_.kv_dtype).device(device));
@@ -1947,15 +1953,22 @@ std::vector<std::int32_t> Engine::propose_draft(const Sequence& s, std::int64_t 
 // drew `[]`: every array of strings in a tool call came back empty from
 // 2026-10-26 to 10-28. The string is walked a code point at a time on the
 // matcher and cut where the grammar allows any special token; the walk is
-// rolled back.
-std::size_t Engine::forced_length(Sequence& s, const std::string& text) const {
-    if (text.empty()) return 0;
-    static const std::vector<std::int32_t> specials = [this] {
-        std::vector<std::int32_t> ids;
-        for (std::size_t id = 0; id < tok_.vocab_size(); ++id)
-            if (tok_.is_special(static_cast<std::int32_t>(id))) ids.push_back(static_cast<std::int32_t>(id));
-        return ids;
-    }();
+// rolled back. Only as far as the text of the first `room` + 1 tokens: no
+// more can be forced (the last is the model's to draw), and each step fills
+// a whole token mask.
+//
+// REVISIT on the next xgrammar release: upstream PR #980 (merged 2026-10-13,
+// after v0.2.8) stops FindJumpForwardString at token-level alternatives and
+// adds find_jump_forward_tokens(). With it, this walk and forced_after's own
+// tokenizing go (owner, 2026-10-28: keep this fix until the release).
+std::size_t Engine::forced_length(Sequence& s, const std::string& text, std::int64_t room) const {
+    if (text.empty() || room <= 0) return 0;
+    std::vector<std::int32_t> ids;
+    tok_.encode_plain(text, ids);
+    std::size_t limit = 0;
+    for (std::size_t i = 0; i < ids.size() && static_cast<std::int64_t>(i) <= room; ++i)
+        limit += tok_.piece_text(ids[i]).size();
+    limit = std::min(limit, text.size());
     thread_local std::vector<std::int32_t> mask;
     mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
     std::int64_t shape[1] = {static_cast<std::int64_t>(mask.size())};
@@ -1967,18 +1980,17 @@ std::size_t Engine::forced_length(Sequence& s, const std::string& text) const {
     bitmask.shape = shape;
     const auto allows_special = [&] {
         if (!s.matcher->FillNextTokenBitmask(&bitmask)) return true;   // (everything allowed)
-        return std::any_of(specials.begin(), specials.end(), [&](std::int32_t id) {
-            return static_cast<std::size_t>(id / 32) < mask.size()
-                && (static_cast<std::uint32_t>(mask[static_cast<std::size_t>(id / 32)]) >> (id % 32)) & 1u;
+        return std::any_of(special_bits_.begin(), special_bits_.end(), [&](const auto& word) {
+            return word.first < mask.size() && (static_cast<std::uint32_t>(mask[word.first]) & word.second) != 0;
         });
     };
     std::size_t at = 0;
     int steps = 0;
-    while (!allows_special() && at < text.size()) {
+    while (at < limit && !allows_special()) {
         // (one whole UTF-8 code point a step)
         const auto lead = static_cast<unsigned char>(text[at]);
         const std::size_t n = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
-        if (at + n > text.size() || !s.matcher->AcceptString(text.substr(at, n))) break;
+        if (at + n > limit || !s.matcher->AcceptString(text.substr(at, n))) break;
         ++steps;
         at += n;
     }
@@ -1990,64 +2002,29 @@ std::vector<std::int32_t> Engine::forced_after(Sequence& s, std::int32_t token, 
     std::vector<std::int32_t> forced;
     if (room <= 0 || !s.matcher || s.matcher->IsTerminated()) return forced;
     auto text = s.matcher->FindJumpForwardString();
-    text.resize(forced_length(s, text));
+    text.resize(forced_length(s, text, room));
     if (text.empty()) return forced;
-    // The string's tokens: the special tokens a tool-call grammar names by
-    // their text there (two plane-16 code points from the id,
-    // gemma4_grammar.cpp), the ordinary text between them as the tokenizer
-    // cuts it.
+    // The string's tokens as the tokenizer cuts it. (Ordinary text only: the
+    // grammar names special tokens by Token(N) edges, which forced_length
+    // stops before.)
     std::vector<std::int32_t> ids;
-    std::string lead;           // the text before the first special token
-    bool before_special = true;
-    std::string run;
-    const auto flush = [&] {
-        if (run.empty()) return;
-        if (before_special) lead = run;
-        tok_.encode_plain(run, ids);
-        run.clear();
-    };
-    const auto plane16 = [&](std::size_t i, std::uint32_t& cp) {
-        // (a 4-byte UTF-8 sequence for U+100000..U+10FFFF: F4 80-8F 80-BF 80-BF)
-        if (i + 4 > text.size() || static_cast<unsigned char>(text[i]) != 0xF4) return false;
-        const auto b1 = static_cast<unsigned char>(text[i + 1]), b2 = static_cast<unsigned char>(text[i + 2]),
-                   b3 = static_cast<unsigned char>(text[i + 3]);
-        if (b1 < 0x80 || b1 > 0x8F || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
-        cp = 0x100000u + ((static_cast<std::uint32_t>(b1 & 0x0F)) << 12) + ((static_cast<std::uint32_t>(b2 & 0x3F)) << 6)
-           + (b3 & 0x3F);
-        return true;
-    };
-    for (std::size_t i = 0; i < text.size();) {
-        std::uint32_t hi = 0, lo = 0;
-        if (plane16(i, hi) && plane16(i + 4, lo)) {
-            const auto id = static_cast<std::int32_t>(((hi - 0x100000u) << 16) | (lo - 0x100000u));
-            if (id >= 0 && static_cast<std::size_t>(id) < tok_.vocab_size() && tok_.is_special(id)) {
-                flush();
-                before_special = false;
-                ids.push_back(id);
-                i += 8;
-                continue;
-            }
-        }
-        run += text[i++];
-    }
-    flush();
+    tok_.encode_plain(text, ids);
     // The boundary with the token just accepted must be the tokenizer's own
     // (the model reads the cut it was trained on): that token's text and the
-    // string's first text cut as one must give that token, then the
-    // string's own tokens. Otherwise no jump: the reply goes on a token at
-    // a time.
-    if (!lead.empty() && !tok_.is_special(token)) {
+    // string cut as one must give that token, then the string's own tokens.
+    // Otherwise no jump: the reply goes on a token at a time.
+    if (!tok_.is_special(token)) {
         std::vector<std::int32_t> together, alone{token};
-        tok_.encode_plain(tok_.piece_text(token) + lead, together);
-        tok_.encode_plain(lead, alone);
+        tok_.encode_plain(tok_.piece_text(token) + text, together);
+        tok_.encode_plain(text, alone);
         if (together != alone) return forced;
     }
-    // The other end too: the string's last ordinary token is the model's to
-    // draw (with what follows it, it may be a token of its own: a key's
-    // closing quote and the colon after it are one token, `":`, which a
-    // forced lone quote would keep from the model; measured, the answer then
-    // went astray). A special token ends cleanly.
-    if (!ids.empty() && !tok_.is_special(ids.back())) ids.pop_back();
+    // The other end too: the string's last token is the model's to draw
+    // (with what follows it, it may be a token of its own: a key's closing
+    // quote and the colon after it are one token, `":`, which a forced lone
+    // quote would keep from the model; measured, the answer then went
+    // astray).
+    if (!ids.empty()) ids.pop_back();
     for (const auto id : ids) {
         if (static_cast<std::int64_t>(forced.size()) >= room || !s.matcher->AcceptToken(id)) break;
         forced.push_back(id);

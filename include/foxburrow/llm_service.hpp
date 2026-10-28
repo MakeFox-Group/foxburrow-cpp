@@ -37,7 +37,6 @@ public:
         std::int64_t step_tokens = 2048;
         std::string kv_dtype = "bf16";   // [llm] kv_dtype (gemma4::kv_dtype_named)
         bool speculate = true;
-        bool jump_forward_logprobs = false;   // [llm] jump_forward_logprobs (diagnostic)
     };
     enum class State { Loading, Ready, Failed };
 

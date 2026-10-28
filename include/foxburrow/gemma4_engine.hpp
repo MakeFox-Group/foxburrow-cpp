@@ -148,9 +148,6 @@ struct EngineConfig {
     // Jump-forward (§5.6): what a grammar forces taken without a draw (off:
     // the engine check's comparison).
     bool jump_forward = true;
-    // DIAGNOSTIC ([llm] jump_forward_logprobs): jump-forward also where
-    // log-probabilities are asked for (the forced tokens carry none).
-    bool jump_forward_logprobs = false;
     // The overlap (§5.1): a decode step whose replies simply go on launched
     // from the step before's tokens on the card, before the host delivers
     // those (off: the engine check's comparison).
@@ -477,6 +474,7 @@ private:
     // accepted (jump-forward, §5.6), accepted by its matcher: at most `room`,
     // none where the token boundary they would make is not the tokenizer's own.
     std::vector<std::int32_t> forced_after(Sequence& s, std::int32_t token, std::int64_t room) const;
+    std::size_t forced_length(Sequence& s, const std::string& text) const;
     torch::Tensor forward(const StepBatch& batch, Lane& lane);
     // The grammar's allowed set for the sequence's next token, computed on
     // the host while the card runs the step.

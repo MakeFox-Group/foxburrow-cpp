@@ -1938,10 +1938,59 @@ std::vector<std::int32_t> Engine::propose_draft(const Sequence& s, std::int64_t 
     return draft;
 }
 
+// How much of a jump-forward string is really forced. xgrammar's
+// FindJumpForwardString follows character edges only: where the grammar also
+// allows a special token at a point, it takes the character alternative as
+// the only one. In the tool-call grammar a string value opens with Token(52),
+// so after `keywords:[` it saw only `]` and returned `keywords:[]}`; forced up
+// to its lone `:` (the `[]}` left to draw), the model, wanting `<|"|>` there,
+// drew `[]`: every array of strings in a tool call came back empty from
+// 2026-10-26 to 10-28. The string is walked a code point at a time on the
+// matcher and cut where the grammar allows any special token; the walk is
+// rolled back.
+std::size_t Engine::forced_length(Sequence& s, const std::string& text) const {
+    if (text.empty()) return 0;
+    static const std::vector<std::int32_t> specials = [this] {
+        std::vector<std::int32_t> ids;
+        for (std::size_t id = 0; id < tok_.vocab_size(); ++id)
+            if (tok_.is_special(static_cast<std::int32_t>(id))) ids.push_back(static_cast<std::int32_t>(id));
+        return ids;
+    }();
+    thread_local std::vector<std::int32_t> mask;
+    mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
+    std::int64_t shape[1] = {static_cast<std::int64_t>(mask.size())};
+    DLTensor bitmask{};
+    bitmask.data = mask.data();
+    bitmask.device = DLDevice{kDLCPU, 0};
+    bitmask.ndim = 1;
+    bitmask.dtype = xgrammar::GetBitmaskDLType();
+    bitmask.shape = shape;
+    const auto allows_special = [&] {
+        if (!s.matcher->FillNextTokenBitmask(&bitmask)) return true;   // (everything allowed)
+        return std::any_of(specials.begin(), specials.end(), [&](std::int32_t id) {
+            return static_cast<std::size_t>(id / 32) < mask.size()
+                && (static_cast<std::uint32_t>(mask[static_cast<std::size_t>(id / 32)]) >> (id % 32)) & 1u;
+        });
+    };
+    std::size_t at = 0;
+    int steps = 0;
+    while (!allows_special() && at < text.size()) {
+        // (one whole UTF-8 code point a step)
+        const auto lead = static_cast<unsigned char>(text[at]);
+        const std::size_t n = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+        if (at + n > text.size() || !s.matcher->AcceptString(text.substr(at, n))) break;
+        ++steps;
+        at += n;
+    }
+    if (steps > 0) s.matcher->Rollback(steps);
+    return at;
+}
+
 std::vector<std::int32_t> Engine::forced_after(Sequence& s, std::int32_t token, std::int64_t room) const {
     std::vector<std::int32_t> forced;
     if (room <= 0 || !s.matcher || s.matcher->IsTerminated()) return forced;
-    const auto text = s.matcher->FindJumpForwardString();
+    auto text = s.matcher->FindJumpForwardString();
+    text.resize(forced_length(s, text));
     if (text.empty()) return forced;
     // The string's tokens: the special tokens a tool-call grammar names by
     // their text there (two plane-16 code points from the id,
@@ -2415,7 +2464,7 @@ bool Engine::emit(const Pending& row) {
     // continuation is the reply's at once, read with its last token in the
     // next decode step (sampled after the last of them), a few at a time.
     // (Not where log-probabilities are asked for: the model drew none of them.)
-    if (config_.jump_forward && s.grammar == Sequence::Grammar::On && (!p.logprobs || config_.jump_forward_logprobs)) {
+    if (config_.jump_forward && s.grammar == Sequence::Grammar::On && !p.logprobs) {
         for (const auto f : forced_after(s, token, std::min(kMaxForced, p.max_tokens - s.generated))) {
             s.tokens.push_back(f);
             ++s.generated;

@@ -829,9 +829,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.llm.api_key     = get_or<std::string>(*s, "api_key", "");
         c.llm.step_tokens = get_or<int>(*s, "step_tokens", static_cast<int>(c.llm.step_tokens));
         c.llm.kv_dtype    = to_lower(get_or<std::string>(*s, "kv_dtype", c.llm.kv_dtype));
-        c.llm.speculate   = get_or<bool>(*s, "speculate", c.llm.speculate);
-        c.llm.jump_forward_logprobs = get_or<bool>(*s, "jump_forward_logprobs", c.llm.jump_forward_logprobs);
-        if (c.llm.name.empty() || c.llm.dir.empty())
+        c.llm.speculate   = get_or<bool>(*s, "speculate", c.llm.speculate);        if (c.llm.name.empty() || c.llm.dir.empty())
             throw std::runtime_error("[llm]: name and dir are required");
         if (c.llm.step_tokens < 256)
             throw std::runtime_error("[llm]: step_tokens must be at least 256");

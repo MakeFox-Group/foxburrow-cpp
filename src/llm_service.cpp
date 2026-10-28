@@ -120,7 +120,6 @@ void LlmService::load() {
         config.step_tokens = settings_.step_tokens;
         config.kv_dtype = gemma4::kv_dtype_named(settings_.kv_dtype);
         config.speculate = settings_.speculate;
-        config.jump_forward_logprobs = settings_.jump_forward_logprobs;
         const std::int64_t page_bytes = gemma4::kv_page_bytes(config.kv_dtype);
         std::size_t working = 0;
         {

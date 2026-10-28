@@ -48,6 +48,7 @@ void host_parallel_for(std::size_t count, std::size_t workers, std::size_t min_s
 // maltose, less while it also takes the destination's first-touch faults.
 inline void parallel_memcpy(void* dst, const void* src, std::size_t bytes, std::size_t workers = 3) {
     constexpr std::size_t kMinSplit = std::size_t{8} << 20;
+    if (!bytes) return;   // an empty tensor's pointers may be null
     host_parallel_for(bytes, workers, kMinSplit, [&](std::size_t, std::size_t begin, std::size_t end) {
         std::memcpy(static_cast<std::uint8_t*>(dst) + begin, static_cast<const std::uint8_t*>(src) + begin,
                     end - begin);

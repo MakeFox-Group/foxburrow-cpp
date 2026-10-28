@@ -44,31 +44,60 @@ bool same_bytes(const torch::Tensor& a, const torch::Tensor& b) {
 
 int failures = 0;
 
+// One quantise as the promote runs it: the matrix's destination handed in as
+// `into`, allocations traced. The funded scratch bumps through its slab by the
+// same aligned sizes the trace adds up, so traced <= planned is the condition
+// for the real pass to fit the scratch prepare_sdxl_fp8_host reserves.
+struct Placed {
+    std::array<torch::Tensor, 3> values;
+    torch::Tensor into;
+    std::size_t traced = 0, planned = 0;
+};
+Placed place(const torch::Tensor& source, const foxburrow::SdxlTuning& tuning) {
+    Placed result;
+    result.planned = foxburrow::plan_sdxl_fp8_tensor(source, tuning).scratch_bytes;
+    result.into = torch::empty(source.sizes(), torch::kFloat8_e4m3fn);
+    foxburrow::HostTensorAllocationTraceScope trace;
+    result.values = foxburrow::quantize_sdxl_host_tensor(source, tuning, result.into);
+    result.traced = trace.allocated_bytes();
+    return result;
+}
+
 void check(const std::string& name, const torch::Tensor& source) {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
     tuning.fp8_per_channel = false;
-    const auto plan = foxburrow::plan_sdxl_fp8_tensor(source, tuning);
-    // The funded scratch bumps through its slab by the same aligned sizes this
-    // trace adds up, so traced <= planned is the condition for the real pass to
-    // fit the scratch prepare_sdxl_fp8_host reserves.
-    std::array<torch::Tensor, 3> fused;
-    std::size_t traced = 0;
-    {
-        foxburrow::HostTensorAllocationTraceScope trace;
-        fused = foxburrow::quantize_sdxl_host_tensor(source, tuning);
-        traced = trace.allocated_bytes();
-    }
+    const auto placed = place(source, tuning);
     const auto expected = reference(source);
-    // prepare_sdxl_fp8_host hands the matrix's final storage in as `into`.
-    auto into = torch::empty(source.sizes(), torch::kFloat8_e4m3fn);
-    const auto placed = foxburrow::quantize_sdxl_host_tensor(source, tuning, into);
+    // And without `into`, as any other caller may.
+    const auto fused = foxburrow::quantize_sdxl_host_tensor(source, tuning);
     const bool identical = same_bytes(fused[0], expected[0]) && same_bytes(fused[1], expected[1])
-        && !fused[2].defined() && placed[0].is_same(into) && same_bytes(into, expected[0])
-        && same_bytes(placed[1], expected[1]);
-    const bool fits = traced <= plan.scratch_bytes;
+        && !fused[2].defined() && placed.values[0].is_same(placed.into) && same_bytes(placed.into, expected[0])
+        && same_bytes(placed.values[1], expected[1]) && !placed.values[2].defined();
+    const bool fits = placed.traced <= placed.planned;
     std::printf("%-34s %s  scale=%g  allocated=%zu planned=%zu%s\n", name.c_str(), identical && fits ? "ok  " : "FAIL",
-                fused[1].item<float>(), traced, plan.scratch_bytes, fits ? "" : "  OVER PLAN");
+                fused[1].item<float>(), placed.traced, placed.planned, fits ? "" : "  OVER PLAN");
+    if (!identical || !fits) ++failures;
+}
+
+// The torch-expression paths (per-channel scales; dtypes without a fused
+// pass) with `into`: the same bytes as without it, within their plan.
+void check_torch_path(const std::string& name, const torch::Tensor& source, bool per_channel) {
+    foxburrow::SdxlTuning tuning;
+    tuning.fp8_enabled = true;
+    tuning.fp8_per_channel = per_channel;
+    const auto placed = place(source, tuning);
+    const auto free = foxburrow::quantize_sdxl_host_tensor(source, tuning);
+    bool identical = placed.values[0].is_same(placed.into) && same_bytes(placed.into, free[0])
+        && same_bytes(placed.values[1], free[1]) && placed.values[2].defined() == free[2].defined()
+        && (!free[2].defined() || same_bytes(placed.values[2], free[2]));
+    if (!per_channel) {
+        const auto expected = reference(source);
+        identical = identical && same_bytes(placed.into, expected[0]) && same_bytes(placed.values[1], expected[1]);
+    }
+    const bool fits = placed.traced <= placed.planned;
+    std::printf("%-34s %s  allocated=%zu planned=%zu%s\n", name.c_str(), identical && fits ? "ok  " : "FAIL",
+                placed.traced, placed.planned, fits ? "" : "  OVER PLAN");
     if (!identical || !fits) ++failures;
 }
 
@@ -135,6 +164,12 @@ int main() {
             }
         }
     }
+    for (const auto dtype : {torch::kHalf, torch::kBFloat16}) {
+        auto outlier = torch::randn({2048, 1280}) * 0.01;
+        outlier[17] *= 400;
+        check_torch_path(std::string(c10::toString(dtype)) + " per-channel", outlier.to(dtype), true);
+    }
+    check_torch_path("Double per-tensor", (torch::randn({1280, 640}) * 0.05).to(torch::kDouble), false);
     std::printf("%s\n", failures ? "FAILED" : "all identical");
     return failures ? 1 : 0;
 }

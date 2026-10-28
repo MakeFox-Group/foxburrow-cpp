@@ -47,14 +47,16 @@ std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
                     if (tuning.fp8_per_channel && input->shape.at(0) > 1)
                         transform->outputs.push_back({stem + "weight_scale_res", c10::kBFloat16, {input->shape.at(0)}});
                     transform->apply = [tuning](const torch::Tensor& value, const std::vector<torch::Tensor>& outputs) {
-                        const auto transformed = quantize_sdxl_host_tensor(value, tuning);
+                        // The matrix is quantised straight into its declared
+                        // output; plan_sdxl_fp8_tensor's scratch assumes so.
+                        const auto transformed = quantize_sdxl_host_tensor(value, tuning, outputs.at(0));
                         std::size_t index = 0;
                         for (const auto& tensor : transformed) {
                             if (!tensor.defined()) continue;
                             const auto& destination = outputs.at(index++);
                             if (destination.sizes() != tensor.sizes() || destination.scalar_type() != tensor.scalar_type())
                                 throw std::logic_error("FP8 host transform differs from its immutable declaration");
-                            destination.copy_(tensor);
+                            if (!destination.is_same(tensor)) destination.copy_(tensor);
                         }
                         if (index != outputs.size()) throw std::logic_error("FP8 host transform output count mismatch");
                     };

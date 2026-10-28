@@ -49,6 +49,12 @@ torch::Tensor sage_attn_fp8(const torch::Tensor& q,
                             bool   is_causal = false,
                             double sm_scale  = 0.0);
 
+// The same attention token-major: q, k, v and the result are [B, L, H, D] (contiguous
+// last dim), the layout a projection's [B, L, H*D] output already has, so no transposes or
+// copies are made either way. No log-sum-exp. Falls back to SDPA as sage_attn_fp8 does.
+torch::Tensor sage_attn_fp8_nhd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                                bool is_causal = false, double sm_scale = 0.0);
+
 // The same attention for inputs the caller hands over: q, k and v ([B, H, L, D],
 // contiguous) are RESET here as soon as each has been quantised, so the kernel
 // runs beside the int8/fp8 copies alone rather than the three originals too

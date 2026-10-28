@@ -79,9 +79,13 @@ namespace {
 std::pair<torch::Tensor, torch::Tensor>
 sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
                torch::Tensor& v_in, bool is_causal, double sm_scale_in,
-               bool want_lse, bool consume = false)
+               bool want_lse, bool consume = false, bool nhd = false)
 {
     consume = consume && !want_lse;
+    // nhd: q, k, v (and the output) are [B, L, H, D] -- token-major, the layout a
+    // projection's [B, L, H*D] output already has -- read by stride with no transposes.
+    TORCH_CHECK(!(nhd && want_lse), "Sage NHD attention does not return a log-sum-exp");
+    const int seq_dim = nhd ? 1 : 2, head_index = nhd ? 2 : 1;
     // HARDWARE GATE — must come before any kernel launch. See the header: an FP8
     // launch on a pre-Ada card is a sticky context fault that costs the whole GPU
     // until restart, so this is checked here as well as by callers.
@@ -92,6 +96,13 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
             spdlog::info("[cuda:{}] sage-attn: FP8 unsupported on this card "
                          "(needs sm_89+) — using bf16/fp16 SDPA instead", idx);
         }
+        if (nhd)
+            return {foxburrow::managed_attention(
+                        q_in.transpose(1, 2), k_in.transpose(1, 2), v_in.transpose(1, 2), /*attn_mask=*/{},
+                        /*dropout_p=*/0.0, is_causal,
+                        sm_scale_in > 0.0 ? std::optional<double>(sm_scale_in) : std::nullopt)
+                        .transpose(1, 2).contiguous(),
+                    torch::Tensor{}};
         if (!want_lse)
             return {foxburrow::managed_attention(
                         q_in, k_in, v_in, /*attn_mask=*/{}, /*dropout_p=*/0.0, is_causal,
@@ -109,8 +120,9 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
         auto* scope = MetaOperatorPlanningScope::current();
         TORCH_CHECK(scope, "Sage metadata execution requires a native planning scope");
         AttentionGeometry geometry;
-        geometry.batch = q_in.size(0); geometry.heads = q_in.size(1); geometry.kv_heads = k_in.size(1);
-        geometry.query_tokens = q_in.size(2); geometry.key_tokens = k_in.size(2);
+        geometry.batch = q_in.size(0); geometry.heads = q_in.size(head_index);
+        geometry.kv_heads = k_in.size(head_index);
+        geometry.query_tokens = q_in.size(seq_dim); geometry.key_tokens = k_in.size(seq_dim);
         geometry.query_width = q_in.size(3); geometry.value_width = v_in.size(3);
         geometry.dtype = q_in.scalar_type(); geometry.causal = is_causal;
         const auto selected = prepare_sage_attention(scope->cuda_index(), geometry, want_lse);
@@ -118,11 +130,12 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
         if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
             declarations.push_back(selected);
         auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
-        const auto b = q.size(0), h = q.size(1), kh = k.size(1), ql = q.size(2), kl = k.size(2), d = q.size(3);
+        const auto b = q.size(0), h = q.size(head_index), kh = k.size(head_index), ql = q.size(seq_dim),
+                   kl = k.size(seq_dim), d = q.size(3);
         const auto f32 = q.options().dtype(torch::kFloat32);
         const auto out_sizes = q.sizes().vec();
         const auto out_options = q.options(), value_options = v.options();
-        const auto mean = reduce_tensor(k, 2, Fp32Reduction::Mean);
+        const auto mean = reduce_tensor(k, seq_dim, Fp32Reduction::Mean);
         const auto q8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
         const auto k8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
         const auto qs = torch::empty({b, h, (ql + 127) / 128 * 4}, f32);
@@ -152,8 +165,9 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
                 q_in.device() == k_in.device() && q_in.device() == v_in.device(),
                 "Sage requires CUDA operands with the same device and rank");
     AttentionGeometry geometry;
-    geometry.batch = q_in.size(0); geometry.heads = q_in.size(1); geometry.kv_heads = k_in.size(1);
-    geometry.query_tokens = q_in.size(2); geometry.key_tokens = k_in.size(2);
+    geometry.batch = q_in.size(0); geometry.heads = q_in.size(head_index);
+    geometry.kv_heads = k_in.size(head_index);
+    geometry.query_tokens = q_in.size(seq_dim); geometry.key_tokens = k_in.size(seq_dim);
     geometry.query_width = q_in.size(3); geometry.value_width = v_in.size(3);
     geometry.dtype = q_in.scalar_type(); geometry.causal = is_causal;
     const auto stage = StageResourcePlanScope::current();
@@ -172,8 +186,8 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
     // cross-device launch / IMA). Mirror core.py's torch.cuda.set_device(v.device).
     const c10::cuda::CUDAGuard guard(v_in.device());
 
-    // HND layout: [B, H, L, D]. seq_dim=2, nh_dim=1.
-    constexpr int kTensorLayout  = 1;   // HND
+    // HND layout: [B, H, L, D] (seq_dim 2, heads 1), or NHD [B, L, H, D] (seq_dim 1, heads 2).
+    const int kTensorLayout = nhd ? 0 : 1;
     constexpr int kQkQuantGran   = 2;   // per_warp
     const int     kReturnLse     = want_lse ? 1 : 0;
     const int     is_causal_i    = is_causal ? 1 : 0;
@@ -189,10 +203,10 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
         : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
 
     const int64_t b     = q.size(0);
-    const int64_t h_qo  = q.size(1);
-    const int64_t qo_len = q.size(2);
-    const int64_t h_kv  = k.size(1);
-    const int64_t kv_len = k.size(2);
+    const int64_t h_qo  = q.size(head_index);
+    const int64_t qo_len = q.size(seq_dim);
+    const int64_t h_kv  = k.size(head_index);
+    const int64_t kv_len = k.size(seq_dim);
 
     auto f32 = q.options().dtype(torch::kFloat32);
 
@@ -200,7 +214,7 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
     constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
     // Per-(head,channel) K mean over the seq dim → [B, H_kv, D] (3-D; the fuse_sub_mean kernel
     // requires dim==3 and broadcasts it over seq internally).
-    auto km = reduce_tensor(k, 2, Fp32Reduction::Mean);         // [B, H_kv, D]  (q_per_kv==1 for Anima)
+    auto km = reduce_tensor(k, seq_dim, Fp32Reduction::Mean);   // [B, H_kv, D]  (q_per_kv==1 for Anima)
 
     auto q_int8  = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
     auto k_int8  = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
@@ -268,6 +282,14 @@ torch::Tensor sage_attn_fp8_owned(torch::Tensor& q, torch::Tensor& k, torch::Ten
                                   bool is_causal, double sm_scale)
 {
     return sage_attn_impl(q, k, v, is_causal, sm_scale, /*want_lse=*/false, /*consume=*/true).first;
+}
+
+torch::Tensor sage_attn_fp8_nhd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                                bool is_causal, double sm_scale)
+{
+    auto q_held = q, k_held = k, v_held = v;
+    return sage_attn_impl(q_held, k_held, v_held, is_causal, sm_scale, /*want_lse=*/false, /*consume=*/false,
+                          /*nhd=*/true).first;
 }
 
 std::pair<torch::Tensor, torch::Tensor>

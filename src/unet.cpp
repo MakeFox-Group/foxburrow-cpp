@@ -360,10 +360,17 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         && !train::StageThreadAutograd::active() && !(at::GradMode::is_enabled() && q.requires_grad())
         && foxburrow::sage_fp8_supported(q.device())
         && (q.scalar_type() == torch::kHalf || q.scalar_type() == torch::kBFloat16) && (D == 64 || D == 128);
-    auto out = sage ? foxburrow::sage_attn_fp8(q, k, v, /*is_causal=*/false)
-                    : foxburrow::managed_attention(q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
-
-    out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
+    torch::Tensor out;
+    if (sage) {
+        // Token-major in and out ([B, T, H, D], the projections' own layout): the
+        // kernels read by stride, so no transposed copies either way.
+        out = foxburrow::sage_attn_fp8_nhd(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                           /*is_causal=*/false)
+                  .view({B, Tq, H * D});
+    } else {
+        out = foxburrow::managed_attention(q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
+        out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
+    }
     // to_out = [Linear, Dropout(0)]: the linear alone, with the skip in its epilogue
     // where the hand-written kernels take it (otherwise linear + add, as before).
     if (residual.defined())

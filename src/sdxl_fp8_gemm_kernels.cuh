@@ -296,7 +296,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
         static_assert(BN % (2 * kGegluGroup) == 0, "a GEGLU tile holds whole value/gate groups");
         constexpr int OUT = BN / 2, OVEC = OUT / 8;
         static_assert(OVEC % 8 == 0 && THREADS % 32 == 0, "eight consecutive lanes hold one 64-column block");
-        const int width = N / 2, blocks = width / kActBlock;
+        const int width = N / 2;
         // Every thread runs the same trip count so the block reductions' shuffles converge.
         for (int base = 0; base < BM * OVEC; base += THREADS) {
             const int idx = base + tid;

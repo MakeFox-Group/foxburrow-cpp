@@ -134,10 +134,11 @@ public:
         // placement. A bake whose heat has decayed away is forgotten.
         bake_labels_.insert(baked_label);
         for (auto it = bake_labels_.begin(); it != bake_labels_.end();) {
-            if (heat_.heat(*it, now_ms) >= kBakeHeatForgotten) { ++it; continue; }
+            // (A live prewarm keeps its record: forgetting it would clear its speculative flag
+            // and its governor's history while it may still be loaded.)
+            if (heat_.heat(*it, now_ms) >= kBakeHeatForgotten || prewarmed_.count(*it)) { ++it; continue; }
             heat_.forget(*it);
             gov_.erase(*it);
-            prewarmed_.erase(*it);
             it = bake_labels_.erase(it);
         }
         return true;

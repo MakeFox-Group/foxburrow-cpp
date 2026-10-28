@@ -832,6 +832,16 @@ target_link_libraries(fp8_scale_check PRIVATE
     Threads::Threads
 )
 
+# fp8_host_quant_check — the fused host quantise behind every promoted SDXL
+# UNet must give the same bytes as the torch expression it replaced. HOST-ONLY
+# (torch, no CUDA device); non-zero exit on any difference.
+add_executable(fp8_host_quant_check tools/fp8_host_quant_check.cpp)
+target_link_libraries(fp8_host_quant_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # nvfp4_sdxl_probe — exploratory, not a guard: what NVFP4 would do for SDXL's
 # shapes on this card. Always exits 0; fp8_scale_check is the gate.
 add_executable(nvfp4_sdxl_probe tools/nvfp4_sdxl_probe.cpp)

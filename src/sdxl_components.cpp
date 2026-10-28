@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <optional>
 #include <type_traits>
 
@@ -328,9 +329,82 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, cons
         && name.find(".transformer_blocks.") != std::string::npos
         && !(tuning.fp8_protect_ffn_down && name.ends_with(".ff.net.2.weight"));
 }
+namespace {
+// The per-tensor quantise in two fused passes over the source, split across a
+// few threads: |x| max, then x / scale, clamp, e4m3 cast per element. The torch
+// expression it replaces made six single-threaded fp32 passes (the preparation
+// thread runs ATen at one thread) and cost 11-13 s per baked LoRA stack on
+// maltose. Same arithmetic in the same order, so the same bytes: fp32 divide
+// by the fp32 scale, NaN kept by the clamp, c10's own e4m3 conversion.
+template <class T>
+std::array<torch::Tensor, 3> quantize_sdxl_per_tensor(const torch::Tensor& source) {
+    constexpr std::size_t kWorkers = 4, kMinSplit = std::size_t{1} << 20;
+    const auto input = source.contiguous();
+    const auto* values = input.data_ptr<T>();
+    const auto count = static_cast<std::size_t>(input.numel());
+    const auto workers = count < kMinSplit ? std::size_t{1} : kWorkers;
+    const auto chunk = (count + workers - 1) / workers;
+    const auto split = [&](auto&& fn) {
+        std::thread helpers[kWorkers - 1];
+        for (std::size_t w = 1; w < workers; ++w)
+            helpers[w - 1] = std::thread([&, w] { fn(w, std::min(count, w * chunk), std::min(count, (w + 1) * chunk)); });
+        fn(0, 0, std::min(count, chunk));
+        for (std::size_t w = 1; w < workers; ++w) helpers[w - 1].join();
+    };
+    std::array<float, kWorkers> maxima{};
+    std::array<bool, kWorkers> nan{};
+    split([&](std::size_t w, std::size_t begin, std::size_t end) {
+        float maximum = 0;
+        bool seen_nan = false;
+        for (std::size_t i = begin; i < end; ++i) {
+            const float magnitude = std::fabs(static_cast<float>(values[i]));
+            seen_nan |= magnitude != magnitude;
+            maximum = magnitude > maximum ? magnitude : maximum;
+        }
+        maxima[w] = maximum;
+        nan[w] = seen_nan;
+    });
+    float maximum = 0;
+    bool seen_nan = false;
+    for (std::size_t w = 0; w < workers; ++w) {
+        maximum = std::max(maximum, maxima[w]);
+        seen_nan |= nan[w];
+    }
+    // As ATen's max: a NaN anywhere is the maximum, and a NaN scale becomes 1.
+    double scale = seen_nan ? 1 : (maximum > 0 ? maximum / fp8::kE4M3Max : 1);
+    if (!(scale > 0)) scale = 1;
+    auto scalar = torch::full({1}, scale, source.options().dtype(torch::kFloat32));
+    auto matrix = torch::empty(source.sizes(), source.options().dtype(torch::kFloat8_e4m3fn));
+    const float divisor = scalar.item<float>();
+    const auto limit = static_cast<float>(fp8::kE4M3Max);
+    auto* out = matrix.data_ptr<c10::Float8_e4m3fn>();
+    split([&](std::size_t, std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const float v = static_cast<float>(values[i]) / divisor;
+            out[i] = c10::Float8_e4m3fn(v != v ? v : std::min(std::max(v, -limit), limit));
+        }
+    });
+    return std::array<torch::Tensor, 3>{matrix, scalar, torch::Tensor{}};
+}
+}  // namespace
+
 std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& source, const SdxlTuning& tuning) {
-    const auto fp32 = source.to(torch::kFloat32);
     const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
+    if (!rowwise) {
+        // The planning replay allocates exactly what the real pass does: the
+        // two outputs, no temporaries.
+        if (source.is_meta())
+            return std::array<torch::Tensor, 3>{
+                torch::empty(source.sizes(), source.options().dtype(torch::kFloat8_e4m3fn)),
+                torch::full({1}, 1.0, source.options().dtype(torch::kFloat32)), torch::Tensor{}};
+        switch (source.scalar_type()) {
+            case torch::kHalf: return quantize_sdxl_per_tensor<c10::Half>(source);
+            case torch::kBFloat16: return quantize_sdxl_per_tensor<c10::BFloat16>(source);
+            case torch::kFloat: return quantize_sdxl_per_tensor<float>(source);
+            default: break;
+        }
+    }
+    const auto fp32 = source.to(torch::kFloat32);
     torch::Tensor rows;
     double scale = 1;
     if (rowwise) {
@@ -418,6 +492,8 @@ std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
             if (!backing) throw std::bad_alloc();
             scratch = std::make_unique<HostTensorScratch>(std::move(backing));
         }
+        const auto started = std::chrono::steady_clock::now();
+        std::size_t quantized = 0;
         for (const auto& name : clean.keys()) {
             const auto& source = *clean.get(name);
             if (!sdxl_fp8_selected(name, source, tuning)) { storage.insert_host(name, source); continue; }
@@ -428,8 +504,11 @@ std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
             storage.insert_host(stem + "weight_fp8", values[0]);
             storage.insert_host(stem + "weight_scale", values[1]);
             if (values[2].defined()) storage.insert_host(stem + "weight_scale_res", values[2]);
+            ++quantized;
         }
         storage.finalize();
+        spdlog::info("[fp8] '{}' host weights: {} linears quantised in {} ms", label, quantized,
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
         return std::make_shared<LoraMasterModel>(key, unet_fp8_tenant(label), std::make_shared<const Weights>(std::move(storage)));
     });
 }

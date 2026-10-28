@@ -7,8 +7,13 @@
 // maltose); a promoted model must not change because of it.
 //
 // Cases: half, bfloat16 and float sources; small (one thread) and large (split)
-// tensors; values past the e4m3 range; a NaN, an Inf, an all-zero tensor.
+// tensors; values past the e4m3 range; -0, subnormals, a NaN, a negative NaN,
+// +Inf and -Inf maxima, an all-zero tensor. Every case also runs inside the
+// funded scratch its own plan declares, as prepare_sdxl_fp8_host runs it: the
+// fused pass must fit what plan_sdxl_fp8_tensor reserved.
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/host_tensor_allocation.hpp"
+#include "foxburrow/lora.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/sdxl_components.hpp"
 
@@ -43,16 +48,33 @@ void check(const std::string& name, const torch::Tensor& source) {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
     tuning.fp8_per_channel = false;
-    const auto fused = foxburrow::quantize_sdxl_host_tensor(source, tuning);
+    const auto plan = foxburrow::plan_sdxl_fp8_tensor(source, tuning);
+    // The funded scratch bumps through its slab by the same aligned sizes this
+    // trace adds up, so traced <= planned is the condition for the real pass to
+    // fit the scratch prepare_sdxl_fp8_host reserves.
+    std::array<torch::Tensor, 3> fused;
+    std::size_t traced = 0;
+    {
+        foxburrow::HostTensorAllocationTraceScope trace;
+        fused = foxburrow::quantize_sdxl_host_tensor(source, tuning);
+        traced = trace.allocated_bytes();
+    }
     const auto expected = reference(source);
-    const bool ok = same_bytes(fused[0], expected[0]) && same_bytes(fused[1], expected[1]) && !fused[2].defined();
-    std::printf("%-34s %s  scale=%g\n", name.c_str(), ok ? "ok  " : "FAIL", fused[1].item<float>());
-    if (!ok) ++failures;
+    const bool identical = same_bytes(fused[0], expected[0]) && same_bytes(fused[1], expected[1])
+        && !fused[2].defined();
+    const bool fits = traced <= plan.scratch_bytes;
+    std::printf("%-34s %s  scale=%g  allocated=%zu planned=%zu%s\n", name.c_str(), identical && fits ? "ok  " : "FAIL",
+                fused[1].item<float>(), traced, plan.scratch_bytes, fits ? "" : "  OVER PLAN");
+    if (!identical || !fits) ++failures;
 }
 
 }  // namespace
 
 int main() {
+    // As foxburrowd's start-up: planning traces Meta allocations, and funded
+    // scopes need the host allocator installed.
+    foxburrow::initialize_lora_preparation_planner();
+    foxburrow::install_host_tensor_allocator();
     torch::manual_seed(7);
     for (const auto dtype : {torch::kHalf, torch::kBFloat16, torch::kFloat}) {
         const std::string type = c10::toString(dtype);
@@ -71,7 +93,21 @@ int main() {
         check(type + " one NaN", nan.to(dtype));
         auto inf = (torch::randn({1280, 1280}) * 0.05);
         inf[5][2] = std::numeric_limits<float>::infinity();
-        check(type + " one Inf", inf.to(dtype));
+        inf[6][3] = -std::numeric_limits<float>::infinity();
+        check(type + " +Inf and -Inf", inf.to(dtype));
+        auto negative_inf = (torch::randn({1280, 1280}) * 0.05);
+        negative_inf[8][1] = -std::numeric_limits<float>::infinity();
+        check(type + " -Inf maximum", negative_inf.to(dtype));
+        auto negative_nan = (torch::randn({1280, 1280}) * 0.05);
+        negative_nan[1][1] = -std::numeric_limits<float>::quiet_NaN();
+        check(type + " negative NaN", negative_nan.to(dtype));
+        // Subnormals of the source type (half's smallest normal is 6.1e-5, bf16's
+        // and float's 1.2e-38) beside one ordinary value, and signed zeros.
+        auto tiny = torch::randn({1280, 1280}) * (dtype == torch::kHalf ? 1e-6 : 1e-39);
+        tiny[0][0] = 0.25;
+        tiny[0][1] = -0.0;
+        check(type + " subnormals and -0", tiny.to(dtype));
+        check(type + " only subnormals", (torch::randn({1280, 1280}) * (dtype == torch::kHalf ? 1e-6 : 1e-39)).to(dtype));
     }
     std::printf("%s\n", failures ? "FAILED" : "all identical");
     return failures ? 1 : 0;

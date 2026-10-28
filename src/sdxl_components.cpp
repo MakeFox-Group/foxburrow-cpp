@@ -333,23 +333,41 @@ namespace {
 // The per-tensor quantise in two fused passes over the source, split across a
 // few threads: |x| max, then x / scale, clamp, e4m3 cast per element. The torch
 // expression it replaces made six single-threaded fp32 passes (the preparation
-// thread runs ATen at one thread) and cost 11-13 s per baked LoRA stack on
-// maltose. Same arithmetic in the same order, so the same bytes: fp32 divide
+// thread runs ATen at one thread); with fp8 on, the sdxl_gpu_bake stage spent
+// 11-13 s per new LoRA stack on maltose, nearly all of it here. Same arithmetic in the same order, so the same bytes: fp32 divide
 // by the fp32 scale, NaN kept by the clamp, c10's own e4m3 conversion.
+//
+// Four workers, fixed, as parallel_memcpy's three in the GPU bake beside it:
+// the preparation scope holds ATen to one thread, and these plain threads add
+// a bounded few for the length of one tensor. Workers only do arithmetic on
+// buffers allocated before they start, so the thread-local funded allocator
+// never sees them.
+bool fused_sdxl_quantise(c10::ScalarType type) {
+    return type == torch::kHalf || type == torch::kBFloat16 || type == torch::kFloat;
+}
 template <class T>
 std::array<torch::Tensor, 3> quantize_sdxl_per_tensor(const torch::Tensor& source) {
+    // The plan funds the two outputs only, so a strided view (which no caller
+    // passes) would need an unfunded copy: refuse it rather than allocate.
+    TORCH_CHECK(source.is_contiguous(), "SDXL fp8 host quantise needs a contiguous source");
     constexpr std::size_t kWorkers = 4, kMinSplit = std::size_t{1} << 20;
-    const auto input = source.contiguous();
-    const auto* values = input.data_ptr<T>();
-    const auto count = static_cast<std::size_t>(input.numel());
+    const auto* values = source.data_ptr<T>();
+    const auto count = static_cast<std::size_t>(source.numel());
     const auto workers = count < kMinSplit ? std::size_t{1} : kWorkers;
     const auto chunk = (count + workers - 1) / workers;
     const auto split = [&](auto&& fn) {
-        std::thread helpers[kWorkers - 1];
-        for (std::size_t w = 1; w < workers; ++w)
-            helpers[w - 1] = std::thread([&, w] { fn(w, std::min(count, w * chunk), std::min(count, (w + 1) * chunk)); });
+        std::array<std::thread, kWorkers - 1> helpers;
+        for (std::size_t w = 1; w < workers; ++w) {
+            const auto begin = std::min(count, w * chunk), end = std::min(count, (w + 1) * chunk);
+            try {
+                helpers[w - 1] = std::thread([&fn, w, begin, end] { fn(w, begin, end); });
+            } catch (...) {
+                fn(w, begin, end);   // no thread to be had: this one does that share
+            }
+        }
         fn(0, 0, std::min(count, chunk));
-        for (std::size_t w = 1; w < workers; ++w) helpers[w - 1].join();
+        for (auto& helper : helpers)
+            if (helper.joinable()) helper.join();
     };
     std::array<float, kWorkers> maxima{};
     std::array<bool, kWorkers> nan{};
@@ -390,9 +408,10 @@ std::array<torch::Tensor, 3> quantize_sdxl_per_tensor(const torch::Tensor& sourc
 
 std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& source, const SdxlTuning& tuning) {
     const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
-    if (!rowwise) {
+    if (!rowwise && fused_sdxl_quantise(source.scalar_type())) {
         // The planning replay allocates exactly what the real pass does: the
-        // two outputs, no temporaries.
+        // two outputs, no temporaries. Other dtypes replay the torch expression
+        // below, which is also what they run.
         if (source.is_meta())
             return std::array<torch::Tensor, 3>{
                 torch::empty(source.sizes(), source.options().dtype(torch::kFloat8_e4m3fn)),
@@ -400,8 +419,7 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
         switch (source.scalar_type()) {
             case torch::kHalf: return quantize_sdxl_per_tensor<c10::Half>(source);
             case torch::kBFloat16: return quantize_sdxl_per_tensor<c10::BFloat16>(source);
-            case torch::kFloat: return quantize_sdxl_per_tensor<float>(source);
-            default: break;
+            default: return quantize_sdxl_per_tensor<float>(source);
         }
     }
     const auto fp32 = source.to(torch::kFloat32);

@@ -1998,6 +1998,14 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         } else {
             bias = register_parameter("bias", {}, /*requires_grad=*/false);
         }
+        // A clone of an fp8 shell (Cloneable::clone resets the copy, then copies every
+        // registered tensor's data by name) needs the fp8 buffers registered too.
+        if (fp8_registered_) {
+            weight_fp8 = register_buffer("weight_fp8", construction_empty({0},
+                torch::TensorOptions().dtype(torch::kFloat8_e4m3fn)));
+            weight_scale = register_buffer("weight_scale", construction_empty({0},
+                torch::TensorOptions().dtype(torch::kFloat32)));
+        }
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
@@ -2012,8 +2020,16 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
             && (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16);
         const auto conv_input = channels_last
             ? input.contiguous(at::MemoryFormat::ChannelsLast) : input;
-        // (An fp8 convolution reached by anything but forward_fp8 runs on its weight
-        // expanded for the call: already channels-last.)
+        // (An fp8 convolution reached by anything but forward_fp8 -- an attached LoRA, a
+        // training step -- runs on its weight expanded for the call: already channels-last,
+        // correct, and slower, so it is said once.)
+        if (fp8_ready() && !input.is_meta()) {
+            static std::once_flag said;
+            std::call_once(said, [] {
+                spdlog::warn("[fp8-conv] an fp8 convolution ran outside forward_fp8; its weight is expanded "
+                             "per call (LoRA at output, training, or an ineligible input)");
+            });
+        }
         const auto base_weight = fp8_ready() ? fp8_dense_weight(input.scalar_type()) : weight;
         const auto conv_weight = channels_last
             ? base_weight.contiguous(at::MemoryFormat::ChannelsLast) : base_weight;
@@ -2076,12 +2092,20 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     bool fp8_ready() const { return fp8_ && weight_fp8.defined() && weight_fp8.numel() > 0; }
 
     // Whether forward_fp8 may take this input: an fp8 weight, fp16 activations and bias,
-    // no at-output LoRA, no training adapter or graph.
+    // no at-output LoRA, no training adapter or graph, and everything sdxl_fp8::conv checks
+    // of the geometry and the card (so it never refuses an admitted call).
     bool fp8_forward_eligible(const torch::Tensor& input) const {
-        return fp8_ready() && loras.empty() && groups_ == 1 && dilation_ == 1
-            && (input.is_cuda() || input.is_meta()) && input.dim() == 4 && input.scalar_type() == at::kHalf
-            && (!bias.defined() || bias.scalar_type() == at::kHalf)
-            && !(at::GradMode::is_enabled() && input.requires_grad()) && !train::AdapterScope::find(this);
+        if (!fp8_ready() || !loras.empty() || groups_ != 1 || dilation_ != 1 || !(input.is_cuda() || input.is_meta())
+            || input.dim() != 4 || input.scalar_type() != at::kHalf || (bias.defined() && bias.scalar_type() != at::kHalf)
+            || (at::GradMode::is_enabled() && input.requires_grad()) || train::AdapterScope::find(this))
+            return false;
+        if (input.size(1) != in_channels_ || in_channels_ % 64 || out_channels_ % 8 || stride_ <= 0) return false;
+        const auto oh = (input.size(2) + 2 * padding_ - kernel_size_) / stride_ + 1;
+        const auto ow = (input.size(3) + 2 * padding_ - kernel_size_) / stride_ + 1;
+        if (oh <= 0 || ow <= 0 || input.size(0) * oh * ow > INT32_MAX) return false;
+        // (A metadata replay outside a planning scope has no card to ask; the shell exists
+        // only where the load kept it, a card with e4m3 tensor cores.)
+        return (input.is_meta() && !MetaOperatorPlanningScope::current()) || fp8::has_fp8_tensorcores(input.device());
     }
 
     // The fp8 weight as a dense one of `dtype`, [Cout, Cin, k, k] in channels-last strides.

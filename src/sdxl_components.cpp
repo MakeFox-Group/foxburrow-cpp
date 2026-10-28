@@ -352,8 +352,9 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, cons
 }
 
 bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
-    // The ResBlocks' two 3x3 convolutions, whose inputs are GroupNorm+SiLU's: it writes
-    // them as e4m3. (sdxl_fp8::conv takes C % 64 == 0 and Cout % 8 == 0; SDXL's all are.)
+    // The ResBlocks' two convolutions (3x3 in SDXL; any square kernel the kernel takes),
+    // whose inputs are GroupNorm+SiLU's: it writes them as e4m3. (sdxl_fp8::conv takes
+    // C % 64 == 0 and Cout % 8 == 0; SDXL's all are.)
     return tuning.fp8_conv && value.dim() == 4
         && (name.ends_with(".in_layers.2.weight") || name.ends_with(".out_layers.3.weight"))
         && value.size(2) == value.size(3) && value.size(1) % 64 == 0 && value.size(0) % 8 == 0

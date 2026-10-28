@@ -5,7 +5,8 @@
 // differ, so it is timed, not compared).
 //
 // nvcc -O3 -std=c++20 -arch=sm_89 fp8_conv_bench.cu -o fp8_conv_bench -lcudnn
-// fp8_conv_bench <cuda index> <shapes file> [plain|residual] [cudnn 1|0]
+// fp8_conv_bench <cuda index> <shapes file> [plain|residual] [cudnn 1|0] [fp8|int8]
+//   int8: s8 operands on the same kernels (launch_int8_conv), checked exactly as fp8.
 //   residual: the Residual epilogue (+ R, the output's shape), as a ResBlock's second
 //   convolution takes its skip; cudnn 0: no cuDNN timing (a census for the table only).
 #include "../../src/sdxl_fp8_gemm_kernels.cuh"
@@ -64,7 +65,7 @@ using Launch = std::function<cudaError_t(const uint8_t*, const uint8_t*, __half*
                                          const float*, const float*, int, const sdxlk::ConvGeom&)>;
 struct Variant {
     const char* name;
-    Launch plain, residual;
+    Launch plain, residual, int8_plain, int8_residual;
 };
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 Variant variant(const char* name) {
@@ -78,6 +79,16 @@ Variant variant(const char* name) {
                const float* sb, int cout, const sdxlk::ConvGeom& g) {
                 return sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>(A, B, D, bias, R,
                                                                                                    sa, sb, cout, g, 0);
+            },
+            [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half*, const float* sa,
+               const float* sb, int cout, const sdxlk::ConvGeom& g) {
+                return sdxlk::launch_int8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(A, B, D, bias, nullptr,
+                                                                                                 sa, sb, cout, g, 0);
+            },
+            [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R, const float* sa,
+               const float* sb, int cout, const sdxlk::ConvGeom& g) {
+                return sdxlk::launch_int8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>(A, B, D, bias, R,
+                                                                                                    sa, sb, cout, g, 0);
             }};
 }
 
@@ -123,6 +134,7 @@ int main(int argc, char** argv) {
     const char* shapes_file = argc > 2 ? argv[2] : "conv_shapes.txt";
     const bool residual = argc > 3 && std::string(argv[3]) == "residual";
     const bool with_cudnn = argc > 4 ? std::atoi(argv[4]) != 0 : true;
+    const bool int8 = argc > 5 && std::string(argv[5]) == "int8";   // s8 operands (launch_int8_conv)
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -149,10 +161,27 @@ int main(int argc, char** argv) {
     }
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<__nv_fp8_e4m3> hx(max_x), hw(max_w);
+    std::vector<uint8_t> hx(max_x), hw(max_w);   // e4m3 or s8 bytes
+    std::vector<float> fx(max_x), fw(max_w);       // their values
     std::vector<__half> hx16(max_x), hw16(max_w);
-    for (size_t i = 0; i < max_x; ++i) { hx[i] = __nv_fp8_e4m3(nd(rng)); hx16[i] = __float2half(float(hx[i])); }
-    for (size_t i = 0; i < max_w; ++i) { hw[i] = __nv_fp8_e4m3(nd(rng) * 4.f); hw16[i] = __float2half(float(hw[i]) / 64.f); }
+    const auto byte = [&](float v, float* value) -> uint8_t {
+        if (int8) {
+            const int q = std::max(-127, std::min(127, static_cast<int>(std::lrint(v))));
+            *value = static_cast<float>(q);
+            return static_cast<uint8_t>(static_cast<int8_t>(q));
+        }
+        const __nv_fp8_e4m3 q(v);
+        *value = float(q);
+        return q.__x;
+    };
+    for (size_t i = 0; i < max_x; ++i) {
+        hx[i] = byte(nd(rng) * (int8 ? 40.f : 1.f), &fx[i]);
+        hx16[i] = __float2half(fx[i] / (int8 ? 40.f : 1.f));
+    }
+    for (size_t i = 0; i < max_w; ++i) {
+        hw[i] = byte(nd(rng) * (int8 ? 40.f : 4.f), &fw[i]);
+        hw16[i] = __float2half(fw[i] / (int8 ? 640.f : 64.f));
+    }
     std::vector<float> hsb(4096);
     for (auto& v : hsb) v = 0.01f * (1.f + 0.5f * std::fabs(nd(rng)));
     std::vector<__half> hbias(4096);
@@ -189,9 +218,6 @@ int main(int argc, char** argv) {
     cudnnHandle_t dnn;
     DNN(cudnnCreate(&dnn));
 
-    std::vector<float> fx(max_x), fw(max_w);
-    for (size_t i = 0; i < max_x; ++i) fx[i] = float(hx[i]);
-    for (size_t i = 0; i < max_w; ++i) fw[i] = float(hw[i]);
     std::vector<__half> got(max_y);
 
     std::printf("n\th\tw\tc\tk\tks\tstride\tvariant\tms\tcudnn_ms\tspeedup\trel_err\n");
@@ -232,7 +258,7 @@ int main(int argc, char** argv) {
         float best = 1e30f;
         const char* best_name = "-";
         for (const auto& v : variants) {
-            const auto& run = residual ? v.residual : v.plain;
+            const auto& run = int8 ? (residual ? v.int8_residual : v.int8_plain) : (residual ? v.residual : v.plain);
             CHECK(cudaMemset(Y, 0, ny * 2));
             if (run(X, W, Y, bias, R, sa, sb, s.k, g) != cudaSuccess) {
                 cudaGetLastError();

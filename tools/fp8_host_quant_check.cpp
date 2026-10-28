@@ -156,11 +156,14 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     add("input_blocks.4.0.skip_connection.weight", {640, 320, 1, 1}, 0.02);   // kept: not GroupNorm-fed
     add("input_blocks.0.0.weight", {320, 4, 3, 3}, 0.1);              // kept: Cin 4
     {
-        // A channel with a NaN (scale 1), an all-zero channel, one far above the rest.
+        // A channel with a NaN (scale 1), an all-zero channel, one far above the rest, one
+        // with an Inf (scale Inf: the channel's finite values 0, the Inf NaN -- the torch
+        // expression's result, and the linears' fused pass's).
         auto special = torch::randn({320, 960, 3, 3}) * 0.02;
         special[3][7][1][1] = std::numeric_limits<float>::quiet_NaN();
         special[5].zero_();
         special[9] *= 300;
+        special[11][2][0][2] = -std::numeric_limits<float>::infinity();
         clean.insert("output_blocks.6.0.in_layers.2.weight", special.to(dtype));
     }
     clean.insert("empty.weight", torch::empty({0}, dtype));        // kept, zero bytes
@@ -208,7 +211,8 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
             outputs += 2;
             continue;
         }
-        if (conv && key.ends_with("in_layers.2.weight")) ok = false;   // (must have been selected)
+        if (conv && (key.ends_with("in_layers.2.weight") || key.ends_with("out_layers.3.weight")))
+            ok = false;   // (must have been selected)
         if (!foxburrow::sdxl_fp8_selected(key, source, tuning)) {
             const auto* kept = storage.get(key);
             ok = ok && kept && same_bytes(*kept, order(key, source.contiguous()));

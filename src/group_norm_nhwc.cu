@@ -371,10 +371,12 @@ __global__ void backward_cooperative(const T* input, const T* grad, const T* wei
 // output first would read the input twice. Instead the moments pass also keeps each tile's
 // input min and max, and the statistics pass turns a (sample, group)'s input range into a
 // bound on its outputs: per channel the affine maps [min, max] onto an interval, and SiLU's
-// largest magnitude on an interval is at an end or at its minimum (-0.2785 at -1.2785). The
-// largest bound over all rows (atomicMax on the float bits; the bound is >= 0) is the
-// tensor's, so scale = bound / 448 >= the true amax / 448: nothing saturates, and e4m3's
-// precision is relative, so the margin costs no precision above the subnormal range.
+// largest magnitude on an interval is at an end or at its minimum (-0.2785 at -1.2785),
+// rounded to T as the values are stored. The largest bound over all rows (atomicMax on the
+// float bits; the bound is >= 0) is the tensor's, so scale = bound / 448 >= the stored
+// amax / 448: nothing saturates (to the last bit of the fp32 divide, which the saturating
+// conversion rounds to 448, as round-to-nearest would), and e4m3's precision is relative, so
+// the margin costs no precision above the subnormal range.
 // ---------------------------------------------------------------------------
 template<class T, class I>
 __global__ void partial_moments_bounds(const T* input, float* partial, Geometry<I> g) {
@@ -466,7 +468,9 @@ __global__ void finish_moments_bounds(const float* partial, float* statistics, c
         const float scale = rstd * (weight ? read(weight[channel]) : 1.0f);
         const float shift = (bias ? read(bias[channel]) : 0.0f) - mean * scale;
         const float a = read(rounded<T>(low * scale + shift)), b = read(rounded<T>(high * scale + shift));
-        bound = fmaxf(bound, silu_magnitude_bound(fminf(a, b), fmaxf(a, b)));
+        // (Rounded as the SiLU value is stored: rounding is monotone, so the rounded
+        // largest magnitude bounds every rounded value.)
+        bound = fmaxf(bound, read(rounded<T>(silu_magnitude_bound(fminf(a, b), fmaxf(a, b)))));
     }
     for (int offset = 16; offset; offset /= 2) bound = fmaxf(bound, __shfl_down_sync(0xffffffff, bound, offset));
     if (!lane) scratch_hi[warp] = bound;

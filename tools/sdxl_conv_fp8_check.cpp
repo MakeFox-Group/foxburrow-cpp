@@ -9,6 +9,7 @@
 //
 // sdxl_conv_fp8_check [cuda index] [kernel table]
 #include "foxburrow/group_norm_nhwc.hpp"
+#include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/sdxl_fp8_gemm.hpp"
 
 #include <torch/torch.h>
@@ -36,9 +37,8 @@ void check_group_norm(const torch::Device& device, int64_t n, int64_t c, int64_t
     const bool same = got.sizes() == expected.sizes() &&
                       torch::equal(got.view(torch::kUInt8), expected.view(torch::kUInt8));
     const float peak = v.abs().max().item<float>();
-    // The bound covers the fp32 SiLU of the range's ends; the stored value is that rounded
-    // to fp16, so it may pass the bound by half an fp16 ulp, never more.
-    const bool covered = peak <= s * 448.0f * (1.0f + 1.0f / 1024.0f);
+    // The bound is the stored values' (to the fp32 divide's last bit).
+    const bool covered = peak <= s * 448.0f * (1.0f + 1e-6f);
     const bool tight = peak >= s * 448.0f * 0.25f;   // (a bound far above the peak wastes range)
     char name[96];
     std::snprintf(name, sizeof name, "gn+silu fp8 %ldx%ldx%ldx%ld g%.1f", static_cast<long>(n),
@@ -87,6 +87,44 @@ void check_conv(const torch::Device& device, int64_t n, int64_t cin, int64_t cou
     if (!ok) ++failures;
 }
 
+// The modules as the ResBlock wires them: GroupNormImpl::forward_silu_fp8 into an fp8-shelled
+// Conv2dImpl::forward_fp8 with the skip as residual, against the same e4m3 values through
+// fp32 conv2d -- and, for scale, how far the whole fp8 path lands from the fp16 one.
+void check_modules(const torch::Device& device, int64_t cin, int64_t cout, int64_t h, int64_t w) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
+    foxburrow::nn::GroupNorm norm(32, cin, 1e-5, true);
+    foxburrow::nn::Conv2d conv(cin, cout, 3, 1, 1);
+    const auto x = torch::randn({2, cin, h, w}, f32).to(torch::kHalf).contiguous(kChannelsLast);
+    const auto skip = torch::randn({2, cout, h, w}, f32).to(torch::kHalf).contiguous(kChannelsLast);
+    norm->weight.set_data((torch::randn({cin}, f32) * 0.5 + 1).to(torch::kHalf));
+    norm->bias.set_data((torch::randn({cin}, f32) * 0.2).to(torch::kHalf));
+    const auto dense = (torch::randn({cout, cin, 3, 3}, f32) * 0.02).to(torch::kHalf);
+    conv->bias.set_data((torch::randn({cout}, f32) * 0.05).to(torch::kHalf));
+    // The fp16 path, before the shell replaces the weight.
+    conv->weight.set_data(dense.contiguous(kChannelsLast));
+    const auto fp16 = conv->forward(norm->forward_silu(x)).to(torch::kFloat) + skip.to(torch::kFloat);
+    const auto [wq, w_scale] = quantise_weight(dense);
+    conv->prepare_fp8_shell();
+    conv->weight_fp8.set_data(wq);
+    conv->weight_scale.set_data(w_scale);
+    const bool eligible = conv->fp8_forward_eligible(x) && norm->uses_nhwc(x);
+    const auto [values, scale] = norm->forward_silu_fp8(x);
+    const auto got = eligible ? conv->forward_fp8(values, scale, skip).to(torch::kFloat) : torch::Tensor{};
+    const auto xf = values.to(torch::kFloat) * scale;
+    auto ref = at::conv2d(xf, conv->fp8_dense_weight(torch::kFloat), conv->bias.to(torch::kFloat), {1, 1}, {1, 1});
+    ref = ref.to(torch::kHalf).to(torch::kFloat) + skip.to(torch::kFloat);
+    const float peak = ref.abs().max().item<float>();
+    const float err = eligible ? (got - ref).abs().max().item<float>() : -1.0f;
+    const float drift = eligible ? ((got - fp16).abs().mean() / fp16.abs().mean()).item<float>() : -1.0f;
+    const bool ok = eligible && err <= 2e-3f * peak;
+    char name[96];
+    std::snprintf(name, sizeof name, "modules gn->conv %ld->%ld %ldx%ld +skip", static_cast<long>(cin),
+                  static_cast<long>(cout), static_cast<long>(h), static_cast<long>(w));
+    std::printf("%-40s %s  max err %.3g of %.3g; fp8 vs fp16 mean rel %.2e%s\n", name, ok ? "ok  " : "FAIL", err, peak,
+                drift, eligible ? "" : "  NOT ELIGIBLE");
+    if (!ok) ++failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -108,6 +146,8 @@ int main(int argc, char** argv) {
     check_conv(device, 2, 1280, 1280, 32, 32, true);
     check_conv(device, 1, 960, 320, 125, 93, false);        // odd sizes: partial tiles, borders
     check_conv(device, 2, 320, 320, 7, 5, true);            // smaller than one tile
+    check_modules(device, 640, 640, 64, 64);
+    check_modules(device, 1920, 1280, 32, 32);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

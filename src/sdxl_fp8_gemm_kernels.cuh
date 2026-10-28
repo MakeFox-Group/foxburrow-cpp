@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 
 namespace sdxlk {
 
@@ -45,6 +46,20 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     // No e4m3 tensor cores below sm_89; the dispatcher never launches there.
+    __trap();
+#endif
+}
+
+// s8 x s8 -> s32 (INT8 = 1): GeForce Ada runs it at twice e4m3's fp32-accumulate rate, and
+// its accumulator is exact.
+__device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
     __trap();
 #endif
 }
@@ -106,8 +121,10 @@ struct ConvGeom {
 
 // WCOL: scale_b is per output column ([N] fp32, a convolution's per-channel weight scales)
 // rather than one value.
+// INT8: A and B are s8 rather than e4m3 (same layouts, same bytes per element), summed in
+// exact s32 -- no promotion -- and converted to fp32 once in the epilogue.
 template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1,
-          int ASCALE = 0, int CONV = 0, int WCOL = 0>
+          int ASCALE = 0, int CONV = 0, int WCOL = 0, int INT8 = 0>
 __global__ void __launch_bounds__((BM / WM) * (BN / WN) * 32, MINB)
 fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __half* __restrict__ D,
                 const __half* __restrict__ bias, const __half* __restrict__ R, const float* __restrict__ scale_a,
@@ -115,6 +132,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
                 float* __restrict__ Ds, ConvGeom geom) {
     static_assert(ASCALE == 0 || (PROMOTE > 0 && (kActBlock / 32) % PROMOTE == 0),
                   "block scales need promotion within a block");
+    static_assert(INT8 == 0 || (PROMOTE == 0 && ASCALE == 0), "s32 accumulates exactly: nothing to promote");
     constexpr int CHUNKS = BK / 16;
     constexpr int KSTEPS = BK / 32;
     constexpr int WARPS_N = BN / WN;
@@ -208,14 +226,18 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
         }
     };
 
-    float acc[MT][NT][4];    // the tensor cores' running partial sum
+    using Acc = typename std::conditional<INT8 == 1, int, float>::type;
+    Acc acc[MT][NT][4];      // the tensor cores' running partial sum
     float total[MT][NT][4];  // true fp32 sum (PROMOTE > 0)
 #pragma unroll
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int j = 0; j < NT; ++j)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) acc[i][j][e] = total[i][j][e] = 0.f;
+            for (int e = 0; e < 4; ++e) {
+                acc[i][j][e] = 0;
+                total[i][j][e] = 0.f;
+            }
 
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
@@ -262,7 +284,10 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
 #pragma unroll
             for (int i = 0; i < MT; ++i)
 #pragma unroll
-                for (int j = 0; j < NT; ++j) mma_e4m3(acc[i][j], af[kk & 1][i], bf[kk & 1][j][0], bf[kk & 1][j][1]);
+                for (int j = 0; j < NT; ++j) {
+                    if constexpr (INT8 == 1) mma_s8(acc[i][j], af[kk & 1][i], bf[kk & 1][j][0], bf[kk & 1][j][1]);
+                    else mma_e4m3(acc[i][j], af[kk & 1][i], bf[kk & 1][j][0], bf[kk & 1][j][1]);
+                }
             if constexpr (PROMOTE > 0) {
                 if (++steps == PROMOTE) {
                     steps = 0;
@@ -332,8 +357,10 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int rl = warp_m * WM + i * 16 + g + h * 8;
-                const float s0 = PROMOTE > 0 ? total[i][j][2 * h] + acc[i][j][2 * h] : acc[i][j][2 * h];
-                const float s1 = PROMOTE > 0 ? total[i][j][2 * h + 1] + acc[i][j][2 * h + 1] : acc[i][j][2 * h + 1];
+                const float s0 = PROMOTE > 0 ? total[i][j][2 * h] + acc[i][j][2 * h]
+                                             : static_cast<float>(acc[i][j][2 * h]);
+                const float s1 = PROMOTE > 0 ? total[i][j][2 * h + 1] + acc[i][j][2 * h + 1]
+                                             : static_cast<float>(acc[i][j][2 * h + 1]);
                 *reinterpret_cast<__half2*>(sD + rl * SP + cl) = __floats2half2_rn(s0 * a0 + b0, s1 * a1 + b1);
             }
     }
@@ -428,7 +455,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
 }
 
 template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB, int ASCALE,
-          int CONV, int WCOL>
+          int CONV, int WCOL, int INT8 = 0>
 cudaError_t launch_fp8_impl(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R,
                             const float* sa, const float* sb, int M, int N, int K, cudaStream_t stream,
                             uint8_t* Dq, float* Ds, const ConvGeom& geom) {
@@ -437,7 +464,7 @@ cudaError_t launch_fp8_impl(const uint8_t* A, const uint8_t* B, __half* D, const
     constexpr int smem = STAGES * (BM + BN) * BK + (ASCALE == 1 ? STAGES * BM * (BK / kActBlock) * 4 : 0);
     if (K % BK || N % 8 || (ASCALE == 1 && K % kActBlock)) return cudaErrorInvalidValue;
     if (CONV == 1 && (geom.c % BK || K != geom.ks * geom.ks * geom.c)) return cudaErrorInvalidValue;
-    auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB, ASCALE, CONV, WCOL>;
+    auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB, ASCALE, CONV, WCOL, INT8>;
     // More than 48 KiB of dynamic shared memory is a per-device opt-in: every GPU loads its
     // own copy of the kernel, so each one is configured once, and a failure is remembered
     // and returned rather than retried on every call.
@@ -477,6 +504,16 @@ cudaError_t launch_fp8_conv(const uint8_t* A, const uint8_t* B, __half* D, const
                             const float* sa, const float* sb, int cout, const ConvGeom& geom, cudaStream_t stream) {
     const int M = geom.batch * geom.oh * geom.ow, K = geom.ks * geom.ks * geom.c;
     return launch_fp8_impl<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB, 0, 1, 1>(
+        A, B, D, bias, R, sa, sb, M, cout, K, stream, nullptr, nullptr, geom);
+}
+
+// launch_fp8_conv with s8 operands (INT8): A = s8 input with one per-tensor scale, B = s8
+// weight [cout, ks, ks, c] with per-output-channel scales. (PROMOTE is ignored: s32 is exact.)
+template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1>
+cudaError_t launch_int8_conv(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R,
+                             const float* sa, const float* sb, int cout, const ConvGeom& geom, cudaStream_t stream) {
+    const int M = geom.batch * geom.oh * geom.ow, K = geom.ks * geom.ks * geom.c;
+    return launch_fp8_impl<BM, BN, BK, WM, WN, STAGES, EPI, 0, GROUP, MINB, 0, 1, 1, 1>(
         A, B, D, bias, R, sa, sb, M, cout, K, stream, nullptr, nullptr, geom);
 }
 

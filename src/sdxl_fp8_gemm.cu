@@ -16,6 +16,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -82,14 +83,13 @@ std::atomic<bool> g_enabled{false};
 std::shared_mutex g_mutex;
 std::map<Key, std::map<int, const Variant*>> g_table;   // (card, epi, N, K, bias) -> M -> variant
 
-std::string card_identity(int device) {
+const std::string& card_identity(int device) {
     thread_local std::unordered_map<int, std::string> cache;
     if (const auto it = cache.find(device); it != cache.end()) return it->second;
     const auto* p = at::cuda::getDeviceProperties(static_cast<c10::DeviceIndex>(device));
     auto identity = std::string(p->name) + " sm" + std::to_string(p->major) + std::to_string(p->minor) + " x" +
                     std::to_string(p->multiProcessorCount);
-    cache.emplace(device, identity);
-    return identity;
+    return cache.emplace(device, std::move(identity)).first->second;
 }
 
 // The table's choice for this shape: exact M, else the nearest M within a factor of two
@@ -113,12 +113,13 @@ const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, 
 
 void configure(bool handwritten, const std::filesystem::path& table) {
     std::map<Key, std::map<int, const Variant*>> loaded;
-    std::size_t lines = 0, unknown = 0;
+    std::size_t lines = 0, unknown = 0, malformed = 0;
     if (handwritten && !table.empty()) {
         std::ifstream in(table);
         if (!in) spdlog::warn("[fp8-kernels] table {} could not be read; every shape keeps cuBLASLt", table.string());
         std::string line;
         while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty() || line[0] == '#') continue;
             std::vector<std::string> f;
             std::stringstream ss(line);
@@ -130,10 +131,27 @@ void configure(bool handwritten, const std::filesystem::path& table) {
                 ++unknown;
                 continue;
             }
-            loaded[Key{f[1], std::stoi(f[2]), std::stoi(f[4]), std::stoi(f[5]), std::stoi(f[6])}][std::stoi(f[3])] = v;
+            int epilogue = 0, m = 0, n = 0, k = 0, bias = 0;
+            try {
+                epilogue = std::stoi(f[2]);
+                m = std::stoi(f[3]);
+                n = std::stoi(f[4]);
+                k = std::stoi(f[5]);
+                bias = std::stoi(f[6]);
+            } catch (const std::exception&) {
+                ++malformed;
+                continue;
+            }
+            if (epilogue < 0 || epilogue > 2 || m <= 0 || n <= 0 || k <= 0 || (bias != 0 && bias != 1)) {
+                ++malformed;
+                continue;
+            }
+            loaded[Key{f[1], epilogue, n, k, bias}][m] = v;
             ++lines;
         }
         if (unknown) spdlog::warn("[fp8-kernels] {} table lines name variants this build lacks", unknown);
+        if (malformed) spdlog::warn("[fp8-kernels] {} table lines in {} are malformed and ignored", malformed,
+                                    table.string());
     }
     {
         std::unique_lock lock(g_mutex);
@@ -151,7 +169,22 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
         return false;
     if (out.scalar_type() != at::kHalf || !out.is_contiguous() || !x_fp8.is_contiguous() || !w_fp8.is_contiguous())
         return false;
-    if (x_scale.scalar_type() != at::kFloat || w_scale.scalar_type() != at::kFloat) return false;
+    if (x_scale.scalar_type() != at::kFloat || w_scale.scalar_type() != at::kFloat || x_scale.numel() != 1 ||
+        w_scale.numel() != 1)
+        return false;
+    // Every operand on x's device, and 16-byte aligned for the kernels' cp.async and
+    // vector loads and stores (the bias is read in half2 pairs).
+    const auto device = x_fp8.device();
+    const auto on_device = [&](const at::Tensor& t) { return !t.defined() || t.device() == device; };
+    if (!on_device(w_fp8) || !on_device(x_scale) || !on_device(w_scale) || !on_device(bias) ||
+        !on_device(residual) || !on_device(out))
+        return false;
+    const auto aligned = [](const at::Tensor& t, std::uintptr_t to) {
+        return !t.defined() || t.numel() == 0 || reinterpret_cast<std::uintptr_t>(t.const_data_ptr()) % to == 0;
+    };
+    if (!aligned(x_fp8, 16) || !aligned(w_fp8, 16) || !aligned(out, 16) || !aligned(residual, 16) ||
+        !aligned(bias, 4))
+        return false;
     const auto* props = at::cuda::getDeviceProperties(x_fp8.get_device());
     if (props->major * 10 + props->minor < 89) return false;
     const int64_t K = x_fp8.size(-1), M = x_fp8.numel() / K, N = w_fp8.size(0);
@@ -182,7 +215,8 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
         epilogue == Epilogue::Residual ? reinterpret_cast<const __half*>(residual.const_data_ptr()) : nullptr,
         x_scale.const_data_ptr<float>(), w_scale.const_data_ptr<float>(), static_cast<int>(M), static_cast<int>(N),
         static_cast<int>(K), stream);
-    if (status != cudaSuccess) throw std::runtime_error(std::string("fp8 kernel launch failed: ") + cudaGetErrorString(status));
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("fp8 GEMM ") + variant->name + ": " + cudaGetErrorString(status));
     return true;
 }
 

@@ -540,8 +540,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     foxburrow::fp8::scale_inplace(gradient, w_scale_f32);
                     if (train::take_kernel_check(gradient)) {
                         // [training] kernel_check: against the dequantised weight in fp32.
-                        const auto reference = at::mm(
-                            grads.at(0).reshape({-1, weight_fp8.size(0)}).to(torch::kFloat32), true_weight_fp32());
+                        // (true_weight_fp32 has [value | gate] rows; this gradient is of the
+                        // GEMM's own output, interleaved when the rows are: put it in the
+                        // same order.)
+                        auto incoming = grads.at(0).reshape({-1, weight_fp8.size(0)}).to(torch::kFloat32);
+                        if (geglu_rows_interleaved_) incoming = deinterleave_geglu_(incoming);
+                        const auto reference = at::mm(incoming, true_weight_fp32());
                         const double peak = reference.abs().max().item<float>();
                         const double error = (gradient.to(torch::kFloat32) - reference).abs().max().item<float>();
                         spdlog::info("[train-kernel-check] frozen fp8 linear d/dx shape={} max_abs_diff={:.3e} "
@@ -1171,8 +1175,16 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
             if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
                 w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
+            // An interleaved GEGLU projection becomes an ordinary one: the fused epilogue
+            // never runs on a dense layer, so its rows (and bias) go back to [value | gate]
+            // here, once, and nothing dense ever sees the interleaved order.
+            if (geglu_rows_interleaved_) {
+                w = deinterleave_geglu_(w.t()).t();
+                if (bias.defined() && bias.numel()) bias.copy_(deinterleave_geglu_(bias));
+            }
             dense.copy_(w);
         }
+        geglu_rows_interleaved_ = false;
         bind_inference_tensor(weight, dense);
         // Drop the fp8 copies: nothing reads them again and they are half a weight each.
         //

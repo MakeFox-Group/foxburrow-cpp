@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <mutex>
 
 namespace sdxlk {
 
@@ -287,11 +288,22 @@ cudaError_t launch_fp8_gemm(const uint8_t* A, const uint8_t* B, __half* D, const
     constexpr int smem = STAGES * (BM + BN) * BK;
     if (K % BK || N % 8) return cudaErrorInvalidValue;
     auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB>;
-    static bool configured = false;
-    if (!configured) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        configured = true;
-    }
+    // More than 48 KiB of dynamic shared memory is a per-device opt-in: every GPU loads its
+    // own copy of the kernel, so each one is configured once, and a failure is remembered
+    // and returned rather than retried on every call.
+    constexpr int kMaxDevices = 64;
+    static std::once_flag configured[kMaxDevices];
+    static cudaError_t configuration[kMaxDevices];
+    int device = 0;
+    if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
+    if (device < 0 || device >= kMaxDevices) return cudaErrorInvalidDevice;
+    std::call_once(configured[device], [&] {
+        configuration[device] = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    });
+    if (configuration[device] != cudaSuccess) return configuration[device];
+    // An error some earlier launch left pending is not this kernel's: report it as found
+    // instead of launching and taking the blame.
+    if (const auto pending = cudaPeekAtLastError(); pending != cudaSuccess) return pending;
     const int blocks = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
     kernel<<<blocks, threads, smem, stream>>>(A, B, D, bias, R, sa, sb, M, N, K);
     return cudaGetLastError();

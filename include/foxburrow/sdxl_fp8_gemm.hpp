@@ -32,7 +32,8 @@ bool enabled() noexcept;
 
 // out must be a contiguous fp16 [M, N] (or [M, N/2] for Geglu) on x's device. Returns false
 // (out untouched) when the call is outside what the kernels cover: non-fp16 output, K not a
-// multiple of 64, N not a multiple of 8 (Geglu: of 128), a card below sm_89.
+// multiple of 128, N not a multiple of 8 (Geglu: of 128), operands not 16-byte aligned or
+// not all on x's device, scales other than one fp32 each, a card below sm_89.
 bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_scale,
           const at::Tensor& w_scale, const at::Tensor& bias, const at::Tensor& residual, Epilogue epilogue,
           at::Tensor& out);

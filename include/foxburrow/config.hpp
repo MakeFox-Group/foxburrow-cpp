@@ -696,6 +696,13 @@ struct SdxlConfig {
     int  fp8_calib_forwards   = 64;     // forwards observed before auto-leaving calibration
 };
 
+// Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).
+// The SDXL UNet's linears use the fastest zero-workspace cuBLASLt configuration
+// measured on this card model, persisted to <dirs.cache>/kernel_tuning.tsv.
+struct KernelTuningConfig {
+    bool enabled = true;
+};
+
 // LoRA training — INI [training] section. Limits and targets only: nothing is
 // reserved for training while no training job exists.
 struct TrainingConfig {
@@ -1323,6 +1330,7 @@ struct Config {
     VAEConfig        vae;
     AnimaConfig      anima;                 // [anima] section — Cosmos DiT family tunables
     SdxlConfig       sdxl;                  // [sdxl] section — SDXL family tunables (fp8, experimental)
+    KernelTuningConfig kernel_tuning;       // [kernel_tuning] section — measured cuBLASLt choices
     LtxConfig        ltx;                    // [ltx] section — LTX-2.3 video family tunables
     MinimaxH3Config_ minimax_h3;            // [minimax_h3] section — H3 family tunables
     TrainingConfig   training;              // [training] section — LoRA training limits

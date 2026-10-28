@@ -9,6 +9,7 @@
 
 #include "foxburrow/fp8_quant.hpp"   // nan_flag_first — upstream NaN bisect
 #include "foxburrow/fused_norm.hpp"
+#include "foxburrow/kernel_tuning.hpp"
 
 #include "foxburrow/dit_common.hpp"
 
@@ -832,6 +833,9 @@ torch::Tensor SDXLUNetImpl::forward(
     const torch::Tensor& y,
     UNetCache* cache)
 {
+    // Measured kernels for the UNet's linears (kernel_tuning.hpp): the shapes
+    // the gains were measured on, and only these.
+    kernel_tuning::Scope tuned_kernels;
     const auto run = [&](std::size_t begin, std::size_t end, const auto& fn) {
         if (!planned_block_uploads.empty())
             for (auto i = begin; i < end; ++i)

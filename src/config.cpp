@@ -1172,6 +1172,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.sdxl.fp8_calib_forwards     = get_or<int>(*s, "fp8_calib_forwards",      c.sdxl.fp8_calib_forwards);
     }
 
+    if (auto* s = find_section(ini, "kernel_tuning"))
+        c.kernel_tuning.enabled = get_or<bool>(*s, "enabled", c.kernel_tuning.enabled);
+
     // [anima] — Cosmos DiT family tunables (all formerly env vars).
     if (auto* s = find_section(ini, "anima")) {
         c.anima.sage                   = get_or<bool>(*s, "sage",                   c.anima.sage);

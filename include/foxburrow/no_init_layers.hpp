@@ -1,6 +1,7 @@
 #pragma once
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
+#include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/train_adapter.hpp"
 #include "foxburrow/train_autograd.hpp"
 
@@ -341,7 +342,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 if (const auto* adapter = train::AdapterScope::find(this);
                     adapter && train::adapter_owns_base(*adapter, input))
                     return train::adapted_linear_recorded(*adapter, input, weight, bias);
-            out = at::linear(input, weight, bias);
+            // Inside a kernel_tuning::Scope (the SDXL UNet) this is the measured
+            // fastest kernel for the exact shape on this card model; elsewhere,
+            // and for anything it cannot take, it is at::linear itself.
+            out = kernel_tuning::linear(input, weight, bias);
         }
 
         // At-output LoRA: each record adds `scale * (x @ A.T) @ B.T` to

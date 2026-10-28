@@ -376,6 +376,7 @@ add_library(foxburrow_core STATIC
     src/attention_plan.cpp
     src/attention_kernel_plan.cu
     src/convolution_plan.cpp
+    src/kernel_tuning.cpp
     src/sdxl_resource_plan.cpp
     src/demand_tracker.cpp
     src/dit_common.cpp
@@ -894,6 +895,9 @@ target_link_libraries(foxburrow_core PUBLIC cuda)
 # cublasGemmStridedBatchedEx on the ATen handle). Same library libtorch_cuda
 # already loads at runtime; linking it explicitly resolves our own symbols.
 target_link_libraries(foxburrow_core PUBLIC CUDA::cublas)
+# cuBLASLt directly (kernel_tuning.cpp: measured matmul configurations through
+# cublasLtMatmul on the ATen Lt handle). Also already loaded by libtorch_cuda.
+target_link_libraries(foxburrow_core PUBLIC CUDA::cublasLt)
 
 # ---------------------------------------------------------------------------
 # INSTALL — a self-contained tree under /usr/foxburrow, so a burrow no longer

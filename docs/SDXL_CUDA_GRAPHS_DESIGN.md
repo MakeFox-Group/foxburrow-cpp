@@ -1,7 +1,25 @@
 # SDXL UNet CUDA graphs that keep the allocator's budget exact
 
-Status: **design only, not started** (2026-10-28). Nothing below is implemented. Step 0 decides whether
-any of it is worth building.
+Status: **not worth building: step 0 measured, 2026-10-28.** Nothing below is implemented. Keep this design
+for a future card or workload where step 0 comes out differently.
+
+**Measured on maltose, 2026-10-28** (production traffic plus the canonical set's SDXL jobs, on the gpu-unlocked
+4070 Ti and 4070 SUPERs and on the 5070s):
+
+1. **Native CUPTI trace** (`server.kernel_profile_path`, 1.32 M kernel records, 0 dropped):
+   - inside 15 SDXL base-denoise compute windows, 67.7 s in all, the GPU was busy 98.1 % of the time;
+   - per-card idle medians were 1.0-2.7 %, and 4.7 % on small images;
+   - gaps under 10 µs (what a graph replay removes) were 0.8 % of denoise time;
+   - nearly half the idle time was host pauses of more than 1 ms between steps, which a graph of the UNet
+     step leaves in place.
+2. **Clock test**, Chewy (4070 SUPER) locked at 1260 MHz (about half) for 5 minutes of production-shaped load:
+   - Chewy: 279 ms per step-megapixel, against 175-181 on the other 4070 SUPERs in the same window, and
+     its own 167-169 at full clock;
+   - so halving the clock made it 1.6-1.7× slower. A launch-bound step would barely move. The part
+     that doesn't scale is memory-bound kernels (the memory clock was not locked), since the trace shows
+     the GPU busy.
+
+Graphs would gain at most about 1-2 % of SDXL denoise time, against the allocator risks in section 2.
 
 ## Why
 

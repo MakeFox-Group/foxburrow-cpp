@@ -135,6 +135,12 @@ public:
     std::vector<std::shared_ptr<Stage>> ready_stages() const;
     bool has_ready_preparation() const;
     std::vector<ComponentDemandSnapshot::Entry> unfinished_component_consumers() const;
+    // The certain next uses of `card`'s resident components: for each payload (by digest hex),
+    // how many unfinished stages of live jobs that have not started yet (pending, ready or
+    // assigned) declare it in their keep-set on that card. Evicting one of these is a reload
+    // already owed, not a guess about demand. `exclude_stage` (the stage asking) is not counted.
+    std::unordered_map<std::string, int> upcoming_component_uses(const Gpu& card,
+                                                                 const StageId& exclude_stage = {}) const;
     std::vector<std::shared_ptr<Stage>> stages_of(const JobId& job_id) const;
 
     // Called with the runner inbox locked, before work becomes observable.

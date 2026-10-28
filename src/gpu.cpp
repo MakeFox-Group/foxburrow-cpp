@@ -15,6 +15,8 @@
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
 #include "foxburrow/stage.hpp"     // dyncast in the vram map (stage progress)
 #include "foxburrow/demand_tracker.hpp"   // heat for the eviction market
+#include "foxburrow/broker.hpp"           // a baked model's use at the claim
+#include "foxburrow/model_type.hpp"       // is_bake_label
 #include "foxburrow/eviction_market.hpp"
 #include "foxburrow/shared_module_guard.hpp"   // unpoison_device on recovery
 #include "foxburrow/scheduler.hpp"
@@ -660,9 +662,17 @@ std::vector<std::string> vram_map_lines(int device) {
 
 // Price all idle tenants, including recently used ones. Pins and the owner's
 // atomic retirement check protect active lifetimes; recency only changes cost.
+//
+// `upcoming` (WorkQueue::upcoming_component_uses for this card) counts the queued
+// stages that will need each resident next. Each is a certain request, in the
+// same units as the tracker's decayed demand, so it adds to the victim's demand
+// undecayed: a job's hires pass no longer loses the UNet its base pass just used
+// (15 % of maltose's hires stages reloaded it, 2026-10-28). The allocator's own
+// reclaim hook passes none: it must not walk the work queue from inside a claim.
 static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                                       const std::unordered_set<TenantId>& keep,
-                                      std::size_t* held_bytes = nullptr) {
+                                      std::size_t* held_bytes = nullptr,
+                                      const std::unordered_map<std::string, int>* upcoming = nullptr) {
     if (held_bytes) *held_bytes = 0;
     const auto covered = [&] {
         const auto* arena = card.arena();
@@ -677,6 +687,9 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         if (resident.pinned || resident.policy_pinned || keep.count(resident.token)) continue;
         const double rate = resident.label.empty() ? 0.0 : demand.demand(resident.label);
         double heat = std::max(1e-3, (0.1 + rate) * std::exp2(-resident.idle_s / 60.0));
+        if (upcoming && resident.payload.valid())
+            if (const auto queued = upcoming->find(resident.payload.digest.hex()); queued != upcoming->end())
+                heat += queued->second;
         if (card.video_stages_active()) {
             const auto family = family_from_string(resident.family);
             if (family != ModelFamily::Unknown && !family_is_video(family)) heat = 1e-3;
@@ -894,7 +907,8 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         if (keep.count(row.token)) resident_keep += row.bytes;
     const auto additional = need - std::min(need, resident_keep);
     if (additional) {
-        (void)evict_unpinned_for(card, additional, keep);
+        const auto upcoming = WorkQueue::instance().upcoming_component_uses(card);
+        (void)evict_unpinned_for(card, additional, keep, nullptr, &upcoming);
         (void)fb::FbCudaAllocator::make_room(dev.index(), additional);
     }
     spdlog::debug("[cuda:{}] stage resources {}/{}: envelope={} MiB, additional={} MiB, pins={}",
@@ -943,7 +957,8 @@ TenancyPins reserve_for_stage(Gpu& card, const char* family,
     require_stage_capacity(card, total);
     auto pins = card.pin(keep);
     if (additional && card.device().is_cuda()) {
-        (void)evict_unpinned_for(card, additional, keep);
+        const auto upcoming = WorkQueue::instance().upcoming_component_uses(card);
+        (void)evict_unpinned_for(card, additional, keep, nullptr, &upcoming);
         (void)fb::FbCudaAllocator::make_room(card.cuda_index(), additional);
     }
 
@@ -1403,6 +1418,15 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                          committed.forward_count, committed.compute_reference,
                          selection->demand_h2d_ms, selection->producer_wait_ms,
                          selection->demand_consumers, selection->demand_minimum_forward_bound);
+            // A baked model's use, under the label its residency carries: placement's heat and the
+            // eviction market's demand both look it up by that label, and the claim only ever
+            // recorded the bare checkpoint. Once per job (its base and hires passes are one use).
+            if (const auto model = stage.model_ref(); is_bake_label(model.label)) {
+                const double now_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (broker_instance().on_bake_use(stage.job_id(), model.label, now_ms))
+                    DemandTracker::instance().record_request(model.label);
+            }
             return true;
         }
     } catch (...) {

@@ -416,6 +416,22 @@ std::vector<ComponentDemandSnapshot::Entry> WorkQueue::unfinished_component_cons
     return result;
 }
 
+std::unordered_map<std::string, int> WorkQueue::upcoming_component_uses(const Gpu& card,
+                                                                       const StageId& exclude_stage) const {
+    std::unordered_map<std::string, int> uses;
+    // The keep-sets are read outside the queue lock, as capture_component_demand does: a stage's
+    // keep_set may resolve its model, which must not run under mu_.
+    for (const auto& entry : unfinished_component_consumers()) {
+        const auto state = entry.stage->state();
+        if (state != StageState::Pending && state != StageState::Ready && state != StageState::Assigned)
+            continue;
+        if (!exclude_stage.empty() && entry.stage->id() == exclude_stage) continue;
+        for (const auto& key : entry.stage->keep_set(card))
+            if (key.hash.valid()) ++uses[key.hash.digest.hex()];
+    }
+    return uses;
+}
+
 std::vector<std::shared_ptr<Stage>> WorkQueue::stages_of(const JobId& job_id) const {
     std::vector<std::shared_ptr<Stage>> out;
     std::lock_guard lk(mu_);

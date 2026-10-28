@@ -810,6 +810,23 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // transient mis-placement / a little extra eviction. NOT snapshotted on purpose: admission
     // re-checks downstream (admit_activation + with_oom_recovery is the physical fence), so any
     // mis-score self-corrects on the next round. A per-candidate snapshot would only tighten cosmetics.
+    //
+    // For the occupancy term below: how many lanes share a card, and the queued stages' next uses
+    // of each card's residents (this stage excluded), each worked out once per card per decision.
+    const auto lanes_on_card = [&](const Gpu& card) {
+        int lanes = 0;
+        for (std::size_t j = 0; j < gpus.lane_count(); ++j)
+            if (&gpus.lane(static_cast<int>(j)).card() == &card) ++lanes;
+        return lanes;
+    };
+    std::unordered_map<int, std::unordered_map<std::string, int>> upcoming_by_card;
+    const auto upcoming_on = [&](const Gpu& card) -> const std::unordered_map<std::string, int>& {
+        auto found = upcoming_by_card.find(card.cuda_index());
+        if (found == upcoming_by_card.end())
+            found = upcoming_by_card.emplace(card.cuda_index(),
+                WorkQueue::instance().upcoming_component_uses(card, sch.stage_id)).first;
+        return found->second;
+    };
     for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
         if (sch.pinned_gpu && static_cast<int>(i) != *sch.pinned_gpu) continue;
         auto& ln = gpus.lane(static_cast<int>(i));
@@ -983,7 +1000,31 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const double layout_pen =
             layout_dwell_penalty_ms(static_cast<int>(i), sch.model_ref.family,
                                     sch.wait_ms);
-        const double score = switch_cost_ms + layout_pen + value_heat;
+
+        // OCCUPYING THE LANE A QUEUED STAGE WAITS FOR. On a card with one lane, a
+        // stage that does not use a resident a queued stage needs next (a VAE
+        // decode on the lane holding another job's UNet before its hires pass)
+        // holds that stage off its warm card, and it loads the resident cold
+        // elsewhere: one measured reload per waiting stage (268 of maltose's
+        // cold hires passes, 2026-10-28). A card with several lanes still has
+        // one free for it.
+        double occupy_pen = 0.0;
+        if (lanes_on_card(g) == 1) {
+            const auto& upcoming = upcoming_on(g);
+            if (!upcoming.empty()) {
+                std::unordered_set<std::string> own;
+                for (const auto& key : sch.keep_keys_for(g))
+                    if (key.hash.valid()) own.insert(key.hash.digest.hex());
+                for (const auto& row : g.residency_snapshot()) {
+                    if (!row.payload.valid()) continue;
+                    const auto hex = row.payload.digest.hex();
+                    if (own.count(hex)) continue;
+                    if (const auto waiting = upcoming.find(hex); waiting != upcoming.end())
+                        occupy_pen += waiting->second * stage_transfer_cost_ms(g, row.bytes);
+                }
+            }
+        }
+        const double score = switch_cost_ms + layout_pen + occupy_pen + value_heat;
 
         foxburrow::ValueCandidate vc;
         vc.gpu_id         = static_cast<int>(i);
@@ -991,7 +1032,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // downstream tie-break see the same number the log prints. Carrying it
         // only in `score` would let the argmax rank on one quantity and the
         // bridge-spread tiebreak on another.
-        vc.switch_cost_ms = switch_cost_ms + layout_pen;
+        vc.switch_cost_ms = switch_cost_ms + layout_pen + occupy_pen;
         vc.heat_bias_ms   = -value_heat;   // value_heat = −heat_bias
         vc.switch_load    = lp;
         // Fits WITHOUT eviction? effective_cost already credits this stage's
@@ -1011,9 +1052,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         vcands.push_back(vc);
 
         spdlog::debug("[sched] {} cand {} value={:.0f}ms (switch_cost={:.0f} "
-                      "layout={:.0f} heat={:.0f} load={:.0f})",
+                      "layout={:.0f} occupy={:.0f} heat={:.0f} load={:.0f})",
                       sch.op_tag, lane_tag(gpus, static_cast<int>(i)),
-                      -score, switch_cost_ms, layout_pen, -value_heat, lp);
+                      -score, switch_cost_ms, layout_pen, occupy_pen, -value_heat, lp);
 
         // §7.8.4 forced-path externality (harm to others = victim reload ms) + the
         // eviction plan to execute if this card wins the value() argmax / forcing.

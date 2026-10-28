@@ -314,8 +314,16 @@ double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes) {
     return static_cast<double>(bytes) / bandwidth;
 }
 
+// How many queued stages still need this resident on the card (0 without a count).
+static int upcoming_uses_of(const ResidentComponent& row, const std::unordered_map<std::string, int>* upcoming) {
+    if (!upcoming || !row.payload.valid()) return 0;
+    const auto found = upcoming->find(row.payload.digest.hex());
+    return found == upcoming->end() ? 0 : found->second;
+}
+
 double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
-    const std::unordered_set<std::uint64_t>& protected_tokens, bool stage_pins_released) {
+    const std::unordered_set<std::uint64_t>& protected_tokens, bool stage_pins_released,
+    const std::unordered_map<std::string, int>* upcoming) {
     if (!bytes) return 0.0;
     struct Option { std::size_t bytes; double cost; };
     std::vector<Option> frontier{{0, 0.0}};
@@ -329,7 +337,9 @@ double stage_eviction_cost_ms(const Gpu& card, std::size_t bytes,
             continue;
         const double reload = stage_transfer_cost_ms(card, row.bytes);
         const double demand = broker_instance().heat_bias_ms(row.label, now_ms, false);
-        const double cost = reload + std::max(0.0, demand);
+        // A stage already queued for this resident (a job's hires pass after its base) reloads it
+        // if it goes: one measured reload each, on top of this eviction's own.
+        const double cost = reload * (1 + upcoming_uses_of(row, upcoming)) + std::max(0.0, demand);
         const auto count = frontier.size();
         for (std::size_t i = 0; i < count; ++i) {
             if (frontier[i].bytes == bytes) continue;
@@ -375,6 +385,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
         priced_operators = operator_priors.count(card.cuda_index()) != 0;
     }
     const auto residency = card.residency_snapshot();
+    // The queued stages' certain next uses of this card's residents, counted once per decision.
+    const auto upcoming = WorkQueue::instance().upcoming_component_uses(card, stage_id);
     // Resolve each row's physical references at most once for this decision.
     // Tiling and streaming alternatives often name the same component dozens
     // of times. Keep this snapshot local: actual claim admission still checks
@@ -488,7 +500,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
                 break;
             }
             mandatory_bytes = checked_resource_add(mandatory_bytes, row.bytes);
-            mandatory_cost += stage_transfer_cost_ms(card, row.bytes)
+            mandatory_cost += stage_transfer_cost_ms(card, row.bytes) * (1 + upcoming_uses_of(row, &upcoming))
                 + std::max(0.0, broker_instance().heat_bias_ms(row.label, now_ms, false));
             protected_here.insert(row.token);
         }
@@ -507,7 +519,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
             const auto shared = std::min(projected.shared_bytes, plan.resident_weights_bytes);
             const auto deficit = projected.deficit_bytes > mandatory_bytes
                 ? projected.deficit_bytes - mandatory_bytes : 0;
-            auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here);
+            auto evict_cost = stage_eviction_cost_ms(card, deficit, protected_here,
+                                                     /*stage_pins_released=*/false, &upcoming);
             // STAGE PINS ARE TEMPORARY. A row a running peer has pinned is not
             // evictable now, but once every peer has finished (the last
             // completion candidate) every stage pin is released and the row
@@ -525,7 +538,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
                     for (const auto& row : residency)
                         if (key.valid() && row.payload.valid() && row.payload == key.hash) after_peers.insert(row.token);
                 evict_cost = stage_eviction_cost_ms(card, deficit, after_peers,
-                                                    /*stage_pins_released=*/true);
+                                                    /*stage_pins_released=*/true, &upcoming);
             }
             // A released execution can remain physically charged until its CUDA
             // fence retires. Those bytes are reclaimable by the claim path's one
@@ -544,7 +557,8 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
                 const auto unsettled = checked_resource_add(arena->pending_free_bytes(),
                                                             arena->fenced_slot_bytes());
                 if (deficit - immediate <= unsettled)
-                    evict_cost = stage_eviction_cost_ms(card, immediate, protected_here);
+                    evict_cost = stage_eviction_cost_ms(card, immediate, protected_here,
+                                                        /*stage_pins_released=*/false, &upcoming);
             }
             evict_cost += mandatory_cost;
             const auto warm_credit = std::min(shared, plan.initial_h2d_bytes);

@@ -23,6 +23,7 @@
 #include "foxburrow/urgency.hpp"
 #include "foxburrow/value_scorer.hpp"
 
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -110,6 +111,25 @@ public:
         // §7.6.5 promote-on-touch: a real use of a recently-prewarmed model credits
         // its governor (the prewarm saved a cold load) — the ski-rental payoff.
         if (prewarmed_.erase(logical_id) > 0) gov_[logical_id].on_touch(2000.0);
+    }
+    // Record a real use of a LoRA-baked model under its baked label ("stem#bake=..."), once per
+    // job: a job's base and hires passes are one use. The claim records only the bare checkpoint
+    // (the bake's label exists once its LoRAs resolve), so without this every baked UNet read as
+    // heat 0 to placement and eviction (maltose 2026-10-28: one bake evicted 149 times at ~0.07).
+    // True when this is the job's first use of the label.
+    bool on_bake_use(const std::string& job_id, const std::string& baked_label, double now_ms) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto key = job_id + '\n' + baked_label;
+        if (!bake_uses_.insert(key).second) return false;
+        bake_use_order_.push_back(std::move(key));
+        // Bounded: a job's passes are placed within seconds of each other, so only recent jobs matter.
+        while (bake_use_order_.size() > kBakeUsesKept) {
+            bake_uses_.erase(bake_use_order_.front());
+            bake_use_order_.pop_front();
+        }
+        heat_.on_use(baked_label, now_ms);
+        if (prewarmed_.erase(baked_label) > 0) gov_[baked_label].on_touch(2000.0);
+        return true;
     }
     double heat_bias_ms(const std::string& logical_id, double now_ms, bool forced) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -241,6 +261,10 @@ private:
     RetentionHeat heat_;
     std::unordered_map<std::string, SpecGovernor> gov_;        // per logical model
     std::unordered_set<std::string> prewarmed_;                // models with a live un-touched prewarm
+    // on_bake_use's once-per-job record ("job\nlabel"), oldest first.
+    static constexpr std::size_t kBakeUsesKept = 4096;
+    std::unordered_set<std::string> bake_uses_;
+    std::deque<std::string> bake_use_order_;
 };
 
 // Process-lifetime daemon broker singleton — the one place the live scheduler,

@@ -142,7 +142,8 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
         const auto ks = torch::empty({b, kh, (kl + 63) / 64}, f32);
         // (the releases of a consuming call, where the execution makes them)
         if (consume) { q = torch::Tensor{}; q_in = torch::Tensor{}; k = torch::Tensor{}; k_in = torch::Tensor{}; }
-        auto vt = torch::empty({b, kh, d, (kl + 63) / 64 * 64}, value_options);
+        auto vt = nhd ? torch::empty({b, d, kh, (kl + 63) / 64 * 64}, value_options)
+                      : torch::empty({b, kh, d, (kl + 63) / 64 * 64}, value_options);
         if (consume) { v = torch::Tensor{}; v_in = torch::Tensor{}; }
         const auto v8 = torch::empty(vt.sizes(), value_options.dtype(c10::kFloat8_e4m3fn));
         const auto vs = torch::empty({b, kh, d}, f32);
@@ -233,7 +234,9 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
     // fp32+fp16 accumulate needs scale_max=2.25 (matches core.py's quant_v_scale_max).
     constexpr float kVScaleMax = 2.25f;
     const int64_t padded_len = ((kv_len + 63) / 64) * 64;
-    auto v_tpp  = torch::empty({b, h_kv, head_dim, padded_len}, value_options);  // HND transpose target
+    // Transpose target: HND [B, H, D, padded]; NHD [B, D, H, padded] (as the VDN path's).
+    auto v_tpp  = nhd ? torch::empty({b, head_dim, h_kv, padded_len}, value_options)
+                      : torch::empty({b, h_kv, head_dim, padded_len}, value_options);
     transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
     if (consume) { v = torch::Tensor{}; v_in = torch::Tensor{}; }
 

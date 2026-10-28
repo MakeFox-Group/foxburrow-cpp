@@ -85,12 +85,16 @@ constexpr ConvVariant make_conv_variant(const char* name) {
             &sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>};
 }
 // The variants the 4070 SUPER conv census picked (tools/sdxl_kernels/fp8_conv_bench over
-// every ResBlock convolution at the prod census's image sizes).
+// every ResBlock convolution at the 80 heaviest prod image sizes, 18 variants each; the
+// greedy cover's first four -- the per-shape best of all 18 is 0.8% under the first alone).
 #define FB_CV(BM, BN, BK, WM, WN, ST, PR, GR, MB)                                                               \
     make_conv_variant<BM, BN, BK, WM, WN, ST, PR, GR, MB>("t" #BM "x" #BN "_k" #BK "_w" #WM "x" #WN "_s" #ST \
                                                           "_p" #PR "_g" #GR "_b" #MB)
 const ConvVariant kConvVariants[] = {
     FB_CV(128, 128, 64, 64, 64, 3, 2, 8, 2),
+    FB_CV(128, 256, 64, 64, 64, 3, 2, 8, 1),
+    FB_CV(128, 128, 64, 64, 32, 3, 2, 4, 2),
+    FB_CV(64, 64, 64, 32, 32, 4, 2, 8, 3),
 };
 #undef FB_CV
 // A convolution the table lacks entirely runs this one.

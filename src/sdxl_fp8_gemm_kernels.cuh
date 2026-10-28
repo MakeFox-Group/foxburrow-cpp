@@ -49,6 +49,19 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
     __trap();
 #endif
 }
+// The same, starting from zero (C = 0): the first step of a partial sum after a promotion,
+// so nothing has to clear the accumulators (the sum is the same: 0 + a.b).
+__device__ __forceinline__ void mma_e4m3_first(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(0.f));
+#else
+    __trap();
+#endif
+}
 
 // s8 x s8 -> s32 (INT8 = 1): GeForce Ada runs it at twice e4m3's fp32-accumulate rate, and
 // its accumulator is exact.
@@ -266,6 +279,10 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     };
 
     int steps = 0;  // k32 steps since the last promotion
+    // Where a k tile holds whole promotion intervals, they sit at fixed steps of the unrolled
+    // loop: promote after steps PROMOTE-1, 2*PROMOTE-1, ... and begin each interval with a
+    // C = 0 mma (FIXED). Otherwise the running count above decides.
+    constexpr bool FIXED = INT8 == 0 && ASCALE == 0 && PROMOTE > 0 && KSTEPS % (PROMOTE > 0 ? PROMOTE : 1) == 0;
     for (int kt = 0; kt < k_tiles; ++kt) {
         cp_async_wait<STAGES - 2>();
         __syncthreads();
@@ -286,9 +303,20 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
                     if constexpr (INT8 == 1) mma_s8(acc[i][j], af[kk & 1][i], bf[kk & 1][j][0], bf[kk & 1][j][1]);
+                    else if (FIXED && kk % (PROMOTE > 0 ? PROMOTE : 1) == 0)
+                        mma_e4m3_first(acc[i][j], af[kk & 1][i], bf[kk & 1][j][0], bf[kk & 1][j][1]);
                     else mma_e4m3(acc[i][j], af[kk & 1][i], bf[kk & 1][j][0], bf[kk & 1][j][1]);
                 }
-            if constexpr (PROMOTE > 0) {
+            if constexpr (FIXED) {
+                if (kk % PROMOTE == PROMOTE - 1) {
+#pragma unroll
+                    for (int i = 0; i < MT; ++i)
+#pragma unroll
+                        for (int j = 0; j < NT; ++j)
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) total[i][j][e] += acc[i][j][e];
+                }
+            } else if constexpr (PROMOTE > 0) {
                 if (++steps == PROMOTE) {
                     steps = 0;
                     if constexpr (ASCALE == 1) {
@@ -357,10 +385,13 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int rl = warp_m * WM + i * 16 + g + h * 8;
-                const float s0 = PROMOTE > 0 ? total[i][j][2 * h] + acc[i][j][2 * h]
-                                             : static_cast<float>(acc[i][j][2 * h]);
-                const float s1 = PROMOTE > 0 ? total[i][j][2 * h + 1] + acc[i][j][2 * h + 1]
-                                             : static_cast<float>(acc[i][j][2 * h + 1]);
+                // (FIXED: every k tile ended on a promotion, so the sum is all in `total`.)
+                const float s0 = FIXED ? total[i][j][2 * h]
+                                 : PROMOTE > 0 ? total[i][j][2 * h] + acc[i][j][2 * h]
+                                               : static_cast<float>(acc[i][j][2 * h]);
+                const float s1 = FIXED ? total[i][j][2 * h + 1]
+                                 : PROMOTE > 0 ? total[i][j][2 * h + 1] + acc[i][j][2 * h + 1]
+                                               : static_cast<float>(acc[i][j][2 * h + 1]);
                 *reinterpret_cast<__half2*>(sD + rl * SP + cl) = __floats2half2_rn(s0 * a0 + b0, s1 * a1 + b1);
             }
     }

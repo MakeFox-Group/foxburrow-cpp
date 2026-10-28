@@ -60,8 +60,12 @@ void check(const std::string& name, const torch::Tensor& source) {
         traced = trace.allocated_bytes();
     }
     const auto expected = reference(source);
+    // prepare_sdxl_fp8_host hands the matrix's final storage in as `into`.
+    auto into = torch::empty(source.sizes(), torch::kFloat8_e4m3fn);
+    const auto placed = foxburrow::quantize_sdxl_host_tensor(source, tuning, into);
     const bool identical = same_bytes(fused[0], expected[0]) && same_bytes(fused[1], expected[1])
-        && !fused[2].defined();
+        && !fused[2].defined() && placed[0].is_same(into) && same_bytes(into, expected[0])
+        && same_bytes(placed[1], expected[1]);
     const bool fits = traced <= plan.scratch_bytes;
     std::printf("%-34s %s  scale=%g  allocated=%zu planned=%zu%s\n", name.c_str(), identical && fits ? "ok  " : "FAIL",
                 fused[1].item<float>(), traced, plan.scratch_bytes, fits ? "" : "  OVER PLAN");

@@ -1,5 +1,6 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/host_parallel.hpp"
 #include "foxburrow/lora_linear_attach.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/pinned_staging.hpp"
@@ -2333,23 +2334,7 @@ private:
     cudaEvent_t up_event_[kSlots]{}; cudaEvent_t down_event_[kSlots]{};
 };
 
-// One row's memcpy split across a few threads: a single core moves ~3-4
-// GB/s here, and a bake copies each row twice.
-void parallel_memcpy(void* dst, const void* src, std::size_t bytes) {
-    constexpr std::size_t kMinSplit = std::size_t{8} << 20, kWorkers = 3;
-    if (bytes < kMinSplit) { std::memcpy(dst, src, bytes); return; }
-    const auto chunk = (bytes + kWorkers - 1) / kWorkers;
-    std::thread helpers[kWorkers - 1];
-    for (std::size_t w = 1; w < kWorkers; ++w) {
-        const auto begin = std::min(bytes, w * chunk), end = std::min(bytes, begin + chunk);
-        helpers[w - 1] = std::thread([=] {
-            std::memcpy(static_cast<std::uint8_t*>(dst) + begin, static_cast<const std::uint8_t*>(src) + begin, end - begin);
-        });
-    }
-    std::memcpy(dst, src, std::min(bytes, chunk));
-    for (auto& helper : helpers) helper.join();
-}
-
+// (A bake copies each row twice, through parallel_memcpy: host_parallel.hpp.)
 BakeBounce& bake_bounce_for(std::size_t row_bytes) {
     thread_local BakeBounce bounce;   // one per baking (runner) thread
     bounce.ensure(std::max<std::size_t>(row_bytes, 1));

@@ -183,6 +183,13 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor&, const Sdxl
 // shape) and is returned as element 0.
 std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor&, const SdxlTuning&,
                                                        const torch::Tensor& into = {});
+class HostTensorScratch;
+// The promote's work, into `storage` (reserved at plan_sdxl_fp8_host's
+// destination_bytes): every transformer linear quantised, every other tensor
+// copied as it is; finalizes storage. `scratch` (plan.scratch_bytes) serves
+// the torch-expression paths only and may be null when none is taken.
+void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning& tuning,
+                        HostTensorScratch* scratch, const std::string& label);
 SdxlFp8HostPlan plan_sdxl_fp8_tensor(const torch::Tensor&, const SdxlTuning&);
 SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tuning);
 std::shared_ptr<ModelBase> find_sdxl_fp8_host(const ContentKey& base, const SdxlTuning& tuning);

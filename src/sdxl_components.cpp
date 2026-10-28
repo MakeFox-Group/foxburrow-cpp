@@ -575,78 +575,91 @@ std::shared_ptr<ModelBase> prepare_sdxl_fp8_host(
             if (!backing) throw std::bad_alloc();
             scratch = std::make_unique<HostTensorScratch>(std::move(backing));
         }
-        using Clock = std::chrono::steady_clock;
-        const auto started = Clock::now();
-        // First, on this thread, every output gets its place in the promoted
-        // storage (same order and sizes as the plan). Then one pool of workers
-        // takes whole tensors -- quantise this linear, copy that convolution --
-        // until none are left. Per-tensor splitting started and joined threads
-        // 1,400 times a promote and barely beat four workers with eight.
-        struct Job {
-            const torch::Tensor* source;
-            std::uint8_t* matrix;    // quantise into here, scale into `scale`
-            float* scale;
-            void* copy;              // or copy the source here as it is
-        };
-        std::vector<Job> jobs;
-        std::size_t quantized = 0, copied_bytes = 0;
-        for (const auto& name : clean.keys()) {
-            const auto& source = *clean.get(name);
-            if (!sdxl_fp8_selected(name, source, tuning)) {
-                if (source.is_contiguous()) {
-                    auto destination = storage.allocate_host(source.sizes(), source.scalar_type());
-                    jobs.push_back({&source, nullptr, nullptr, destination.data_ptr()});
-                    storage.insert(name, std::move(destination));
-                } else {
-                    storage.insert_host(name, source);
-                }
-                copied_bytes += source.nbytes();
-                continue;
-            }
-            const auto stem = name.substr(0, name.size() - std::string("weight").size());
-            auto matrix = storage.allocate_host(source.sizes(), torch::kFloat8_e4m3fn);
-            ++quantized;
-            const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
-            if (!rowwise && fused_sdxl_quantise(source.scalar_type()) && source.is_contiguous()) {
-                auto scale = storage.allocate_host({1}, torch::kFloat32);
-                jobs.push_back({&source, reinterpret_cast<std::uint8_t*>(matrix.data_ptr<c10::Float8_e4m3fn>()),
-                                scale.data_ptr<float>(), nullptr});
-                storage.insert(stem + "weight_fp8", std::move(matrix));
-                storage.insert(stem + "weight_scale", std::move(scale));
-                continue;
-            }
-            // Per-channel scales and other dtypes: the torch expression, here.
-            if (!scratch) throw std::logic_error("SDXL FP8 transform has no funded scratch layout");
-            HostTensorAllocationScope expression(*scratch);
-            const auto values = quantize_sdxl_host_tensor(source, tuning, matrix);
-            storage.insert(stem + "weight_fp8", std::move(matrix));
-            storage.insert_host(stem + "weight_scale", values[1]);
-            if (values[2].defined()) storage.insert_host(stem + "weight_scale_res", values[2]);
-        }
-        const auto placed = Clock::now();
-        std::atomic<std::size_t> next{0};
-        host_parallel_for(kFp8HostWorkers, kFp8HostWorkers, 1, [&](std::size_t, std::size_t, std::size_t) {
-            for (auto i = next.fetch_add(1, std::memory_order_relaxed); i < jobs.size();
-                 i = next.fetch_add(1, std::memory_order_relaxed)) {
-                const auto& job = jobs[i];
-                if (job.copy) {
-                    if (job.source->nbytes()) std::memcpy(job.copy, job.source->const_data_ptr(), job.source->nbytes());
-                } else {
-                    *job.scale = quantize_e4m3_tensor(*job.source, job.matrix, 1);
-                }
-            }
-        });
-        const auto worked = Clock::now();
-        storage.finalize();
-        const auto ms = [](Clock::duration d) {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
-        };
-        spdlog::info("[fp8] '{}' host weights: {} linears quantised and {} MiB kept tensors copied "
-                     "in {} ms on {} threads; placed in {} ms; {} ms in all", label, quantized,
-                     copied_bytes >> 20, ms(worked - placed), kFp8HostWorkers, ms(placed - started),
-                     ms(Clock::now() - started));
+        fill_sdxl_fp8_host(storage, clean, tuning, scratch.get(), label);
         return std::make_shared<LoraMasterModel>(key, unet_fp8_tenant(label), std::make_shared<const Weights>(std::move(storage)));
     });
+}
+
+void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning& tuning,
+                        HostTensorScratch* scratch, const std::string& label) {
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    // First, on this thread, every output gets its place in the promoted
+    // storage (same order and sizes as the plan). Then one pool of workers
+    // takes whole tensors -- quantise this linear, copy that convolution --
+    // until none are left. Per-tensor splitting started and joined threads
+    // 1,400 times a promote and barely beat four workers with eight.
+    struct Job {
+        const torch::Tensor* source;
+        std::uint8_t* matrix;    // quantise into here, scale into `scale`,
+        float* scale;
+        void* copy;              // or, when `copying`, copy the source here
+        bool copying;
+    };
+    std::vector<Job> jobs;
+    std::size_t quantized = 0, copied_bytes = 0;
+    for (const auto& name : clean.keys()) {
+        const auto& source = *clean.get(name);
+        if (!sdxl_fp8_selected(name, source, tuning)) {
+            if (source.is_contiguous()) {
+                auto destination = storage.allocate_host(source.sizes(), source.scalar_type());
+                // (An empty tensor has nothing to copy, and no pointer to copy to.)
+                if (source.nbytes()) jobs.push_back({&source, nullptr, nullptr, destination.data_ptr(), true});
+                storage.insert(name, std::move(destination));
+            } else {
+                storage.insert_host(name, source);
+            }
+            copied_bytes += source.nbytes();
+            continue;
+        }
+        const auto stem = name.substr(0, name.size() - std::string("weight").size());
+        auto matrix = storage.allocate_host(source.sizes(), torch::kFloat8_e4m3fn);
+        ++quantized;
+        const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
+        if (!rowwise && fused_sdxl_quantise(source.scalar_type())) {
+            // (A strided source is refused, as quantize_sdxl_host_tensor
+            // refuses it: its plan has no room for a contiguous copy.)
+            TORCH_CHECK(source.is_contiguous(), "SDXL fp8 host quantise needs a contiguous source: ", name);
+            auto scale = storage.allocate_host({1}, torch::kFloat32);
+            jobs.push_back({&source, reinterpret_cast<std::uint8_t*>(matrix.data_ptr<c10::Float8_e4m3fn>()),
+                            scale.data_ptr<float>(), nullptr, false});
+            storage.insert(stem + "weight_fp8", std::move(matrix));
+            storage.insert(stem + "weight_scale", std::move(scale));
+            continue;
+        }
+        // Per-channel scales and other dtypes: the torch expression, here.
+        if (!scratch) throw std::logic_error("SDXL FP8 transform has no funded scratch layout");
+        HostTensorAllocationScope expression(*scratch);
+        const auto values = quantize_sdxl_host_tensor(source, tuning, matrix);
+        storage.insert(stem + "weight_fp8", std::move(matrix));
+        storage.insert_host(stem + "weight_scale", values[1]);
+        if (values[2].defined()) storage.insert_host(stem + "weight_scale_res", values[2]);
+    }
+    const auto placed = Clock::now();
+    std::atomic<std::size_t> next{0}, helpers{0};
+    const auto caller = std::this_thread::get_id();
+    host_parallel_for(kFp8HostWorkers, kFp8HostWorkers, 1, [&](std::size_t, std::size_t, std::size_t) {
+        // (A share whose thread could not be started runs on the caller.)
+        if (std::this_thread::get_id() != caller) helpers.fetch_add(1, std::memory_order_relaxed);
+        for (auto i = next.fetch_add(1, std::memory_order_relaxed); i < jobs.size();
+             i = next.fetch_add(1, std::memory_order_relaxed)) {
+            const auto& job = jobs[i];
+            if (job.copying) {
+                std::memcpy(job.copy, job.source->const_data_ptr(), job.source->nbytes());
+            } else {
+                *job.scale = quantize_e4m3_tensor(*job.source, job.matrix, 1);
+            }
+        }
+    });
+    const auto worked = Clock::now();
+    storage.finalize();
+    const auto ms = [](Clock::duration d) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+    };
+    spdlog::info("[fp8] '{}' host weights: {} linears quantised and {} MiB kept tensors copied "
+                 "in {} ms on {} threads; placed in {} ms; {} ms in all", label, quantized,
+                 copied_bytes >> 20, ms(worked - placed), helpers.load() + 1, ms(placed - started),
+                 ms(Clock::now() - started));
 }
 
 SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dtype,

@@ -12,6 +12,7 @@
 // funded scratch its own plan declares, as prepare_sdxl_fp8_host runs it: the
 // fused pass must fit what plan_sdxl_fp8_tensor reserved.
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/host_storage_claim.hpp"
 #include "foxburrow/host_tensor_allocation.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/runtime_tuning.hpp"
@@ -22,7 +23,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -101,6 +104,77 @@ void check_torch_path(const std::string& name, const torch::Tensor& source, bool
     if (!identical || !fits) ++failures;
 }
 
+// Funding for the end-to-end fill below: the pools' claims only account.
+struct CheckClaim final : foxburrow::HostStorageClaim {
+    void bind(const void*) override {}
+    const void* accounting_owner() const noexcept override { return this; }
+};
+
+// The promote end to end, as prepare_sdxl_fp8_host runs it: plan a small
+// UNet-shaped bag, reserve exactly the plan, fill it (the worker pool and, per
+// channel, the torch path), then compare every output with its reference.
+void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel) {
+    foxburrow::SdxlTuning tuning;
+    tuning.fp8_enabled = true;
+    tuning.fp8_per_channel = per_channel;
+    tuning.fp8_protect_ffn_down = false;
+    const std::string block = "down_blocks.2.attentions.0.transformer_blocks.3.";
+    foxburrow::Weights clean("check.clean", "", dtype, -1);
+    const auto add = [&](const std::string& key, std::vector<std::int64_t> shape, double spread) {
+        clean.insert(key, (torch::randn(shape) * spread).to(dtype));
+    };
+    add(block + "attn1.to_q.weight", {1280, 1280}, 0.03);
+    add(block + "attn2.to_k.weight", {1280, 2048}, 0.03);
+    add(block + "ff.net.0.proj.weight", {10240, 1280}, 0.02);
+    add(block + "ff.net.2.weight", {1280, 5120}, 0.02);
+    add(block + "attn1.to_out.0.bias", {1280}, 0.01);              // kept: not a 2-D weight
+    add(block + "norm1.weight", {1280}, 1.0);                       // kept
+    add("down_blocks.2.resnets.0.conv1.weight", {1280, 640, 3, 3}, 0.02);   // kept: not in a block
+    add("conv_in.weight", {320, 4, 3, 3}, 0.1);
+    clean.insert("empty.weight", torch::empty({0}, dtype));        // kept, zero bytes
+    clean.finalize();
+
+    const auto plan = foxburrow::plan_sdxl_fp8_host(clean, tuning);
+    foxburrow::Weights storage("check.fp8", "", dtype, -1);
+    storage.retain_preparation(std::make_shared<CheckClaim>());
+    bool ok = storage.reserve_storage(plan.destination_bytes);
+    std::unique_ptr<foxburrow::HostTensorScratch> scratch;
+    if (plan.scratch_bytes)
+        scratch = std::make_unique<foxburrow::HostTensorScratch>(
+            foxburrow::HostWeightSlab::make(plan.scratch_bytes, std::make_shared<CheckClaim>()));
+    try {
+        foxburrow::fill_sdxl_fp8_host(storage, clean, tuning, scratch.get(), name);
+    } catch (const std::exception& e) {
+        std::printf("%-34s FAIL  %s\n", name.c_str(), e.what());
+        ++failures;
+        return;
+    }
+    std::size_t outputs = 0;
+    for (const auto& key : clean.keys()) {
+        const auto& source = *clean.get(key);
+        if (!foxburrow::sdxl_fp8_selected(key, source, tuning)) {
+            const auto* kept = storage.get(key);
+            ok = ok && kept && same_bytes(*kept, source);
+            ++outputs;
+            continue;
+        }
+        const auto stem = key.substr(0, key.size() - std::string("weight").size());
+        const auto* matrix = storage.get(stem + "weight_fp8");
+        const auto* scale = storage.get(stem + "weight_scale");
+        const auto* residual = storage.get(stem + "weight_scale_res");
+        const auto expected = per_channel ? foxburrow::quantize_sdxl_host_tensor(source, tuning)
+                                          : [&] { const auto r = reference(source);
+                                                  return std::array<torch::Tensor, 3>{r[0], r[1], torch::Tensor{}}; }();
+        ok = ok && matrix && scale && same_bytes(*matrix, expected[0]) && same_bytes(*scale, expected[1])
+            && (residual != nullptr) == expected[2].defined() && (!residual || same_bytes(*residual, expected[2]));
+        outputs += expected[2].defined() ? 3 : 2;
+    }
+    ok = ok && storage.keys().size() == outputs;
+    std::printf("%-34s %s  destination=%zu scratch=%zu\n", name.c_str(), ok ? "ok  " : "FAIL",
+                plan.destination_bytes, plan.scratch_bytes);
+    if (!ok) ++failures;
+}
+
 }  // namespace
 
 int main() {
@@ -170,6 +244,9 @@ int main() {
         check_torch_path(std::string(c10::toString(dtype)) + " per-channel", outlier.to(dtype), true);
     }
     check_torch_path("Double per-tensor", (torch::randn({1280, 640}) * 0.05).to(torch::kDouble), false);
+    check_fill("fill: half, per-tensor", torch::kHalf, false);
+    check_fill("fill: bf16, per-tensor", torch::kBFloat16, false);
+    check_fill("fill: half, per-channel", torch::kHalf, true);
     std::printf("%s\n", failures ? "FAILED" : "all identical");
     return failures ? 1 : 0;
 }

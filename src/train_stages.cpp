@@ -2396,9 +2396,12 @@ SDXLUNet sdxl_unet_plan_model(const PreparedSdxlWeights& prepared, const Gpu& ca
     if (!fp8::has_fp8_tensorcores(card.device())) {
         for (const auto& entry : model->named_modules()) {
             auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
-            if (!linear || !linear->weight_fp8.defined() || !linear->weight_fp8.numel()) continue;
+            auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+            const bool fp8_linear = linear && linear->weight_fp8.defined() && linear->weight_fp8.numel();
+            if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
             MetaAllocationTraceScope expansion(512);
-            linear->expand_fp8_to_dense(prepared.inference_dtype);
+            if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
+            else convolution->expand_fp8_to_dense(prepared.inference_dtype);
             const auto retained = expansion.live_bytes();
             plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
             plan.transient_load_bytes = std::max(plan.transient_load_bytes,

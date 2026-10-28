@@ -2012,8 +2012,11 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
             && (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16);
         const auto conv_input = channels_last
             ? input.contiguous(at::MemoryFormat::ChannelsLast) : input;
+        // (An fp8 convolution reached by anything but forward_fp8 runs on its weight
+        // expanded for the call: already channels-last.)
+        const auto base_weight = fp8_ready() ? fp8_dense_weight(input.scalar_type()) : weight;
         const auto conv_weight = channels_last
-            ? weight.contiguous(at::MemoryFormat::ChannelsLast) : weight;
+            ? base_weight.contiguous(at::MemoryFormat::ChannelsLast) : base_weight;
         torch::Tensor out = at::conv2d(conv_input, conv_weight, bias,
                           /*stride=*/{stride_, stride_},
                           /*padding=*/{padding_, padding_},
@@ -2052,12 +2055,90 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         return out;
     }
 
+    // ---- FP8 ([sdxl] fp8_conv) ----
+    // The promoted master holds this convolution as e4m3 `weight_fp8` [Cout, k, k, Cin]
+    // with per-output-channel fp32 `weight_scale` [Cout] (sdxl_fp8_conv_selected), and no
+    // `weight`. Shaped as such before the load, as LinearImpl::prepare_fp8_shell, so the
+    // load is a straight fp8 copy.
+    void prepare_fp8_shell() {
+        if (fp8_) return;
+        if (!fp8_registered_) {
+            const auto k = kernel_size_;
+            weight_fp8 = register_buffer("weight_fp8", construction_empty(
+                {out_channels_, k, k, in_channels_ / groups_}, torch::TensorOptions().dtype(torch::kFloat8_e4m3fn)));
+            weight_scale = register_buffer("weight_scale", construction_empty(
+                {out_channels_}, torch::TensorOptions().dtype(torch::kFloat32)));
+            fp8_registered_ = true;
+        }
+        bind_inference_tensor(weight, construction_empty({0}, weight.options()));
+        fp8_ = true;
+    }
+    bool fp8_ready() const { return fp8_ && weight_fp8.defined() && weight_fp8.numel() > 0; }
+
+    // Whether forward_fp8 may take this input: an fp8 weight, fp16 activations and bias,
+    // no at-output LoRA, no training adapter or graph.
+    bool fp8_forward_eligible(const torch::Tensor& input) const {
+        return fp8_ready() && loras.empty() && groups_ == 1 && dilation_ == 1
+            && (input.is_cuda() || input.is_meta()) && input.dim() == 4 && input.scalar_type() == at::kHalf
+            && (!bias.defined() || bias.scalar_type() == at::kHalf)
+            && !(at::GradMode::is_enabled() && input.requires_grad()) && !train::AdapterScope::find(this);
+    }
+
+    // The fp8 weight as a dense one of `dtype`, [Cout, Cin, k, k] in channels-last strides.
+    torch::Tensor fp8_dense_weight(c10::ScalarType dtype) const {
+        return (weight_fp8.to(torch::kFloat32) * weight_scale.view({-1, 1, 1, 1}))
+            .permute({0, 3, 1, 2}).to(dtype);
+    }
+
+    // conv(x) (+ bias) (+ residual), x the e4m3 channels-last input with its one fp32 scale
+    // (group_norm_silu_nhwc_fp8's output), on the hand-written implicit GEMM; fp16
+    // channels-last out. The caller checks fp8_forward_eligible. Metadata allocates the same.
+    torch::Tensor forward_fp8(const torch::Tensor& x_fp8, const torch::Tensor& x_scale,
+                              const torch::Tensor& residual = {}) {
+        const auto oh = (x_fp8.size(2) + 2 * padding_ - kernel_size_) / stride_ + 1;
+        const auto ow = (x_fp8.size(3) + 2 * padding_ - kernel_size_) / stride_ + 1;
+        auto out = at::empty({x_fp8.size(0), out_channels_, oh, ow}, x_fp8.options().dtype(at::kHalf),
+                             at::MemoryFormat::ChannelsLast);
+        if (x_fp8.is_meta()) return out;
+        if (!sdxl_fp8::conv(x_fp8, x_scale, weight_fp8, weight_scale, bias, residual, stride_, padding_, out))
+            throw std::logic_error("fp8 convolution: the kernel refused operands fp8_forward_eligible admitted");
+        return out;
+    }
+
+    // Back to a dense `weight` of `dt` (a card without e4m3 tensor cores, a training
+    // step), dropping the fp8 copies, as LinearImpl::expand_fp8_to_dense.
+    void expand_fp8_to_dense(c10::ScalarType dt) {
+        if (!fp8_ready()) return;
+        torch::NoGradGuard no_grad;
+        const auto device = weight_fp8.device();
+        torch::Tensor dense;
+        {
+            fb::LifetimeScope final_storage(fb::Lifetime::Weights);
+            dense = at::empty({out_channels_, in_channels_ / groups_, kernel_size_, kernel_size_},
+                              weight_fp8.options().dtype(dt), at::MemoryFormat::ChannelsLast);
+        }
+        {
+            fb::LifetimeScope conversion(fb::Lifetime::Workspace);
+            dense.copy_(fp8_dense_weight(dt));
+        }
+        bind_inference_tensor(weight, dense);
+        // (set_data through bind_inference_tensor: the buffer map holds these tensors.)
+        bind_inference_tensor(weight_fp8, torch::empty({0}, torch::TensorOptions()
+                                                  .dtype(torch::kFloat8_e4m3fn).device(device)));
+        bind_inference_tensor(weight_scale, torch::empty({0}, torch::TensorOptions()
+                                                    .dtype(torch::kFloat32).device(device)));
+        fp8_ = false;
+    }
+    bool is_fp8() const { return fp8_; }
+
     torch::Tensor weight;
     torch::Tensor bias;
+    torch::Tensor weight_fp8, weight_scale;   // [sdxl] fp8_conv (prepare_fp8_shell)
     std::vector<LinearImpl::LoraRec> loras;   // at-output conv LoRA deltas
     int64_t in_channels_, out_channels_, kernel_size_;
     int64_t stride_, padding_, dilation_, groups_;
     bool with_bias_;
+    bool fp8_ = false, fp8_registered_ = false;
 };
 TORCH_MODULE(Conv2d);
 
@@ -2163,6 +2244,12 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
         if (uses_nhwc(input))
             return train::group_norm_nhwc_recorded(input, weight, bias, num_groups_, eps_, true);
         return at::silu(forward(input));
+    }
+
+    // forward_silu written as e4m3 with one fp32 scale (group_norm_silu_nhwc_fp8), for an
+    // fp8 convolution (Conv2dImpl::forward_fp8). Inference only, where uses_nhwc holds.
+    std::pair<torch::Tensor, torch::Tensor> forward_silu_fp8(const torch::Tensor& input) {
+        return fused::group_norm_silu_nhwc_fp8(input, weight, bias, num_groups_, eps_);
     }
 
     torch::Tensor forward(const torch::Tensor& input) {

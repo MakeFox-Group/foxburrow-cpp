@@ -178,6 +178,11 @@ struct SdxlFp8HostPlan {
     std::size_t destination_bytes = 0, scratch_bytes = 0;
 };
 bool sdxl_fp8_selected(const std::string& name, const torch::Tensor&, const SdxlTuning&);
+// [sdxl] fp8_conv's convolutions (the ResBlocks' in_layers.2 / out_layers.3), which the
+// promote stores as e4m3 [Cout, k, k, Cin] `weight_fp8` with fp32 [Cout] `weight_scale`.
+bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor&, const SdxlTuning&);
+// The promote's float -> e4m3 for convolution weights (exposed for fp8_host_quant_check).
+std::uint8_t sdxl_e4m3_bits(float x);
 // {fp8 matrix, fp32 scale, per-row residual or undefined}. `into`, when given,
 // receives the matrix in place (a contiguous e4m3 tensor of the source's
 // shape) and is returned as element 0.
@@ -188,8 +193,8 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor&, con
 bool sdxl_fp8_rowwise(at::IntArrayRef shape, const SdxlTuning& tuning);
 class HostTensorScratch;
 // The promote's work, into `storage` (reserved at plan_sdxl_fp8_host's
-// destination_bytes): every transformer linear quantised, every other tensor
-// copied as it is; finalizes storage. `scratch` (plan.scratch_bytes) serves
+// destination_bytes): every transformer linear (and fp8_conv convolution)
+// quantised, every other tensor copied as it is; finalizes storage. `scratch` (plan.scratch_bytes) serves
 // the torch-expression paths only and may be null when none is taken.
 void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning& tuning,
                         HostTensorScratch* scratch, const std::string& label);

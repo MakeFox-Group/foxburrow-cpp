@@ -5,7 +5,9 @@
 // differ, so it is timed, not compared).
 //
 // nvcc -O3 -std=c++20 -arch=sm_89 fp8_conv_bench.cu -o fp8_conv_bench -lcudnn
-// fp8_conv_bench <cuda index> <shapes file>
+// fp8_conv_bench <cuda index> <shapes file> [plain|residual] [cudnn 1|0]
+//   residual: the Residual epilogue (+ R, the output's shape), as a ResBlock's second
+//   convolution takes its skip; cudnn 0: no cuDNN timing (a census for the table only).
 #include "../../src/sdxl_fp8_gemm_kernels.cuh"
 
 #include <cuda_fp8.h>
@@ -18,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CHECK(x)                                                                            \
@@ -57,18 +60,24 @@ static float time_ms(const std::function<void()>& run) {
     return v[3];
 }
 
-using Launch = std::function<cudaError_t(const uint8_t*, const uint8_t*, __half*, const __half*, const float*,
-                                         const float*, int, const sdxlk::ConvGeom&)>;
+using Launch = std::function<cudaError_t(const uint8_t*, const uint8_t*, __half*, const __half*, const __half*,
+                                         const float*, const float*, int, const sdxlk::ConvGeom&)>;
 struct Variant {
     const char* name;
-    Launch run;
+    Launch plain, residual;
 };
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 Variant variant(const char* name) {
-    return {name, [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const float* sa,
-                     const float* sb, int cout, const sdxlk::ConvGeom& g) {
+    return {name,
+            [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half*, const float* sa,
+               const float* sb, int cout, const sdxlk::ConvGeom& g) {
                 return sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(A, B, D, bias, nullptr,
                                                                                                 sa, sb, cout, g, 0);
+            },
+            [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R, const float* sa,
+               const float* sb, int cout, const sdxlk::ConvGeom& g) {
+                return sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>(A, B, D, bias, R,
+                                                                                                   sa, sb, cout, g, 0);
             }};
 }
 
@@ -112,6 +121,8 @@ static float cudnn_best(cudnnHandle_t h, int n, int hh, int ww, int c, int k, in
 int main(int argc, char** argv) {
     const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     const char* shapes_file = argc > 2 ? argv[2] : "conv_shapes.txt";
+    const bool residual = argc > 3 && std::string(argv[3]) == "residual";
+    const bool with_cudnn = argc > 4 ? std::atoi(argv[4]) != 0 : true;
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -146,8 +157,10 @@ int main(int argc, char** argv) {
     for (auto& v : hsb) v = 0.01f * (1.f + 0.5f * std::fabs(nd(rng)));
     std::vector<__half> hbias(4096);
     for (auto& v : hbias) v = __float2half(nd(rng) * 0.1f);
+    std::vector<__half> hr(residual ? max_y : 0);
+    for (auto& v : hr) v = __float2half(nd(rng));
     uint8_t *X, *W;
-    __half *X16, *W16, *Y, *Y16, *bias;
+    __half *X16, *W16, *Y, *Y16, *bias, *R = nullptr;
     float *sa, *sb;
     void* ws;
     const size_t ws_bytes = size_t(256) << 20;
@@ -161,6 +174,10 @@ int main(int argc, char** argv) {
     CHECK(cudaMalloc(&sa, 4));
     CHECK(cudaMalloc(&sb, hsb.size() * 4));
     CHECK(cudaMalloc(&ws, ws_bytes));
+    if (residual) {
+        CHECK(cudaMalloc(&R, max_y * 2));
+        CHECK(cudaMemcpy(R, hr.data(), max_y * 2, cudaMemcpyHostToDevice));
+    }
     CHECK(cudaMemcpy(X, hx.data(), max_x, cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(W, hw.data(), max_w, cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(X16, hx16.data(), max_x * 2, cudaMemcpyHostToDevice));
@@ -186,7 +203,8 @@ int main(int argc, char** argv) {
         g.oh = (s.h + 2 * pad - s.ks) / s.stride + 1;
         g.ow = (s.w + 2 * pad - s.ks) / s.stride + 1;
         const size_t ny = size_t(s.n) * g.oh * g.ow * s.k;
-        const float t_dnn = cudnn_best(dnn, s.n, s.h, s.w, s.c, s.k, s.ks, s.stride, pad, X16, W16, Y16, ws, ws_bytes);
+        const float t_dnn = with_cudnn
+            ? cudnn_best(dnn, s.n, s.h, s.w, s.c, s.k, s.ks, s.stride, pad, X16, W16, Y16, ws, ws_bytes) : 0.f;
         // Exact reference on sampled outputs.
         std::uniform_int_distribution<size_t> pick(0, ny - 1);
         std::vector<size_t> at(1024);
@@ -208,13 +226,15 @@ int main(int argc, char** argv) {
                     for (int c = 0; c < s.c; ++c) v += double(xp[c]) * wp[c];
                 }
             want[t] = v * hsb[co] + __half2float(hbias[co]);
+            if (residual) want[t] += __half2float(hr[idx]);
             scale = std::max(scale, std::fabs(want[t]));
         }
         float best = 1e30f;
         const char* best_name = "-";
         for (const auto& v : variants) {
+            const auto& run = residual ? v.residual : v.plain;
             CHECK(cudaMemset(Y, 0, ny * 2));
-            if (v.run(X, W, Y, bias, sa, sb, s.k, g) != cudaSuccess) {
+            if (run(X, W, Y, bias, R, sa, sb, s.k, g) != cudaSuccess) {
                 cudaGetLastError();
                 continue;
             }
@@ -225,16 +245,16 @@ int main(int argc, char** argv) {
                 err = std::max(err, std::fabs(double(__half2float(got[at[t]])) - want[t]));
             const double rel = err / std::max(scale, 1e-9);
             float ms = -1.f;
-            if (rel < 2e-3) ms = time_ms([&] { v.run(X, W, Y, bias, sa, sb, s.k, g); });
+            if (rel < 2e-3) ms = time_ms([&] { run(X, W, Y, bias, R, sa, sb, s.k, g); });
             std::printf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\n", s.n, s.h, s.w, s.c, s.k, s.ks,
-                        s.stride, v.name, ms, t_dnn, ms > 0 ? t_dnn / ms : 0.f, rel);
+                        s.stride, v.name, ms, t_dnn, ms > 0 && t_dnn > 0 ? t_dnn / ms : 0.f, rel);
             if (ms > 0 && ms < best) best = ms, best_name = v.name;
         }
         std::printf("BEST\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.n, s.h, s.w, s.c, s.k, s.ks,
                     s.stride, best_name, best, t_dnn, t_dnn / best);
         std::fflush(stdout);
         sum_dnn += t_dnn;
-        sum_best += std::min(best, t_dnn);
+        sum_best += with_cudnn ? std::min(best, t_dnn) : best;
     }
     std::printf("# sum: cudnn fp16 %.3f ms, best-of(fp8 ours, cudnn) %.3f ms\n", sum_dnn, sum_best);
     return 0;

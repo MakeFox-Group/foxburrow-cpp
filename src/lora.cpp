@@ -1701,6 +1701,12 @@ int bake_module_inplace(
                 "weight has been released, so this merge would be silently dropped. Bake "
                 "BEFORE quantising (see UnetModel::materialise), or dequantise first.");
         }
+        // (The same for an fp8 convolution, [sdxl] fp8_conv: its weight is weight_fp8.)
+        if (cv && cv->is_fp8()) {
+            throw std::runtime_error(
+                "bake_module_inplace: convolution '" + name + "' is already fp8-quantised; bake "
+                "before quantising, or dequantise first.");
+        }
         if (lin || cv) {
             merge(lin ? lin->weight : cv->weight, name + ".weight", /*is_wt=*/true, /*is_nw=*/false);
             // Linear/Conv BIAS. diff-style LoRAs carry a bias delta as

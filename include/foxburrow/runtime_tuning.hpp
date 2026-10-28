@@ -120,6 +120,12 @@ struct SdxlTuning {
     // online softmax; sage_attention.hpp) where the card has e4m3 tensor cores. Cross-
     // attention (77 text tokens) stays on fp16 flash. Near-exact, not exact: off by default.
     bool sage_enabled = false;
+    // [sdxl] fp8_conv: the promoted master also stores the ResBlocks' 3x3 convolutions
+    // (in_layers.2, out_layers.3) as e4m3 [Cout, 3, 3, Cin] with per-output-channel scales,
+    // and the blocks run them on the hand-written implicit GEMM, fed by GroupNorm+SiLU's
+    // e4m3 output (sdxl_fp8::conv, group_norm_silu_nhwc_fp8). A different master (its own
+    // cache key). Near-exact, not exact: off by default.
+    bool fp8_conv = false;
 };
 
 struct RuntimeTuning {

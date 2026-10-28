@@ -303,7 +303,8 @@ ContentKey unet_fp8_key(const ContentKey& base, const SdxlTuning& tuning) {
     k.hash = payload_hash_of(base.hash.digest.hex() + ":fp8:pc="
         + (tuning.fp8_per_channel ? "1" : "0") + ":protect="
         + (tuning.fp8_protect_ffn_down ? "1" : "0")
-        + (tuning.fp8_geglu_interleave ? ":geglu=1" : ""));
+        + (tuning.fp8_geglu_interleave ? ":geglu=1" : "")
+        + (tuning.fp8_conv ? ":conv=1" : ""));
     return k;
 }
 
@@ -349,6 +350,82 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, cons
         && name.find(".transformer_blocks.") != std::string::npos
         && !(tuning.fp8_protect_ffn_down && name.ends_with(".ff.net.2.weight"));
 }
+
+bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
+    // The ResBlocks' two 3x3 convolutions, whose inputs are GroupNorm+SiLU's: it writes
+    // them as e4m3. (sdxl_fp8::conv takes C % 64 == 0 and Cout % 8 == 0; SDXL's all are.)
+    return tuning.fp8_conv && value.dim() == 4
+        && (name.ends_with(".in_layers.2.weight") || name.ends_with(".out_layers.3.weight"))
+        && value.size(2) == value.size(3) && value.size(1) % 64 == 0 && value.size(0) % 8 == 0
+        && value.numel() > 0;
+}
+namespace {
+// float -> e4m3fn, round to nearest even, for |x| <= 448 or NaN (callers clamp first):
+// the value c10::Float8_e4m3fn gives (fp8_host_quant_check compares every float), a few
+// times faster -- a convolution's per-channel scales rule out quantize_e4m3's table.
+std::uint8_t e4m3_bits(float x) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    const auto sign = static_cast<std::uint8_t>((bits >> 24) & 0x80);
+    bits &= 0x7fffffffu;
+    if (bits > 0x7f800000u) return sign | 0x7f;   // NaN
+    if (bits < 0x3c800000u) {                     // below 2^-6: subnormal, steps of 2^-9
+        float magnitude;
+        std::memcpy(&magnitude, &bits, sizeof magnitude);
+        return sign | static_cast<std::uint8_t>(std::nearbyint(magnitude * 512.0f));
+    }
+    bits += 0x7ffffu + ((bits >> 20) & 1u);       // the mantissa to 3 bits, ties to even
+    return sign | static_cast<std::uint8_t>((bits >> 20) - (120u << 3));
+}
+
+// A convolution weight [Cout, Cin, k, k] as sdxl_fp8::conv reads it: e4m3 [Cout, k, k, Cin]
+// (K-contiguous, tap-major), each output channel divided by its own scale, its absmax / 448
+// (as sdxl_fp8_rowwise's rows, and as quantize_e4m3: a NaN in the channel makes it 1).
+template <class T>
+void quantize_conv_e4m3(const T* values, std::size_t cout, std::size_t cin, std::size_t taps, std::uint8_t* out,
+                        float* scales) {
+    const std::size_t per = cin * taps;
+    const auto limit = static_cast<float>(fp8::kE4M3Max);
+    for (std::size_t o = 0; o < cout; ++o) {
+        const T* row = values + o * per;
+        float maximum = 0;
+        bool seen_nan = false;
+        for (std::size_t i = 0; i < per; ++i) {
+            const float magnitude = std::fabs(static_cast<float>(row[i]));
+            seen_nan |= magnitude != magnitude;
+            maximum = magnitude > maximum ? magnitude : maximum;
+        }
+        double scale = seen_nan ? 1 : (maximum > 0 ? maximum / fp8::kE4M3Max : 1);
+        if (!(scale > 0)) scale = 1;
+        const auto divisor = static_cast<float>(scale);
+        scales[o] = divisor;
+        std::uint8_t* destination = out + o * per;
+        for (std::size_t c = 0; c < cin; ++c)
+            for (std::size_t t = 0; t < taps; ++t) {
+                const float v = static_cast<float>(row[c * taps + t]) / divisor;
+                destination[t * cin + c] = e4m3_bits(v != v ? v : std::min(std::max(v, -limit), limit));
+            }
+    }
+}
+
+void quantize_conv_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, float* scales) {
+    TORCH_CHECK(source.dim() == 4 && source.is_contiguous(), "SDXL fp8 conv quantise needs a contiguous 4-D weight");
+    const auto cout = static_cast<std::size_t>(source.size(0)), cin = static_cast<std::size_t>(source.size(1));
+    const auto taps = static_cast<std::size_t>(source.size(2) * source.size(3));
+    switch (source.scalar_type()) {
+        case torch::kHalf:
+            return quantize_conv_e4m3(source.const_data_ptr<c10::Half>(), cout, cin, taps, out, scales);
+        case torch::kBFloat16:
+            return quantize_conv_e4m3(source.const_data_ptr<c10::BFloat16>(), cout, cin, taps, out, scales);
+        case torch::kFloat:
+            return quantize_conv_e4m3(source.const_data_ptr<float>(), cout, cin, taps, out, scales);
+        default: throw std::logic_error("SDXL fp8 conv quantise: no pass for this dtype");
+    }
+}
+}  // namespace
+
+std::uint8_t sdxl_e4m3_bits(float x) { return e4m3_bits(x); }
+
 namespace {
 // The per-tensor quantise in two passes over the source, split across a few
 // threads: |x| max, then x / scale, clamp, e4m3 cast per element. The torch
@@ -580,6 +657,12 @@ SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tunin
             const auto tensor_plan = plan_sdxl_fp8_tensor(source, tuning);
             plan.scratch_bytes = std::max(plan.scratch_bytes, tensor_plan.scratch_bytes);
             plan.destination_bytes = checked_resource_add(plan.destination_bytes, tensor_plan.destination_bytes);
+        } else if (sdxl_fp8_conv_selected(name, source, tuning)) {
+            // (The e4m3 matrix and the per-channel scales; no scratch.)
+            plan.destination_bytes = checked_resource_add(plan.destination_bytes,
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.numel())));
+            plan.destination_bytes = checked_resource_add(plan.destination_bytes,
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.size(0)) * sizeof(float)));
         } else plan.destination_bytes = checked_resource_add(plan.destination_bytes,
             HostWeightSlab::aligned_bytes(source.nbytes()));
     }
@@ -632,9 +715,10 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
         void* copy;              // or, when `copying`, copy the source here
         bool copying;
         std::size_t geglu_row_len;   // > 0: a GEGLU projection, rows written interleaved
+        bool convolution = false;    // a convolution: `scale` is [Cout] (quantize_conv_e4m3)
     };
     std::vector<Job> jobs;
-    std::size_t quantized = 0, copied_bytes = 0;
+    std::size_t quantized = 0, quantized_convolutions = 0, copied_bytes = 0;
     for (const auto& name : clean.keys()) {
         const auto& source = *clean.get(name);
         // The GEGLU projection's rows (and its bias) interleaved for the hand-written
@@ -644,6 +728,23 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
             : source.dim() == 1 ? 1 : static_cast<std::size_t>(source.numel() / source.size(0));
         if (interleave && (source.size(0) % (2 * sdxl_fp8::kGegluGroup) || !source.is_contiguous()))
             throw std::logic_error("GEGLU projection cannot be interleaved: " + name);
+        if (sdxl_fp8_conv_selected(name, source, tuning)) {
+            // (Checked here, on this thread: the pool's workers must not throw.)
+            TORCH_CHECK(source.is_contiguous() && fused_sdxl_quantise(source.scalar_type()),
+                        "SDXL fp8 conv quantise needs a contiguous half/bf16/float weight: ", name);
+            const auto stem = name.substr(0, name.size() - std::string("weight").size());
+            auto matrix = storage.allocate_host({source.size(0), source.size(2), source.size(3), source.size(1)},
+                                                torch::kFloat8_e4m3fn);
+            auto scales = storage.allocate_host({source.size(0)}, torch::kFloat32);
+            Job job{&source, reinterpret_cast<std::uint8_t*>(matrix.data_ptr<c10::Float8_e4m3fn>()),
+                    scales.data_ptr<float>(), nullptr, false, 0};
+            job.convolution = true;
+            jobs.push_back(job);
+            storage.insert(stem + "weight_fp8", std::move(matrix));
+            storage.insert(stem + "weight_scale", std::move(scales));
+            ++quantized_convolutions;
+            continue;
+        }
         if (!sdxl_fp8_selected(name, source, tuning)) {
             if (source.is_contiguous()) {
                 auto destination = storage.allocate_host(source.sizes(), source.scalar_type());
@@ -700,6 +801,8 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
                                 from + geglu_source_row(r, rows / 2) * row_bytes, row_bytes);
             } else if (job.copying) {
                 std::memcpy(job.copy, job.source->const_data_ptr(), job.source->nbytes());
+            } else if (job.convolution) {
+                quantize_conv_e4m3_tensor(*job.source, job.matrix, job.scale);
             } else {
                 *job.scale = quantize_e4m3_tensor(*job.source, job.matrix, 1, job.geglu_row_len);
             }
@@ -710,9 +813,9 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
     const auto ms = [](Clock::duration d) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
     };
-    spdlog::info("[fp8] '{}' host weights: {} linears quantised and {} MiB kept tensors copied "
-                 "in {} ms on {} threads; placed in {} ms; {} ms in all", label, quantized,
-                 copied_bytes >> 20, ms(worked - placed), helpers.load() + 1, ms(placed - started),
+    spdlog::info("[fp8] '{}' host weights: {} linears and {} convolutions quantised and {} MiB kept "
+                 "tensors copied in {} ms on {} threads; placed in {} ms; {} ms in all", label, quantized,
+                 quantized_convolutions, copied_bytes >> 20, ms(worked - placed), helpers.load() + 1, ms(placed - started),
                  ms(Clock::now() - started));
 }
 
@@ -730,6 +833,11 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
                 if (entry.key().ends_with(".ff.net.0.proj"))
                     if (auto* layer = entry.value()->as<foxburrow::nn::LinearImpl>())
                         layer->set_geglu_rows_interleaved(true);
+        // The convolutions the promote stored as e4m3 ([sdxl] fp8_conv): exactly those
+        // whose `weight_fp8` the representation holds.
+        for (auto& entry : model->named_modules())
+            if (auto* conv = entry.value()->as<foxburrow::nn::Conv2dImpl>())
+                if (representation.get(entry.key() + ".weight_fp8")) conv->prepare_fp8_shell();
     }
     const auto shape = [&](auto entries) {
         for (auto& entry : entries) {
@@ -769,6 +877,8 @@ std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model) {
         const auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
         if (!convolution) continue;
         const auto& weight = convolution->weight;
+        // (An fp8 convolution's `weight` is empty: it has nothing to repack.)
+        if (!weight.numel()) continue;
         if ((weight.scalar_type() == at::kHalf || weight.scalar_type() == at::kBFloat16)
             && !weight.is_contiguous(at::MemoryFormat::ChannelsLast))
             pending = checked_resource_add(pending, aligned_device_tensor_bytes(weight.nbytes()));
@@ -858,6 +968,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
             if (!convolution) continue;
             auto& weight = convolution->weight;
+            if (!weight.numel()) continue;   // (an fp8 convolution's: empty)
             if ((weight.scalar_type() != at::kHalf && weight.scalar_type() != at::kBFloat16)
                 || weight.is_contiguous(at::MemoryFormat::ChannelsLast)) continue;
             auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
@@ -874,6 +985,12 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 layer.set_fp8_dynamic_act(st_.fp8_dynamic_act);
                 if (expand_after_load) { fb::LifetimeScope lifetime(fb::Lifetime::Weights); layer.expand_fp8_to_dense(dtype_); }
             });
+        if (expand_after_load)
+            for (const auto& entry : (*model)->named_modules())
+                if (auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get())) {
+                    fb::LifetimeScope lifetime(fb::Lifetime::Weights);
+                    convolution->expand_fp8_to_dense(dtype_);
+                }
     }
 
     // Only this module owns these resident bytes. Device-wide allocation

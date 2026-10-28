@@ -702,6 +702,9 @@ struct SdxlConfig {
     bool fp8_handwritten      = false;
     std::filesystem::path fp8_kernel_table;
     bool sage                 = false;  // self-attention on SageAttention2++ (SdxlTuning::sage_enabled)
+    // fp8_conv: the ResBlocks' 3x3 convolutions in FP8 as well (SdxlTuning::fp8_conv).
+    // Needs fp8 and fp8_kernels = handwritten (there is no cuBLAS form); off by default.
+    bool fp8_conv             = false;
 };
 
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).

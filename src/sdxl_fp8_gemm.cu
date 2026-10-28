@@ -72,6 +72,36 @@ const Variant* find_variant(const std::string& name) {
     return nullptr;
 }
 
+// The convolution variants (implicit GEMM, BK = 64: a K tile is 64 channels of one tap).
+using ConvLaunch = cudaError_t (*)(const uint8_t*, const uint8_t*, __half*, const __half*, const __half*,
+                                   const float*, const float*, int, const sdxlk::ConvGeom&, cudaStream_t);
+struct ConvVariant {
+    const char* name;
+    ConvLaunch plain, residual;
+};
+template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
+constexpr ConvVariant make_conv_variant(const char* name) {
+    return {name, &sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
+            &sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>};
+}
+// The variants the 4070 SUPER conv census picked (tools/sdxl_kernels/fp8_conv_bench over
+// every ResBlock convolution at the prod census's image sizes).
+#define FB_CV(BM, BN, BK, WM, WN, ST, PR, GR, MB)                                                               \
+    make_conv_variant<BM, BN, BK, WM, WN, ST, PR, GR, MB>("t" #BM "x" #BN "_k" #BK "_w" #WM "x" #WN "_s" #ST \
+                                                          "_p" #PR "_g" #GR "_b" #MB)
+const ConvVariant kConvVariants[] = {
+    FB_CV(128, 128, 64, 64, 64, 3, 2, 8, 2),
+};
+#undef FB_CV
+// A convolution the table lacks entirely runs this one.
+constexpr const char* kDefaultConv = "t128x128_k64_w64x64_s3_p2_g8_b2";
+
+const ConvVariant* find_conv_variant(const std::string& name) {
+    for (const auto& v : kConvVariants)
+        if (name == v.name) return &v;
+    return nullptr;
+}
+
 struct Key {
     std::string card;
     int epilogue, n, k, bias;
@@ -80,9 +110,19 @@ struct Key {
     }
 };
 
+struct ConvKey {
+    std::string card;
+    int epilogue, cout, cin, ks, stride, bias;
+    bool operator<(const ConvKey& o) const {
+        return std::tie(card, epilogue, cout, cin, ks, stride, bias) <
+               std::tie(o.card, o.epilogue, o.cout, o.cin, o.ks, o.stride, o.bias);
+    }
+};
+
 std::atomic<bool> g_enabled{false};
 std::shared_mutex g_mutex;
 std::map<Key, std::map<int, const Variant*>> g_table;   // (card, epi, N, K, bias) -> M -> variant
+std::map<ConvKey, std::map<int, const ConvVariant*>> g_conv_table;   // (card, epi, geometry) -> M -> variant
 
 const std::string& card_identity(int device) {
     thread_local std::unordered_map<int, std::string> cache;
@@ -93,15 +133,11 @@ const std::string& card_identity(int device) {
     return cache.emplace(device, std::move(identity)).first->second;
 }
 
-// The table's choice for this shape: exact M, else the nearest M within a factor of two
-// (log distance) for the same card, epilogue, N, K and bias; else none.
-const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, int k, bool bias) {
-    std::shared_lock lock(g_mutex);
-    const auto it = g_table.find(Key{card, static_cast<int>(epilogue), n, k, bias ? 1 : 0});
-    if (it == g_table.end() || it->second.empty()) return nullptr;
-    const auto& by_m = it->second;
+// Exact M, else the nearest M within a factor of two (log distance); else none.
+template <class V>
+const V* nearest_m(const std::map<int, const V*>& by_m, int m) {
     if (const auto exact = by_m.find(m); exact != by_m.end()) return exact->second;
-    const Variant* best = nullptr;
+    const V* best = nullptr;
     double distance = std::log(2.0) + 1e-9;
     for (const auto& [mm, v] : by_m) {
         const double d = std::fabs(std::log(static_cast<double>(mm) / m));
@@ -110,11 +146,27 @@ const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, 
     return best;
 }
 
+// The table's choice for this shape: nearest_m among the same card, epilogue, N, K and bias.
+const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, int k, bool bias) {
+    std::shared_lock lock(g_mutex);
+    const auto it = g_table.find(Key{card, static_cast<int>(epilogue), n, k, bias ? 1 : 0});
+    if (it == g_table.end()) return nullptr;
+    return nearest_m(it->second, m);
+}
+
+const ConvVariant* lookup_conv(const ConvKey& key, int m) {
+    std::shared_lock lock(g_mutex);
+    const auto it = g_conv_table.find(key);
+    if (it == g_conv_table.end()) return nullptr;
+    return nearest_m(it->second, m);
+}
+
 }  // namespace
 
 void configure(bool handwritten, const std::filesystem::path& table) {
     std::map<Key, std::map<int, const Variant*>> loaded;
-    std::size_t lines = 0, unknown = 0, malformed = 0;
+    std::map<ConvKey, std::map<int, const ConvVariant*>> loaded_conv;
+    std::size_t lines = 0, conv_lines = 0, unknown = 0, malformed = 0;
     if (handwritten && !table.empty()) {
         std::ifstream in(table);
         if (!in) spdlog::warn("[fp8-kernels] table {} could not be read; every shape keeps cuBLASLt", table.string());
@@ -125,6 +177,30 @@ void configure(bool handwritten, const std::filesystem::path& table) {
             std::vector<std::string> f;
             std::stringstream ss(line);
             for (std::string cell; std::getline(ss, cell, '\t');) f.push_back(cell);
+            // fp8conv <card> <epilogue> <M> <Cout> <Cin> <ks> <stride> <bias> <variant>
+            if (f.size() == 10 && f[0] == "fp8conv") {
+                const auto* v = find_conv_variant(f[9]);
+                if (!v) {
+                    ++unknown;
+                    continue;
+                }
+                int field[7] = {};
+                try {
+                    for (int i = 0; i < 7; ++i) field[i] = std::stoi(f[2 + i]);
+                } catch (const std::exception&) {
+                    ++malformed;
+                    continue;
+                }
+                const auto [epilogue, m, cout, cin, ks, stride, bias] = field;
+                if (epilogue < 0 || epilogue > 1 || m <= 0 || cout <= 0 || cin <= 0 || ks <= 0 || stride <= 0 ||
+                    (bias != 0 && bias != 1)) {
+                    ++malformed;
+                    continue;
+                }
+                loaded_conv[ConvKey{f[1], epilogue, cout, cin, ks, stride, bias}][m] = v;
+                ++conv_lines;
+                continue;
+            }
             // fp8gemm <card> <epilogue> <M> <N> <K> <bias> <variant>
             if (f.size() != 8 || f[0] != "fp8gemm") continue;
             const auto* v = find_variant(f[7]);
@@ -157,9 +233,11 @@ void configure(bool handwritten, const std::filesystem::path& table) {
     {
         std::unique_lock lock(g_mutex);
         g_table = std::move(loaded);
+        g_conv_table = std::move(loaded_conv);
     }
     g_enabled.store(handwritten, std::memory_order_relaxed);
-    spdlog::info("[fp8-kernels] {} ({} table choices)", handwritten ? "hand-written" : "cuBLASLt", lines);
+    spdlog::info("[fp8-kernels] {} ({} GEMM and {} convolution table choices)",
+                 handwritten ? "hand-written" : "cuBLASLt", lines, conv_lines);
 }
 
 bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
@@ -218,6 +296,78 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
         static_cast<int>(K), stream, nullptr, nullptr);
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("fp8 GEMM ") + variant->name + ": " + cudaGetErrorString(status));
+    return true;
+}
+
+bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w_fp8, const at::Tensor& w_scale,
+          const at::Tensor& bias, const at::Tensor& residual, int64_t stride, int64_t pad, at::Tensor& out) {
+    constexpr auto kChannelsLast = at::MemoryFormat::ChannelsLast;
+    if (!x_fp8.is_cuda() || x_fp8.scalar_type() != at::kFloat8_e4m3fn || x_fp8.dim() != 4 ||
+        !x_fp8.is_contiguous(kChannelsLast))
+        return false;
+    if (w_fp8.scalar_type() != at::kFloat8_e4m3fn || w_fp8.dim() != 4 || !w_fp8.is_contiguous()) return false;
+    const int64_t n = x_fp8.size(0), c = x_fp8.size(1), h = x_fp8.size(2), w = x_fp8.size(3);
+    const int64_t cout = w_fp8.size(0), ks = w_fp8.size(1);
+    if (w_fp8.size(2) != ks || w_fp8.size(3) != c || ks <= 0 || stride <= 0 || pad < 0) return false;
+    const int64_t oh = (h + 2 * pad - ks) / stride + 1, ow = (w + 2 * pad - ks) / stride + 1;
+    if (n <= 0 || c % 64 || cout % 8 || oh <= 0 || ow <= 0) return false;
+    if (x_scale.scalar_type() != at::kFloat || x_scale.numel() != 1 || w_scale.scalar_type() != at::kFloat ||
+        w_scale.numel() != cout || !w_scale.is_contiguous())
+        return false;
+    const std::vector<int64_t> out_sizes{n, cout, oh, ow};
+    if (out.scalar_type() != at::kHalf || out.sizes() != at::IntArrayRef(out_sizes) ||
+        !out.is_contiguous(kChannelsLast))
+        return false;
+    const bool has_residual = residual.defined();
+    if (has_residual && (residual.scalar_type() != at::kHalf || residual.sizes() != at::IntArrayRef(out_sizes) ||
+                         !residual.is_contiguous(kChannelsLast)))
+        return false;
+    const bool has_bias = bias.defined() && bias.numel() > 0;
+    if (has_bias && (bias.scalar_type() != at::kHalf || bias.numel() != cout || !bias.is_contiguous())) return false;
+    const auto device = x_fp8.device();
+    const auto on_device = [&](const at::Tensor& t) { return !t.defined() || t.device() == device; };
+    if (!on_device(x_scale) || !on_device(w_fp8) || !on_device(w_scale) || !on_device(bias) ||
+        !on_device(residual) || !on_device(out))
+        return false;
+    const auto aligned = [](const at::Tensor& t, std::uintptr_t to) {
+        return !t.defined() || t.numel() == 0 || reinterpret_cast<std::uintptr_t>(t.const_data_ptr()) % to == 0;
+    };
+    if (!aligned(x_fp8, 16) || !aligned(w_fp8, 16) || !aligned(out, 16) || !aligned(residual, 16) ||
+        !aligned(bias, 4) || !aligned(w_scale, 4))
+        return false;
+    // (The kernel's row, column and K indices are int; its memory offsets are size_t.)
+    const int64_t m = n * oh * ow;
+    if (m > INT32_MAX || ks * ks * c > INT32_MAX || h > INT32_MAX || w > INT32_MAX || cout > INT32_MAX)
+        return false;
+    const auto* props = at::cuda::getDeviceProperties(x_fp8.get_device());
+    if (props->major * 10 + props->minor < 89) return false;
+
+    const c10::cuda::CUDAGuard guard(device);
+    const ConvKey key{card_identity(x_fp8.get_device()), has_residual ? 1 : 0, static_cast<int>(cout),
+                      static_cast<int>(c), static_cast<int>(ks), static_cast<int>(stride), has_bias ? 1 : 0};
+    const auto* variant = lookup_conv(key, static_cast<int>(m));
+    if (!variant) variant = find_conv_variant(kDefaultConv);
+    if (!variant) return false;
+    sdxlk::ConvGeom geom;
+    geom.batch = static_cast<int>(n);
+    geom.h = static_cast<int>(h);
+    geom.w = static_cast<int>(w);
+    geom.c = static_cast<int>(c);
+    geom.oh = static_cast<int>(oh);
+    geom.ow = static_cast<int>(ow);
+    geom.ks = static_cast<int>(ks);
+    geom.stride = static_cast<int>(stride);
+    geom.pad = static_cast<int>(pad);
+    const auto launch = has_residual ? variant->residual : variant->plain;
+    const auto stream = at::cuda::getCurrentCUDAStream(x_fp8.get_device()).stream();
+    const auto status = launch(
+        reinterpret_cast<const uint8_t*>(x_fp8.const_data_ptr()), reinterpret_cast<const uint8_t*>(w_fp8.const_data_ptr()),
+        reinterpret_cast<__half*>(out.mutable_data_ptr()),
+        has_bias ? reinterpret_cast<const __half*>(bias.const_data_ptr()) : nullptr,
+        has_residual ? reinterpret_cast<const __half*>(residual.const_data_ptr()) : nullptr,
+        x_scale.const_data_ptr<float>(), w_scale.const_data_ptr<float>(), static_cast<int>(cout), geom, stream);
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("fp8 convolution ") + variant->name + ": " + cudaGetErrorString(status));
     return true;
 }
 

@@ -7,6 +7,7 @@
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <climits>
 #include <cmath>
 #include <map>
@@ -363,6 +364,141 @@ __global__ void backward_cooperative(const T* input, const T* grad, const T* wei
                                            group_elements, g);
 }
 
+// ---------------------------------------------------------------------------
+// FP8 output (group_norm_silu_nhwc_fp8): the same normalization and SiLU, written as e4m3
+// with one per-tensor scale, for a convolution that reads e4m3 (sdxl_fp8_gemm_kernels.cuh).
+// The scale must be known before any element is written, and a pass that measured the
+// output first would read the input twice. Instead the moments pass also keeps each tile's
+// input min and max, and the statistics pass turns a (sample, group)'s input range into a
+// bound on its outputs: per channel the affine maps [min, max] onto an interval, and SiLU's
+// largest magnitude on an interval is at an end or at its minimum (-0.2785 at -1.2785). The
+// largest bound over all rows (atomicMax on the float bits; the bound is >= 0) is the
+// tensor's, so scale = bound / 448 >= the true amax / 448: nothing saturates, and e4m3's
+// precision is relative, so the margin costs no precision above the subnormal range.
+// ---------------------------------------------------------------------------
+template<class T, class I>
+__global__ void partial_moments_bounds(const T* input, float* partial, Geometry<I> g) {
+    __shared__ float lo[kThreads / 32], hi[kThreads / 32];
+    const auto location = g.group_div.divmod(static_cast<I>(blockIdx.x));
+    const int64_t group = location.mod;
+    const auto tile_row = g.tile_div.divmod(location.div);
+    const int64_t batch = tile_row.div, tile = tile_row.mod;
+    const int64_t group_row = batch * g.groups + group;
+    const int64_t width = g.channels / g.groups, length = g.spatial * width;
+    const int64_t begin = tile * kTile;
+    Moments moments{0,0,0};
+    float low = INFINITY, high = -INFINITY;
+    for (int64_t position = begin + threadIdx.x;
+         position < length && position < begin + kTile; position += kThreads) {
+        const auto coordinate = g.width_div.divmod(static_cast<I>(position));
+        const int64_t pixel = coordinate.div, channel = group * width + coordinate.mod;
+        const float value = read(input[(batch * g.spatial + pixel) * g.channels + channel]);
+        const float delta = value - moments.mean;
+        ++moments.count;
+        moments.mean += delta / moments.count;
+        moments.m2 += delta * (value - moments.mean);
+        low = fminf(low, value);
+        high = fmaxf(high, value);
+    }
+    moments = block_reduce(moments);
+    for (int offset = 16; offset; offset /= 2) {
+        low = fminf(low, __shfl_down_sync(0xffffffff, low, offset));
+        high = fmaxf(high, __shfl_down_sync(0xffffffff, high, offset));
+    }
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (!lane) { lo[warp] = low; hi[warp] = high; }
+    __syncthreads();
+    if (!threadIdx.x) {
+        for (int w = 1; w < kThreads / 32; ++w) { low = fminf(low, lo[w]); high = fmaxf(high, hi[w]); }
+        const int64_t index = (group_row * g.tiles + tile) * 5;
+        partial[index] = moments.mean;
+        partial[index + 1] = moments.m2;
+        partial[index + 2] = static_cast<float>(moments.count);
+        partial[index + 3] = low;
+        partial[index + 4] = high;
+    }
+}
+
+__device__ __forceinline__ float silu_magnitude_bound(float lo, float hi) {
+    const auto silu = [](float v) { return v / (1.0f + expf(-v)); };
+    float bound = fmaxf(fabsf(silu(lo)), fabsf(silu(hi)));
+    if (lo < -1.2784645f && hi > -1.2784645f) bound = fmaxf(bound, 0.2784645f);
+    return bound;
+}
+
+template<class T, class I>
+__global__ void finish_moments_bounds(const float* partial, float* statistics, const T* weight, const T* bias,
+    unsigned* amax_bits, int64_t tiles, float eps, Geometry<I> g) {
+    __shared__ float scratch_lo[kThreads / 32], scratch_hi[kThreads / 32], shared_stat[4];
+    const int64_t row = blockIdx.x;
+    Moments moments{0,0,0};
+    float low = INFINITY, high = -INFINITY;
+    for (int64_t tile = threadIdx.x; tile < tiles; tile += kThreads) {
+        const int64_t index = (row * tiles + tile) * 5;
+        moments = combine(moments, {partial[index], partial[index + 1], static_cast<unsigned>(partial[index + 2])});
+        low = fminf(low, partial[index + 3]);
+        high = fmaxf(high, partial[index + 4]);
+    }
+    moments = block_reduce(moments);
+    for (int offset = 16; offset; offset /= 2) {
+        low = fminf(low, __shfl_down_sync(0xffffffff, low, offset));
+        high = fmaxf(high, __shfl_down_sync(0xffffffff, high, offset));
+    }
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (!lane) { scratch_lo[warp] = low; scratch_hi[warp] = high; }
+    __syncthreads();
+    if (!threadIdx.x) {
+        for (int w = 1; w < kThreads / 32; ++w) { low = fminf(low, scratch_lo[w]); high = fmaxf(high, scratch_hi[w]); }
+        const float rstd = rsqrtf(moments.m2 / moments.count + eps);
+        statistics[row * 2] = moments.mean;
+        statistics[row * 2 + 1] = rstd;
+        shared_stat[0] = moments.mean; shared_stat[1] = rstd; shared_stat[2] = low; shared_stat[3] = high;
+    }
+    __syncthreads();
+    const float mean = shared_stat[0], rstd = shared_stat[1];
+    low = shared_stat[2]; high = shared_stat[3];
+    // This (sample, group)'s channels: the affine of [low, high], rounded as the normalized
+    // value is stored, then SiLU's largest magnitude on the result.
+    const int64_t group = row % g.groups, width = g.channels / g.groups;
+    float bound = 0.0f;
+    for (int64_t j = threadIdx.x; j < width; j += kThreads) {
+        const int64_t channel = group * width + j;
+        const float scale = rstd * (weight ? read(weight[channel]) : 1.0f);
+        const float shift = (bias ? read(bias[channel]) : 0.0f) - mean * scale;
+        const float a = read(rounded<T>(low * scale + shift)), b = read(rounded<T>(high * scale + shift));
+        bound = fmaxf(bound, silu_magnitude_bound(fminf(a, b), fmaxf(a, b)));
+    }
+    for (int offset = 16; offset; offset /= 2) bound = fmaxf(bound, __shfl_down_sync(0xffffffff, bound, offset));
+    if (!lane) scratch_hi[warp] = bound;
+    __syncthreads();
+    if (!threadIdx.x) {
+        for (int w = 1; w < kThreads / 32; ++w) bound = fmaxf(bound, scratch_hi[w]);
+        if (!isfinite(bound)) bound = 448.0f * 65504.0f;   // a non-finite input: saturate, never poison
+        atomicMax(amax_bits, __float_as_uint(bound));
+    }
+}
+
+template<class T, class I>
+__global__ void apply_norm_silu_fp8(const T* input, const T* weight, const T* bias, const float* statistics,
+    const unsigned* amax_bits, uint8_t* output, float* out_scale, Geometry<I> g) {
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const float amax = __uint_as_float(*amax_bits);
+    const float scale = amax > 0.0f ? amax / 448.0f : 1.0f;
+    if (index == 0) *out_scale = scale;
+    if (index >= g.elements) return;
+    const int64_t channel = g.channel_div.mod(static_cast<I>(index));
+    const int64_t batch = g.batch_div.div(static_cast<I>(index));
+    const int64_t group = g.width_div.div(static_cast<I>(channel));
+    const float mean = statistics[(batch * g.groups + group) * 2];
+    const float rstd = statistics[(batch * g.groups + group) * 2 + 1];
+    const float s = rstd * (weight ? read(weight[channel]) : 1.0f);
+    const float shift = (bias ? read(bias[channel]) : 0.0f) - mean * s;
+    // As apply_element stores it: the normalized value and its SiLU each rounded to T.
+    const float normalized = read(rounded<T>(read(input[index]) * s + shift));
+    const float value = read(rounded<T>(normalized / (1.0f + expf(-normalized))));
+    output[index] = __nv_cvt_float_to_fp8(value / scale, __NV_SATFINITE, __NV_E4M3);
+}
+
 template<class I>
 Geometry<I> geometry_of(const at::Tensor& input, int64_t groups, int64_t tiles) {
     const auto c = input.size(1), spatial = input.size(2) * input.size(3);
@@ -524,6 +660,69 @@ at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& w
         else launch_backward<__nv_bfloat16,int64_t>(input,upstream,weight,bias,statistics,partial,sums,output,groups,tiles,silu,form);
     }
     return output;
+}
+
+namespace {
+template<class T, class I>
+void launch_fp8(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias,
+    at::Tensor& partial, at::Tensor& statistics, at::Tensor& amax, at::Tensor& output, at::Tensor& scale,
+    int64_t groups, int64_t tiles, double eps) {
+    const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+    const auto* x = reinterpret_cast<const T*>(input.const_data_ptr());
+    const auto* w = weight.defined() ? reinterpret_cast<const T*>(weight.const_data_ptr()) : nullptr;
+    const auto* b = bias.defined() ? reinterpret_cast<const T*>(bias.const_data_ptr()) : nullptr;
+    auto* bits = reinterpret_cast<unsigned*>(amax.data_ptr<int32_t>());
+    const auto g = geometry_of<I>(input, groups, tiles);
+    const auto rows = static_cast<unsigned>(input.size(0) * groups);
+    C10_CUDA_CHECK(cudaMemsetAsync(bits, 0, sizeof(unsigned), stream));
+    partial_moments_bounds<T,I><<<static_cast<unsigned>(rows * tiles), kThreads, 0, stream>>>(
+        x, partial.data_ptr<float>(), g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    finish_moments_bounds<T,I><<<rows, kThreads, 0, stream>>>(partial.data_ptr<float>(),
+        statistics.data_ptr<float>(), w, b, bits, tiles, static_cast<float>(eps), g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
+    apply_norm_silu_fp8<T,I><<<blocks, kThreads, 0, stream>>>(x, w, b, statistics.data_ptr<float>(), bits,
+        reinterpret_cast<uint8_t*>(output.mutable_data_ptr()), scale.data_ptr<float>(), g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}
+
+std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& input,
+    const at::Tensor& weight, const at::Tensor& bias, int64_t groups, double eps) {
+    TORCH_CHECK((input.is_cuda() || input.is_meta()) && input.dim() == 4 &&
+        input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+        (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16),
+        "NHWC group norm (fp8 out) requires rank-four CUDA/meta FP16/BF16 channels-last input");
+    const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
+    TORCH_CHECK(n > 0 && c > 0 && spatial > 0 && groups > 0 && c % groups == 0,
+        "invalid NHWC group norm geometry");
+    const auto length = spatial * (c / groups), tiles = (length + kTile - 1) / kTile;
+    TORCH_CHECK(length <= UINT_MAX && n * groups * tiles <= INT_MAX && n * groups <= INT_MAX &&
+        (input.numel() + kThreads - 1) / kThreads <= INT_MAX,
+        "NHWC group norm geometry exceeds kernel index range");
+    for (const auto& parameter : {weight, bias})
+        TORCH_CHECK(!parameter.defined() || (parameter.device() == input.device() &&
+            parameter.scalar_type() == input.scalar_type() && parameter.numel() == c &&
+            parameter.is_contiguous()), "invalid NHWC group norm affine parameter");
+    const auto floats = input.options().dtype(at::kFloat);
+    auto partial = at::empty({n, groups, tiles, 5}, floats);
+    auto statistics = at::empty({n, groups, 2}, floats);
+    auto amax = at::empty({1}, input.options().dtype(at::kInt));
+    auto output = at::empty(input.sizes(), input.options().dtype(at::kFloat8_e4m3fn),
+                            at::MemoryFormat::ChannelsLast);
+    auto scale = at::empty({1}, floats);
+    if (input.is_meta()) return {output, scale};
+    c10::cuda::CUDAGuard guard(input.device());
+    const bool narrow = input.numel() <= INT_MAX;
+    if (input.scalar_type() == at::kHalf) {
+        if (narrow) launch_fp8<__half,unsigned>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
+        else launch_fp8<__half,int64_t>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
+    } else {
+        if (narrow) launch_fp8<__nv_bfloat16,unsigned>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
+        else launch_fp8<__nv_bfloat16,int64_t>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
+    }
+    return {output, scale};
 }
 
 at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,

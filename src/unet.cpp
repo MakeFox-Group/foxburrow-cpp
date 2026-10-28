@@ -120,13 +120,32 @@ ResBlockImpl::ResBlockImpl(int in_ch, int out_ch, int emb_ch) : has_skip_(in_ch 
 }
 
 torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor& emb) {
-    auto h = in_layers->at<nn::Conv2dImpl>(2).forward(
-        in_layers->at<nn::GroupNormImpl>(0).forward_silu(x));
+    auto& norm1 = in_layers->at<nn::GroupNormImpl>(0);
+    auto& conv1 = in_layers->at<nn::Conv2dImpl>(2);
+    auto& norm2 = out_layers->at<nn::GroupNormImpl>(0);
+    auto& conv2 = out_layers->at<nn::Conv2dImpl>(3);
+    // [sdxl] fp8_conv: GroupNorm+SiLU writes e4m3 straight into the convolution, and the
+    // second convolution adds the skip in its epilogue (in fp32, rounded once: the bytes
+    // of the separate fp16 add).
+    const auto fp8 = [](nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, const torch::Tensor& input) {
+        return conv.fp8_forward_eligible(input) && norm.uses_nhwc(input);
+    };
+    torch::Tensor h;
+    if (fp8(norm1, conv1, x)) {
+        const auto [values, scale] = norm1.forward_silu_fp8(x);
+        h = conv1.forward_fp8(values, scale);
+    } else {
+        h = conv1.forward(norm1.forward_silu(x));
+    }
     auto e = emb_layers->forward(emb);                 // [B, out_ch]
     h = h + e.unsqueeze(-1).unsqueeze(-1);             // broadcast over spatial
     // The registered dropout has probability zero during inference.
-    h = out_layers->at<nn::Conv2dImpl>(3).forward(
-        out_layers->at<nn::GroupNormImpl>(0).forward_silu(h));
+    if (fp8(norm2, conv2, h) && x.scalar_type() == at::kHalf) {
+        const auto skip = (has_skip_ ? skip_connection->forward(x) : x).contiguous(at::MemoryFormat::ChannelsLast);
+        const auto [values, scale] = norm2.forward_silu_fp8(h);
+        return conv2.forward_fp8(values, scale, skip);
+    }
+    h = conv2.forward(norm2.forward_silu(h));
     if (has_skip_) return skip_connection->forward(x) + h;
     return x + h;
 }

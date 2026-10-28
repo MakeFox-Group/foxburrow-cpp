@@ -27,6 +27,8 @@ enum class Epilogue : int { Plain = 0, Residual = 1, Geglu = 2 };
 inline constexpr int64_t kGegluGroup = 64;
 
 // [sdxl] fp8_kernels: "cublas" (default) or "handwritten"; the table path is the INI's.
+// The table also holds the convolutions' choices (conv below, which has no cuBLAS form;
+// [sdxl] fp8_conv needs fp8_kernels = handwritten, so its table is always loaded).
 void configure(bool handwritten, const std::filesystem::path& table);
 bool enabled() noexcept;
 
@@ -37,6 +39,20 @@ bool enabled() noexcept;
 bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_scale,
           const at::Tensor& w_scale, const at::Tensor& bias, const at::Tensor& residual, Epilogue epilogue,
           at::Tensor& out);
+
+// A convolution as an implicit GEMM on the same tensor cores (sm_89+). x_fp8: the e4m3
+// input, logical [N, C, H, W] in channels-last storage, with one fp32 scale (x_scale [1]);
+// w_fp8: the weight as e4m3 [Cout, ks, ks, C] (K-contiguous) with per-output-channel fp32
+// scales (w_scale [Cout]); bias: fp16 [Cout] or undefined; residual: fp16 channels-last
+// [N, Cout, OH, OW] added in fp32 and rounded once (Epilogue::Residual), or undefined; out:
+// fp16 channels-last [N, Cout, OH, OW] = conv(x, w) * scales (+ bias) (+ residual), with
+// OH = (H + 2 pad - ks) / stride + 1. Each (card, shape, epilogue) runs the variant the
+// offline table names (fp8conv lines), the nearest M's otherwise, else one default. Returns
+// false (out untouched) outside what the kernel covers: C % 64, Cout % 8, a card below
+// sm_89, operands not on x's device or not 16-byte aligned, shapes that disagree.
+bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w_fp8,
+          const at::Tensor& w_scale, const at::Tensor& bias, const at::Tensor& residual, int64_t stride,
+          int64_t pad, at::Tensor& out);
 
 // The GEGLU projection's weight rows (and bias) in the order the Geglu epilogue reads:
 // [value 0..63 | gate 0..63 | value 64..127 | gate 64..127 | ...]. rows = 2W, W % 64 == 0.

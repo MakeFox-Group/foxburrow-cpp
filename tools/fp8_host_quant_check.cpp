@@ -113,12 +113,27 @@ struct CheckClaim final : foxburrow::HostStorageClaim {
 // The promote end to end, as prepare_sdxl_fp8_host runs it: plan a small
 // UNet-shaped bag, reserve exactly the plan, fill it (the worker pool and, per
 // channel, the torch path), then compare every output with its reference.
-void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel, bool interleave = false) {
+// A convolution weight [Cout, Cin, k, k] as [sdxl] fp8_conv stores it, by the torch
+// expression: each output channel / (its absmax / 448), clamped, e4m3, to [Cout, k, k, Cin].
+std::array<torch::Tensor, 2> conv_reference(const torch::Tensor& source) {
+    const auto fp32 = source.to(torch::kFloat32);
+    const auto maximum = fp32.abs().amax({1, 2, 3}).to(torch::kDouble);
+    auto scale = torch::where(maximum > 0, maximum / foxburrow::fp8::kE4M3Max, torch::ones_like(maximum));
+    scale = torch::where(maximum.isnan(), torch::ones_like(maximum), scale).to(torch::kFloat32);
+    const auto matrix = (fp32 / scale.view({-1, 1, 1, 1}))
+        .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max).to(torch::kFloat8_e4m3fn)
+        .permute({0, 2, 3, 1}).contiguous();
+    return {matrix, scale.contiguous()};
+}
+
+void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel, bool interleave = false,
+                bool conv = false) {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
     tuning.fp8_per_channel = per_channel;
     tuning.fp8_protect_ffn_down = false;
     tuning.fp8_geglu_interleave = interleave;
+    tuning.fp8_conv = conv;
     const std::string block = "down_blocks.2.attentions.0.transformer_blocks.3.";
     foxburrow::Weights clean("check.clean", "", dtype, -1);
     const auto add = [&](const std::string& key, std::vector<std::int64_t> shape, double spread) {
@@ -134,6 +149,20 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     add(block + "norm1.weight", {1280}, 1.0);                       // kept
     add("down_blocks.2.resnets.0.conv1.weight", {1280, 640, 3, 3}, 0.02);   // kept: not in a block
     add("conv_in.weight", {320, 4, 3, 3}, 0.1);
+    // ResBlock convolutions ([sdxl] fp8_conv): quantised when it is on, kept otherwise.
+    add("input_blocks.4.0.in_layers.2.weight", {640, 320, 3, 3}, 0.02);
+    add("input_blocks.4.0.out_layers.3.weight", {640, 640, 3, 3}, 0.02);
+    add("input_blocks.4.0.in_layers.2.bias", {640}, 0.01);           // kept
+    add("input_blocks.4.0.skip_connection.weight", {640, 320, 1, 1}, 0.02);   // kept: not GroupNorm-fed
+    add("input_blocks.0.0.weight", {320, 4, 3, 3}, 0.1);              // kept: Cin 4
+    {
+        // A channel with a NaN (scale 1), an all-zero channel, one far above the rest.
+        auto special = torch::randn({320, 960, 3, 3}) * 0.02;
+        special[3][7][1][1] = std::numeric_limits<float>::quiet_NaN();
+        special[5].zero_();
+        special[9] *= 300;
+        clean.insert("output_blocks.6.0.in_layers.2.weight", special.to(dtype));
+    }
     clean.insert("empty.weight", torch::empty({0}, dtype));        // kept, zero bytes
     // Selected but empty, both ways: no rows, and rows with no columns (which
     // per channel would once have taken the torch path and thrown). Either way
@@ -170,6 +199,16 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     };
     for (const auto& key : clean.keys()) {
         const auto& source = *clean.get(key);
+        if (foxburrow::sdxl_fp8_conv_selected(key, source, tuning)) {
+            const auto stem = key.substr(0, key.size() - std::string("weight").size());
+            const auto* matrix = storage.get(stem + "weight_fp8");
+            const auto* scale = storage.get(stem + "weight_scale");
+            const auto expected = conv_reference(source);
+            ok = ok && matrix && scale && same_bytes(*matrix, expected[0]) && same_bytes(*scale, expected[1]);
+            outputs += 2;
+            continue;
+        }
+        if (conv && key.ends_with("in_layers.2.weight")) ok = false;   // (must have been selected)
         if (!foxburrow::sdxl_fp8_selected(key, source, tuning)) {
             const auto* kept = storage.get(key);
             ok = ok && kept && same_bytes(*kept, order(key, source.contiguous()));
@@ -200,6 +239,25 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
 
 // A strided transformer linear has no plan for its contiguous copy, so the
 // fill refuses it by name instead of quantising through unfunded scratch.
+// The convolution quantiser's float -> e4m3 against c10's: every non-negative float up to
+// e4m3's 448 (the callers clamp there), every 251st negative one, and NaNs.
+void check_e4m3_bits() {
+    std::size_t mismatches = 0;
+    const auto compare = [&](std::uint32_t bits) {
+        float x;
+        std::memcpy(&x, &bits, sizeof x);
+        if (foxburrow::sdxl_e4m3_bits(x) != c10::Float8_e4m3fn(x).x && ++mismatches <= 5)
+            std::printf("  e4m3 %08x (%g): %02x, c10 %02x\n", bits, x, foxburrow::sdxl_e4m3_bits(x),
+                        c10::Float8_e4m3fn(x).x);
+    };
+    constexpr std::uint32_t k448 = 0x43e00000u;
+    for (std::uint32_t bits = 0; bits <= k448; ++bits) compare(bits);
+    for (std::uint32_t bits = 0x80000000u; bits <= 0x80000000u + k448; bits += 251) compare(bits);
+    for (const std::uint32_t nan : {0x7fc00000u, 0x7f800001u, 0xffc00000u, 0xff800001u}) compare(nan);
+    std::printf("%-34s %s  mismatches=%zu\n", "conv float -> e4m3", mismatches ? "FAIL" : "ok  ", mismatches);
+    if (mismatches) ++failures;
+}
+
 void check_strided_refused() {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
@@ -298,6 +356,11 @@ int main() {
     check_fill("fill: float, per-tensor", torch::kFloat, false);
     check_fill("fill: half, GEGLU interleaved", torch::kHalf, false, true);
     check_fill("fill: bf16, GEGLU interleaved", torch::kBFloat16, false, true);
+    check_fill("fill: half, fp8 convolutions", torch::kHalf, false, true, true);
+    check_fill("fill: half, per-channel, fp8 conv", torch::kHalf, true, false, true);
+    check_fill("fill: bf16, fp8 convolutions", torch::kBFloat16, false, false, true);
+    check_fill("fill: float, fp8 convolutions", torch::kFloat, false, false, true);
+    check_e4m3_bits();
     check_strided_refused();
     std::printf("%s\n", failures ? "FAILED" : "all identical");
     return failures ? 1 : 0;

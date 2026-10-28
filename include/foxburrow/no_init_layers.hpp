@@ -1187,7 +1187,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
         // Per-row absmax → (N,1). clamp_min keeps an all-zero row (which does exist in
         // pruned checkpoints) from producing a 0 scale and a 0/0 weight.
-        const bool rowwise = per_channel && w32.dim() == 2 && w32.size(0) > 1;
+        // (The same rule as prepare_fp8_shell and sdxl_fp8_rowwise: an empty
+        // matrix has no rows to measure.)
+        const bool rowwise = per_channel && w32.dim() == 2 && w32.size(0) > 1 && w32.numel() > 0;
         at::Tensor s_row;                       // (N,1) fp32, per-row scale
         double     S = 1.0;                     // scalar head scale
         if (rowwise) {
@@ -1197,7 +1199,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             S = s_row.max().item<double>();
             if (!(S > 0.0)) S = 1.0;
         } else {
-            const double absmax = w32.abs().max().item<double>();
+            // (The full max has no empty case; an empty matrix gets scale 1.)
+            const double absmax = w32.numel() ? w32.abs().max().item<double>() : 0.0;
             S = (absmax > 0.0) ? absmax / foxburrow::fp8::kE4M3Max : 1.0;
         }
 

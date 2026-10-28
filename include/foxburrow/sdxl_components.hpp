@@ -183,6 +183,9 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor&, const Sdxl
 // shape) and is returned as element 0.
 std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor&, const SdxlTuning&,
                                                        const torch::Tensor& into = {});
+// Per-row weight scales apply: per-channel on, more than one row, and any
+// elements at all (an empty matrix has no rows to measure).
+bool sdxl_fp8_rowwise(at::IntArrayRef shape, const SdxlTuning& tuning);
 class HostTensorScratch;
 // The promote's work, into `storage` (reserved at plan_sdxl_fp8_host's
 // destination_bytes): every transformer linear quantised, every other tensor

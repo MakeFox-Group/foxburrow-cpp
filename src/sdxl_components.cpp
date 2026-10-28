@@ -450,9 +450,13 @@ float quantize_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, std::
 }
 }  // namespace
 
+bool sdxl_fp8_rowwise(at::IntArrayRef shape, const SdxlTuning& tuning) {
+    return tuning.fp8_per_channel && !shape.empty() && shape[0] > 1 && c10::multiply_integers(shape) > 0;
+}
+
 std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& source, const SdxlTuning& tuning,
                                                        const torch::Tensor& into) {
-    const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
+    const bool rowwise = sdxl_fp8_rowwise(source.sizes(), tuning);
     if (into.defined())
         TORCH_CHECK(into.is_meta() == source.is_meta() && into.is_contiguous()
                     && into.scalar_type() == torch::kFloat8_e4m3fn && into.sizes() == source.sizes(),
@@ -615,7 +619,7 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
         const auto stem = name.substr(0, name.size() - std::string("weight").size());
         auto matrix = storage.allocate_host(source.sizes(), torch::kFloat8_e4m3fn);
         ++quantized;
-        const bool rowwise = tuning.fp8_per_channel && source.size(0) > 1;
+        const bool rowwise = sdxl_fp8_rowwise(source.sizes(), tuning);
         if (!rowwise && fused_sdxl_quantise(source.scalar_type())) {
             // (A strided source is refused, as quantize_sdxl_host_tensor
             // refuses it: its plan has no room for a contiguous copy.)

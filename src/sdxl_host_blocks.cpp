@@ -44,7 +44,7 @@ std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
                     const auto stem = name.substr(0, name.size() - std::string("weight").size());
                     transform->outputs.push_back({stem + "weight_fp8", c10::kFloat8_e4m3fn, input->shape});
                     transform->outputs.push_back({stem + "weight_scale", c10::kFloat, {1}});
-                    if (tuning.fp8_per_channel && input->shape.at(0) > 1)
+                    if (sdxl_fp8_rowwise(input->shape, tuning))
                         transform->outputs.push_back({stem + "weight_scale_res", c10::kBFloat16, {input->shape.at(0)}});
                     transform->apply = [tuning](const torch::Tensor& value, const std::vector<torch::Tensor>& outputs) {
                         // The matrix is quantised straight into its declared

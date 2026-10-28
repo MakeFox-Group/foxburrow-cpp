@@ -1334,7 +1334,8 @@ int main(int argc, char** argv) {
                 }
                 llm_card = foxburrow::LlmService::Settings{ini.llm.name, ini.llm.dir, ini.llm.api_key, i,
                                                            it->second->llm_slots, it->second->llm_context,
-                                                           ini.llm.step_tokens, ini.llm.kv_dtype, ini.llm.speculate};
+                                                           ini.llm.step_tokens, ini.llm.kv_dtype, ini.llm.speculate,
+                                                           ini.llm.jump_forward_logprobs};
                 spdlog::info("device {} ({}): LLM card for '{}'", i, uuid, ini.llm.name);
                 continue;
             }

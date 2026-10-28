@@ -699,8 +699,9 @@ struct SdxlConfig {
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).
 // The SDXL UNet's linears use the fastest zero-workspace cuBLASLt configuration
 // measured on this card model, persisted to <dirs.cache>/kernel_tuning.tsv.
+// Off until it has passed the daemon workload; a host turns it on in its INI.
 struct KernelTuningConfig {
-    bool enabled = true;
+    bool enabled = false;
 };
 
 // LoRA training — INI [training] section. Limits and targets only: nothing is
@@ -1317,6 +1318,10 @@ struct LlmConfig {
     // "fp8_e5m2"; fp8 holds twice the tokens in the same card memory.
     std::string kv_dtype = "bf16";
     bool speculate = true;             // model-free speculation at a small batch (LLM_DESIGN §5.7)
+    // DIAGNOSTIC (2026-10-28, the empty tool-call arrays): jump-forward also
+    // where log-probabilities are asked for, so the draws after forced tokens
+    // can be read through the API (the forced tokens themselves carry none).
+    bool jump_forward_logprobs = false;
 };
 
 struct Config {

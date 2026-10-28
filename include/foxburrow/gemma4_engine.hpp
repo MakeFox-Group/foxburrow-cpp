@@ -148,6 +148,9 @@ struct EngineConfig {
     // Jump-forward (§5.6): what a grammar forces taken without a draw (off:
     // the engine check's comparison).
     bool jump_forward = true;
+    // DIAGNOSTIC ([llm] jump_forward_logprobs): jump-forward also where
+    // log-probabilities are asked for (the forced tokens carry none).
+    bool jump_forward_logprobs = false;
     // The overlap (§5.1): a decode step whose replies simply go on launched
     // from the step before's tokens on the card, before the host delivers
     // those (off: the engine check's comparison).

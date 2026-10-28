@@ -2415,7 +2415,7 @@ bool Engine::emit(const Pending& row) {
     // continuation is the reply's at once, read with its last token in the
     // next decode step (sampled after the last of them), a few at a time.
     // (Not where log-probabilities are asked for: the model drew none of them.)
-    if (config_.jump_forward && s.grammar == Sequence::Grammar::On && !p.logprobs) {
+    if (config_.jump_forward && s.grammar == Sequence::Grammar::On && (!p.logprobs || config_.jump_forward_logprobs)) {
         for (const auto f : forced_after(s, token, std::min(kMaxForced, p.max_tokens - s.generated))) {
             s.tokens.push_back(f);
             ++s.generated;

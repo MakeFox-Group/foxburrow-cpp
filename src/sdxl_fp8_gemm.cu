@@ -59,6 +59,7 @@ const Variant kVariants[] = {
     FB_V(256, 128, 128, 64, 64, 2, 4, 8, 1),
     FB_V(64, 128, 64, 32, 64, 3, 2, 8, 2),
     FB_V(64, 64, 128, 32, 32, 4, 4, 8, 1),
+    FB_V(64, 128, 64, 32, 32, 4, 2, 8, 1),   // residual epilogue, 640-wide outputs
 };
 #undef FB_V
 // The GEGLU projection has no cuBLAS fallback (its rows are interleaved): a shape the table

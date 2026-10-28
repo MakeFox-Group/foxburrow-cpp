@@ -36,13 +36,30 @@ struct Variant {
     Launch run;
 };
 
+// Residual mode (argv[4] == "residual"): every variant runs the kResidual epilogue against
+// g_R, and cuBLAS's time includes the separate fp16 add ATen would run after it.
+static bool g_residual = false;
+static const __half* g_R = nullptr;
+
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 Variant variant(const char* name) {
     return {name, [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const float* sa,
                      const float* sb, int M, int N, int K, cudaStream_t s) {
+                if (g_residual)
+                    return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>(
+                        A, B, D, bias, g_R, sa, sb, M, N, K, s);
                 return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(
                     A, B, D, bias, nullptr, sa, sb, M, N, K, s);
             }};
+}
+
+// ATen's fp16 add as the unfused path runs it: two reads and a write per element, fp32 sum.
+__global__ void add_half_kernel(const __half2* a, const __half2* b, __half2* out, long long n2) {
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n2;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const float2 x = __half22float2(a[i]), y = __half22float2(b[i]);
+        out[i] = __floats2half2_rn(x.x + y.x, x.y + y.y);
+    }
 }
 
 static float time_ms(const std::function<void()>& run) {
@@ -127,6 +144,7 @@ int main(int argc, char** argv) {
     const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     const char* shapes_file = argc > 2 ? argv[2] : "sdxl_gemm_shapes.txt";
     const int min_m = argc > 3 ? std::atoi(argv[3]) : 16;
+    g_residual = argc > 4 && std::string(argv[4]) == "residual";
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -174,6 +192,14 @@ int main(int argc, char** argv) {
     CHECK(cudaMemcpy(bias, hbias.data(), hbias.size() * 2, cudaMemcpyHostToDevice));
     const float f1 = 1.f;
     CHECK(cudaMemcpy(one, &f1, 4, cudaMemcpyHostToDevice));
+    std::vector<__half> hR(g_residual ? max_d : 0);
+    __half* R = nullptr;
+    if (g_residual) {
+        for (auto& x : hR) x = __float2half(u(rng));
+        CHECK(cudaMalloc(&R, max_d * 2));
+        CHECK(cudaMemcpy(R, hR.data(), max_d * 2, cudaMemcpyHostToDevice));
+        g_R = R;
+    }
 
     // Exact reference on 4096 sampled outputs: the dot product in double from the same fp8
     // bytes, plus bias. Both cuBLAS and every variant are scored against it; a variant
@@ -189,6 +215,7 @@ int main(int argc, char** argv) {
             const size_t r = idx / s.n, c = idx % s.n;
             double v = s.bias ? __half2float(hbias[c]) : 0.0;
             for (int k = 0; k < s.k; ++k) v += double(fa[r * s.k + k]) * fb[c * s.k + k];
+            if (g_residual) v += __half2float(hR[idx]);
             scale = std::max(scale, std::fabs(v));
             worst = std::max(worst, std::fabs(double(__half2float(out[idx])) - v));
         }
@@ -201,8 +228,21 @@ int main(int argc, char** argv) {
     double total_cublas = 0, total_best = 0;
     for (const auto& s : shapes) {
         const __half* b = s.bias ? bias : nullptr;
-        const float tc = lt.best(A, B, Dref, b, s.m, s.n, s.k);
+        float tc = lt.best(A, B, Dref, b, s.m, s.n, s.k);
         const size_t nd = size_t(s.m) * s.n;
+        if (g_residual) {
+            // Unfused: cuBLAS's GEMM, then ATen's fp16 add (its time joins cuBLAS's).
+            const long long n2 = static_cast<long long>(nd / 2);
+            const int blocks = static_cast<int>(std::min<long long>((n2 + 255) / 256, 65535));
+            tc += time_ms([&] {
+                add_half_kernel<<<blocks, 256>>>(reinterpret_cast<const __half2*>(Dref),
+                                                 reinterpret_cast<const __half2*>(R), reinterpret_cast<__half2*>(D),
+                                                 n2);
+            });
+            add_half_kernel<<<blocks, 256>>>(reinterpret_cast<const __half2*>(Dref), reinterpret_cast<const __half2*>(R),
+                                             reinterpret_cast<__half2*>(Dref), n2);
+            CHECK(cudaDeviceSynchronize());
+        }
         CHECK(cudaMemcpy(ref.data(), Dref, nd * 2, cudaMemcpyDeviceToHost));
         std::vector<size_t> at(4096);
         std::uniform_int_distribution<size_t> pick(0, nd - 1);

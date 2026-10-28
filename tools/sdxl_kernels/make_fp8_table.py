@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Per-card table of hand-written FP8 GEMM choices from the benchmarks' TSVs.
 
-  make_fp8_table.py <card identity> <gemm census.tsv> <geglu census.tsv> <compiled variants> [margin]
+  make_fp8_table.py <card> <gemm census.tsv> <residual census.tsv> <geglu census.tsv> <compiled> [margin]
 
-Plain and Residual lines: a shape is listed only where the best compiled variant beat
-cuBLASLt by more than `margin` (default 1%); the rest keep cuBLASLt. The residual epilogue
-costs the plain kernel one coalesced load more and saves cuBLAS a whole separate add, so it
-takes the plain winner's variant. Geglu lines: every shape, its fastest compiled variant
-(there is no cuBLAS path for the interleaved projection). The compiled list is the names in
-src/sdxl_fp8_gemm.cu's kVariants, one per line; a census name without a _bN suffix is _b1."""
+Plain lines (gemm census) and Residual lines (the residual census: the fused residual
+epilogue against cuBLASLt's GEMM plus the separate fp16 add): a shape is listed only where
+the best compiled variant beat that by more than `margin` (default 1%); the rest keep
+cuBLASLt. Geglu lines: every shape, its fastest compiled variant (there is no cuBLAS path
+for the interleaved projection). The compiled list is the names in src/sdxl_fp8_gemm.cu's
+kVariants, one per line; a census name without a _bN suffix is _b1."""
 import collections
 import sys
 
-card, gemm_tsv, geglu_tsv, compiled_file = sys.argv[1:5]
-margin = float(sys.argv[5]) if len(sys.argv) > 5 else 0.01
+card, gemm_tsv, residual_tsv, geglu_tsv, compiled_file = sys.argv[1:6]
+margin = float(sys.argv[6]) if len(sys.argv) > 6 else 0.01
 compiled = {l.strip() for l in open(compiled_file) if l.strip() and not l.startswith("#")}
 
 
@@ -46,17 +46,18 @@ def rows(path, plain):
 
 
 lines = []
-gemm, cublas = rows(gemm_tsv, True)
-kept = 0
-for key, variants in sorted(gemm.items()):
-    if not variants:
-        continue
-    name = min(variants, key=variants.get)
-    if variants[name] < cublas[key] * (1 - margin):
-        m, n, k, b = key
-        for epi in (0, 1):
+kept = {}
+for epi, path in ((0, gemm_tsv), (1, residual_tsv)):
+    census, cublas = rows(path, True)
+    kept[epi] = 0
+    for key, variants in sorted(census.items()):
+        if not variants:
+            continue
+        name = min(variants, key=variants.get)
+        if variants[name] < cublas[key] * (1 - margin):
+            m, n, k, b = key
             lines.append(f"fp8gemm\t{card}\t{epi}\t{m}\t{n}\t{k}\t{b}\t{name}")
-        kept += 1
+            kept[epi] += 1
 geglu, _ = rows(geglu_tsv, False)
 for key, variants in sorted(geglu.items()):
     if not variants:
@@ -66,4 +67,5 @@ for key, variants in sorted(geglu.items()):
 print("# Hand-written FP8 GEMM choices (tools/sdxl_kernels/make_fp8_table.py)")
 print("# fp8gemm <card> <epilogue 0 plain|1 residual|2 geglu> <M> <N> <K> <bias> <variant>")
 print("\n".join(lines))
-print(f"# {kept} plain/residual shapes beat cuBLASLt by >{margin:.0%}; {len(geglu)} geglu shapes", file=sys.stderr)
+print(f"# {kept[0]} plain and {kept[1]} residual shapes beat cuBLASLt by >{margin:.0%}; "
+      f"{len(geglu)} geglu shapes", file=sys.stderr)

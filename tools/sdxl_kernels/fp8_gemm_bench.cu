@@ -40,6 +40,10 @@ struct Variant {
 // g_R, and cuBLAS's time includes the separate fp16 add ATen would run after it.
 static bool g_residual = false;
 static const __half* g_R = nullptr;
+// Block-scale mode (argv[4] == "blockscale"): activations carry one scale per row per
+// kActBlock-wide K block (g_SA, [M, K/kActBlock]); every variant runs ASCALE=1.
+static bool g_blockscale = false;
+static const float* g_SA = nullptr;
 
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 Variant variant(const char* name) {
@@ -48,6 +52,12 @@ Variant variant(const char* name) {
                 if (g_residual)
                     return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>(
                         A, B, D, bias, g_R, sa, sb, M, N, K, s);
+                if (g_blockscale) {
+                    if constexpr (PR > 0 && (sdxlk::kActBlock / 32) % PR == 0)
+                        return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB, 1>(
+                            A, B, D, bias, nullptr, g_SA, sb, M, N, K, s);
+                    return cudaErrorInvalidValue;   // promotes across a scale block
+                }
                 return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(
                     A, B, D, bias, nullptr, sa, sb, M, N, K, s);
             }};
@@ -145,6 +155,7 @@ int main(int argc, char** argv) {
     const char* shapes_file = argc > 2 ? argv[2] : "sdxl_gemm_shapes.txt";
     const int min_m = argc > 3 ? std::atoi(argv[3]) : 16;
     g_residual = argc > 4 && std::string(argv[4]) == "residual";
+    g_blockscale = argc > 4 && std::string(argv[4]) == "blockscale";
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -200,6 +211,22 @@ int main(int argc, char** argv) {
         CHECK(cudaMemcpy(R, hR.data(), max_d * 2, cudaMemcpyHostToDevice));
         g_R = R;
     }
+    // Block scales: positive, spread over two orders of magnitude, as real per-token
+    // activations' are. Sized for the largest M x K/kActBlock.
+    constexpr int SB = sdxlk::kActBlock;
+    size_t max_blocks = 0;
+    // (Transposed, [K/SB][Mp] with Mp = M rounded up to 4, as the producers write them.)
+    const auto Mp = [](int m) { return size_t((m + 3) & ~3); };
+    for (const auto& s : shapes) max_blocks = std::max(max_blocks, Mp(s.m) * (s.k / SB));
+    std::vector<float> hSA(g_blockscale ? max_blocks : 0);
+    if (g_blockscale) {
+        std::uniform_real_distribution<float> e(-1.f, 1.f);
+        for (auto& x : hSA) x = std::pow(10.f, e(rng));
+        float* SA;
+        CHECK(cudaMalloc(&SA, max_blocks * 4));
+        CHECK(cudaMemcpy(SA, hSA.data(), max_blocks * 4, cudaMemcpyHostToDevice));
+        g_SA = SA;
+    }
 
     // Exact reference on 4096 sampled outputs: the dot product in double from the same fp8
     // bytes, plus bias. Both cuBLAS and every variant are scored against it; a variant
@@ -214,7 +241,15 @@ int main(int argc, char** argv) {
         for (const auto idx : at) {
             const size_t r = idx / s.n, c = idx % s.n;
             double v = s.bias ? __half2float(hbias[c]) : 0.0;
-            for (int k = 0; k < s.k; ++k) v += double(fa[r * s.k + k]) * fb[c * s.k + k];
+            if (g_blockscale) {
+                for (int kb = 0; kb < s.k / SB; ++kb) {
+                    double part = 0;
+                    for (int k = kb * SB; k < kb * SB + SB; ++k) part += double(fa[r * s.k + k]) * fb[c * s.k + k];
+                    v += part * hSA[kb * Mp(s.m) + r];
+                }
+            } else {
+                for (int k = 0; k < s.k; ++k) v += double(fa[r * s.k + k]) * fb[c * s.k + k];
+            }
             if (g_residual) v += __half2float(hR[idx]);
             scale = std::max(scale, std::fabs(v));
             worst = std::max(worst, std::fabs(double(__half2float(out[idx])) - v));
@@ -258,7 +293,10 @@ int main(int argc, char** argv) {
             CHECK(cudaMemcpy(got.data(), D, nd * 2, cudaMemcpyDeviceToHost));
             const double ours_err = exact_error(got, s, at, scale) / std::max(scale, 1e-9);
             float t = 1e30f;
-            if (ours_err <= cublas_err + 3e-4) t = time_ms([&] { v.run(A, B, D, b, one, one, s.m, s.n, s.k, 0); });
+            // (cuBLAS cannot apply block scales: there the bar is absolute, an fp16
+            // output's rounding plus the promoted accumulation's.)
+            const double limit = g_blockscale ? 1.5e-3 : cublas_err + 3e-4;
+            if (ours_err <= limit) t = time_ms([&] { v.run(A, B, D, b, one, one, s.m, s.n, s.k, 0); });
             std::printf("%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%.2e\n", s.m, s.n, s.k, s.bias, v.name,
                         t < 1e29f ? t : -1.f, tc, t < 1e29f ? tc / t : 0.f, ours_err, cublas_err);
             if (t < best) best = t, best_name = v.name;

@@ -11,6 +11,7 @@
 // No torch or foxburrow headers: tools/sdxl_kernels' benchmarks build it standalone, and
 // sdxl_fp8_gemm.cu instantiates the variants the per-card tables name.
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <mutex>
@@ -62,8 +63,13 @@ __device__ __forceinline__ int swz(int row, int chunk) {
 // so every 128-column tile holds whole value/gate pairs. The epilogue rounds both halves to
 // fp16 exactly as the separate linear stores them, applies geglu_kernel's arithmetic
 // (fused_norm.cu) and writes only D[M, W]: the 2W-wide intermediate never reaches DRAM.
-enum Epilogue : int { kPlain = 0, kResidual = 1, kGeglu = 2 };
+// kGegluQuant: kGeglu, then each row's 64-column output block quantised to e4m3 with its own
+// scale (amax / 448) into Dq [M, N/2] and Ds [M, N/2 / 64] -- the next layer's block-scaled
+// input (ASCALE = 1), with no fp16 output and no separate quantise pass.
+enum Epilogue : int { kPlain = 0, kResidual = 1, kGeglu = 2, kGegluQuant = 3 };
 constexpr int kGegluGroup = 64;
+// Columns per activation scale block (ASCALE == 1): one fp32 scale per row per 64 of K.
+constexpr int kActBlock = 64;
 
 // geglu_kernel's arithmetic, element for element (fused_norm.cu): exact GELU with its
 // fp16-rounded intermediate, then value * gelu(gate) rounded to fp16.
@@ -81,11 +87,23 @@ __device__ __forceinline__ __half geglu_value(__half value, __half gate) {
 // weight tiles a group shares stay in L2.
 // MINB: blocks per SM the register budget must allow (__launch_bounds__' second argument);
 // two or more resident blocks hide the ldmatrix->mma and barrier latency one block cannot.
-template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1>
+// ASCALE: 0 -- scale_a is one fp32 for the whole activation (per tensor).
+//         1 -- scale_a is [M, K/kActBlock] fp32: one scale per row per 64-wide block of K
+//              (per token and channel block). A promotion never spans two blocks (PROMOTE
+//              divides 2 k32 steps), so each partial sum is multiplied by its own block's
+//              scale as it is promoted: exact for the scaled values, one multiply instead
+//              of an add. Ada has no block-scaled mma; this is the DeepGEMM arrangement.
+//              64, not 128: the GEGLU epilogue's 128-column tile holds exactly 64 output
+//              columns of a row, so it can quantise its own output block in place.
+template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1,
+          int ASCALE = 0>
 __global__ void __launch_bounds__((BM / WM) * (BN / WN) * 32, MINB)
 fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __half* __restrict__ D,
                 const __half* __restrict__ bias, const __half* __restrict__ R, const float* __restrict__ scale_a,
-                const float* __restrict__ scale_b, int M, int N, int K) {
+                const float* __restrict__ scale_b, int M, int N, int K, uint8_t* __restrict__ Dq,
+                float* __restrict__ Ds) {
+    static_assert(ASCALE == 0 || (PROMOTE > 0 && (kActBlock / 32) % PROMOTE == 0),
+                  "block scales need promotion within a block");
     constexpr int CHUNKS = BK / 16;
     constexpr int KSTEPS = BK / 32;
     constexpr int WARPS_N = BN / WN;
@@ -99,6 +117,12 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* sA = smem;
     uint8_t* sB = smem + STAGES * BM * BK;
+    // Block scales ride the pipeline beside A: per stage, BK/64 blocks of BM rows' scales.
+    // They arrive transposed, [K/64][Mp] with Mp = M rounded up to 4, so one block's scales
+    // for this tile's rows are BM contiguous floats: 16-byte chunks like everything else.
+    constexpr int SBLOCKS = BK / kActBlock;
+    float* sS = reinterpret_cast<float*>(smem + STAGES * (BM + BN) * BK);
+    const int Mp = (M + 3) & ~3;
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int warp_m = warp / WARPS_N, warp_n = warp % WARPS_N;
@@ -124,6 +148,17 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
             const int gm = block_m + row;
             const uint8_t* src = A + static_cast<size_t>(gm < M ? gm : 0) * K + k0 + chunk * 16;
             cp_async16(smem_u32(a + swz<BK>(row, chunk)), src, gm < M ? 16 : 0);
+        }
+        if constexpr (ASCALE == 1) {
+            constexpr int SCHUNKS = SBLOCKS * BM / 4;   // four scales per 16-byte chunk
+            for (int idx = tid; idx < SCHUNKS; idx += THREADS) {
+                const int blk = idx / (BM / 4), r4 = (idx % (BM / 4)) * 4;
+                const int gm = block_m + r4, kb = k0 / kActBlock + blk;
+                // Rows past M read as zeros (their outputs are never stored).
+                const int valid = gm < M ? min(4, M - gm) : 0;
+                const float* src = scale_a + static_cast<size_t>(kb) * Mp + (valid ? gm : 0);
+                cp_async16(smem_u32(sS + (stage * SBLOCKS + blk) * BM + r4), src, valid * 4);
+            }
         }
 #pragma unroll
         for (int i = 0; i < B_CHUNKS / THREADS; ++i) {
@@ -192,15 +227,36 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
             if constexpr (PROMOTE > 0) {
                 if (++steps == PROMOTE) {
                     steps = 0;
+                    if constexpr (ASCALE == 1) {
+                        // The block (of this stage's) the steps just finished lie in; this
+                        // thread's rows are g and g + 8 of each m16 tile (accumulator
+                        // elements 0-1 and 2-3).
+                        const float* scales = sS + (stage * SBLOCKS + (kk * 32) / kActBlock) * BM;
 #pragma unroll
-                    for (int i = 0; i < MT; ++i)
+                        for (int i = 0; i < MT; ++i) {
+                            const int r0 = warp_m * WM + i * 16 + (lane >> 2);
+                            const float s0 = scales[r0], s1 = scales[r0 + 8];
 #pragma unroll
-                        for (int j = 0; j < NT; ++j)
+                            for (int j = 0; j < NT; ++j) {
+                                total[i][j][0] += acc[i][j][0] * s0;
+                                total[i][j][1] += acc[i][j][1] * s0;
+                                total[i][j][2] += acc[i][j][2] * s1;
+                                total[i][j][3] += acc[i][j][3] * s1;
 #pragma unroll
-                            for (int e = 0; e < 4; ++e) {
-                                total[i][j][e] += acc[i][j][e];
-                                acc[i][j][e] = 0.f;
+                                for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
                             }
+                        }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < MT; ++i)
+#pragma unroll
+                            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                                for (int e = 0; e < 4; ++e) {
+                                    total[i][j][e] += acc[i][j][e];
+                                    acc[i][j][e] = 0.f;
+                                }
+                    }
                 }
             }
         }
@@ -208,7 +264,8 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     cp_async_wait<0>();
     __syncthreads();  // every warp is done reading the pipeline: its smem becomes the epilogue's
 
-    const float alpha = scale_a[0] * scale_b[0];
+    // (Block scales were applied at promotion; only the weight's remains.)
+    const float alpha = ASCALE == 1 ? scale_b[0] : scale_a[0] * scale_b[0];
     const int g = lane >> 2, t = lane & 3;
     // Stage alpha * sum + bias as fp16 in shared memory, [BM][BN + 8] (the pad breaks
     // bank conflicts between the row pairs a thread writes).
@@ -235,6 +292,49 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
             }
     }
     __syncthreads();
+    if constexpr (EPI == kGegluQuant) {
+        static_assert(BN % (2 * kGegluGroup) == 0, "a GEGLU tile holds whole value/gate groups");
+        constexpr int OUT = BN / 2, OVEC = OUT / 8;
+        static_assert(OVEC % 8 == 0 && THREADS % 32 == 0, "eight consecutive lanes hold one 64-column block");
+        const int width = N / 2, blocks = width / kActBlock;
+        // Every thread runs the same trip count so the block reductions' shuffles converge.
+        for (int base = 0; base < BM * OVEC; base += THREADS) {
+            const int idx = base + tid;
+            const int rl = idx / OVEC, oc = (idx % OVEC) * 8;
+            const int row = block_m + rl, col = block_n / 2 + oc;
+            const bool live = idx < BM * OVEC && row < M && col < width;
+            float y[8];
+            float amax = 0.f;
+            if (live) {
+                const int group = oc / kGegluGroup, j = oc % kGegluGroup;
+                const __half* value = sD + rl * SP + group * 2 * kGegluGroup + j;
+                const __half* gate = value + kGegluGroup;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    y[e] = __half2float(geglu_value(value[e], gate[e]));
+                    amax = fmaxf(amax, fabsf(y[e]));
+                }
+            }
+            // The eight lanes of one row's 64-column block (aligned: OVEC % 8 == 0).
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            if (!live) continue;
+            float scale = amax > 0.f ? amax / 448.f : 1.f;
+            if (!(scale > 0.f) || !isfinite(scale)) scale = 1.f;
+            const float inv = 1.f / scale;
+            uint2 packed;
+            uint16_t* p = reinterpret_cast<uint16_t*>(&packed);
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                p[e] = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(y[2 * e] * inv, y[2 * e + 1] * inv),
+                                                                      __NV_SATFINITE, __NV_E4M3));
+            *reinterpret_cast<uint2*>(Dq + static_cast<size_t>(row) * width + col) = packed;
+            // (Transposed, [W/64][Mp]: the next GEMM's tile reads a block's rows contiguously.)
+            if (col % kActBlock == 0) Ds[static_cast<size_t>(col / kActBlock) * ((M + 3) & ~3) + row] = scale;
+        }
+        return;
+    }
     if constexpr (EPI == kGeglu) {
         static_assert(BN % (2 * kGegluGroup) == 0, "a GEGLU tile holds whole value/gate groups");
         // Output columns of this tile: BN/2, starting at block_n/2, in D[M, N/2].
@@ -281,13 +381,16 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     }
 }
 
-template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1>
+template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1,
+          int ASCALE = 0>
 cudaError_t launch_fp8_gemm(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R,
-                            const float* sa, const float* sb, int M, int N, int K, cudaStream_t stream) {
+                            const float* sa, const float* sb, int M, int N, int K, cudaStream_t stream,
+                            uint8_t* Dq = nullptr, float* Ds = nullptr) {
+    if (EPI == kGegluQuant && (!Dq || !Ds || (N / 2) % kActBlock)) return cudaErrorInvalidValue;
     constexpr int threads = (BM / WM) * (BN / WN) * 32;
-    constexpr int smem = STAGES * (BM + BN) * BK;
-    if (K % BK || N % 8) return cudaErrorInvalidValue;
-    auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB>;
+    constexpr int smem = STAGES * (BM + BN) * BK + (ASCALE == 1 ? STAGES * BM * (BK / kActBlock) * 4 : 0);
+    if (K % BK || N % 8 || (ASCALE == 1 && K % kActBlock)) return cudaErrorInvalidValue;
+    auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB, ASCALE>;
     // More than 48 KiB of dynamic shared memory is a per-device opt-in: every GPU loads its
     // own copy of the kernel, so each one is configured once, and a failure is remembered
     // and returned rather than retried on every call.
@@ -305,7 +408,7 @@ cudaError_t launch_fp8_gemm(const uint8_t* A, const uint8_t* B, __half* D, const
     // instead of launching and taking the blame.
     if (const auto pending = cudaPeekAtLastError(); pending != cudaSuccess) return pending;
     const int blocks = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
-    kernel<<<blocks, threads, smem, stream>>>(A, B, D, bias, R, sa, sb, M, N, K);
+    kernel<<<blocks, threads, smem, stream>>>(A, B, D, bias, R, sa, sb, M, N, K, Dq, Ds);
     return cudaGetLastError();
 }
 

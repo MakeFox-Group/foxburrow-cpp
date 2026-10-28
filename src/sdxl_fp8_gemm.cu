@@ -27,7 +27,7 @@ static_assert(kGegluGroup == sdxlk::kGegluGroup, "the layer's fallback and the e
 namespace {
 
 using Launch = cudaError_t (*)(const uint8_t*, const uint8_t*, __half*, const __half*, const __half*, const float*,
-                               const float*, int, int, int, cudaStream_t);
+                               const float*, int, int, int, cudaStream_t, uint8_t*, float*);
 
 struct Variant {
     const char* name;
@@ -215,7 +215,7 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
         has_bias ? reinterpret_cast<const __half*>(bias.const_data_ptr()) : nullptr,
         epilogue == Epilogue::Residual ? reinterpret_cast<const __half*>(residual.const_data_ptr()) : nullptr,
         x_scale.const_data_ptr<float>(), w_scale.const_data_ptr<float>(), static_cast<int>(M), static_cast<int>(N),
-        static_cast<int>(K), stream);
+        static_cast<int>(K), stream, nullptr, nullptr);
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("fp8 GEMM ") + variant->name + ": " + cudaGetErrorString(status));
     return true;

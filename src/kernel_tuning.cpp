@@ -7,6 +7,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cublasLt.h>
 #include <cuda_runtime.h>
+#include <cudnn.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -66,13 +67,16 @@ struct KeyHash {
     }
 };
 
-std::shared_mutex g_mutex;   // guards g_cards, g_choices, g_measuring
+std::shared_mutex g_mutex;   // guards g_cards, g_choices, g_measuring, g_convolutions
 std::vector<std::string> g_cards;
 std::unordered_map<Key, Config, KeyHash> g_choices;
 std::unordered_set<Key, KeyHash> g_measuring;
+// card identity + '\t' + convolution geometry -> (candidate count, chosen index)
+std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> g_convolutions;
 std::mutex g_file_mutex;
 
 std::string version_tag() { return std::to_string(cublasLtGetVersion()); }
+std::string cudnn_version_tag() { return std::to_string(cudnnGetVersion()); }
 
 int card_index_locked(const std::string& identity) {
     const auto it = std::find(g_cards.begin(), g_cards.end(), identity);
@@ -96,6 +100,12 @@ int card_index(int device) {
     if (cache.size() <= static_cast<std::size_t>(device)) cache.resize(device + 1, -1);
     cache[device] = index;
     return index;
+}
+
+std::string card_identity(int device) {
+    const int index = card_index(device);
+    std::shared_lock lock(g_mutex);
+    return g_cards.at(index);
 }
 
 cudaDataType_t cuda_type(c10::ScalarType dtype) {
@@ -387,10 +397,11 @@ bool eligible(const at::Tensor& input, const at::Tensor& weight, const at::Tenso
 
 void configure(bool enabled, std::filesystem::path file) {
     g_file = std::move(file);
-    std::size_t loaded = 0, other_library = 0;
+    std::size_t loaded = 0, loaded_convolutions = 0, other_library = 0;
     if (!g_file.empty()) {
         std::ifstream in(g_file);
         const auto version = version_tag();
+        const auto cudnn_version = cudnn_version_tag();
         std::string line;
         std::unique_lock lock(g_mutex);
         while (std::getline(in, line)) {
@@ -398,6 +409,21 @@ void configure(bool enabled, std::filesystem::path file) {
             std::string field;
             std::istringstream split(line);
             while (std::getline(split, field, '\t')) fields.push_back(field);
+            if (fields.size() == 6 && fields[0] == "conv") {
+                if (fields[1] != cudnn_version) {
+                    ++other_library;
+                    continue;
+                }
+                try {
+                    const auto count = static_cast<std::size_t>(std::stoull(fields[4]));
+                    const auto chosen = static_cast<std::size_t>(std::stoull(fields[5]));
+                    if (chosen >= count) continue;
+                    g_convolutions[fields[2] + '\t' + fields[3]] = {count, chosen};
+                    ++loaded_convolutions;
+                } catch (const std::exception&) {
+                }
+                continue;
+            }
             if (fields.size() != 9 || fields[0] != "gemm") continue;
             if (fields[1] != version) {
                 ++other_library;
@@ -436,9 +462,43 @@ void configure(bool enabled, std::filesystem::path file) {
         }
     }
     g_enabled.store(enabled, std::memory_order_release);
-    spdlog::info("[kernel-tuning] {}: {} measured GEMM choices from {}{}", enabled ? "on" : "off", loaded,
-                 g_file.empty() ? std::string("(no file)") : g_file.string(),
-                 other_library ? " (" + std::to_string(other_library) + " from another cuBLASLt ignored)" : "");
+    spdlog::info("[kernel-tuning] {}: {} measured GEMM and {} convolution choices from {}{}", enabled ? "on" : "off",
+                 loaded, loaded_convolutions, g_file.empty() ? std::string("(no file)") : g_file.string(),
+                 other_library ? " (" + std::to_string(other_library) + " from another library version ignored)"
+                               : "");
+}
+
+bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
+
+std::optional<std::size_t> convolution_choice(int device, const std::string& geometry, std::size_t candidates) {
+    const auto key = card_identity(device) + '\t' + geometry;
+    std::shared_lock lock(g_mutex);
+    const auto it = g_convolutions.find(key);
+    if (it == g_convolutions.end() || it->second.first != candidates) return std::nullopt;
+    return it->second.second;
+}
+
+void record_convolution_choice(int device, const std::string& geometry, std::size_t candidates, std::size_t chosen) {
+    const auto card = card_identity(device);
+    {
+        std::unique_lock lock(g_mutex);
+        g_convolutions[card + '\t' + geometry] = {candidates, chosen};
+    }
+    if (g_file.empty()) return;
+    std::lock_guard lock(g_file_mutex);
+    std::ofstream out(g_file, std::ios::app);
+    if (!out) {
+        spdlog::warn("[kernel-tuning] cannot append to {}", g_file.string());
+        return;
+    }
+    out << "conv\t" << cudnn_version_tag() << '\t' << card << '\t' << geometry << '\t' << candidates << '\t' << chosen
+        << '\n';
+}
+
+double time_on_stream(void* stream, int reps, const std::function<bool()>& run) {
+    thread_local Events events;
+    if (!events.ready()) return std::numeric_limits<double>::infinity();
+    return time_runs(events, static_cast<cudaStream_t>(stream), reps, run);
 }
 
 Scope::Scope() noexcept : previous_(t_active) { t_active = true; }

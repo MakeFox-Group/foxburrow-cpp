@@ -31,7 +31,11 @@
 
 #include <ATen/core/Tensor.h>
 
+#include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
 
 namespace foxburrow::kernel_tuning {
 
@@ -57,5 +61,22 @@ private:
 // at::linear(input, weight, bias), with the measured kernel where one applies.
 // `bias` may be undefined.
 at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias);
+
+// CONVOLUTIONS (convolution_plan.cpp). A convolution prepared inside a Scope
+// keeps every cuDNN engine configuration no wider in workspace and no looser
+// in numerics than the one cuDNN's instant heuristic ranks first; its first
+// execution inside a Scope times them all and keeps the fastest. The choice is
+// an index into that list, which is deterministic for one cuDNN version, card
+// model, geometry and workspace limit, and persists with the GEMM choices.
+// `geometry` is the device-independent key of a convolution.
+[[nodiscard]] bool enabled() noexcept;
+[[nodiscard]] std::optional<std::size_t> convolution_choice(int device, const std::string& geometry,
+                                                            std::size_t candidates);
+void record_convolution_choice(int device, const std::string& geometry, std::size_t candidates, std::size_t chosen);
+
+// Mean milliseconds of `reps` runs of `run` on `stream` after one unmeasured
+// run; infinity when a run reports failure or timing is unavailable. Waits
+// only on this thread's own event on `stream`.
+double time_on_stream(void* stream, int reps, const std::function<bool()>& run);
 
 }  // namespace foxburrow::kernel_tuning

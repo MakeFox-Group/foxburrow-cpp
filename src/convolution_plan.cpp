@@ -2,6 +2,7 @@
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/train_autograd.hpp"
@@ -14,11 +15,17 @@
 #include <torch/library.h>
 #include <cudnn.h>
 #include <cublas_api.h>
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <future>
+#include <optional>
+#include <set>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -282,6 +289,33 @@ bool allowed_engine(const Descriptor& config, const ConvolutionGeometry& geometr
     return true;
 }
 
+// The engine's numerical notes as a bit set (bit = cudnnBackendNumericalNote_t).
+std::uint64_t numerical_notes(const Descriptor& config) {
+    Descriptor engine(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
+    auto engine_raw = engine.get();
+    std::int64_t count = 0;
+    checked(cudnnBackendGetAttribute(config.get(), CUDNN_ATTR_ENGINECFG_ENGINE,
+        CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &count, &engine_raw), "engine query");
+    std::array<cudnnBackendNumericalNote_t, CUDNN_NUMERICAL_NOTE_TYPE_COUNT> notes{};
+    checked(cudnnBackendGetAttribute(engine.get(), CUDNN_ATTR_ENGINE_NUMERICAL_NOTE,
+        CUDNN_TYPE_NUMERICAL_NOTE, static_cast<std::int64_t>(notes.size()), &count, notes.data()), "numerical notes");
+    std::uint64_t mask = 0;
+    for (std::int64_t index = 0; index < count; ++index)
+        mask |= std::uint64_t{1} << static_cast<unsigned>(notes.at(static_cast<std::size_t>(index)));
+    return mask;
+}
+
+std::string hex(const std::string& bytes) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (const unsigned char byte : bytes) {
+        text.push_back(digits[byte >> 4]);
+        text.push_back(digits[byte & 15]);
+    }
+    return text;
+}
+
 std::size_t workspace_size(const Descriptor& plan) {
     std::int64_t bytes = 0, count = 0;
     checked(cudnnBackendGetAttribute(plan.get(), CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE,
@@ -336,20 +370,43 @@ void wait_out_foreign_capture() {
 }
 }
 
+// Executable candidates, in order: [0] is cuDNN's instant-heuristic pick (the
+// only one outside a kernel_tuning::Scope); the rest need no more workspace and
+// carry no numerical note [0] lacks (kernel_tuning.hpp). `workspace` is [0]'s,
+// the declared bound for every candidate.
+static std::vector<std::size_t> workspaces_of(const std::vector<Descriptor>& selected) {
+    std::vector<std::size_t> sizes;
+    for (const auto& plan : selected) sizes.push_back(workspace_size(plan));
+    return sizes;
+}
+static std::vector<std::string> serialize_all(const std::vector<Descriptor>& selected) {
+    std::vector<std::string> plans;
+    for (const auto& plan : selected) plans.push_back(serialize(plan));
+    return plans;
+}
+
 struct ConvolutionPlan::Impl : fb::VmmSpace::DeferredRelease {
     fb::Arena& arena;
     const int device;
     const ConvolutionGeometry geometry;
     const std::vector<std::int64_t> output;
+    const std::vector<std::size_t> workspaces;
     const std::size_t workspace;
-    const std::string serialized;
+    const std::vector<std::string> serialized;
+    // Device-independent geometry + limit, the key a measured choice persists under.
+    const std::string tuning_key;
+    // Index of the candidate executions use; -1 until measured (they use [0] meanwhile).
+    mutable std::atomic<int> chosen;
+    mutable std::atomic<bool> measuring{false};
     mutable std::mutex executions_mutex;
-    mutable std::map<std::thread::id, std::shared_ptr<Descriptor>> executions;
+    // Per thread, one lazily deserialized executable per candidate.
+    mutable std::map<std::thread::id, std::vector<std::shared_ptr<Descriptor>>> executions;
     Impl(fb::Arena& physical, int index, ConvolutionGeometry shape,
-         std::vector<std::int64_t> result, const Descriptor& selected)
+         std::vector<std::int64_t> result, const std::vector<Descriptor>& selected, std::string key, int choice)
         : arena(physical), device(index), geometry(std::move(shape)),
-          output(std::move(result)),
-          workspace(workspace_size(selected)), serialized(serialize(selected)) {
+          output(std::move(result)), workspaces(workspaces_of(selected)),
+          workspace(workspaces.at(0)), serialized(serialize_all(selected)),
+          tuning_key(std::move(key)), chosen(choice) {
         dispose = [](fb::VmmSpace::DeferredRelease* node) noexcept {
             auto* state = static_cast<Impl*>(node);
             try {
@@ -508,21 +565,18 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
         graph.descriptor(CUDNN_ATTR_OPERATIONGRAPH_OPS, operation);
         graph.finalize();
         const auto& properties = device_properties(device);
-        std::shared_ptr<const ConvolutionPlan> answer;
         const bool exclude_sm120_engines = sm120_convolution_errata(device);
-        // Preserve ordinary non-benchmark ATen convolution selection: instant
-        // heuristics, then fallback, with the same numerical eligibility.
-        for (const auto heuristic_mode : {CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_FALLBACK}) {
+        const auto heuristic_configs = [&](cudnnBackendHeurMode_t heuristic_mode) {
+            std::vector<Descriptor> configs;
             Descriptor heuristic(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
             heuristic.descriptor(CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, graph);
             heuristic.descriptor(CUDNN_ATTR_ENGINEHEUR_DEVICEPROP, properties);
             heuristic.set(CUDNN_ATTR_ENGINEHEUR_MODE, CUDNN_TYPE_HEUR_MODE, 1, &heuristic_mode);
-            if (cudnnBackendFinalize(heuristic.get()) != CUDNN_STATUS_SUCCESS) continue;
+            if (cudnnBackendFinalize(heuristic.get()) != CUDNN_STATUS_SUCCESS) return configs;
             std::int64_t count = 0;
             checked(cudnnBackendGetAttribute(heuristic.get(), CUDNN_ATTR_ENGINEHEUR_RESULTS,
                 CUDNN_TYPE_BACKEND_DESCRIPTOR, 0, &count, nullptr), "heuristic count");
-            if (count <= 0) continue;
-            std::vector<Descriptor> configs;
+            if (count <= 0) return configs;
             std::vector<cudnnBackendDescriptor_t> handles;
             configs.reserve(static_cast<std::size_t>(count)); handles.reserve(static_cast<std::size_t>(count));
             for (std::int64_t index = 0; index < count; ++index) {
@@ -531,21 +585,76 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
             }
             checked(cudnnBackendGetAttribute(heuristic.get(), CUDNN_ATTR_ENGINEHEUR_RESULTS,
                 CUDNN_TYPE_BACKEND_DESCRIPTOR, count, &count, handles.data()), "heuristic plans");
-            for (std::int64_t index = 0; index < count; ++index) {
-                const auto& config = configs.at(static_cast<std::size_t>(index));
-                if (!allowed_engine(config, geometry, exclude_sm120_engines)) continue;
-                Descriptor selected(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
-                selected.descriptor(CUDNN_ATTR_EXECUTION_PLAN_DEVICEPROP, properties);
-                selected.descriptor(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, config);
-                if (cudnnBackendFinalize(selected.get()) != CUDNN_STATUS_SUCCESS) continue;
-                if (workspace_size(selected) > limit) continue;
-                auto state = std::make_unique<ConvolutionPlan::Impl>(*arena, device, geometry, output, selected);
-                answer = std::shared_ptr<const ConvolutionPlan>(new ConvolutionPlan(std::move(state)));
-                break;
-            }
-            if (answer) break;
+            if (count < static_cast<std::int64_t>(configs.size()))
+                configs.erase(configs.begin() + std::max<std::int64_t>(count, 0), configs.end());
+            return configs;
+        };
+        const auto executable = [&](const Descriptor& config, std::size_t bound) -> std::optional<Descriptor> {
+            if (!allowed_engine(config, geometry, exclude_sm120_engines)) return std::nullopt;
+            Descriptor selected(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+            selected.descriptor(CUDNN_ATTR_EXECUTION_PLAN_DEVICEPROP, properties);
+            selected.descriptor(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, config);
+            if (cudnnBackendFinalize(selected.get()) != CUDNN_STATUS_SUCCESS) return std::nullopt;
+            if (workspace_size(selected) > bound) return std::nullopt;
+            return selected;
+        };
+        // Candidate [0] preserves ordinary non-benchmark ATen convolution
+        // selection: instant heuristics, then fallback, with the same numerical
+        // eligibility.
+        std::vector<Descriptor> selected;
+        std::uint64_t first_notes = 0;
+        for (const auto heuristic_mode : {CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_FALLBACK}) {
+            for (const auto& config : heuristic_configs(heuristic_mode))
+                if (auto plan = executable(config, limit)) {
+                    first_notes = numerical_notes(config);
+                    selected.push_back(std::move(*plan));
+                    break;
+                }
+            if (!selected.empty()) break;
         }
-        if (!answer) throw std::runtime_error("no convolution algorithm satisfies the declared workspace and precision");
+        if (selected.empty()) throw std::runtime_error("no convolution algorithm satisfies the declared workspace and precision");
+        // Inside a kernel_tuning::Scope: every other configuration cuDNN offers
+        // (its heuristic lists and its whole engine list) that fits [0]'s
+        // workspace and adds no numerical note beyond [0]'s and tensor cores.
+        std::string tuning_key;
+        int choice = 0;
+        if (kernel_tuning::enabled() && kernel_tuning::active()) {
+            constexpr std::size_t kMaxCandidates = 64;
+            const auto bound = workspace_size(selected.front());
+            const auto permitted = first_notes | (std::uint64_t{1} << CUDNN_NUMERICAL_NOTE_TENSOR_CORE);
+            std::set<std::string> seen{serialize(selected.front())};
+            const auto consider = [&](const Descriptor& config) {
+                if (selected.size() >= kMaxCandidates || (numerical_notes(config) & ~permitted)) return;
+                auto plan = executable(config, bound);
+                if (plan && seen.insert(serialize(*plan)).second) selected.push_back(std::move(*plan));
+            };
+            for (const auto heuristic_mode : {CUDNN_HEUR_MODE_INSTANT, CUDNN_HEUR_MODE_B, CUDNN_HEUR_MODE_FALLBACK})
+                for (const auto& config : heuristic_configs(heuristic_mode)) consider(config);
+            std::int64_t engines = 0, count = 0;
+            if (cudnnBackendGetAttribute(graph.get(), CUDNN_ATTR_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT,
+                    CUDNN_TYPE_INT64, 1, &count, &engines) != CUDNN_STATUS_SUCCESS) engines = 0;
+            for (std::int64_t index = 0; index < engines; ++index) {
+                Descriptor engine(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
+                engine.descriptor(CUDNN_ATTR_ENGINE_OPERATION_GRAPH, graph);
+                engine.descriptor(CUDNN_ATTR_ENGINE_DEVICEPROP, properties);
+                engine.set(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64, 1, &index);
+                if (cudnnBackendFinalize(engine.get()) != CUDNN_STATUS_SUCCESS) continue;
+                Descriptor config(CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
+                config.descriptor(CUDNN_ATTR_ENGINECFG_ENGINE, engine);
+                if (cudnnBackendFinalize(config.get()) != CUDNN_STATUS_SUCCESS) continue;
+                consider(config);
+            }
+            if (selected.size() > 1) {
+                std::string identity = geometry_key(0, geometry);
+                identity.append(reinterpret_cast<const char*>(&limit), sizeof(limit));
+                tuning_key = hex(identity);
+                const auto known = kernel_tuning::convolution_choice(device, tuning_key, selected.size());
+                choice = known ? static_cast<int>(*known) : -1;
+            }
+        }
+        auto state = std::make_unique<ConvolutionPlan::Impl>(*arena, device, geometry, output, selected,
+                                                             std::move(tuning_key), choice);
+        const std::shared_ptr<const ConvolutionPlan> answer(new ConvolutionPlan(std::move(state)));
         {
             std::lock_guard lock(cache_mutex);
             auto& entry = plan_cache.at(key);
@@ -589,23 +698,47 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
     auto claim = state.arena.device_claim();
     if (!claim) throw std::runtime_error("convolution execution device is unavailable");
     c10::cuda::CUDAGuard guard(input.device());
-    std::shared_ptr<Descriptor> execution;
-    const auto thread = std::this_thread::get_id();
-    {
-        std::lock_guard lock(state.executions_mutex);
-        const auto it = state.executions.find(thread);
-        if (it != state.executions.end()) execution = it->second;
+    const auto candidates = state.serialized.size();
+    const auto stream = at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(state.device)).stream();
+    // The measured candidate, else [0]. The first execution inside a
+    // kernel_tuning::Scope, on a stream that is not capturing while no other
+    // thread captures, measures every candidate (one thread per plan at a time).
+    int choice = state.chosen.load(std::memory_order_acquire);
+    bool measure = false;
+    if (choice < 0) {
+        choice = 0;
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        measure = kernel_tuning::active() && cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+                  capture == cudaStreamCaptureStatusNone && !fb::VmmSpace::capture_gate_up() &&
+                  !state.measuring.exchange(true, std::memory_order_acq_rel);
     }
-    if (!execution) {
+    struct MeasuringRelease {
+        std::atomic<bool>* flag;
+        ~MeasuringRelease() { if (flag) flag->store(false, std::memory_order_release); }
+    } measuring_release{measure ? &state.measuring : nullptr};
+    const auto thread = std::this_thread::get_id();
+    const auto execution_for = [&](std::size_t index) {
+        {
+            std::lock_guard lock(state.executions_mutex);
+            auto& slots = state.executions[thread];
+            if (slots.size() < candidates) slots.resize(candidates);
+            if (slots[index]) return slots[index];
+        }
         wait_out_foreign_capture();
         auto driver = state.arena.driver_claim();
         if (!driver) throw std::runtime_error("convolution executable was not prepared before capture");
-        execution = std::make_shared<Descriptor>(deserialize(state.device, state.serialized));
-        if (workspace_size(*execution) != state.workspace)
+        auto execution = std::make_shared<Descriptor>(deserialize(state.device, state.serialized.at(index)));
+        if (workspace_size(*execution) != state.workspaces.at(index))
             throw std::logic_error("convolution deserialization changed its workspace declaration");
         std::lock_guard lock(state.executions_mutex);
-        state.executions.emplace(thread, execution);
-    }
+        state.executions[thread][index] = execution;
+        return execution;
+    };
+    std::vector<std::shared_ptr<Descriptor>> executables;
+    if (measure)
+        for (std::size_t index = 0; index < candidates; ++index) executables.push_back(execution_for(index));
+    else
+        executables.push_back(execution_for(static_cast<std::size_t>(choice)));
     fb::LifetimeScope lifetime(fb::Lifetime::Transient);
     auto output = at::empty_strided(state.output, convolution_output_strides(state.geometry.input_strides, state.output), input.options());
     auto& allocator = fb::FbCudaAllocator::instance();
@@ -623,7 +756,53 @@ at::Tensor ConvolutionPlan::execute(const at::Tensor& input, const at::Tensor& w
     pack.set(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, 3, pointers.data());
     pack.set(CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &scratch);
     pack.finalize();
-    checked(cudnnBackendExecute(at::native::getCudnnHandle(), execution->get(), pack.get()), "execution");
+    const auto handle = at::native::getCudnnHandle();
+    if (!measure) {
+        checked(cudnnBackendExecute(handle, executables.front()->get(), pack.get()), "execution");
+        return output;
+    }
+    // Every candidate writes the same convolution into `output`; the winner runs
+    // last. A candidate far slower than [0] on its first timed run is dropped
+    // without further runs.
+    const auto began = std::chrono::steady_clock::now();
+    const auto run = [&](std::size_t index) {
+        return cudnnBackendExecute(handle, executables.at(index)->get(), pack.get()) == CUDNN_STATUS_SUCCESS;
+    };
+    const double first_ms = kernel_tuning::time_on_stream(stream, 3, [&] { return run(0); });
+    std::vector<std::pair<double, std::size_t>> screened;
+    for (std::size_t index = 1; index < candidates; ++index) {
+        const double once = kernel_tuning::time_on_stream(stream, 1, [&] { return run(index); });
+        if (!std::isfinite(once) || (std::isfinite(first_ms) && once > 4 * first_ms)) continue;
+        const double ms = kernel_tuning::time_on_stream(stream, 2, [&] { return run(index); });
+        if (std::isfinite(ms)) screened.emplace_back(ms, index);
+    }
+    std::sort(screened.begin(), screened.end());
+    double best_ms = kernel_tuning::time_on_stream(stream, 5, [&] { return run(0); });
+    const double baseline_ms = best_ms;
+    std::size_t best = 0;
+    for (std::size_t j = 0; j < std::min<std::size_t>(3, screened.size()); ++j) {
+        const auto index = screened[j].second;
+        const double ms = kernel_tuning::time_on_stream(stream, 5, [&] { return run(index); });
+        if (ms < best_ms) {
+            best_ms = ms;
+            best = index;
+        }
+    }
+    checked(cudnnBackendExecute(handle, executables.at(best)->get(), pack.get()), "execution");
+    state.chosen.store(static_cast<int>(best), std::memory_order_release);
+    kernel_tuning::record_convolution_choice(state.device, state.tuning_key, candidates, best);
+    const auto dims = [](const std::vector<std::int64_t>& values) {
+        std::string text;
+        for (const auto value : values) text += (text.empty() ? "" : "x") + std::to_string(value);
+        return text;
+    };
+    spdlog::info("[kernel-tuning] cuda:{} conv in={} w={} stride={}: first {:.4f} ms, chosen #{} {:.4f} ms "
+                 "({:+.0f}%), {} of {} candidates ran, measured in {:.0f} ms",
+                 state.device, dims(state.geometry.input_shape), dims(state.geometry.weight_shape),
+                 dims(state.geometry.stride), baseline_ms, best, best_ms,
+                 std::isfinite(baseline_ms) ? (baseline_ms / best_ms - 1) * 100 : 0.0, screened.size() + 1,
+                 candidates,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
     return output;
 }
 

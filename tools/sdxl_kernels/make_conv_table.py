@@ -12,7 +12,9 @@ to compile. Lines: fp8conv <card> <epilogue> <M> <Cout> <Cin> <ks> <stride> <bia
 (bias 1: SDXL's ResBlock and resampling convolutions all have one). Several plain censuses
 (comma-separated: the ResBlocks' and the Downsamples' stride-2) pool into one. --up: the
 Upsamples' census (fp8_conv_bench up mode), written as fp8convup lines, the same fields --
-the convolution over a nearest-upsampled grid, its own choices."""
+the convolution over a nearest-upsampled grid, its own choices. (Up mode prints the
+upsampled grid in h w's place, so M is computed from it as for any stride-1 row; a census
+whose rows carry the source size would give the wrong M.)"""
 import collections
 import sys
 

@@ -23,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -135,13 +136,15 @@ int main(int argc, char** argv) {
     const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     const char* shapes_file = argc > 2 ? argv[2] : "conv_shapes.txt";
     const bool residual = argc > 3 && std::string(argv[3]) == "residual";
-    const bool with_cudnn = argc > 4 ? std::atoi(argv[4]) != 0 : true;
+    // (Up mode has no cuDNN timing: the flag is off there, so the sums and ratios count ours.)
+    const bool up_mode = argc > 6 && std::string(argv[6]) == "up";
+    const bool with_cudnn = (argc > 4 ? std::atoi(argv[4]) != 0 : true) && !up_mode;
     const bool int8 = argc > 5 && std::string(argv[5]) == "int8";   // s8 operands (launch_int8_conv)
     // up: the Upsample's convolution -- nearest upsampling folded into the taps' addressing
     // (ConvGeom uh/uw/sh/sw, as sdxl_fp8::conv sets it). Shape lines carry two more fields,
     // "... uh uw", the upsampled grid; h w are the source. Output lines print uh uw in h w's
     // place (the grid the convolution runs over, as M is computed from); no cuDNN.
-    const bool up = argc > 6 && std::string(argv[6]) == "up";
+    const bool up = up_mode;
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -158,8 +161,23 @@ int main(int argc, char** argv) {
     struct Shape { int n, h, w, c, k, ks, stride, uh = 0, uw = 0; };
     std::vector<Shape> shapes;
     std::ifstream in(shapes_file);
-    for (Shape s; in >> s.n >> s.h >> s.w >> s.c >> s.k >> s.ks >> s.stride;) {
-        if (up && !(in >> s.uh >> s.uw)) break;
+    // One shape a line, exactly the mode's fields (7; 9 in up mode, the grid no smaller than
+    // the source): a file of the other mode would otherwise be read out of step.
+    int line_no = 0;
+    for (std::string line; std::getline(in, line);) {
+        ++line_no;
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        std::istringstream fields(line);
+        std::vector<int> v;
+        for (int x; fields >> x;) v.push_back(x);
+        const size_t want = up ? 9 : 7;
+        if (v.size() != want || !fields.eof() || (up && (v[7] < v[1] || v[8] < v[2]))) {
+            std::fprintf(stderr, "%s:%d: want %zu integer fields%s\n", shapes_file, line_no, want,
+                         up ? " (batch h w cin cout ks stride uh uw, uh >= h, uw >= w)" : "");
+            return 1;
+        }
+        Shape s{v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+        if (up) s.uh = v[7], s.uw = v[8];
         shapes.push_back(s);
     }
     // The grid the taps index: the upsampled one in up mode.

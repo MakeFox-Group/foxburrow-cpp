@@ -708,6 +708,9 @@ struct SdxlConfig {
     // fp8_conv_format: "e4m3" (default) or "int8" -- the convolutions' operands as s8
     // (per-output-channel weights, per-tensor activations, exact s32 sums).
     bool fp8_conv_int8        = false;
+    // fp8_conv_probe: a diagnostic -- every fp8 convolution also runs its fp16 path on the
+    // same input and logs the difference and the activation's range (slow; tests only).
+    bool fp8_conv_probe       = false;
 };
 
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).

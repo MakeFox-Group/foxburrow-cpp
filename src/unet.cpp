@@ -130,10 +130,43 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
     const auto fp8 = [](nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, const torch::Tensor& input) {
         return conv.fp8_forward_eligible(input) && norm.uses_nhwc(input);
     };
+    // [sdxl] fp8_conv_probe (diagnostic): the same input through the fp16 path -- the norm in
+    // fp16, the convolution on its 8-bit weight expanded, so the difference is the
+    // activation's quantisation and the kernel's -- and the activation's range: every tenth
+    // call of each convolution is logged.
+    const auto probe = [&](int which, nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, const torch::Tensor& input,
+                           const torch::Tensor& got, const torch::Tensor& scale) {
+        if (!runtime_tuning().sdxl.fp8_conv_probe || input.is_meta()) return;
+        static std::mutex mu;
+        static std::map<const void*, int> calls, ids;
+        int call = 0, id = 0;
+        {
+            std::lock_guard lock(mu);
+            call = calls[&conv]++;
+            id = ids.emplace(&conv, static_cast<int>(ids.size())).first->second;
+        }
+        if (call % 10) return;
+        torch::NoGradGuard no_grad;
+        const auto activation = norm.forward_silu(input).to(torch::kFloat);
+        const auto reference = conv.forward(activation.to(input.scalar_type())).to(torch::kFloat);
+        const auto diff = (got.to(torch::kFloat) - reference).abs();
+        const auto magnitude = reference.abs();
+        // The activation: its bound (the tensor's quantisation range), its rms, and the
+        // median over channels of each channel's own largest magnitude.
+        const float top = conv.fp8_int8() ? 127.0f : 448.0f;
+        const auto per_channel = activation.abs().amax({0, 2, 3});
+        spdlog::info("[fp8-conv-probe] conv{} id={} call={} {}->{} {}x{}x{} rel_mean={:.4f} rel_max={:.4f} "
+                     "act_bound={:.3f} act_rms={:.4f} act_chan_max_median={:.3f}",
+                     which, id, call, conv.in_channels_, conv.out_channels_, input.size(0), input.size(2),
+                     input.size(3), (diff.mean() / magnitude.mean()).item<float>(),
+                     (diff.max() / magnitude.max()).item<float>(), scale.item<float>() * top,
+                     activation.pow(2).mean().sqrt().item<float>(), per_channel.median().item<float>());
+    };
     torch::Tensor h;
     if (fp8(norm1, conv1, x)) {
         const auto [values, scale] = norm1.forward_silu_fp8(x, conv1.fp8_int8());
         h = conv1.forward_fp8(values, scale);
+        probe(1, norm1, conv1, x, h, scale);
     } else {
         h = conv1.forward(norm1.forward_silu(x));
     }
@@ -143,7 +176,9 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
     if (fp8(norm2, conv2, h) && x.scalar_type() == at::kHalf) {
         const auto skip = (has_skip_ ? skip_connection->forward(x) : x).contiguous(at::MemoryFormat::ChannelsLast);
         const auto [values, scale] = norm2.forward_silu_fp8(h, conv2.fp8_int8());
-        return conv2.forward_fp8(values, scale, skip);
+        auto out = conv2.forward_fp8(values, scale, skip);
+        if (runtime_tuning().sdxl.fp8_conv_probe) probe(2, norm2, conv2, h, out - skip, scale);
+        return out;
     }
     h = conv2.forward(norm2.forward_silu(h));
     if (has_skip_) return skip_connection->forward(x) + h;

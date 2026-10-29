@@ -383,7 +383,8 @@ std::uint8_t e4m3_bits(float x) {
 // (K-contiguous, tap-major), each output channel divided by its own scale, its absmax / 448
 // (as sdxl_fp8_rowwise's rows, and as quantize_e4m3: a NaN in the channel makes it 1).
 // INT8 ([sdxl] fp8_conv_format = int8): s8 instead, scale = absmax / 127, each value
-// rounded to nearest even (a NaN to 0) -- the same layout.
+// rounded to nearest even -- the same layout. s8 has no NaN: a NaN weight is stored as 0
+// (and an Inf channel's scale is Inf, so its outputs are NaN, as e4m3's are).
 template <class T, bool INT8 = false>
 void quantize_conv_e4m3(const T* values, std::size_t cout, std::size_t cin, std::size_t taps, std::uint8_t* out,
                         float* scales) {
@@ -667,7 +668,7 @@ SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tunin
             plan.scratch_bytes = std::max(plan.scratch_bytes, tensor_plan.scratch_bytes);
             plan.destination_bytes = checked_resource_add(plan.destination_bytes, tensor_plan.destination_bytes);
         } else if (sdxl_fp8_conv_selected(name, source, tuning)) {
-            // (The e4m3 matrix and the per-channel scales; no scratch.)
+            // (The e4m3 or s8 matrix, a byte an element, and the per-channel scales; no scratch.)
             plan.destination_bytes = checked_resource_add(plan.destination_bytes,
                 HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.numel())));
             plan.destination_bytes = checked_resource_add(plan.destination_bytes,
@@ -844,8 +845,8 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
                 if (entry.key().ends_with(".ff.net.0.proj"))
                     if (auto* layer = entry.value()->as<foxburrow::nn::LinearImpl>())
                         layer->set_geglu_rows_interleaved(true);
-        // The convolutions the promote stored as e4m3 ([sdxl] fp8_conv): exactly those
-        // whose `weight_fp8` the representation holds.
+        // The convolutions the promote stored as e4m3 or s8 ([sdxl] fp8_conv): exactly those
+        // whose `weight_fp8` / `weight_int8` the representation holds.
         for (auto& entry : model->named_modules())
             if (auto* conv = entry.value()->as<foxburrow::nn::Conv2dImpl>()) {
                 if (representation.get(entry.key() + ".weight_fp8")) conv->prepare_fp8_shell(false);

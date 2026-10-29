@@ -129,6 +129,8 @@ struct SdxlTuning {
     // [sdxl] fp8_conv_format = int8: those convolutions as s8 instead ("weight_int8",
     // scale = channel absmax / 127; GroupNorm+SiLU writes s8; exact s32 sums). Its own key.
     bool fp8_conv_int8 = false;
+    // [sdxl] fp8_conv_probe: diagnostic only (see SdxlConfig).
+    bool fp8_conv_probe = false;
 };
 
 struct RuntimeTuning {

@@ -506,8 +506,10 @@ __global__ void apply_norm_silu_fp8(const T* input, const T* weight, const T* bi
     const float normalized = read(rounded<T>(read(input[index]) * s + shift));
     const float value = read(rounded<T>(normalized / (1.0f + expf(-normalized))));
     if constexpr (INT8) {
-        // (NaN converts to 0; the bound keeps |value / scale| <= 127 up to the divide's last bit.)
-        const int q = __float2int_rn(fminf(fmaxf(value / scale, -127.0f), 127.0f));
+        // (s8 has no NaN: a NaN value is stored as 0, explicitly -- fmaxf would make it -127.
+        // The bound keeps |value / scale| <= 127 up to the divide's last bit.)
+        const float units = value / scale;
+        const int q = units != units ? 0 : __float2int_rn(fminf(fmaxf(units, -127.0f), 127.0f));
         output[index] = static_cast<uint8_t>(static_cast<int8_t>(q));
     } else {
         output[index] = __nv_cvt_float_to_fp8(value / scale, __NV_SATFINITE, __NV_E4M3);

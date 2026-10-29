@@ -91,11 +91,13 @@ if s8_tsvs:
             s8_count += 1
 print("# Hand-written FP8 GEMM choices (tools/sdxl_kernels/make_fp8_table.py)")
 print("# fp8gemm <card> <epilogue 0 plain|1 residual|2 geglu> <M> <N> <K> <bias> <variant>")
-print("\n".join(lines))
+if lines:
+    print("\n".join(lines))
 if s8_tsvs:
     # (The headers assets/kernel_tuning/sdxl_fp8.tsv carries above its s8 block.)
     print("# Hand-written s8 GEMM choices for the s8 linears, [sdxl] linear_int8 (make_fp8_table.py --s8)")
     print("# s8gemm <card> <epilogue 0 plain|1 residual|2 geglu> <M> <N> <K> <bias> <variant>")
-    print("\n".join(s8_lines))
+    if s8_lines:
+        print("\n".join(s8_lines))
 print(f"# {kept[0]} plain and {kept[1]} residual shapes beat cuBLASLt by >{margin:.0%}; "
       f"{len(geglu)} geglu shapes; {s8_count} s8 shapes", file=sys.stderr)

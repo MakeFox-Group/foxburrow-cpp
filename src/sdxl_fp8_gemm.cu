@@ -72,8 +72,9 @@ const Variant kVariants[] = {
 // lacks entirely runs this one, the census's most frequent GEGLU winner.
 constexpr const char* kDefaultGeglu = "t128x128_k64_w64x64_s3_p2_g8_b2";
 // An s8 call whose shape the table lacks (there is no cuBLASLt path behind it) -- also every M
-// past the census's largest by more than nearest_m's factor of two: the s8 timings' winner at
-// the largest shapes.
+// with no census M within nearest_m's factor of two: past twice the largest, under half the
+// smallest, or in a wider gap. It is the s8 timings' winner at the largest shapes; below the
+// census (M under ~400: smaller than any prod s8 call seen) it is merely a working choice.
 constexpr const char* kDefaultInt8 = "t128x128_k64_w64x64_s3_p2_g8_b2";
 
 const Variant* find_variant(const std::string& name) {

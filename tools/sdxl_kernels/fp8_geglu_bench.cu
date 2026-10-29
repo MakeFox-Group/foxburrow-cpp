@@ -283,17 +283,21 @@ int main(int argc, char** argv) {
             // (1e-3 of the largest sampled value: above an fp16 output's rounding.)
             const double plain_error = g_int8 ? s8_plain_error(s.m, s.n, s.k) : 0.0;
             const bool exact = plain_error <= 1e-3;
+            if (!exact) {
+                std::printf("%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\tINEXACT\n", s.m, s.n, s.k, v.name, -1.f, today, 0.f);
+                continue;
+            }
             geglu_interleaved_ref<<<geglu_blocks, 256>>>(H, Oref, s.m, W);
             CHECK(cudaMemset(O, 0xff, outs * 2));
             if (v.fused(A, B, O, bias, one, s.m, s.n, s.k) != cudaSuccess) continue;
             CHECK(cudaDeviceSynchronize());
             CHECK(cudaMemcpy(got.data(), O, outs * 2, cudaMemcpyDeviceToHost));
             CHECK(cudaMemcpy(ref.data(), Oref, outs * 2, cudaMemcpyDeviceToHost));
-            const bool same = exact && std::memcmp(got.data(), ref.data(), outs * 2) == 0;
+            const bool same = std::memcmp(got.data(), ref.data(), outs * 2) == 0;
             float t = 1e30f;
             if (same) t = time_ms([&] { v.fused(A, B, O, bias, one, s.m, s.n, s.k); });
             std::printf("%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%s\n", s.m, s.n, s.k, v.name, same ? t : -1.f, today,
-                        same ? today / t : 0.f, same ? "yes" : exact ? "NO" : "INEXACT");
+                        same ? today / t : 0.f, same ? "yes" : "NO");
             if (t < best) best = t, best_name = v.name;
         }
         std::printf("BEST\t%d\t%d\t%d\t%s\t%.4f\ttoday %.4f (gemm %.4f + geglu %.4f)\t%.3f\n", s.m, s.n, s.k,

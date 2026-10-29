@@ -193,11 +193,13 @@ void check_layer_norm(const torch::Device& device, int64_t rows, int64_t c, doub
     const auto b = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.1).to(half);
     const auto reference = foxburrow::fp8::quantize_dynamic(at::layer_norm(x, {c}, g, b, 1e-5).reshape({-1, c}));
     const auto got = foxburrow::fp8::layer_norm_dynamic(x, g, b, 1e-5);
-    const auto a = reference.x_fp8.view(torch::kUInt8).to(torch::kInt), e = got.x_fp8.view(torch::kUInt8).to(torch::kInt);
-    const auto differ = a.ne(e);
+    const auto differ = reference.x_fp8.view(torch::kUInt8).ne(got.x_fp8.view(torch::kUInt8));
     const double fraction = differ.to(torch::kFloat).mean().item<double>();
-    // (Same sign, adjacent code: e4m3 codes of one sign are ordered.)
-    const int64_t far = (a - e).abs().gt(1).sum().item<int64_t>();
+    // One e4m3 step at most, by value (codes are not ordered across zero): 2^-3 of the
+    // larger magnitude, or the subnormal step 2^-9.
+    const auto va = reference.x_fp8.to(torch::kFloat), vg = got.x_fp8.to(torch::kFloat);
+    const int64_t far =
+        (va - vg).abs().gt(torch::maximum(va.abs(), vg.abs()) * 0.125 + 1.0 / 512).sum().item<int64_t>();
     const float sa = reference.scale.item<float>(), sg = got.scale.item<float>();
     const bool ok = got.x_fp8.sizes() == reference.x_fp8.sizes() && far == 0 && fraction < 0.01 &&
                     std::fabs(sa - sg) <= 1e-3f * sa;

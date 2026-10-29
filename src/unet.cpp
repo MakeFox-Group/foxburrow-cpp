@@ -131,11 +131,13 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
         return conv.fp8_forward_eligible(input) && norm.uses_nhwc(input);
     };
     // [sdxl] fp8_conv_probe (diagnostic): the same input through the fp16 path -- the norm in
-    // fp16, the convolution on its 8-bit weight expanded, so the difference is the
-    // activation's quantisation and the kernel's -- and the activation's range: every tenth
-    // call of each convolution is logged.
+    // fp16, the convolution on its 8-bit weight expanded to fp16 -- so the difference is the
+    // activation's quantisation, the kernel's accumulation and the expanded weight's fp16
+    // rounding; conv2's reference adds the skip in fp16 as the epilogue does, so the skip's
+    // rounding is not counted. With the activation's range. Every tenth call of each
+    // convolution is logged (ids by module address: not stable across reloads; test only).
     const auto probe = [&](int which, nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, const torch::Tensor& input,
-                           const torch::Tensor& got, const torch::Tensor& scale) {
+                           const torch::Tensor& got, const torch::Tensor& scale, const torch::Tensor& skip) {
         if (!runtime_tuning().sdxl.fp8_conv_probe) return;
         // (The metadata replay runs the reference too, so the stage plan declares its
         // convolutions and storage; it logs nothing.)
@@ -150,13 +152,20 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
         }
         torch::NoGradGuard no_grad;
         const auto activation_device = norm.forward_silu(input);
-        const auto reference_device = conv.forward(activation_device);
+        // (at::conv2d on the expanded weight, not conv.forward: that path's once-only
+        // fallback warning is for real fallbacks.)
+        const auto reference_device = at::conv2d(activation_device, conv.fp8_dense_weight(input.scalar_type()),
+                                                 conv.bias, {conv.stride_, conv.stride_},
+                                                 {conv.padding_, conv.padding_});
         if (input.is_meta()) return;
         // (The statistics on the host: no device storage the plan did not declare.)
         const auto activation = activation_device.to(torch::kCPU).to(torch::kFloat);
-        const auto reference = reference_device.to(torch::kCPU).to(torch::kFloat);
-        const auto diff = (got.to(torch::kCPU).to(torch::kFloat) - reference).abs();
+        auto reference = reference_device.to(torch::kCPU).to(torch::kFloat);
         const auto magnitude = reference.abs();
+        auto produced = got.to(torch::kCPU).to(torch::kFloat);
+        if (skip.defined())   // (fp16 conv + fp16 skip, summed and rounded once, as the epilogue does)
+            reference = (reference + skip.to(torch::kCPU).to(torch::kFloat)).to(torch::kHalf).to(torch::kFloat);
+        const auto diff = (produced - reference).abs();
         // The activation: its bound (the tensor's quantisation range), its rms, and the
         // median over channels of each channel's own largest magnitude.
         const float top = conv.fp8_int8() ? 127.0f : 448.0f;
@@ -172,7 +181,7 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
     if (fp8(norm1, conv1, x)) {
         const auto [values, scale] = norm1.forward_silu_fp8(x, conv1.fp8_int8());
         h = conv1.forward_fp8(values, scale);
-        probe(1, norm1, conv1, x, h, scale);
+        probe(1, norm1, conv1, x, h, scale, {});
     } else {
         h = conv1.forward(norm1.forward_silu(x));
     }
@@ -183,7 +192,7 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
         const auto skip = (has_skip_ ? skip_connection->forward(x) : x).contiguous(at::MemoryFormat::ChannelsLast);
         const auto [values, scale] = norm2.forward_silu_fp8(h, conv2.fp8_int8());
         auto out = conv2.forward_fp8(values, scale, skip);
-        if (runtime_tuning().sdxl.fp8_conv_probe) probe(2, norm2, conv2, h, out - skip, scale);
+        probe(2, norm2, conv2, h, out, scale, skip);
         return out;
     }
     h = conv2.forward(norm2.forward_silu(h));

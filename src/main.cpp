@@ -1034,7 +1034,7 @@ int main(int argc, char** argv) {
             rt.sdxl.fp8_geglu_interleave    = ini.sdxl.fp8_handwritten;
             rt.sdxl.sage_enabled            = ini.sdxl.sage;
             rt.sdxl.fp8_conv                = ini.sdxl.fp8_conv;
-            rt.sdxl.fp8_conv_int8           = ini.sdxl.fp8_conv && ini.sdxl.fp8_conv_int8;
+            rt.sdxl.fp8_conv_int8           = ini.sdxl.fp8_conv_int8;   // (config.cpp: implies fp8_conv)
             rt.sdxl.fp8_conv_probe          = ini.sdxl.fp8_conv_probe;
             foxburrow::sdxl_fp8::configure(ini.sdxl.fp8_handwritten, ini.sdxl.fp8_kernel_table);
             rt.safetensors_read_threads     = ini.defaults.safetensors_read_threads;

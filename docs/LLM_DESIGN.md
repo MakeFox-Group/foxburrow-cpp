@@ -761,26 +761,26 @@ each read and write (`SocketDeadline`).
     (`Models.cs:404`).
   - vLLM-style clients send `chat_template_kwargs.enable_thinking`.
   - Both map to the template's `enable_thinking`.
-  - Gemma has no effort levels, so the request's thinking gets a budget as
-    OpenRouter gives one (`llm_http.cpp` `thinking_budget`):
-    an integer `reasoning.max_tokens` as given (at least 1, not clamped; one
-    that is not an integer is passed over, one past INT64_MAX reads as 1);
-    else the effort's share of max_tokens (low and minimal 20%, high 80%,
-    medium, `enabled` without an effort or any other effort 50%), held
-    between 1,024 and 32,000. Max_tokens is the request's
-    `max_completion_tokens`, else its `max_tokens`, an integer either (one
-    that is not counts as none), else the context the prompt leaves. The
-    vLLM-style `chat_template_kwargs` switch has no budget. When the budget
-    is spent the channel is closed and the answer follows. The budget can
-    pass max_tokens itself, the floor (an effort's share of 800 is 1,024) or
-    a `reasoning.max_tokens` given larger, leaving no room for an answer.
-    The bot's two thinking requests do not, while their model rows' caps
-    are 1,024 or more: the chat's (2,500, or the row's cap if smaller;
-    effort low: 1,024) and moderation's (effort medium, no max_tokens of its
-    own: half the model row's `max_output_tokens`, 4,096 on the test DB's
-    local rows, or, with none set, half the context the prompt leaves);
-    prompt-assist does not think.
-  - The bot's "low" is thus 1,024 tokens, and on prod's requests Gemma spent
+  - Only an integer `reasoning.max_tokens` budgets the thinking
+    (`llm_http.cpp` `thinking_budget`): as given (at least 1, not clamped; one
+    that is not an integer is passed over, one past INT64_MAX reads as 1).
+    When it is spent the channel is closed and the answer follows; a budget
+    at or past max_tokens leaves no room for an answer. An effort alone sets
+    no budget: Gemma has no effort levels, and the cloud copies of this model
+    (Venice, OpenRouter's providers) take an effort as a hint, so the model
+    thinks until it is done, within max_tokens. Nor does the vLLM-style
+    `chat_template_kwargs` switch.
+  - **Changed 2026-10-29 (owner).** Until then an effort was given
+    OpenRouter's share of max_tokens (low and minimal 20%, high 80%, else
+    50%, held between 1,024 and 32,000): the bot's chat "low" was 1,024
+    tokens, and from 10-28 09:10 to 10-29 01:30 51% of chat replies (1,084
+    of 2,115) spent all of it -- thinking cut off mid-thought, and replies
+    that went astray where the cloud copies, thinking freely, did not. The
+    bot's chat cap went from 2,500 to 4,000 output tokens at the same time,
+    room for full thinking and the answer (answers alone: median 278
+    tokens, 99th percentile about 1,040). The history below is of the old
+    rule.
+  - The bot's "low" was thus 1,024 tokens, and on prod's requests Gemma spent
     all of it on 45 of the 74 requests of the first 1x replay, 193 to 1,003
     on 17 more, and 3 on the other 12 (LLM_PROGRESS Block 14). The owner
     kept it as it is (2026-10-19), on the speed and the replies' quality
@@ -1293,7 +1293,8 @@ the card's own count is the authority here.
       closing quote, where the model writes `":` as one token, sent the
       answer astray. Not where log-probabilities are asked for.
 - **Reasoning.** The thinking channel is returned as `reasoning_content` (vLLM
-  shape), and the bot's effort setting is honoured.
+  shape). An explicit `reasoning.max_tokens` is a hard budget; an effort
+  alone is a hint and sets none (§ the reasoning switch above, 2026-10-29).
 
 ### 5.7 Speculative decoding
 

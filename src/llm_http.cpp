@@ -551,25 +551,22 @@ bool thinking_requested(const Json& body) {
     return false;
 }
 
-// The thought channel's token budget (LLM_DESIGN §5.6: the bot's effort is
-// honoured). Gemma has no effort levels of its own, so OpenRouter's mapping
-// is used, the shape the bot sends: an integer reasoning.max_tokens as given
-// (at least 1; one past INT64_MAX reads as negative, so 1), or the effort's
-// share of max_tokens (low and minimal 20%, high 80%; medium, enabled without
-// an effort and any other effort 50%), held between 1,024 and 32,000 tokens;
-// max_tokens is the request's max_completion_tokens, else its max_tokens, an
-// integer either (one that is not counts as none), else the context the
-// prompt leaves. When the budget is spent the engine closes the channel and
-// the answer follows. -1 (no budget) for the vLLM-style chat_template_kwargs
-// switch.
-std::int64_t thinking_budget(const Json& body, std::int64_t max_tokens) {
+// The thought channel's token budget (LLM_DESIGN §5.6): only an integer
+// reasoning.max_tokens sets one, as given (at least 1; one past INT64_MAX reads
+// as negative, so 1). When it is spent the engine closes the channel and the
+// answer follows. An effort alone sets none -- Gemma has no effort levels, and
+// the cloud copies of this model (Venice, OpenRouter's providers) take an
+// effort as a hint: the model thinks until it is done, within max_tokens.
+// (Owner 2026-10-29: the effort's share of max_tokens -- the bot's "low" became
+// 1,024 tokens -- cut 51% of chat replies' thinking off mid-thought, and the
+// replies went astray.) -1 (no budget) also for the vLLM-style
+// chat_template_kwargs switch.
+std::int64_t thinking_budget(const Json& body) {
     if (!body.contains("reasoning") || !body["reasoning"].is_object()) return -1;
     const auto& r = body["reasoning"];
     if (r.contains("max_tokens") && r["max_tokens"].is_number_integer())
         return std::max<std::int64_t>(1, r["max_tokens"].get<std::int64_t>());
-    const auto effort = r.contains("effort") && r["effort"].is_string() ? r["effort"].get<std::string>() : "medium";
-    const double share = effort == "low" || effort == "minimal" ? 0.2 : effort == "high" ? 0.8 : 0.5;
-    return std::clamp<std::int64_t>(static_cast<std::int64_t>(static_cast<double>(max_tokens) * share), 1024, 32000);
+    return -1;
 }
 
 // Client text is never read as control tokens. Every special token starts
@@ -743,7 +740,7 @@ ChatRequest parse_chat(const Json& body, LlmService& service, std::span<std::vec
         }
     }
     if (s.max_tokens < 1) bad_request("max_tokens must be at least 1");
-    s.thinking_budget = thinking ? thinking_budget(body, s.max_tokens) : -1;
+    s.thinking_budget = thinking ? thinking_budget(body) : -1;
     if (body.contains("logprobs") && body["logprobs"].is_boolean()) s.logprobs = body["logprobs"].get<bool>();
     if (body.contains("top_logprobs") && body["top_logprobs"].is_number_integer()) {
         s.top_logprobs = body["top_logprobs"].get<int>();

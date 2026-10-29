@@ -136,7 +136,6 @@ int main(int argc, char** argv) {
     const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     const char* shapes_file = argc > 2 ? argv[2] : "conv_shapes.txt";
     const bool residual = argc > 3 && std::string(argv[3]) == "residual";
-    // (Up mode has no cuDNN timing: the flag is off there, so the sums and ratios count ours.)
     const bool up = argc > 6 && std::string(argv[6]) == "up";
     const bool with_cudnn = (argc > 4 ? std::atoi(argv[4]) != 0 : true) && !up;
     const bool int8 = argc > 5 && std::string(argv[5]) == "int8";   // s8 operands (launch_int8_conv)
@@ -260,6 +259,7 @@ int main(int argc, char** argv) {
 
     std::printf("n\th\tw\tc\tk\tks\tstride\tvariant\tms\tcudnn_ms\tspeedup\trel_err\toutput_hash\n");
     double sum_dnn = 0, sum_best = 0;
+    int no_variant = 0;
     for (const auto& s : shapes) {
         const int pad = s.ks / 2;
         sdxlk::ConvGeom g;
@@ -338,11 +338,16 @@ int main(int argc, char** argv) {
                     s.ks, s.stride, best_name, best, t_dnn, speedup);
         std::fflush(stdout);
         sum_dnn += t_dnn;
-        sum_best += with_cudnn ? std::min(best, t_dnn) : best;
+        // (A shape no variant passed: counted apart, not as its 1e30 sentinel.)
+        if (best_name[0] == '-' && !with_cudnn)
+            ++no_variant;
+        else
+            sum_best += with_cudnn ? std::min(best, t_dnn) : best;
     }
     if (with_cudnn)
         std::printf("# sum: cudnn fp16 %.3f ms, best-of(fp8 ours, cudnn) %.3f ms\n", sum_dnn, sum_best);
     else
-        std::printf("# sum: best of ours %.3f ms (no cuDNN timing)\n", sum_best);
+        std::printf("# sum: best of ours %.3f ms (no cuDNN timing); %d shapes with no passing variant\n",
+                    sum_best, no_variant);
     return 0;
 }

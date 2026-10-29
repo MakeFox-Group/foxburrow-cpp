@@ -5,7 +5,9 @@
 // differ, so it is timed, not compared).
 //
 // nvcc -O3 -std=c++20 -arch=sm_89 fp8_conv_bench.cu -o fp8_conv_bench -lcudnn
-// fp8_conv_bench <cuda index> <shapes file> [plain|residual] [cudnn 1|0] [fp8|int8]
+// fp8_conv_bench <cuda index> <shapes file> [plain|residual] [cudnn 1|0] [fp8|int8] [up]
+//   up: the Upsample's convolution (nearest upsampling in the taps' addressing); shape lines
+//   "batch h w cin cout ks stride uh uw" with h w the source, uh uw the upsampled grid.
 //   int8: s8 operands on the same kernels (launch_int8_conv), checked exactly as fp8.
 //   residual: the Residual epilogue (+ R, the output's shape), as a ResBlock's second
 //   convolution takes its skip; cudnn 0: no cuDNN timing (a census for the table only).
@@ -135,6 +137,11 @@ int main(int argc, char** argv) {
     const bool residual = argc > 3 && std::string(argv[3]) == "residual";
     const bool with_cudnn = argc > 4 ? std::atoi(argv[4]) != 0 : true;
     const bool int8 = argc > 5 && std::string(argv[5]) == "int8";   // s8 operands (launch_int8_conv)
+    // up: the Upsample's convolution -- nearest upsampling folded into the taps' addressing
+    // (ConvGeom uh/uw/sh/sw, as sdxl_fp8::conv sets it). Shape lines carry two more fields,
+    // "... uh uw", the upsampled grid; h w are the source. Output lines print uh uw in h w's
+    // place (the grid the convolution runs over, as M is computed from); no cuDNN.
+    const bool up = argc > 6 && std::string(argv[6]) == "up";
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -148,13 +155,20 @@ int main(int argc, char** argv) {
 #undef V
     };
 
-    struct Shape { int n, h, w, c, k, ks, stride; };
+    struct Shape { int n, h, w, c, k, ks, stride, uh = 0, uw = 0; };
     std::vector<Shape> shapes;
     std::ifstream in(shapes_file);
-    for (Shape s; in >> s.n >> s.h >> s.w >> s.c >> s.k >> s.ks >> s.stride;) shapes.push_back(s);
+    for (Shape s; in >> s.n >> s.h >> s.w >> s.c >> s.k >> s.ks >> s.stride;) {
+        if (up && !(in >> s.uh >> s.uw)) break;
+        shapes.push_back(s);
+    }
+    // The grid the taps index: the upsampled one in up mode.
+    const auto grid_h = [&](const Shape& s) { return up ? s.uh : s.h; };
+    const auto grid_w = [&](const Shape& s) { return up ? s.uw : s.w; };
     size_t max_x = 0, max_w = 0, max_y = 0;
     for (const auto& s : shapes) {
-        const int oh = (s.h + 2 * (s.ks / 2) - s.ks) / s.stride + 1, ow = (s.w + 2 * (s.ks / 2) - s.ks) / s.stride + 1;
+        const int oh = (grid_h(s) + 2 * (s.ks / 2) - s.ks) / s.stride + 1,
+                  ow = (grid_w(s) + 2 * (s.ks / 2) - s.ks) / s.stride + 1;
         max_x = std::max(max_x, size_t(s.n) * s.h * s.w * s.c);
         max_w = std::max(max_w, size_t(s.k) * s.ks * s.ks * s.c);
         max_y = std::max(max_y, size_t(s.n) * oh * ow * s.k);
@@ -226,10 +240,17 @@ int main(int argc, char** argv) {
         const int pad = s.ks / 2;
         sdxlk::ConvGeom g;
         g.batch = s.n; g.h = s.h; g.w = s.w; g.c = s.c; g.ks = s.ks; g.stride = s.stride; g.pad = pad;
-        g.oh = (s.h + 2 * pad - s.ks) / s.stride + 1;
-        g.ow = (s.w + 2 * pad - s.ks) / s.stride + 1;
+        g.oh = (grid_h(s) + 2 * pad - s.ks) / s.stride + 1;
+        g.ow = (grid_w(s) + 2 * pad - s.ks) / s.stride + 1;
+        if (up) {
+            // (PyTorch's nearest scale for a target size, as sdxl_fp8::conv computes it.)
+            g.uh = s.uh;
+            g.uw = s.uw;
+            g.sh = static_cast<float>(s.h) / static_cast<float>(s.uh);
+            g.sw = static_cast<float>(s.w) / static_cast<float>(s.uw);
+        }
         const size_t ny = size_t(s.n) * g.oh * g.ow * s.k;
-        const float t_dnn = with_cudnn
+        const float t_dnn = with_cudnn && !up
             ? cudnn_best(dnn, s.n, s.h, s.w, s.c, s.k, s.ks, s.stride, pad, X16, W16, Y16, ws, ws_bytes) : 0.f;
         // Exact reference on sampled outputs.
         std::uniform_int_distribution<size_t> pick(0, ny - 1);
@@ -245,8 +266,12 @@ int main(int argc, char** argv) {
             double v = 0;
             for (int r = 0; r < s.ks; ++r)
                 for (int q = 0; q < s.ks; ++q) {
-                    const int iy = oy * s.stride + r - pad, ix = ox * s.stride + q - pad;
-                    if (iy < 0 || iy >= s.h || ix < 0 || ix >= s.w) continue;
+                    int iy = oy * s.stride + r - pad, ix = ox * s.stride + q - pad;
+                    if (iy < 0 || iy >= grid_h(s) || ix < 0 || ix >= grid_w(s)) continue;
+                    if (up) {   // (the source pixel nearest upsampling repeats there, as the kernel finds it)
+                        iy = std::min(static_cast<int>(std::floor(static_cast<float>(iy) * g.sh)), s.h - 1);
+                        ix = std::min(static_cast<int>(std::floor(static_cast<float>(ix) * g.sw)), s.w - 1);
+                    }
                     const float* xp = &fx[((size_t(b) * s.h + iy) * s.w + ix) * s.c];
                     const float* wp = &fw[((size_t(co) * s.ks + r) * s.ks + q) * s.c];
                     for (int c = 0; c < s.c; ++c) v += double(xp[c]) * wp[c];
@@ -277,13 +302,13 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < ny * 2; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
             float ms = -1.f;
             if (rel < 2e-3) ms = time_ms([&] { run(X, W, Y, bias, R, sa, sb, s.k, g); });
-            std::printf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%016llx\n", s.n, s.h, s.w, s.c, s.k,
-                        s.ks, s.stride, v.name, ms, t_dnn, ms > 0 && t_dnn > 0 ? t_dnn / ms : 0.f, rel,
-                        static_cast<unsigned long long>(hash));
+            std::printf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%016llx\n", s.n, grid_h(s),
+                        grid_w(s), s.c, s.k, s.ks, s.stride, v.name, ms, t_dnn,
+                        ms > 0 && t_dnn > 0 ? t_dnn / ms : 0.f, rel, static_cast<unsigned long long>(hash));
             if (ms > 0 && ms < best) best = ms, best_name = v.name;
         }
-        std::printf("BEST\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.n, s.h, s.w, s.c, s.k, s.ks,
-                    s.stride, best_name, best, t_dnn, t_dnn / best);
+        std::printf("BEST\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.n, grid_h(s), grid_w(s), s.c, s.k,
+                    s.ks, s.stride, best_name, best, t_dnn, t_dnn / best);
         std::fflush(stdout);
         sum_dnn += t_dnn;
         sum_best += with_cudnn ? std::min(best, t_dnn) : best;

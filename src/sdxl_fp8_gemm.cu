@@ -99,9 +99,12 @@ constexpr ConvVariant make_conv_variant(const char* name) {
             &sdxlk::launch_int8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
             &sdxlk::launch_int8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>};
 }
-// The variants the 4070 SUPER conv census picked (tools/sdxl_kernels/fp8_conv_bench over
-// every ResBlock convolution at the 80 heaviest prod image sizes, 18 variants each; the
-// greedy cover's first four -- the per-shape best of all 18 is 0.8% under the first alone).
+// The variants the conv censuses picked (tools/sdxl_kernels/fp8_conv_bench over every
+// ResBlock and resampling convolution at the 80 heaviest prod image sizes, 18 variants each).
+// The first four: the 4070 SUPER's greedy cover (the per-shape best of all 18 is 0.8% under
+// the first alone). The last three: the greedy cover's next over both cards once the 4070 Ti
+// was measured -- its compiled best-of was 2.0% over all 18's, now 0.08% (the 4070 SUPER's
+// 0.12% -> 0.05%).
 #define FB_CV(BM, BN, BK, WM, WN, ST, PR, GR, MB)                                                               \
     make_conv_variant<BM, BN, BK, WM, WN, ST, PR, GR, MB>("t" #BM "x" #BN "_k" #BK "_w" #WM "x" #WN "_s" #ST \
                                                           "_p" #PR "_g" #GR "_b" #MB)
@@ -110,6 +113,9 @@ const ConvVariant kConvVariants[] = {
     FB_CV(128, 256, 64, 64, 64, 3, 2, 8, 1),
     FB_CV(128, 128, 64, 64, 32, 3, 2, 4, 2),
     FB_CV(64, 64, 64, 32, 32, 4, 2, 8, 3),
+    FB_CV(256, 64, 64, 64, 32, 2, 2, 8, 2),
+    FB_CV(128, 128, 64, 64, 32, 3, 2, 8, 2),
+    FB_CV(128, 128, 64, 32, 64, 3, 2, 8, 2),
 };
 #undef FB_CV
 // A convolution the table lacks entirely runs this one.
@@ -132,9 +138,10 @@ struct Key {
 struct ConvKey {
     std::string card;
     int epilogue, cout, cin, ks, stride, bias;
+    int up = 0;   // the Upsample's convolution, over a nearest-upsampled grid (fp8convup lines)
     bool operator<(const ConvKey& o) const {
-        return std::tie(card, epilogue, cout, cin, ks, stride, bias) <
-               std::tie(o.card, o.epilogue, o.cout, o.cin, o.ks, o.stride, o.bias);
+        return std::tie(card, epilogue, cout, cin, ks, stride, bias, up) <
+               std::tie(o.card, o.epilogue, o.cout, o.cin, o.ks, o.stride, o.bias, o.up);
     }
 };
 
@@ -177,17 +184,24 @@ const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, 
 }
 
 // A residual-epilogue call with no line of its own (a ResBlock's conv1 taking the time
-// embedding) takes the same geometry's plain-epilogue choice: the main loop decides.
+// embedding) takes the same geometry's plain-epilogue choice: the main loop decides. An
+// upsampled call with no fp8convup line within reach takes the same GEMM shape's ordinary
+// choice (the same tiles over the same M, N, K; only the input's addressing differs).
 const ConvVariant* lookup_conv(const ConvKey& key, int m) {
     std::shared_lock lock(g_mutex);
-    auto it = g_conv_table.find(key);
-    if (it == g_conv_table.end() && key.epilogue == 1) {
-        auto plain = key;
-        plain.epilogue = 0;
-        it = g_conv_table.find(plain);
-    }
-    if (it == g_conv_table.end()) return nullptr;
-    return nearest_m(it->second, m);
+    const auto find = [&](ConvKey k) -> const ConvVariant* {
+        auto it = g_conv_table.find(k);
+        if (it == g_conv_table.end() && k.epilogue == 1) {
+            k.epilogue = 0;
+            it = g_conv_table.find(k);
+        }
+        return it == g_conv_table.end() ? nullptr : nearest_m(it->second, m);
+    };
+    if (const auto* v = find(key)) return v;
+    if (!key.up) return nullptr;
+    auto ordinary = key;
+    ordinary.up = 0;
+    return find(ordinary);
 }
 
 }  // namespace
@@ -206,8 +220,9 @@ void configure(bool handwritten, const std::filesystem::path& table) {
             std::vector<std::string> f;
             std::stringstream ss(line);
             for (std::string cell; std::getline(ss, cell, '\t');) f.push_back(cell);
-            // fp8conv <card> <epilogue> <M> <Cout> <Cin> <ks> <stride> <bias> <variant>
-            if (f.size() == 10 && f[0] == "fp8conv") {
+            // fp8conv <card> <epilogue> <M> <Cout> <Cin> <ks> <stride> <bias> <variant>, and
+            // fp8convup (the same fields) for the Upsamples' convolutions.
+            if (f.size() == 10 && (f[0] == "fp8conv" || f[0] == "fp8convup")) {
                 const auto* v = find_conv_variant(f[9]);
                 if (!v) {
                     ++unknown;
@@ -226,7 +241,7 @@ void configure(bool handwritten, const std::filesystem::path& table) {
                     ++malformed;
                     continue;
                 }
-                loaded_conv[ConvKey{f[1], epilogue, cout, cin, ks, stride, bias}][m] = v;
+                loaded_conv[ConvKey{f[1], epilogue, cout, cin, ks, stride, bias, f[0] == "fp8convup" ? 1 : 0}][m] = v;
                 ++conv_lines;
                 continue;
             }
@@ -409,7 +424,8 @@ bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& 
 
     const c10::cuda::CUDAGuard guard(device);
     const ConvKey key{card_identity(x_fp8.get_device()), has_residual ? 1 : 0, static_cast<int>(cout),
-                      static_cast<int>(c), static_cast<int>(ks), static_cast<int>(stride), has_bias ? 1 : 0};
+                      static_cast<int>(c), static_cast<int>(ks), static_cast<int>(stride), has_bias ? 1 : 0,
+                      upsampled ? 1 : 0};
     const auto* variant = lookup_conv(key, static_cast<int>(m));
     if (!variant) variant = find_conv_variant(kDefaultConv);
     if (!variant) return false;

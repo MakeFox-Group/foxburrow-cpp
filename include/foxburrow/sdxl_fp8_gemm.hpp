@@ -32,10 +32,13 @@ inline constexpr int64_t kGegluGroup = 64;
 void configure(bool handwritten, const std::filesystem::path& table);
 bool enabled() noexcept;
 
+// Or s8 operands (both kChar): x_scale [M] (one per activation row), w_scale [N] (one per
+// weight row), summed exactly in s32 -- the per-token s8 linears.
 // out must be a contiguous fp16 [M, N] (or [M, N/2] for Geglu) on x's device. Returns false
 // (out untouched) when the call is outside what the kernels cover: non-fp16 output, K not a
 // multiple of 128, N not a multiple of 8 (Geglu: of 128), operands not 16-byte aligned or
-// not all on x's device, scales other than one fp32 each, a card below sm_89.
+// not all on x's device, scales other than one fp32 each (e4m3) or per row (s8), a card
+// below sm_89.
 // geglu_amax (Geglu only, optional): receives a new fp32 [1] holding the largest |out|, the
 // value fp8::quantize_dynamic's max pass would find, for fp8::quantize_with_amax.
 bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_scale,

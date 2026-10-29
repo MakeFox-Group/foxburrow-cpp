@@ -270,6 +270,76 @@ void check_layer_norm(const torch::Device& device, int64_t rows, int64_t c, doub
     if (!ok) ++failures;
 }
 
+// Per-row s8 (the per-token s8 linears' input): fp8::quantize_rows_s8 against the torch
+// expression -- scale = row |max| / 127, value * (127 / max) rounded half to even -- byte
+// for byte; and fp8::layer_norm_rows_s8 against at::layer_norm then the same (an fp16 ulp
+// may move a value one step).
+void check_rows_s8(const torch::Device& device, int64_t rows, int64_t c) {
+    const auto half = torch::TensorOptions().dtype(torch::kHalf).device(device);
+    auto x = (torch::randn({rows, c}, half.dtype(torch::kFloat)) * 2).to(half);
+    x[3].zero_();   // a zero row: scale 1
+    const auto reference = [](const torch::Tensor& v) {
+        const auto f = v.to(torch::kFloat);
+        auto top = f.abs().amax(1, true);
+        top = torch::where(top.gt(0).logical_and(top.isfinite()), top, torch::ones_like(top));
+        const auto q = (f * (127.0f / top)).clamp(-127, 127).round().to(torch::kChar);
+        return std::pair{q, (top / 127.0f).reshape({-1})};
+    };
+    const auto got = foxburrow::fp8::quantize_rows_s8(x);
+    const auto [rq, rs] = reference(x);
+    const bool rows_ok = torch::equal(got.x_fp8, rq) && torch::equal(got.scale, rs);
+    const auto g = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.3 + 1).to(half);
+    const auto b = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.1).to(half);
+    const auto ln = foxburrow::fp8::layer_norm_rows_s8(x, g, b, 1e-5);
+    const auto [lq, ls] = reference(at::layer_norm(x, {c}, g, b, 1e-5));
+    const auto step = (ln.x_fp8.to(torch::kInt) - lq.to(torch::kInt)).abs();
+    const int64_t far = step.gt(1).sum().item<int64_t>();
+    const double fraction = step.gt(0).to(torch::kFloat).mean().item<double>();
+    const bool ln_ok = far == 0 && fraction < 0.01 && (ln.scale - ls).abs().le(ls * 1e-3).all().item<bool>();
+    char name[96];
+    std::snprintf(name, sizeof name, "s8 rows %ldx%ld", static_cast<long>(rows), static_cast<long>(c));
+    std::printf("%-40s %s  rows %s; layernorm rows %.4f%% differ (by one step at most: %s)\n", name,
+                rows_ok && ln_ok ? "ok  " : "FAIL", rows_ok ? "byte-identical" : "DIFFER", fraction * 100,
+                far == 0 ? "yes" : "NO");
+    if (!rows_ok || !ln_ok) ++failures;
+}
+
+// The per-token s8 GEMM (sdxl_fp8::gemm on kChar operands, per-row scales) against fp32 of
+// the same s8 values: plain, residual and GEGLU epilogues.
+void check_s8_gemm(const torch::Device& device, int64_t m, int64_t n, int64_t k) {
+    using foxburrow::sdxl_fp8::Epilogue;
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
+    const auto x = foxburrow::fp8::quantize_rows_s8((torch::randn({m, k}, f32) * 3).to(torch::kHalf));
+    const auto wf = torch::randn({n, k}, f32) * 0.02;
+    const auto w_scale = (wf.abs().amax(1) / 127).contiguous();
+    const auto wq = (wf / w_scale.unsqueeze(1)).round().clamp(-127, 127).to(torch::kChar).contiguous();
+    const auto bias = (torch::randn({n}, f32) * 0.1).to(torch::kHalf);
+    const auto skip = torch::randn({m, n}, f32).to(torch::kHalf);
+    const auto product = at::matmul(x.x_fp8.to(torch::kFloat) * x.scale.unsqueeze(1),
+                                     (wq.to(torch::kFloat) * w_scale.unsqueeze(1)).t()) + bias.to(torch::kFloat);
+    for (const auto epilogue : {Epilogue::Plain, Epilogue::Residual, Epilogue::Geglu}) {
+        const bool geglu = epilogue == Epilogue::Geglu;
+        auto out = at::empty({m, geglu ? n / 2 : n}, f32.dtype(torch::kHalf));
+        const bool ran = foxburrow::sdxl_fp8::gemm(x.x_fp8, wq, x.scale, w_scale, bias,
+                                                   epilogue == Epilogue::Residual ? skip : torch::Tensor{}, epilogue, out);
+        torch::Tensor ref = product;
+        if (epilogue == Epilogue::Residual) ref = product.to(torch::kHalf).to(torch::kFloat) + skip.to(torch::kFloat);
+        if (geglu) {   // interleaved groups of 64: [value | gate] per 128 columns
+            const auto h = product.to(torch::kHalf).to(torch::kFloat).reshape({m, n / 128, 2, 64});
+            const auto value = h.select(2, 0), gate = h.select(2, 1);
+            ref = (value * at::gelu(gate)).reshape({m, n / 2});
+        }
+        const float peak = ref.abs().max().item<float>();
+        const float err = ran ? (out.to(torch::kFloat) - ref).abs().max().item<float>() : -1.0f;
+        const bool ok = ran && err <= 2e-3f * peak;
+        char name[96];
+        std::snprintf(name, sizeof name, "s8 gemm %ldx%ldx%ld %s", static_cast<long>(m), static_cast<long>(n),
+                      static_cast<long>(k), geglu ? "geglu" : epilogue == Epilogue::Residual ? "+skip" : "plain");
+        std::printf("%-40s %s  max err %.3g of %.3g%s\n", name, ok ? "ok  " : "FAIL", err, peak, ran ? "" : "  REFUSED");
+        if (!ok) ++failures;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -318,6 +388,11 @@ int main(int argc, char** argv) {
     check_layer_norm(device, 2 * 1023, 1280, 0.05);       // odd rows, small spread
     check_layer_norm(device, 2 * 16384, 640, 20.0);
     check_layer_norm(device, 2 * 512, 640, 1.0, /*special=*/true);
+    check_rows_s8(device, 8192, 640);
+    check_rows_s8(device, 2047, 1280);
+    check_s8_gemm(device, 8192, 1280, 1280);
+    check_s8_gemm(device, 4095, 5120, 640);      // partial M tile
+    check_s8_gemm(device, 77, 2560, 1280);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

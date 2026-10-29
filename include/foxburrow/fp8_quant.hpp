@@ -56,6 +56,12 @@ DynQuant quantize_with_amax(const at::Tensor& x, const at::Tensor& amax);
 // this kernel's own, so a value can differ from at::layer_norm's by an fp16 ulp. CUDA and
 // metadata allocate the same tensors (metadata also the unfused path's fp16 output).
 DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps);
+// Per-token s8 for the s8 linears: x_fp8 is kChar [rows, C] (x's rows), scale fp32 [rows]
+// = each row's |max| / 127 (1 for a zero row), values rounded half to even (a NaN to 0).
+// x: contiguous fp16, C % 8 == 0, C <= 2048, 16-byte aligned. One launch.
+DynQuant quantize_rows_s8(const at::Tensor& x);
+// The same of each row's LayerNorm (affine, eps), its fp16 value as layer_norm_dynamic's.
+DynQuant layer_norm_rows_s8(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps);
 
 // An e4m3 tensor as bf16 or fp16, exactly, in one launch. (The stock dtype
 // conversion of an fp8 tensor on a card goes through the generic per-element

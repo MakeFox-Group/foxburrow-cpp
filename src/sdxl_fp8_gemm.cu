@@ -32,15 +32,21 @@ using Launch = cudaError_t (*)(const uint8_t*, const uint8_t*, __half*, const __
 struct Variant {
     const char* name;
     Launch plain, residual, geglu;   // geglu is null where a tile cannot hold whole value/gate groups
+    // The same tiles on s8 operands with per-row scales (launch_int8_gemm).
+    Launch int8_plain, int8_residual, int8_geglu;
 };
 
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 constexpr Variant make_variant(const char* name) {
-    Launch geglu = nullptr;
-    if constexpr (BN % (2 * sdxlk::kGegluGroup) == 0)
+    Launch geglu = nullptr, int8_geglu = nullptr;
+    if constexpr (BN % (2 * sdxlk::kGegluGroup) == 0) {
         geglu = &sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kGeglu, PR, GR, MB>;
+        int8_geglu = &sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kGeglu, PR, GR, MB>;
+    }
     return {name, &sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
-            &sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>, geglu};
+            &sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>, geglu,
+            &sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
+            &sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>, int8_geglu};
 }
 
 // The variants the 4070 SUPER censuses picked (tools/sdxl_kernels: the greedy cover of the
@@ -259,13 +265,18 @@ bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
 bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_scale, const at::Tensor& w_scale,
           const at::Tensor& bias, const at::Tensor& residual, Epilogue epilogue, at::Tensor& out,
           at::Tensor* geglu_amax) {
-    if (!x_fp8.is_cuda() || x_fp8.scalar_type() != at::kFloat8_e4m3fn || w_fp8.scalar_type() != at::kFloat8_e4m3fn)
+    // e4m3 operands with one scale each, or s8 operands (int8: kChar) with one scale per
+    // activation row and one per weight row.
+    const bool int8 = x_fp8.scalar_type() == at::kChar;
+    if (!x_fp8.is_cuda() || (!int8 && x_fp8.scalar_type() != at::kFloat8_e4m3fn) ||
+        w_fp8.scalar_type() != x_fp8.scalar_type())
         return false;
     if (out.scalar_type() != at::kHalf || !out.is_contiguous() || !x_fp8.is_contiguous() || !w_fp8.is_contiguous())
         return false;
-    if (x_scale.scalar_type() != at::kFloat || w_scale.scalar_type() != at::kFloat || x_scale.numel() != 1 ||
-        w_scale.numel() != 1)
+    if (x_scale.scalar_type() != at::kFloat || w_scale.scalar_type() != at::kFloat || !x_scale.is_contiguous() ||
+        !w_scale.is_contiguous())
         return false;
+    if (!int8 && (x_scale.numel() != 1 || w_scale.numel() != 1)) return false;
     // Every operand on x's device, and 16-byte aligned for the kernels' cp.async and
     // vector loads and stores (the bias is read in half2 pairs).
     const auto device = x_fp8.device();
@@ -283,6 +294,7 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
     if (props->major * 10 + props->minor < 89) return false;
     const int64_t K = x_fp8.size(-1), M = x_fp8.numel() / K, N = w_fp8.size(0);
     if (w_fp8.size(1) != K || K % 128 || N % 8 || M <= 0 || M > INT32_MAX || N > INT32_MAX) return false;
+    if (int8 && (x_scale.numel() != M || w_scale.numel() != N)) return false;
     if (epilogue == Epilogue::Geglu && (N % (2 * sdxlk::kGegluGroup) || out.numel() != M * (N / 2))) return false;
     if (epilogue != Epilogue::Geglu && out.numel() != M * N) return false;
     const bool has_bias = bias.defined() && bias.numel() > 0;
@@ -297,9 +309,10 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
                                  static_cast<int>(N), static_cast<int>(K), has_bias);
     if (!variant && epilogue == Epilogue::Geglu) variant = find_variant(kDefaultGeglu);
     if (!variant) return false;
-    const Launch launch = epilogue == Epilogue::Plain      ? variant->plain
-                          : epilogue == Epilogue::Residual ? variant->residual
-                                                           : variant->geglu;
+    // (s8 runs the e4m3 table's choice of tiles.)
+    const Launch launch = epilogue == Epilogue::Plain      ? (int8 ? variant->int8_plain : variant->plain)
+                          : epilogue == Epilogue::Residual ? (int8 ? variant->int8_residual : variant->residual)
+                                                           : (int8 ? variant->int8_geglu : variant->geglu);
     if (!launch) return false;
     const auto stream = at::cuda::getCurrentCUDAStream(x_fp8.get_device()).stream();
     // The GEGLU epilogue's |max| (float bits, atomicMax from zero) rides in the kernel's Ds.

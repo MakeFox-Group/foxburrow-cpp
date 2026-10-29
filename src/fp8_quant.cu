@@ -449,6 +449,130 @@ DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const 
     return {out, scale};
 }
 
+// ---- per-row s8 (the per-token s8 linears) -------------------------------------------
+//
+// One warp per row, the row held in registers (at most kLnMaxVec * 256 halves): its |max|,
+// scale = max / 127, and each value * (127 / max) rounded half to even -- one read, one
+// write, one launch. With `layer_norm`, the row is first that row's LayerNorm, rounded to
+// fp16 as at::layer_norm stores it (ln_value, as layer_norm_dynamic).
+namespace {
+__device__ __forceinline__ int8_t to_s8(float v) {
+    // (NaN: 0; the clamp keeps the cast defined.)
+    return v != v ? int8_t{0} : static_cast<int8_t>(__float2int_rn(fminf(fmaxf(v, -127.0f), 127.0f)));
+}
+
+template <bool LAYER_NORM>
+__global__ void rows_s8_kernel(const __half* __restrict__ x, const __half* __restrict__ gamma,
+                               const __half* __restrict__ beta, int8_t* __restrict__ out, float* __restrict__ scale,
+                               int64_t rows, int C, float eps) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int vecs = C / 8;
+    for (int64_t row = (int64_t)blockIdx.x * (kThreads / 32) + warp; row < rows;
+         row += (int64_t)gridDim.x * (kThreads / 32)) {
+        const uint4* src = reinterpret_cast<const uint4*>(x + row * C);
+        float v[kLnMaxVec][8];
+#pragma unroll
+        for (int i = 0; i < kLnMaxVec; ++i) {
+            const int c = lane + i * 32;
+            if (c < vecs) {
+                const uint4 raw = src[c];
+                const __half* h = reinterpret_cast<const __half*>(&raw);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) v[i][e] = __half2float(h[e]);
+            }
+        }
+        if constexpr (LAYER_NORM) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kLnMaxVec; ++i)
+                if (lane + i * 32 < vecs)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) sum += v[i][e];
+            const float mean = warp_sum(sum) / C;
+            float squares = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kLnMaxVec; ++i)
+                if (lane + i * 32 < vecs)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float d = v[i][e] - mean;
+                        squares += d * d;
+                    }
+            const float rstd = rsqrtf(warp_sum(squares) / C + eps);
+#pragma unroll
+            for (int i = 0; i < kLnMaxVec; ++i) {
+                const int c = lane + i * 32;
+                if (c < vecs)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int col = c * 8 + e;
+                        v[i][e] = __half2float(__float2half_rn(
+                            ln_value(v[i][e], mean, rstd, __half2float(gamma[col]), __half2float(beta[col]))));
+                    }
+            }
+        }
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kLnMaxVec; ++i)
+            if (lane + i * 32 < vecs)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(v[i][e]));
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        // (A zero row: scale 1; an Inf: its row saturates, as quantize_dynamic's clamp does.)
+        const float top = (isfinite(amax) && amax > 0.0f) ? amax : 1.0f;
+        const float inv = 127.0f / top;
+        if (lane == 0) scale[row] = top / 127.0f;
+        uint2* dst = reinterpret_cast<uint2*>(out + row * C);
+#pragma unroll
+        for (int i = 0; i < kLnMaxVec; ++i) {
+            const int c = lane + i * 32;
+            if (c < vecs) {
+                uint2 packed;
+                int8_t* q = reinterpret_cast<int8_t*>(&packed);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) q[e] = to_s8(v[i][e] * inv);
+                dst[c] = packed;
+            }
+        }
+    }
+}
+
+DynQuant rows_s8(const at::Tensor& x, const at::Tensor* gamma, const at::Tensor* beta, double eps) {
+    TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous() && x.dim() >= 1, "s8 rows: contiguous fp16 input");
+    const int64_t C = x.size(-1), rows = x.numel() / std::max<int64_t>(C, 1);
+    TORCH_CHECK(C > 0 && C % 8 == 0 && C <= kLnMaxVec * 256 && rows > 0, "s8 rows: rows of 8k <= 2048 halves");
+    if (gamma)
+        for (const auto* p : {gamma, beta})
+            TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == C && p->is_contiguous() &&
+                            p->device() == x.device(),
+                        "s8 LayerNorm rows: fp16 affine parameters of the row's width");
+    const auto out = at::empty({rows, C}, x.options().dtype(at::kChar));
+    const auto scale = at::empty({rows}, x.options().dtype(at::kFloat));
+    if (x.is_meta()) return {out, scale};
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.const_data_ptr()) % 16 == 0, "s8 rows: 16-byte aligned input");
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = static_cast<int>(std::min<int64_t>((rows + kThreads / 32 - 1) / (kThreads / 32), 65535));
+    const auto* xp = reinterpret_cast<const __half*>(x.const_data_ptr());
+    if (gamma)
+        rows_s8_kernel<true><<<blocks, kThreads, 0, stream>>>(
+            xp, reinterpret_cast<const __half*>(gamma->const_data_ptr()),
+            reinterpret_cast<const __half*>(beta->const_data_ptr()), out.data_ptr<int8_t>(), scale.data_ptr<float>(),
+            rows, static_cast<int>(C), static_cast<float>(eps));
+    else
+        rows_s8_kernel<false><<<blocks, kThreads, 0, stream>>>(xp, nullptr, nullptr, out.data_ptr<int8_t>(),
+                                                              scale.data_ptr<float>(), rows, static_cast<int>(C), 0.0f);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out, scale};
+}
+}  // namespace
+
+DynQuant quantize_rows_s8(const at::Tensor& x) { return rows_s8(x, nullptr, nullptr, 0.0); }
+
+DynQuant layer_norm_rows_s8(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps) {
+    return rows_s8(x, &gamma, &beta, eps);
+}
+
 DynQuant quantize_with_amax(const at::Tensor& x_in, const at::Tensor& amax) {
     // The quantise launch of quantize_dynamic alone, its maximum one "partial row": the
     // block reduction over one value is that value, so the scale and every byte are what

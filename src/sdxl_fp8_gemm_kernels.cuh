@@ -123,6 +123,9 @@ __device__ __forceinline__ __half geglu_value(__half value, __half gate) {
 //              of an add. Ada has no block-scaled mma; this is the DeepGEMM arrangement.
 //              64, not 128: the GEGLU epilogue's 128-column tile holds exactly 64 output
 //              columns of a row, so it can quantise its own output block in place.
+//         2 -- scale_a is [M] fp32, one scale per row (per token), applied in the epilogue
+//              (a row's scale is constant along K, so it factors out of the sum): the
+//              per-token s8 linears' form (INT8 = 1, nothing to promote).
 // A convolution as an implicit GEMM (CONV = 1): A is the NHWC e4m3 input [batch, h, w, c],
 // rows are output pixels (M = batch * oh * ow, NHWC order), K runs (tap, input channel) with
 // taps = ks * ks, and B is the weight [Cout, ks, ks, c] -- K-contiguous like a linear's.
@@ -152,9 +155,9 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
                 const __half* __restrict__ bias, const __half* __restrict__ R, const float* __restrict__ scale_a,
                 const float* __restrict__ scale_b, int M, int N, int K, uint8_t* __restrict__ Dq,
                 float* __restrict__ Ds, ConvGeom geom) {
-    static_assert(ASCALE == 0 || (PROMOTE > 0 && (kActBlock / 32) % (PROMOTE > 0 ? PROMOTE : 1) == 0),
+    static_assert(ASCALE != 1 || (PROMOTE > 0 && (kActBlock / 32) % (PROMOTE > 0 ? PROMOTE : 1) == 0),
                   "block scales need promotion within a block");
-    static_assert(INT8 == 0 || (PROMOTE == 0 && ASCALE == 0), "s32 accumulates exactly: nothing to promote");
+    static_assert(INT8 == 0 || (PROMOTE == 0 && ASCALE != 1), "s32 accumulates exactly: nothing to promote");
     constexpr int CHUNKS = BK / 16;
     constexpr int KSTEPS = BK / 32;
     constexpr int WARPS_N = BN / WN;
@@ -297,7 +300,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     // Where a k tile holds whole promotion intervals, they sit at fixed steps of the unrolled
     // loop: promote after steps PROMOTE-1, 2*PROMOTE-1, ... and begin each interval with a
     // C = 0 mma (FIXED). Otherwise the running count above decides.
-    constexpr bool FIXED = INT8 == 0 && ASCALE == 0 && PROMOTE > 0 && KSTEPS % (PROMOTE > 0 ? PROMOTE : 1) == 0;
+    constexpr bool FIXED = INT8 == 0 && ASCALE != 1 && PROMOTE > 0 && KSTEPS % (PROMOTE > 0 ? PROMOTE : 1) == 0;
     for (int kt = 0; kt < k_tiles; ++kt) {
         cp_async_wait<STAGES - 2>();
         __syncthreads();
@@ -373,7 +376,8 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
 
     // (Block scales were applied at promotion; only the weight's remains. Per-column weight
     // scales multiply in per column below.)
-    const float alpha = (ASCALE == 1 ? 1.f : scale_a[0]) * (WCOL == 1 ? 1.f : scale_b[0]);
+    // (Per-row scales, ASCALE 2, multiply in per row below.)
+    const float alpha = (ASCALE != 0 ? 1.f : scale_a[0]) * (WCOL == 1 ? 1.f : scale_b[0]);
     const int g = lane >> 2, t = lane & 3;
     // Stage alpha * sum + bias as fp16 in shared memory, [BM][BN + 8] (the pad breaks
     // bank conflicts between the row pairs a thread writes).
@@ -407,7 +411,14 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
                 const float s1 = FIXED ? total[i][j][2 * h + 1]
                                  : PROMOTE > 0 ? total[i][j][2 * h + 1] + acc[i][j][2 * h + 1]
                                                : static_cast<float>(acc[i][j][2 * h + 1]);
-                *reinterpret_cast<__half2*>(sD + rl * SP + cl) = __floats2half2_rn(s0 * a0 + b0, s1 * a1 + b1);
+                if constexpr (ASCALE == 2) {
+                    // sum * (row scale * column scale) + bias. (Rows past M are never stored.)
+                    const float ra = scale_a[min(block_m + rl, M - 1)];
+                    *reinterpret_cast<__half2*>(sD + rl * SP + cl) =
+                        __floats2half2_rn(s0 * (ra * a0) + b0, s1 * (ra * a1) + b1);
+                } else {
+                    *reinterpret_cast<__half2*>(sD + rl * SP + cl) = __floats2half2_rn(s0 * a0 + b0, s1 * a1 + b1);
+                }
             }
     }
     __syncthreads();
@@ -555,6 +566,17 @@ cudaError_t launch_fp8_impl(const uint8_t* A, const uint8_t* B, __half* D, const
     const int blocks = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
     kernel<<<blocks, threads, smem, stream>>>(A, B, D, bias, R, sa, sb, M, N, K, Dq, Ds, geom);
     return cudaGetLastError();
+}
+
+// The per-token s8 linear: A = s8 [M, K] with one fp32 scale per row (sa, [M]), B = s8 [N, K]
+// with one per output row (sb, [N]); D = sum * sa[m] * sb[n] (+ bias) (+ R), summed exactly in
+// s32. (PROMOTE is ignored.) Dq/Ds as launch_fp8_gemm's (Ds: kGeglu's |max| output).
+template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1>
+cudaError_t launch_int8_gemm(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R,
+                             const float* sa, const float* sb, int M, int N, int K, cudaStream_t stream,
+                             uint8_t* Dq = nullptr, float* Ds = nullptr) {
+    return launch_fp8_impl<BM, BN, BK, WM, WN, STAGES, EPI, 0, GROUP, MINB, 2, 0, 1, 1>(
+        A, B, D, bias, R, sa, sb, M, N, K, stream, Dq, Ds, ConvGeom{});
 }
 
 // D[M,N] = A . B^T as above (linears).

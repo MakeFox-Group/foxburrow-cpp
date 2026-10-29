@@ -443,7 +443,9 @@ void check_s8_geglu_linear(const torch::Device& device, int64_t m, int64_t n, in
     {
         foxburrow::train::StageThreadAutograd step;
         torch::AutoGradMode grad(true);
-        struct ArmedChecks {   // (disarmed however the block leaves)
+        // (Disarmed however the block leaves: set to 0, not restored -- nothing in this tool
+        // arms them before, and train_autograd has no getter.)
+        struct ArmedChecks {
             ArmedChecks() { foxburrow::train::set_kernel_checks(1); }
             ~ArmedChecks() { foxburrow::train::set_kernel_checks(0); }
         } armed;

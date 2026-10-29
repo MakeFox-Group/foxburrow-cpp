@@ -263,6 +263,8 @@ int main(int argc, char** argv) {
         return worst / std::max(scale, 1e-9);
     };
     double sum_today = 0, sum_fused = 0;
+    // (identical: yes; NO, the fused bytes differ from the plain GEMM then geglu; INEXACT, s8
+    // mode's plain GEMM is off the exact s8 product.)
     std::printf("M\tN\tK\tvariant\tfused_ms\ttoday_ms\tspeedup\tidentical\n");
     for (const auto& s : shapes) {
         const int W = s.n / 2;
@@ -279,7 +281,8 @@ int main(int argc, char** argv) {
             if (v.plain(A, B, H, bias, one, s.m, s.n, s.k) != cudaSuccess) continue;
             CHECK(cudaDeviceSynchronize());
             // (1e-3 of the largest sampled value: above an fp16 output's rounding.)
-            const bool exact = !g_int8 || s8_plain_error(s.m, s.n, s.k) <= 1e-3;
+            const double plain_error = g_int8 ? s8_plain_error(s.m, s.n, s.k) : 0.0;
+            const bool exact = plain_error <= 1e-3;
             geglu_interleaved_ref<<<geglu_blocks, 256>>>(H, Oref, s.m, W);
             CHECK(cudaMemset(O, 0xff, outs * 2));
             if (v.fused(A, B, O, bias, one, s.m, s.n, s.k) != cudaSuccess) continue;
@@ -290,7 +293,7 @@ int main(int argc, char** argv) {
             float t = 1e30f;
             if (same) t = time_ms([&] { v.fused(A, B, O, bias, one, s.m, s.n, s.k); });
             std::printf("%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%s\n", s.m, s.n, s.k, v.name, same ? t : -1.f, today,
-                        same ? today / t : 0.f, same ? "yes" : "NO");
+                        same ? today / t : 0.f, same ? "yes" : exact ? "NO" : "INEXACT");
             if (t < best) best = t, best_name = v.name;
         }
         std::printf("BEST\t%d\t%d\t%d\t%s\t%.4f\ttoday %.4f (gemm %.4f + geglu %.4f)\t%.3f\n", s.m, s.n, s.k,

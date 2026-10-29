@@ -352,9 +352,10 @@ int main(int argc, char** argv) {
             const double limit = g_blockscale ? 1.5e-3 : g_int8 ? 1e-3 : cublas_err + 3e-4;
             if (ours_err <= limit) t = time_ms([&] { v.run(A, B, D, b, one, one, s.m, s.n, s.k, 0); });
             // (In s8 mode cuBLAS multiplied the bytes as e4m3: its error means nothing, "-".)
+            char cublas_cell[32] = "-";
+            if (!g_int8) std::snprintf(cublas_cell, sizeof cublas_cell, "%.2e", cublas_err);
             std::printf("%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%s\n", s.m, s.n, s.k, s.bias, v.name,
-                        t < 1e29f ? t : -1.f, tc, t < 1e29f ? tc / t : 0.f, ours_err,
-                        g_int8 ? "-" : std::to_string(cublas_err).c_str());
+                        t < 1e29f ? t : -1.f, tc, t < 1e29f ? tc / t : 0.f, ours_err, cublas_cell);
             if (t < best) best = t, best_name = v.name;
         }
         std::printf("BEST\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.m, s.n, s.k, s.bias, best_name, best, tc,

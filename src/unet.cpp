@@ -136,20 +136,26 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
     // call of each convolution is logged.
     const auto probe = [&](int which, nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, const torch::Tensor& input,
                            const torch::Tensor& got, const torch::Tensor& scale) {
-        if (!runtime_tuning().sdxl.fp8_conv_probe || input.is_meta()) return;
-        static std::mutex mu;
-        static std::map<const void*, int> calls, ids;
+        if (!runtime_tuning().sdxl.fp8_conv_probe) return;
+        // (The metadata replay runs the reference too, so the stage plan declares its
+        // convolutions and storage; it logs nothing.)
         int call = 0, id = 0;
-        {
+        if (!input.is_meta()) {
+            static std::mutex mu;
+            static std::map<const void*, int> calls, ids;
             std::lock_guard lock(mu);
             call = calls[&conv]++;
             id = ids.emplace(&conv, static_cast<int>(ids.size())).first->second;
+            if (call % 10) return;
         }
-        if (call % 10) return;
         torch::NoGradGuard no_grad;
-        const auto activation = norm.forward_silu(input).to(torch::kFloat);
-        const auto reference = conv.forward(activation.to(input.scalar_type())).to(torch::kFloat);
-        const auto diff = (got.to(torch::kFloat) - reference).abs();
+        const auto activation_device = norm.forward_silu(input);
+        const auto reference_device = conv.forward(activation_device);
+        if (input.is_meta()) return;
+        // (The statistics on the host: no device storage the plan did not declare.)
+        const auto activation = activation_device.to(torch::kCPU).to(torch::kFloat);
+        const auto reference = reference_device.to(torch::kCPU).to(torch::kFloat);
+        const auto diff = (got.to(torch::kCPU).to(torch::kFloat) - reference).abs();
         const auto magnitude = reference.abs();
         // The activation: its bound (the tensor's quantisation range), its rms, and the
         // median over channels of each channel's own largest magnitude.

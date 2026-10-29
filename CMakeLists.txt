@@ -31,7 +31,12 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     # "no kernel image is available for execution on the device", which the
     # sticky-context rule turns into that GPU being offline until restart.
     # That is exactly how Maltose silently lost its fastest card.
-    set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120-real 120-virtual)
+    #
+    # 120a, not 120: the RTX 50 cards' code is built for sm_120a, whose arch-specific
+    # instructions include the block-scaled FP8 MMA -- the only FP8 form with an fp32
+    # accumulator those GeForce cards run at full rate (sdxl_fp8_gemm_kernels.cuh mma_e4m3).
+    # sm_120a code runs on every sm_120 card; 120-virtual stays for later architectures.
+    set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120a-real 120-virtual)
 endif()
 
 # CUDA HOST COMPILER — decided BEFORE project(), because that is where CMake
@@ -183,7 +188,7 @@ find_package(Torch REQUIRED)
 
 if(NOT DEFINED CACHE{TORCH_CUDA_ARCH_LIST} AND NOT DEFINED ENV{TORCH_CUDA_ARCH_LIST})
     string(REGEX REPLACE "-gencode[= ]arch=[^ ]+" "" CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
-    set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120-real 120-virtual)
+    set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120a-real 120-virtual)
     message(STATUS "CUDA archs reasserted after Torch: ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 

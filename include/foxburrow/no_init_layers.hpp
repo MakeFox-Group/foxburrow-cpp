@@ -2001,8 +2001,8 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         // A clone of an fp8 shell (Cloneable::clone resets the copy, then copies every
         // registered tensor's data by name) needs the fp8 buffers registered too.
         if (fp8_registered_) {
-            weight_fp8 = register_buffer("weight_fp8", construction_empty({0},
-                torch::TensorOptions().dtype(torch::kFloat8_e4m3fn)));
+            weight_fp8 = register_buffer(fp8_int8_ ? "weight_int8" : "weight_fp8", construction_empty({0},
+                torch::TensorOptions().dtype(fp8_int8_ ? torch::kChar : torch::kFloat8_e4m3fn)));
             weight_scale = register_buffer("weight_scale", construction_empty({0},
                 torch::TensorOptions().dtype(torch::kFloat32)));
         }
@@ -2076,19 +2076,25 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     // with per-output-channel fp32 `weight_scale` [Cout] (sdxl_fp8_conv_selected), and no
     // `weight`. Shaped as such before the load, as LinearImpl::prepare_fp8_shell, so the
     // load is a straight fp8 copy.
-    void prepare_fp8_shell() {
+    // int8 ([sdxl] fp8_conv_format = int8): s8 `weight_int8` in place of `weight_fp8`, the
+    // same layout and scales; the member weight_fp8 holds either.
+    void prepare_fp8_shell(bool int8 = false) {
         if (fp8_) return;
         if (!fp8_registered_) {
             const auto k = kernel_size_;
-            weight_fp8 = register_buffer("weight_fp8", construction_empty(
-                {out_channels_, k, k, in_channels_ / groups_}, torch::TensorOptions().dtype(torch::kFloat8_e4m3fn)));
+            weight_fp8 = register_buffer(int8 ? "weight_int8" : "weight_fp8", construction_empty(
+                {out_channels_, k, k, in_channels_ / groups_},
+                torch::TensorOptions().dtype(int8 ? torch::kChar : torch::kFloat8_e4m3fn)));
             weight_scale = register_buffer("weight_scale", construction_empty(
                 {out_channels_}, torch::TensorOptions().dtype(torch::kFloat32)));
             fp8_registered_ = true;
+            fp8_int8_ = int8;
         }
         bind_inference_tensor(weight, construction_empty({0}, weight.options()));
         fp8_ = true;
     }
+    // Whether the shell's weight is s8 (its input must be too: GroupNorm writes either).
+    bool fp8_int8() const { return fp8_int8_; }
     bool fp8_ready() const { return fp8_ && weight_fp8.defined() && weight_fp8.numel() > 0; }
 
     // Whether forward_fp8 may take this input: an fp8 weight, fp16 activations and bias,
@@ -2099,12 +2105,16 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
             || input.dim() != 4 || input.scalar_type() != at::kHalf || (bias.defined() && bias.scalar_type() != at::kHalf)
             || (at::GradMode::is_enabled() && input.requires_grad()) || train::AdapterScope::find(this))
             return false;
-        if (input.size(1) != in_channels_ || in_channels_ % 64 || out_channels_ % 8 || stride_ <= 0) return false;
+        if (input.size(0) <= 0 || input.size(1) != in_channels_ || in_channels_ % 64 || out_channels_ % 8
+            || stride_ <= 0 || padding_ < 0 || kernel_size_ * kernel_size_ * in_channels_ > INT32_MAX
+            || input.size(2) > INT32_MAX || input.size(3) > INT32_MAX)
+            return false;
         const auto oh = (input.size(2) + 2 * padding_ - kernel_size_) / stride_ + 1;
         const auto ow = (input.size(3) + 2 * padding_ - kernel_size_) / stride_ + 1;
         if (oh <= 0 || ow <= 0 || input.size(0) * oh * ow > INT32_MAX) return false;
-        // (A metadata replay outside a planning scope has no card to ask; the shell exists
-        // only where the load kept it, a card with e4m3 tensor cores.)
+        // The card: a metadata replay inside a planning scope asks the scope's card (as
+        // has_fp8_tensorcores does for Meta); outside one there is no card to ask, and the
+        // shell exists only where the load kept it, a card with e4m3 tensor cores.
         return (input.is_meta() && !MetaOperatorPlanningScope::current()) || fp8::has_fp8_tensorcores(input.device());
     }
 
@@ -2147,8 +2157,7 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         }
         bind_inference_tensor(weight, dense);
         // (set_data through bind_inference_tensor: the buffer map holds these tensors.)
-        bind_inference_tensor(weight_fp8, torch::empty({0}, torch::TensorOptions()
-                                                  .dtype(torch::kFloat8_e4m3fn).device(device)));
+        bind_inference_tensor(weight_fp8, torch::empty({0}, weight_fp8.options().device(device)));
         bind_inference_tensor(weight_scale, torch::empty({0}, torch::TensorOptions()
                                                     .dtype(torch::kFloat32).device(device)));
         fp8_ = false;
@@ -2162,7 +2171,7 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     int64_t in_channels_, out_channels_, kernel_size_;
     int64_t stride_, padding_, dilation_, groups_;
     bool with_bias_;
-    bool fp8_ = false, fp8_registered_ = false;
+    bool fp8_ = false, fp8_registered_ = false, fp8_int8_ = false;
 };
 TORCH_MODULE(Conv2d);
 
@@ -2272,8 +2281,8 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
 
     // forward_silu written as e4m3 with one fp32 scale (group_norm_silu_nhwc_fp8), for an
     // fp8 convolution (Conv2dImpl::forward_fp8). Inference only, where uses_nhwc holds.
-    std::pair<torch::Tensor, torch::Tensor> forward_silu_fp8(const torch::Tensor& input) {
-        return fused::group_norm_silu_nhwc_fp8(input, weight, bias, num_groups_, eps_);
+    std::pair<torch::Tensor, torch::Tensor> forward_silu_fp8(const torch::Tensor& input, bool int8 = false) {
+        return fused::group_norm_silu_nhwc_fp8(input, weight, bias, num_groups_, eps_, int8);
     }
 
     torch::Tensor forward(const torch::Tensor& input) {

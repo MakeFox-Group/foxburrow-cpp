@@ -34,9 +34,10 @@ at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,
 // values are group_norm_nhwc's (each rounded to the input dtype first); the
 // scale is a bound on their magnitude / 448 found from each group's input
 // range, so nothing saturates. Inference only: no statistics, no backward.
-// CUDA and metadata allocate the same tensors.
+// CUDA and metadata allocate the same tensors. int8: kChar output instead,
+// value / scale rounded to nearest even, scale = bound / 127.
 std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& input,
-    const at::Tensor& weight, const at::Tensor& bias, int64_t groups, double eps);
+    const at::Tensor& weight, const at::Tensor& bias, int64_t groups, double eps, bool int8 = false);
 at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, const at::Tensor& statistics, const at::Tensor& grad,
     int64_t groups, bool silu, GroupNormLaunch form = GroupNormLaunch::Automatic);

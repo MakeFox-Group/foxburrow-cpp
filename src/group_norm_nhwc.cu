@@ -469,7 +469,10 @@ __global__ void finish_moments_bounds(const float* partial, float* statistics, c
         const float shift = (bias ? read(bias[channel]) : 0.0f) - mean * scale;
         const float a = read(rounded<T>(low * scale + shift)), b = read(rounded<T>(high * scale + shift));
         // (Rounded as the SiLU value is stored: rounding is monotone, so the rounded
-        // largest magnitude bounds every rounded value.)
+        // largest magnitude bounds every rounded value -- given that the fp32 SiLU is
+        // monotone across the stored inputs, which sit on T's grid, far coarser than the
+        // ulp or so of error in expf and the divide. The saturating conversion clamps
+        // regardless.)
         bound = fmaxf(bound, read(rounded<T>(silu_magnitude_bound(fminf(a, b), fmaxf(a, b)))));
     }
     for (int offset = 16; offset; offset /= 2) bound = fmaxf(bound, __shfl_down_sync(0xffffffff, bound, offset));
@@ -482,12 +485,14 @@ __global__ void finish_moments_bounds(const float* partial, float* statistics, c
     }
 }
 
-template<class T, class I>
+// INT8: s8 output instead, value / scale rounded to nearest even, scale = bound / 127 (the
+// symmetric range, so a convolution's zero padding is the value 0).
+template<class T, class I, bool INT8 = false>
 __global__ void apply_norm_silu_fp8(const T* input, const T* weight, const T* bias, const float* statistics,
     const unsigned* amax_bits, uint8_t* output, float* out_scale, Geometry<I> g) {
     const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const float amax = __uint_as_float(*amax_bits);
-    const float scale = amax > 0.0f ? amax / 448.0f : 1.0f;
+    const float scale = amax > 0.0f ? amax / (INT8 ? 127.0f : 448.0f) : 1.0f;
     if (index == 0) *out_scale = scale;
     if (index >= g.elements) return;
     const int64_t channel = g.channel_div.mod(static_cast<I>(index));
@@ -500,7 +505,13 @@ __global__ void apply_norm_silu_fp8(const T* input, const T* weight, const T* bi
     // As apply_element stores it: the normalized value and its SiLU each rounded to T.
     const float normalized = read(rounded<T>(read(input[index]) * s + shift));
     const float value = read(rounded<T>(normalized / (1.0f + expf(-normalized))));
-    output[index] = __nv_cvt_float_to_fp8(value / scale, __NV_SATFINITE, __NV_E4M3);
+    if constexpr (INT8) {
+        // (NaN converts to 0; the bound keeps |value / scale| <= 127 up to the divide's last bit.)
+        const int q = __float2int_rn(fminf(fmaxf(value / scale, -127.0f), 127.0f));
+        output[index] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    } else {
+        output[index] = __nv_cvt_float_to_fp8(value / scale, __NV_SATFINITE, __NV_E4M3);
+    }
 }
 
 template<class I>
@@ -670,7 +681,7 @@ namespace {
 template<class T, class I>
 void launch_fp8(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias,
     at::Tensor& partial, at::Tensor& statistics, at::Tensor& amax, at::Tensor& output, at::Tensor& scale,
-    int64_t groups, int64_t tiles, double eps) {
+    int64_t groups, int64_t tiles, double eps, bool int8) {
     const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
     const auto* x = reinterpret_cast<const T*>(input.const_data_ptr());
     const auto* w = weight.defined() ? reinterpret_cast<const T*>(weight.const_data_ptr()) : nullptr;
@@ -686,14 +697,17 @@ void launch_fp8(const at::Tensor& input, const at::Tensor& weight, const at::Ten
         statistics.data_ptr<float>(), w, b, bits, tiles, static_cast<float>(eps), g);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const auto blocks = static_cast<unsigned>((input.numel() + kThreads - 1) / kThreads);
-    apply_norm_silu_fp8<T,I><<<blocks, kThreads, 0, stream>>>(x, w, b, statistics.data_ptr<float>(), bits,
-        reinterpret_cast<uint8_t*>(output.mutable_data_ptr()), scale.data_ptr<float>(), g);
+    auto* out = reinterpret_cast<uint8_t*>(output.mutable_data_ptr());
+    if (int8) apply_norm_silu_fp8<T,I,true><<<blocks, kThreads, 0, stream>>>(x, w, b, statistics.data_ptr<float>(),
+        bits, out, scale.data_ptr<float>(), g);
+    else apply_norm_silu_fp8<T,I,false><<<blocks, kThreads, 0, stream>>>(x, w, b, statistics.data_ptr<float>(),
+        bits, out, scale.data_ptr<float>(), g);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }
 
 std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& input,
-    const at::Tensor& weight, const at::Tensor& bias, int64_t groups, double eps) {
+    const at::Tensor& weight, const at::Tensor& bias, int64_t groups, double eps, bool int8) {
     TORCH_CHECK((input.is_cuda() || input.is_meta()) && input.dim() == 4 &&
         input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
         (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16),
@@ -713,18 +727,18 @@ std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& inp
     auto partial = at::empty({n, groups, tiles, 5}, floats);
     auto statistics = at::empty({n, groups, 2}, floats);
     auto amax = at::empty({1}, input.options().dtype(at::kInt));
-    auto output = at::empty(input.sizes(), input.options().dtype(at::kFloat8_e4m3fn),
+    auto output = at::empty(input.sizes(), input.options().dtype(int8 ? at::kChar : at::kFloat8_e4m3fn),
                             at::MemoryFormat::ChannelsLast);
     auto scale = at::empty({1}, floats);
     if (input.is_meta()) return {output, scale};
     c10::cuda::CUDAGuard guard(input.device());
     const bool narrow = input.numel() <= INT_MAX;
     if (input.scalar_type() == at::kHalf) {
-        if (narrow) launch_fp8<__half,unsigned>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
-        else launch_fp8<__half,int64_t>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
+        if (narrow) launch_fp8<__half,unsigned>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps,int8);
+        else launch_fp8<__half,int64_t>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps,int8);
     } else {
-        if (narrow) launch_fp8<__nv_bfloat16,unsigned>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
-        else launch_fp8<__nv_bfloat16,int64_t>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps);
+        if (narrow) launch_fp8<__nv_bfloat16,unsigned>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps,int8);
+        else launch_fp8<__nv_bfloat16,int64_t>(input,weight,bias,partial,statistics,amax,output,scale,groups,tiles,eps,int8);
     }
     return {output, scale};
 }

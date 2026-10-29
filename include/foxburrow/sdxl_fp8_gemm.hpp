@@ -43,7 +43,7 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
 // A convolution as an implicit GEMM on the same tensor cores (sm_89+). x_fp8: the e4m3
 // input, logical [N, C, H, W] in channels-last storage, with one fp32 scale (x_scale [1]);
 // w_fp8: the weight as e4m3 [Cout, ks, ks, C] (K-contiguous) with per-output-channel fp32
-// scales (w_scale [Cout]); bias: fp16 [Cout] or undefined; residual: fp16 channels-last
+// scales (w_scale [Cout]) -- or both s8 (kChar), summed exactly in s32; bias: fp16 [Cout] or undefined; residual: fp16 channels-last
 // [N, Cout, OH, OW] added in fp32 and rounded once (Epilogue::Residual), or undefined; out:
 // fp16 channels-last [N, Cout, OH, OW] = conv(x, w) * scales (+ bias) (+ residual), with
 // OH = (H + 2 pad - ks) / stride + 1. Each (card, shape, epilogue) runs the variant the

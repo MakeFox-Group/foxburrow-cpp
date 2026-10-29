@@ -115,25 +115,30 @@ struct CheckClaim final : foxburrow::HostStorageClaim {
 // channel, the torch path), then compare every output with its reference.
 // A convolution weight [Cout, Cin, k, k] as [sdxl] fp8_conv stores it, by the torch
 // expression: each output channel / (its absmax / 448), clamped, e4m3, to [Cout, k, k, Cin].
-std::array<torch::Tensor, 2> conv_reference(const torch::Tensor& source) {
+// int8: s8, scale = absmax / 127, each value rounded half to even (a NaN to 0).
+std::array<torch::Tensor, 2> conv_reference(const torch::Tensor& source, bool int8 = false) {
+    const double limit = int8 ? 127.0 : foxburrow::fp8::kE4M3Max;
     const auto fp32 = source.to(torch::kFloat32);
     const auto maximum = fp32.abs().amax({1, 2, 3}).to(torch::kDouble);
-    auto scale = torch::where(maximum > 0, maximum / foxburrow::fp8::kE4M3Max, torch::ones_like(maximum));
+    auto scale = torch::where(maximum > 0, maximum / limit, torch::ones_like(maximum));
     scale = torch::where(maximum.isnan(), torch::ones_like(maximum), scale).to(torch::kFloat32);
-    const auto matrix = (fp32 / scale.view({-1, 1, 1, 1}))
-        .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max).to(torch::kFloat8_e4m3fn)
+    const auto divided = (fp32 / scale.view({-1, 1, 1, 1})).clamp(-limit, limit);
+    const auto matrix = (int8 ? torch::where(divided.isnan(), torch::zeros_like(divided), divided).round()
+                                    .to(torch::kChar)
+                              : divided.to(torch::kFloat8_e4m3fn))
         .permute({0, 2, 3, 1}).contiguous();
     return {matrix, scale.contiguous()};
 }
 
 void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel, bool interleave = false,
-                bool conv = false) {
+                bool conv = false, bool int8 = false) {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
     tuning.fp8_per_channel = per_channel;
     tuning.fp8_protect_ffn_down = false;
     tuning.fp8_geglu_interleave = interleave;
     tuning.fp8_conv = conv;
+    tuning.fp8_conv_int8 = int8;
     const std::string block = "down_blocks.2.attentions.0.transformer_blocks.3.";
     foxburrow::Weights clean("check.clean", "", dtype, -1);
     const auto add = [&](const std::string& key, std::vector<std::int64_t> shape, double spread) {
@@ -204,9 +209,9 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
         const auto& source = *clean.get(key);
         if (foxburrow::sdxl_fp8_conv_selected(key, source, tuning)) {
             const auto stem = key.substr(0, key.size() - std::string("weight").size());
-            const auto* matrix = storage.get(stem + "weight_fp8");
+            const auto* matrix = storage.get(stem + (int8 ? "weight_int8" : "weight_fp8"));
             const auto* scale = storage.get(stem + "weight_scale");
-            const auto expected = conv_reference(source);
+            const auto expected = conv_reference(source, int8);
             ok = ok && matrix && scale && same_bytes(*matrix, expected[0]) && same_bytes(*scale, expected[1]);
             outputs += 2;
             continue;
@@ -364,6 +369,9 @@ int main() {
     check_fill("fill: half, per-channel, fp8 conv", torch::kHalf, true, false, true);
     check_fill("fill: bf16, fp8 convolutions", torch::kBFloat16, false, false, true);
     check_fill("fill: float, fp8 convolutions", torch::kFloat, false, false, true);
+    check_fill("fill: half, int8 convolutions", torch::kHalf, false, true, true, true);
+    check_fill("fill: bf16, int8 convolutions", torch::kBFloat16, true, false, true, true);
+    check_fill("fill: float, int8 convolutions", torch::kFloat, false, false, true, true);
     check_e4m3_bits();
     check_strided_refused();
     std::printf("%s\n", failures ? "FAILED" : "all identical");

@@ -304,7 +304,7 @@ ContentKey unet_fp8_key(const ContentKey& base, const SdxlTuning& tuning) {
         + (tuning.fp8_per_channel ? "1" : "0") + ":protect="
         + (tuning.fp8_protect_ffn_down ? "1" : "0")
         + (tuning.fp8_geglu_interleave ? ":geglu=1" : "")
-        + (tuning.fp8_conv ? ":conv=1" : ""));
+        + (tuning.fp8_conv ? (tuning.fp8_conv_int8 ? ":conv=i8" : ":conv=1") : ""));
     return k;
 }
 
@@ -382,11 +382,13 @@ std::uint8_t e4m3_bits(float x) {
 // A convolution weight [Cout, Cin, k, k] as sdxl_fp8::conv reads it: e4m3 [Cout, k, k, Cin]
 // (K-contiguous, tap-major), each output channel divided by its own scale, its absmax / 448
 // (as sdxl_fp8_rowwise's rows, and as quantize_e4m3: a NaN in the channel makes it 1).
-template <class T>
+// INT8 ([sdxl] fp8_conv_format = int8): s8 instead, scale = absmax / 127, each value
+// rounded to nearest even (a NaN to 0) -- the same layout.
+template <class T, bool INT8 = false>
 void quantize_conv_e4m3(const T* values, std::size_t cout, std::size_t cin, std::size_t taps, std::uint8_t* out,
                         float* scales) {
     const std::size_t per = cin * taps;
-    const auto limit = static_cast<float>(fp8::kE4M3Max);
+    const auto limit = INT8 ? 127.0f : static_cast<float>(fp8::kE4M3Max);
     for (std::size_t o = 0; o < cout; ++o) {
         const T* row = values + o * per;
         float maximum = 0;
@@ -396,7 +398,7 @@ void quantize_conv_e4m3(const T* values, std::size_t cout, std::size_t cin, std:
             seen_nan |= magnitude != magnitude;
             maximum = magnitude > maximum ? magnitude : maximum;
         }
-        double scale = seen_nan ? 1 : (maximum > 0 ? maximum / fp8::kE4M3Max : 1);
+        double scale = seen_nan ? 1 : (maximum > 0 ? maximum / limit : 1);
         if (!(scale > 0)) scale = 1;
         const auto divisor = static_cast<float>(scale);
         scales[o] = divisor;
@@ -404,22 +406,28 @@ void quantize_conv_e4m3(const T* values, std::size_t cout, std::size_t cin, std:
         for (std::size_t c = 0; c < cin; ++c)
             for (std::size_t t = 0; t < taps; ++t) {
                 const float v = static_cast<float>(row[c * taps + t]) / divisor;
-                destination[t * cin + c] = e4m3_bits(v != v ? v : std::min(std::max(v, -limit), limit));
+                if constexpr (INT8)
+                    destination[t * cin + c] = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                        v != v ? 0.0f : std::nearbyint(std::min(std::max(v, -limit), limit))));
+                else
+                    destination[t * cin + c] = e4m3_bits(v != v ? v : std::min(std::max(v, -limit), limit));
             }
     }
 }
 
-void quantize_conv_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, float* scales) {
+void quantize_conv_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, float* scales, bool int8) {
     TORCH_CHECK(source.dim() == 4 && source.is_contiguous(), "SDXL fp8 conv quantise needs a contiguous 4-D weight");
     const auto cout = static_cast<std::size_t>(source.size(0)), cin = static_cast<std::size_t>(source.size(1));
     const auto taps = static_cast<std::size_t>(source.size(2) * source.size(3));
+    const auto run = [&](const auto* values) {
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(values)>>;
+        if (int8) quantize_conv_e4m3<T, true>(values, cout, cin, taps, out, scales);
+        else quantize_conv_e4m3<T, false>(values, cout, cin, taps, out, scales);
+    };
     switch (source.scalar_type()) {
-        case torch::kHalf:
-            return quantize_conv_e4m3(source.const_data_ptr<c10::Half>(), cout, cin, taps, out, scales);
-        case torch::kBFloat16:
-            return quantize_conv_e4m3(source.const_data_ptr<c10::BFloat16>(), cout, cin, taps, out, scales);
-        case torch::kFloat:
-            return quantize_conv_e4m3(source.const_data_ptr<float>(), cout, cin, taps, out, scales);
+        case torch::kHalf: return run(source.const_data_ptr<c10::Half>());
+        case torch::kBFloat16: return run(source.const_data_ptr<c10::BFloat16>());
+        case torch::kFloat: return run(source.const_data_ptr<float>());
         default: throw std::logic_error("SDXL fp8 conv quantise: no pass for this dtype");
     }
 }
@@ -717,6 +725,7 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
         bool copying;
         std::size_t geglu_row_len;   // > 0: a GEGLU projection, rows written interleaved
         bool convolution = false;    // a convolution: `scale` is [Cout] (quantize_conv_e4m3)
+        bool int8 = false;           // ... as s8 ([sdxl] fp8_conv_format = int8)
     };
     std::vector<Job> jobs;
     std::size_t quantized = 0, quantized_convolutions = 0, copied_bytes = 0;
@@ -734,14 +743,15 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
             TORCH_CHECK(source.is_contiguous() && fused_sdxl_quantise(source.scalar_type()),
                         "SDXL fp8 conv quantise needs a contiguous half/bf16/float weight: ", name);
             const auto stem = name.substr(0, name.size() - std::string("weight").size());
+            const bool int8 = tuning.fp8_conv_int8;
             auto matrix = storage.allocate_host({source.size(0), source.size(2), source.size(3), source.size(1)},
-                                                torch::kFloat8_e4m3fn);
+                                                int8 ? torch::kChar : torch::kFloat8_e4m3fn);
             auto scales = storage.allocate_host({source.size(0)}, torch::kFloat32);
-            Job job{&source, reinterpret_cast<std::uint8_t*>(matrix.data_ptr<c10::Float8_e4m3fn>()),
-                    scales.data_ptr<float>(), nullptr, false, 0};
+            Job job{&source, static_cast<std::uint8_t*>(matrix.data_ptr()), scales.data_ptr<float>(), nullptr, false, 0};
             job.convolution = true;
+            job.int8 = int8;
             jobs.push_back(job);
-            storage.insert(stem + "weight_fp8", std::move(matrix));
+            storage.insert(stem + (int8 ? "weight_int8" : "weight_fp8"), std::move(matrix));
             storage.insert(stem + "weight_scale", std::move(scales));
             ++quantized_convolutions;
             continue;
@@ -803,7 +813,7 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
             } else if (job.copying) {
                 std::memcpy(job.copy, job.source->const_data_ptr(), job.source->nbytes());
             } else if (job.convolution) {
-                quantize_conv_e4m3_tensor(*job.source, job.matrix, job.scale);
+                quantize_conv_e4m3_tensor(*job.source, job.matrix, job.scale, job.int8);
             } else {
                 *job.scale = quantize_e4m3_tensor(*job.source, job.matrix, 1, job.geglu_row_len);
             }
@@ -837,8 +847,10 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
         // The convolutions the promote stored as e4m3 ([sdxl] fp8_conv): exactly those
         // whose `weight_fp8` the representation holds.
         for (auto& entry : model->named_modules())
-            if (auto* conv = entry.value()->as<foxburrow::nn::Conv2dImpl>())
-                if (representation.get(entry.key() + ".weight_fp8")) conv->prepare_fp8_shell();
+            if (auto* conv = entry.value()->as<foxburrow::nn::Conv2dImpl>()) {
+                if (representation.get(entry.key() + ".weight_fp8")) conv->prepare_fp8_shell(false);
+                else if (representation.get(entry.key() + ".weight_int8")) conv->prepare_fp8_shell(true);
+            }
     }
     const auto shape = [&](auto entries) {
         for (auto& entry : entries) {

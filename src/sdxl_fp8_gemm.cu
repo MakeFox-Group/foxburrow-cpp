@@ -77,12 +77,15 @@ using ConvLaunch = cudaError_t (*)(const uint8_t*, const uint8_t*, __half*, cons
                                    const float*, const float*, int, const sdxlk::ConvGeom&, cudaStream_t);
 struct ConvVariant {
     const char* name;
-    ConvLaunch plain, residual;
+    ConvLaunch plain, residual;             // e4m3 operands
+    ConvLaunch int8_plain, int8_residual;   // s8 operands (the same tiles, s32 accumulate)
 };
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 constexpr ConvVariant make_conv_variant(const char* name) {
     return {name, &sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
-            &sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>};
+            &sdxlk::launch_fp8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>,
+            &sdxlk::launch_int8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
+            &sdxlk::launch_int8_conv<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>};
 }
 // The variants the 4070 SUPER conv census picked (tools/sdxl_kernels/fp8_conv_bench over
 // every ResBlock convolution at the 80 heaviest prod image sizes, 18 variants each; the
@@ -306,10 +309,12 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
 bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w_fp8, const at::Tensor& w_scale,
           const at::Tensor& bias, const at::Tensor& residual, int64_t stride, int64_t pad, at::Tensor& out) {
     constexpr auto kChannelsLast = at::MemoryFormat::ChannelsLast;
-    if (!x_fp8.is_cuda() || x_fp8.scalar_type() != at::kFloat8_e4m3fn || x_fp8.dim() != 4 ||
+    // e4m3 operands, or s8 operands (both the same).
+    const bool int8 = x_fp8.scalar_type() == at::kChar;
+    if (!x_fp8.is_cuda() || (!int8 && x_fp8.scalar_type() != at::kFloat8_e4m3fn) || x_fp8.dim() != 4 ||
         !x_fp8.is_contiguous(kChannelsLast))
         return false;
-    if (w_fp8.scalar_type() != at::kFloat8_e4m3fn || w_fp8.dim() != 4 || !w_fp8.is_contiguous()) return false;
+    if (w_fp8.scalar_type() != x_fp8.scalar_type() || w_fp8.dim() != 4 || !w_fp8.is_contiguous()) return false;
     const int64_t n = x_fp8.size(0), c = x_fp8.size(1), h = x_fp8.size(2), w = x_fp8.size(3);
     const int64_t cout = w_fp8.size(0), ks = w_fp8.size(1);
     if (w_fp8.size(2) != ks || w_fp8.size(3) != c || ks <= 0 || stride <= 0 || pad < 0) return false;
@@ -362,7 +367,9 @@ bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& 
     geom.ks = static_cast<int>(ks);
     geom.stride = static_cast<int>(stride);
     geom.pad = static_cast<int>(pad);
-    const auto launch = has_residual ? variant->residual : variant->plain;
+    // (s8 runs the e4m3 table's choice of tiles: the same kernel, the same memory traffic.)
+    const auto launch = int8 ? (has_residual ? variant->int8_residual : variant->int8_plain)
+                             : (has_residual ? variant->residual : variant->plain);
     const auto stream = at::cuda::getCurrentCUDAStream(x_fp8.get_device()).stream();
     const auto status = launch(
         reinterpret_cast<const uint8_t*>(x_fp8.const_data_ptr()), reinterpret_cast<const uint8_t*>(w_fp8.const_data_ptr()),

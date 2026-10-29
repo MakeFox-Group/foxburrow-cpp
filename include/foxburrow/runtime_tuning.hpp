@@ -126,6 +126,9 @@ struct SdxlTuning {
     // e4m3 output (sdxl_fp8::conv, group_norm_silu_nhwc_fp8). A different master (its own
     // cache key). Near-exact, not exact: off by default.
     bool fp8_conv = false;
+    // [sdxl] fp8_conv_format = int8: those convolutions as s8 instead ("weight_int8",
+    // scale = channel absmax / 127; GroupNorm+SiLU writes s8; exact s32 sums). Its own key.
+    bool fp8_conv_int8 = false;
 };
 
 struct RuntimeTuning {

@@ -705,6 +705,9 @@ struct SdxlConfig {
     // fp8_conv: the ResBlocks' 3x3 convolutions in FP8 as well (SdxlTuning::fp8_conv).
     // Needs fp8 and fp8_kernels = handwritten (there is no cuBLAS form); off by default.
     bool fp8_conv             = false;
+    // fp8_conv_format: "e4m3" (default) or "int8" -- the convolutions' operands as s8
+    // (per-output-channel weights, per-tensor activations, exact s32 sums).
+    bool fp8_conv_int8        = false;
 };
 
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).

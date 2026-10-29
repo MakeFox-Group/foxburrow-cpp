@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
 
     std::vector<__half> got(max_y);
 
-    std::printf("n\th\tw\tc\tk\tks\tstride\tvariant\tms\tcudnn_ms\tspeedup\trel_err\n");
+    std::printf("n\th\tw\tc\tk\tks\tstride\tvariant\tms\tcudnn_ms\tspeedup\trel_err\toutput_hash\n");
     double sum_dnn = 0, sum_best = 0;
     for (const auto& s : shapes) {
         const int pad = s.ks / 2;
@@ -270,10 +270,16 @@ int main(int argc, char** argv) {
             for (size_t t = 0; t < at.size(); ++t)
                 err = std::max(err, std::fabs(double(__half2float(got[at[t]])) - want[t]));
             const double rel = err / std::max(scale, 1e-9);
+            // FNV-1a of every output byte: two builds of the kernel give the same bytes exactly
+            // when this column agrees.
+            std::uint64_t hash = 1469598103934665603ull;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(got.data());
+            for (size_t i = 0; i < ny * 2; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
             float ms = -1.f;
             if (rel < 2e-3) ms = time_ms([&] { run(X, W, Y, bias, R, sa, sb, s.k, g); });
-            std::printf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\n", s.n, s.h, s.w, s.c, s.k, s.ks,
-                        s.stride, v.name, ms, t_dnn, ms > 0 && t_dnn > 0 ? t_dnn / ms : 0.f, rel);
+            std::printf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%016llx\n", s.n, s.h, s.w, s.c, s.k,
+                        s.ks, s.stride, v.name, ms, t_dnn, ms > 0 && t_dnn > 0 ? t_dnn / ms : 0.f, rel,
+                        static_cast<unsigned long long>(hash));
             if (ms > 0 && ms < best) best = ms, best_name = v.name;
         }
         std::printf("BEST\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.n, s.h, s.w, s.c, s.k, s.ks,

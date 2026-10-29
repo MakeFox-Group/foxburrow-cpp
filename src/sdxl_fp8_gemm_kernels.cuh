@@ -143,7 +143,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
                 const __half* __restrict__ bias, const __half* __restrict__ R, const float* __restrict__ scale_a,
                 const float* __restrict__ scale_b, int M, int N, int K, uint8_t* __restrict__ Dq,
                 float* __restrict__ Ds, ConvGeom geom) {
-    static_assert(ASCALE == 0 || (PROMOTE > 0 && (kActBlock / 32) % PROMOTE == 0),
+    static_assert(ASCALE == 0 || (PROMOTE > 0 && (kActBlock / 32) % (PROMOTE > 0 ? PROMOTE : 1) == 0),
                   "block scales need promotion within a block");
     static_assert(INT8 == 0 || (PROMOTE == 0 && ASCALE == 0), "s32 accumulates exactly: nothing to promote");
     constexpr int CHUNKS = BK / 16;

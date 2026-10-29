@@ -52,9 +52,11 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
 // offline table names (fp8conv lines), the nearest M's otherwise, else one default. Returns
 // false (out untouched) outside what the kernel covers: C % 64, Cout % 8, a card below
 // sm_89, operands not on x's device or not 16-byte aligned, shapes that disagree.
+// upsample_h/w (> 0): x is read nearest-upsampled to that size, without the upsampled tensor
+// existing (PyTorch's nearest rule; the output is the upsampled grid's convolution).
 bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w_fp8,
           const at::Tensor& w_scale, const at::Tensor& bias, const at::Tensor& residual, int64_t stride,
-          int64_t pad, at::Tensor& out);
+          int64_t pad, at::Tensor& out, int64_t upsample_h = 0, int64_t upsample_w = 0);
 
 // The GEGLU projection's weight rows (and bias) in the order the Geglu epilogue reads:
 // [value 0..63 | gate 0..63 | value 64..127 | gate 64..127 | ...]. rows = 2W, W % 64 == 0.

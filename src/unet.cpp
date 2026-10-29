@@ -542,7 +542,9 @@ torch::Tensor FeedForwardImpl::forward(const torch::Tensor& x, const torch::Tens
     // (Only when the down projection would use it: its fused, dynamic-scale path.)
     const auto hidden = geglu.proj->geglu_rows_interleaved()
         ? geglu.proj->forward_fused(x, torch::Tensor{}, /*geglu=*/true,
-                                    down.takes_input_amax(x.scalar_type()) ? &hidden_amax : nullptr)
+                                    // (the hidden activation's dtype: x's, or bf16 for fp32 x)
+                                    down.takes_input_amax(x.scalar_type() == at::kHalf ? at::kHalf : at::kBFloat16)
+                                        ? &hidden_amax : nullptr)
         : geglu.forward(x);
     return down.forward_fused(hidden, residual, /*geglu=*/false, nullptr, hidden_amax);
 }
@@ -613,9 +615,10 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
     // bytes as `h + update`, one kernel fewer where the hand-written kernels run.
     // With the hand-written kernels, each LayerNorm feeding fp8 linears with dynamic scales
     // writes their quantised input itself (fp8::layer_norm_dynamic): no fp16 output, no
-    // separate quantise passes. Its row statistics are its own, so a value can differ from
-    // at::layer_norm's by an fp16 ulp.
-    const bool fused_norm = foxburrow::sdxl_fp8::enabled() && !foxburrow::train::StageThreadAutograd::active();
+    // separate quantise passes. Its row statistics and arithmetic order are its own, so a
+    // value can differ from at::layer_norm's by an fp16 ulp. ([B, T, C] tokens only.)
+    const bool fused_norm = foxburrow::sdxl_fp8::enabled() && !foxburrow::train::StageThreadAutograd::active()
+        && x.dim() == 3;
     auto h = fused_norm && norm1->fp8_eligible(x) && attn1->takes_quantized(torch::Tensor{})
         ? attn1->forward_quantized(norm1->forward_fp8(x), torch::Tensor{}, x)
         : attn1->forward(norm1->forward(x), torch::Tensor{}, x);
@@ -675,12 +678,31 @@ torch::Tensor SpatialTransformerImpl::forward(const torch::Tensor& x, const torc
 
 // ---------- Downsample / Upsample ----------
 
+// [sdxl] fp8_conv (e4m3): an fp16 channels-last activation quantised for an 8-bit
+// convolution, as fp8::quantize_dynamic does a linear's input -- through its NHWC view, so
+// no copy and a channels-last result.
+std::pair<torch::Tensor, torch::Tensor> quantize_nhwc(const torch::Tensor& x) {
+    const auto q = foxburrow::fp8::quantize_dynamic(x.permute({0, 2, 3, 1}));
+    return {q.x_fp8.permute({0, 3, 1, 2}), q.scale};
+}
+bool quantizable_nhwc(const torch::Tensor& x) {
+    return x.dim() == 4 && x.is_contiguous(at::MemoryFormat::ChannelsLast) && !foxburrow::train::needs_grad({x})
+        && !foxburrow::train::StageThreadAutograd::active();
+}
+
 struct DownsampleImpl : torch::nn::Module {
     DownsampleImpl(int channels) {
         op = register_module("op",
             foxburrow::nn::Conv2d(channels, channels, /*kernel=*/3, /*stride=*/2, /*padding=*/1));
     }
-    torch::Tensor forward(const torch::Tensor& x) { return op->forward(x); }
+    torch::Tensor forward(const torch::Tensor& x) {
+        // An e4m3 shell (the promote's, fp8_conv): the input quantised, then the 8-bit kernel.
+        if (!op->fp8_int8() && quantizable_nhwc(x) && op->fp8_forward_eligible(x)) {
+            const auto [values, scale] = quantize_nhwc(x);
+            return op->forward_fp8(values, scale);
+        }
+        return op->forward(x);
+    }
     foxburrow::nn::Conv2d op{nullptr};
 };
 TORCH_MODULE(Downsample);
@@ -704,6 +726,17 @@ struct UpsampleImpl : torch::nn::Module {
             const std::int64_t out_h = target_hw.has_value() ? target_hw->at(0) : 2 * x.size(2);
             const std::int64_t out_w = target_hw.has_value() ? target_hw->at(1) : 2 * x.size(3);
             return conv->forward(foxburrow::train::nearest_upsample_recorded(x, out_h, out_w));
+        }
+        // An e4m3 shell (fp8_conv): the convolution reads x through the nearest mapping,
+        // and the upsampled tensor never exists. (Its quantise scale is x's maximum, which
+        // the upsampled tensor shares: nearest only repeats values.)
+        if (x.dim() == 4) {
+            const std::int64_t up_h = target_hw.has_value() ? target_hw->at(0) : 2 * x.size(2);
+            const std::int64_t up_w = target_hw.has_value() ? target_hw->at(1) : 2 * x.size(3);
+            if (!conv->fp8_int8() && quantizable_nhwc(x) && conv->fp8_forward_eligible(x, up_h, up_w)) {
+                const auto [values, scale] = quantize_nhwc(x);
+                return conv->forward_fp8(values, scale, {}, up_h, up_w);
+            }
         }
         auto opts = torch::nn::functional::InterpolateFuncOptions().mode(torch::kNearest);
         if (target_hw.has_value()) opts = opts.size(*target_hw);

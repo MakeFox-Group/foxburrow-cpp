@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace {
 
@@ -105,6 +106,30 @@ void check_conv(const torch::Device& device, int64_t n, int64_t cin, int64_t cou
     if (!ok) ++failures;
 }
 
+// The convolution reading its input nearest-upsampled (sdxl_fp8::conv upsample_h/w), against
+// at::upsample_nearest2d of the same e4m3 values then fp32 conv2d; an exact 2x and an odd
+// target (the up path's `upsample_size` case).
+void check_upsample_conv(const torch::Device& device, int64_t c, int64_t h, int64_t w, int64_t uh, int64_t uw) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
+    const auto x = quantised(torch::randn({2, c, h, w}, f32) * 40, false).contiguous(kChannelsLast);
+    const auto x_scale = torch::full({1}, 0.0123f, f32);
+    const auto [wq, w_scale] = quantise_weight(torch::randn({c, c, 3, 3}, f32) * 0.02, false);
+    const auto bias = (torch::randn({c}, f32) * 0.1).to(torch::kHalf);
+    auto out = at::empty({2, c, uh, uw}, f32.dtype(torch::kHalf), kChannelsLast);
+    const bool ran = foxburrow::sdxl_fp8::conv(x, x_scale, wq, w_scale, bias, {}, 1, 1, out, uh, uw);
+    const auto up = at::upsample_nearest2d(x.to(torch::kFloat) * x_scale, {uh, uw});
+    const auto wf = (wq.to(torch::kFloat) * w_scale.view({-1, 1, 1, 1})).permute({0, 3, 1, 2}).contiguous();
+    const auto ref = at::conv2d(up, wf, bias.to(torch::kFloat), {1, 1}, {1, 1});
+    const float peak = ref.abs().max().item<float>();
+    const float err = ran ? (out.to(torch::kFloat) - ref).abs().max().item<float>() : -1.0f;
+    const bool ok = ran && err <= 2e-3f * peak;
+    char name[96];
+    std::snprintf(name, sizeof name, "conv fp8 upsampled %ld %ldx%ld->%ldx%ld", static_cast<long>(c),
+                  static_cast<long>(h), static_cast<long>(w), static_cast<long>(uh), static_cast<long>(uw));
+    std::printf("%-40s %s  max err %.3g of %.3g%s\n", name, ok ? "ok  " : "FAIL", err, peak, ran ? "" : "  REFUSED");
+    if (!ok) ++failures;
+}
+
 // The modules as the ResBlock wires them: GroupNormImpl::forward_silu_fp8 into a shelled
 // Conv2dImpl::forward_fp8 with the skip as residual, against the same quantised values
 // through fp32 conv2d -- and how far the whole path lands from the fp16 one (mean relative
@@ -186,9 +211,14 @@ void check_geglu_amax(const torch::Device& device, int64_t m, int64_t k, int64_t
 // fp8::layer_norm_dynamic against at::layer_norm then quantize_dynamic: its row statistics
 // are its own, so an fp16 output can differ by an ulp -- and its e4m3 code by at most one
 // step -- in a small fraction of elements; the scale within that.
-void check_layer_norm(const torch::Device& device, int64_t rows, int64_t c, double spread) {
+// special: an all-equal row (variance 0) and a row holding an Inf.
+void check_layer_norm(const torch::Device& device, int64_t rows, int64_t c, double spread, bool special = false) {
     const auto half = torch::TensorOptions().dtype(torch::kHalf).device(device);
-    const auto x = (torch::randn({2, rows / 2, c}, half.dtype(torch::kFloat)) * spread + 0.5).to(half);
+    auto x = (torch::randn({2, rows / 2, c}, half.dtype(torch::kFloat)) * spread + 0.5).to(half);
+    if (special) {
+        x[0][3].fill_(0.75);
+        x[1][5][7] = std::numeric_limits<float>::infinity();
+    }
     const auto g = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.3 + 1).to(half);
     const auto b = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.1).to(half);
     const auto reference = foxburrow::fp8::quantize_dynamic(at::layer_norm(x, {c}, g, b, 1e-5).reshape({-1, c}));
@@ -198,8 +228,11 @@ void check_layer_norm(const torch::Device& device, int64_t rows, int64_t c, doub
     // One e4m3 step at most, by value (codes are not ordered across zero): 2^-3 of the
     // larger magnitude, or the subnormal step 2^-9.
     const auto va = reference.x_fp8.to(torch::kFloat), vg = got.x_fp8.to(torch::kFloat);
-    const int64_t far =
-        (va - vg).abs().gt(torch::maximum(va.abs(), vg.abs()) * 0.125 + 1.0 / 512).sum().item<int64_t>();
+    // (NaN where both are NaN -- an Inf row's -- counts as agreeing.)
+    const auto both_nan = va.isnan().logical_and(vg.isnan());
+    const int64_t far = (va - vg).abs().gt(torch::maximum(va.abs(), vg.abs()) * 0.125 + 1.0 / 512)
+                            .logical_and(both_nan.logical_not()).sum().item<int64_t>() +
+                        va.isnan().logical_xor(vg.isnan()).sum().item<int64_t>();
     const float sa = reference.scale.item<float>(), sg = got.scale.item<float>();
     const bool ok = got.x_fp8.sizes() == reference.x_fp8.sizes() && far == 0 && fraction < 0.01 &&
                     std::fabs(sa - sg) <= 1e-3f * sa;
@@ -239,6 +272,9 @@ int main(int argc, char** argv) {
         check_modules(device, 1920, 1280, 32, 32, int8);
         check_modules(device, 320, 320, 128, 128, int8);
     }
+    check_upsample_conv(device, 1280, 32, 32, 64, 64);
+    check_upsample_conv(device, 640, 23, 45, 45, 90);    // odd target: not 2x everywhere
+    check_upsample_conv(device, 640, 64, 48, 128, 96);
     check_geglu_amax(device, 8192, 640, 5120, false);
     check_geglu_amax(device, 2048, 1280, 10240, false);
     check_geglu_amax(device, 77, 1280, 10240, false);     // partial tiles
@@ -247,6 +283,7 @@ int main(int argc, char** argv) {
     check_layer_norm(device, 2 * 1024, 1280, 3.0);
     check_layer_norm(device, 2 * 1023, 1280, 0.05);       // odd rows, small spread
     check_layer_norm(device, 2 * 16384, 640, 20.0);
+    check_layer_norm(device, 2 * 512, 640, 1.0, /*special=*/true);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

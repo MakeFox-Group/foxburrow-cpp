@@ -2127,17 +2127,20 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     // Whether forward_fp8 may take this input: an fp8 weight, fp16 activations and bias,
     // no at-output LoRA, no training adapter or graph, and everything sdxl_fp8::conv checks
     // of the geometry and the card (so it never refuses an admitted call).
-    bool fp8_forward_eligible(const torch::Tensor& input) const {
+    // up_h/up_w (> 0): the input is read nearest-upsampled to that size (forward_fp8's).
+    bool fp8_forward_eligible(const torch::Tensor& input, int64_t up_h = 0, int64_t up_w = 0) const {
         if (!fp8_ready() || !loras.empty() || groups_ != 1 || dilation_ != 1 || !(input.is_cuda() || input.is_meta())
             || input.dim() != 4 || input.scalar_type() != at::kHalf || (bias.defined() && bias.scalar_type() != at::kHalf)
             || (at::GradMode::is_enabled() && input.requires_grad()) || train::AdapterScope::find(this))
             return false;
         if (input.size(0) <= 0 || input.size(1) != in_channels_ || in_channels_ % 64 || out_channels_ % 8
             || stride_ <= 0 || padding_ < 0 || kernel_size_ * kernel_size_ * in_channels_ > INT32_MAX
-            || input.size(2) > INT32_MAX || input.size(3) > INT32_MAX)
+            || input.size(2) > INT32_MAX || input.size(3) > INT32_MAX || up_h < 0 || up_w < 0
+            || (up_h > 0) != (up_w > 0) || up_h > INT32_MAX || up_w > INT32_MAX)
             return false;
-        const auto oh = (input.size(2) + 2 * padding_ - kernel_size_) / stride_ + 1;
-        const auto ow = (input.size(3) + 2 * padding_ - kernel_size_) / stride_ + 1;
+        const auto gh = up_h > 0 ? up_h : input.size(2), gw = up_w > 0 ? up_w : input.size(3);
+        const auto oh = (gh + 2 * padding_ - kernel_size_) / stride_ + 1;
+        const auto ow = (gw + 2 * padding_ - kernel_size_) / stride_ + 1;
         if (oh <= 0 || ow <= 0 || input.size(0) * oh * ow > INT32_MAX) return false;
         // The card: a metadata replay inside a planning scope asks the scope's card (as
         // has_fp8_tensorcores does for Meta); outside one there is no card to ask, and the
@@ -2154,14 +2157,17 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     // conv(x) (+ bias) (+ residual), x the e4m3 channels-last input with its one fp32 scale
     // (group_norm_silu_nhwc_fp8's output), on the hand-written implicit GEMM; fp16
     // channels-last out. The caller checks fp8_forward_eligible. Metadata allocates the same.
+    // up_h/up_w (> 0): x is read nearest-upsampled to that size (no upsampled tensor).
     torch::Tensor forward_fp8(const torch::Tensor& x_fp8, const torch::Tensor& x_scale,
-                              const torch::Tensor& residual = {}) {
-        const auto oh = (x_fp8.size(2) + 2 * padding_ - kernel_size_) / stride_ + 1;
-        const auto ow = (x_fp8.size(3) + 2 * padding_ - kernel_size_) / stride_ + 1;
+                              const torch::Tensor& residual = {}, int64_t up_h = 0, int64_t up_w = 0) {
+        const auto gh = up_h > 0 ? up_h : x_fp8.size(2), gw = up_w > 0 ? up_w : x_fp8.size(3);
+        const auto oh = (gh + 2 * padding_ - kernel_size_) / stride_ + 1;
+        const auto ow = (gw + 2 * padding_ - kernel_size_) / stride_ + 1;
         auto out = at::empty({x_fp8.size(0), out_channels_, oh, ow}, x_fp8.options().dtype(at::kHalf),
                              at::MemoryFormat::ChannelsLast);
         if (x_fp8.is_meta()) return out;
-        if (!sdxl_fp8::conv(x_fp8, x_scale, weight_fp8, weight_scale, bias, residual, stride_, padding_, out))
+        if (!sdxl_fp8::conv(x_fp8, x_scale, weight_fp8, weight_scale, bias, residual, stride_, padding_, out, up_h,
+                            up_w))
             throw std::logic_error("fp8 convolution: the kernel refused operands fp8_forward_eligible admitted");
         return out;
     }

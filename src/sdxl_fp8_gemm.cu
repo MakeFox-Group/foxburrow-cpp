@@ -318,7 +318,8 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
 }
 
 bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w_fp8, const at::Tensor& w_scale,
-          const at::Tensor& bias, const at::Tensor& residual, int64_t stride, int64_t pad, at::Tensor& out) {
+          const at::Tensor& bias, const at::Tensor& residual, int64_t stride, int64_t pad, at::Tensor& out,
+          int64_t upsample_h, int64_t upsample_w) {
     constexpr auto kChannelsLast = at::MemoryFormat::ChannelsLast;
     // e4m3 operands, or s8 operands (both the same).
     const bool int8 = x_fp8.scalar_type() == at::kChar;
@@ -329,7 +330,12 @@ bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& 
     const int64_t n = x_fp8.size(0), c = x_fp8.size(1), h = x_fp8.size(2), w = x_fp8.size(3);
     const int64_t cout = w_fp8.size(0), ks = w_fp8.size(1);
     if (w_fp8.size(2) != ks || w_fp8.size(3) != c || ks <= 0 || stride <= 0 || pad < 0) return false;
-    const int64_t oh = (h + 2 * pad - ks) / stride + 1, ow = (w + 2 * pad - ks) / stride + 1;
+    // (Upsampled: the taps index the uh x uw grid.)
+    const bool upsampled = upsample_h > 0 || upsample_w > 0;
+    if (upsampled && (upsample_h <= 0 || upsample_w <= 0 || upsample_h > INT32_MAX || upsample_w > INT32_MAX))
+        return false;
+    const int64_t gh = upsampled ? upsample_h : h, gw = upsampled ? upsample_w : w;
+    const int64_t oh = (gh + 2 * pad - ks) / stride + 1, ow = (gw + 2 * pad - ks) / stride + 1;
     if (n <= 0 || c % 64 || cout % 8 || oh <= 0 || ow <= 0) return false;
     if (x_scale.scalar_type() != at::kFloat || x_scale.numel() != 1 || w_scale.scalar_type() != at::kFloat ||
         w_scale.numel() != cout || !w_scale.is_contiguous())
@@ -378,6 +384,13 @@ bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& 
     geom.ks = static_cast<int>(ks);
     geom.stride = static_cast<int>(stride);
     geom.pad = static_cast<int>(pad);
+    if (upsampled) {
+        // PyTorch's nearest scale for a target size: input / output, as float.
+        geom.uh = static_cast<int>(upsample_h);
+        geom.uw = static_cast<int>(upsample_w);
+        geom.sh = static_cast<float>(h) / static_cast<float>(upsample_h);
+        geom.sw = static_cast<float>(w) / static_cast<float>(upsample_w);
+    }
     // (s8 runs the e4m3 table's choice of tiles: the same kernel, the same memory traffic.)
     const auto launch = int8 ? (has_residual ? variant->int8_residual : variant->int8_plain)
                              : (has_residual ? variant->residual : variant->plain);

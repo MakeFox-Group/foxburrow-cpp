@@ -128,8 +128,14 @@ __device__ __forceinline__ __half geglu_value(__half value, __half gate) {
 // taps = ks * ks, and B is the weight [Cout, ks, ks, c] -- K-contiguous like a linear's.
 // c % BK == 0, so a K tile is BK consecutive channels of ONE tap: contiguous input bytes,
 // zero-filled where the tap falls in the padding.
+// uh, uw (> 0): the convolution reads the input nearest-upsampled to uh x uw, without that
+// tensor existing: a tap at upsampled (y, x) reads input row min(floor(y * sh), h - 1),
+// PyTorch's nearest rule (sh = h / uh as float, or 1 / scale_factor); oh/ow are then the
+// upsampled grid's outputs.
 struct ConvGeom {
     int batch = 0, h = 0, w = 0, c = 0, oh = 0, ow = 0, ks = 1, stride = 1, pad = 0;
+    int uh = 0, uw = 0;
+    float sh = 1.f, sw = 1.f;
 };
 
 // WCOL: scale_b is per output column ([N] fp32, a convolution's per-channel weight scales)
@@ -208,8 +214,14 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
             const int idx = tid + i * THREADS, row = idx / CHUNKS, chunk = idx % CHUNKS;
             const int gm = block_m + row;
             if constexpr (CONV == 1) {
-                const int iy = conv_y[i] + tap_y, ix = conv_x[i] + tap_x;
-                const bool valid = conv_b[i] >= 0 && iy >= 0 && iy < geom.h && ix >= 0 && ix < geom.w;
+                int iy = conv_y[i] + tap_y, ix = conv_x[i] + tap_x;
+                // (Bounds on the grid the taps index: the upsampled one when there is one.)
+                const int gh = geom.uh ? geom.uh : geom.h, gw = geom.uw ? geom.uw : geom.w;
+                const bool valid = conv_b[i] >= 0 && iy >= 0 && iy < gh && ix >= 0 && ix < gw;
+                if (geom.uh) {
+                    iy = min(static_cast<int>(floorf(static_cast<float>(iy) * geom.sh)), geom.h - 1);
+                    ix = min(static_cast<int>(floorf(static_cast<float>(ix) * geom.sw)), geom.w - 1);
+                }
                 const uint8_t* src = valid
                     ? A + ((static_cast<size_t>(conv_b[i]) * geom.h + iy) * geom.w + ix) * geom.c + c0 + chunk * 16
                     : A;
@@ -516,6 +528,7 @@ cudaError_t launch_fp8_impl(const uint8_t* A, const uint8_t* B, __half* D, const
     constexpr int smem = STAGES * (BM + BN) * BK + (ASCALE == 1 ? STAGES * BM * (BK / kActBlock) * 4 : 0);
     if (K % BK || N % 8 || (ASCALE == 1 && K % kActBlock)) return cudaErrorInvalidValue;
     if (CONV == 1 && (geom.c % BK || K != geom.ks * geom.ks * geom.c)) return cudaErrorInvalidValue;
+    if (CONV == 1 && (geom.uh < 0 || geom.uw < 0 || (geom.uh > 0) != (geom.uw > 0))) return cudaErrorInvalidValue;
     auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB, ASCALE, CONV, WCOL, INT8>;
     // More than 48 KiB of dynamic shared memory is a per-device opt-in: every GPU loads its
     // own copy of the kernel, so each one is configured once, and a failure is remembered

@@ -51,9 +51,10 @@ DynQuant quantize_dynamic(const at::Tensor& x);
 DynQuant quantize_with_amax(const at::Tensor& x, const at::Tensor& amax);
 // LayerNorm (affine, eps) of x's rows, written as e4m3 with quantize_dynamic's scale for
 // that output -- without the fp16 output: x_fp8 is [rows, C]. x: contiguous fp16, rows of
-// C % 8 == 0, C <= 2048 halves, 16-byte aligned; gamma/beta fp16 [C]. The rows' statistics
-// are this kernel's own (a two-pass mean and variance, not ATen's Welford), so a value can
-// differ from at::layer_norm's by an fp16 ulp. CUDA and metadata allocate the same tensors.
+// C % 8 == 0, C <= 2048 halves, 16-byte aligned; gamma/beta fp16 [C]. The row statistics (a
+// two-pass mean and variance, not ATen's Welford) and the per-element arithmetic order are
+// this kernel's own, so a value can differ from at::layer_norm's by an fp16 ulp. CUDA and
+// metadata allocate the same tensors (metadata also the unfused path's fp16 output).
 DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps);
 
 // An e4m3 tensor as bf16 or fp16, exactly, in one launch. (The stock dtype

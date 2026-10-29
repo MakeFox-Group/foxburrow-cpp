@@ -160,6 +160,8 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     add("input_blocks.4.0.in_layers.2.bias", {640}, 0.01);           // kept
     add("input_blocks.4.0.skip_connection.weight", {640, 320, 1, 1}, 0.02);   // kept: not GroupNorm-fed
     add("input_blocks.0.0.weight", {320, 4, 3, 3}, 0.1);              // kept: Cin 4
+    add("output_blocks.2.2.conv.weight", {640, 640, 3, 3}, 0.02);    // upsampler: e4m3 only
+    add("input_blocks.3.0.op.weight", {320, 320, 3, 3}, 0.02);       // downsampler: e4m3 only
     {
         // A channel with a NaN (scale 1), an all-zero channel, one far above the rest, one
         // with an Inf (scale Inf: the channel's finite values 0, the Inf NaN -- the torch
@@ -218,6 +220,8 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
         }
         if (conv && (key.ends_with("in_layers.2.weight") || key.ends_with("out_layers.3.weight")))
             ok = false;   // (must have been selected)
+        if (conv && !int8 && (key == "output_blocks.2.2.conv.weight" || key == "input_blocks.3.0.op.weight"))
+            ok = false;   // (the e4m3 master takes the resampling convolutions too)
         if (!foxburrow::sdxl_fp8_selected(key, source, tuning)) {
             const auto* kept = storage.get(key);
             ok = ok && kept && same_bytes(*kept, order(key, source.contiguous()));

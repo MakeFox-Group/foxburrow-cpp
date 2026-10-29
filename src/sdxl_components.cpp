@@ -304,7 +304,8 @@ ContentKey unet_fp8_key(const ContentKey& base, const SdxlTuning& tuning) {
         + (tuning.fp8_per_channel ? "1" : "0") + ":protect="
         + (tuning.fp8_protect_ffn_down ? "1" : "0")
         + (tuning.fp8_geglu_interleave ? ":geglu=1" : "")
-        + (tuning.fp8_conv ? (tuning.fp8_conv_int8 ? ":conv=i8" : ":conv=1") : ""));
+        // (":conv=2": e4m3 masters also hold the up/down-sampling convolutions.)
+        + (tuning.fp8_conv ? (tuning.fp8_conv_int8 ? ":conv=i8" : ":conv=2") : ""));
     return k;
 }
 
@@ -355,8 +356,14 @@ bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor& value,
     // The ResBlocks' two convolutions (3x3 in SDXL; any square kernel the kernel takes),
     // whose inputs are GroupNorm+SiLU's: it writes them as e4m3. (sdxl_fp8::conv takes
     // C % 64 == 0 and Cout % 8 == 0; SDXL's all are.)
+    // With e4m3, also the up path's upsampling convolutions (output_blocks.N.K.conv, read
+    // through the nearest mapping) and the down path's stride-2 ones (input_blocks.N.0.op),
+    // whose fp16 inputs are quantised as a linear's are (fp8::quantize_dynamic).
+    const bool resample = !tuning.fp8_conv_int8 &&
+        ((name.find("output_blocks.") != std::string::npos && name.ends_with(".conv.weight")) ||
+         (name.find("input_blocks.") != std::string::npos && name.ends_with(".op.weight")));
     return tuning.fp8_conv && value.dim() == 4
-        && (name.ends_with(".in_layers.2.weight") || name.ends_with(".out_layers.3.weight"))
+        && (name.ends_with(".in_layers.2.weight") || name.ends_with(".out_layers.3.weight") || resample)
         && value.size(2) == value.size(3) && value.size(1) % 64 == 0 && value.size(0) % 8 == 0
         && value.numel() > 0;
 }

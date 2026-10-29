@@ -184,8 +184,9 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
         // The time embedding rides in the epilogue as a per-sample residual (the same bytes
         // as the separate fp16 broadcast add) where its form allows.
         const bool fold = e.dim() == 2 && e.scalar_type() == at::kHalf && e.size(0) == x.size(0)
-            && e.size(1) == conv1.out_channels_ && !runtime_tuning().sdxl.fp8_conv_probe;
-        h = conv1.forward_fp8(values, scale, fold ? e.contiguous() : torch::Tensor{});
+            && e.size(1) == conv1.out_channels_ && e.is_contiguous() && !runtime_tuning().sdxl.fp8_conv_probe
+            && (e.is_meta() || reinterpret_cast<std::uintptr_t>(e.const_data_ptr()) % 16 == 0);
+        h = conv1.forward_fp8(values, scale, fold ? e : torch::Tensor{});
         probe(1, norm1, conv1, x, h, scale, {});
         if (!fold) h = h + e.unsqueeze(-1).unsqueeze(-1);
     } else {

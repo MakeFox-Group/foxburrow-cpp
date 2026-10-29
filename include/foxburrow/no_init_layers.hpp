@@ -2053,9 +2053,8 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         // correct, and slower, so it is said once.)
         if (fp8_ready() && !input.is_meta()) {
             // Once per convolution (not per process: one module's fallback must not hide
-            // another's).
-            static std::mutex mu;
-            static std::set<const void*> said;
+            // another's; the destructor forgets it, so a reused address warns afresh).
+            auto&& [mu, said] = fallback_warned_();
             std::lock_guard lock(mu);
             if (said.insert(this).second)
                 spdlog::warn("[fp8-conv] an fp8 convolution ({}->{}, k{} s{}) ran outside forward_fp8 on input "
@@ -2202,6 +2201,18 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         fp8_ = false;
     }
     bool is_fp8() const { return fp8_; }
+
+    ~Conv2dImpl() override {
+        auto&& [mu, said] = fallback_warned_();
+        std::lock_guard lock(mu);
+        said.erase(this);
+    }
+    // The convolutions that have warned of an fp8 fallback (forward).
+    static std::pair<std::mutex&, std::set<const void*>&> fallback_warned_() {
+        static std::mutex mu;
+        static std::set<const void*> said;
+        return {mu, said};
+    }
 
     torch::Tensor weight;
     torch::Tensor bias;

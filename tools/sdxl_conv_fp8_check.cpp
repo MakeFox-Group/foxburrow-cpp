@@ -111,11 +111,12 @@ void check_conv(const torch::Device& device, int64_t n, int64_t cin, int64_t cou
 // A [N, Cout] residual broadcast over each sample's pixels (a ResBlock's time embedding): the
 // bytes of conv (fp16) + emb[:, :, None, None] (fp16 add) -- compared exactly against the
 // kernel's own plain output plus the separate add.
-void check_conv_broadcast(const torch::Device& device, int64_t n, int64_t cin, int64_t cout, int64_t h, int64_t w) {
+void check_conv_broadcast(const torch::Device& device, int64_t n, int64_t cin, int64_t cout, int64_t h, int64_t w,
+                          bool int8) {
     const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
-    const auto x = quantised(torch::randn({n, cin, h, w}, f32) * 40, false).contiguous(kChannelsLast);
+    const auto x = quantised(torch::randn({n, cin, h, w}, f32) * 40, int8).contiguous(kChannelsLast);
     const auto x_scale = torch::full({1}, 0.0123f, f32);
-    const auto [wq, w_scale] = quantise_weight(torch::randn({cout, cin, 3, 3}, f32) * 0.02, false);
+    const auto [wq, w_scale] = quantise_weight(torch::randn({cout, cin, 3, 3}, f32) * 0.02, int8);
     const auto bias = (torch::randn({cout}, f32) * 0.1).to(torch::kHalf);
     const auto emb = torch::randn({n, cout}, f32).to(torch::kHalf);
     auto plain = at::empty({n, cout, h, w}, f32.dtype(torch::kHalf), kChannelsLast);
@@ -125,8 +126,9 @@ void check_conv_broadcast(const torch::Device& device, int64_t n, int64_t cin, i
     const auto separate = (plain + emb.unsqueeze(-1).unsqueeze(-1)).contiguous(kChannelsLast);
     const bool ok = ran && torch::equal(fused.view(torch::kShort), separate.view(torch::kShort));
     char name[96];
-    std::snprintf(name, sizeof name, "conv fp8 +emb broadcast %ldx%ld->%ld %ldx%ld", static_cast<long>(n),
-                  static_cast<long>(cin), static_cast<long>(cout), static_cast<long>(h), static_cast<long>(w));
+    std::snprintf(name, sizeof name, "conv %s +emb broadcast %ldx%ld->%ld %ldx%ld", format(int8),
+                  static_cast<long>(n), static_cast<long>(cin), static_cast<long>(cout), static_cast<long>(h),
+                  static_cast<long>(w));
     std::printf("%-40s %s%s\n", name, ok ? "ok  (bytes identical)" : "FAIL", ran ? "" : "  REFUSED");
     if (!ok) ++failures;
 }
@@ -300,8 +302,10 @@ int main(int argc, char** argv) {
         check_modules(device, 1920, 1280, 32, 32, int8);
         check_modules(device, 320, 320, 128, 128, int8);
     }
-    check_conv_broadcast(device, 2, 640, 1280, 32, 32);
-    check_conv_broadcast(device, 2, 320, 320, 125, 93);   // partial tiles, a tile spanning two samples
+    for (const bool int8 : {false, true}) {
+        check_conv_broadcast(device, 2, 640, 1280, 32, 32, int8);
+        check_conv_broadcast(device, 2, 320, 320, 125, 93, int8);   // partial tiles, a tile spanning two samples
+    }
     check_upsample_conv(device, 1280, 32, 32, 64, 64);
     check_upsample_conv(device, 640, 23, 45, 45, 90);    // odd target: not 2x everywhere
     check_upsample_conv(device, 640, 64, 48, 128, 96);

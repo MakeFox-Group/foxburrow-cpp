@@ -161,9 +161,16 @@ const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, 
     return nearest_m(it->second, m);
 }
 
+// A residual-epilogue call with no line of its own (a ResBlock's conv1 taking the time
+// embedding) takes the same geometry's plain-epilogue choice: the main loop decides.
 const ConvVariant* lookup_conv(const ConvKey& key, int m) {
     std::shared_lock lock(g_mutex);
-    const auto it = g_conv_table.find(key);
+    auto it = g_conv_table.find(key);
+    if (it == g_conv_table.end() && key.epilogue == 1) {
+        auto plain = key;
+        plain.epilogue = 0;
+        it = g_conv_table.find(plain);
+    }
     if (it == g_conv_table.end()) return nullptr;
     return nearest_m(it->second, m);
 }

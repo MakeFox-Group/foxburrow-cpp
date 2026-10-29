@@ -363,7 +363,8 @@ bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor& value,
     // (after any prefix), not any name that happens to contain the pieces.
     const auto shaped = [&](const std::string& head, const std::string& tail, bool middle_zero) {
         const auto at = name.rfind(head);
-        if (at == std::string::npos || !name.ends_with(tail)) return false;
+        if (at == std::string::npos || !name.ends_with(tail) || at + head.size() > name.size() - tail.size())
+            return false;
         const auto mid = name.substr(at + head.size(), name.size() - tail.size() - at - head.size());
         const auto dot = mid.find('.');   // "<n>.<k>"
         if (dot == std::string::npos || dot == 0 || dot + 1 >= mid.size()) return false;

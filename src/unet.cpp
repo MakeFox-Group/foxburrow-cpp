@@ -207,6 +207,14 @@ struct CrossAttentionImpl : torch::nn::Module {
     // context: empty optional treats as self-attn (kv from x). residual, when defined, is
     // added to to_out's result (the block's skip; LinearImpl::forward_fused).
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context, const torch::Tensor& residual = {});
+    // forward with x already quantised by its producer (LayerNormImpl::forward_fp8): the
+    // standard path only -- where takes_quantized holds.
+    bool takes_quantized(const torch::Tensor& context) const;
+    torch::Tensor forward_quantized(const foxburrow::nn::LinearImpl::QuantAct& qx, const torch::Tensor& context,
+                                    const torch::Tensor& residual);
+    // The attention after the projections, and to_out (with the skip).
+    torch::Tensor attend_(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, int64_t B,
+                          int64_t Tq, bool cross, const torch::Tensor& residual);
 
     // Per-region attention for a single CFG half. Returns pre-to_out output
     // [1, seq_len, inner_dim] composited across regions via the spatial
@@ -421,11 +429,44 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         k = to_k->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
         v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
     }
+    return attend_(q, k, v, B, Tq, context.defined(), residual);
+}
 
+bool CrossAttentionImpl::takes_quantized(const torch::Tensor& context) const {
+    // The shared-quantise conditions of forward, with dynamic scales; never under regional
+    // prompting (its paths project x more than once, per region).
+    if (context.defined())
+        if (auto* state = current_regional_state(); state && state->active) return false;
+    return to_q->takes_quantized() && to_k->takes_quantized() && to_v->takes_quantized()
+        && !train::AdapterScope::find(to_q.get()) && !train::AdapterScope::find(to_k.get())
+        && !train::AdapterScope::find(to_v.get()) && !train::StageThreadAutograd::active();
+}
+
+torch::Tensor CrossAttentionImpl::forward_quantized(const foxburrow::nn::LinearImpl::QuantAct& qx,
+                                                    const torch::Tensor& context, const torch::Tensor& residual) {
+    const int64_t B = qx.sizes.at(0), Tq = qx.sizes.at(1), H = num_heads_, D = head_dim_;
+    const auto q = to_q->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
+    torch::Tensor k, v;
+    if (!context.defined()) {   // self-attention: k and v from the same quantised x
+        k = to_k->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
+        v = to_v->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
+    } else {
+        const auto qc = to_k->fp8_prequantize(context);
+        const auto Tk = context.size(1);
+        k = to_k->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
+        v = to_v->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
+    }
+    return attend_(q, k, v, B, Tq, context.defined(), residual);
+}
+
+torch::Tensor CrossAttentionImpl::attend_(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                                          int64_t B, int64_t Tq, bool cross, const torch::Tensor& residual) {
+    const auto H = num_heads_;
+    const auto D = head_dim_;
     // [sdxl] sage: self-attention on SageAttention2++ where the card has e4m3 tensor cores,
     // as Anima runs it (cosmos_dit.cpp). Never inside a training step: the quantised kernel
     // records no backward. Cross-attention keeps fp16 flash.
-    const bool sage = !context.defined() && foxburrow::runtime_tuning().sdxl.sage_enabled
+    const bool sage = !cross && foxburrow::runtime_tuning().sdxl.sage_enabled
         && !train::StageThreadAutograd::active() && !(at::GradMode::is_enabled() && q.requires_grad())
         && foxburrow::sage_fp8_supported(q.device())
         && (q.scalar_type() == torch::kHalf || q.scalar_type() == torch::kBFloat16) && (D == 64 || D == 128);
@@ -474,6 +515,10 @@ struct FeedForwardImpl : torch::nn::Module {
     FeedForwardImpl(int dim, int mult = 4);
     // residual, when defined, is added to the down projection's result (the block's skip).
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& residual = {});
+    // forward with x already quantised by its producer (LayerNormImpl::forward_fp8) -- where
+    // takes_quantized holds -- and the skip in the down projection.
+    bool takes_quantized();
+    torch::Tensor forward_quantized(const foxburrow::nn::LinearImpl::QuantAct& qx, const torch::Tensor& residual);
     torch::nn::Sequential net{nullptr};
 };
 TORCH_MODULE(FeedForward);
@@ -499,6 +544,22 @@ torch::Tensor FeedForwardImpl::forward(const torch::Tensor& x, const torch::Tens
         ? geglu.proj->forward_fused(x, torch::Tensor{}, /*geglu=*/true,
                                     down.takes_input_amax(x.scalar_type()) ? &hidden_amax : nullptr)
         : geglu.forward(x);
+    return down.forward_fused(hidden, residual, /*geglu=*/false, nullptr, hidden_amax);
+}
+
+bool FeedForwardImpl::takes_quantized() {
+    const auto& proj = *net[0]->as<GEGLUImpl>()->proj;
+    return proj.geglu_rows_interleaved() && proj.takes_quantized()
+        && !train::AdapterScope::find(&proj) && !train::StageThreadAutograd::active();
+}
+
+torch::Tensor FeedForwardImpl::forward_quantized(const foxburrow::nn::LinearImpl::QuantAct& qx,
+                                                 const torch::Tensor& residual) {
+    auto& proj = *net[0]->as<GEGLUImpl>()->proj;
+    auto& down = *net[2]->as<foxburrow::nn::LinearImpl>();
+    at::Tensor hidden_amax;
+    const auto hidden = proj.forward_quantized(qx, torch::Tensor{}, /*geglu=*/true,
+                                               down.takes_input_amax(at::kHalf) ? &hidden_amax : nullptr);
     return down.forward_fused(hidden, residual, /*geglu=*/false, nullptr, hidden_amax);
 }
 
@@ -550,9 +611,20 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
     }
     // Each skip rides into the GEMM that produces its update (forward_fused): the same
     // bytes as `h + update`, one kernel fewer where the hand-written kernels run.
-    auto h = attn1->forward(norm1->forward(x), torch::Tensor{}, x);
-    h = attn2->forward(norm2->forward(h), context, h);
-    h = ff->forward(norm3->forward(h), h);
+    // With the hand-written kernels, each LayerNorm feeding fp8 linears with dynamic scales
+    // writes their quantised input itself (fp8::layer_norm_dynamic): no fp16 output, no
+    // separate quantise passes. Its row statistics are its own, so a value can differ from
+    // at::layer_norm's by an fp16 ulp.
+    const bool fused_norm = foxburrow::sdxl_fp8::enabled() && !foxburrow::train::StageThreadAutograd::active();
+    auto h = fused_norm && norm1->fp8_eligible(x) && attn1->takes_quantized(torch::Tensor{})
+        ? attn1->forward_quantized(norm1->forward_fp8(x), torch::Tensor{}, x)
+        : attn1->forward(norm1->forward(x), torch::Tensor{}, x);
+    h = fused_norm && norm2->fp8_eligible(h) && attn2->takes_quantized(context)
+        ? attn2->forward_quantized(norm2->forward_fp8(h), context, h)
+        : attn2->forward(norm2->forward(h), context, h);
+    h = fused_norm && norm3->fp8_eligible(h) && ff->takes_quantized()
+        ? ff->forward_quantized(norm3->forward_fp8(h), h)
+        : ff->forward(norm3->forward(h), h);
     return h;
 }
 

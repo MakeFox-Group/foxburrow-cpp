@@ -49,6 +49,12 @@ DynQuant quantize_dynamic(const at::Tensor& x);
 // |x| -- e.g. from the GEGLU epilogue, sdxl_fp8::gemm's geglu_amax): its quantise pass
 // alone, the same scale and bytes. CUDA and metadata allocate the same tensors.
 DynQuant quantize_with_amax(const at::Tensor& x, const at::Tensor& amax);
+// LayerNorm (affine, eps) of x's rows, written as e4m3 with quantize_dynamic's scale for
+// that output -- without the fp16 output: x_fp8 is [rows, C]. x: contiguous fp16, rows of
+// C % 8 == 0, C <= 2048 halves, 16-byte aligned; gamma/beta fp16 [C]. The rows' statistics
+// are this kernel's own (a two-pass mean and variance, not ATen's Welford), so a value can
+// differ from at::layer_norm's by an fp16 ulp. CUDA and metadata allocate the same tensors.
+DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps);
 
 // An e4m3 tensor as bf16 or fp16, exactly, in one launch. (The stock dtype
 // conversion of an fp8 tensor on a card goes through the generic per-element

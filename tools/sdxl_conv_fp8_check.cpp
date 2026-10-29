@@ -183,6 +183,31 @@ void check_geglu_amax(const torch::Device& device, int64_t m, int64_t k, int64_t
     if (!ok) ++failures;
 }
 
+// fp8::layer_norm_dynamic against at::layer_norm then quantize_dynamic: its row statistics
+// are its own, so an fp16 output can differ by an ulp -- and its e4m3 code by at most one
+// step -- in a small fraction of elements; the scale within that.
+void check_layer_norm(const torch::Device& device, int64_t rows, int64_t c, double spread) {
+    const auto half = torch::TensorOptions().dtype(torch::kHalf).device(device);
+    const auto x = (torch::randn({2, rows / 2, c}, half.dtype(torch::kFloat)) * spread + 0.5).to(half);
+    const auto g = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.3 + 1).to(half);
+    const auto b = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.1).to(half);
+    const auto reference = foxburrow::fp8::quantize_dynamic(at::layer_norm(x, {c}, g, b, 1e-5).reshape({-1, c}));
+    const auto got = foxburrow::fp8::layer_norm_dynamic(x, g, b, 1e-5);
+    const auto a = reference.x_fp8.view(torch::kUInt8).to(torch::kInt), e = got.x_fp8.view(torch::kUInt8).to(torch::kInt);
+    const auto differ = a.ne(e);
+    const double fraction = differ.to(torch::kFloat).mean().item<double>();
+    // (Same sign, adjacent code: e4m3 codes of one sign are ordered.)
+    const int64_t far = (a - e).abs().gt(1).sum().item<int64_t>();
+    const float sa = reference.scale.item<float>(), sg = got.scale.item<float>();
+    const bool ok = got.x_fp8.sizes() == reference.x_fp8.sizes() && far == 0 && fraction < 0.01 &&
+                    std::fabs(sa - sg) <= 1e-3f * sa;
+    char name[96];
+    std::snprintf(name, sizeof name, "layernorm fp8 %ldx%ld", static_cast<long>(rows), static_cast<long>(c));
+    std::printf("%-40s %s  bytes differing %.4f%% (none by more than one code: %s); scale %.6g vs %.6g\n", name,
+                ok ? "ok  " : "FAIL", fraction * 100, far == 0 ? "yes" : "NO", sg, sa);
+    if (!ok) ++failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -216,6 +241,10 @@ int main(int argc, char** argv) {
     check_geglu_amax(device, 2048, 1280, 10240, false);
     check_geglu_amax(device, 77, 1280, 10240, false);     // partial tiles
     check_geglu_amax(device, 1024, 640, 5120, true);      // overflow to Inf in the output
+    check_layer_norm(device, 2 * 4096, 640, 1.0);
+    check_layer_norm(device, 2 * 1024, 1280, 3.0);
+    check_layer_norm(device, 2 * 1023, 1280, 0.05);       // odd rows, small spread
+    check_layer_norm(device, 2 * 16384, 640, 20.0);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

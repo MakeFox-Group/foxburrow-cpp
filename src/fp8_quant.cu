@@ -286,6 +286,163 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     return {out, scale};
 }
 
+// ---- LayerNorm written as e4m3 (layer_norm_dynamic) --------------------------------
+//
+// LayerNorm (affine) of fp16 rows, then quantize_dynamic of its fp16 output, without the
+// fp16 output: one launch finds every row's mean and reciprocal deviation and the |max|
+// of its fp16-rounded outputs (per block, into `partial` rows as block_amax_kernel), the
+// second finishes the maximum, recomputes each row with the same arithmetic and writes
+// e4m3 -- two reads of the input instead of LayerNorm's read and write plus the quantise's
+// two reads. One warp per row, eight halves per lane per step, a row of at most
+// kLnMaxVec * 256 halves (SDXL's are 640 and 1280).
+namespace {
+constexpr int kLnMaxVec = 8;
+
+// One output, unfused (no contraction), so both launches give the same bits.
+__device__ __forceinline__ float ln_value(float x, float mean, float rstd, float g, float b) {
+    return __fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(x, mean), rstd), g), b);
+}
+
+__device__ __forceinline__ float warp_sum(float a) {
+    for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+    return a;
+}
+
+__global__ void ln_stats_amax_kernel(const __half* __restrict__ x, const __half* __restrict__ gamma,
+                                     const __half* __restrict__ beta, float* __restrict__ stats,
+                                     float* __restrict__ partial, int64_t rows, int C, float eps) {
+    __shared__ float warp_max[kThreads / 32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int vecs = C / 8;
+    float amax = 0.0f;
+    // (Rows are warp-uniform, so every lane of a warp reaches each shuffle.)
+    for (int64_t row = (int64_t)blockIdx.x * (kThreads / 32) + warp; row < rows;
+         row += (int64_t)gridDim.x * (kThreads / 32)) {
+        const uint4* src = reinterpret_cast<const uint4*>(x + row * C);
+        uint4 v[kLnMaxVec];
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kLnMaxVec; ++i) {
+            const int c = lane + i * 32;
+            if (c < vecs) {
+                v[i] = src[c];
+                const __half* h = reinterpret_cast<const __half*>(&v[i]);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sum += __half2float(h[e]);
+            }
+        }
+        const float mean = warp_sum(sum) / C;
+        float squares = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kLnMaxVec; ++i) {
+            if (lane + i * 32 < vecs) {
+                const __half* h = reinterpret_cast<const __half*>(&v[i]);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float d = __half2float(h[e]) - mean;
+                    squares += d * d;
+                }
+            }
+        }
+        const float rstd = rsqrtf(warp_sum(squares) / C + eps);
+#pragma unroll
+        for (int i = 0; i < kLnMaxVec; ++i) {
+            const int c = lane + i * 32;
+            if (c < vecs) {
+                const __half* h = reinterpret_cast<const __half*>(&v[i]);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int col = c * 8 + e;
+                    const float y = __half2float(__float2half_rn(ln_value(
+                        __half2float(h[e]), mean, rstd, __half2float(gamma[col]), __half2float(beta[col]))));
+                    amax = fmaxf(amax, fabsf(y));
+                }
+            }
+        }
+        if (lane == 0) {
+            stats[row * 2] = mean;
+            stats[row * 2 + 1] = rstd;
+        }
+    }
+    amax = block_max(amax, warp_max);
+    if (threadIdx.x == 0) partial[blockIdx.x] = amax;
+}
+
+__global__ void ln_quant_kernel(const __half* __restrict__ x, const __half* __restrict__ gamma,
+                                const __half* __restrict__ beta, const float* __restrict__ stats,
+                                const float* __restrict__ partial, int partial_blocks, float* __restrict__ scale,
+                                __nv_fp8_storage_t* __restrict__ out, int64_t rows, int C) {
+    __shared__ float warp_max[kThreads / 32];
+    // (Every thread reaches the reduction; see block_amax_kernel's note above.)
+    const float gmax = block_max(threadIdx.x < partial_blocks ? partial[threadIdx.x] : 0.0f, warp_max);
+    float k;
+    const float s = scale_from_amax(gmax, &k);
+    if (blockIdx.x == 0 && threadIdx.x == 0) *scale = s;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int vecs = C / 8;
+    for (int64_t row = (int64_t)blockIdx.x * (kThreads / 32) + warp; row < rows;
+         row += (int64_t)gridDim.x * (kThreads / 32)) {
+        const float mean = stats[row * 2], rstd = stats[row * 2 + 1];
+        const uint4* src = reinterpret_cast<const uint4*>(x + row * C);
+        uint2* dst = reinterpret_cast<uint2*>(out + row * C);
+        for (int c = lane; c < vecs; c += 32) {
+            const uint4 v = src[c];
+            const __half* h = reinterpret_cast<const __half*>(&v);
+            uint2 packed;
+            __nv_fp8_storage_t* q = reinterpret_cast<__nv_fp8_storage_t*>(&packed);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int col = c * 8 + e;
+                // The fp16 LayerNorm output, then quantize_dynamic's arithmetic on it.
+                const __half y = __float2half_rn(ln_value(__half2float(h[e]), mean, rstd, __half2float(gamma[col]),
+                                                          __half2float(beta[col])));
+                q[e] = to_e4m3(widen(y) * k);
+            }
+            dst[c] = packed;
+        }
+    }
+}
+
+}  // namespace
+
+DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const at::Tensor& beta, double eps) {
+    TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous() && x.dim() >= 1, "fp8 LayerNorm: contiguous fp16 input");
+    const int64_t C = x.size(-1), rows = x.numel() / std::max<int64_t>(C, 1);
+    TORCH_CHECK(C > 0 && C % 8 == 0 && C <= kLnMaxVec * 256 && rows > 0, "fp8 LayerNorm: rows of 8k <= 2048 halves");
+    for (const auto* p : {&gamma, &beta})
+        TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == C && p->is_contiguous() &&
+                        p->device() == x.device(),
+                    "fp8 LayerNorm: fp16 affine parameters of the row's width");
+    const auto f32 = x.options().dtype(at::kFloat);
+    const auto out = at::empty({rows, C}, x.options().dtype(c10::kFloat8_e4m3fn));
+    const auto stats = at::empty({rows, 2}, f32);
+    auto scratch = at::empty({kPartialBlocks + 1}, f32);
+    auto scale = scratch.narrow(0, kPartialBlocks, 1);
+    if (x.is_meta()) return {out, scale};
+    TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.const_data_ptr()) % 16 == 0, "fp8 LayerNorm: 16-byte aligned input");
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    // One warp a row: the stats launch at most kPartialBlocks blocks (one partial row each),
+    // both striding over the rows.
+    const int64_t row_blocks = (rows + kThreads / 32 - 1) / (kThreads / 32);
+    const int stats_blocks = static_cast<int>(std::min<int64_t>(row_blocks, kPartialBlocks));
+    const int quant_blocks = static_cast<int>(std::min<int64_t>(row_blocks, 65535));
+    const auto* xp = reinterpret_cast<const __half*>(x.const_data_ptr());
+    const auto* gp = reinterpret_cast<const __half*>(gamma.const_data_ptr());
+    const auto* bp = reinterpret_cast<const __half*>(beta.const_data_ptr());
+    ln_stats_amax_kernel<<<stats_blocks, kThreads, 0, stream>>>(xp, gp, bp, stats.data_ptr<float>(),
+                                                               scratch.data_ptr<float>(), rows, static_cast<int>(C),
+                                                               static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    ln_quant_kernel<<<quant_blocks, kThreads, 0, stream>>>(xp, gp, bp, stats.const_data_ptr<float>(),
+                                                          scratch.const_data_ptr<float>(), stats_blocks,
+                                                          scale.data_ptr<float>(),
+                                                          reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()), rows,
+                                                          static_cast<int>(C));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out, scale};
+}
+
 DynQuant quantize_with_amax(const at::Tensor& x_in, const at::Tensor& amax) {
     // The quantise launch of quantize_dynamic alone, its maximum one "partial row": the
     // block reduction over one value is that value, so the scale and every byte are what

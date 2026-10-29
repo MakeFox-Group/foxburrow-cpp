@@ -615,6 +615,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool takes_input_amax(c10::ScalarType dtype) const {
         return fused_eligible() && fp8_dynamic_.load() && (dtype == torch::kHalf || dtype == torch::kBFloat16);
     }
+    // Whether this layer takes an activation its producer already quantised with a dynamic
+    // per-tensor scale (fp8::layer_norm_dynamic): the fused path with dynamic scales, fp16.
+    bool takes_quantized() const { return fused_eligible() && fp8_dynamic_.load(); }
+    // forward_fused on such an activation (q.work_dt fp16): the GEMM and its epilogue only.
+    torch::Tensor forward_quantized(const QuantAct& q, const torch::Tensor& residual, bool geglu,
+                                    at::Tensor* geglu_amax = nullptr) {
+        return fp8_gemm_pre_(q, /*count=*/true, residual, geglu, geglu_amax);
+    }
     // geglu_amax (with geglu): receives the output's |max| when the GEGLU epilogue computed
     // it, else stays undefined. input_amax: the input's |max| when its producer had it (a
     // GEGLU projection's geglu_amax): the dynamic quantise then skips its own max pass --
@@ -2249,6 +2257,30 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
         }
         return at::layer_norm(input, normalized_shape_, w, b, eps_,
                               /*cudnn_enable=*/true);
+    }
+
+    // forward() with the dynamic fp8 quantise of its output folded in, for linears that take
+    // a quantised activation (LinearImpl::takes_quantized): fp8::layer_norm_dynamic, no fp16
+    // output. Inference only, where fp8_eligible holds.
+    bool fp8_eligible(const torch::Tensor& input) const {
+        if (!loras.empty() || !affine_ || normalized_shape_.size() != 1 || !weight.defined() || !bias.defined())
+            return false;
+        const int64_t C = normalized_shape_[0];
+        return (input.is_cuda() || input.is_meta()) && input.dim() >= 2 && input.scalar_type() == at::kHalf
+            && input.is_contiguous() && input.size(-1) == C && C % 8 == 0 && C <= 2048 && input.numel() > 0
+            && weight.scalar_type() == at::kHalf && bias.scalar_type() == at::kHalf
+            && weight.is_contiguous() && bias.is_contiguous()
+            && !(at::GradMode::is_enabled() && input.requires_grad())
+            && (input.is_meta() || reinterpret_cast<std::uintptr_t>(input.const_data_ptr()) % 16 == 0);
+    }
+    LinearImpl::QuantAct forward_fp8(const torch::Tensor& input) {
+        auto q = fp8::layer_norm_dynamic(input, weight, bias, eps_);
+        LinearImpl::QuantAct act;
+        act.x_fp8 = q.x_fp8;
+        act.x_scale = q.scale;
+        act.sizes = input.sizes().vec();
+        act.work_dt = at::kHalf;
+        return act;
     }
 
     torch::Tensor weight;

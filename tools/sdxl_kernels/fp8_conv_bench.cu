@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         sum_dnn += t_dnn;
         // (A shape no variant passed: counted apart, not as its 1e30 sentinel.)
-        if (best_name[0] == '-' && !with_cudnn)
+        if (best >= 1e30f && !with_cudnn)
             ++no_variant;
         else
             sum_best += with_cudnn ? std::min(best, t_dnn) : best;

@@ -137,14 +137,14 @@ int main(int argc, char** argv) {
     const char* shapes_file = argc > 2 ? argv[2] : "conv_shapes.txt";
     const bool residual = argc > 3 && std::string(argv[3]) == "residual";
     // (Up mode has no cuDNN timing: the flag is off there, so the sums and ratios count ours.)
-    const bool up_mode = argc > 6 && std::string(argv[6]) == "up";
-    const bool with_cudnn = (argc > 4 ? std::atoi(argv[4]) != 0 : true) && !up_mode;
+    const bool up = argc > 6 && std::string(argv[6]) == "up";
+    const bool with_cudnn = (argc > 4 ? std::atoi(argv[4]) != 0 : true) && !up;
     const bool int8 = argc > 5 && std::string(argv[5]) == "int8";   // s8 operands (launch_int8_conv)
     // up: the Upsample's convolution -- nearest upsampling folded into the taps' addressing
     // (ConvGeom uh/uw/sh/sw, as sdxl_fp8::conv sets it). Shape lines carry two more fields,
     // "... uh uw", the upsampled grid; h w are the source. Output lines print uh uw in h w's
-    // place (the grid the convolution runs over, as M is computed from); no cuDNN.
-    const bool up = up_mode;
+    // place (the grid the convolution runs over, as M is computed from); no cuDNN (`up` is
+    // read above, with the cuDNN flag).
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -161,6 +161,10 @@ int main(int argc, char** argv) {
     struct Shape { int n, h, w, c, k, ks, stride, uh = 0, uw = 0; };
     std::vector<Shape> shapes;
     std::ifstream in(shapes_file);
+    if (!in) {
+        std::fprintf(stderr, "%s: cannot be read\n", shapes_file);
+        return 1;
+    }
     // One shape a line, exactly the mode's fields (7; 9 in up mode, the grid no smaller than
     // the source): a file of the other mode would otherwise be read out of step.
     int line_no = 0;
@@ -171,8 +175,10 @@ int main(int argc, char** argv) {
         std::vector<int> v;
         for (int x; fields >> x;) v.push_back(x);
         const size_t want = up ? 9 : 7;
-        if (v.size() != want || !fields.eof() || (up && (v[7] < v[1] || v[8] < v[2]))) {
-            std::fprintf(stderr, "%s:%d: want %zu integer fields%s\n", shapes_file, line_no, want,
+        const bool positive = std::all_of(v.begin(), v.end(), [](int x) { return x > 0; });
+        if (v.size() != want || !fields.eof() || !positive || v[5] % 2 == 0 ||
+            (up && (v[7] < v[1] || v[8] < v[2]))) {
+            std::fprintf(stderr, "%s:%d: want %zu positive integer fields, ks odd%s\n", shapes_file, line_no, want,
                          up ? " (batch h w cin cout ks stride uh uw, uh >= h, uw >= w)" : "");
             return 1;
         }
@@ -268,7 +274,7 @@ int main(int argc, char** argv) {
             g.sw = static_cast<float>(s.w) / static_cast<float>(s.uw);
         }
         const size_t ny = size_t(s.n) * g.oh * g.ow * s.k;
-        const float t_dnn = with_cudnn && !up
+        const float t_dnn = with_cudnn
             ? cudnn_best(dnn, s.n, s.h, s.w, s.c, s.k, s.ks, s.stride, pad, X16, W16, Y16, ws, ws_bytes) : 0.f;
         // Exact reference on sampled outputs.
         std::uniform_int_distribution<size_t> pick(0, ny - 1);
@@ -325,12 +331,18 @@ int main(int argc, char** argv) {
                         ms > 0 && t_dnn > 0 ? t_dnn / ms : 0.f, rel, static_cast<unsigned long long>(hash));
             if (ms > 0 && ms < best) best = ms, best_name = v.name;
         }
-        std::printf("BEST\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.n, grid_h(s), grid_w(s), s.c, s.k,
-                    s.ks, s.stride, best_name, best, t_dnn, t_dnn / best);
+        // (Without cuDNN timing the speedup is "-", not 0.)
+        char speedup[32] = "-";
+        if (with_cudnn) std::snprintf(speedup, sizeof speedup, "%.3f", t_dnn / best);
+        std::printf("BEST\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%s\n", s.n, grid_h(s), grid_w(s), s.c, s.k,
+                    s.ks, s.stride, best_name, best, t_dnn, speedup);
         std::fflush(stdout);
         sum_dnn += t_dnn;
         sum_best += with_cudnn ? std::min(best, t_dnn) : best;
     }
-    std::printf("# sum: cudnn fp16 %.3f ms, best-of(fp8 ours, cudnn) %.3f ms\n", sum_dnn, sum_best);
+    if (with_cudnn)
+        std::printf("# sum: cudnn fp16 %.3f ms, best-of(fp8 ours, cudnn) %.3f ms\n", sum_dnn, sum_best);
+    else
+        std::printf("# sum: best of ours %.3f ms (no cuDNN timing)\n", sum_best);
     return 0;
 }

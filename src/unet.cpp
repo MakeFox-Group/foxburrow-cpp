@@ -208,6 +208,9 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
 
 // ---------- CrossAttention (used as self-attn when context is null, cross-attn otherwise) ----------
 
+// [sdxl] fp8_conv_probe for the linears' inputs (defined with BasicTransformerBlock).
+void probe_linear_input(const char* site, const torch::Tensor& activation);
+
 struct CrossAttentionImpl : torch::nn::Module {
     CrossAttentionImpl(int query_dim, int context_dim, int num_heads, int head_dim);
     // context: empty optional treats as self-attn (kv from x). residual, when defined, is
@@ -487,6 +490,7 @@ torch::Tensor CrossAttentionImpl::attend_(const torch::Tensor& q, const torch::T
         out = foxburrow::managed_attention(q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
         out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
     }
+    probe_linear_input(cross ? "attn2->out" : "attn1->out", out);
     // to_out = [Linear, Dropout(0)]: the linear alone, with the skip in its epilogue
     // where the hand-written kernels take it (otherwise linear + add, as before).
     if (residual.defined())
@@ -552,6 +556,7 @@ torch::Tensor FeedForwardImpl::forward(const torch::Tensor& x, const torch::Tens
                                     down.takes_input_amax(x.scalar_type() == at::kHalf ? at::kHalf : at::kBFloat16)
                                         ? &hidden_amax : nullptr)
         : geglu.forward(x);
+    probe_linear_input("geglu->ff_down", hidden);
     return down.forward_fused(hidden, residual, /*geglu=*/false, nullptr, hidden_amax);
 }
 
@@ -585,6 +590,42 @@ struct BasicTransformerBlockImpl : torch::nn::Module {
     foxburrow::nn::LayerNorm norm3{nullptr};
 };
 TORCH_MODULE(BasicTransformerBlock);
+
+// [sdxl] fp8_conv_probe, for the linears (diagnostic): the quantisation error, on this real
+// activation [rows, C], of the formats a linear's input could take -- e4m3 per tensor (what
+// runs), s8 per tensor, s8 per token, and s8 per token after an oracle per-channel smoothing
+// (each channel divided by the square root of its own peak over the tensor's) -- as rms
+// error relative to the activation's rms. Host-side, every tenth call per site.
+void probe_linear_input(const char* site, const torch::Tensor& activation) {
+    if (!runtime_tuning().sdxl.fp8_conv_probe || activation.is_meta()) return;
+    static std::mutex mu;
+    static std::map<std::string, int> calls;
+    int call = 0;
+    {
+        std::lock_guard lock(mu);
+        call = calls[site]++;
+    }
+    if (call % 10) return;
+    torch::NoGradGuard no_grad;
+    const auto x = activation.to(torch::kCPU).to(torch::kFloat).reshape({-1, activation.size(-1)});
+    const auto rms = x.pow(2).mean().sqrt().item<float>();
+    const auto err = [&](const torch::Tensor& deq) { return ((deq - x).pow(2).mean().sqrt() / rms).item<float>(); };
+    const auto amax = x.abs().max().clamp_min(1e-12);
+    const auto e4m3 = (x / (amax / 448)).clamp(-448, 448).to(torch::kFloat8_e4m3fn).to(torch::kFloat) * (amax / 448);
+    const auto s8 = [](const torch::Tensor& v, const torch::Tensor& scale) {
+        return (v / scale).round().clamp(-127, 127) * scale;
+    };
+    const auto tensor_i8 = s8(x, amax / 127);
+    const auto row_i8 = s8(x, x.abs().amax(1, true).clamp_min(1e-12) / 127);
+    const auto col_peak = x.abs().amax(0, true).clamp_min(1e-12);
+    const auto smooth = (col_peak / col_peak.mean()).sqrt();
+    const auto xs = x / smooth;
+    const auto smooth_i8 = s8(xs, xs.abs().amax(1, true).clamp_min(1e-12) / 127) * smooth;
+    spdlog::info("[fp8-linear-probe] {} call={} {}x{} rel_rms e4m3_tensor={:.4f} s8_tensor={:.4f} s8_token={:.4f} "
+                 "s8_token_smoothed={:.4f} col_peak_max/median={:.1f}",
+                 site, call, x.size(0), x.size(1), err(e4m3), err(tensor_i8), err(row_i8), err(smooth_i8),
+                 (col_peak.max() / col_peak.median()).item<float>());
+}
 
 BasicTransformerBlockImpl::BasicTransformerBlockImpl(int dim, int context_dim, int num_heads, int head_dim) {
     attn1 = register_module("attn1", CrossAttention(dim, dim, num_heads, head_dim));
@@ -623,8 +664,21 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
     // writes their quantised input itself (fp8::layer_norm_dynamic): no fp16 output, no
     // separate quantise passes. Its row statistics and arithmetic order are its own, so a
     // value can differ from at::layer_norm's by an fp16 ulp. ([B, T, C] tokens only.)
+    const bool linear_probe = runtime_tuning().sdxl.fp8_conv_probe;
     const bool fused_norm = foxburrow::sdxl_fp8::enabled() && !foxburrow::train::StageThreadAutograd::active()
-        && x.dim() == 3;
+        && x.dim() == 3 && !linear_probe;
+    if (linear_probe) {
+        // (Diagnostic: the unfused path, its fp16 activations measured.)
+        const auto n1 = norm1->forward(x);
+        probe_linear_input("ln1->qkv", n1);
+        auto h = attn1->forward(n1, torch::Tensor{}, x);
+        const auto n2 = norm2->forward(h);
+        probe_linear_input("ln2->q", n2);
+        h = attn2->forward(n2, context, h);
+        const auto n3 = norm3->forward(h);
+        probe_linear_input("ln3->ff_proj", n3);
+        return ff->forward(n3, h);
+    }
     auto h = fused_norm && norm1->fp8_eligible(x) && attn1->takes_quantized(torch::Tensor{})
         ? attn1->forward_quantized(norm1->forward_fp8(x), torch::Tensor{}, x)
         : attn1->forward(norm1->forward(x), torch::Tensor{}, x);

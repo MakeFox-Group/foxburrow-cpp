@@ -485,6 +485,10 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
     auto geometry = canonical(requested);
     auto key = geometry_key(device, geometry);
     key.append(reinterpret_cast<const char*>(&limit), sizeof(limit));
+    // (A plan built with measured engine choices -- inside the SDXL UNet's kernel_tuning
+    // scope, measuring on -- is keyed apart: another caller of the same geometry outside
+    // that scope gets the plain plan it always had, never the measured engine.)
+    key.push_back(kernel_tuning::measuring() && kernel_tuning::active() ? 'm' : '-');
     std::shared_future<std::shared_ptr<const ConvolutionPlan>> waiting;
     std::shared_ptr<std::promise<std::shared_ptr<const ConvolutionPlan>>> producer;
     // A capture on another thread is waited out BEFORE this thread becomes

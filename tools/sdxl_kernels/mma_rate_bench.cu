@@ -2,7 +2,7 @@
 // use, on this card -- e4m3 with fp32 and with fp16 accumulators, s8 with s32 (exact), f16
 // with f32 and f16. GeForce parts run some forms at half rate; this measures which.
 //
-// nvcc -O3 -std=c++20 -arch=sm_89 mma_rate_bench.cu -o mma_rate_bench
+// nvcc -O3 -std=c++20 -arch=sm_89 mma_rate_bench.cu -o mma_rate_bench   (sm_120a on Blackwell)
 // mma_rate_bench <cuda index>
 #include <cuda_runtime.h>
 
@@ -50,6 +50,27 @@ __global__ void rate(uint32_t seed, float* sink) {
                     "{%0,%1,%2,%3};\n"
                     : "+f"(facc[c][0]), "+f"(facc[c][1]), "+f"(facc[c][2]), "+f"(facc[c][3])
                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+            } else if constexpr (FORM == 5) {   // Blackwell's own form: kind::f8f6f4 e4m3 -> f32, k32
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.kind::f8f6f4.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, "
+                    "{%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(facc[c][0]), "+f"(facc[c][1]), "+f"(facc[c][2]), "+f"(facc[c][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+                __trap();   // (needs -arch=sm_120a)
+#endif
+            } else if constexpr (FORM == 6) {   // kind::mxf8f6f4 block-scaled, every scale 2^0: e4m3 -> f32
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+                const uint32_t unit = 0x7f7f7f7fu;   // ue8m0 127 = 2^0
+                asm volatile(
+                    "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %10, {0, 0};\n"
+                    : "+f"(facc[c][0]), "+f"(facc[c][1]), "+f"(facc[c][2]), "+f"(facc[c][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(unit));
+#else
+                __trap();   // (needs -arch=sm_120a)
+#endif
             } else {   // f16 x f16 -> f16, k16
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
@@ -75,11 +96,15 @@ int main(int argc, char** argv) {
     float* sink;
     cudaMalloc(&sink, 4);
     const int blocks = p.multiProcessorCount * 8, threads = 128;
-    const char* names[] = {"e4m3->f32 k32", "e4m3->f16 k32", "s8->s32 k32", "f16->f32 k16", "f16->f16 k16"};
+    const char* names[] = {"e4m3->f32 k32", "e4m3->f16 k32", "s8->s32 k32", "f16->f32 k16", "f16->f16 k16",
+                           "f8f6f4 e4m3->f32", "mxf8f6f4 bs e4m3->f32"};
     const double flops_per_mma[] = {2.0 * 16 * 8 * 32, 2.0 * 16 * 8 * 32, 2.0 * 16 * 8 * 32, 2.0 * 16 * 8 * 16,
-                                    2.0 * 16 * 8 * 16};
-    void (*kernels[])(uint32_t, float*) = {rate<0>, rate<1>, rate<2>, rate<3>, rate<4>};
-    for (int f = 0; f < 5; ++f) {
+                                    2.0 * 16 * 8 * 16, 2.0 * 16 * 8 * 32, 2.0 * 16 * 8 * 32};
+    void (*kernels[])(uint32_t, float*) = {rate<0>, rate<1>, rate<2>, rate<3>, rate<4>, rate<5>, rate<6>};
+    // (The last two, Blackwell's kind::f8f6f4 and block-scaled kind::mxf8f6f4 forms, only in an
+    // sm_120a build and on such a card.)
+    const int forms = p.major >= 12 ? 7 : 5;
+    for (int f = 0; f < forms; ++f) {
         kernels[f]<<<blocks, threads>>>(7, sink);
         cudaEvent_t a, b;
         cudaEventCreate(&a);

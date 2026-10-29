@@ -2386,15 +2386,19 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     bool is_fp8() const { return fp8_; }
 
     ~Conv2dImpl() override {
+        // (Only a convolution with fp8 buffers can have warned: every other one -- every
+        // family's -- skips the lock.)
+        if (!fp8_registered_) return;
         auto&& [mu, said] = fallback_warned_();
         std::lock_guard lock(mu);
         said.erase(this);
     }
-    // The convolutions that have warned of an fp8 fallback (forward).
+    // The convolutions that have warned of an fp8 fallback (forward). Never destroyed: a
+    // module destroyed during static destruction at exit must not find them gone.
     static std::pair<std::mutex&, std::set<const void*>&> fallback_warned_() {
-        static std::mutex mu;
-        static std::set<const void*> said;
-        return {mu, said};
+        static auto* mu = new std::mutex;
+        static auto* said = new std::set<const void*>;
+        return {*mu, *said};
     }
 
     torch::Tensor weight;

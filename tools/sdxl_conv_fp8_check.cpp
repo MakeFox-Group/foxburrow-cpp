@@ -78,31 +78,56 @@ std::pair<torch::Tensor, torch::Tensor> quantise_weight(const torch::Tensor& wei
     return {matrix, scale.contiguous()};
 }
 
+// stride 2: the down path's resampling convolution (pad 1, an odd input included).
 void check_conv(const torch::Device& device, int64_t n, int64_t cin, int64_t cout, int64_t h, int64_t w,
-                bool residual, bool int8) {
+                bool residual, bool int8, int64_t stride = 1) {
     const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
     const auto x = quantised(torch::randn({n, cin, h, w}, f32) * 40, int8).contiguous(kChannelsLast);
     const auto x_scale = torch::full({1}, 0.0123f, f32);
     const auto [wq, w_scale] = quantise_weight(torch::randn({cout, cin, 3, 3}, f32) * 0.02, int8);
     const auto bias = (torch::randn({cout}, f32) * 0.1).to(torch::kHalf);
-    const auto skip = residual ? torch::randn({n, cout, h, w}, f32).to(torch::kHalf).contiguous(kChannelsLast)
+    const int64_t oh = (h + 2 - 3) / stride + 1, ow = (w + 2 - 3) / stride + 1;
+    const auto skip = residual ? torch::randn({n, cout, oh, ow}, f32).to(torch::kHalf).contiguous(kChannelsLast)
                                : torch::Tensor{};
-    auto out = at::empty({n, cout, h, w}, f32.dtype(torch::kHalf), kChannelsLast);
-    const bool ran = foxburrow::sdxl_fp8::conv(x, x_scale, wq, w_scale, bias, skip, 1, 1, out);
+    auto out = at::empty({n, cout, oh, ow}, f32.dtype(torch::kHalf), kChannelsLast);
+    const bool ran = foxburrow::sdxl_fp8::conv(x, x_scale, wq, w_scale, bias, skip, stride, 1, out);
     // Reference: the same quantised values, in fp32.
     const auto xf = x.to(torch::kFloat) * x_scale;
     const auto wf = (wq.to(torch::kFloat) * w_scale.view({-1, 1, 1, 1})).permute({0, 3, 1, 2}).contiguous();
-    auto ref = at::conv2d(xf, wf, bias.to(torch::kFloat), {1, 1}, {1, 1});
+    auto ref = at::conv2d(xf, wf, bias.to(torch::kFloat), {stride, stride}, {1, 1});
     // (The kernel rounds the convolution to fp16 before the residual add, as the separate add did.)
     if (residual) ref = ref.to(torch::kHalf).to(torch::kFloat) + skip.to(torch::kFloat);
     const float scale = ref.abs().max().item<float>();
     const float err = ran ? (out.to(torch::kFloat) - ref).abs().max().item<float>() : -1.0f;
     const bool ok = ran && err <= 2e-3f * scale;
     char name[96];
-    std::snprintf(name, sizeof name, "conv %s %ldx%ld->%ld %ldx%ld%s", format(int8), static_cast<long>(n),
+    std::snprintf(name, sizeof name, "conv %s %ldx%ld->%ld %ldx%ld%s%s", format(int8), static_cast<long>(n),
                   static_cast<long>(cin), static_cast<long>(cout), static_cast<long>(h), static_cast<long>(w),
-                  residual ? " +skip" : "");
+                  residual ? " +skip" : "", stride == 2 ? " s2" : "");
     std::printf("%-40s %s  max err %.3g of %.3g%s\n", name, ok ? "ok  " : "FAIL", err, scale, ran ? "" : "  REFUSED");
+    if (!ok) ++failures;
+}
+
+// A [N, Cout] residual broadcast over each sample's pixels (a ResBlock's time embedding): the
+// bytes of conv (fp16) + emb[:, :, None, None] (fp16 add) -- compared exactly against the
+// kernel's own plain output plus the separate add.
+void check_conv_broadcast(const torch::Device& device, int64_t n, int64_t cin, int64_t cout, int64_t h, int64_t w) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
+    const auto x = quantised(torch::randn({n, cin, h, w}, f32) * 40, false).contiguous(kChannelsLast);
+    const auto x_scale = torch::full({1}, 0.0123f, f32);
+    const auto [wq, w_scale] = quantise_weight(torch::randn({cout, cin, 3, 3}, f32) * 0.02, false);
+    const auto bias = (torch::randn({cout}, f32) * 0.1).to(torch::kHalf);
+    const auto emb = torch::randn({n, cout}, f32).to(torch::kHalf);
+    auto plain = at::empty({n, cout, h, w}, f32.dtype(torch::kHalf), kChannelsLast);
+    auto fused = at::empty_like(plain, at::MemoryFormat::ChannelsLast);
+    const bool ran = foxburrow::sdxl_fp8::conv(x, x_scale, wq, w_scale, bias, {}, 1, 1, plain) &&
+                     foxburrow::sdxl_fp8::conv(x, x_scale, wq, w_scale, bias, emb, 1, 1, fused);
+    const auto separate = (plain + emb.unsqueeze(-1).unsqueeze(-1)).contiguous(kChannelsLast);
+    const bool ok = ran && torch::equal(fused.view(torch::kShort), separate.view(torch::kShort));
+    char name[96];
+    std::snprintf(name, sizeof name, "conv fp8 +emb broadcast %ldx%ld->%ld %ldx%ld", static_cast<long>(n),
+                  static_cast<long>(cin), static_cast<long>(cout), static_cast<long>(h), static_cast<long>(w));
+    std::printf("%-40s %s%s\n", name, ok ? "ok  (bytes identical)" : "FAIL", ran ? "" : "  REFUSED");
     if (!ok) ++failures;
 }
 
@@ -262,6 +287,9 @@ int main(int argc, char** argv) {
         }
         check_group_norm(device, 1, 960, 125, 93, 2.0, 1.0, int8);   // odd sizes, one sample
         check_conv(device, 2, 320, 320, 128, 128, false, int8);
+        check_conv(device, 2, 320, 320, 128, 128, false, int8, 2);   // the down path's stride 2
+        check_conv(device, 2, 640, 640, 45, 90, false, int8, 2);     // odd input: 45 -> 23
+        check_conv(device, 1, 640, 640, 63, 47, false, int8, 2);
         check_conv(device, 2, 320, 640, 64, 64, false, int8);
         check_conv(device, 2, 2560, 1280, 32, 32, false, int8);
         check_conv(device, 2, 640, 640, 64, 64, true, int8);
@@ -272,6 +300,8 @@ int main(int argc, char** argv) {
         check_modules(device, 1920, 1280, 32, 32, int8);
         check_modules(device, 320, 320, 128, 128, int8);
     }
+    check_conv_broadcast(device, 2, 640, 1280, 32, 32);
+    check_conv_broadcast(device, 2, 320, 320, 125, 93);   // partial tiles, a tile spanning two samples
     check_upsample_conv(device, 1280, 32, 32, 64, 64);
     check_upsample_conv(device, 640, 23, 45, 45, 90);    // odd target: not 2x everywhere
     check_upsample_conv(device, 640, 64, 48, 128, 96);

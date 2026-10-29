@@ -178,15 +178,20 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
                      activation.pow(2).mean().sqrt().item<float>(), per_channel.median().item<float>());
     };
     torch::Tensor h;
+    auto e = emb_layers->forward(emb);                 // [B, out_ch]
     if (fp8(norm1, conv1, x)) {
         const auto [values, scale] = norm1.forward_silu_fp8(x, conv1.fp8_int8());
-        h = conv1.forward_fp8(values, scale);
+        // The time embedding rides in the epilogue as a per-sample residual (the same bytes
+        // as the separate fp16 broadcast add) where its form allows.
+        const bool fold = e.dim() == 2 && e.scalar_type() == at::kHalf && e.size(0) == x.size(0)
+            && e.size(1) == conv1.out_channels_ && !runtime_tuning().sdxl.fp8_conv_probe;
+        h = conv1.forward_fp8(values, scale, fold ? e.contiguous() : torch::Tensor{});
         probe(1, norm1, conv1, x, h, scale, {});
+        if (!fold) h = h + e.unsqueeze(-1).unsqueeze(-1);
     } else {
         h = conv1.forward(norm1.forward_silu(x));
+        h = h + e.unsqueeze(-1).unsqueeze(-1);         // broadcast over spatial
     }
-    auto e = emb_layers->forward(emb);                 // [B, out_ch]
-    h = h + e.unsqueeze(-1).unsqueeze(-1);             // broadcast over spatial
     // The registered dropout has probability zero during inference.
     if (fp8(norm2, conv2, h) && x.scalar_type() == at::kHalf) {
         const auto skip = (has_skip_ ? skip_connection->forward(x) : x).contiguous(at::MemoryFormat::ChannelsLast);

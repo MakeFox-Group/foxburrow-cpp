@@ -132,10 +132,13 @@ __device__ __forceinline__ __half geglu_value(__half value, __half gate) {
 // tensor existing: a tap at upsampled (y, x) reads input row min(floor(y * sh), h - 1),
 // PyTorch's nearest rule (sh = h / uh as float, or 1 / scale_factor); oh/ow are then the
 // upsampled grid's outputs.
+// rbcast: the residual (kResidual) is [batch, N], one row per sample broadcast over its
+// output pixels -- a ResBlock's time embedding, `h + emb[:, :, None, None]`.
 struct ConvGeom {
     int batch = 0, h = 0, w = 0, c = 0, oh = 0, ow = 0, ks = 1, stride = 1, pad = 0;
     int uh = 0, uw = 0;
     float sh = 1.f, sw = 1.f;
+    int rbcast = 0;
 };
 
 // WCOL: scale_b is per output column ([N] fp32, a convolution's per-channel weight scales)
@@ -209,15 +212,15 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
         // (A convolution tile is one tap's channels: the tap is the same for every row.)
         const int tap = CONV == 1 ? k0 / geom.c : 0, c0 = CONV == 1 ? k0 - tap * geom.c : 0;
         const int tap_y = CONV == 1 ? tap / geom.ks : 0, tap_x = CONV == 1 ? tap - tap_y * geom.ks : 0;
+        // (Bounds on the grid the taps index: the upsampled one when there is one.)
+        const int grid_h = geom.uh ? geom.uh : geom.h, grid_w = geom.uw ? geom.uw : geom.w;
 #pragma unroll
         for (int i = 0; i < AROWS; ++i) {
             const int idx = tid + i * THREADS, row = idx / CHUNKS, chunk = idx % CHUNKS;
             const int gm = block_m + row;
             if constexpr (CONV == 1) {
                 int iy = conv_y[i] + tap_y, ix = conv_x[i] + tap_x;
-                // (Bounds on the grid the taps index: the upsampled one when there is one.)
-                const int gh = geom.uh ? geom.uh : geom.h, gw = geom.uw ? geom.uw : geom.w;
-                const bool valid = conv_b[i] >= 0 && iy >= 0 && iy < gh && ix >= 0 && ix < gw;
+                const bool valid = conv_b[i] >= 0 && iy >= 0 && iy < grid_h && ix >= 0 && ix < grid_w;
                 if (geom.uh) {
                     iy = min(static_cast<int>(floorf(static_cast<float>(iy) * geom.sh)), geom.h - 1);
                     ix = min(static_cast<int>(floorf(static_cast<float>(ix) * geom.sw)), geom.w - 1);
@@ -505,7 +508,10 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
         if constexpr (EPI == kResidual) {
             // fp16 + fp16 summed in fp32 and rounded to fp16: ATen's eager add of two fp16
             // tensors, so the fused residual gives the same bytes as the separate add.
-            const uint4 r = *reinterpret_cast<const uint4*>(R + o);
+            // (A broadcast residual -- CONV rbcast -- is the row's sample's [N] row.)
+            const size_t ro = CONV == 1 && geom.rbcast
+                ? static_cast<size_t>(row / (geom.oh * geom.ow)) * N + col : o;
+            const uint4 r = *reinterpret_cast<const uint4*>(R + ro);
             __half2* hv = reinterpret_cast<__half2*>(&v);
             const __half2* hr = reinterpret_cast<const __half2*>(&r);
 #pragma unroll

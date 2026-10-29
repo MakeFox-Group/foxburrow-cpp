@@ -345,9 +345,14 @@ bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& 
         !out.is_contiguous(kChannelsLast))
         return false;
     const bool has_residual = residual.defined();
-    if (has_residual && (residual.scalar_type() != at::kHalf || residual.sizes() != at::IntArrayRef(out_sizes) ||
-                         !residual.is_contiguous(kChannelsLast)))
+    // The residual: the output's shape, channels-last -- or [N, Cout] contiguous, one row
+    // per sample broadcast over its pixels (rbcast).
+    const bool broadcast = has_residual && residual.dim() == 2;
+    if (has_residual && residual.scalar_type() != at::kHalf) return false;
+    if (has_residual && !broadcast &&
+        (residual.sizes() != at::IntArrayRef(out_sizes) || !residual.is_contiguous(kChannelsLast)))
         return false;
+    if (broadcast && (residual.size(0) != n || residual.size(1) != cout || !residual.is_contiguous())) return false;
     const bool has_bias = bias.defined() && bias.numel() > 0;
     if (has_bias && (bias.scalar_type() != at::kHalf || bias.numel() != cout || !bias.is_contiguous())) return false;
     const auto device = x_fp8.device();
@@ -384,6 +389,7 @@ bool conv(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& 
     geom.ks = static_cast<int>(ks);
     geom.stride = static_cast<int>(stride);
     geom.pad = static_cast<int>(pad);
+    geom.rbcast = broadcast ? 1 : 0;
     if (upsampled) {
         // PyTorch's nearest scale for a target size: input / output, as float.
         geom.uh = static_cast<int>(upsample_h);

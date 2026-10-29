@@ -415,8 +415,9 @@ DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const 
                     "fp8 LayerNorm: fp16 affine parameters of the row's width");
     const auto f32 = x.options().dtype(at::kFloat);
     // (The metadata replay also declares the unfused path's fp16 output, alive beside the
-    // outputs below: the plan then covers a run that falls back to LayerNorm +
-    // quantize_dynamic as well.)
+    // outputs below: the plan covers the LayerNorm step's peak either way. Over the whole
+    // block, the replay and the run take the same path: the caller's predicates are the same
+    // on both.)
     at::Tensor unfused;
     if (x.is_meta()) unfused = at::empty({rows, C}, x.options());
     const auto out = at::empty({rows, C}, x.options().dtype(c10::kFloat8_e4m3fn));

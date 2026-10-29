@@ -359,9 +359,22 @@ bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor& value,
     // With e4m3, also the up path's upsampling convolutions (output_blocks.N.K.conv, read
     // through the nearest mapping) and the down path's stride-2 ones (input_blocks.N.0.op),
     // whose fp16 inputs are quantised as a linear's are (fp8::quantize_dynamic).
+    // Matched exactly: "output_blocks.<n>.<k>.conv.weight" / "input_blocks.<n>.0.op.weight"
+    // (after any prefix), not any name that happens to contain the pieces.
+    const auto shaped = [&](const std::string& head, const std::string& tail, bool middle_zero) {
+        const auto at = name.rfind(head);
+        if (at == std::string::npos || !name.ends_with(tail)) return false;
+        const auto mid = name.substr(at + head.size(), name.size() - tail.size() - at - head.size());
+        const auto dot = mid.find('.');   // "<n>.<k>"
+        if (dot == std::string::npos || dot == 0 || dot + 1 >= mid.size()) return false;
+        const auto digits = [](const std::string& s) {
+            return !s.empty() && std::all_of(s.begin(), s.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+        };
+        const auto k = mid.substr(dot + 1);
+        return digits(mid.substr(0, dot)) && digits(k) && (!middle_zero || k == "0");
+    };
     const bool resample = !tuning.fp8_conv_int8 &&
-        ((name.find("output_blocks.") != std::string::npos && name.ends_with(".conv.weight")) ||
-         (name.find("input_blocks.") != std::string::npos && name.ends_with(".op.weight")));
+        (shaped("output_blocks.", ".conv.weight", false) || shaped("input_blocks.", ".op.weight", true));
     return tuning.fp8_conv && value.dim() == 4
         && (name.ends_with(".in_layers.2.weight") || name.ends_with(".out_layers.3.weight") || resample)
         && value.size(2) == value.size(3) && value.size(1) % 64 == 0 && value.size(0) % 8 == 0

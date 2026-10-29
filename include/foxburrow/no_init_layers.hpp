@@ -32,6 +32,7 @@
 
 #include <array>
 #include <mutex>
+#include <set>
 #include <utility>
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -2051,11 +2052,16 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         // training step -- runs on its weight expanded for the call: already channels-last,
         // correct, and slower, so it is said once.)
         if (fp8_ready() && !input.is_meta()) {
-            static std::once_flag said;
-            std::call_once(said, [] {
-                spdlog::warn("[fp8-conv] an fp8 convolution ran outside forward_fp8; its weight is expanded "
-                             "per call (LoRA at output, training, or an ineligible input)");
-            });
+            // Once per convolution (not per process: one module's fallback must not hide
+            // another's).
+            static std::mutex mu;
+            static std::set<const void*> said;
+            std::lock_guard lock(mu);
+            if (said.insert(this).second)
+                spdlog::warn("[fp8-conv] an fp8 convolution ({}->{}, k{} s{}) ran outside forward_fp8 on input "
+                             "{} {}; its weight is expanded per call (LoRA at output, training, or an ineligible "
+                             "input)", in_channels_, out_channels_, kernel_size_, stride_, c10::str(input.sizes()),
+                             input.is_contiguous(at::MemoryFormat::ChannelsLast) ? "channels-last" : "not channels-last");
         }
         const auto base_weight = fp8_ready() ? fp8_dense_weight(input.scalar_type()) : weight;
         const auto conv_weight = channels_last

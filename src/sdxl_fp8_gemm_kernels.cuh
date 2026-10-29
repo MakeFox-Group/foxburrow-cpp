@@ -466,7 +466,9 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
             *reinterpret_cast<uint4*>(D + static_cast<size_t>(row) * width + col) = v;
         }
         if (Ds) {
-            // (Every thread reaches here: the loop above only `continue`s.)
+            // EVERY THREAD MUST REACH THIS: the shuffle names the full warp and the barriers
+            // the whole block. The loop above only `continue`s; never add an early exit to
+            // it (Ds is uniform per launch, so the branch itself is).
             for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
             __syncthreads();   // sD is done with; its first words hold the warps' maxima
             float* warp_max = reinterpret_cast<float*>(smem);

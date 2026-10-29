@@ -492,12 +492,14 @@ torch::Tensor FeedForwardImpl::forward(const torch::Tensor& x, const torch::Tens
     // net = [GEGLU, Dropout(0), Linear]: the down projection takes the skip in its epilogue,
     // and quantises its input with the |max| the GEGLU epilogue found (when it ran there).
     auto& geglu = *net[0]->as<GEGLUImpl>();
+    auto& down = *net[2]->as<foxburrow::nn::LinearImpl>();
     at::Tensor hidden_amax;
+    // (Only when the down projection would use it: its fused, dynamic-scale path.)
     const auto hidden = geglu.proj->geglu_rows_interleaved()
-        ? geglu.proj->forward_fused(x, torch::Tensor{}, /*geglu=*/true, &hidden_amax)
+        ? geglu.proj->forward_fused(x, torch::Tensor{}, /*geglu=*/true,
+                                    down.takes_input_amax(x.scalar_type()) ? &hidden_amax : nullptr)
         : geglu.forward(x);
-    return net[2]->as<foxburrow::nn::LinearImpl>()->forward_fused(hidden, residual, /*geglu=*/false, nullptr,
-                                                                  hidden_amax);
+    return down.forward_fused(hidden, residual, /*geglu=*/false, nullptr, hidden_amax);
 }
 
 // ---------- BasicTransformerBlock (self-attn → cross-attn → FFN, all with norms) ----------

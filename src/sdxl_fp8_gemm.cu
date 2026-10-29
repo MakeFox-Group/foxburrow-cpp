@@ -297,9 +297,10 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
     const auto stream = at::cuda::getCurrentCUDAStream(x_fp8.get_device()).stream();
     // The GEGLU epilogue's |max| (float bits, atomicMax from zero) rides in the kernel's Ds.
     float* amax = nullptr;
+    at::Tensor amax_tensor;   // (handed out only after a successful launch)
     if (geglu_amax && epilogue == Epilogue::Geglu) {
-        *geglu_amax = at::empty({1}, x_fp8.options().dtype(at::kFloat));
-        amax = geglu_amax->data_ptr<float>();
+        amax_tensor = at::empty({1}, x_fp8.options().dtype(at::kFloat));
+        amax = amax_tensor.data_ptr<float>();
         if (const auto e = cudaMemsetAsync(amax, 0, sizeof(float), stream); e != cudaSuccess)
             throw std::runtime_error(std::string("fp8 GEGLU amax: ") + cudaGetErrorString(e));
     }
@@ -312,6 +313,7 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
         static_cast<int>(K), stream, nullptr, amax);
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("fp8 GEMM ") + variant->name + ": " + cudaGetErrorString(status));
+    if (amax) *geglu_amax = std::move(amax_tensor);
     return true;
 }
 

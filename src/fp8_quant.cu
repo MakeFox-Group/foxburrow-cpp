@@ -292,8 +292,14 @@ DynQuant quantize_with_amax(const at::Tensor& x_in, const at::Tensor& amax) {
     // the two launches give over the same tensor.
     const auto x = x_in.contiguous();
     const auto out = at::empty(x.sizes(), x.options().dtype(c10::kFloat8_e4m3fn));
+    // (The metadata replay declares quantize_dynamic's scratch, not just the scale: a real
+    // run whose producer did not supply the maximum falls back to quantize_dynamic, and the
+    // plan must cover either.)
+    if (x_in.is_meta()) {
+        const auto scratch = at::empty({kPartialBlocks + 1}, x.options().dtype(at::kFloat));
+        return {out, scratch.narrow(0, kPartialBlocks, 1)};
+    }
     auto scale = at::empty({1}, x.options().dtype(at::kFloat));
-    if (x_in.is_meta()) return {out, scale};
     check_in(x);
     TORCH_CHECK(amax.device() == x.device() && amax.scalar_type() == at::kFloat && amax.numel() == 1,
                 "fp8 quantise: amax must be one fp32 on the input's device");

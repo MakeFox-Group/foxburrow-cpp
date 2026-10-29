@@ -610,6 +610,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             && !train::AdapterScope::find(this) && !train::StageThreadAutograd::active()
             && !(weight_scale_res.defined() && weight_scale_res.numel() > 0);
     }
+    // Whether forward_fused would quantise an input of `dtype` from a given |max|
+    // (input_amax): the producer asks before computing one.
+    bool takes_input_amax(c10::ScalarType dtype) const {
+        return fused_eligible() && fp8_dynamic_.load() && (dtype == torch::kHalf || dtype == torch::kBFloat16);
+    }
     // geglu_amax (with geglu): receives the output's |max| when the GEGLU epilogue computed
     // it, else stays undefined. input_amax: the input's |max| when its producer had it (a
     // GEGLU projection's geglu_amax): the dynamic quantise then skips its own max pass --

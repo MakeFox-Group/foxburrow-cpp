@@ -168,7 +168,9 @@ void check_geglu_amax(const torch::Device& device, int64_t m, int64_t k, int64_t
         const auto a = foxburrow::fp8::quantize_dynamic(out);
         const auto b = foxburrow::fp8::quantize_with_amax(out, amax);
         got_max = amax.item<float>();
-        want_max = out.to(torch::kFloat).abs().nan_to_num(0).max().item<float>();
+        // (NaN dropped as fmaxf drops it; Inf kept -- nan_to_num would make it float-max.)
+        const auto magnitude = out.to(torch::kFloat).abs();
+        want_max = torch::where(magnitude.isnan(), torch::zeros_like(magnitude), magnitude).max().item<float>();
         ok = torch::equal(a.x_fp8.view(torch::kUInt8), b.x_fp8.view(torch::kUInt8)) &&
              a.scale.item<float>() == b.scale.item<float>() &&
              (got_max == want_max || (std::isinf(got_max) && std::isinf(want_max)));

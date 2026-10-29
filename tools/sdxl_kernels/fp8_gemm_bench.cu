@@ -4,7 +4,7 @@
 // (shape, variant) plus a per-shape winner line.
 //
 // nvcc -O3 -std=c++20 -arch=sm_89 fp8_gemm_bench.cu -o fp8_gemm_bench -lcublasLt
-// fp8_gemm_bench <cuda index> <shapes file> [min M]
+// fp8_gemm_bench <cuda index> <shapes file> [min M] [residual | blockscale | int8 | int8-residual]
 #include "../../src/sdxl_fp8_gemm_kernels.cuh"
 
 #include <cublasLt.h>
@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <random>
@@ -44,11 +45,24 @@ static const __half* g_R = nullptr;
 // kActBlock-wide K block (g_SA, [M, K/kActBlock]); every variant runs ASCALE=1.
 static bool g_blockscale = false;
 static const float* g_SA = nullptr;
+// s8 mode (argv[4] == "int8" or "int8-residual"): the per-token s8 linear ([sdxl]
+// linear_int8, launch_int8_gemm) -- s8 operands, one scale per activation row (g_SA8, [M]) and
+// one per weight row (g_SB8, [N]), exact s32 sums. cuBLAS still runs its e4m3 GEMM on the same
+// bytes, for time only: the reference is the exact s8 product.
+static bool g_int8 = false;
+static const float* g_SA8 = nullptr;
+static const float* g_SB8 = nullptr;
 
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 Variant variant(const char* name) {
     return {name, [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const float* sa,
                      const float* sb, int M, int N, int K, cudaStream_t s) {
+                if (g_int8 && g_residual)
+                    return sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>(
+                        A, B, D, bias, g_R, g_SA8, g_SB8, M, N, K, s);
+                if (g_int8)
+                    return sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(
+                        A, B, D, bias, nullptr, g_SA8, g_SB8, M, N, K, s);
                 if (g_residual)
                     return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>(
                         A, B, D, bias, g_R, sa, sb, M, N, K, s);
@@ -154,8 +168,10 @@ int main(int argc, char** argv) {
     const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     const char* shapes_file = argc > 2 ? argv[2] : "sdxl_gemm_shapes.txt";
     const int min_m = argc > 3 ? std::atoi(argv[3]) : 16;
-    g_residual = argc > 4 && std::string(argv[4]) == "residual";
-    g_blockscale = argc > 4 && std::string(argv[4]) == "blockscale";
+    const std::string mode = argc > 4 ? argv[4] : "";
+    g_residual = mode == "residual" || mode == "int8-residual";
+    g_blockscale = mode == "blockscale";
+    g_int8 = mode == "int8" || mode == "int8-residual";
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -176,8 +192,10 @@ int main(int argc, char** argv) {
         if (s.m >= min_m && s.k % 64 == 0 && s.n % 8 == 0) shapes.push_back(s);
     std::printf("# %zu shapes\n", shapes.size());
 
-    size_t max_a = 0, max_b = 0, max_d = 0;
+    size_t max_a = 0, max_b = 0, max_d = 0, max_m = 0, max_n = 0;
     for (const auto& s : shapes) {
+        max_m = std::max(max_m, size_t(s.m));
+        max_n = std::max(max_n, size_t(s.n));
         max_a = std::max(max_a, size_t(s.m) * s.k);
         max_b = std::max(max_b, size_t(s.n) * s.k);
         max_d = std::max(max_d, size_t(s.m) * s.n);
@@ -185,8 +203,26 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> u(-2.f, 2.f);
     std::vector<__nv_fp8_e4m3> ha(max_a), hb(max_b);
-    for (auto& x : ha) x = __nv_fp8_e4m3(u(rng));
-    for (auto& x : hb) x = __nv_fp8_e4m3(u(rng) * 0.05f);
+    std::vector<float> fa(max_a), fb(max_b);   // the operands' values, for the exact reference
+    if (g_int8) {
+        // s8 bytes in [-127, 127] (the quantisers' range), stored in the same byte buffers.
+        std::uniform_int_distribution<int> q(-127, 127);
+        for (size_t i = 0; i < max_a; ++i) {
+            const auto v = static_cast<int8_t>(q(rng));
+            std::memcpy(&ha[i], &v, 1);
+            fa[i] = v;
+        }
+        for (size_t i = 0; i < max_b; ++i) {
+            const auto v = static_cast<int8_t>(q(rng));
+            std::memcpy(&hb[i], &v, 1);
+            fb[i] = v;
+        }
+    } else {
+        for (auto& x : ha) x = __nv_fp8_e4m3(u(rng));
+        for (auto& x : hb) x = __nv_fp8_e4m3(u(rng) * 0.05f);
+        for (size_t i = 0; i < max_a; ++i) fa[i] = float(ha[i]);
+        for (size_t i = 0; i < max_b; ++i) fb[i] = float(hb[i]);
+    }
     std::vector<__half> hbias(16384);
     for (auto& x : hbias) x = __float2half(u(rng) * 0.1f);
     uint8_t *A, *B;
@@ -227,13 +263,25 @@ int main(int argc, char** argv) {
         CHECK(cudaMemcpy(SA, hSA.data(), max_blocks * 4, cudaMemcpyHostToDevice));
         g_SA = SA;
     }
+    // s8 scales: per activation row and per weight row, spread as real ones are, sized so
+    // the outputs land near the fp8 mode's magnitudes.
+    std::vector<float> hSA8(g_int8 ? max_m : 0), hSB8(g_int8 ? max_n : 0);
+    if (g_int8) {
+        std::uniform_real_distribution<float> e(-0.5f, 0.5f);
+        for (auto& x : hSA8) x = std::pow(10.f, e(rng)) * (2.f / 127);
+        for (auto& x : hSB8) x = std::pow(10.f, e(rng)) * (0.1f / 127);
+        float *SA8, *SB8;
+        CHECK(cudaMalloc(&SA8, max_m * 4));
+        CHECK(cudaMalloc(&SB8, max_n * 4));
+        CHECK(cudaMemcpy(SA8, hSA8.data(), max_m * 4, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(SB8, hSB8.data(), max_n * 4, cudaMemcpyHostToDevice));
+        g_SA8 = SA8;
+        g_SB8 = SB8;
+    }
 
-    // Exact reference on 4096 sampled outputs: the dot product in double from the same fp8
-    // bytes, plus bias. Both cuBLAS and every variant are scored against it; a variant
+    // Exact reference on 4096 sampled outputs: the dot product in double from the same
+    // operand bytes, plus bias. Both cuBLAS and every variant are scored against it; a variant
     // passes if it is no further from exact than cuBLAS is (plus half an fp16 ulp's worth).
-    std::vector<float> fa(max_a), fb(max_b);
-    for (size_t i = 0; i < max_a; ++i) fa[i] = float(ha[i]);
-    for (size_t i = 0; i < max_b; ++i) fb[i] = float(hb[i]);
     const auto exact_error = [&](const std::vector<__half>& out, const Shape& s, const std::vector<size_t>& at,
                                  double& scale) {
         double worst = 0;
@@ -247,6 +295,10 @@ int main(int argc, char** argv) {
                     for (int k = kb * SB; k < kb * SB + SB; ++k) part += double(fa[r * s.k + k]) * fb[c * s.k + k];
                     v += part * hSA[kb * Mp(s.m) + r];
                 }
+            } else if (g_int8) {
+                double sum = 0;   // (exact: an integer below 2^53)
+                for (int k = 0; k < s.k; ++k) sum += double(fa[r * s.k + k]) * fb[c * s.k + k];
+                v += sum * hSA8[r] * hSB8[c];
             } else {
                 for (int k = 0; k < s.k; ++k) v += double(fa[r * s.k + k]) * fb[c * s.k + k];
             }
@@ -293,9 +345,10 @@ int main(int argc, char** argv) {
             CHECK(cudaMemcpy(got.data(), D, nd * 2, cudaMemcpyDeviceToHost));
             const double ours_err = exact_error(got, s, at, scale) / std::max(scale, 1e-9);
             float t = 1e30f;
-            // (cuBLAS cannot apply block scales: there the bar is absolute, an fp16
-            // output's rounding plus the promoted accumulation's.)
-            const double limit = g_blockscale ? 1.5e-3 : cublas_err + 3e-4;
+            // (cuBLAS cannot apply block scales, and in s8 mode it multiplies other numbers:
+            // there the bar is absolute -- an fp16 output's rounding plus, for block scales,
+            // the promoted accumulation's.)
+            const double limit = g_blockscale ? 1.5e-3 : g_int8 ? 1e-3 : cublas_err + 3e-4;
             if (ours_err <= limit) t = time_ms([&] { v.run(A, B, D, b, one, one, s.m, s.n, s.k, 0); });
             std::printf("%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%.2e\n", s.m, s.n, s.k, s.bias, v.name,
                         t < 1e29f ? t : -1.f, tc, t < 1e29f ? tc / t : 0.f, ours_err, cublas_err);

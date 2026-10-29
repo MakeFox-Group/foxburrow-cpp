@@ -137,6 +137,7 @@ struct ConvKey {
 std::atomic<bool> g_enabled{false};
 std::shared_mutex g_mutex;
 std::map<Key, std::map<int, const Variant*>> g_table;   // (card, epi, N, K, bias) -> M -> variant
+std::map<Key, std::map<int, const Variant*>> g_s8_table;   // ... for the s8 linears (s8gemm lines)
 std::map<ConvKey, std::map<int, const ConvVariant*>> g_conv_table;   // (card, epi, geometry) -> M -> variant
 
 const std::string& card_identity(int device) {
@@ -162,10 +163,12 @@ const V* nearest_m(const std::map<int, const V*>& by_m, int m) {
 }
 
 // The table's choice for this shape: nearest_m among the same card, epilogue, N, K and bias.
-const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, int k, bool bias) {
+// (int8: the s8 timings' table -- the e4m3 one's choices were timed on e4m3.)
+const Variant* lookup(const std::string& card, Epilogue epilogue, int m, int n, int k, bool bias, bool int8) {
     std::shared_lock lock(g_mutex);
-    const auto it = g_table.find(Key{card, static_cast<int>(epilogue), n, k, bias ? 1 : 0});
-    if (it == g_table.end()) return nullptr;
+    const auto& table = int8 ? g_s8_table : g_table;
+    const auto it = table.find(Key{card, static_cast<int>(epilogue), n, k, bias ? 1 : 0});
+    if (it == table.end()) return nullptr;
     return nearest_m(it->second, m);
 }
 
@@ -186,9 +189,9 @@ const ConvVariant* lookup_conv(const ConvKey& key, int m) {
 }  // namespace
 
 void configure(bool handwritten, const std::filesystem::path& table) {
-    std::map<Key, std::map<int, const Variant*>> loaded;
+    std::map<Key, std::map<int, const Variant*>> loaded, loaded_s8;
     std::map<ConvKey, std::map<int, const ConvVariant*>> loaded_conv;
-    std::size_t lines = 0, conv_lines = 0, unknown = 0, malformed = 0;
+    std::size_t lines = 0, s8_lines = 0, conv_lines = 0, unknown = 0, malformed = 0;
     if (handwritten && !table.empty()) {
         std::ifstream in(table);
         if (!in) spdlog::warn("[fp8-kernels] table {} could not be read; every shape keeps cuBLASLt", table.string());
@@ -223,8 +226,10 @@ void configure(bool handwritten, const std::filesystem::path& table) {
                 ++conv_lines;
                 continue;
             }
-            // fp8gemm <card> <epilogue> <M> <N> <K> <bias> <variant>
-            if (f.size() != 8 || f[0] != "fp8gemm") continue;
+            // fp8gemm <card> <epilogue> <M> <N> <K> <bias> <variant>, and s8gemm (the same
+            // fields) for the s8 linears.
+            if (f.size() != 8 || (f[0] != "fp8gemm" && f[0] != "s8gemm")) continue;
+            const bool s8 = f[0] == "s8gemm";
             const auto* v = find_variant(f[7]);
             if (!v) {
                 ++unknown;
@@ -245,8 +250,8 @@ void configure(bool handwritten, const std::filesystem::path& table) {
                 ++malformed;
                 continue;
             }
-            loaded[Key{f[1], epilogue, n, k, bias}][m] = v;
-            ++lines;
+            (s8 ? loaded_s8 : loaded)[Key{f[1], epilogue, n, k, bias}][m] = v;
+            ++(s8 ? s8_lines : lines);
         }
         if (unknown) spdlog::warn("[fp8-kernels] {} table lines name variants this build lacks", unknown);
         if (malformed) spdlog::warn("[fp8-kernels] {} table lines in {} are malformed and ignored", malformed,
@@ -255,11 +260,12 @@ void configure(bool handwritten, const std::filesystem::path& table) {
     {
         std::unique_lock lock(g_mutex);
         g_table = std::move(loaded);
+        g_s8_table = std::move(loaded_s8);
         g_conv_table = std::move(loaded_conv);
     }
     g_enabled.store(handwritten, std::memory_order_relaxed);
-    spdlog::info("[fp8-kernels] {} ({} GEMM and {} convolution table choices)",
-                 handwritten ? "hand-written" : "cuBLASLt", lines, conv_lines);
+    spdlog::info("[fp8-kernels] {} ({} GEMM, {} s8 GEMM and {} convolution table choices)",
+                 handwritten ? "hand-written" : "cuBLASLt", lines, s8_lines, conv_lines);
 }
 
 bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
@@ -308,13 +314,12 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
 
     const c10::cuda::CUDAGuard guard(x_fp8.device());
     const auto* variant = lookup(card_identity(x_fp8.get_device()), epilogue, static_cast<int>(M),
-                                 static_cast<int>(N), static_cast<int>(K), has_bias);
-    if (!variant && epilogue == Epilogue::Geglu) variant = find_variant(kDefaultGeglu);
-    // s8 has no cuBLASLt path to fall back to: a shape the table lacks runs the default (the
-    // s8 timings' winner on every representative linear shape).
+                                 static_cast<int>(N), static_cast<int>(K), has_bias, int8);
+    // s8 has no cuBLASLt path to fall back to: a shape its table lacks runs the default (the
+    // s8 timings' winner on every large linear shape).
     if (!variant && int8) variant = find_variant(kDefaultInt8);
+    if (!variant && epilogue == Epilogue::Geglu) variant = find_variant(kDefaultGeglu);
     if (!variant) return false;
-    // (s8 runs the e4m3 table's choice of tiles.)
     const Launch launch = epilogue == Epilogue::Plain      ? (int8 ? variant->int8_plain : variant->plain)
                           : epilogue == Epilogue::Residual ? (int8 ? variant->int8_residual : variant->residual)
                                                            : (int8 ? variant->int8_geglu : variant->geglu);

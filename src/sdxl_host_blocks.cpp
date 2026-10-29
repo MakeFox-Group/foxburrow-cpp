@@ -19,7 +19,7 @@ std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
     source.require_current();
     // A streamed block's linears keep e4m3 as storage only (the prefetcher widens them for
     // at::linear) and its convolutions stay dense: the 8-bit compute paths do not apply.
-    if (tuning.linear_int8 || tuning.fp8_conv) {
+    if (tuning.fp8_enabled && (tuning.linear_int8 || tuning.fp8_conv)) {
         static std::once_flag told;
         std::call_once(told, [] {
             spdlog::info("[sdxl] block-streamed UNets stream e4m3 weights as storage: [sdxl] linear_int8 and "

@@ -736,10 +736,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     }
     bool fp8_int8() const { return int8_; }
     // The s8 weight as a dense one of `dtype` (rows in stored order).
+    // One weight-sized tensor of `dtype`: the s8 values (exact in fp16, bf16 and fp32) times
+    // the fp32 row scale in place -- ATen computes an in-place product in fp32 and rounds it
+    // once to `dtype`, the bytes of the fp32 product cast, without an fp32 copy.
     torch::Tensor int8_dense_weight(c10::ScalarType dtype) const {
-        // (s8 times the fp32 scale promotes to fp32: one product, then the cast.)
-        auto w = at::mul(weight_fp8, weight_scale.reshape({-1, 1}));
-        return dtype == torch::kFloat32 ? w : w.to(dtype);
+        return weight_fp8.to(dtype).mul_(weight_scale.reshape({-1, 1}));
     }
     // The s8 GEMM and its epilogue (sdxl_fp8::gemm on kChar operands). It writes fp16: a
     // graph of another dtype (q.work_dt) runs dense on the dequantised operands instead --
@@ -748,43 +749,61 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                                  at::Tensor* geglu_amax) {
         if (geglu && !geglu_rows_interleaved_)
             throw std::logic_error("fused GEGLU asked of a projection whose rows are not interleaved");
+        if (geglu && residual.defined())
+            throw std::logic_error("s8 linear: a GEGLU projection takes no residual");
         const int64_t N = weight_fp8.size(0);
         auto sizes = q.sizes;
         sizes.back() = geglu ? N / 2 : N;
         const bool has_bias = bias.defined() && bias.numel() > 0;
+        const bool meta = q.x_fp8.is_meta();
         if (q.work_dt != torch::kHalf) {
+            // (Correct and slow: the whole weight widened every call. SDXL runs fp16; say so
+            // once if a graph of another dtype ever reaches an s8 layer.)
+            if (!meta) {
+                static std::once_flag told;
+                std::call_once(told, [&] {
+                    spdlog::warn("[sdxl] an s8 linear ([sdxl] linear_int8) runs in a {} graph: dense on its "
+                                 "dequantised weight, every call", c10::toString(q.work_dt));
+                });
+            }
+            const auto opts = q.x_fp8.options().dtype(q.work_dt);
             const auto x = (q.x_fp8.to(torch::kFloat32) * q.x_scale.reshape({-1, 1})).to(q.work_dt);
-            const auto b = has_bias ? bias.to(q.work_dt) : torch::Tensor{};
+            // (On meta, stand-ins of the weight's and bias's shapes: the layer's own are real.)
+            const auto w = meta ? at::empty({N, weight_fp8.size(1)}, opts) : int8_dense_weight(q.work_dt);
+            const auto b = !has_bias ? torch::Tensor{} : meta ? at::empty({N}, opts) : bias.to(q.work_dt);
             auto full = q.sizes;
             full.back() = N;
-            auto ret = at::linear(x, int8_dense_weight(q.work_dt), b).reshape(full);
+            auto ret = at::linear(x, w, b).reshape(full);
             if (geglu) ret = geglu_of_interleaved_(ret);
             return residual.defined() ? residual + ret : ret;
         }
         auto out = at::empty({q.x_fp8.size(0), geglu ? N / 2 : N}, q.x_fp8.options().dtype(torch::kHalf));
         // The residual as the kernel reads it: contiguous fp16 and 16-byte aligned, staged
-        // into a fresh tensor when it is not (the metadata replay declares that copy always:
-        // the plan covers either).
+        // into one fresh tensor when it is not (the metadata replay declares that copy
+        // always: the plan covers either).
         torch::Tensor r;
-        if (residual.defined() && !geglu) {
+        if (residual.defined()) {
             r = residual.reshape({-1, N});
             if (r.is_meta() || r.scalar_type() != torch::kHalf || !r.is_contiguous() ||
-                reinterpret_cast<std::uintptr_t>(r.const_data_ptr()) % 16)
-                r = r.to(torch::kHalf).contiguous().clone();
+                reinterpret_cast<std::uintptr_t>(r.const_data_ptr()) % 16) {
+                auto staged = at::empty(r.sizes(), r.options().dtype(torch::kHalf));
+                staged.copy_(r);
+                r = std::move(staged);
+            }
         }
-        if (q.x_fp8.is_meta()) {
+        if (meta) {
             if (geglu && geglu_amax) *geglu_amax = at::empty({1}, q.x_fp8.options().dtype(torch::kFloat));
             return out.reshape(sizes);
         }
         const auto epilogue = geglu ? sdxl_fp8::Epilogue::Geglu
                             : residual.defined() ? sdxl_fp8::Epilogue::Residual : sdxl_fp8::Epilogue::Plain;
         const auto b = has_bias ? (bias.scalar_type() == torch::kHalf ? bias : bias.to(torch::kHalf)) : torch::Tensor{};
-        if (geglu && residual.defined())
-            throw std::logic_error("s8 linear: a GEGLU projection takes no residual");
         // Every call an s8 layer makes is one the kernel takes: the selection admits only
-        // shapes within its limits (sdxl_linear_int8_selected), the quantisers write fresh
-        // aligned operands, the residual is staged above and an s8 layer exists only on a
-        // card with the 8-bit tensor cores (others expand it to dense at load).
+        // shapes within its limits (sdxl_linear_int8_selected); the quantisers write fresh
+        // CUDA operands on the layer's device, 16-byte aligned; the bias is an fp16
+        // parameter (or converted to one), the residual staged above; and an s8 layer exists
+        // only on a card with the 8-bit tensor cores (others expand it to dense at load).
+        // What is left -- a CPU tensor, M past INT32_MAX -- is a caller's error.
         if (!sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, weight_scale, b, r, epilogue, out,
                             geglu ? geglu_amax : nullptr))
             throw std::logic_error("s8 linear: the s8 GEMM refused a call (" + c10::str(q.x_fp8.sizes()) + " x " +

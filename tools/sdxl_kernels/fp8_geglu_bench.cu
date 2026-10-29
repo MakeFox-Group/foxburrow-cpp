@@ -6,7 +6,8 @@
 // followed by geglu_kernel's arithmetic -- the fusion moves no rounding.
 //
 // nvcc -O3 -std=c++20 -arch=sm_89 fp8_geglu_bench.cu -o fp8_geglu_bench -lcublasLt
-// fp8_geglu_bench <cuda index> <shapes file>
+// fp8_geglu_bench <cuda index> <shapes file> [int8]
+// (int8: "today" is still cuBLAS's e4m3 GEMM then geglu_kernel, timed on the same bytes.)
 #include "../../src/sdxl_fp8_gemm_kernels.cuh"
 
 #include <cublasLt.h>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CHECK(x)                                                                            \
@@ -84,16 +86,29 @@ struct Variant {
     const char* name;
     Launch plain, fused;
 };
+// s8 mode (argv[3] == "int8"): the per-token s8 GEGLU projection ([sdxl] linear_int8,
+// launch_int8_gemm): s8 operands, one scale per activation row (g_SA8) and per weight row
+// (g_SB8). The fused output must still equal the same variant's plain s8 GEMM then geglu.
+static bool g_int8 = false;
+static const float* g_SA8 = nullptr;
+static const float* g_SB8 = nullptr;
+
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
 Variant variant(const char* name) {
     return {name,
             [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const float* one, int M, int N,
                int K) {
+                if (g_int8)
+                    return sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(
+                        A, B, D, bias, nullptr, g_SA8, g_SB8, M, N, K, 0);
                 return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>(
                     A, B, D, bias, nullptr, one, one, M, N, K, 0);
             },
             [](const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const float* one, int M, int N,
                int K) {
+                if (g_int8)
+                    return sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kGeglu, PR, GR, MB>(
+                        A, B, D, bias, nullptr, g_SA8, g_SB8, M, N, K, 0);
                 return sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kGeglu, PR, GR, MB>(
                     A, B, D, bias, nullptr, one, one, M, N, K, 0);
             }};
@@ -145,6 +160,7 @@ static float cublas_best(cublasLtHandle_t h, const uint8_t* A, const uint8_t* B,
 int main(int argc, char** argv) {
     const int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     const char* shapes_file = argc > 2 ? argv[2] : "geglu_shapes.txt";
+    g_int8 = argc > 3 && std::string(argv[3]) == "int8";
     CHECK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
@@ -162,8 +178,10 @@ int main(int argc, char** argv) {
     std::vector<Shape> shapes;
     std::ifstream in(shapes_file);
     for (Shape s; in >> s.m >> s.n >> s.k >> s.bias;) shapes.push_back(s);
-    size_t max_a = 0, max_b = 0, max_d = 0;
+    size_t max_a = 0, max_b = 0, max_d = 0, max_m = 0, max_n = 0;
     for (const auto& s : shapes) {
+        max_m = std::max(max_m, size_t(s.m));
+        max_n = std::max(max_n, size_t(s.n));
         max_a = std::max(max_a, size_t(s.m) * s.k);
         max_b = std::max(max_b, size_t(s.n) * s.k);
         max_d = std::max(max_d, size_t(s.m) * s.n);
@@ -171,8 +189,32 @@ int main(int argc, char** argv) {
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<__nv_fp8_e4m3> ha(max_a), hb(max_b);
-    for (auto& x : ha) x = __nv_fp8_e4m3(nd(rng));
-    for (auto& x : hb) x = __nv_fp8_e4m3(nd(rng) * 0.04f);
+    if (g_int8) {
+        // s8 bytes (normal, clamped to the quantisers' +-127), in the same byte buffers.
+        const auto s8 = [&](float spread) {
+            const auto v = static_cast<int8_t>(std::lround(std::clamp(nd(rng) * spread, -127.f, 127.f)));
+            __nv_fp8_e4m3 x;
+            std::memcpy(&x, &v, 1);
+            return x;
+        };
+        for (auto& x : ha) x = s8(40.f);
+        for (auto& x : hb) x = s8(40.f);
+        // Row scales spread as real ones are, sized to the fp8 mode's output magnitudes.
+        std::uniform_real_distribution<float> e(-0.5f, 0.5f);
+        std::vector<float> hSA8(max_m), hSB8(max_n);
+        for (auto& x : hSA8) x = std::pow(10.f, e(rng)) * (3.f / 127);
+        for (auto& x : hSB8) x = std::pow(10.f, e(rng)) * (0.12f / 127);
+        float *SA8, *SB8;
+        CHECK(cudaMalloc(&SA8, max_m * 4));
+        CHECK(cudaMalloc(&SB8, max_n * 4));
+        CHECK(cudaMemcpy(SA8, hSA8.data(), max_m * 4, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(SB8, hSB8.data(), max_n * 4, cudaMemcpyHostToDevice));
+        g_SA8 = SA8;
+        g_SB8 = SB8;
+    } else {
+        for (auto& x : ha) x = __nv_fp8_e4m3(nd(rng));
+        for (auto& x : hb) x = __nv_fp8_e4m3(nd(rng) * 0.04f);
+    }
     std::vector<__half> hbias(20480);
     for (auto& x : hbias) x = __float2half(nd(rng) * 0.1f);
     uint8_t *A, *B;

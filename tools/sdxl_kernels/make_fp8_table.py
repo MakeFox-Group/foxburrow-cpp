@@ -2,18 +2,29 @@
 """Per-card table of hand-written FP8 GEMM choices from the benchmarks' TSVs.
 
   make_fp8_table.py <card> <gemm census.tsv> <residual census.tsv> <geglu census.tsv> <compiled> [margin]
+                    [--s8 <s8 gemm census.tsv> <s8 residual census.tsv> <s8 geglu census.tsv>]
 
 Plain lines (gemm census) and Residual lines (the residual census: the fused residual
 epilogue against cuBLASLt's GEMM plus the separate fp16 add): a shape is listed only where
 the best compiled variant beat that by more than `margin` (default 1%); the rest keep
 cuBLASLt. Geglu lines: every shape, its fastest compiled variant (there is no cuBLAS path
-for the interleaved projection). The compiled list is the names in src/sdxl_fp8_gemm.cu's
+for the interleaved projection). With --s8, s8gemm lines for the s8 linears ([sdxl]
+linear_int8) from the benchmarks' int8 modes: every shape, its fastest compiled variant
+(no cuBLAS path either). The compiled list is the names in src/sdxl_fp8_gemm.cu's
 kVariants, one per line; a census name without a _bN suffix is _b1."""
 import collections
 import sys
 
-card, gemm_tsv, residual_tsv, geglu_tsv, compiled_file = sys.argv[1:6]
-margin = float(sys.argv[6]) if len(sys.argv) > 6 else 0.01
+args = sys.argv[1:]
+s8_tsvs = None
+if "--s8" in args:
+    at = args.index("--s8")
+    s8_tsvs = args[at + 1:at + 4]
+    if len(s8_tsvs) != 3:
+        sys.exit("--s8 takes three census files: gemm, residual, geglu")
+    args = args[:at] + args[at + 4:]
+card, gemm_tsv, residual_tsv, geglu_tsv, compiled_file = args[:5]
+margin = float(args[5]) if len(args) > 5 else 0.01
 compiled = {l.strip() for l in open(compiled_file) if l.strip() and not l.startswith("#")}
 
 
@@ -64,8 +75,20 @@ for key, variants in sorted(geglu.items()):
         continue
     m, n, k, b = key
     lines.append(f"fp8gemm\t{card}\t2\t{m}\t{n}\t{k}\t{b}\t{min(variants, key=variants.get)}")
+s8_count = 0
+if s8_tsvs:
+    for epi, path, plain in ((0, s8_tsvs[0], True), (1, s8_tsvs[1], True), (2, s8_tsvs[2], False)):
+        census, _ = rows(path, plain)
+        for key, variants in sorted(census.items()):
+            if not variants:
+                continue
+            m, n, k, b = key
+            lines.append(f"s8gemm\t{card}\t{epi}\t{m}\t{n}\t{k}\t{b}\t{min(variants, key=variants.get)}")
+            s8_count += 1
 print("# Hand-written FP8 GEMM choices (tools/sdxl_kernels/make_fp8_table.py)")
 print("# fp8gemm <card> <epilogue 0 plain|1 residual|2 geglu> <M> <N> <K> <bias> <variant>")
+if s8_tsvs:
+    print("# s8gemm: the same fields, for the s8 linears ([sdxl] linear_int8)")
 print("\n".join(lines))
 print(f"# {kept[0]} plain and {kept[1]} residual shapes beat cuBLASLt by >{margin:.0%}; "
-      f"{len(geglu)} geglu shapes", file=sys.stderr)
+      f"{len(geglu)} geglu shapes; {s8_count} s8 shapes", file=sys.stderr)

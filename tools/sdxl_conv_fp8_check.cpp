@@ -406,6 +406,61 @@ void check_s8_linear(const torch::Device& device, int64_t m, int64_t n, int64_t 
     if (!ok) ++failures;
 }
 
+// The GEGLU projection as an s8 layer, its rows interleaved ([sdxl] linear_int8 with
+// fp8_geglu_interleave): forward_fused's GEGLU epilogue; forward()'s [value | gate] (the
+// ordinary path's de-interleave); a training step's d/dx in that order, with the kernel_check
+// reference armed; and the dequantised weight's bytes against the fp32 product cast.
+void check_s8_geglu_linear(const torch::Device& device, int64_t m, int64_t n, int64_t k) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
+    foxburrow::nn::Linear lin(k, n, true);
+    // (Rows already in the interleaved order: groups of 64 value rows, then their 64 gates.)
+    const auto wf = torch::randn({n, k}, f32) * 0.02;
+    const auto w_scale = (wf.abs().amax(1) / 127).contiguous();
+    const auto wq = (wf / w_scale.unsqueeze(1)).round().clamp(-127, 127).to(torch::kChar).contiguous();
+    const auto bias = (torch::randn({n}, f32) * 0.1).to(torch::kHalf);
+    lin->prepare_int8_shell();
+    lin->weight_fp8.set_data(wq);
+    lin->weight_scale.set_data(w_scale);
+    lin->bias.set_data(bias);
+    lin->set_geglu_rows_interleaved(true);
+    const auto w_dense = wq.to(torch::kFloat) * w_scale.unsqueeze(1);
+    const bool weight_bytes = torch::equal(lin->int8_dense_weight(torch::kHalf), w_dense.to(torch::kHalf)) &&
+                              torch::equal(lin->int8_dense_weight(torch::kBFloat16), w_dense.to(torch::kBFloat16));
+    const auto x = (torch::randn({m, k}, f32) * 3).to(torch::kHalf);
+    const auto q = foxburrow::fp8::quantize_rows_s8(x);
+    const auto product = at::matmul(q.x_fp8.to(torch::kFloat) * q.scale.unsqueeze(1), w_dense.t()) + bias.to(torch::kFloat);
+    const auto h = product.to(torch::kHalf).to(torch::kFloat).reshape({m, n / 128, 2, 64});
+    const auto geglu_ref = (h.select(2, 0) * at::gelu(h.select(2, 1))).reshape({m, n / 2});
+    const auto ordered = foxburrow::nn::LinearImpl::deinterleave_geglu_(product);
+    const auto within = [](const torch::Tensor& got, const torch::Tensor& ref, float tolerance) {
+        return got.defined() && got.sizes() == ref.sizes() &&
+               (got.to(torch::kFloat) - ref).abs().max().item<float>() <= tolerance * ref.abs().max().item<float>();
+    };
+    const bool fused = within(lin->forward_fused(x, torch::Tensor{}, true), geglu_ref, 2e-3f);
+    const bool plain = within(lin->forward(x), ordered, 2e-3f);
+    bool trained = false;
+    {
+        foxburrow::train::StageThreadAutograd step;
+        torch::AutoGradMode grad(true);
+        foxburrow::train::set_kernel_checks(1);
+        const auto xt = x.clone().requires_grad_(true);
+        const auto y = lin->forward(xt);   // [value | gate]
+        const auto upstream = torch::randn({m, n}, f32).to(torch::kHalf);
+        y.backward(upstream);
+        foxburrow::train::set_kernel_checks(0);
+        const auto dx = at::matmul(upstream.to(torch::kFloat), lin->true_weight_fp32());
+        trained = within(y.detach(), ordered, 2e-3f) && xt.grad().defined() && within(xt.grad(), dx, 2e-3f);
+    }
+    const bool ok = weight_bytes && fused && plain && trained;
+    char name[96];
+    std::snprintf(name, sizeof name, "s8 geglu linear %ldx%ldx%ld", static_cast<long>(m), static_cast<long>(n),
+                  static_cast<long>(k));
+    std::printf("%-40s %s  dense weight %s, fused geglu %s, [value | gate] %s, training %s\n", name,
+                ok ? "ok  " : "FAIL", weight_bytes ? "byte-identical" : "DIFFERS", fused ? "ok" : "BAD",
+                plain ? "ok" : "BAD", trained ? "ok" : "BAD");
+    if (!ok) ++failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -461,6 +516,7 @@ int main(int argc, char** argv) {
     check_s8_gemm(device, 77, 2560, 1280);
     check_s8_linear(device, 4096, 1280, 1280);
     check_s8_linear(device, 77, 640, 640);
+    check_s8_geglu_linear(device, 2048, 5120, 640);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

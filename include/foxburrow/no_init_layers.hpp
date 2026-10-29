@@ -738,7 +738,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // The s8 weight as a dense one of `dtype` (rows in stored order).
     // One weight-sized tensor of `dtype`: the s8 values (exact in fp16, bf16 and fp32) times
     // the fp32 row scale in place -- ATen computes an in-place product in fp32 and rounds it
-    // once to `dtype`, the bytes of the fp32 product cast, without an fp32 copy.
+    // once to `dtype`, the bytes of the fp32 product cast (on CUDA without an fp32 copy; on
+    // CPU TensorIterator stages one).
     torch::Tensor int8_dense_weight(c10::ScalarType dtype) const {
         return weight_fp8.to(dtype).mul_(weight_scale.reshape({-1, 1}));
     }
@@ -762,8 +763,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (!meta) {
                 static std::once_flag told;
                 std::call_once(told, [&] {
-                    spdlog::warn("[sdxl] an s8 linear ([sdxl] linear_int8) runs in a {} graph: dense on its "
-                                 "dequantised weight, every call", c10::toString(q.work_dt));
+                    spdlog::warn("[sdxl] an s8 linear ([sdxl] linear_int8) was called with {} input (a "
+                                 "graph or a training step): such calls run dense on its dequantised "
+                                 "weight, every call", c10::toString(q.work_dt));
                 });
             }
             const auto opts = q.x_fp8.options().dtype(q.work_dt);

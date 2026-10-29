@@ -20,7 +20,7 @@ s8_tsvs = None
 if "--s8" in args:
     at = args.index("--s8")
     s8_tsvs = args[at + 1:at + 4]
-    if len(s8_tsvs) != 3:
+    if len(s8_tsvs) != 3 or any(a.startswith("-") or a.replace(".", "", 1).isdigit() for a in s8_tsvs):
         sys.exit("--s8 takes three census files: gemm, residual, geglu")
     args = args[:at] + args[at + 4:]
 card, gemm_tsv, residual_tsv, geglu_tsv, compiled_file = args[:5]

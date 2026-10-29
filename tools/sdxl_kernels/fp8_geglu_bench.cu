@@ -7,7 +7,8 @@
 //
 // nvcc -O3 -std=c++20 -arch=sm_89 fp8_geglu_bench.cu -o fp8_geglu_bench -lcublasLt
 // fp8_geglu_bench <cuda index> <shapes file> [int8]
-// (int8: "today" is still cuBLAS's e4m3 GEMM then geglu_kernel, timed on the same bytes.)
+// (int8: "today" is still cuBLAS's e4m3 GEMM then geglu_kernel, timed on the same bytes --
+// some of which, s8 127 and -1, are e4m3 NaN patterns: a time, not a comparable result.)
 #include "../../src/sdxl_fp8_gemm_kernels.cuh"
 
 #include <cublasLt.h>
@@ -189,6 +190,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<__nv_fp8_e4m3> ha(max_a), hb(max_b);
+    std::vector<float> hSA8, hSB8;   // (s8 mode: the row scales, for the exact reference)
     if (g_int8) {
         // s8 bytes (normal, clamped to the quantisers' +-127), in the same byte buffers.
         const auto s8 = [&](float spread) {
@@ -201,7 +203,8 @@ int main(int argc, char** argv) {
         for (auto& x : hb) x = s8(40.f);
         // Row scales spread as real ones are, sized to the fp8 mode's output magnitudes.
         std::uniform_real_distribution<float> e(-0.5f, 0.5f);
-        std::vector<float> hSA8(max_m), hSB8(max_n);
+        hSA8.resize(max_m);
+        hSB8.resize(max_n);
         for (auto& x : hSA8) x = std::pow(10.f, e(rng)) * (3.f / 127);
         for (auto& x : hSB8) x = std::pow(10.f, e(rng)) * (0.12f / 127);
         float *SA8, *SB8;
@@ -236,6 +239,29 @@ int main(int argc, char** argv) {
     cublasLtCreate(&lt);
 
     std::vector<uint8_t> got(max_d), ref(max_d);
+    // s8 mode: the plain s8 GEMM (H, [M, 2W] in the weight's row order) against the exact s8
+    // product on 4096 sampled outputs -- the byte comparison below only ties the fused
+    // epilogue to the same variant's plain output, which a shared main-loop error would pass.
+    std::vector<__half> plain_out(g_int8 ? max_d : 0);
+    const auto s8_value = [](const __nv_fp8_e4m3& x) {
+        int8_t v;
+        std::memcpy(&v, &x, 1);
+        return static_cast<double>(v);
+    };
+    const auto s8_plain_error = [&](int M, int N, int K) {
+        CHECK(cudaMemcpy(plain_out.data(), H, size_t(M) * N * 2, cudaMemcpyDeviceToHost));
+        std::uniform_int_distribution<size_t> pick(0, size_t(M) * N - 1);
+        double worst = 0, scale = 0;
+        for (int i = 0; i < 4096; ++i) {
+            const size_t idx = pick(rng), r = idx / N, c = idx % N;
+            double sum = 0;   // (exact: an integer below 2^53)
+            for (int k = 0; k < K; ++k) sum += s8_value(ha[r * K + k]) * s8_value(hb[c * K + k]);
+            const double v = sum * hSA8[r] * hSB8[c] + __half2float(hbias[c]);
+            scale = std::max(scale, std::fabs(v));
+            worst = std::max(worst, std::fabs(double(__half2float(plain_out[idx])) - v));
+        }
+        return worst / std::max(scale, 1e-9);
+    };
     double sum_today = 0, sum_fused = 0;
     std::printf("M\tN\tK\tvariant\tfused_ms\ttoday_ms\tspeedup\tidentical\n");
     for (const auto& s : shapes) {
@@ -251,13 +277,16 @@ int main(int argc, char** argv) {
         for (const auto& v : variants) {
             // Reference: the same variant's plain GEMM, then geglu's arithmetic on the interleaved rows.
             if (v.plain(A, B, H, bias, one, s.m, s.n, s.k) != cudaSuccess) continue;
+            CHECK(cudaDeviceSynchronize());
+            // (1e-3 of the largest sampled value: above an fp16 output's rounding.)
+            const bool exact = !g_int8 || s8_plain_error(s.m, s.n, s.k) <= 1e-3;
             geglu_interleaved_ref<<<geglu_blocks, 256>>>(H, Oref, s.m, W);
             CHECK(cudaMemset(O, 0xff, outs * 2));
             if (v.fused(A, B, O, bias, one, s.m, s.n, s.k) != cudaSuccess) continue;
             CHECK(cudaDeviceSynchronize());
             CHECK(cudaMemcpy(got.data(), O, outs * 2, cudaMemcpyDeviceToHost));
             CHECK(cudaMemcpy(ref.data(), Oref, outs * 2, cudaMemcpyDeviceToHost));
-            const bool same = std::memcmp(got.data(), ref.data(), outs * 2) == 0;
+            const bool same = exact && std::memcmp(got.data(), ref.data(), outs * 2) == 0;
             float t = 1e30f;
             if (same) t = time_ms([&] { v.fused(A, B, O, bias, one, s.m, s.n, s.k); });
             std::printf("%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%s\n", s.m, s.n, s.k, v.name, same ? t : -1.f, today,

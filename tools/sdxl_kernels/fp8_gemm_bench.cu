@@ -48,7 +48,8 @@ static const float* g_SA = nullptr;
 // s8 mode (argv[4] == "int8" or "int8-residual"): the per-token s8 linear ([sdxl]
 // linear_int8, launch_int8_gemm) -- s8 operands, one scale per activation row (g_SA8, [M]) and
 // one per weight row (g_SB8, [N]), exact s32 sums. cuBLAS still runs its e4m3 GEMM on the same
-// bytes, for time only: the reference is the exact s8 product.
+// bytes, for time only (some, s8 127 and -1, are e4m3 NaN patterns): the reference is the
+// exact s8 product.
 static bool g_int8 = false;
 static const float* g_SA8 = nullptr;
 static const float* g_SB8 = nullptr;
@@ -350,8 +351,10 @@ int main(int argc, char** argv) {
             // the promoted accumulation's.)
             const double limit = g_blockscale ? 1.5e-3 : g_int8 ? 1e-3 : cublas_err + 3e-4;
             if (ours_err <= limit) t = time_ms([&] { v.run(A, B, D, b, one, one, s.m, s.n, s.k, 0); });
-            std::printf("%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%.2e\n", s.m, s.n, s.k, s.bias, v.name,
-                        t < 1e29f ? t : -1.f, tc, t < 1e29f ? tc / t : 0.f, ours_err, cublas_err);
+            // (In s8 mode cuBLAS multiplied the bytes as e4m3: its error means nothing, "-".)
+            std::printf("%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\t%.2e\t%s\n", s.m, s.n, s.k, s.bias, v.name,
+                        t < 1e29f ? t : -1.f, tc, t < 1e29f ? tc / t : 0.f, ours_err,
+                        g_int8 ? "-" : std::to_string(cublas_err).c_str());
             if (t < best) best = t, best_name = v.name;
         }
         std::printf("BEST\t%d\t%d\t%d\t%d\t%s\t%.4f\t%.4f\t%.3f\n", s.m, s.n, s.k, s.bias, best_name, best, tc,

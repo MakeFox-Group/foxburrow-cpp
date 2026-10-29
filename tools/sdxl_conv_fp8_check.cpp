@@ -408,8 +408,9 @@ void check_s8_linear(const torch::Device& device, int64_t m, int64_t n, int64_t 
 
 // The GEGLU projection as an s8 layer, its rows interleaved ([sdxl] linear_int8 with
 // fp8_geglu_interleave): forward_fused's GEGLU epilogue; forward()'s [value | gate] (the
-// ordinary path's de-interleave); a training step's d/dx in that order, with the kernel_check
-// reference armed; and the dequantised weight's bytes against the fp32 product cast.
+// ordinary path's de-interleave); a training step's d/dx in that order; and the dequantised
+// weight's bytes against the fp32 product cast. The training step also arms the backward's
+// kernel_check so its path runs (it only logs; the d/dx reference here is the same one).
 void check_s8_geglu_linear(const torch::Device& device, int64_t m, int64_t n, int64_t k) {
     const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
     foxburrow::nn::Linear lin(k, n, true);
@@ -442,12 +443,14 @@ void check_s8_geglu_linear(const torch::Device& device, int64_t m, int64_t n, in
     {
         foxburrow::train::StageThreadAutograd step;
         torch::AutoGradMode grad(true);
-        foxburrow::train::set_kernel_checks(1);
+        struct ArmedChecks {   // (disarmed however the block leaves)
+            ArmedChecks() { foxburrow::train::set_kernel_checks(1); }
+            ~ArmedChecks() { foxburrow::train::set_kernel_checks(0); }
+        } armed;
         const auto xt = x.clone().requires_grad_(true);
         const auto y = lin->forward(xt);   // [value | gate]
         const auto upstream = torch::randn({m, n}, f32).to(torch::kHalf);
         y.backward(upstream);
-        foxburrow::train::set_kernel_checks(0);
         const auto dx = at::matmul(upstream.to(torch::kFloat), lin->true_weight_fp32());
         trained = within(y.detach(), ordered, 2e-3f) && xt.grad().defined() && within(xt.grad(), dx, 2e-3f);
     }

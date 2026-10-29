@@ -279,15 +279,22 @@ void check_rows_s8(const torch::Device& device, int64_t rows, int64_t c) {
     auto x = (torch::randn({rows, c}, half.dtype(torch::kFloat)) * 2).to(half);
     x[3].zero_();   // a zero row: scale 1
     const auto reference = [](const torch::Tensor& v) {
+        // (Tensor / tensor: true divisions, as the kernel's -- ATen's scalar forms multiply
+        // by a reciprocal, which differs in the last bit.)
         const auto f = v.to(torch::kFloat);
         auto top = f.abs().amax(1, true);
         top = torch::where(top.gt(0).logical_and(top.isfinite()), top, torch::ones_like(top));
-        const auto q = (f * (127.0f / top)).clamp(-127, 127).round().to(torch::kChar);
-        return std::pair{q, (top / 127.0f).reshape({-1})};
+        const auto k127 = torch::full_like(top, 127.0f);
+        const auto q = (f * (k127 / top)).clamp(-127, 127).round().to(torch::kChar);
+        return std::pair{q, (top / k127).reshape({-1})};
     };
     const auto got = foxburrow::fp8::quantize_rows_s8(x);
     const auto [rq, rs] = reference(x);
     const bool rows_ok = torch::equal(got.x_fp8, rq) && torch::equal(got.scale, rs);
+    if (!rows_ok)
+        std::printf("  rows: %ld bytes and %ld scales differ\n",
+                    static_cast<long>(got.x_fp8.ne(rq).sum().item<int64_t>()),
+                    static_cast<long>(got.scale.ne(rs).sum().item<int64_t>()));
     const auto g = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.3 + 1).to(half);
     const auto b = (torch::randn({c}, half.dtype(torch::kFloat)) * 0.1).to(half);
     const auto ln = foxburrow::fp8::layer_norm_rows_s8(x, g, b, 1e-5);

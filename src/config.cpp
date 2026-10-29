@@ -1187,6 +1187,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.sdxl.fp8_conv_probe = get_or<bool>(*s, "fp8_conv_probe", c.sdxl.fp8_conv_probe);
         if (c.sdxl.fp8_conv_probe && !c.sdxl.fp8_conv)
             throw std::runtime_error("[sdxl] fp8_conv_probe needs fp8_conv = true");
+        c.sdxl.linear_int8 = get_or<bool>(*s, "linear_int8", c.sdxl.linear_int8);
+        if (c.sdxl.linear_int8 && !(c.sdxl.fp8 && c.sdxl.fp8_handwritten))
+            throw std::runtime_error("[sdxl] linear_int8 needs fp8 = true and fp8_kernels = handwritten");
         c.sdxl.fp8_kernel_table = get_or<std::string>(*s, "fp8_kernel_table", "");
         // (a relative table path is the INI's neighbour, not the daemon's working directory's)
         if (!c.sdxl.fp8_kernel_table.empty() && c.sdxl.fp8_kernel_table.is_relative())

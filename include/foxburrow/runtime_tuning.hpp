@@ -131,6 +131,9 @@ struct SdxlTuning {
     bool fp8_conv_int8 = false;
     // [sdxl] fp8_conv_probe: diagnostic only (see SdxlConfig).
     bool fp8_conv_probe = false;
+    // [sdxl] linear_int8: those transformer linears (sdxl_linear_int8_selected) promoted as s8
+    // per-row ("weight_int8", [N] "weight_scale"), their inputs s8 per token. Its own key.
+    bool linear_int8 = false;
 };
 
 struct RuntimeTuning {

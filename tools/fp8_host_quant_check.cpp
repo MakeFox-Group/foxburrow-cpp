@@ -130,8 +130,20 @@ std::array<torch::Tensor, 2> conv_reference(const torch::Tensor& source, bool in
     return {matrix, scale.contiguous()};
 }
 
+// A linear weight [N, K] as [sdxl] linear_int8 stores it: s8 rows, scale = row |max| / 127.
+std::array<torch::Tensor, 2> rows_s8_reference(const torch::Tensor& source) {
+    const auto fp32 = source.to(torch::kFloat32);
+    const auto maximum = fp32.abs().amax(1).to(torch::kDouble);
+    auto scale = torch::where(maximum > 0, maximum / 127.0, torch::ones_like(maximum));
+    scale = torch::where(maximum.isnan().logical_or(scale.isinf()), torch::ones_like(maximum), scale)
+                .to(torch::kFloat32);
+    const auto divided = (fp32 / scale.unsqueeze(1)).clamp(-127, 127);
+    const auto matrix = torch::where(divided.isnan(), torch::zeros_like(divided), divided).round().to(torch::kChar);
+    return {matrix.contiguous(), scale.contiguous()};
+}
+
 void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel, bool interleave = false,
-                bool conv = false, bool int8 = false) {
+                bool conv = false, bool int8 = false, bool linear_int8 = false) {
     foxburrow::SdxlTuning tuning;
     tuning.fp8_enabled = true;
     tuning.fp8_per_channel = per_channel;
@@ -139,6 +151,7 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     tuning.fp8_geglu_interleave = interleave;
     tuning.fp8_conv = conv;
     tuning.fp8_conv_int8 = int8;
+    tuning.linear_int8 = linear_int8;
     const std::string block = "down_blocks.2.attentions.0.transformer_blocks.3.";
     foxburrow::Weights clean("check.clean", "", dtype, -1);
     const auto add = [&](const std::string& key, std::vector<std::int64_t> shape, double spread) {
@@ -209,6 +222,20 @@ void check_fill(const std::string& name, c10::ScalarType dtype, bool per_channel
     };
     for (const auto& key : clean.keys()) {
         const auto& source = *clean.get(key);
+        if (foxburrow::sdxl_linear_int8_selected(key, source, tuning)) {
+            const auto stem = key.substr(0, key.size() - std::string("weight").size());
+            const auto* matrix = storage.get(stem + "weight_int8");
+            const auto* scale = storage.get(stem + "weight_scale");
+            // (A GEGLU projection's rows, and so its scales, in the interleaved order.)
+            const auto ordered = interleave && key.ends_with("ff.net.0.proj.weight")
+                ? foxburrow::sdxl_fp8::interleave_geglu_rows(source.contiguous()) : source.contiguous();
+            const auto expected = rows_s8_reference(ordered);
+            ok = ok && matrix && scale && same_bytes(*matrix, expected[0]) && same_bytes(*scale, expected[1]);
+            outputs += 2;
+            continue;
+        }
+        if (linear_int8 && (key.ends_with("attn1.to_q.weight") || key.ends_with("ff.net.0.proj.weight")))
+            ok = false;   // (must have been selected)
         if (foxburrow::sdxl_fp8_conv_selected(key, source, tuning)) {
             const auto stem = key.substr(0, key.size() - std::string("weight").size());
             const auto* matrix = storage.get(stem + (int8 ? "weight_int8" : "weight_fp8"));
@@ -376,6 +403,9 @@ int main() {
     check_fill("fill: half, int8 convolutions", torch::kHalf, false, true, true, true);
     check_fill("fill: bf16, int8 convolutions", torch::kBFloat16, true, false, true, true);
     check_fill("fill: float, int8 convolutions", torch::kFloat, false, false, true, true);
+    check_fill("fill: half, s8 linears + GEGLU", torch::kHalf, false, true, false, false, true);
+    check_fill("fill: bf16, s8 linears", torch::kBFloat16, false, false, true, false, true);
+    check_fill("fill: float, s8 linears", torch::kFloat, false, false, false, false, true);
     check_e4m3_bits();
     check_strided_refused();
     std::printf("%s\n", failures ? "FAILED" : "all identical");

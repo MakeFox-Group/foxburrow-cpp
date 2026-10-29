@@ -415,6 +415,8 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
     // the weights and leave `loras` empty, so they still take the fast path.
     torch::Tensor q, k, v;
     const bool fp8_share = to_q->fp8_ready() && to_k->fp8_ready() && to_v->fp8_ready()
+                        // (shared activations are in one format: s8 rows or e4m3)
+                        && to_q->fp8_int8() == to_k->fp8_int8() && to_k->fp8_int8() == to_v->fp8_int8()
                         && to_q->loras.empty() && to_k->loras.empty() && to_v->loras.empty()
                         // A training adapter adds its delta inside forward(), like an
                         // at-output record, so an adapted projection takes that branch.
@@ -446,7 +448,9 @@ bool CrossAttentionImpl::takes_quantized(const torch::Tensor& context) const {
     // prompting (its paths project x more than once, per region).
     if (context.defined())
         if (auto* state = current_regional_state(); state && state->active) return false;
+    // (One activation feeds q, k and v in self-attention: one format for all three.)
     return to_q->takes_quantized() && to_k->takes_quantized() && to_v->takes_quantized()
+        && to_q->fp8_int8() == to_k->fp8_int8() && to_k->fp8_int8() == to_v->fp8_int8()
         && !train::AdapterScope::find(to_q.get()) && !train::AdapterScope::find(to_k.get())
         && !train::AdapterScope::find(to_v.get()) && !train::StageThreadAutograd::active();
 }
@@ -528,6 +532,8 @@ struct FeedForwardImpl : torch::nn::Module {
     // forward with x already quantised by its producer (LayerNormImpl::forward_fp8) -- where
     // takes_quantized holds -- and the skip in the down projection.
     bool takes_quantized();
+    // Whether the GEGLU projection's weight is s8 (its input must be s8 rows).
+    bool proj_int8() { return net[0]->as<GEGLUImpl>()->proj->fp8_int8(); }
     torch::Tensor forward_quantized(const foxburrow::nn::LinearImpl::QuantAct& qx, const torch::Tensor& residual);
     torch::nn::Sequential net{nullptr};
 };
@@ -679,14 +685,15 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
         probe_linear_input("ln3->ff_proj", n3);
         return ff->forward(n3, h);
     }
+    // (Each norm writes the format its consumer's weight is in: s8 rows or e4m3.)
     auto h = fused_norm && norm1->fp8_eligible(x) && attn1->takes_quantized(torch::Tensor{})
-        ? attn1->forward_quantized(norm1->forward_fp8(x), torch::Tensor{}, x)
+        ? attn1->forward_quantized(norm1->forward_fp8(x, attn1->to_q->fp8_int8()), torch::Tensor{}, x)
         : attn1->forward(norm1->forward(x), torch::Tensor{}, x);
     h = fused_norm && norm2->fp8_eligible(h) && attn2->takes_quantized(context)
-        ? attn2->forward_quantized(norm2->forward_fp8(h), context, h)
+        ? attn2->forward_quantized(norm2->forward_fp8(h, attn2->to_q->fp8_int8()), context, h)
         : attn2->forward(norm2->forward(h), context, h);
     h = fused_norm && norm3->fp8_eligible(h) && ff->takes_quantized()
-        ? ff->forward_quantized(norm3->forward_fp8(h), h)
+        ? ff->forward_quantized(norm3->forward_fp8(h, ff->proj_int8()), h)
         : ff->forward(norm3->forward(h), h);
     return h;
 }

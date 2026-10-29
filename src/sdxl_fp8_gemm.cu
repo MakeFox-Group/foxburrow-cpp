@@ -71,6 +71,8 @@ const Variant kVariants[] = {
 // The GEGLU projection has no cuBLAS fallback (its rows are interleaved): a shape the table
 // lacks entirely runs this one, the census's most frequent GEGLU winner.
 constexpr const char* kDefaultGeglu = "t128x128_k64_w64x64_s3_p2_g8_b2";
+// An s8 call whose shape the table lacks (there is no cuBLASLt path behind it).
+constexpr const char* kDefaultInt8 = "t128x128_k64_w64x64_s3_p2_g8_b2";
 
 const Variant* find_variant(const std::string& name) {
     for (const auto& v : kVariants)
@@ -308,6 +310,9 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
     const auto* variant = lookup(card_identity(x_fp8.get_device()), epilogue, static_cast<int>(M),
                                  static_cast<int>(N), static_cast<int>(K), has_bias);
     if (!variant && epilogue == Epilogue::Geglu) variant = find_variant(kDefaultGeglu);
+    // s8 has no cuBLASLt path to fall back to: a shape the table lacks runs the default (the
+    // s8 timings' winner on every representative linear shape).
+    if (!variant && int8) variant = find_variant(kDefaultInt8);
     if (!variant) return false;
     // (s8 runs the e4m3 table's choice of tiles.)
     const Launch launch = epilogue == Epilogue::Plain      ? (int8 ? variant->int8_plain : variant->plain)

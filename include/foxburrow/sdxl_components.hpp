@@ -181,6 +181,9 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor&, const Sdxl
 // [sdxl] fp8_conv's convolutions (the ResBlocks' in_layers.2 / out_layers.3), which the
 // promote stores as e4m3 [Cout, k, k, Cin] `weight_fp8` with fp32 [Cout] `weight_scale`.
 bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor&, const SdxlTuning&);
+// [sdxl] linear_int8's linears (a subset of sdxl_fp8_selected's), which the promote stores as
+// s8 [N, K] `weight_int8` with fp32 [N] `weight_scale` (per row).
+bool sdxl_linear_int8_selected(const std::string& name, const torch::Tensor&, const SdxlTuning&);
 // The promote's float -> e4m3 for convolution weights (exposed for fp8_host_quant_check).
 std::uint8_t sdxl_e4m3_bits(float x);
 // {fp8 matrix, fp32 scale, per-row residual or undefined}. `into`, when given,

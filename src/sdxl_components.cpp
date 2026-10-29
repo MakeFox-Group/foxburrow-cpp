@@ -305,7 +305,8 @@ ContentKey unet_fp8_key(const ContentKey& base, const SdxlTuning& tuning) {
         + (tuning.fp8_protect_ffn_down ? "1" : "0")
         + (tuning.fp8_geglu_interleave ? ":geglu=1" : "")
         // (":conv=2": e4m3 masters also hold the up/down-sampling convolutions.)
-        + (tuning.fp8_conv ? (tuning.fp8_conv_int8 ? ":conv=i8" : ":conv=2") : ""));
+        + (tuning.fp8_conv ? (tuning.fp8_conv_int8 ? ":conv=i8" : ":conv=2") : "")
+        + (tuning.linear_int8 ? ":lin8=1" : ""));
     return k;
 }
 
@@ -350,6 +351,20 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, cons
     return value.dim() == 2 && name.ends_with(".weight")
         && name.find(".transformer_blocks.") != std::string::npos
         && !(tuning.fp8_protect_ffn_down && name.ends_with(".ff.net.2.weight"));
+}
+
+bool sdxl_linear_int8_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
+    // The linears whose inputs measured more accurate as s8 per token than e4m3 per tensor
+    // on real activations (fp8_conv_probe): attn1's q/k/v and out, attn2's out, the GEGLU
+    // projection. (attn2's q and the down projection stay e4m3.) K within the per-row
+    // quantisers' reach.
+    if (!tuning.linear_int8 || !sdxl_fp8_selected(name, value, tuning) || value.size(0) % 8 ||
+        value.size(1) % 8 || value.size(1) > 2048 || value.numel() == 0)
+        return false;
+    for (const char* tail : {".attn1.to_q.weight", ".attn1.to_k.weight", ".attn1.to_v.weight",
+                             ".attn1.to_out.0.weight", ".attn2.to_out.0.weight", ".ff.net.0.proj.weight"})
+        if (name.ends_with(tail)) return true;
+    return false;
 }
 
 bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
@@ -434,6 +449,43 @@ void quantize_conv_e4m3(const T* values, std::size_t cout, std::size_t cin, std:
                 else
                     destination[t * cin + c] = e4m3_bits(v != v ? v : std::min(std::max(v, -limit), limit));
             }
+    }
+}
+
+// A linear weight [N, K] as s8 rows ([sdxl] linear_int8): each row / (its |max| / 127),
+// rounded half to even (a NaN to 0; a zero row's scale 1). geglu_row_len > 0: a GEGLU
+// projection, its rows (and scales) written in the interleaved order (geglu_source_row).
+template <class T>
+void quantize_rows_s8_host(const T* values, std::size_t rows, std::size_t cols, std::int8_t* out, float* scales,
+                           bool interleave) {
+    for (std::size_t r = 0; r < rows; ++r) {
+        const T* row = values + (interleave ? geglu_source_row(r, rows / 2) : r) * cols;
+        float maximum = 0;
+        bool seen_nan = false;
+        for (std::size_t i = 0; i < cols; ++i) {
+            const float magnitude = std::fabs(static_cast<float>(row[i]));
+            seen_nan |= magnitude != magnitude;
+            maximum = magnitude > maximum ? magnitude : maximum;
+        }
+        double scale = seen_nan ? 1 : (maximum > 0 ? maximum / 127.0 : 1);
+        if (!(scale > 0) || !std::isfinite(scale)) scale = 1;
+        const auto divisor = static_cast<float>(scale);
+        scales[r] = divisor;
+        for (std::size_t i = 0; i < cols; ++i) {
+            const float v = static_cast<float>(row[i]) / divisor;
+            out[r * cols + i] = static_cast<std::int8_t>(v != v ? 0.0f : std::nearbyint(std::min(std::max(v, -127.0f), 127.0f)));
+        }
+    }
+}
+
+void quantize_rows_s8_host_tensor(const torch::Tensor& source, std::int8_t* out, float* scales, bool interleave) {
+    const auto rows = static_cast<std::size_t>(source.size(0)), cols = static_cast<std::size_t>(source.size(1));
+    switch (source.scalar_type()) {
+        case torch::kHalf: return quantize_rows_s8_host(source.const_data_ptr<c10::Half>(), rows, cols, out, scales, interleave);
+        case torch::kBFloat16:
+            return quantize_rows_s8_host(source.const_data_ptr<c10::BFloat16>(), rows, cols, out, scales, interleave);
+        case torch::kFloat: return quantize_rows_s8_host(source.const_data_ptr<float>(), rows, cols, out, scales, interleave);
+        default: throw std::logic_error("SDXL s8 linear quantise: no pass for this dtype");
     }
 }
 
@@ -684,7 +736,13 @@ SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tunin
     CpuPreparationThreadScope local_tensor_work;
     for (const auto& name : clean.keys()) {
         const auto& source = *clean.get(name);
-        if (sdxl_fp8_selected(name, source, tuning)) {
+        if (sdxl_linear_int8_selected(name, source, tuning)) {
+            // (The s8 matrix and its per-row scales; no scratch.)
+            plan.destination_bytes = checked_resource_add(plan.destination_bytes,
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.numel())));
+            plan.destination_bytes = checked_resource_add(plan.destination_bytes,
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.size(0)) * sizeof(float)));
+        } else if (sdxl_fp8_selected(name, source, tuning)) {
             const auto tensor_plan = plan_sdxl_fp8_tensor(source, tuning);
             plan.scratch_bytes = std::max(plan.scratch_bytes, tensor_plan.scratch_bytes);
             plan.destination_bytes = checked_resource_add(plan.destination_bytes, tensor_plan.destination_bytes);
@@ -748,6 +806,7 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
         std::size_t geglu_row_len;   // > 0: a GEGLU projection, rows written interleaved
         bool convolution = false;    // a convolution: `scale` is [Cout] (quantize_conv_e4m3)
         bool int8 = false;           // ... as s8 ([sdxl] fp8_conv_format = int8)
+        bool linear_s8 = false;      // an s8 linear ([sdxl] linear_int8): `scale` is [N]
     };
     std::vector<Job> jobs;
     std::size_t quantized = 0, quantized_convolutions = 0, copied_bytes = 0;
@@ -760,6 +819,22 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
             : source.dim() == 1 ? 1 : static_cast<std::size_t>(source.numel() / source.size(0));
         if (interleave && (source.size(0) % (2 * sdxl_fp8::kGegluGroup) || !source.is_contiguous()))
             throw std::logic_error("GEGLU projection cannot be interleaved: " + name);
+        if (sdxl_linear_int8_selected(name, source, tuning)) {
+            // (Checked here, on this thread: the pool's workers must not throw.)
+            TORCH_CHECK(source.is_contiguous() && fused_sdxl_quantise(source.scalar_type()),
+                        "SDXL s8 linear quantise needs a contiguous half/bf16/float weight: ", name);
+            const auto stem = name.substr(0, name.size() - std::string("weight").size());
+            auto matrix = storage.allocate_host(source.sizes(), torch::kChar);
+            auto scales = storage.allocate_host({source.size(0)}, torch::kFloat32);
+            Job job{&source, static_cast<std::uint8_t*>(matrix.data_ptr()), scales.data_ptr<float>(), nullptr, false,
+                    row_len};
+            job.linear_s8 = true;
+            jobs.push_back(job);
+            storage.insert(stem + "weight_int8", std::move(matrix));
+            storage.insert(stem + "weight_scale", std::move(scales));
+            ++quantized;
+            continue;
+        }
         if (sdxl_fp8_conv_selected(name, source, tuning)) {
             // (Checked here, on this thread: the pool's workers must not throw.)
             TORCH_CHECK(source.is_contiguous() && fused_sdxl_quantise(source.scalar_type()),
@@ -834,6 +909,9 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
                                 from + geglu_source_row(r, rows / 2) * row_bytes, row_bytes);
             } else if (job.copying) {
                 std::memcpy(job.copy, job.source->const_data_ptr(), job.source->nbytes());
+            } else if (job.linear_s8) {
+                quantize_rows_s8_host_tensor(*job.source, reinterpret_cast<std::int8_t*>(job.matrix), job.scale,
+                                             job.geglu_row_len > 0);
             } else if (job.convolution) {
                 quantize_conv_e4m3_tensor(*job.source, job.matrix, job.scale, job.int8);
             } else {
@@ -857,6 +935,11 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
     ShapeModuleConstructionScope shape_scope;
     SDXLUNet model;
     if (master_holds_fp8(std::shared_ptr<const Weights>(&representation, [](const Weights*) {}))) {
+        // The linears the promote stored as s8 rows ([sdxl] linear_int8): exactly those whose
+        // `weight_int8` the representation holds. (prepare_fp8_shell below then leaves them.)
+        for (auto& entry : model->named_modules())
+            if (auto* layer = entry.value()->as<foxburrow::nn::LinearImpl>())
+                if (representation.get(entry.key() + ".weight_int8")) layer->prepare_int8_shell();
         for_each_promotable_linear(*model, tuning.fp8_protect_ffn_down,
             [&](foxburrow::nn::LinearImpl& layer) { layer.prepare_fp8_shell(tuning.fp8_per_channel); });
         // The promoted master stored the GEGLU projections' rows interleaved

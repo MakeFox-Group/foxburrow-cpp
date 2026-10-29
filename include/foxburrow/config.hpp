@@ -711,6 +711,11 @@ struct SdxlConfig {
     // fp8_conv_probe: a diagnostic -- every fp8 convolution also runs its fp16 path on the
     // same input and logs the difference and the activation's range (slow; tests only).
     bool fp8_conv_probe       = false;
+    // linear_int8: the transformer linears whose inputs measured more accurate as s8 per
+    // token than e4m3 per tensor (attn1 q/k/v and out, attn2 out, the GEGLU projection) run
+    // as s8 x s8 with exact s32 sums (SdxlTuning::linear_int8). Needs fp8 and
+    // fp8_kernels = handwritten; off by default.
+    bool linear_int8          = false;
 };
 
 // Measured kernel choice — INI [kernel_tuning] section (kernel_tuning.hpp).

@@ -332,7 +332,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // Inside a training step: the same GEMM with a recorded backward and
             // without touching calibration (every pass of the step, also a
             // checkpointed block's first, so both compute the same values).
-            out = train::StageThreadAutograd::active() ? fp8_forward_recorded(input) : fp8_forward(input);
+            // (An s8 layer inside a training step: its dequantised weight, through at::linear's
+            // own backward.)
+            out = !train::StageThreadAutograd::active() ? fp8_forward(input)
+                : int8_ ? at::linear(input, int8_dense_weight(input.scalar_type()),
+                                     bias.defined() && bias.numel() ? bias.to(input.scalar_type()) : torch::Tensor{})
+                        : fp8_forward_recorded(input);
         } else {
             // Streamed models keep weight_fp8 as STORAGE only — the BlockPrefetcher dequants
             // fp8→bf16 into `weight`, which at::linear reads (fp8_gemm_ stays false, no native
@@ -614,11 +619,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // Whether forward_fused would quantise an input of `dtype` from a given |max|
     // (input_amax): the producer asks before computing one.
     bool takes_input_amax(c10::ScalarType dtype) const {
-        return fused_eligible() && fp8_dynamic_.load() && (dtype == torch::kHalf || dtype == torch::kBFloat16);
+        return fused_eligible() && !int8_ && fp8_dynamic_.load() && (dtype == torch::kHalf || dtype == torch::kBFloat16);
     }
-    // Whether this layer takes an activation its producer already quantised with a dynamic
-    // per-tensor scale (fp8::layer_norm_dynamic): the fused path with dynamic scales, fp16.
-    bool takes_quantized() const { return fused_eligible() && fp8_dynamic_.load(); }
+    // Whether this layer takes an activation its producer already quantised: e4m3 with a
+    // dynamic per-tensor scale (fp8::layer_norm_dynamic), or -- an s8 layer, fp8_int8() --
+    // s8 rows (fp8::layer_norm_rows_s8). The fused path, fp16.
+    bool takes_quantized() const { return fused_eligible() && (int8_ || fp8_dynamic_.load()); }
     // forward_fused on such an activation (q.work_dt fp16): the GEMM and its epilogue only.
     torch::Tensor forward_quantized(const QuantAct& q, const torch::Tensor& residual, bool geglu,
                                     at::Tensor* geglu_amax = nullptr) {
@@ -645,7 +651,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         QuantAct q;
         q.sizes = input.sizes().vec();
         q.work_dt = work_dt;
-        if (input_amax.defined() && fp8_dynamic_.load() && in_dt == work_dt) {
+        if (input_amax.defined() && !int8_ && fp8_dynamic_.load() && in_dt == work_dt) {
             auto known = foxburrow::fp8::quantize_with_amax(x, input_amax);
             q.x_fp8 = known.x_fp8;
             q.x_scale = known.scale;
@@ -673,8 +679,64 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // count=false is the path fp8_forward takes: quantize_act_ has ALREADY advanced this
     // layer's calibration for the call, and counting again here made every forward
     // increment twice (the guard test caught it as 512 observed against 256 expected).
+    // ---- s8 ([sdxl] linear_int8): the promoted master holds this linear as s8 [N, K]
+    // `weight_int8` with one fp32 scale per row ([N] `weight_scale`); its input is quantised
+    // per token (fp8::quantize_rows_s8 / layer_norm_rows_s8) and the GEMM sums exactly in
+    // s32 (sdxl_fp8::gemm). No calibration: the scales are the activation's own.
+    void prepare_int8_shell() {
+        if (fp8_gemm_) return;
+        const int64_t N = out_features_, K = in_features_;
+        if (!fp8_registered_) {
+            weight_fp8   = register_buffer("weight_int8",  construction_empty({N, K}, torch::TensorOptions().dtype(torch::kChar)));
+            weight_scale = register_buffer("weight_scale", construction_empty({N}, torch::TensorOptions().dtype(torch::kFloat32)));
+            fp8_registered_ = true;
+        }
+        bind_inference_tensor(weight, construction_empty({0}, weight.options()));
+        fp8_gemm_ = true;
+        int8_ = true;
+        set_calibrating_(false);
+    }
+    bool fp8_int8() const { return int8_; }
+    // The s8 weight as a dense one of `dtype` (rows in stored order).
+    torch::Tensor int8_dense_weight(c10::ScalarType dtype) const {
+        return (weight_fp8.to(torch::kFloat32) * weight_scale.reshape({-1, 1})).to(dtype);
+    }
+    // The s8 GEMM and its epilogue (sdxl_fp8::gemm on kChar operands); a call it does not
+    // take runs dense on the dequantised operands (correct, slower).
+    torch::Tensor int8_gemm_pre_(const QuantAct& q, const torch::Tensor& residual, bool geglu,
+                                 at::Tensor* geglu_amax) {
+        const int64_t N = weight_fp8.size(0);
+        auto sizes = q.sizes;
+        sizes.back() = geglu ? N / 2 : N;
+        const bool has_bias = bias.defined() && bias.numel() > 0;
+        auto out = at::empty({q.x_fp8.size(0), geglu ? N / 2 : N}, q.x_fp8.options().dtype(torch::kHalf));
+        if (q.x_fp8.is_meta()) {
+            if (geglu && geglu_amax) *geglu_amax = at::empty({1}, q.x_fp8.options().dtype(torch::kFloat));
+            return out.reshape(sizes);
+        }
+        const auto epilogue = geglu ? sdxl_fp8::Epilogue::Geglu
+                            : residual.defined() ? sdxl_fp8::Epilogue::Residual : sdxl_fp8::Epilogue::Plain;
+        const auto b = has_bias ? (bias.scalar_type() == torch::kHalf ? bias : bias.to(torch::kHalf)) : torch::Tensor{};
+        const auto r = residual.defined() ? residual.reshape({-1, N}) : torch::Tensor{};
+        if (sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, weight_scale, b, r, epilogue, out,
+                           geglu ? geglu_amax : nullptr))
+            return out.reshape(sizes);
+        const auto x = (q.x_fp8.to(torch::kFloat32) * q.x_scale.reshape({-1, 1})).to(torch::kHalf);
+        auto dense = at::linear(x, int8_dense_weight(torch::kHalf), has_bias ? b : torch::Tensor{});
+        auto full = q.sizes;
+        full.back() = N;
+        auto ret = dense.reshape(full);
+        if (geglu) ret = geglu_of_interleaved_(ret);
+        if (residual.defined()) ret = residual + ret;
+        return ret;
+    }
+
     torch::Tensor fp8_gemm_pre_(const QuantAct& q, bool count, const torch::Tensor& residual = {},
                                 bool geglu = false, at::Tensor* geglu_amax = nullptr) {
+        // (An activation's format must be its layer's: s8 rows for an s8 weight, e4m3 for e4m3.)
+        if ((q.x_fp8.scalar_type() == torch::kChar) != int8_)
+            throw std::logic_error("quantised activation and linear weight formats differ (s8 vs e4m3)");
+        if (int8_) return int8_gemm_pre_(q, residual, geglu, geglu_amax);
         // CALIBRATION STILL HAS TO ADVANCE HERE.
         //
         // A layer reached through this entry point never runs quantize_act_, so it never
@@ -912,6 +974,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // GPU utilisation against bf16's 65%) those duplicates are not free; see
     // CrossAttentionImpl::forward for the caller that now hoists them.
     void quantize_act_(const torch::Tensor& x, at::Tensor& x_fp8, at::Tensor& x_scale) {
+        if (int8_) {
+            // Per token, s8 (x is the [M, K] working copy; an s8 layer runs fp16).
+            auto q = foxburrow::fp8::quantize_rows_s8(x.scalar_type() == torch::kHalf ? x.contiguous()
+                                                                                    : x.to(torch::kHalf).contiguous());
+            x_fp8 = q.x_fp8;
+            x_scale = q.scale;
+            return;
+        }
         if (fp8_dynamic_.load()) {
             // True per-call dynamic activation scaling, computed ENTIRELY on
             // device. Used by loaders that install an already-quantised weight
@@ -1177,6 +1247,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             return geglu_rows_interleaved_ ? deinterleave_geglu_(w.t()).t().contiguous() : w;
         };
         if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel()) {
+            if (int8_) return ordered(int8_dense_weight(torch::kFloat32));
             auto w = weight_fp8.to(torch::kFloat32);
             w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
             if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
@@ -1199,8 +1270,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         }
         {
             fb::LifetimeScope conversion(fb::Lifetime::Workspace);
-            auto w = weight_fp8.to(torch::kFloat32);
-            w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
+            auto w = int8_ ? int8_dense_weight(torch::kFloat32) : weight_fp8.to(torch::kFloat32);
+            if (!int8_) w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
             if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
                 w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
             // An interleaved GEGLU projection becomes an ordinary one: the fused epilogue
@@ -1222,13 +1293,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // came out at 6589.2 MiB instead of 4897.0, which is exactly dense plus the fp8
         // copy that should have gone. set_data swaps the storage on the SAME TensorImpl
         // the map references, which is why quantize_to_fp8's adopt8 uses it too.
-        bind_inference_tensor(weight_fp8, torch::empty({0}, torch::TensorOptions()
-                                                  .dtype(torch::kFloat8_e4m3fn).device(dev)));
+        bind_inference_tensor(weight_fp8, torch::empty({0}, weight_fp8.options().device(dev)));
         bind_inference_tensor(weight_scale, torch::empty({0}, torch::TensorOptions()
                                                     .dtype(torch::kFloat32).device(dev)));
         if (weight_scale_res.defined())
             bind_inference_tensor(weight_scale_res, torch::empty({0}, weight_scale_res.options()));
         fp8_gemm_ = false;
+        int8_ = false;
         set_calibrating_(false);
     }
 
@@ -1777,6 +1848,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_res_registered_ = false;  // ditto for the per-channel residual buffer
     bool  nvfp4_gemm_      = false;   // native NVFP4 GEMM path (set by use_nvfp4)
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
+    bool  int8_            = false;   // ... on s8 per-row weights ([sdxl] linear_int8, prepare_int8_shell)
     bool  geglu_rows_interleaved_ = false;   // GEGLU projection, rows interleaved (forward_fused)
     // CopyableAtomic, not std::atomic and not atomic_ref over a plain member. These
     // are genuinely concurrent -- this module is a SHARED per-card copy and two lanes
@@ -2296,8 +2368,10 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
             && !(at::GradMode::is_enabled() && input.requires_grad())
             && (input.is_meta() || reinterpret_cast<std::uintptr_t>(input.const_data_ptr()) % 16 == 0);
     }
-    LinearImpl::QuantAct forward_fp8(const torch::Tensor& input) {
-        auto q = fp8::layer_norm_dynamic(input, weight, bias, eps_);
+    // int8: s8 rows for an s8 consumer (fp8::layer_norm_rows_s8) instead of e4m3.
+    LinearImpl::QuantAct forward_fp8(const torch::Tensor& input, bool int8 = false) {
+        auto q = int8 ? fp8::layer_norm_rows_s8(input, weight, bias, eps_)
+                      : fp8::layer_norm_dynamic(input, weight, bias, eps_);
         LinearImpl::QuantAct act;
         act.x_fp8 = q.x_fp8;
         act.x_scale = q.scale;

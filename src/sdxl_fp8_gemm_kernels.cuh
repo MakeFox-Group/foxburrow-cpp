@@ -38,46 +38,59 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
 }
 
 // e4m3 x e4m3 -> f32, k32. On Blackwell GeForce (sm_120a) the block-scaled form with every
-// scale 2^0 (ue8m0 127): the same products and sums, but at full rate -- that card runs the
-// plain form, and Blackwell's unscaled kind::f8f6f4 form, at half rate with an fp32
-// accumulator (measured on an RTX 5070: 139 T plain, 277 T block-scaled; mma_rate_bench).
-// The unlocked Ada cards run the plain form at full rate.
+// scale 2^0 (ue8m0 127): the same products (2^0 is exact) into an fp32 accumulator -- the
+// ISA does not promise its internal summation order matches the plain form's, so results may
+// differ from an Ada card's in the last bits (within the same exact-reference bound) -- at
+// full rate: that card runs the plain form, and Blackwell's unscaled kind::f8f6f4 form, at
+// half rate with an fp32 accumulator (RTX 5070: 139 T plain, 277 T block-scaled;
+// mma_rate_bench). The unlocked Ada cards run the plain form at full rate.
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
 #define SDXLK_E4M3_MMA                                                                                         \
     "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+// (The scale register: every byte in every lane ue8m0 127 = 2^0, so whichever byte and
+// thread the {byte-id, thread-id} selectors pick, every row of A and column of B gets 2^0.)
 #define SDXLK_E4M3_UNIT_SCALES ", %10, {0, 0}, %10, {0, 0}"
+#define SDXLK_E4M3_SCALE_INPUT , "r"(0x7f7f7f7fu)
 #else
 #define SDXLK_E4M3_MMA "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
 #define SDXLK_E4M3_UNIT_SCALES ""
+#define SDXLK_E4M3_SCALE_INPUT
 #endif
-constexpr uint32_t kUnitScales = 0x7f7f7f7fu;   // four ue8m0 2^0 (only the block-scaled form reads them)
 
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
     asm volatile(
         SDXLK_E4M3_MMA "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}" SDXLK_E4M3_UNIT_SCALES ";\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kUnitScales));
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1) SDXLK_E4M3_SCALE_INPUT);
 #else
     // No e4m3 tensor cores below sm_89; the dispatcher never launches there.
     __trap();
 #endif
 }
 // The same, starting from zero (C = 0): the first step of a partial sum after a promotion,
-// so nothing has to clear the accumulators (the sum is the same: 0 + a.b).
+// so nothing has to clear the accumulators (the sum is the same: 0 + a.b). The zero is the
+// last operand: %10 after the six fragments, %11 after the block-scaled form's scale.
 __device__ __forceinline__ void mma_e4m3_first(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
     const float zero = 0.f;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#define SDXLK_E4M3_ZERO "{%11,%11,%11,%11}"
+#else
+#define SDXLK_E4M3_ZERO "{%10,%10,%10,%10}"
+#endif
     asm volatile(
-        SDXLK_E4M3_MMA "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%11,%11,%11,%11}" SDXLK_E4M3_UNIT_SCALES ";\n"
+        SDXLK_E4M3_MMA "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, " SDXLK_E4M3_ZERO SDXLK_E4M3_UNIT_SCALES ";\n"
         : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kUnitScales), "f"(zero));
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1) SDXLK_E4M3_SCALE_INPUT, "f"(zero));
+#undef SDXLK_E4M3_ZERO
 #else
     __trap();
 #endif
 }
 #undef SDXLK_E4M3_MMA
 #undef SDXLK_E4M3_UNIT_SCALES
+#undef SDXLK_E4M3_SCALE_INPUT
 
 // s8 x s8 -> s32 (INT8 = 1): GeForce Ada runs it at twice e4m3's fp32-accumulate rate, and
 // its accumulator is exact.

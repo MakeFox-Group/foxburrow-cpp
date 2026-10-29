@@ -35,7 +35,10 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     # 120a, not 120: the RTX 50 cards' code is built for sm_120a, whose arch-specific
     # instructions include the block-scaled FP8 MMA -- the only FP8 form with an fp32
     # accumulator those GeForce cards run at full rate (sdxl_fp8_gemm_kernels.cuh mma_e4m3).
-    # sm_120a code runs on every sm_120 card; 120-virtual stays for later architectures.
+    # sm_120a code runs on every CC 12.0 card (RTX 5070/5080/5090); 120-virtual stays for
+    # later architectures. A CC 12.1+ part (GB10, later 12.x) has no matching image now: the
+    # driver compiles the compute_120 PTX at load (a slow first start, cached after), and that
+    # PTX takes the plain half-rate FP8 form -- correct, slower. Add 121a-real if one joins.
     set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120a-real 120-virtual)
 endif()
 

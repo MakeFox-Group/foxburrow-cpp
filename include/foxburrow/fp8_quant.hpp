@@ -45,6 +45,10 @@ struct DynQuant {
 // Quantise with a per-call amax, computed ENTIRELY on device: a fused abs-max reduction
 // then a fused quantise. No .item(), so no host sync anywhere on this path.
 DynQuant quantize_dynamic(const at::Tensor& x);
+// quantize_dynamic with the max already known (amax: fp32 [1] on x's device, the largest
+// |x| -- e.g. from the GEGLU epilogue, sdxl_fp8::gemm's geglu_amax): its quantise pass
+// alone, the same scale and bytes. CUDA and metadata allocate the same tensors.
+DynQuant quantize_with_amax(const at::Tensor& x, const at::Tensor& amax);
 
 // An e4m3 tensor as bf16 or fp16, exactly, in one launch. (The stock dtype
 // conversion of an fp8 tensor on a card goes through the generic per-element

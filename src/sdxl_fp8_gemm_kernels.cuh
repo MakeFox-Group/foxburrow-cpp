@@ -442,8 +442,12 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     if constexpr (EPI == kGeglu) {
         static_assert(BN % (2 * kGegluGroup) == 0, "a GEGLU tile holds whole value/gate groups");
         // Output columns of this tile: BN/2, starting at block_n/2, in D[M, N/2].
+        // Ds, when given, is the output's |max| as float bits (zeroed by the caller): the
+        // quantise of the next linear's input then skips its own max pass. fmaxf drops a
+        // NaN and keeps an Inf, as that pass (fp8_quant.cu block_amax_kernel) does.
         constexpr int OUT = BN / 2, OVEC = OUT / 8;
         const int width = N / 2;
+        float amax = 0.f;
 #pragma unroll 4
         for (int idx = tid; idx < BM * OVEC; idx += THREADS) {
             const int rl = idx / OVEC, oc = (idx % OVEC) * 8;
@@ -455,8 +459,23 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
             uint4 v;
             __half* out = reinterpret_cast<__half*>(&v);
 #pragma unroll
-            for (int e = 0; e < 8; ++e) out[e] = geglu_value(value[e], gate[e]);
+            for (int e = 0; e < 8; ++e) {
+                out[e] = geglu_value(value[e], gate[e]);
+                amax = fmaxf(amax, fabsf(__half2float(out[e])));
+            }
             *reinterpret_cast<uint4*>(D + static_cast<size_t>(row) * width + col) = v;
+        }
+        if (Ds) {
+            // (Every thread reaches here: the loop above only `continue`s.)
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
+            __syncthreads();   // sD is done with; its first words hold the warps' maxima
+            float* warp_max = reinterpret_cast<float*>(smem);
+            if (lane == 0) warp_max[warp] = amax;
+            __syncthreads();
+            if (tid == 0) {
+                for (int w = 1; w < THREADS / 32; ++w) amax = fmaxf(amax, warp_max[w]);
+                atomicMax(reinterpret_cast<unsigned*>(Ds), __float_as_uint(amax));
+            }
         }
         return;
     }

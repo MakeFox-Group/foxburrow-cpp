@@ -36,9 +36,11 @@ bool enabled() noexcept;
 // (out untouched) when the call is outside what the kernels cover: non-fp16 output, K not a
 // multiple of 128, N not a multiple of 8 (Geglu: of 128), operands not 16-byte aligned or
 // not all on x's device, scales other than one fp32 each, a card below sm_89.
+// geglu_amax (Geglu only, optional): receives a new fp32 [1] holding the largest |out|, the
+// value fp8::quantize_dynamic's max pass would find, for fp8::quantize_with_amax.
 bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_scale,
           const at::Tensor& w_scale, const at::Tensor& bias, const at::Tensor& residual, Epilogue epilogue,
-          at::Tensor& out);
+          at::Tensor& out, at::Tensor* geglu_amax = nullptr);
 
 // A convolution as an implicit GEMM on the same tensor cores (sm_89+). x_fp8: the e4m3
 // input, logical [N, C, H, W] in channels-last storage, with one fp32 scale (x_scale [1]);

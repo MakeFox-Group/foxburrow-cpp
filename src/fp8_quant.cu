@@ -286,6 +286,37 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     return {out, scale};
 }
 
+DynQuant quantize_with_amax(const at::Tensor& x_in, const at::Tensor& amax) {
+    // The quantise launch of quantize_dynamic alone, its maximum one "partial row": the
+    // block reduction over one value is that value, so the scale and every byte are what
+    // the two launches give over the same tensor.
+    const auto x = x_in.contiguous();
+    const auto out = at::empty(x.sizes(), x.options().dtype(c10::kFloat8_e4m3fn));
+    auto scale = at::empty({1}, x.options().dtype(at::kFloat));
+    if (x_in.is_meta()) return {out, scale};
+    check_in(x);
+    TORCH_CHECK(amax.device() == x.device() && amax.scalar_type() == at::kFloat && amax.numel() == 1,
+                "fp8 quantise: amax must be one fp32 on the input's device");
+    const int64_t n = x.numel();
+    if (n == 0) { scale.fill_(1.0f); return {out, scale}; }
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int quant_blocks = blocks_for((n + 7) / 8);
+    if (x.scalar_type() == at::kBFloat16) {
+        quant_dynamic_kernel<__nv_bfloat16><<<quant_blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
+            reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()), amax.const_data_ptr<float>(), 1,
+            scale.data_ptr<float>(), n);
+    } else {
+        quant_dynamic_kernel<__half><<<quant_blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()),
+            reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()), amax.const_data_ptr<float>(), 1,
+            scale.data_ptr<float>(), n);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out, scale};
+}
+
 namespace {
 
 __device__ __forceinline__ void narrow(__nv_bfloat16& out, float v) { out = __float2bfloat16(v); }

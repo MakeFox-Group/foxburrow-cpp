@@ -10,12 +10,14 @@
 // The modules as the ResBlock wires them, with how far each format lands from fp16.
 //
 // sdxl_conv_fp8_check [cuda index] [kernel table]
+#include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/sdxl_fp8_gemm.hpp"
 
 #include <torch/torch.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -146,6 +148,39 @@ void check_modules(const torch::Device& device, int64_t cin, int64_t cout, int64
     if (!ok) ++failures;
 }
 
+// The GEGLU epilogue's |max| (sdxl_fp8::gemm geglu_amax): the down projection's quantise from
+// it (fp8::quantize_with_amax) must give the scale and every byte quantize_dynamic gives over
+// the same output.
+void check_geglu_amax(const torch::Device& device, int64_t m, int64_t k, int64_t n, bool with_inf) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
+    const auto x = (torch::randn({m, k}, f32) * 30).clamp(-448, 448).to(torch::kFloat8_e4m3fn);
+    const auto w = (torch::randn({n, k}, f32) * 30).clamp(-448, 448).to(torch::kFloat8_e4m3fn);
+    const auto x_scale = torch::full({1}, with_inf ? 1e3f : 0.01f, f32);
+    const auto w_scale = torch::full({1}, 0.002f, f32);
+    const auto bias = (torch::randn({n}, f32) * 0.1).to(torch::kHalf);
+    auto out = at::empty({m, n / 2}, f32.dtype(torch::kHalf));
+    at::Tensor amax;
+    const bool ran = foxburrow::sdxl_fp8::gemm(x, w, x_scale, w_scale, bias, {}, foxburrow::sdxl_fp8::Epilogue::Geglu,
+                                               out, &amax);
+    bool ok = ran && amax.defined();
+    float got_max = -1, want_max = -1;
+    if (ok) {
+        const auto a = foxburrow::fp8::quantize_dynamic(out);
+        const auto b = foxburrow::fp8::quantize_with_amax(out, amax);
+        got_max = amax.item<float>();
+        want_max = out.to(torch::kFloat).abs().nan_to_num(0).max().item<float>();
+        ok = torch::equal(a.x_fp8.view(torch::kUInt8), b.x_fp8.view(torch::kUInt8)) &&
+             a.scale.item<float>() == b.scale.item<float>() &&
+             (got_max == want_max || (std::isinf(got_max) && std::isinf(want_max)));
+    }
+    char name[96];
+    std::snprintf(name, sizeof name, "geglu amax %ldx%ld->%ld%s", static_cast<long>(m), static_cast<long>(k),
+                  static_cast<long>(n / 2), with_inf ? " (inf)" : "");
+    std::printf("%-40s %s  amax %.6g (direct %.6g)%s\n", name, ok ? "ok  " : "FAIL", got_max, want_max,
+                ran ? "" : "  REFUSED");
+    if (!ok) ++failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -175,6 +210,10 @@ int main(int argc, char** argv) {
         check_modules(device, 1920, 1280, 32, 32, int8);
         check_modules(device, 320, 320, 128, 128, int8);
     }
+    check_geglu_amax(device, 8192, 640, 5120, false);
+    check_geglu_amax(device, 2048, 1280, 10240, false);
+    check_geglu_amax(device, 77, 1280, 10240, false);     // partial tiles
+    check_geglu_amax(device, 1024, 640, 5120, true);      // overflow to Inf in the output
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

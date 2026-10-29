@@ -610,7 +610,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             && !train::AdapterScope::find(this) && !train::StageThreadAutograd::active()
             && !(weight_scale_res.defined() && weight_scale_res.numel() > 0);
     }
-    torch::Tensor forward_fused(const torch::Tensor& input, const torch::Tensor& residual, bool geglu) {
+    // geglu_amax (with geglu): receives the output's |max| when the GEGLU epilogue computed
+    // it, else stays undefined. input_amax: the input's |max| when its producer had it (a
+    // GEGLU projection's geglu_amax): the dynamic quantise then skips its own max pass --
+    // the same max, so the same scale and bytes.
+    torch::Tensor forward_fused(const torch::Tensor& input, const torch::Tensor& residual, bool geglu,
+                                at::Tensor* geglu_amax = nullptr, const at::Tensor& input_amax = {}) {
         if (!fused_eligible()) {
             // The ordinary forward (training step, LoRA or adapter, per-channel scales, an
             // unpromoted layer) -- which returns [value | gate] even for an interleaved
@@ -626,8 +631,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         QuantAct q;
         q.sizes = input.sizes().vec();
         q.work_dt = work_dt;
-        quantize_act_(x, q.x_fp8, q.x_scale);
-        return fp8_gemm_pre_(q, /*count=*/false, residual, geglu);
+        if (input_amax.defined() && fp8_dynamic_.load() && in_dt == work_dt) {
+            auto known = foxburrow::fp8::quantize_with_amax(x, input_amax);
+            q.x_fp8 = known.x_fp8;
+            q.x_scale = known.scale;
+        } else {
+            quantize_act_(x, q.x_fp8, q.x_scale);
+        }
+        return fp8_gemm_pre_(q, /*count=*/false, residual, geglu, geglu_amax);
     }
     // An interleaved projection's [.., 2W] (value/gate groups of kGegluGroup along the last
     // dimension) back to [value | gate].
@@ -649,7 +660,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // layer's calibration for the call, and counting again here made every forward
     // increment twice (the guard test caught it as 512 observed against 256 expected).
     torch::Tensor fp8_gemm_pre_(const QuantAct& q, bool count, const torch::Tensor& residual = {},
-                                bool geglu = false) {
+                                bool geglu = false, at::Tensor* geglu_amax = nullptr) {
         // CALIBRATION STILL HAS TO ADVANCE HERE.
         //
         // A layer reached through this entry point never runs quantize_act_, so it never
@@ -757,7 +768,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             const auto b = has_bias ? (bias.scalar_type() == torch::kHalf ? bias : bias.to(torch::kHalf))
                                     : torch::Tensor{};
             const auto r = residual.defined() ? residual.reshape({-1, weight_fp8.size(0)}) : torch::Tensor{};
-            if (sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, w_scale_f32, b, r, epilogue, candidate)) {
+            if (sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, w_scale_f32, b, r, epilogue, candidate,
+                               geglu ? geglu_amax : nullptr)) {
                 out2 = std::move(candidate);
                 fused = true;
             }
@@ -766,6 +778,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // done in the epilogue
         } else if (q.x_fp8.is_meta()) {
             out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
+            // (The real fused GEGLU allocates its |max| too: the plan declares it.)
+            if (geglu && geglu_amax) *geglu_amax = at::empty({1}, q.x_fp8.options().dtype(torch::kFloat));
         } else if (poison) {
             out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
             foxburrow::fp8::poison_fp16(out2);

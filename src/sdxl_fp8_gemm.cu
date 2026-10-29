@@ -250,7 +250,8 @@ void configure(bool handwritten, const std::filesystem::path& table) {
 bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
 
 bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_scale, const at::Tensor& w_scale,
-          const at::Tensor& bias, const at::Tensor& residual, Epilogue epilogue, at::Tensor& out) {
+          const at::Tensor& bias, const at::Tensor& residual, Epilogue epilogue, at::Tensor& out,
+          at::Tensor* geglu_amax) {
     if (!x_fp8.is_cuda() || x_fp8.scalar_type() != at::kFloat8_e4m3fn || w_fp8.scalar_type() != at::kFloat8_e4m3fn)
         return false;
     if (out.scalar_type() != at::kHalf || !out.is_contiguous() || !x_fp8.is_contiguous() || !w_fp8.is_contiguous())
@@ -294,13 +295,21 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
                                                            : variant->geglu;
     if (!launch) return false;
     const auto stream = at::cuda::getCurrentCUDAStream(x_fp8.get_device()).stream();
+    // The GEGLU epilogue's |max| (float bits, atomicMax from zero) rides in the kernel's Ds.
+    float* amax = nullptr;
+    if (geglu_amax && epilogue == Epilogue::Geglu) {
+        *geglu_amax = at::empty({1}, x_fp8.options().dtype(at::kFloat));
+        amax = geglu_amax->data_ptr<float>();
+        if (const auto e = cudaMemsetAsync(amax, 0, sizeof(float), stream); e != cudaSuccess)
+            throw std::runtime_error(std::string("fp8 GEGLU amax: ") + cudaGetErrorString(e));
+    }
     const auto status = launch(
         reinterpret_cast<const uint8_t*>(x_fp8.const_data_ptr()), reinterpret_cast<const uint8_t*>(w_fp8.const_data_ptr()),
         reinterpret_cast<__half*>(out.mutable_data_ptr()),
         has_bias ? reinterpret_cast<const __half*>(bias.const_data_ptr()) : nullptr,
         epilogue == Epilogue::Residual ? reinterpret_cast<const __half*>(residual.const_data_ptr()) : nullptr,
         x_scale.const_data_ptr<float>(), w_scale.const_data_ptr<float>(), static_cast<int>(M), static_cast<int>(N),
-        static_cast<int>(K), stream, nullptr, nullptr);
+        static_cast<int>(K), stream, nullptr, amax);
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("fp8 GEMM ") + variant->name + ": " + cudaGetErrorString(status));
     return true;

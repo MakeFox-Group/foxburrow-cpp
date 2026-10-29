@@ -356,10 +356,12 @@ bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, cons
 bool sdxl_linear_int8_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
     // The linears whose inputs measured more accurate as s8 per token than e4m3 per tensor
     // on real activations (fp8_conv_probe): attn1's q/k/v and out, attn2's out, the GEGLU
-    // projection. (attn2's q and the down projection stay e4m3.) K within the per-row
-    // quantisers' reach.
-    if (!tuning.linear_int8 || !sdxl_fp8_selected(name, value, tuning) || value.size(0) % 8 ||
-        value.size(1) % 8 || value.size(1) > 2048 || value.numel() == 0)
+    // projection. (attn2's q and the down projection stay e4m3.) Only shapes the s8 GEMM
+    // takes (sdxl_fp8::gemm: K % 128, N % 8, a GEGLU projection's N in whole value/gate
+    // groups) with K within the per-row quantisers' reach: an s8 layer has no other path.
+    if (!tuning.linear_int8 || !sdxl_fp8_selected(name, value, tuning) || value.dim() != 2 || value.numel() == 0 ||
+        value.size(0) % 8 || value.size(1) % 128 || value.size(1) > 2048 ||
+        (geglu_projection(name) && value.size(0) % (2 * sdxl_fp8::kGegluGroup)))
         return false;
     for (const char* tail : {".attn1.to_q.weight", ".attn1.to_k.weight", ".attn1.to_v.weight",
                              ".attn1.to_out.0.weight", ".attn2.to_out.0.weight", ".ff.net.0.proj.weight"})

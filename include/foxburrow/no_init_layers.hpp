@@ -332,12 +332,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // Inside a training step: the same GEMM with a recorded backward and
             // without touching calibration (every pass of the step, also a
             // checkpointed block's first, so both compute the same values).
-            // (An s8 layer inside a training step: its dequantised weight, through at::linear's
-            // own backward.)
             out = !train::StageThreadAutograd::active() ? fp8_forward(input)
-                : int8_ ? at::linear(input, int8_dense_weight(input.scalar_type()),
-                                     bias.defined() && bias.numel() ? bias.to(input.scalar_type()) : torch::Tensor{})
-                        : fp8_forward_recorded(input);
+                : int8_ ? int8_forward_recorded(input) : fp8_forward_recorded(input);
         } else {
             // Streamed models keep weight_fp8 as STORAGE only — the BlockPrefetcher dequants
             // fp8→bf16 into `weight`, which at::linear reads (fp8_gemm_ stays false, no native
@@ -563,6 +559,48 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             }).at(0);
     }
 
+    // fp8_forward_recorded for an s8 layer ([sdxl] linear_int8): the forward is inference's
+    // (s8 rows, the s8 GEMM; no calibration on an s8 layer), the backward
+    //     dX = dY (W8 * s)
+    // with s the per-row weight scale, the dequantised weight step workspace for the length
+    // of one GEMM. Straight through the activation quantise, as above.
+    torch::Tensor int8_forward_recorded(const torch::Tensor& input) {
+        const int64_t K = input.size(-1);
+        const auto in_dt = input.scalar_type();
+        const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16) ? in_dt : torch::kBFloat16;
+        const auto sizes = input.sizes().vec();
+        const auto detached = input.detach();
+        return train::differentiable("frozen_s8_linear", {input},
+            [&]() -> std::vector<at::Tensor> {
+                const auto x = (in_dt == work_dt ? detached : detached.to(work_dt)).reshape({-1, K});
+                QuantAct q;
+                q.sizes = sizes;
+                q.work_dt = work_dt;
+                quantize_act_(x, q.x_fp8, q.x_scale);
+                return {int8_gemm_pre_(q, torch::Tensor{}, /*geglu=*/false, nullptr)};
+            },
+            [this, sizes, in_dt, work_dt](const std::vector<at::Tensor>&) -> train::Backward {
+                return [this, sizes, in_dt, work_dt](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
+                    auto upstream = grads.at(0).reshape({-1, weight_fp8.size(0)});
+                    if (upstream.scalar_type() != work_dt) upstream = upstream.to(work_dt);
+                    auto gradient = at::mm(upstream, int8_dense_weight(work_dt));
+                    if (train::take_kernel_check(gradient)) {
+                        // [training] kernel_check: against the dequantised weight in fp32 (in
+                        // [value | gate] order, as fp8_forward_recorded's).
+                        auto incoming = grads.at(0).reshape({-1, weight_fp8.size(0)}).to(torch::kFloat32);
+                        if (geglu_rows_interleaved_) incoming = deinterleave_geglu_(incoming);
+                        const auto reference = at::mm(incoming, true_weight_fp32());
+                        const double peak = reference.abs().max().item<float>();
+                        const double error = (gradient.to(torch::kFloat32) - reference).abs().max().item<float>();
+                        spdlog::info("[train-kernel-check] frozen s8 linear d/dx shape={} max_abs_diff={:.3e} "
+                                     "reference_max={:.3e}", c10::str(gradient.sizes()), error, peak);
+                    }
+                    gradient = gradient.reshape(sizes);
+                    return {in_dt == work_dt ? gradient : gradient.to(in_dt)};
+                };
+            }).at(0);
+    }
+
     // A quantised activation, detached from the layer that produced it, so ONE quantise
     // can feed SEVERAL linears.
     //
@@ -699,17 +737,41 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool fp8_int8() const { return int8_; }
     // The s8 weight as a dense one of `dtype` (rows in stored order).
     torch::Tensor int8_dense_weight(c10::ScalarType dtype) const {
-        return (weight_fp8.to(torch::kFloat32) * weight_scale.reshape({-1, 1})).to(dtype);
+        // (s8 times the fp32 scale promotes to fp32: one product, then the cast.)
+        auto w = at::mul(weight_fp8, weight_scale.reshape({-1, 1}));
+        return dtype == torch::kFloat32 ? w : w.to(dtype);
     }
-    // The s8 GEMM and its epilogue (sdxl_fp8::gemm on kChar operands); a call it does not
-    // take runs dense on the dequantised operands (correct, slower).
+    // The s8 GEMM and its epilogue (sdxl_fp8::gemm on kChar operands). It writes fp16: a
+    // graph of another dtype (q.work_dt) runs dense on the dequantised operands instead --
+    // on meta tensors too, so the plan declares what that path allocates.
     torch::Tensor int8_gemm_pre_(const QuantAct& q, const torch::Tensor& residual, bool geglu,
                                  at::Tensor* geglu_amax) {
+        if (geglu && !geglu_rows_interleaved_)
+            throw std::logic_error("fused GEGLU asked of a projection whose rows are not interleaved");
         const int64_t N = weight_fp8.size(0);
         auto sizes = q.sizes;
         sizes.back() = geglu ? N / 2 : N;
         const bool has_bias = bias.defined() && bias.numel() > 0;
+        if (q.work_dt != torch::kHalf) {
+            const auto x = (q.x_fp8.to(torch::kFloat32) * q.x_scale.reshape({-1, 1})).to(q.work_dt);
+            const auto b = has_bias ? bias.to(q.work_dt) : torch::Tensor{};
+            auto full = q.sizes;
+            full.back() = N;
+            auto ret = at::linear(x, int8_dense_weight(q.work_dt), b).reshape(full);
+            if (geglu) ret = geglu_of_interleaved_(ret);
+            return residual.defined() ? residual + ret : ret;
+        }
         auto out = at::empty({q.x_fp8.size(0), geglu ? N / 2 : N}, q.x_fp8.options().dtype(torch::kHalf));
+        // The residual as the kernel reads it: contiguous fp16 and 16-byte aligned, staged
+        // into a fresh tensor when it is not (the metadata replay declares that copy always:
+        // the plan covers either).
+        torch::Tensor r;
+        if (residual.defined() && !geglu) {
+            r = residual.reshape({-1, N});
+            if (r.is_meta() || r.scalar_type() != torch::kHalf || !r.is_contiguous() ||
+                reinterpret_cast<std::uintptr_t>(r.const_data_ptr()) % 16)
+                r = r.to(torch::kHalf).contiguous().clone();
+        }
         if (q.x_fp8.is_meta()) {
             if (geglu && geglu_amax) *geglu_amax = at::empty({1}, q.x_fp8.options().dtype(torch::kFloat));
             return out.reshape(sizes);
@@ -717,18 +779,17 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         const auto epilogue = geglu ? sdxl_fp8::Epilogue::Geglu
                             : residual.defined() ? sdxl_fp8::Epilogue::Residual : sdxl_fp8::Epilogue::Plain;
         const auto b = has_bias ? (bias.scalar_type() == torch::kHalf ? bias : bias.to(torch::kHalf)) : torch::Tensor{};
-        const auto r = residual.defined() ? residual.reshape({-1, N}) : torch::Tensor{};
-        if (sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, weight_scale, b, r, epilogue, out,
-                           geglu ? geglu_amax : nullptr))
-            return out.reshape(sizes);
-        const auto x = (q.x_fp8.to(torch::kFloat32) * q.x_scale.reshape({-1, 1})).to(torch::kHalf);
-        auto dense = at::linear(x, int8_dense_weight(torch::kHalf), has_bias ? b : torch::Tensor{});
-        auto full = q.sizes;
-        full.back() = N;
-        auto ret = dense.reshape(full);
-        if (geglu) ret = geglu_of_interleaved_(ret);
-        if (residual.defined()) ret = residual + ret;
-        return ret;
+        if (geglu && residual.defined())
+            throw std::logic_error("s8 linear: a GEGLU projection takes no residual");
+        // Every call an s8 layer makes is one the kernel takes: the selection admits only
+        // shapes within its limits (sdxl_linear_int8_selected), the quantisers write fresh
+        // aligned operands, the residual is staged above and an s8 layer exists only on a
+        // card with the 8-bit tensor cores (others expand it to dense at load).
+        if (!sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, weight_scale, b, r, epilogue, out,
+                            geglu ? geglu_amax : nullptr))
+            throw std::logic_error("s8 linear: the s8 GEMM refused a call (" + c10::str(q.x_fp8.sizes()) + " x " +
+                                   c10::str(weight_fp8.sizes()) + ")");
+        return out.reshape(sizes);
     }
 
     torch::Tensor fp8_gemm_pre_(const QuantAct& q, bool count, const torch::Tensor& residual = {},
@@ -736,7 +797,25 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // (An activation's format must be its layer's: s8 rows for an s8 weight, e4m3 for e4m3.)
         if ((q.x_fp8.scalar_type() == torch::kChar) != int8_)
             throw std::logic_error("quantised activation and linear weight formats differ (s8 vs e4m3)");
-        if (int8_) return int8_gemm_pre_(q, residual, geglu, geglu_amax);
+        if (int8_) {
+            auto ret = int8_gemm_pre_(q, residual, geglu, geglu_amax);
+            // The NaN birthplace trace below, for an s8 layer: its place in the order, its
+            // output (an s8 input holds no NaN), its scales and, gated, its output's |max|.
+            // (The e4m3 operand decode and the scalar-scale record do not apply.)
+            auto& tr = foxburrow::fp8::nan_trace();
+            if (!q.x_fp8.is_meta() && tr.armed.load(std::memory_order_relaxed)) {
+                const int idx = tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
+                tr.note_order(idx, static_cast<const void*>(this));
+                foxburrow::fp8::nan_flag_first(ret, idx, tr.first_bad_dev);
+                if (tr.scale_bad_dev.defined()) {
+                    foxburrow::fp8::count_nonfinite(q.x_scale, tr.scale_bad_dev, 0);
+                    foxburrow::fp8::count_nonfinite(weight_scale, tr.scale_bad_dev, 1);
+                }
+                if (tr.gemm_amax_dev.defined() && foxburrow::fp8::nan_trace_amax_on())
+                    foxburrow::fp8::amax_into(ret, tr.gemm_amax_dev, idx);
+            }
+            return ret;
+        }
         // CALIBRATION STILL HAS TO ADVANCE HERE.
         //
         // A layer reached through this entry point never runs quantize_act_, so it never
@@ -975,11 +1054,22 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // CrossAttentionImpl::forward for the caller that now hoists them.
     void quantize_act_(const torch::Tensor& x, at::Tensor& x_fp8, at::Tensor& x_scale) {
         if (int8_) {
-            // Per token, s8 (x is the [M, K] working copy; an s8 layer runs fp16).
-            auto q = foxburrow::fp8::quantize_rows_s8(x.scalar_type() == torch::kHalf ? x.contiguous()
-                                                                                    : x.to(torch::kHalf).contiguous());
-            x_fp8 = q.x_fp8;
-            x_scale = q.scale;
+            // Per token, s8 (x is the [M, K] working copy). The kernel reads fp16; another
+            // dtype takes the same rules in fp32 (its values may not fit fp16): the finite
+            // values' row |max| / 127, half to even, an Inf saturating and a NaN 0 alone.
+            if (x.scalar_type() == torch::kHalf) {
+                auto q = foxburrow::fp8::quantize_rows_s8(x.contiguous());
+                x_fp8 = q.x_fp8;
+                x_scale = q.scale;
+                return;
+            }
+            const auto f = x.to(torch::kFloat32);
+            auto top = at::where(f.isfinite(), f.abs(), at::zeros_like(f)).amax(1, true);
+            top = at::where(top.gt(0), top, at::ones_like(top));
+            const auto k127 = at::full_like(top, 127.0f);
+            const auto scaled = (f * (k127 / top)).clamp(-127, 127);
+            x_fp8 = at::where(scaled.isnan(), at::zeros_like(scaled), scaled).round().to(torch::kChar);
+            x_scale = (top / k127).reshape({-1});
             return;
         }
         if (fp8_dynamic_.load()) {

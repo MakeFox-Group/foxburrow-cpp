@@ -406,6 +406,8 @@ int main() {
     check_fill("fill: half, s8 linears + GEGLU", torch::kHalf, false, true, false, false, true);
     check_fill("fill: bf16, s8 linears", torch::kBFloat16, false, false, true, false, true);
     check_fill("fill: float, s8 linears", torch::kFloat, false, false, false, false, true);
+    // (s8 rows beside per-channel e4m3: the s8 layers hold no residual scale.)
+    check_fill("fill: half, s8 linears, per-channel", torch::kHalf, true, false, false, false, true);
     check_e4m3_bits();
     check_strided_refused();
     std::printf("%s\n", failures ? "FAILED" : "all identical");

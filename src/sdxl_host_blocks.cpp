@@ -4,6 +4,9 @@
 #include "foxburrow/module_load.hpp"
 #include "foxburrow/sdxl_components.hpp"
 
+#include <spdlog/spdlog.h>
+
+#include <mutex>
 #include <unordered_map>
 
 namespace foxburrow {
@@ -14,6 +17,15 @@ thread_local std::shared_ptr<HostBlockSource> current_source;
 std::shared_ptr<const HostBlockManifest> describe_sdxl_unet_host_blocks(
     const FileContentIdentity& source, c10::ScalarType dtype, const SdxlTuning& tuning) {
     source.require_current();
+    // A streamed block's linears keep e4m3 as storage only (the prefetcher widens them for
+    // at::linear) and its convolutions stay dense: the 8-bit compute paths do not apply.
+    if (tuning.linear_int8 || tuning.fp8_conv) {
+        static std::once_flag told;
+        std::call_once(told, [] {
+            spdlog::info("[sdxl] block-streamed UNets stream e4m3 weights as storage: [sdxl] linear_int8 and "
+                         "fp8_conv do not apply to them");
+        });
+    }
     auto header = SafetensorsFile::open_header_selected(source.path,
         {"model.diffusion_model."}, source.version);
     ShapeModuleConstructionScope construction;

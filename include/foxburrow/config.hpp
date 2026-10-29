@@ -713,8 +713,9 @@ struct SdxlConfig {
     bool fp8_conv_probe       = false;
     // linear_int8: the transformer linears whose inputs measured more accurate as s8 per
     // token than e4m3 per tensor (attn1 q/k/v and out, attn2 out, the GEGLU projection) run
-    // as s8 x s8 with exact s32 sums (SdxlTuning::linear_int8). Needs fp8 and
-    // fp8_kernels = handwritten; off by default.
+    // as s8 x s8, summed exactly in s32 then scaled in fp32 (SdxlTuning::linear_int8). Needs
+    // fp8 and fp8_kernels = handwritten; off by default. (Not for block-streamed UNets,
+    // whose e4m3 weights are storage only.)
     bool linear_int8          = false;
 };
 

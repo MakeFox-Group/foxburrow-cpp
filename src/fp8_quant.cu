@@ -516,10 +516,12 @@ __global__ void rows_s8_kernel(const __half* __restrict__ x, const __half* __res
         for (int i = 0; i < kLnMaxVec; ++i)
             if (lane + i * 32 < vecs)
 #pragma unroll
-                for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(v[i][e]));
+                for (int e = 0; e < 8; ++e)
+                    if (isfinite(v[i][e])) amax = fmaxf(amax, fabsf(v[i][e]));
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-        // (A zero row: scale 1; an Inf: its row saturates, as quantize_dynamic's clamp does.)
-        const float top = (isfinite(amax) && amax > 0.0f) ? amax : 1.0f;
+        // (The finite values' |max|: an Inf saturates to +-127 alone and a NaN writes 0, the
+        // rest of their row keeps its scale. A row with no finite non-zero value: scale 1.)
+        const float top = amax > 0.0f ? amax : 1.0f;
         const float inv = 127.0f / top;
         if (lane == 0) scale[row] = top / 127.0f;
         uint2* dst = reinterpret_cast<uint2*>(out + row * C);
@@ -546,6 +548,10 @@ DynQuant rows_s8(const at::Tensor& x, const at::Tensor* gamma, const at::Tensor*
             TORCH_CHECK(p->defined() && p->scalar_type() == at::kHalf && p->numel() == C && p->is_contiguous() &&
                             p->device() == x.device(),
                         "s8 LayerNorm rows: fp16 affine parameters of the row's width");
+    // (The LayerNorm form's metadata replay also declares the unfused path's fp16 output, as
+    // layer_norm_dynamic's does: the plan covers the step's peak either way.)
+    at::Tensor unfused;
+    if (gamma && x.is_meta()) unfused = at::empty({rows, C}, x.options());
     const auto out = at::empty({rows, C}, x.options().dtype(at::kChar));
     const auto scale = at::empty({rows}, x.options().dtype(at::kFloat));
     if (x.is_meta()) return {out, scale};

@@ -14,6 +14,7 @@
 #include "foxburrow/group_norm_nhwc.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/sdxl_fp8_gemm.hpp"
+#include "foxburrow/train_autograd.hpp"
 
 #include <torch/torch.h>
 
@@ -278,14 +279,19 @@ void check_rows_s8(const torch::Device& device, int64_t rows, int64_t c) {
     const auto half = torch::TensorOptions().dtype(torch::kHalf).device(device);
     auto x = (torch::randn({rows, c}, half.dtype(torch::kFloat)) * 2).to(half);
     x[3].zero_();   // a zero row: scale 1
+    // An Inf and a NaN: they alone saturate / write 0, their rows keep the finite values' scale.
+    x[5][7] = std::numeric_limits<float>::infinity();
+    x[6][2] = -std::numeric_limits<float>::infinity();
+    x[7][9] = std::numeric_limits<float>::quiet_NaN();
     const auto reference = [](const torch::Tensor& v) {
         // (Tensor / tensor: true divisions, as the kernel's -- ATen's scalar forms multiply
         // by a reciprocal, which differs in the last bit.)
         const auto f = v.to(torch::kFloat);
-        auto top = f.abs().amax(1, true);
-        top = torch::where(top.gt(0).logical_and(top.isfinite()), top, torch::ones_like(top));
+        auto top = torch::where(f.isfinite(), f.abs(), torch::zeros_like(f)).amax(1, true);
+        top = torch::where(top.gt(0), top, torch::ones_like(top));
         const auto k127 = torch::full_like(top, 127.0f);
-        const auto q = (f * (k127 / top)).clamp(-127, 127).round().to(torch::kChar);
+        const auto scaled = (f * (k127 / top)).clamp(-127, 127);
+        const auto q = torch::where(scaled.isnan(), torch::zeros_like(scaled), scaled).round().to(torch::kChar);
         return std::pair{q, (top / k127).reshape({-1})};
     };
     const auto got = foxburrow::fp8::quantize_rows_s8(x);
@@ -347,6 +353,59 @@ void check_s8_gemm(const torch::Device& device, int64_t m, int64_t n, int64_t k)
     }
 }
 
+// A linear promoted as s8 ([sdxl] linear_int8) through LinearImpl, against fp32 of the same
+// s8 operands: forward; forward_fused with a residual 2 bytes off alignment (staged for the
+// kernel); a bf16 call (dense, bf16 out); and a training step's output and d/dx.
+void check_s8_linear(const torch::Device& device, int64_t m, int64_t n, int64_t k) {
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat).device(device);
+    foxburrow::nn::Linear lin(k, n, true);
+    const auto wf = torch::randn({n, k}, f32) * 0.02;
+    const auto w_scale = (wf.abs().amax(1) / 127).contiguous();
+    const auto wq = (wf / w_scale.unsqueeze(1)).round().clamp(-127, 127).to(torch::kChar).contiguous();
+    const auto bias = (torch::randn({n}, f32) * 0.1).to(torch::kHalf);
+    lin->prepare_int8_shell();
+    lin->weight_fp8.set_data(wq);
+    lin->weight_scale.set_data(w_scale);
+    lin->bias.set_data(bias);
+    const auto x = (torch::randn({m, k}, f32) * 3).to(torch::kHalf);
+    const auto w_dense = wq.to(torch::kFloat) * w_scale.unsqueeze(1);
+    const auto q = foxburrow::fp8::quantize_rows_s8(x);
+    const auto product = at::matmul(q.x_fp8.to(torch::kFloat) * q.scale.unsqueeze(1), w_dense.t()) + bias.to(torch::kFloat);
+    const float peak = product.abs().max().item<float>();
+    const auto within = [&](const torch::Tensor& got, const torch::Tensor& ref, float tolerance) {
+        return got.defined() && got.sizes() == ref.sizes() &&
+               (got.to(torch::kFloat) - ref).abs().max().item<float>() <= tolerance * peak;
+    };
+    const bool plain = within(lin->forward(x), product, 2e-3f);
+    // (A residual whose data starts 2 bytes into its storage: not 16-byte aligned.)
+    const auto backing = torch::randn({m * n + 8}, f32).to(torch::kHalf);
+    const auto skip = backing.narrow(0, 1, m * n).view({m, n});
+    const bool staged = within(lin->forward_fused(x, skip, false),
+                               product.to(torch::kHalf).to(torch::kFloat) + skip.to(torch::kFloat), 2e-3f);
+    const auto bf16_out = lin->forward(x.to(torch::kBFloat16));
+    const bool bf16 = bf16_out.scalar_type() == torch::kBFloat16 && within(bf16_out, product, 2e-2f);
+    bool trained = false;
+    {
+        foxburrow::train::StageThreadAutograd step;
+        torch::AutoGradMode grad(true);
+        const auto xt = x.clone().requires_grad_(true);
+        const auto y = lin->forward(xt);
+        const auto upstream = torch::randn({m, n}, f32).to(torch::kHalf);
+        y.backward(upstream);
+        const auto dx = at::matmul(upstream.to(torch::kFloat), w_dense);
+        const float dx_peak = dx.abs().max().item<float>();
+        trained = within(y.detach(), product, 2e-3f) && xt.grad().defined() &&
+                  (xt.grad().to(torch::kFloat) - dx).abs().max().item<float>() <= 2e-3f * dx_peak;
+    }
+    const bool ok = plain && staged && bf16 && trained;
+    char name[96];
+    std::snprintf(name, sizeof name, "s8 linear %ldx%ldx%ld", static_cast<long>(m), static_cast<long>(n),
+                  static_cast<long>(k));
+    std::printf("%-40s %s  forward %s, unaligned residual %s, bf16 %s, training %s\n", name, ok ? "ok  " : "FAIL",
+                plain ? "ok" : "BAD", staged ? "ok" : "BAD", bf16 ? "ok" : "BAD", trained ? "ok" : "BAD");
+    if (!ok) ++failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -400,6 +459,8 @@ int main(int argc, char** argv) {
     check_s8_gemm(device, 8192, 1280, 1280);
     check_s8_gemm(device, 4095, 5120, 640);      // partial M tile
     check_s8_gemm(device, 77, 2560, 1280);
+    check_s8_linear(device, 4096, 1280, 1280);
+    check_s8_linear(device, 77, 640, 640);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

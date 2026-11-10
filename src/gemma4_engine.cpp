@@ -118,6 +118,7 @@ struct Engine::Sequence {
     std::size_t thought_from = 0;       // the thought's first token in `tokens`
     bool close_thought = false;         // the next token is the channel's end (fill_mask)
     bool end_answer = false;            // the answer repeats itself: it ends where its turn may end (fill_mask)
+    bool called = false;                // a tool call of the answer is complete (<tool_call|> drawn)
     std::size_t answer_from = 0;        // the answer's first token in `tokens` (past the prompt, or the thought)
     std::string cut;                    // what the engine cut short (GenerationEvent::cut)
 
@@ -221,8 +222,26 @@ bool ends_sentence(const std::string& before, const std::string& text) {
     if (text.find('\n') != std::string::npos) return true;
     const std::string tail = before + text;
     std::size_t i = tail.size();
-    while (i > 0 && std::string_view(" \"')]*_`").find(tail[i - 1]) != std::string_view::npos) --i;
+    // (closers after it: ASCII ones, and the UTF-8 closing quotes ” ’ »)
+    for (bool trimmed = true; trimmed && i > 0;) {
+        trimmed = false;
+        if (std::string_view(" \"')]*_`").find(tail[i - 1]) != std::string_view::npos) {
+            --i;
+            trimmed = true;
+            continue;
+        }
+        for (const std::string_view closer : {"\xE2\x80\x9D", "\xE2\x80\x99", "\xC2\xBB"}) {
+            if (i >= closer.size() && std::string_view(tail).substr(i - closer.size(), closer.size()) == closer) {
+                i -= closer.size();
+                trimmed = true;
+                break;
+            }
+        }
+    }
     if (i == 0) return false;
+    // (the CJK full stop, exclamation and question marks)
+    for (const std::string_view end : {"\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F"})
+        if (i >= end.size() && std::string_view(tail).substr(i - end.size(), end.size()) == end) return true;
     const char c = tail[i - 1];
     if (c == '!' || c == '?') return true;
     if (c != '.') return false;
@@ -1494,7 +1513,8 @@ std::chrono::steady_clock::time_point Engine::finish_sample(Launched& step, cons
         if (rows > 1) {
             kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
             drafted_.fetch_add(rows - 1, std::memory_order_relaxed);
-            kept_.fetch_add(static_cast<std::uint64_t>(kept), std::memory_order_relaxed);
+            // (a cut row was right: kept in the count, though dropped for the mask)
+            kept_.fetch_add(static_cast<std::uint64_t>(kept + (cut ? 1 : 0)), std::memory_order_relaxed);
             if (!cut) {
                 // (nothing kept: no draft for a while, the longer the more fail)
                 s.draft_penalty = kept > 0 ? 0 : std::min(kSpeculateBackoff, std::max(1, 2 * s.draft_penalty));
@@ -2168,16 +2188,17 @@ void Engine::fill_mask(Sequence& s) {
     // An answer repeating itself ends now where the grammar would let its turn
     // end (its free text, before or between tool calls), never inside a call
     // or a JSON value: the grammar's own mask then, until it may (a value
-    // looping inside runs on to max_tokens). After calls the end is
-    // <|tool_response> where the grammar allows it, so the calls made are run
-    // ("tool_calls"), not dropped as a "stop".
+    // looping inside runs on to max_tokens). Once a call is complete the end
+    // is <|tool_response> where the grammar allows it, the turn's native end
+    // after calls (llm_http reports "tool_calls" from the calls parsed either
+    // way); <turn|> otherwise.
     if (s.end_answer && !s.in_thought && s.grammar == Sequence::Grammar::On) {
         const auto allows = [&](std::int32_t t) {
             return !s.masked || (static_cast<std::uint32_t>(s.mask[static_cast<std::size_t>(t / 32)]) & (1u << (t % 32))) != 0;
         };
-        const bool calls = s.masked && allows(kToolResponse);
-        if (calls || allows(kTurnEnd)) {
-            const auto end = calls ? kToolResponse : kTurnEnd;
+        const bool after_calls = s.called && s.masked && allows(kToolResponse);
+        if (after_calls || allows(kTurnEnd)) {
+            const auto end = after_calls ? kToolResponse : kTurnEnd;
             s.mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
             s.mask[static_cast<std::size_t>(end / 32)] = static_cast<std::int32_t>(1u << (end % 32));
             s.masked = true;
@@ -2506,6 +2527,8 @@ bool Engine::emit(const Pending& row) {
         s.answer_from = s.tokens.size() + 1;
     } else if (s.in_thought) {
         ++s.thought_tokens;
+    } else if (token == kToolCallEnd) {
+        s.called = true;
     }
 
     switch (s.grammar) {

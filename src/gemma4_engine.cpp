@@ -15,6 +15,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -116,6 +117,7 @@ struct Engine::Sequence {
     std::int64_t thought_tokens = 0;    // tokens of the thought so far (sampling.thinking_budget)
     std::size_t thought_from = 0;       // the thought's first token in `tokens`
     bool close_thought = false;         // the next token is the channel's end (fill_mask)
+    bool end_answer = false;            // the answer repeats itself: it ends where its turn may end (fill_mask)
     std::size_t answer_from = 0;        // the answer's first token in `tokens` (past the prompt, or the thought)
     std::string cut;                    // what the engine cut short (GenerationEvent::cut)
 
@@ -181,18 +183,21 @@ constexpr std::int64_t kMaxForced = 8;
 constexpr std::int64_t kThoughtGrace = 256;
 
 // A reply repeating itself: its last tokens a run of one span of 1 to
-// kLoopMaxPeriod tokens, over at least kLoopMinSpan tokens and four repeats
-// ("¡¡¡¡...", "pink lips, pink lips, ..."). Measured on prod 10-29..11-10:
-// 13% of local replies thought until max_tokens, some of them so.
+// kLoopMaxPeriod tokens, over at least kLoopThoughtSpan tokens (a thought) or
+// kLoopAnswerSpan (an answer: longer, so a shouted "AAAA..." or an emoji row
+// is left alone) and four repeats ("¡¡¡¡...", "pink lips, pink lips, ...").
+// Measured on prod 10-29..11-10: 13% of local replies thought until
+// max_tokens, some of them so.
 constexpr std::size_t kLoopMaxPeriod = 128;
-constexpr std::size_t kLoopMinSpan = 64;
+constexpr std::size_t kLoopThoughtSpan = 64;
+constexpr std::size_t kLoopAnswerSpan = 128;
 
-// Whether tokens[from..] end in such a run.
-bool repeating(const std::vector<std::int32_t>& tokens, std::size_t from) {
+// Whether tokens[from..] end in such a run, over at least `min_span` tokens.
+bool repeating(const std::vector<std::int32_t>& tokens, std::size_t from, std::size_t min_span) {
     const std::size_t n = tokens.size() > from ? tokens.size() - from : 0;
     const std::size_t end = tokens.size();
     for (std::size_t p = 1; p <= kLoopMaxPeriod; ++p) {
-        const std::size_t span = std::max(kLoopMinSpan, 4 * p);
+        const std::size_t span = std::max(min_span, 4 * p);
         if (span > n) break;
         bool periodic = true;
         for (std::size_t i = end - span + p; i < end; ++i) {
@@ -206,13 +211,31 @@ bool repeating(const std::vector<std::int32_t>& tokens, std::size_t from) {
     return false;
 }
 
-// Whether a token's text ends a sentence: a line break, or . ! ? (closing
-// quotes, brackets, asterisks and spaces after it allowed).
-bool ends_sentence(const std::string& text) {
+// Whether the token whose text is `text` (after `before`, the one before it)
+// ends a sentence: a line break in it, or . ! ? (closing quotes, brackets,
+// asterisks and spaces after it allowed). A full stop after a digit ("1.",
+// "3.5"), after a lone letter ("e.g.", "U.S.") or after a common abbreviation
+// does not.
+bool ends_sentence(const std::string& before, const std::string& text) {
     if (text.find('\n') != std::string::npos) return true;
-    std::size_t i = text.size();
-    while (i > 0 && std::string_view(" \"')]*_`").find(text[i - 1]) != std::string_view::npos) --i;
-    return i > 0 && (text[i - 1] == '.' || text[i - 1] == '!' || text[i - 1] == '?');
+    const std::string tail = before + text;
+    std::size_t i = tail.size();
+    while (i > 0 && std::string_view(" \"')]*_`").find(tail[i - 1]) != std::string_view::npos) --i;
+    if (i == 0) return false;
+    const char c = tail[i - 1];
+    if (c == '!' || c == '?') return true;
+    if (c != '.') return false;
+    // The word before the full stop.
+    std::size_t w = i - 1;
+    while (w > 0 && std::isalnum(static_cast<unsigned char>(tail[w - 1]))) --w;
+    const std::string word = tail.substr(w, i - 1 - w);
+    if (word.empty()) return true;   // ("..." or ". .": nothing before it to misread)
+    if (std::isdigit(static_cast<unsigned char>(word.back())) || word.size() == 1) return false;
+    std::string lower;
+    for (const char ch : word) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (const std::string_view abbreviation : {"etc", "vs", "mr", "mrs", "ms", "dr", "st", "approx", "eg", "ie"})
+        if (lower == abbreviation) return false;
+    return true;
 }
 constexpr std::size_t kSpeculateBatch = 8;
 constexpr int kSpeculateBackoff = 64;
@@ -1258,9 +1281,10 @@ bool Engine::in_inflight(const Sequence* s) const {
 
 bool Engine::may_draft(const Sequence& s, std::size_t decoding) const {
     const auto& p = s.sampling;
-    // (not while a thought is to close: its next token is masked, fill_mask)
+    // (not while a thought is to close or an answer to end: its next token is
+    // masked, fill_mask)
     return config_.speculate && decoding <= kSpeculateBatch && s.grammar == Sequence::Grammar::Off
-        && !s.close_thought && (p.temperature <= 0.0 || p.top_k > 0)
+        && !s.close_thought && !s.end_answer && (p.temperature <= 0.0 || p.top_k > 0)
         && static_cast<std::int64_t>(s.tokens.size()) == s.computed + 1;
 }
 
@@ -1297,7 +1321,12 @@ bool Engine::chainable(const Launched& step) const {
         const auto& s = *part.s;
         const auto end = static_cast<std::int64_t>(s.tokens.size());
         if (part.sampled != 1 || part.to - part.from != 1 || s.ended || s.stream->cancelled()
-            || s.grammar != Sequence::Grammar::Off || s.close_thought
+            || s.grammar != Sequence::Grammar::Off || s.close_thought || s.end_answer
+            // (a chained step is drawn before this step's token is judged:
+            // none once the thought's budget may be spent by it, so the close
+            // at a sentence end is masked in time; a repeat found by it is one
+            // token late, harmless)
+            || (s.in_thought && s.sampling.thinking_budget >= 0 && s.thought_tokens + 2 >= s.sampling.thinking_budget)
             || s.generated + 2 > s.sampling.max_tokens || end + 1 > config_.context)
             return false;
         if (!may_draft(s, n) || s.draft_skip > 0) continue;
@@ -1442,7 +1471,9 @@ std::chrono::steady_clock::time_point Engine::finish_sample(Launched& step, cons
         bool done = false;
         for (std::size_t j = 0; j < rows; ++j) {
             done = emit(pending[at + j]);
-            if (done || j + 1 == rows || s.tokens.back() != s.draft[j]) break;
+            // (a thought to close or an answer to end: the rows past this one
+            // were drawn without that mask, fill_mask's, and are dropped)
+            if (done || j + 1 == rows || s.tokens.back() != s.draft[j] || s.close_thought || s.end_answer) break;
             ++kept;
             ++s.computed;
         }
@@ -2088,7 +2119,17 @@ void Engine::fill_mask(Sequence& s) {
         s.masked = true;
         return;
     }
-    if (s.grammar == Sequence::Grammar::Off) return;
+    // An answer repeating itself (emit()): its turn's end, where nothing
+    // constrains it.
+    const auto turn_end_only = [&] {
+        s.mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
+        s.mask[static_cast<std::size_t>(kTurnEnd / 32)] = static_cast<std::int32_t>(1u << (kTurnEnd % 32));
+        s.masked = true;
+    };
+    if (s.grammar == Sequence::Grammar::Off) {
+        if (s.end_answer && !s.in_thought) turn_end_only();
+        return;
+    }
     if (s.grammar == Sequence::Grammar::Thinking) {
         // Inside the thought channel anything goes except ending the turn:
         // the constrained answer must still come after it.
@@ -2109,6 +2150,12 @@ void Engine::fill_mask(Sequence& s) {
     // The answer may instead begin with the thought channel.
     if (s.masked && s.grammar == Sequence::Grammar::MayThink)
         s.mask[kChannel / 32] = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.mask[kChannel / 32]) | (1u << (kChannel % 32)));
+    // An answer repeating itself ends now where the grammar would let its turn
+    // end (its free text, before or between tool calls), never inside a call:
+    // the grammar's own mask then, until it may.
+    if (s.end_answer && !s.in_thought && s.grammar == Sequence::Grammar::On
+        && (!s.masked || (static_cast<std::uint32_t>(s.mask[kTurnEnd / 32]) & (1u << (kTurnEnd % 32))) != 0))
+        turn_end_only();
 }
 
 // Every sampled row of the step drawn together: one argmax over the greedy
@@ -2459,17 +2506,27 @@ bool Engine::emit(const Pending& row) {
 
     // A thought that has spent its budget closes at its next sentence end (or
     // kThoughtGrace past it); one repeating itself closes at once: the next
-    // token is the channel's end (fill_mask), and the answer follows.
+    // token is the channel's end (fill_mask), and the answer follows. An
+    // answer repeating itself ends at its next token where its turn may end
+    // (fill_mask: never inside a tool call, which would not parse). The run
+    // found has gone out already, streamed: it is not taken back.
     if (s.in_thought && token != kChannel && !s.close_thought) {
         const auto budget = p.thinking_budget;
-        if (repeating(s.tokens, s.thought_from)) {
+        if (repeating(s.tokens, s.thought_from, kLoopThoughtSpan)) {
             s.close_thought = true;
             s.cut += fmt::format("{}thought closed after {} tokens: it repeated itself", s.cut.empty() ? "" : "; ", s.thought_tokens);
         } else if (budget >= 0 && s.thought_tokens >= budget
-                   && (ends_sentence(tok_.piece_text(token)) || s.thought_tokens >= budget + kThoughtGrace)) {
+                   && (ends_sentence(s.tokens.size() >= 2 ? tok_.piece_text(s.tokens[s.tokens.size() - 2]) : std::string(),
+                                     tok_.piece_text(token))
+                       || s.thought_tokens >= budget + kThoughtGrace)) {
             s.close_thought = true;
             s.cut += fmt::format("{}thought closed at its budget ({} tokens)", s.cut.empty() ? "" : "; ", s.thought_tokens);
         }
+    } else if (!s.in_thought && token != kChannelEnd && !s.end_answer
+               && repeating(s.tokens, std::max<std::size_t>(s.answer_from, static_cast<std::size_t>(s.prompt_len)), kLoopAnswerSpan)) {
+        s.end_answer = true;
+        s.cut += fmt::format("{}answer repeating itself after {} tokens: ended where its turn may end",
+                             s.cut.empty() ? "" : "; ", s.generated);
     }
     GenerationEvent delta;
     delta.prompt_tokens = s.prompt_len;
@@ -2517,13 +2574,6 @@ bool Engine::emit(const Pending& row) {
         }
     }
     if (s.generated >= p.max_tokens) return finish("length");
-    // A free-text answer repeating itself ends there (a grammar's answer, a
-    // tool call's, is left whole: cut, it would not parse).
-    if (!s.in_thought && s.grammar == Sequence::Grammar::Off
-        && repeating(s.tokens, std::max<std::size_t>(s.answer_from, static_cast<std::size_t>(s.prompt_len)))) {
-        s.cut += fmt::format("{}answer stopped after {} tokens: it repeated itself", s.cut.empty() ? "" : "; ", s.generated);
-        return finish("stop");
-    }
     delta.text = std::move(s.held);
     s.held.clear();
     s.stream->push(std::move(delta));

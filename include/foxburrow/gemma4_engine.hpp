@@ -88,6 +88,10 @@ struct GenerationEvent {
     // sampled so far (a stop token included). A reply the API layer ends at
     // a stop string reports the Delta's.
     std::int64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
+    // Finished: what the engine itself cut short, for the log ("" when nothing):
+    // a thought closed at its budget or for repeating itself, an answer
+    // stopped for repeating itself.
+    std::string cut;
 };
 
 // The consumer's end of one request.

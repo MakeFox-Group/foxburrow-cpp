@@ -114,6 +114,10 @@ struct Engine::Sequence {
     std::string grammar_error;          // the grammar failed: the request fails
     bool in_thought = false;            // inside <|channel> ... <channel|>
     std::int64_t thought_tokens = 0;    // tokens of the thought so far (sampling.thinking_budget)
+    std::size_t thought_from = 0;       // the thought's first token in `tokens`
+    bool close_thought = false;         // the next token is the channel's end (fill_mask)
+    std::size_t answer_from = 0;        // the answer's first token in `tokens` (past the prompt, or the thought)
+    std::string cut;                    // what the engine cut short (GenerationEvent::cut)
 
     // Speculation (§5.7): this step's draft (read after its next token, not
     // in `tokens` until a draw agrees), and how many decode steps it drafts
@@ -170,6 +174,46 @@ constexpr std::int64_t kMinMatch = 3, kMaxMatch = 16, kMaxDraft = 8;
 // Jump-forward (§5.6): the most forced tokens taken after one sampled (the
 // rest are forced again after these: a decode step stays within a graph).
 constexpr std::int64_t kMaxForced = 8;
+
+// A spent thinking budget closes the thought at its next sentence end, or this
+// many tokens past the budget (never mid-word: the 10-29 cut closed thoughts
+// mid-sentence, and the answers went astray).
+constexpr std::int64_t kThoughtGrace = 256;
+
+// A reply repeating itself: its last tokens a run of one span of 1 to
+// kLoopMaxPeriod tokens, over at least kLoopMinSpan tokens and four repeats
+// ("¡¡¡¡...", "pink lips, pink lips, ..."). Measured on prod 10-29..11-10:
+// 13% of local replies thought until max_tokens, some of them so.
+constexpr std::size_t kLoopMaxPeriod = 128;
+constexpr std::size_t kLoopMinSpan = 64;
+
+// Whether tokens[from..] end in such a run.
+bool repeating(const std::vector<std::int32_t>& tokens, std::size_t from) {
+    const std::size_t n = tokens.size() > from ? tokens.size() - from : 0;
+    const std::size_t end = tokens.size();
+    for (std::size_t p = 1; p <= kLoopMaxPeriod; ++p) {
+        const std::size_t span = std::max(kLoopMinSpan, 4 * p);
+        if (span > n) break;
+        bool periodic = true;
+        for (std::size_t i = end - span + p; i < end; ++i) {
+            if (tokens[i] != tokens[i - p]) {
+                periodic = false;
+                break;
+            }
+        }
+        if (periodic) return true;
+    }
+    return false;
+}
+
+// Whether a token's text ends a sentence: a line break, or . ! ? (closing
+// quotes, brackets, asterisks and spaces after it allowed).
+bool ends_sentence(const std::string& text) {
+    if (text.find('\n') != std::string::npos) return true;
+    std::size_t i = text.size();
+    while (i > 0 && std::string_view(" \"')]*_`").find(text[i - 1]) != std::string_view::npos) --i;
+    return i > 0 && (text[i - 1] == '.' || text[i - 1] == '!' || text[i - 1] == '?');
+}
 constexpr std::size_t kSpeculateBatch = 8;
 constexpr int kSpeculateBackoff = 64;
 static_assert(std::size(kGraphBuckets) <= 8, "Engine::plain_ms_ holds a time a bucket");
@@ -1214,8 +1258,9 @@ bool Engine::in_inflight(const Sequence* s) const {
 
 bool Engine::may_draft(const Sequence& s, std::size_t decoding) const {
     const auto& p = s.sampling;
+    // (not while a thought is to close: its next token is masked, fill_mask)
     return config_.speculate && decoding <= kSpeculateBatch && s.grammar == Sequence::Grammar::Off
-        && p.thinking_budget < 0 && (p.temperature <= 0.0 || p.top_k > 0)
+        && !s.close_thought && (p.temperature <= 0.0 || p.top_k > 0)
         && static_cast<std::int64_t>(s.tokens.size()) == s.computed + 1;
 }
 
@@ -1231,7 +1276,7 @@ std::size_t Engine::draft_pays(const Sequence& s, std::size_t proposed, double t
 }
 
 // The same replies, each simply going on: one row a reply, no grammar (its
-// mask needs the token just drawn) nor thinking budget, no draft wanted (a
+// mask needs the token just drawn) nor a thought to close, no draft wanted (a
 // chained step cannot draft: the reply's last token is on the card; judged
 // by the tokens known now, the one before it), not at its last token nor
 // the context's end; every reply ready to decode among them (one that
@@ -1252,7 +1297,7 @@ bool Engine::chainable(const Launched& step) const {
         const auto& s = *part.s;
         const auto end = static_cast<std::int64_t>(s.tokens.size());
         if (part.sampled != 1 || part.to - part.from != 1 || s.ended || s.stream->cancelled()
-            || s.grammar != Sequence::Grammar::Off || s.sampling.thinking_budget >= 0
+            || s.grammar != Sequence::Grammar::Off || s.close_thought
             || s.generated + 2 > s.sampling.max_tokens || end + 1 > config_.context)
             return false;
         if (!may_draft(s, n) || s.draft_skip > 0) continue;
@@ -2035,8 +2080,9 @@ std::vector<std::int32_t> Engine::forced_after(Sequence& s, std::int32_t token, 
 
 void Engine::fill_mask(Sequence& s) {
     s.masked = false;
-    // A spent thinking budget: the only next token is the channel's end.
-    if (s.in_thought && s.sampling.thinking_budget >= 0 && s.thought_tokens >= s.sampling.thinking_budget) {
+    // A thought to close (its budget spent at a sentence end, or repeating
+    // itself, emit()): the only next token is the channel's end.
+    if (s.in_thought && s.close_thought) {
         s.mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
         s.mask[static_cast<std::size_t>(kChannelEnd / 32)] = static_cast<std::int32_t>(1u << (kChannelEnd % 32));
         s.masked = true;
@@ -2378,8 +2424,12 @@ bool Engine::emit(const Pending& row) {
     if (token == kChannel) {
         s.in_thought = true;
         s.thought_tokens = 0;
+        s.thought_from = s.tokens.size() + 1;
+        s.close_thought = false;
     } else if (token == kChannelEnd) {
         s.in_thought = false;
+        s.close_thought = false;
+        s.answer_from = s.tokens.size() + 1;
     } else if (s.in_thought) {
         ++s.thought_tokens;
     }
@@ -2406,6 +2456,21 @@ bool Engine::emit(const Pending& row) {
 
     s.tokens.push_back(token);
     ++s.generated;
+
+    // A thought that has spent its budget closes at its next sentence end (or
+    // kThoughtGrace past it); one repeating itself closes at once: the next
+    // token is the channel's end (fill_mask), and the answer follows.
+    if (s.in_thought && token != kChannel && !s.close_thought) {
+        const auto budget = p.thinking_budget;
+        if (repeating(s.tokens, s.thought_from)) {
+            s.close_thought = true;
+            s.cut += fmt::format("{}thought closed after {} tokens: it repeated itself", s.cut.empty() ? "" : "; ", s.thought_tokens);
+        } else if (budget >= 0 && s.thought_tokens >= budget
+                   && (ends_sentence(tok_.piece_text(token)) || s.thought_tokens >= budget + kThoughtGrace)) {
+            s.close_thought = true;
+            s.cut += fmt::format("{}thought closed at its budget ({} tokens)", s.cut.empty() ? "" : "; ", s.thought_tokens);
+        }
+    }
     GenerationEvent delta;
     delta.prompt_tokens = s.prompt_len;
     delta.cached_tokens = s.cached;
@@ -2425,6 +2490,7 @@ bool Engine::emit(const Pending& row) {
         done.prompt_tokens = s.prompt_len;
         done.cached_tokens = s.cached;
         done.completion_tokens = s.generated;
+        done.cut = s.cut;
         s.stream->push(std::move(done));
         return true;
     };
@@ -2451,6 +2517,13 @@ bool Engine::emit(const Pending& row) {
         }
     }
     if (s.generated >= p.max_tokens) return finish("length");
+    // A free-text answer repeating itself ends there (a grammar's answer, a
+    // tool call's, is left whole: cut, it would not parse).
+    if (!s.in_thought && s.grammar == Sequence::Grammar::Off
+        && repeating(s.tokens, std::max<std::size_t>(s.answer_from, static_cast<std::size_t>(s.prompt_len)))) {
+        s.cut += fmt::format("{}answer stopped after {} tokens: it repeated itself", s.cut.empty() ? "" : "; ", s.generated);
+        return finish("stop");
+    }
     delta.text = std::move(s.held);
     s.held.clear();
     s.stream->push(std::move(delta));

@@ -1144,6 +1144,8 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         if (!calls.empty()) finish = "tool_calls";
         else if (finish == "tool_calls") finish = "stop";
         const auto usage = usage_json(*event, reasoning_tokens);
+        // (what the engine cut short: a thought at its budget, a reply repeating itself)
+        if (!event->cut.empty()) spdlog::warn("llm[{}] {}", id, event->cut);
         if (sse) {
             // (logged once the last writes went out, or as the client leaving)
             if (!chunk(Json::object(), finish, nullptr)) return left();

@@ -211,11 +211,12 @@ bool repeating(const std::vector<std::int32_t>& tokens, std::size_t from, std::s
     return false;
 }
 
-// Whether the token whose text is `text` (after `before`, the one before it)
-// ends a sentence: a line break in it, or . ! ? (closing quotes, brackets,
-// asterisks and spaces after it allowed). A full stop after a digit ("1.",
-// "3.5"), after a lone letter ("e.g.", "U.S.") or after a common abbreviation
-// does not.
+// Whether the token whose text is `text` (after `before`, the tokens just
+// before it) ends a sentence: a line break in it, or . ! ? (closing quotes,
+// brackets, asterisks and spaces after it allowed). A full stop after a short
+// number ("1.", "3.5": a list's or a decimal's; a number of three digits or
+// more, "in 2026.", ends), after a lone letter ("e.g.", "U.S.", but "I." ends)
+// or after a common abbreviation does not.
 bool ends_sentence(const std::string& before, const std::string& text) {
     if (text.find('\n') != std::string::npos) return true;
     const std::string tail = before + text;
@@ -225,12 +226,19 @@ bool ends_sentence(const std::string& before, const std::string& text) {
     const char c = tail[i - 1];
     if (c == '!' || c == '?') return true;
     if (c != '.') return false;
-    // The word before the full stop.
+    // The word before the full stop (bytes of a UTF-8 letter count as letters).
+    const auto in_word = [](char ch) {
+        const auto u = static_cast<unsigned char>(ch);
+        return u >= 0x80 || std::isalnum(u) != 0;
+    };
     std::size_t w = i - 1;
-    while (w > 0 && std::isalnum(static_cast<unsigned char>(tail[w - 1]))) --w;
+    while (w > 0 && in_word(tail[w - 1])) --w;
     const std::string word = tail.substr(w, i - 1 - w);
     if (word.empty()) return true;   // ("..." or ". .": nothing before it to misread)
-    if (std::isdigit(static_cast<unsigned char>(word.back())) || word.size() == 1) return false;
+    if (std::all_of(word.begin(), word.end(), [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; }))
+        return word.size() >= 3;
+    if (std::isdigit(static_cast<unsigned char>(word.back()))) return false;
+    if (word.size() == 1) return word == "I";
     std::string lower;
     for (const char ch : word) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     for (const std::string_view abbreviation : {"etc", "vs", "mr", "mrs", "ms", "dr", "st", "approx", "eg", "ie"})
@@ -1468,12 +1476,17 @@ std::chrono::steady_clock::time_point Engine::finish_sample(Launched& step, cons
         // logits, its generator's next uniform.
         const auto rows = static_cast<std::size_t>(p.sampled);
         std::int64_t kept = 0;
-        bool done = false;
+        bool done = false, cut = false;
         for (std::size_t j = 0; j < rows; ++j) {
             done = emit(pending[at + j]);
+            if (done || j + 1 == rows || s.tokens.back() != s.draft[j]) break;
             // (a thought to close or an answer to end: the rows past this one
-            // were drawn without that mask, fill_mask's, and are dropped)
-            if (done || j + 1 == rows || s.tokens.back() != s.draft[j] || s.close_thought || s.end_answer) break;
+            // were drawn without that mask, fill_mask's, and are dropped; the
+            // draft was right, so it is not judged)
+            if (s.close_thought || s.end_answer) {
+                cut = true;
+                break;
+            }
             ++kept;
             ++s.computed;
         }
@@ -1482,13 +1495,15 @@ std::chrono::steady_clock::time_point Engine::finish_sample(Launched& step, cons
             kv_.commit(s.slot, std::span<const std::int32_t>(s.tokens).first(static_cast<std::size_t>(s.computed)));
             drafted_.fetch_add(rows - 1, std::memory_order_relaxed);
             kept_.fetch_add(static_cast<std::uint64_t>(kept), std::memory_order_relaxed);
-            // (nothing kept: no draft for a while, the longer the more fail)
-            s.draft_penalty = kept > 0 ? 0 : std::min(kSpeculateBackoff, std::max(1, 2 * s.draft_penalty));
-            s.draft_skip = s.draft_penalty;
-            // (a token past the first disagreement was never judged: the
-            // rate counts the kept and the one that was not)
-            const auto judged = std::min<std::int64_t>(kept + 1, static_cast<std::int64_t>(rows) - 1);
-            s.draft_rate = 0.7 * s.draft_rate + 0.3 * static_cast<double>(kept) / static_cast<double>(judged);
+            if (!cut) {
+                // (nothing kept: no draft for a while, the longer the more fail)
+                s.draft_penalty = kept > 0 ? 0 : std::min(kSpeculateBackoff, std::max(1, 2 * s.draft_penalty));
+                s.draft_skip = s.draft_penalty;
+                // (a token past the first disagreement was never judged: the
+                // rate counts the kept and the one that was not)
+                const auto judged = std::min<std::int64_t>(kept + 1, static_cast<std::int64_t>(rows) - 1);
+                s.draft_rate = 0.7 * s.draft_rate + 0.3 * static_cast<double>(kept) / static_cast<double>(judged);
+            }
         }
         s.draft.clear();
         if (done) finished.push_back(&s);
@@ -2151,11 +2166,23 @@ void Engine::fill_mask(Sequence& s) {
     if (s.masked && s.grammar == Sequence::Grammar::MayThink)
         s.mask[kChannel / 32] = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.mask[kChannel / 32]) | (1u << (kChannel % 32)));
     // An answer repeating itself ends now where the grammar would let its turn
-    // end (its free text, before or between tool calls), never inside a call:
-    // the grammar's own mask then, until it may.
-    if (s.end_answer && !s.in_thought && s.grammar == Sequence::Grammar::On
-        && (!s.masked || (static_cast<std::uint32_t>(s.mask[kTurnEnd / 32]) & (1u << (kTurnEnd % 32))) != 0))
-        turn_end_only();
+    // end (its free text, before or between tool calls), never inside a call
+    // or a JSON value: the grammar's own mask then, until it may (a value
+    // looping inside runs on to max_tokens). After calls the end is
+    // <|tool_response> where the grammar allows it, so the calls made are run
+    // ("tool_calls"), not dropped as a "stop".
+    if (s.end_answer && !s.in_thought && s.grammar == Sequence::Grammar::On) {
+        const auto allows = [&](std::int32_t t) {
+            return !s.masked || (static_cast<std::uint32_t>(s.mask[static_cast<std::size_t>(t / 32)]) & (1u << (t % 32))) != 0;
+        };
+        const bool calls = s.masked && allows(kToolResponse);
+        if (calls || allows(kTurnEnd)) {
+            const auto end = calls ? kToolResponse : kTurnEnd;
+            s.mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), 0);
+            s.mask[static_cast<std::size_t>(end / 32)] = static_cast<std::int32_t>(1u << (end % 32));
+            s.masked = true;
+        }
+    }
 }
 
 // Every sampled row of the step drawn together: one argmax over the greedy
@@ -2512,13 +2539,19 @@ bool Engine::emit(const Pending& row) {
     // found has gone out already, streamed: it is not taken back.
     if (s.in_thought && token != kChannel && !s.close_thought) {
         const auto budget = p.thinking_budget;
+        // (the text of up to `n` tokens before this one, within the thought)
+        const auto text_before = [&](std::size_t n) {
+            const std::size_t last = s.tokens.size() - 1;
+            const std::size_t first = last > s.thought_from + n ? last - n : s.thought_from;
+            std::string text;
+            for (std::size_t k = first; k < last; ++k) text += tok_.piece_text(s.tokens[k]);
+            return text;
+        };
         if (repeating(s.tokens, s.thought_from, kLoopThoughtSpan)) {
             s.close_thought = true;
             s.cut += fmt::format("{}thought closed after {} tokens: it repeated itself", s.cut.empty() ? "" : "; ", s.thought_tokens);
         } else if (budget >= 0 && s.thought_tokens >= budget
-                   && (ends_sentence(s.tokens.size() >= 2 ? tok_.piece_text(s.tokens[s.tokens.size() - 2]) : std::string(),
-                                     tok_.piece_text(token))
-                       || s.thought_tokens >= budget + kThoughtGrace)) {
+                   && (ends_sentence(text_before(3), tok_.piece_text(token)) || s.thought_tokens >= budget + kThoughtGrace)) {
             s.close_thought = true;
             s.cut += fmt::format("{}thought closed at its budget ({} tokens)", s.cut.empty() ? "" : "; ", s.thought_tokens);
         }

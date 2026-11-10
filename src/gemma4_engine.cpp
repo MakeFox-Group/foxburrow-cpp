@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string_view>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -222,7 +223,8 @@ bool ends_sentence(const std::string& before, const std::string& text) {
     if (text.find('\n') != std::string::npos) return true;
     const std::string tail = before + text;
     std::size_t i = tail.size();
-    // (closers after it: ASCII ones, and the UTF-8 closing quotes ” ’ »)
+    // (closers after it: ASCII ones, the UTF-8 closing quotes ” ’ » and the
+    // CJK corner brackets 」 』)
     for (bool trimmed = true; trimmed && i > 0;) {
         trimmed = false;
         if (std::string_view(" \"')]*_`").find(tail[i - 1]) != std::string_view::npos) {
@@ -230,7 +232,7 @@ bool ends_sentence(const std::string& before, const std::string& text) {
             trimmed = true;
             continue;
         }
-        for (const std::string_view closer : {"\xE2\x80\x9D", "\xE2\x80\x99", "\xC2\xBB"}) {
+        for (const std::string_view closer : {"\xE2\x80\x9D", "\xE2\x80\x99", "\xC2\xBB", "\xE3\x80\x8D", "\xE3\x80\x8F"}) {
             if (i >= closer.size() && std::string_view(tail).substr(i - closer.size(), closer.size()) == closer) {
                 i -= closer.size();
                 trimmed = true;

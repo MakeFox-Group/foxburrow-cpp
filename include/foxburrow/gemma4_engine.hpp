@@ -36,6 +36,10 @@
 
 namespace foxburrow::gemma4 {
 
+// DRY: the longest run of tokens matched (SamplingParams::dry_allowed_length
+// is at most this).
+inline constexpr std::int64_t kDryMaxRun = 64;
+
 struct SamplingParams {
     double temperature = 1.0;          // 0: greedy
     double top_p = 0.95;

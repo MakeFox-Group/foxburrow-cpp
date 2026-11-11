@@ -2248,7 +2248,6 @@ void Engine::fill_mask(Sequence& s) {
 // channel, and not on a row that must close it. A few hundred comparisons a
 // token (the last token's earlier places are few), on the host while the
 // card runs the step.
-constexpr std::size_t kDryMaxRun = 64;
 constexpr float kDryMaxPenalty = 1.0e4f;
 
 void Engine::fill_dry(Sequence& s) const {
@@ -2267,7 +2266,7 @@ void Engine::fill_dry(Sequence& s) const {
         if (t[i] != last) continue;
         // (the run ending at i that equals the one ending at the thought's end)
         std::size_t length = 1;
-        while (length < kDryMaxRun && i >= from + length && t[i - length] == t[end - 1 - length]
+        while (length < static_cast<std::size_t>(kDryMaxRun) && i >= from + length && t[i - length] == t[end - 1 - length]
                && dry_breaker_[static_cast<std::size_t>(t[i - length])] == 0)
             ++length;
         if (length < allowed) continue;

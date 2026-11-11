@@ -757,13 +757,18 @@ ChatRequest parse_chat(const Json& body, LlmService& service, std::span<std::vec
     const auto dry_integer = [&](const char* key, std::int64_t low, std::int64_t high) -> std::optional<std::int64_t> {
         if (!body.contains(key)) return std::nullopt;
         if (!body[key].is_number_integer()) bad_request(std::string(key) + " must be an integer");
+        // (an unsigned one past the range is refused before it is read as signed, where it would wrap)
+        if (body[key].is_number_unsigned() && body[key].get<std::uint64_t>() > static_cast<std::uint64_t>(high))
+            bad_request(fmt::format("{} must be from {} to {}", key, low, high));
         const auto v = body[key].get<std::int64_t>();
         if (v < low || v > high) bad_request(fmt::format("{} must be from {} to {}", key, low, high));
         return v;
     };
     if (const auto v = dry_number("dry_multiplier", 0.0, 100.0)) s.dry_multiplier = *v;
     if (const auto v = dry_number("dry_base", 1.0, 100.0)) s.dry_base = *v;
-    if (const auto v = dry_integer("dry_allowed_length", 1, 1024)) s.dry_allowed_length = static_cast<int>(*v);
+    // (the ranges are what the engine can act on: a run is matched up to
+    // kDryMaxRun tokens, so a longer allowed length would never penalize)
+    if (const auto v = dry_integer("dry_allowed_length", 1, gemma4::kDryMaxRun)) s.dry_allowed_length = static_cast<int>(*v);
     if (const auto v = dry_integer("dry_penalty_last_n", -1, 1 << 20))
         s.dry_last_n = *v < 0 ? std::numeric_limits<int>::max() : static_cast<int>(*v);
     if (body.contains("logprobs") && body["logprobs"].is_boolean()) s.logprobs = body["logprobs"].get<bool>();

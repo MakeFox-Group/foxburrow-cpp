@@ -280,7 +280,6 @@ private:
     // (fill_dry, before its draw).
     std::vector<std::uint8_t> dry_breaker_;
     void fill_dry(Sequence& s) const;
-    std::atomic<std::uint64_t> dry_penalized_{0};
     std::int64_t table_pages_ = 0;
     // The static inputs' pinned host side (for the page tables, a mirror of
     // the card's), copied without a wait; free again once the last replay's

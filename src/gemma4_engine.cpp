@@ -2645,7 +2645,6 @@ bool Engine::emit(const Pending& row) {
     ++s.generated;
     if (!s.dry.empty()) {
         ++s.dry_steps;
-        dry_penalized_.fetch_add(1, std::memory_order_relaxed);
         s.dry.clear();
     }
 

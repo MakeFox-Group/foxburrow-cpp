@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <istream>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -742,14 +743,29 @@ ChatRequest parse_chat(const Json& body, LlmService& service, std::span<std::vec
     if (s.max_tokens < 1) bad_request("max_tokens must be at least 1");
     s.thinking_budget = thinking ? thinking_budget(body) : -1;
     // DRY inside the thought (llama.cpp's names; off unless a multiplier is given).
-    if (body.contains("dry_multiplier") && body["dry_multiplier"].is_number()) s.dry_multiplier = body["dry_multiplier"].get<double>();
-    if (body.contains("dry_base") && body["dry_base"].is_number()) s.dry_base = body["dry_base"].get<double>();
-    if (body.contains("dry_allowed_length") && body["dry_allowed_length"].is_number_integer())
-        s.dry_allowed_length = body["dry_allowed_length"].get<int>();
-    if (body.contains("dry_penalty_last_n") && body["dry_penalty_last_n"].is_number_integer())
-        s.dry_last_n = body["dry_penalty_last_n"].get<int>();
-    if (s.dry_multiplier < 0 || s.dry_base < 1 || s.dry_allowed_length < 1 || s.dry_last_n < 0)
-        bad_request("dry_multiplier must be >= 0, dry_base >= 1, dry_allowed_length >= 1 and dry_penalty_last_n >= 0");
+    // A field of the wrong type is refused, not ignored (a test would measure
+    // nothing); dry_penalty_last_n -1 is the whole thought, 0 off, as there.
+    // The breakers are the engine's own (dry_sequence_breakers is refused).
+    if (body.contains("dry_sequence_breakers")) bad_request("dry_sequence_breakers is not supported: the breakers are fixed");
+    const auto dry_number = [&](const char* key, double low, double high) -> std::optional<double> {
+        if (!body.contains(key)) return std::nullopt;
+        if (!body[key].is_number()) bad_request(std::string(key) + " must be a number");
+        const auto v = body[key].get<double>();
+        if (!(v >= low && v <= high)) bad_request(fmt::format("{} must be from {} to {}", key, low, high));
+        return v;
+    };
+    const auto dry_integer = [&](const char* key, std::int64_t low, std::int64_t high) -> std::optional<std::int64_t> {
+        if (!body.contains(key)) return std::nullopt;
+        if (!body[key].is_number_integer()) bad_request(std::string(key) + " must be an integer");
+        const auto v = body[key].get<std::int64_t>();
+        if (v < low || v > high) bad_request(fmt::format("{} must be from {} to {}", key, low, high));
+        return v;
+    };
+    if (const auto v = dry_number("dry_multiplier", 0.0, 100.0)) s.dry_multiplier = *v;
+    if (const auto v = dry_number("dry_base", 1.0, 100.0)) s.dry_base = *v;
+    if (const auto v = dry_integer("dry_allowed_length", 1, 1024)) s.dry_allowed_length = static_cast<int>(*v);
+    if (const auto v = dry_integer("dry_penalty_last_n", -1, 1 << 20))
+        s.dry_last_n = *v < 0 ? std::numeric_limits<int>::max() : static_cast<int>(*v);
     if (body.contains("logprobs") && body["logprobs"].is_boolean()) s.logprobs = body["logprobs"].get<bool>();
     if (body.contains("top_logprobs") && body["top_logprobs"].is_number_integer()) {
         s.top_logprobs = body["top_logprobs"].get<int>();

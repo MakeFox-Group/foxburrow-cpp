@@ -115,7 +115,7 @@ struct Engine::Sequence {
     std::int64_t mask_row = -1;         // its row in the step's mask upload
     std::string grammar_error;          // the grammar failed: the request fails
     bool in_thought = false;            // inside <|channel> ... <channel|>
-    std::int64_t thought_tokens = 0;    // tokens of the thought so far (sampling.thinking_budget)
+    std::int64_t thought_tokens = 0;    // the reply's thought tokens so far, every thought's (sampling.thinking_budget)
     std::size_t thought_from = 0;       // the thought's first token in `tokens`
     bool close_thought = false;         // the next token is the channel's end (fill_mask)
     bool end_answer = false;            // the answer repeats itself: it ends where its turn may end (fill_mask)
@@ -387,6 +387,7 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
     // one stretch of prose, so a list's markers or a quote's opening repeat
     // freely.
     dry_breaker_.assign(tok_.vocab_size(), 0);
+    dry_word_.assign(tok_.vocab_size(), 0);
     for (std::size_t id = 0; id < dry_breaker_.size(); ++id) {
         const auto token = static_cast<std::int32_t>(id);
         if (tok_.is_special(token)) {
@@ -394,6 +395,8 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
             continue;
         }
         const auto& text = tok_.piece_text(token);
+        // (a word's first token: a leading space, then something that is not one)
+        if (text.size() >= 2 && text[0] == ' ' && text.find_first_not_of(' ') != std::string::npos) dry_word_[id] = 1;
         std::size_t first = 0, last = text.size();
         while (first < last && text[first] == ' ') ++first;
         while (last > first && text[last - 1] == ' ') --last;
@@ -2238,16 +2241,27 @@ void Engine::fill_mask(Sequence& s) {
     }
 }
 
-// DRY (SamplingParams::dry_multiplier): the tokens that would extend a run
-// the thought already holds, and what each one's logit loses. The thought's
-// last tokens are a suffix; wherever its last token stood before (within the
-// last dry_last_n tokens of the thought), the tokens before both are matched
-// backwards (never across a breaker, at most kDryMaxRun), and the token that
-// followed there is penalized by the longest such match: multiplier *
-// base^(length - allowed), from `allowed` tokens on. Only inside the thought
-// channel, and not on a row that must close it. A few hundred comparisons a
-// token (the last token's earlier places are few), on the host while the
-// card runs the step.
+// DRY (SamplingParams::dry_multiplier): the words that would extend a run of
+// words the thought already holds, and what each one's logit loses. The
+// thought's last tokens are a suffix; wherever its last token stood before
+// (within the last dry_last_n tokens of the thought), the tokens before both
+// are matched backwards (never across a breaker, at most kDryMaxRun tokens),
+// and the token that followed there is penalized by the longest such match:
+// multiplier * base^(words - allowed), from `allowed` words on.
+//
+// In words, not tokens: a run's length is the words begun in it (tokens with
+// a leading space), and only a token that begins a word is penalized.
+// Measured 2026-11-11 with the token form (llama.cpp's) on 160 real
+// requests: the thought could not write a long name twice
+// ("molKeunMix_deepnavyV2EPS" came out "molKeunMix_deennavyV2EPS",
+// "molKeunMix_深navyV2EPS"), and 4 to 8 of 54 image calls then named a model
+// that does not exist. A name is one word here, and its inner pieces are
+// never penalized. (A script without spaces has no word starts: nothing is
+// penalized there, and the loop stop still ends its loops.)
+//
+// Only inside the thought channel, and not on a row that must close it. A few
+// hundred comparisons a token (the last token's earlier places are few), on
+// the host while the card runs the step.
 constexpr float kDryMaxPenalty = 1.0e4f;
 
 void Engine::fill_dry(Sequence& s) const {
@@ -2264,15 +2278,20 @@ void Engine::fill_dry(Sequence& s) const {
     const auto allowed = static_cast<std::size_t>(std::max(1, p.dry_allowed_length));
     for (std::size_t i = from; i + 1 < end; ++i) {
         if (t[i] != last) continue;
-        // (the run ending at i that equals the one ending at the thought's end)
-        std::size_t length = 1;
-        while (length < static_cast<std::size_t>(kDryMaxRun) && i >= from + length && t[i - length] == t[end - 1 - length]
-               && dry_breaker_[static_cast<std::size_t>(t[i - length])] == 0)
-            ++length;
-        if (length < allowed) continue;
+        // (only a token that begins a word is penalized)
         const auto next = t[i + 1];
+        if (dry_word_[static_cast<std::size_t>(next)] == 0) continue;
+        // (the run ending at i that equals the one ending at the thought's
+        // end, and the words begun in it)
+        std::size_t length = 1, words = dry_word_[static_cast<std::size_t>(last)];
+        while (length < static_cast<std::size_t>(kDryMaxRun) && i >= from + length && t[i - length] == t[end - 1 - length]
+               && dry_breaker_[static_cast<std::size_t>(t[i - length])] == 0) {
+            words += dry_word_[static_cast<std::size_t>(t[i - length])];
+            ++length;
+        }
+        if (words < allowed) continue;
         const auto penalty = static_cast<float>(std::min<double>(
-            kDryMaxPenalty, p.dry_multiplier * std::pow(p.dry_base, static_cast<double>(length - allowed))));
+            kDryMaxPenalty, p.dry_multiplier * std::pow(p.dry_base, static_cast<double>(words - allowed))));
         const auto at = std::find_if(s.dry.begin(), s.dry.end(), [&](const auto& e) { return e.first == next; });
         if (at == s.dry.end()) s.dry.emplace_back(next, penalty);
         else at->second = std::max(at->second, penalty);
@@ -2606,8 +2625,10 @@ bool Engine::emit(const Pending& row) {
 
     // The thought channel's length, for the thinking budget (fill_mask).
     if (token == kChannel) {
+        // (thought_tokens counts on from a reply's earlier thought: a thought
+        // closed at its budget and opened again, measured 3,291 tokens
+        // against a budget of 2,500, closes at its first sentence end)
         s.in_thought = true;
-        s.thought_tokens = 0;
         s.thought_from = s.tokens.size() + 1;
         s.close_thought = false;
     } else if (token == kChannelEnd) {

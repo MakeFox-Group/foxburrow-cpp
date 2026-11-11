@@ -51,13 +51,14 @@ struct SamplingParams {
     // Tokens the thought channel may take; when they are spent the engine
     // closes the channel, so the answer is always reached. -1: no budget.
     std::int64_t thinking_budget = -1;
-    // DRY ("don't repeat yourself"), inside the thought channel only: a token
-    // that would extend a run of tokens the thought already holds is
-    // penalized, its logit less dry_multiplier * dry_base^(run length -
-    // dry_allowed_length), for runs of dry_allowed_length tokens or more
-    // found in the thought's last dry_last_n tokens (a run never crosses a
-    // line break or a breaker: Engine::dry_breaker_). 0: off. The answer, a
-    // tool call's or a grammar's, is never penalized.
+    // DRY ("don't repeat yourself"), inside the thought channel only: a word
+    // that would extend a run of words the thought already holds is
+    // penalized, its first token's logit less dry_multiplier * dry_base^(words
+    // in the run - dry_allowed_length), for runs of dry_allowed_length words
+    // or more found in the thought's last dry_last_n tokens (a run never
+    // crosses a line break or a breaker: Engine::dry_breaker_; lengths are in
+    // words, Engine::fill_dry). 0: off. The answer, a tool call's or a
+    // grammar's, is never penalized.
     double dry_multiplier = 0.0;
     double dry_base = 1.75;
     int dry_allowed_length = 2;
@@ -283,6 +284,7 @@ private:
     // every special token), by id; and this step's penalties of a sequence
     // (fill_dry, before its draw).
     std::vector<std::uint8_t> dry_breaker_;
+    std::vector<std::uint8_t> dry_word_;   // the tokens that begin a word (a leading space), by id
     void fill_dry(Sequence& s) const;
     std::int64_t table_pages_ = 0;
     // The static inputs' pinned host side (for the page tables, a mirror of

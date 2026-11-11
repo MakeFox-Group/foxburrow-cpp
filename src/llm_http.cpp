@@ -742,7 +742,8 @@ ChatRequest parse_chat(const Json& body, LlmService& service, std::span<std::vec
     }
     if (s.max_tokens < 1) bad_request("max_tokens must be at least 1");
     s.thinking_budget = thinking ? thinking_budget(body) : -1;
-    // DRY inside the thought (llama.cpp's names; off unless a multiplier is given).
+    // DRY inside the thought (llama.cpp's names; on by the engine's defaults,
+    // SamplingParams, unless the request gives its own: a multiplier of 0 is off).
     // A field of the wrong type is refused, not ignored (a test would measure
     // nothing); dry_penalty_last_n -1 is the whole thought, 0 off, as there.
     // The breakers are the engine's own (dry_sequence_breakers is refused).

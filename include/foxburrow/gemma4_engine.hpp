@@ -60,9 +60,17 @@ struct SamplingParams {
     // crosses a line break or a breaker: Engine::dry_breaker_; lengths are in
     // words, Engine::fill_dry). 0: off. The answer, a tool call's or a
     // grammar's, is never penalized.
-    double dry_multiplier = 0.0;
+    //
+    // On for every reply that thinks (owner, 2026-11-11: not optional), at
+    // 0.8, 1.75, 3 words; a request's own fields replace them (0 turns it off:
+    // a comparison's). Measured on 160 real requests, each with the same seed
+    // off and on: no model name broken (0 of 57 image calls), repeated thought
+    // lines 3.3% -> 0.2%, the decode rate the same (196.4 and 195.9 tok/s),
+    // tool calls and thought lengths the same. It does not shorten a thought
+    // that goes on without repeating itself: the thinking budget does.
+    double dry_multiplier = 0.8;
     double dry_base = 1.75;
-    int dry_allowed_length = 2;
+    int dry_allowed_length = 3;
     int dry_last_n = 4096;
 };
 

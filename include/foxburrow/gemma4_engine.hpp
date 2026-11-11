@@ -65,9 +65,17 @@ struct SamplingParams {
     // 0.8, 1.75, 3 words; a request's own fields replace them (0 turns it off:
     // a comparison's). Measured on 160 real requests, each with the same seed
     // off and on: no model name broken (0 of 57 image calls), repeated thought
-    // lines 3.3% -> 0.2%, the decode rate the same (196.4 and 195.9 tok/s),
-    // tool calls and thought lengths the same. It does not shorten a thought
-    // that goes on without repeating itself: the thinking budget does.
+    // lines 3.3% -> 0.2%, tool calls and thought lengths the same. It does not
+    // shorten a thought that goes on without repeating itself: the thinking
+    // budget does.
+    //
+    // Its cost, one stream, off and on alternating: none for a reply under a
+    // grammar (the bot's chat, which sends tools: 196.4 and 195.9 tok/s; such
+    // a reply never drafts or chains anyway). A reply with no grammar loses
+    // drafts and chained steps while it thinks (may_draft, chainable: a
+    // chained step is all its replies or none): 223.7 -> 210.9 tok/s, 6%, on
+    // a tool-free request that thinks (the bot's compaction, in the
+    // background). The engine check and bench tools run with it on, as prod.
     double dry_multiplier = 0.8;
     double dry_base = 1.75;
     int dry_allowed_length = 3;

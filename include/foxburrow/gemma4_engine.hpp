@@ -47,6 +47,17 @@ struct SamplingParams {
     // Tokens the thought channel may take; when they are spent the engine
     // closes the channel, so the answer is always reached. -1: no budget.
     std::int64_t thinking_budget = -1;
+    // DRY ("don't repeat yourself"), inside the thought channel only: a token
+    // that would extend a run of tokens the thought already holds is
+    // penalized, its logit less dry_multiplier * dry_base^(run length -
+    // dry_allowed_length), for runs of dry_allowed_length tokens or more
+    // found in the thought's last dry_last_n tokens (a run never crosses a
+    // line break or a breaker: Engine::dry_breaker_). 0: off. The answer, a
+    // tool call's or a grammar's, is never penalized.
+    double dry_multiplier = 0.0;
+    double dry_base = 1.75;
+    int dry_allowed_length = 2;
+    int dry_last_n = 4096;
 };
 
 struct GenerationRequest {
@@ -92,6 +103,9 @@ struct GenerationEvent {
     // a thought closed at its budget or for repeating itself, an answer
     // stopped for repeating itself.
     std::string cut;
+    // Finished: the tokens drawn with a DRY penalty on some candidate
+    // (SamplingParams::dry_multiplier).
+    std::int64_t dry_steps = 0;
 };
 
 // The consumer's end of one request.
@@ -260,6 +274,13 @@ private:
     torch::Tensor g_tokens_, g_positions64_, g_positions_, g_rows_, g_visible_, g_sample_, g_tables_;
     torch::Tensor g_live_;   // int32 [1]: the replayed step's real rows (the rest pad its bucket)
     torch::Tensor bit_shifts_;   // int32 0..31 on the card: unpacks grammar bitmasks
+    // DRY (SamplingParams::dry_multiplier): the tokens a repeated run never
+    // crosses (a line break in them, or one of : " * as the whole token, and
+    // every special token), by id; and this step's penalties of a sequence
+    // (fill_dry, before its draw).
+    std::vector<std::uint8_t> dry_breaker_;
+    void fill_dry(Sequence& s) const;
+    std::atomic<std::uint64_t> dry_penalized_{0};
     std::int64_t table_pages_ = 0;
     // The static inputs' pinned host side (for the page tables, a mirror of
     // the card's), copied without a wait; free again once the last replay's

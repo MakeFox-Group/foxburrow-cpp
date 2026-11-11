@@ -741,6 +741,15 @@ ChatRequest parse_chat(const Json& body, LlmService& service, std::span<std::vec
     }
     if (s.max_tokens < 1) bad_request("max_tokens must be at least 1");
     s.thinking_budget = thinking ? thinking_budget(body) : -1;
+    // DRY inside the thought (llama.cpp's names; off unless a multiplier is given).
+    if (body.contains("dry_multiplier") && body["dry_multiplier"].is_number()) s.dry_multiplier = body["dry_multiplier"].get<double>();
+    if (body.contains("dry_base") && body["dry_base"].is_number()) s.dry_base = body["dry_base"].get<double>();
+    if (body.contains("dry_allowed_length") && body["dry_allowed_length"].is_number_integer())
+        s.dry_allowed_length = body["dry_allowed_length"].get<int>();
+    if (body.contains("dry_penalty_last_n") && body["dry_penalty_last_n"].is_number_integer())
+        s.dry_last_n = body["dry_penalty_last_n"].get<int>();
+    if (s.dry_multiplier < 0 || s.dry_base < 1 || s.dry_allowed_length < 1 || s.dry_last_n < 0)
+        bad_request("dry_multiplier must be >= 0, dry_base >= 1, dry_allowed_length >= 1 and dry_penalty_last_n >= 0");
     if (body.contains("logprobs") && body["logprobs"].is_boolean()) s.logprobs = body["logprobs"].get<bool>();
     if (body.contains("top_logprobs") && body["top_logprobs"].is_number_integer()) {
         s.top_logprobs = body["top_logprobs"].get<int>();
@@ -1146,6 +1155,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         const auto usage = usage_json(*event, reasoning_tokens);
         // (what the engine cut short: a thought at its budget, a reply repeating itself)
         if (!event->cut.empty()) spdlog::warn("llm[{}] {}", id, event->cut);
+        if (event->dry_steps > 0) spdlog::info("llm[{}] dry: {} token(s) drawn under a penalty", id, event->dry_steps);
         if (sse) {
             // (logged once the last writes went out, or as the client leaving)
             if (!chunk(Json::object(), finish, nullptr)) return left();

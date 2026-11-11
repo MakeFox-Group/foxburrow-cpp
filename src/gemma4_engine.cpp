@@ -120,6 +120,10 @@ struct Engine::Sequence {
     bool close_thought = false;         // the next token is the channel's end (fill_mask)
     bool end_answer = false;            // the answer repeats itself: it ends where its turn may end (fill_mask)
     bool called = false;                // a tool call of the answer is complete (<tool_call|> drawn)
+    // DRY: this step's penalized tokens and what each logit loses (fill_dry;
+    // empty: none), and how many tokens of the reply were drawn under one.
+    std::vector<std::pair<std::int32_t, float>> dry;
+    std::int64_t dry_steps = 0;
     std::size_t answer_from = 0;        // the answer's first token in `tokens` (past the prompt, or the thought)
     std::string cut;                    // what the engine cut short (GenerationEvent::cut)
 
@@ -379,6 +383,23 @@ Engine::Engine(const Weights& weights, const Gemma4Tokenizer& tokenizer, EngineC
     for (int g = 0; g < kGroups; ++g) h_tables_[g][config_.slots].fill_(static_cast<std::int32_t>(config_.pages));
     g_tables_ = h_tables_.to(device);
     bit_shifts_ = torch::arange(32, i32);
+    // DRY's breakers: a repeated run is looked for within a line and within
+    // one stretch of prose, so a list's markers or a quote's opening repeat
+    // freely.
+    dry_breaker_.assign(tok_.vocab_size(), 0);
+    for (std::size_t id = 0; id < dry_breaker_.size(); ++id) {
+        const auto token = static_cast<std::int32_t>(id);
+        if (tok_.is_special(token)) {
+            dry_breaker_[id] = 1;
+            continue;
+        }
+        const auto& text = tok_.piece_text(token);
+        std::size_t first = 0, last = text.size();
+        while (first < last && text[first] == ' ') ++first;
+        while (last > first && text[last - 1] == ' ') --last;
+        const auto core = std::string_view(text).substr(first, last - first);
+        if (text.find('\n') != std::string::npos || core == ":" || core == "\"" || core == "*") dry_breaker_[id] = 1;
+    }
 
     thread_ = std::thread([this] { loop(); });
     // Serve only once the decode graphs exist (or failed and are skipped).
@@ -1311,9 +1332,11 @@ bool Engine::in_inflight(const Sequence* s) const {
 bool Engine::may_draft(const Sequence& s, std::size_t decoding) const {
     const auto& p = s.sampling;
     // (not while a thought is to close or an answer to end: its next token is
-    // masked, fill_mask)
+    // masked, fill_mask; nor in a thought under DRY: each token's penalties
+    // come from the tokens before it, which a draft's rows do not have yet)
     return config_.speculate && decoding <= kSpeculateBatch && s.grammar == Sequence::Grammar::Off
-        && !s.close_thought && !s.end_answer && (p.temperature <= 0.0 || p.top_k > 0)
+        && !s.close_thought && !s.end_answer && !(p.dry_multiplier > 0.0 && s.in_thought)
+        && (p.temperature <= 0.0 || p.top_k > 0)
         && static_cast<std::int64_t>(s.tokens.size()) == s.computed + 1;
 }
 
@@ -1351,6 +1374,9 @@ bool Engine::chainable(const Launched& step) const {
         const auto end = static_cast<std::int64_t>(s.tokens.size());
         if (part.sampled != 1 || part.to - part.from != 1 || s.ended || s.stream->cancelled()
             || s.grammar != Sequence::Grammar::Off || s.close_thought || s.end_answer
+            // (DRY reads the tokens before the one drawn: a chained step's
+            // are still on the card)
+            || (s.sampling.dry_multiplier > 0.0 && s.in_thought)
             // (a chained step is drawn before this step's token is judged:
             // none once the thought's budget may be spent by it, so the close
             // at a sentence end is masked in time; a repeat found by it is one
@@ -1435,6 +1461,10 @@ Engine::Launched Engine::launch_sample(std::vector<Part> parts, const torch::Ten
             p.s->mask_row = static_cast<std::int64_t>(masked.size());
             masked.push_back(p.s);
         }
+        // (DRY's penalties of this step's one row; a draft's rows take none:
+        // may_draft keeps a sequence under DRY from drafting)
+        if (p.sampled == 1) fill_dry(*p.s);
+        else p.s->dry.clear();
     }
     torch::Tensor allowed;   // bool [masked sequences, vocab]
     if (!masked.empty()) {
@@ -2208,6 +2238,48 @@ void Engine::fill_mask(Sequence& s) {
     }
 }
 
+// DRY (SamplingParams::dry_multiplier): the tokens that would extend a run
+// the thought already holds, and what each one's logit loses. The thought's
+// last tokens are a suffix; wherever its last token stood before (within the
+// last dry_last_n tokens of the thought), the tokens before both are matched
+// backwards (never across a breaker, at most kDryMaxRun), and the token that
+// followed there is penalized by the longest such match: multiplier *
+// base^(length - allowed), from `allowed` tokens on. Only inside the thought
+// channel, and not on a row that must close it. A few hundred comparisons a
+// token (the last token's earlier places are few), on the host while the
+// card runs the step.
+constexpr std::size_t kDryMaxRun = 64;
+constexpr float kDryMaxPenalty = 1.0e4f;
+
+void Engine::fill_dry(Sequence& s) const {
+    s.dry.clear();
+    const auto& p = s.sampling;
+    if (p.dry_multiplier <= 0.0 || !s.in_thought || s.close_thought) return;
+    const std::size_t end = s.tokens.size();
+    const std::size_t window = static_cast<std::size_t>(std::max(0, p.dry_last_n));
+    const std::size_t from = std::max(s.thought_from, end > window ? end - window : 0);
+    if (end < from + 2) return;
+    const auto& t = s.tokens;
+    const auto last = t[end - 1];
+    if (dry_breaker_[static_cast<std::size_t>(last)] != 0) return;
+    const auto allowed = static_cast<std::size_t>(std::max(1, p.dry_allowed_length));
+    for (std::size_t i = from; i + 1 < end; ++i) {
+        if (t[i] != last) continue;
+        // (the run ending at i that equals the one ending at the thought's end)
+        std::size_t length = 1;
+        while (length < kDryMaxRun && i >= from + length && t[i - length] == t[end - 1 - length]
+               && dry_breaker_[static_cast<std::size_t>(t[i - length])] == 0)
+            ++length;
+        if (length < allowed) continue;
+        const auto next = t[i + 1];
+        const auto penalty = static_cast<float>(std::min<double>(
+            kDryMaxPenalty, p.dry_multiplier * std::pow(p.dry_base, static_cast<double>(length - allowed))));
+        const auto at = std::find_if(s.dry.begin(), s.dry.end(), [&](const auto& e) { return e.first == next; });
+        if (at == s.dry.end()) s.dry.emplace_back(next, penalty);
+        else at->second = std::max(at->second, penalty);
+    }
+}
+
 // Every sampled row of the step drawn together: one argmax over the greedy
 // rows, one top-k and top-p pick over the top-k rows (each scaled by its
 // temperature), one sorted top-p draw over the rows without a top-k (each
@@ -2291,6 +2363,22 @@ Engine::Drawn Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& 
             m.index_put_({ia}, m.index_select(0, ia).masked_fill(allowed.index_select(0, im).logical_not(),
                                                                -std::numeric_limits<float>::infinity()));
         }
+        // DRY: each penalized token's logit less its penalty (fill_dry), one
+        // scatter for the group's rows that have any.
+        std::vector<std::int64_t> dry_rows, dry_tokens;
+        std::vector<float> dry_penalties;
+        for (std::size_t j = 0; j < which.size(); ++j) {
+            const auto& row = rows[static_cast<std::size_t>(which[j])];
+            if (row.lazy) continue;
+            for (const auto& [token, penalty] : row.s->dry) {
+                dry_rows.push_back(static_cast<std::int64_t>(j));
+                dry_tokens.push_back(token);
+                dry_penalties.push_back(-penalty);
+            }
+        }
+        if (!dry_rows.empty())
+            m.index_put_({upload(dry_rows, torch::kInt64), upload(dry_tokens, torch::kInt64)},
+                         upload(dry_penalties, torch::kFloat32).to(m.dtype()), true);
         return m;
     };
     auto to_host = [&](const torch::Tensor& t) {
@@ -2555,6 +2643,11 @@ bool Engine::emit(const Pending& row) {
 
     s.tokens.push_back(token);
     ++s.generated;
+    if (!s.dry.empty()) {
+        ++s.dry_steps;
+        dry_penalized_.fetch_add(1, std::memory_order_relaxed);
+        s.dry.clear();
+    }
 
     // A thought that has spent its budget closes at its next sentence end (or
     // kThoughtGrace past it); one repeating itself closes at once: the next
@@ -2606,6 +2699,7 @@ bool Engine::emit(const Pending& row) {
         done.cached_tokens = s.cached;
         done.completion_tokens = s.generated;
         done.cut = s.cut;
+        done.dry_steps = s.dry_steps;
         s.stream->push(std::move(done));
         return true;
     };

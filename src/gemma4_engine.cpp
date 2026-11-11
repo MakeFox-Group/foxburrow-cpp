@@ -124,6 +124,9 @@ struct Engine::Sequence {
     // empty: none), and how many tokens of the reply were drawn under one.
     std::vector<std::pair<std::int32_t, float>> dry;
     std::int64_t dry_steps = 0;
+    // This step's draw may not open a thought (fill_mask: the reply's thinking
+    // budget is spent, and no grammar's mask is there to take the token out).
+    bool block_channel = false;
     std::size_t answer_from = 0;        // the answer's first token in `tokens` (past the prompt, or the thought)
     std::string cut;                    // what the engine cut short (GenerationEvent::cut)
 
@@ -2181,6 +2184,7 @@ std::vector<std::int32_t> Engine::forced_after(Sequence& s, std::int32_t token, 
 
 void Engine::fill_mask(Sequence& s) {
     s.masked = false;
+    s.block_channel = false;
     // A thought to close (its budget spent at a sentence end, or repeating
     // itself, emit()): the only next token is the channel's end.
     if (s.in_thought && s.close_thought) {
@@ -2199,8 +2203,12 @@ void Engine::fill_mask(Sequence& s) {
     // A reply whose thinking budget is spent opens no new thought: each one
     // would be closed after a token or two (emit()), and the reply could go
     // on so to max_tokens.
+    // (under a grammar the bit is taken out of its mask; with none the one
+    // token is taken out in the draw, Sequence::block_channel: a whole mask a
+    // step for it measured 1.6% of a tool-free reply's rate)
+    const bool budget_spent = !s.in_thought && s.sampling.thinking_budget >= 0 && s.thought_tokens >= s.sampling.thinking_budget;
     const auto no_new_thought = [&] {
-        if (s.in_thought || s.sampling.thinking_budget < 0 || s.thought_tokens < s.sampling.thinking_budget) return;
+        if (!budget_spent) return;
         if (!s.masked) {
             s.mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), -1);
             s.masked = true;
@@ -2209,7 +2217,7 @@ void Engine::fill_mask(Sequence& s) {
     };
     if (s.grammar == Sequence::Grammar::Off) {
         if (s.end_answer && !s.in_thought) turn_end_only();
-        else no_new_thought();
+        else s.block_channel = budget_spent;
         return;
     }
     if (s.grammar == Sequence::Grammar::Thinking) {
@@ -2403,6 +2411,12 @@ Engine::Drawn Engine::draw_all(std::vector<Pending>& rows, const torch::Tensor& 
         std::vector<float> dry_penalties;
         for (std::size_t j = 0; j < which.size(); ++j) {
             const auto& row = rows[static_cast<std::size_t>(which[j])];
+            // (a draft's rows too: every row of a reply that may open no thought)
+            if (row.s->block_channel) {
+                dry_rows.push_back(static_cast<std::int64_t>(j));
+                dry_tokens.push_back(kChannel);
+                dry_penalties.push_back(-std::numeric_limits<float>::infinity());
+            }
             if (row.lazy) continue;
             for (const auto& [token, penalty] : row.s->dry) {
                 dry_rows.push_back(static_cast<std::int64_t>(j));

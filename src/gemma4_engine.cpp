@@ -2196,8 +2196,20 @@ void Engine::fill_mask(Sequence& s) {
         s.mask[static_cast<std::size_t>(kTurnEnd / 32)] = static_cast<std::int32_t>(1u << (kTurnEnd % 32));
         s.masked = true;
     };
+    // A reply whose thinking budget is spent opens no new thought: each one
+    // would be closed after a token or two (emit()), and the reply could go
+    // on so to max_tokens.
+    const auto no_new_thought = [&] {
+        if (s.in_thought || s.sampling.thinking_budget < 0 || s.thought_tokens < s.sampling.thinking_budget) return;
+        if (!s.masked) {
+            s.mask.assign(static_cast<std::size_t>(GrammarCompiler::bitmask_words()), -1);
+            s.masked = true;
+        }
+        s.mask[static_cast<std::size_t>(kChannel / 32)] &= static_cast<std::int32_t>(~(1u << (kChannel % 32)));
+    };
     if (s.grammar == Sequence::Grammar::Off) {
         if (s.end_answer && !s.in_thought) turn_end_only();
+        else no_new_thought();
         return;
     }
     if (s.grammar == Sequence::Grammar::Thinking) {
@@ -2239,6 +2251,7 @@ void Engine::fill_mask(Sequence& s) {
             s.masked = true;
         }
     }
+    no_new_thought();
 }
 
 // DRY (SamplingParams::dry_multiplier): the words that would extend a run of
@@ -2256,7 +2269,10 @@ void Engine::fill_mask(Sequence& s) {
 // ("molKeunMix_deepnavyV2EPS" came out "molKeunMix_deennavyV2EPS",
 // "molKeunMix_深navyV2EPS"), and 4 to 8 of 54 image calls then named a model
 // that does not exist. A name is one word here, and its inner pieces are
-// never penalized. (A script without spaces has no word starts: nothing is
+// never penalized; its first token can be, like any word's, after a run of
+// repeated words before it (the thought then says something else there,
+// rather than a broken name). A token of a space and punctuation (" (", " -")
+// counts as a word. (A script without spaces has no word starts: nothing is
 // penalized there, and the loop stop still ends its loops.)
 //
 // Only inside the thought channel, and not on a row that must close it. A few

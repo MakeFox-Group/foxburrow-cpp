@@ -36,8 +36,9 @@
 
 namespace foxburrow::gemma4 {
 
-// DRY: the longest run of tokens matched (SamplingParams::dry_allowed_length
-// is at most this).
+// DRY: the longest run matched, in tokens. SamplingParams::dry_allowed_length
+// (in words) is at most this: a run of 64 tokens holds 64 words at the very
+// most, so a larger allowance could never penalize; one near it rarely does.
 inline constexpr std::int64_t kDryMaxRun = 64;
 
 struct SamplingParams {

@@ -462,6 +462,7 @@ struct DefaultsConfig {
     int gpu_recovery_shutdown_seconds = 120; // bounded teardown before supervisor restart
     int gpu_recovery_probe_attempts = 3;     // failed offline probes before restart
     int gpu_recovery_execution_failures = 3; // consecutive library/launch failures per card
+    int gpu_hang_seconds = 30;               // a card silent this long is taken offline (Gpu::start_pulse); 0 = not watched
     int test_fault_inject       = 0;   // FOXBURROW_TEST_INJECT → FOX_DEBUG-only fault injection (0 = off)
     // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
     // other processes. Runtime-configurable via the INI (never an env var).

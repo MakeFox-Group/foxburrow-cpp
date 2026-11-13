@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -832,6 +833,29 @@ public:
     // publishing into a destroyed bus for the whole of static destruction.
     void                stop_probes();
 
+    // THE CARD'S PULSE: is the card still answering?
+    //
+    // A card whose firmware stops (glucose's 5080, 2026-11-13: GSP heartbeat
+    // timeout, Xid 154 "GPU Reset Required") returns no error to anybody. The
+    // calls made on it simply never come back: the stage running on it hangs,
+    // a plan replay on it hangs, and nothing that classifies errors ever sees
+    // one. The burrow went on placing work there for as long as it ran, each
+    // job lost until the stall watchdog failed it five minutes later.
+    //
+    // start_pulse starts a thread that every few seconds has the card do the
+    // smallest piece of work there is (a 64-byte memset on a stream of its
+    // own, then waits for it). check_pulse, called four times a second by
+    // main()'s watch thread (which calls nothing on a card, so it goes on
+    // whatever hangs), takes the card offline (announced: the bot takes its jobs back at once)
+    // when a beat has gone unanswered for `hang_seconds`, or has come back with
+    // an error several times running; and brings it back when the beats answer
+    // again, if it was the pulse that took it offline. hang_seconds 0: no pulse.
+    //
+    // The thread owns nothing of this object (it may be stuck in the driver
+    // for good, so it is never joined): it and the card share PulseState.
+    void                start_pulse(int hang_seconds);
+    void                check_pulse();
+
     // EXPECTATIONS §8: "self-corrects … advertises online when probe
     // passes." Spawns a recovery probe thread (1 thread per Gpu max,
     // idempotent) that periodically attempts a small cudaMalloc on the
@@ -983,6 +1007,20 @@ private:
     // exclusions from storage cleanup never acquire it; state_mu_ is released
     // before queue snapshots.
     std::mutex          lifecycle_mu_;
+    // (see start_pulse) Written by the pulse thread, read by check_pulse.
+    struct PulseState {
+        std::atomic<bool>         stop{false};
+        std::atomic<std::int64_t> beat_started_ms{0};   // steady clock; 0 between beats
+        std::atomic<int>          good_beats{0};        // answered without error, in a row
+        std::atomic<int>          bad_beats{0};         // answered with an error, in a row
+        std::atomic<int>          last_error{0};        // the cudaError_t of the last bad beat
+    };
+    std::shared_ptr<PulseState> pulse_;
+    std::int64_t        pulse_hang_ms_ = 0;
+    // The reason check_pulse took the card offline with; empty when it has not
+    // (only check_pulse's caller, main()'s watch thread, reads or writes it).
+    std::string         pulse_lost_reason_;
+
     mutable std::mutex  state_mu_;
     bool               runner_unavailable_ = false;
     std::string         offline_reason_;

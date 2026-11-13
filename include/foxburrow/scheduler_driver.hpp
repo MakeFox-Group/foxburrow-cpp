@@ -231,6 +231,12 @@ private:
         // succeed: not made ahead again, and asked for in the ordinary way
         // once the stage is ready.
         std::unordered_set<int> ahead_failed;
+        // Cards that went offline with a replay of this stage queued or
+        // running on them. The replay was taken off `outstanding` then and the
+        // card given up (a replay on a dead card never returns, and the stage
+        // would never have been placed on its other cards); if it does return,
+        // it finds its card here and counts for nothing.
+        std::unordered_set<int> written_off;
         std::string error;
     };
     // What a pass does with each pooled stage's plans.

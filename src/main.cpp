@@ -137,6 +137,17 @@ public:
         std::chrono::steady_clock::time_point deadline;
         while (!stop.stop_requested()) {
             foxburrow::GpuRecovery::check_probes();
+            // A card that has stopped answering is taken out of service from
+            // here, and not from the scheduler's pass: this thread calls
+            // nothing on a card, so it goes on when one hangs whatever else
+            // is stuck behind it.
+            if (!rebuilding && foxburrow::Gpus::initialised()) {
+                try {
+                    for (auto* card : foxburrow::Gpus::instance().all()) card->check_pulse();
+                } catch (const std::exception& error) {
+                    spdlog::error("pulse check failed: {}", error.what());
+                }
+            }
             if (foxburrow::GpuRecovery::requested()) {
                 if (!rebuilding) {
                     rebuilding = true;
@@ -2557,7 +2568,10 @@ int main(int argc, char** argv) {
     }
     foxburrow::report_native_module_inventory();
     for (auto* card : foxburrow::Gpus::instance().all())
-        if (!card->lane_indices().empty()) card->start_nvml_probe();
+        if (!card->lane_indices().empty()) {
+            card->start_nvml_probe();
+            card->start_pulse(ini.defaults.gpu_hang_seconds);
+        }
     foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
     // §U.7 SLA force budgets → urgency broker (no premium > 2 min, no free > 5 min by default).
     foxburrow::broker_instance().set_urgency_budgets(ini.scheduler.urgency_premium_budget_ms,

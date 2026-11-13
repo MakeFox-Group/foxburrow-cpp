@@ -943,11 +943,32 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     auto& gpus = Gpus::instance();
     // Cards on which a stage's replay made ahead of its turn did not succeed.
     std::unordered_map<StageId, std::unordered_set<int>> ahead_failed;
+    // Cards that are offline now. A replay still queued or running on one is
+    // written off below: on a card that has stopped answering it never
+    // returns, and its stage, placed only once every replay has ended, would
+    // wait for it for good with its other cards idle (glucose, 2026-11-13).
+    std::unordered_set<int> offline;
+    for (const auto* card : gpus.all())
+        if (card->power_status() == Gpu::Power::Offline) offline.insert(card->cuda_index());
     {
         // Replays that threw since the last pass: asked again below, or the
         // end of the stage.
         std::lock_guard lock(plan_mu_);
         for (auto& [id, build] : plan_builds_) {
+            if (!offline.empty()) {
+                for (auto card = build.cards.begin(); card != build.cards.end();) {
+                    if (card->second || !offline.count(card->first)) {
+                        ++card;
+                        continue;
+                    }
+                    // (stays in plan_asked_, as a card given up does: not queued again)
+                    build.written_off.insert(card->first);
+                    build.given_up.insert(card->first);
+                    if (build.error.empty()) build.error = "the card went offline while the stage's plan was being built";
+                    --build.outstanding;
+                    card = build.cards.erase(card);
+                }
+            }
             if (const auto asked = plan_asked_.find(id); asked != plan_asked_.end())
                 for (const int cuda : build.again) asked->second.erase(cuda);
             build.again.clear();
@@ -1172,8 +1193,11 @@ void SchedulerDriver::plan_worker() {
         const auto owner = WorkQueue::instance().get_job_for_stage(id);
         // (a training segment replayed ahead of its turn is still pending)
         const auto state = task.stage->state();
+        // (nor is a replay begun on a card that has gone offline since it was
+        // queued: on one that has stopped answering it would never end)
         const bool wanted = (state == StageState::Ready || (task.ahead && state == StageState::Pending))
-            && owner && !terminal_job(owner);
+            && owner && !terminal_job(owner)
+            && Gpus::instance().lane(task.lane).card().power_status() == Gpu::Power::Online;
         if (wanted) {
             // (a replay made ahead decides nothing that lasts: see
             // set_ahead_plan_replay)
@@ -1202,7 +1226,11 @@ void SchedulerDriver::plan_worker() {
         task = {};   // the stage and its inputs are let go outside the lock
         bool wake_tick = false;
         lock.lock();
-        if (const auto found = plan_builds_.find(id); found != plan_builds_.end()) {
+        if (const auto found = plan_builds_.find(id);
+            found != plan_builds_.end() && found->second.written_off.erase(cuda)) {
+            // Written off while it was queued or running (start_plan_builds):
+            // already taken off `outstanding`, and its card given up.
+        } else if (found != plan_builds_.end()) {
             auto& build = found->second;
             if (wanted && failure.empty()) {
                 build.cards[cuda] = true;

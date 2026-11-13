@@ -718,6 +718,10 @@ void validate_numeric_ranges(const Config& c) {
             {"gpu_recovery_execution_failures", c.defaults.gpu_recovery_execution_failures}})
         if (value < 1 || value > 3600)
             invalid_scalar(std::string("[defaults] ") + key, std::to_string(value), "1..3600");
+    // (below 10 s a card busy with one long call would read as dead)
+    if (c.defaults.gpu_hang_seconds != 0 && (c.defaults.gpu_hang_seconds < 10 || c.defaults.gpu_hang_seconds > 3600))
+        invalid_scalar("[defaults] gpu_hang_seconds", std::to_string(c.defaults.gpu_hang_seconds),
+                       "0 (cards are not watched for hangs) or 10..3600");
     if (c.defaults.test_fault_inject < 0 || c.defaults.test_fault_inject > 4)
         invalid_scalar("[defaults] test_fault_inject", std::to_string(c.defaults.test_fault_inject),
                        "0 (off), 1 (sticky), 2 (hardware), 3 (stage failure), or 4 (OOM)");
@@ -1140,6 +1144,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.gpu_recovery_shutdown_seconds = get_or<int>(*s, "gpu_recovery_shutdown_seconds", c.defaults.gpu_recovery_shutdown_seconds);
         c.defaults.gpu_recovery_probe_attempts = get_or<int>(*s, "gpu_recovery_probe_attempts", c.defaults.gpu_recovery_probe_attempts);
         c.defaults.gpu_recovery_execution_failures = get_or<int>(*s, "gpu_recovery_execution_failures", c.defaults.gpu_recovery_execution_failures);
+        c.defaults.gpu_hang_seconds = get_or<int>(*s, "gpu_hang_seconds", c.defaults.gpu_hang_seconds);
         c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);
         c.defaults.nvenc_max_sessions    = get_or<int>(*s, "nvenc_max_sessions",    c.defaults.nvenc_max_sessions);
         c.defaults.nvenc_max_width = get_or<int>(*s, "nvenc_max_width", c.defaults.nvenc_max_width);

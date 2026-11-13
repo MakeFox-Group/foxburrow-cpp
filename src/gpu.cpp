@@ -129,6 +129,8 @@ void Gpu::stop_probes() {
     // it unconditionally.
     nvml_stop_.store(true, std::memory_order_release);
     if (nvml_probe_thread_.joinable()) nvml_probe_thread_.join();
+    // (the pulse thread is told to end and is not waited for: see start_pulse)
+    if (pulse_) pulse_->stop.store(true, std::memory_order_release);
     recovery_probe_stop_.store(true, std::memory_order_release);
     if (recovery_probe_thread_.joinable()) recovery_probe_thread_.join();
     bus_ = nullptr;
@@ -2910,6 +2912,106 @@ void Gpu::append_thermal_trace(int core_c, int mem_margin_c, int gpu_margin_c,
       << ',' << slowdown_margin_c << ',' << watts
       << ',' << (throttling ? 1 : 0) << '\n';
     f.flush();   // the whole point: it must be on disk before the card dies
+}
+
+// ---------------------------------------------------------------------------
+// THE CARD'S PULSE (see gpu.hpp, start_pulse).
+// ---------------------------------------------------------------------------
+namespace {
+// Between two beats.
+constexpr auto kPulseInterval = std::chrono::seconds(5);
+// Beats that came back with an error, in a row, before the card is taken to
+// have stopped answering. Half a minute of nothing but errors: a launch that
+// fails once under driver starvation is not that ("CUDA error: unknown error",
+// see is_sticky_gpu_fault), and the card serves right through it.
+constexpr int kPulseBadBeats = 6;
+// Beats answered without error, in a row, before a card the pulse took offline
+// is brought back.
+constexpr int kPulseGoodBeats = 3;
+
+std::int64_t pulse_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+void Gpu::start_pulse(int hang_seconds) {
+    if (hang_seconds <= 0 || pulse_) return;
+    pulse_hang_ms_ = 1000LL * hang_seconds;
+    pulse_ = std::make_shared<PulseState>();
+    const int device = cuda_index_;
+    // Detached, and holding nothing of this object: a beat on a dead card
+    // never returns, and a thread that may never return cannot be joined.
+    std::thread([state = pulse_, device] {
+        try {
+            // Its own stream and its own few bytes, made once and kept for the
+            // life of the process: neither is ever seen by the arena, which
+            // records the streams that used ITS blocks, and neither is destroyed.
+            cudaStream_t stream = nullptr;
+            void* bytes = nullptr;
+            cudaError_t error = cudaSetDevice(device);
+            if (error == cudaSuccess) error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            if (error == cudaSuccess) error = cudaMalloc(&bytes, 4096);
+            if (error != cudaSuccess) {
+                spdlog::warn("[cuda:{}] pulse: could not be set up ({}); this card is not watched for hangs",
+                             device, cudaGetErrorString(error));
+                return;
+            }
+            spdlog::info("[cuda:{}] pulse: started", device);
+            while (!state->stop.load(std::memory_order_acquire)) {
+                state->beat_started_ms.store(pulse_now_ms(), std::memory_order_release);
+                error = cudaMemsetAsync(bytes, 0, 64, stream);
+                if (error == cudaSuccess) error = cudaStreamSynchronize(stream);
+                state->beat_started_ms.store(0, std::memory_order_release);
+                if (error == cudaSuccess) {
+                    state->bad_beats.store(0, std::memory_order_release);
+                    state->good_beats.fetch_add(1, std::memory_order_acq_rel);
+                } else {
+                    state->last_error.store(static_cast<int>(error), std::memory_order_release);
+                    state->good_beats.store(0, std::memory_order_release);
+                    state->bad_beats.fetch_add(1, std::memory_order_acq_rel);
+                }
+                const auto next = std::chrono::steady_clock::now() + kPulseInterval;
+                while (!state->stop.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < next)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        } catch (...) {
+            // (nothing above throws but the logger; a pulse must never end the process)
+        }
+    }).detach();
+}
+
+void Gpu::check_pulse() {
+    if (!pulse_) return;
+    const auto started = pulse_->beat_started_ms.load(std::memory_order_acquire);
+    const auto silent_ms = started > 0 ? pulse_now_ms() - started : 0;
+    const bool silent = silent_ms >= pulse_hang_ms_;
+    const int bad = pulse_->bad_beats.load(std::memory_order_acquire);
+    const bool failing = bad >= kPulseBadBeats;
+    if (pulse_lost_reason_.empty()) {
+        if (!silent && !failing) return;
+        // (a card already out of service for a reason of its own keeps that
+        // reason; it is looked at again once it is back)
+        if (power_status() != Power::Online) return;
+        pulse_lost_reason_ = silent
+            ? fmt::format("card stopped answering: no reply to a pulse for {} s", silent_ms / 1000)
+            : fmt::format("card stopped answering: {} pulses in a row failed (cuda error {})",
+                          bad, pulse_->last_error.load(std::memory_order_acquire));
+        pulse_->good_beats.store(0, std::memory_order_release);
+        spdlog::error("[cuda:{}] {}; taking the card OFFLINE (its work is given back to the bot; "
+                      "the burrow's other cards go on)", cuda_index_, pulse_lost_reason_);
+        go_offline(pulse_lost_reason_);
+        return;
+    }
+    if (silent || failing || pulse_->good_beats.load(std::memory_order_acquire) < kPulseGoodBeats) return;
+    // Answering again. Brought back only if it is still offline for the
+    // pulse's reason: a fault found since has its own way back.
+    if (power_status() == Power::Offline && offline_reason() == pulse_lost_reason_) {
+        spdlog::warn("[cuda:{}] pulse: the card answers again ({} beats in a row); bringing it back ONLINE",
+                     cuda_index_, kPulseGoodBeats);
+        go_online();
+    }
+    pulse_lost_reason_.clear();
 }
 
 void Gpu::start_nvml_probe() {

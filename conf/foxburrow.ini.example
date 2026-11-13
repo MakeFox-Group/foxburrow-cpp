@@ -209,6 +209,11 @@ materialise_threads = 0
 gpu_recovery_shutdown_seconds = 120
 gpu_recovery_probe_attempts = 3
 gpu_recovery_execution_failures = 3
+# A card that stops answering (dead firmware: no error, its calls just never
+# return) is taken offline once it has been silent this many seconds, and its
+# work is given back to the bot; the burrow's other cards go on. It comes back
+# by itself if it answers again. 0 = cards are not watched; otherwise 10..3600.
+gpu_hang_seconds = 30
 
 # Fleet-wide request/scheduling defaults. Each of these is also accepted per
 # card in a [GPU-<uuid>] section, which overrides the value here.

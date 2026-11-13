@@ -1204,9 +1204,10 @@ void SchedulerDriver::plan_worker() {
         const auto state = task.stage->state();
         // (nor is a replay begun on a card that has gone offline since it was
         // queued: on one that has stopped answering it would never end)
+        const bool card_online =
+            Gpus::instance().lane(task.lane).card().power_status() == Gpu::Power::Online;
         const bool wanted = (state == StageState::Ready || (task.ahead && state == StageState::Pending))
-            && owner && !terminal_job(owner)
-            && Gpus::instance().lane(task.lane).card().power_status() == Gpu::Power::Online;
+            && owner && !terminal_job(owner) && card_online;
         if (wanted) {
             // (a replay made ahead decides nothing that lasts: see
             // set_ahead_plan_replay)
@@ -1255,7 +1256,10 @@ void SchedulerDriver::plan_worker() {
                 // enough throws in a row, the card is given up for the stage
                 // (start_plan_builds).
                 build.cards.erase(cuda);
-                if (task_ahead) {
+                // (a replay made ahead that was only skipped, its card being
+                // offline, did not fail: it is asked again, ahead, if the
+                // card comes back)
+                if (task_ahead && card_online) {
                     // A replay made ahead of the stage's turn is a saving, not
                     // the stage's fate: not counted, and not made ahead again.
                     // Once the stage is ready the card is asked for in the

@@ -131,6 +131,12 @@ void Gpu::stop_probes() {
     if (nvml_probe_thread_.joinable()) nvml_probe_thread_.join();
     // (the pulse thread is told to end and is not waited for: see start_pulse)
     stop_pulse();
+    // A pulse action still out is given a moment to end before the bus goes
+    // from under it. One stuck on a dead card never ends: it has loaded the
+    // bus pointer it uses, and main() ends the process without tearing this
+    // object down (pulse_acting).
+    for (int waited = 0; waited < 40 && pulse_acting(); ++waited)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     recovery_probe_stop_.store(true, std::memory_order_release);
     if (recovery_probe_thread_.joinable()) recovery_probe_thread_.join();
     bus_ = nullptr;
@@ -2616,6 +2622,7 @@ void Gpu::go_offline(std::string reason, bool announce) {
         // original. error_count_/last_error_at_ still track every call.
         if (prev != Power::Offline) {
             offline_reason_ = std::move(reason);
+            offline_announced_ = announce;
         }
         last_error_at_  = std::chrono::steady_clock::now();
     }
@@ -2632,14 +2639,33 @@ void Gpu::go_offline(std::string reason, bool announce) {
 }
 
 void Gpu::announce_offline_() {
-    if (!bus_) return;
+    auto* bus = bus_.load(std::memory_order_acquire);
+    if (!bus) return;
     const std::string why = offline_reason();
     for (int lane : lane_indices_) {
         GpuOffline event{lane, why, {}};
         for (const auto& job : WorkQueue::instance().jobs_on_execution_lane(lane))
             event.affected.emplace_back(job);
-        bus_->publish(event);
+        bus->publish(event);
     }
+}
+
+std::int64_t Gpu::go_offline_for_pulse_(std::string reason) {
+    std::lock_guard lifecycle(lifecycle_mu_);
+    bool announce = false;
+    std::int64_t errors = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        const auto prev = power_.exchange(Power::Offline, std::memory_order_acq_rel);
+        // (first reason wins, as in go_offline)
+        if (prev != Power::Offline) offline_reason_ = std::move(reason);
+        announce = prev != Power::Offline || !offline_announced_;
+        offline_announced_ = true;
+        last_error_at_ = std::chrono::steady_clock::now();
+        errors = error_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    if (announce) announce_offline_();
+    return errors;
 }
 
 void Gpu::mark_runner_unavailable(std::string reason) {
@@ -2680,6 +2706,7 @@ void Gpu::go_online() {
         }
         prev = power_.exchange(Power::Online, std::memory_order_acq_rel);
         offline_reason_.clear();
+        offline_announced_ = false;
     }
     // The fence quarantine for this card is lifted here and ONLY here: a
     // context seen dying latches the guard's per-device poison, and the
@@ -2687,8 +2714,8 @@ void Gpu::go_online() {
     // context is healthy. Without this a recovered card parked one event per
     // module release for the process life (round-7/8 audits).
     foxburrow::unpoison_device(cuda_index());
-    if (prev != Power::Online && bus_) {
-        for (int lane : lane_indices_) bus_->publish(GpuOnline{lane});
+    if (auto* bus = bus_.load(std::memory_order_acquire); prev != Power::Online && bus) {
+        for (int lane : lane_indices_) bus->publish(GpuOnline{lane});
     }
 }
 
@@ -2724,12 +2751,12 @@ void Gpu::set_throttling(bool throttling, int temperature_c, std::string reason,
                      throttling ? "THROTTLING" : "throttle cleared",
                      temperature_c,
                      throttling && !reason.empty() ? " [" + reason + "]" : "");
-        if (bus_) {
+        if (auto* bus = bus_.load(std::memory_order_acquire)) {
             // Lane-keyed like the other GPU events (the bot's gpu_index is a
             // scheduler slot), but the condition is the card's, so every lane
             // on it reports throttling.
             for (int lane : lane_indices_) {
-                bus_->publish(GpuThrottle{lane, temperature_c, throttling, reason});
+                bus->publish(GpuThrottle{lane, temperature_c, throttling, reason});
             }
         }
     }
@@ -2999,7 +3026,14 @@ void Gpu::check_pulse() {
     // host swapping) finds every beat "silent" on its way back. A card counts
     // as silent only once two of this thread's own checks, a second apart and
     // with no gap between them, have both found it so.
-    if (now - pulse_last_check_ms_ > 2000) pulse_dead_since_ms_ = 0;
+    if (now - pulse_last_check_ms_ > 2000) {
+        // (said when it costs a card its count: a watch thread that is always
+        // this slow would never find a hang)
+        if (pulse_dead_since_ms_)
+            spdlog::warn("[cuda:{}] pulse: {} ms between two checks; the card's silence is counted afresh",
+                         cuda_index_, now - pulse_last_check_ms_);
+        pulse_dead_since_ms_ = 0;
+    }
     pulse_last_check_ms_ = now;
     const auto started = pulse_->beat_started_ms.load(std::memory_order_acquire);
     const auto silent_ms = started > 0 ? now - started : 0;
@@ -3040,15 +3074,13 @@ void Gpu::check_pulse() {
     spdlog::error("[cuda:{}] {}; taking the card OFFLINE (its work is given back to the bot; "
                   "the burrow's other cards go on)", cuda_index_, pulse_lost_reason_);
     pulse_act_([this, reason = pulse_lost_reason_] {
-        // A card already offline (quietly, for a reason of its own) keeps its
+        // The card's events are parked from here, not destroyed (go_online
+        // lifts this).
+        foxburrow::poison_device(cuda_index_);
+        // A card already offline quietly, for a reason of its own, keeps its
         // reason, but the bot was never told: it is told now, so that the work
         // on the card is given back and not left to the stall watchdog.
-        const bool was_offline = power_status() == Power::Offline;
-        // No fence is run on the card from here (go_online lifts this).
-        foxburrow::poison_device(cuda_index_);
-        go_offline(reason);
-        if (was_offline) announce_offline_();
-        pulse_offline_errors_.store(error_count(), std::memory_order_release);
+        pulse_offline_errors_.store(go_offline_for_pulse_(reason), std::memory_order_release);
     });
 }
 

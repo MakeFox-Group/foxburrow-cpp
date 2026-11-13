@@ -2847,5 +2847,16 @@ int main(int argc, char** argv) {
         spdlog::shutdown();
         std::_Exit(2);
     }
+    // A pulse action stuck on a card that has stopped answering still holds
+    // its card object: the exit handlers would destroy it under that thread.
+    if (foxburrow::Gpus::initialised()) {
+        for (const auto* card : foxburrow::Gpus::instance().all()) {
+            if (!card->pulse_acting()) continue;
+            spdlog::error("shutdown: cuda:{} never answered its being taken offline; skipping library exit handlers",
+                          card->cuda_index());
+            spdlog::shutdown();
+            std::_Exit(2);
+        }
+    }
     return 0;
 }

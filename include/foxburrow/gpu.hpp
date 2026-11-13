@@ -862,6 +862,11 @@ public:
     // Ends the pulse (the thread is told, not waited for) and check_pulse
     // with it. Called when the daemon begins to shut down.
     void                stop_pulse();
+    // A decision of the pulse's is still being carried out (it may be stuck
+    // on the card for good). main() asks at exit: with one out, the process
+    // ends without its exit handlers, which would tear this object down
+    // under that thread.
+    bool                pulse_acting() const { return pulse_acting_.load(std::memory_order_acquire); }
 
     // EXPECTATIONS §8: "self-corrects … advertises online when probe
     // passes." Spawns a recovery probe thread (1 thread per Gpu max,
@@ -978,7 +983,9 @@ private:
     int                 cc_   = 0;
     int                 numa_node_ = -1;
 
-    EventBus*           bus_ = nullptr;  // nullable for tests; not owned
+    // Nullable for tests; not owned. Atomic: stop_probes clears it while a
+    // pulse action (pulse_act_) may still be publishing; every user loads it once.
+    std::atomic<EventBus*> bus_{nullptr};
 
     std::atomic<Power>  power_{Power::Online};
     std::atomic<std::int64_t> error_count_{0};
@@ -1037,10 +1044,18 @@ private:
     void                pulse_act_(std::function<void()> action);
     // Tells the bus the card is offline, with the jobs on its lanes (go_offline's announcement).
     void                announce_offline_();
+    // The pulse's go_offline: announced, also when the card was already
+    // offline but the bus never told (taken offline quietly). Returns
+    // error_count() as this call left it, read under the same lock as the
+    // transition, so an error counted from then on is seen as a later one.
+    std::int64_t        go_offline_for_pulse_(std::string reason);
 
     mutable std::mutex  state_mu_;
     bool               runner_unavailable_ = false;
     std::string         offline_reason_;
+    // The bus has been told of the card's present offline state (cleared by
+    // go_online). A card taken offline quietly has it false.
+    bool                offline_announced_ = false;
     std::chrono::steady_clock::time_point last_error_at_{};
     std::chrono::steady_clock::time_point last_teardown_at_{};
 

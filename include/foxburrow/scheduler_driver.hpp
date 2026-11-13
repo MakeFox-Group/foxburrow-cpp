@@ -231,12 +231,13 @@ private:
         // succeed: not made ahead again, and asked for in the ordinary way
         // once the stage is ready.
         std::unordered_set<int> ahead_failed;
-        // Cards that went offline with a replay of this stage queued or
-        // running on them. The replay was taken off `outstanding` then and the
-        // card given up (a replay on a dead card never returns, and the stage
-        // would never have been placed on its other cards); if it does return,
-        // it finds its card here and counts for nothing.
-        std::unordered_set<int> written_off;
+        // cuda index -> the replay (PlanTask::id) queued or running on that
+        // card for this build. A replay that returns and is not the one named
+        // here counts for nothing: it was written off when its card went
+        // offline (start_plan_builds: a replay on a card that has stopped
+        // answering never returns, and its stage would wait for it for good),
+        // or it belongs to a build of this stage that has since been replaced.
+        std::unordered_map<int, std::uint64_t> task_of;
         std::string error;
     };
     // What a pass does with each pooled stage's plans.
@@ -250,7 +251,9 @@ private:
         int lane = -1;
         std::vector<torch::Tensor> inputs;
         bool ahead = false;   // a training job's next segment, replayed while the current one runs
+        std::uint64_t id = 0; // unique; see PlanBuild::task_of
     };
+    std::uint64_t            plan_task_serial_ = 0;   // under plan_mu_
     std::mutex               plan_mu_;        // a leaf: nothing else is taken under it
     std::condition_variable  plan_cv_;        // the workers: a task is queued, or stop
     std::condition_variable  plan_done_cv_;   // the tick: a stage's last replay has finished

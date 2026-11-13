@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -845,16 +846,22 @@ public:
     // start_pulse starts a thread that every few seconds has the card do the
     // smallest piece of work there is (a 64-byte memset on a stream of its
     // own, then waits for it). check_pulse, called four times a second by
-    // main()'s watch thread (which calls nothing on a card, so it goes on
-    // whatever hangs), takes the card offline (announced: the bot takes its jobs back at once)
+    // main()'s watch thread, takes the card offline (announced: the bot takes its jobs back at once)
     // when a beat has gone unanswered for `hang_seconds`, or has come back with
     // an error several times running; and brings it back when the beats answer
     // again, if it was the pulse that took it offline. hang_seconds 0: no pulse.
     //
     // The thread owns nothing of this object (it may be stuck in the driver
     // for good, so it is never joined): it and the card share PulseState.
+    //
+    // What check_pulse decides is carried out on a thread of its own
+    // (pulse_act_): taking a card offline cancels its jobs, which lets go of
+    // tensors on the card, and that may hang with it.
     void                start_pulse(int hang_seconds);
     void                check_pulse();
+    // Ends the pulse (the thread is told, not waited for) and check_pulse
+    // with it. Called when the daemon begins to shut down.
+    void                stop_pulse();
 
     // EXPECTATIONS §8: "self-corrects … advertises online when probe
     // passes." Spawns a recovery probe thread (1 thread per Gpu max,
@@ -1018,8 +1025,18 @@ private:
     std::shared_ptr<PulseState> pulse_;
     std::int64_t        pulse_hang_ms_ = 0;
     // The reason check_pulse took the card offline with; empty when it has not
-    // (only check_pulse's caller, main()'s watch thread, reads or writes it).
+    // (only check_pulse's caller, main()'s watch thread, reads or writes it,
+    // and the two clocks below).
     std::string         pulse_lost_reason_;
+    std::int64_t        pulse_last_check_ms_ = 0;   // check_pulse's own last run
+    std::int64_t        pulse_dead_since_ms_ = 0;   // first of an unbroken run of checks that found the card silent; 0: none
+    // A decision of check_pulse's is being carried out (pulse_act_).
+    std::atomic<bool>   pulse_acting_{false};
+    // error_count() as the pulse's own go_offline left it; -1 until it has returned.
+    std::atomic<std::int64_t> pulse_offline_errors_{-1};
+    void                pulse_act_(std::function<void()> action);
+    // Tells the bus the card is offline, with the jobs on its lanes (go_offline's announcement).
+    void                announce_offline_();
 
     mutable std::mutex  state_mu_;
     bool               runner_unavailable_ = false;

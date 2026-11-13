@@ -137,10 +137,11 @@ public:
         std::chrono::steady_clock::time_point deadline;
         while (!stop.stop_requested()) {
             foxburrow::GpuRecovery::check_probes();
-            // A card that has stopped answering is taken out of service from
-            // here, and not from the scheduler's pass: this thread calls
-            // nothing on a card, so it goes on when one hangs whatever else
-            // is stuck behind it.
+            // A card that has stopped answering is found from here, and not
+            // from the scheduler's pass: this thread calls nothing on a card
+            // (check_pulse only reads the pulse's clocks, and has what it
+            // decides done on another thread), so it goes on when one hangs
+            // whatever else is stuck behind it.
             if (!rebuilding && foxburrow::Gpus::initialised()) {
                 try {
                     for (auto* card : foxburrow::Gpus::instance().all()) card->check_pulse();
@@ -2828,6 +2829,10 @@ int main(int argc, char** argv) {
             }
         }
     server.run();
+    // (the pulses end here, before anything is torn down: a card busy
+    // unwinding is not a card that has stopped answering)
+    if (foxburrow::Gpus::initialised())
+        for (auto* card : foxburrow::Gpus::instance().all()) card->stop_pulse();
     teardown();   // Keep the recovery watchdog alive while CUDA owners unwind.
     shutdown_watcher.request_stop();
     shutdown_watcher.join();

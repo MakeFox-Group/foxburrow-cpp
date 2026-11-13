@@ -130,7 +130,7 @@ void Gpu::stop_probes() {
     nvml_stop_.store(true, std::memory_order_release);
     if (nvml_probe_thread_.joinable()) nvml_probe_thread_.join();
     // (the pulse thread is told to end and is not waited for: see start_pulse)
-    if (pulse_) pulse_->stop.store(true, std::memory_order_release);
+    stop_pulse();
     recovery_probe_stop_.store(true, std::memory_order_release);
     if (recovery_probe_thread_.joinable()) recovery_probe_thread_.join();
     bus_ = nullptr;
@@ -2628,14 +2628,17 @@ void Gpu::go_offline(std::string reason, bool announce) {
     // ?gpu=N and jobs_on_gpu() match on the scheduler slot -- and the hardware
     // fault affects all of them. When Gpu was per-lane this published for one
     // sibling only, leaving the others advertising Online on a dead card.
-    if (prev != Power::Offline && bus_ && announce) {
-        const std::string why = offline_reason();
-        for (int lane : lane_indices_) {
-            GpuOffline event{lane, why, {}};
-            for (const auto& job : WorkQueue::instance().jobs_on_execution_lane(lane))
-                event.affected.emplace_back(job);
-            bus_->publish(event);
-        }
+    if (prev != Power::Offline && announce) announce_offline_();
+}
+
+void Gpu::announce_offline_() {
+    if (!bus_) return;
+    const std::string why = offline_reason();
+    for (int lane : lane_indices_) {
+        GpuOffline event{lane, why, {}};
+        for (const auto& job : WorkQueue::instance().jobs_on_execution_lane(lane))
+            event.affected.emplace_back(job);
+        bus_->publish(event);
     }
 }
 
@@ -2949,9 +2952,13 @@ void Gpu::start_pulse(int hang_seconds) {
             // records the streams that used ITS blocks, and neither is destroyed.
             cudaStream_t stream = nullptr;
             void* bytes = nullptr;
+            // (the setup is the first beat: a card dead before it is watched
+            // never returns from it either)
+            state->beat_started_ms.store(pulse_now_ms(), std::memory_order_release);
             cudaError_t error = cudaSetDevice(device);
             if (error == cudaSuccess) error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
             if (error == cudaSuccess) error = cudaMalloc(&bytes, 4096);
+            state->beat_started_ms.store(0, std::memory_order_release);
             if (error != cudaSuccess) {
                 spdlog::warn("[cuda:{}] pulse: could not be set up ({}); this card is not watched for hangs",
                              device, cudaGetErrorString(error));
@@ -2981,37 +2988,93 @@ void Gpu::start_pulse(int hang_seconds) {
     }).detach();
 }
 
+void Gpu::stop_pulse() {
+    if (pulse_) pulse_->stop.store(true, std::memory_order_release);
+}
+
 void Gpu::check_pulse() {
-    if (!pulse_) return;
+    if (!pulse_ || pulse_->stop.load(std::memory_order_acquire)) return;
+    const auto now = pulse_now_ms();
+    // A process that was itself not running (stopped, under a debugger, the
+    // host swapping) finds every beat "silent" on its way back. A card counts
+    // as silent only once two of this thread's own checks, a second apart and
+    // with no gap between them, have both found it so.
+    if (now - pulse_last_check_ms_ > 2000) pulse_dead_since_ms_ = 0;
+    pulse_last_check_ms_ = now;
     const auto started = pulse_->beat_started_ms.load(std::memory_order_acquire);
-    const auto silent_ms = started > 0 ? pulse_now_ms() - started : 0;
+    const auto silent_ms = started > 0 ? now - started : 0;
     const bool silent = silent_ms >= pulse_hang_ms_;
     const int bad = pulse_->bad_beats.load(std::memory_order_acquire);
     const bool failing = bad >= kPulseBadBeats;
-    if (pulse_lost_reason_.empty()) {
-        if (!silent && !failing) return;
-        // (a card already out of service for a reason of its own keeps that
-        // reason; it is looked at again once it is back)
-        if (power_status() != Power::Online) return;
-        pulse_lost_reason_ = silent
-            ? fmt::format("card stopped answering: no reply to a pulse for {} s", silent_ms / 1000)
-            : fmt::format("card stopped answering: {} pulses in a row failed (cuda error {})",
-                          bad, pulse_->last_error.load(std::memory_order_acquire));
-        pulse_->good_beats.store(0, std::memory_order_release);
-        spdlog::error("[cuda:{}] {}; taking the card OFFLINE (its work is given back to the bot; "
-                      "the burrow's other cards go on)", cuda_index_, pulse_lost_reason_);
-        go_offline(pulse_lost_reason_);
+    if (!silent && !failing) {
+        pulse_dead_since_ms_ = 0;
+        if (pulse_lost_reason_.empty() || pulse_acting_.load(std::memory_order_acquire)) return;
+        if (pulse_->good_beats.load(std::memory_order_acquire) < kPulseGoodBeats) return;
+        // Answering again. Brought back only if nothing else has found fault
+        // with it since: still offline for the pulse's reason, and not one
+        // error counted after the pulse's own (a fault reported while it was
+        // offline keeps the first reason, the pulse's, and would be lost).
+        const auto errors = pulse_offline_errors_.load(std::memory_order_acquire);
+        if (power_status() == Power::Offline && offline_reason() == pulse_lost_reason_
+            && errors >= 0 && error_count() == errors) {
+            spdlog::warn("[cuda:{}] pulse: the card answers again ({} beats in a row); bringing it back ONLINE",
+                         cuda_index_, kPulseGoodBeats);
+            pulse_act_([this] { go_online(); });
+        }
+        pulse_lost_reason_.clear();
         return;
     }
-    if (silent || failing || pulse_->good_beats.load(std::memory_order_acquire) < kPulseGoodBeats) return;
-    // Answering again. Brought back only if it is still offline for the
-    // pulse's reason: a fault found since has its own way back.
-    if (power_status() == Power::Offline && offline_reason() == pulse_lost_reason_) {
-        spdlog::warn("[cuda:{}] pulse: the card answers again ({} beats in a row); bringing it back ONLINE",
-                     cuda_index_, kPulseGoodBeats);
-        go_online();
+    if (!pulse_dead_since_ms_) pulse_dead_since_ms_ = now;
+    if (now - pulse_dead_since_ms_ < 1000) return;
+    if (pulse_acting_.load(std::memory_order_acquire)) return;
+    // (taken offline by the pulse already, and still offline: nothing more.
+    // One that something else has brought back while it is still silent is
+    // taken offline again.)
+    if (!pulse_lost_reason_.empty() && power_status() != Power::Online) return;
+    pulse_lost_reason_ = silent
+        ? fmt::format("card stopped answering: no reply to a pulse for {} s", silent_ms / 1000)
+        : fmt::format("card stopped answering: {} pulses in a row failed (cuda error {})",
+                      bad, pulse_->last_error.load(std::memory_order_acquire));
+    pulse_->good_beats.store(0, std::memory_order_release);
+    pulse_offline_errors_.store(-1, std::memory_order_release);
+    spdlog::error("[cuda:{}] {}; taking the card OFFLINE (its work is given back to the bot; "
+                  "the burrow's other cards go on)", cuda_index_, pulse_lost_reason_);
+    pulse_act_([this, reason = pulse_lost_reason_] {
+        // A card already offline (quietly, for a reason of its own) keeps its
+        // reason, but the bot was never told: it is told now, so that the work
+        // on the card is given back and not left to the stall watchdog.
+        const bool was_offline = power_status() == Power::Offline;
+        // No fence is run on the card from here (go_online lifts this).
+        foxburrow::poison_device(cuda_index_);
+        go_offline(reason);
+        if (was_offline) announce_offline_();
+        pulse_offline_errors_.store(error_count(), std::memory_order_release);
+    });
+}
+
+// What check_pulse decides is done here, on a thread of its own: taking a
+// card offline tells the bot and cancels the card's jobs, which lets go of
+// tensors that live on the card, and on a card that has stopped answering
+// that may never return. The watch thread, which also hears SIGTERM and keeps
+// the recovery deadline, must not be the one stuck there.
+void Gpu::pulse_act_(std::function<void()> action) {
+    pulse_acting_.store(true, std::memory_order_release);
+    try {
+        std::thread([this, action = std::move(action)] {
+            try {
+                action();
+            } catch (const std::exception& error) {
+                try { spdlog::error("[cuda:{}] pulse: {}", cuda_index_, error.what()); } catch (...) {}
+            } catch (...) {
+            }
+            pulse_acting_.store(false, std::memory_order_release);
+        }).detach();
+    } catch (const std::exception& error) {
+        pulse_acting_.store(false, std::memory_order_release);
+        spdlog::error("[cuda:{}] pulse: no thread to act on ({}); tried again at the next check",
+                      cuda_index_, error.what());
+        pulse_lost_reason_.clear();
     }
-    pulse_lost_reason_.clear();
 }
 
 void Gpu::start_nvml_probe() {

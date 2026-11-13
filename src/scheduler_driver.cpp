@@ -947,6 +947,10 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // written off below: on a card that has stopped answering it never
     // returns, and its stage, placed only once every replay has ended, would
     // wait for it for good with its other cards idle (glucose, 2026-11-13).
+    // The card is not given up for the stage, only forgotten: it is asked
+    // again if it comes back, like a card whose replay was skipped
+    // (plan_worker), and a stage whose only replay was on it is asked for on
+    // the cards that will take it now.
     std::unordered_set<int> offline;
     for (const auto* card : gpus.all())
         if (card->power_status() == Gpu::Power::Offline) offline.insert(card->cuda_index());
@@ -961,11 +965,10 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                         ++card;
                         continue;
                     }
-                    // (stays in plan_asked_, as a card given up does: not queued again)
-                    build.written_off.insert(card->first);
-                    build.given_up.insert(card->first);
-                    if (build.error.empty()) build.error = "the card went offline while the stage's plan was being built";
-                    --build.outstanding;
+                    build.task_of.erase(card->first);
+                    if (const auto asked = plan_asked_.find(id); asked != plan_asked_.end())
+                        asked->second.erase(card->first);
+                    if (build.outstanding) --build.outstanding;
                     card = build.cards.erase(card);
                 }
             }
@@ -1128,8 +1131,14 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             }
         }
         auto& build = plan_builds_[id];
-        build.cards[gpus.lane(task.lane).card().cuda_index()] = false;
-        ++build.outstanding;
+        const int task_cuda = gpus.lane(task.lane).card().cuda_index();
+        task.id = ++plan_task_serial_;
+        // (a replay of this stage still out on the card, asked for before the
+        // card was last offline, is replaced: it counts for nothing now, and
+        // is not counted twice)
+        if (!build.task_of.count(task_cuda)) ++build.outstanding;
+        build.task_of[task_cuda] = task.id;
+        build.cards[task_cuda] = false;
         // (a replay made ahead takes seconds and nothing is waiting for it:
         // this pass does not give it the moment below)
         if (!task.ahead) queued.push_back(id);
@@ -1223,15 +1232,20 @@ void SchedulerDriver::plan_worker() {
             spdlog::info("[plan-build] stage={} op={} cuda={} elapsed_ms={:.0f}{}{}", id, op, cuda, elapsed,
                          failure.empty() ? "" : " failed: ", failure);
         const bool task_ahead = task.ahead;
+        const auto task_id = task.id;
         task = {};   // the stage and its inputs are let go outside the lock
         bool wake_tick = false;
         lock.lock();
-        if (const auto found = plan_builds_.find(id);
-            found != plan_builds_.end() && found->second.written_off.erase(cuda)) {
-            // Written off while it was queued or running (start_plan_builds):
-            // already taken off `outstanding`, and its card given up.
-        } else if (found != plan_builds_.end()) {
+        const auto found = plan_builds_.find(id);
+        const auto mine = found == plan_builds_.end() ? decltype(found->second.task_of.end()){}
+                                                      : found->second.task_of.find(cuda);
+        if (found == plan_builds_.end() || mine == found->second.task_of.end() || mine->second != task_id) {
+            // Not the replay its build is waiting for on this card: written
+            // off when the card went offline (start_plan_builds), or of a
+            // build since replaced. Already off `outstanding`; counts for nothing.
+        } else {
             auto& build = found->second;
+            build.task_of.erase(mine);
             if (wanted && failure.empty()) {
                 build.cards[cuda] = true;
                 build.failures.erase(cuda);
@@ -1254,7 +1268,8 @@ void SchedulerDriver::plan_worker() {
                     build.again.push_back(cuda);
                 }
             }
-            if (--build.outstanding == 0) {
+            if (build.outstanding) --build.outstanding;
+            if (build.outstanding == 0) {
                 wake_tick = std::exchange(build.wake_on_done, false) || !failure.empty();
                 plan_done_cv_.notify_all();
             }

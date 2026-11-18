@@ -1311,7 +1311,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // jobs' results between their stages is let go within it); once the
         // stage is forcing, it is refused for good and the bot takes the job
         // to another burrow. Left to wait, it sat until the job was cancelled
-        // or the bot's stall watchdog took it (maltose 2026-11-17, a regional
+        // or the stall watchdog took it (maltose 2026-11-17, a regional
         // 2048x2048 hires denoise, five minutes a time).
         if (at_rest_refusals > 0 && structural_fits == at_rest_refusals && !wait) {
             if (urg.phase != foxburrow::UrgencyPhase::Forcing)

@@ -4,6 +4,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/scheduler.hpp"   // gpu_op_allowed
 
+#include <c10/cuda/CUDAFunctions.h>
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
@@ -156,6 +157,11 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
         if (const auto throws = s.card_throws.find(key); throws != s.card_throws.end() && throws->second >= kAttempts)
             return Outcome::NotThisCard;
     }
+    // This thread has no CUDA context of its own until it is given one, and
+    // the first library call that asks which device is current says so in
+    // the driver's error log ("No CUDA context is current to the calling
+    // thread"). The card whose plans are about to be built is made current.
+    c10::cuda::set_device(static_cast<c10::DeviceIndex>(card.cuda_index()));
     const auto begin = std::chrono::steady_clock::now();
     const int max_edge = card.max_output_edge() > 0 ? card.max_output_edge() : 4096;
     // Square, tall and wide: the most pixels any of them fits is the ceiling.

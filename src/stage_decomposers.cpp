@@ -24,6 +24,7 @@
 #include "foxburrow/prepared_generate_model.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/pixel_ceiling.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/anima_image.hpp"
@@ -907,6 +908,10 @@ public:
             + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
             + ":" + std::to_string(at::globalContext().deterministicCuDNN())
             + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
+        // (the card's exact picture ceiling is replayed off this build's weights
+        // and prompts the first time a card sees a UNet architecture)
+        sdxl_request_pixel_ceiling(prepared, context->encoded, request, card,
+            request.prepared_sdxl->commitment(), dispatcher_for_generate()->clip_tokenizer());
         return cached_resource_plans(key, [&] {
             return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
                 card, hires_, width_, height_, inputs, dispatcher_for_generate()->clip_tokenizer());
@@ -2543,6 +2548,83 @@ private:
     bool inpaint_;
 };
 
+// Asks for the card's exact Anima picture ceiling (pixel_ceiling.hpp) with what
+// a plain DiT sample stage's plan build has in hand: taken up only for the
+// lightest denoise (text to image, no regions or composition, no LoRA).
+// Nothing here throws into the plan build.
+static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
+    const std::vector<torch::Tensor>& inputs, int width, int height) {
+    try {
+        if (inputs.size() != 4 || width < 8 || height < 8) return;
+        for (const auto& input : inputs)
+            if (!input.defined()) return;
+        const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
+        const auto prepared = identity ? identity->snapshot() : nullptr;
+        if (!prepared || prepared->family != ModelFamily::Anima || !prepared->bundle.primary
+            || !prepared->loras.empty()) return;
+        const auto owner = std::dynamic_pointer_cast<GenerateJob>(
+            WorkQueue::instance().get_job_for_stage(stage.id()));
+        if (!owner) return;
+        auto request = owner->params();
+        if (!request.init_image.empty() || !request.init_mask.empty() || !request.end_image.empty()
+            || generate_needs_advanced_cond(request)) return;
+        // The starting latent is the picture's: an eighth a side, last two extents.
+        const auto latent = inputs[3].sizes().vec();
+        if (latent.size() < 2 || latent[latent.size() - 2] != height / 8
+            || latent[latent.size() - 1] != width / 8) return;
+        // The stage is read on a background thread: held for as long as that takes.
+        std::shared_ptr<Stage> held;
+        for (const auto& candidate : WorkQueue::instance().stages_of(stage.job_id()))
+            if (candidate && candidate->id() == stage.id()) held = candidate;
+        if (!held) return;
+        struct Shape {
+            std::vector<std::int64_t> sizes;
+            c10::ScalarType dtype;
+        };
+        std::vector<Shape> shapes;
+        std::size_t text = 0;
+        for (std::size_t index = 0; index < inputs.size(); ++index) {
+            shapes.push_back({inputs[index].sizes().vec(), inputs[index].scalar_type()});
+            if (index < 3) text += static_cast<std::size_t>(inputs[index].numel());
+        }
+        request.prepared_host = prepared;
+        request.resolved_loras = prepared->loras;
+        request.hires_upscale = 1.0f;
+        const auto architecture = prepared->bundle.primary.content_tag()
+            + ":fp8=" + std::to_string(runtime_tuning().anima.fp8_enabled)
+            + ":stream=" + std::to_string(runtime_tuning().stream_always("anima_dit"));
+        PixelCeilingRequest asking;
+        asking.family = ModelFamily::Anima;
+        asking.weights = architecture;
+        asking.text_weight = text;
+        asking.step = 16;   // an eighth for the latent, two more for the DiT's patch
+        asking.architecture = [architecture] { return architecture; };
+        asking.smallest_plan = [held, prepared, request, shapes, card = &card](int w, int h) {
+            auto sized = request;
+            sized.width = w;
+            sized.height = h;
+            std::vector<torch::Tensor> metadata;
+            for (std::size_t index = 0; index < shapes.size(); ++index) {
+                auto sizes = shapes[index].sizes;
+                if (index == 3) {
+                    sizes[sizes.size() - 2] = h / 8;
+                    sizes[sizes.size() - 1] = w / 8;
+                }
+                metadata.push_back(torch::empty(sizes,
+                    torch::TensorOptions().dtype(shapes[index].dtype).device(torch::kMeta)));
+            }
+            const auto plans = AnimaPipeline::resource_plans(*held, *card, metadata, sized, w, h);
+            std::size_t smallest = 0;
+            for (const auto& plan : plans)
+                if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
+            return smallest;
+        };
+        request_pixel_ceiling(card, std::move(asking));
+    } catch (const std::exception& error) {
+        spdlog::warn("[pixel-ceiling] cuda={} family=anima: asking failed: {}", card.cuda_index(), error.what());
+    }
+}
+
 class AnimaDitSampleStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -2581,6 +2663,7 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
+        request_anima_pixel_ceiling(*this, card, inputs, width_, height_);
         return image_family_resource_plans(*this, card, inputs, width_, height_);
     }
 

@@ -24,6 +24,7 @@
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/gpu_class.hpp"
+#include "foxburrow/pixel_ceiling.hpp"   // the cards' exact picture ceilings
 #include "foxburrow/family_traits.hpp"
 #include "foxburrow/pixel_profiles.hpp"   // measured term of the pixel advertisement
 #include "foxburrow/clip_l.hpp"
@@ -67,6 +68,7 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <map>
 #include <set>
 #include <unordered_set>
 
@@ -3168,7 +3170,13 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     const std::size_t px = card.host_pixels(bytes_per_pixel, /*keep_reserve=*/0,
                                             ComponentSizes::unet_bytes);
     if (px == SIZE_MAX) return 0;   // no arena → advertise nothing rather than everything
-    return std::min<std::size_t>(px, kSdxlPixelCeiling);
+    // The formula leaves out the UNet the denoise keeps resident, and says 8
+    // megapixels of a 12 GB card whose exact plans stop near 4. Once the card's
+    // exact figure has been worked out (pixel_ceiling.hpp), that bounds it.
+    std::size_t ceiling = std::min<std::size_t>(px, kSdxlPixelCeiling);
+    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), ModelFamily::SDXL, card.placeable_vram()))
+        ceiling = std::min(ceiling, exact);
+    return ceiling;
 }
 
 // D14's replacement: the SAME budget formula, fed by the family's OWN
@@ -3204,8 +3212,15 @@ std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
         static_cast<double>(formula_px) * t.gate_bpp);
     const std::size_t measured_px =
         measured_feasible_pixels(fam.c_str(), budget);
-    return std::min<std::size_t>(std::max(formula_px, measured_px),
-                                 kPixelCeiling);
+    std::size_t ceiling = std::min<std::size_t>(std::max(formula_px, measured_px),
+                                                kPixelCeiling);
+    // (Bounded by the card's exact figure for the family once that has been
+    // worked out, as worker_pixel_ceiling_locked is: the measured term above
+    // can raise the formula, and neither knows what the family's exact plans
+    // take.)
+    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), t.family, card.placeable_vram()))
+        ceiling = std::min(ceiling, exact);
+    return ceiling;
 }
 
 std::vector<std::pair<std::string, std::size_t>>
@@ -3229,6 +3244,16 @@ Dispatcher::worker_family_pixels(int worker_index) const {
         }
     }
     return out;
+}
+
+std::vector<std::pair<std::string, std::size_t>> Dispatcher::capability_pixel_limits() const {
+    std::map<std::string, std::size_t> most;
+    for (int index = 0; index < static_cast<int>(workers_.size()); ++index)
+        for (const auto& [capability, pixels] : worker_family_pixels(index)) {
+            auto& best = most[capability];
+            best = std::max(best, pixels);
+        }
+    return {most.begin(), most.end()};
 }
 
 Dispatcher::PixelLimits Dispatcher::pixel_limits() const

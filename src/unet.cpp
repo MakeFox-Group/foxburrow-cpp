@@ -282,40 +282,10 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     const auto k = to_k->forward(region_embeds).view({N, -1, H, D}).transpose(1, 2);   // [N, H, 77, D]
     const auto v = to_v->forward(region_embeds).view({N, -1, H, D}).transpose(1, 2);
 
-    // Spatial masks at this query grid (mask: [N,1,lh,lw], lh*lw == seq_len).
-    const auto mask = state->mask_for_seq_len(seq_len).reshape({N, seq_len, 1});
-
-    // ONE REGION AT A TIME, summed as it goes.
-    //
-    // The regions were attended as one batch: the query copied N times, an
-    // [N, H, seq, D] result, its merged copy and its masked copy, all alive
-    // together. Every one of those is N times the size of anything else the
-    // UNet allocates at that grid, and at a 2048 hires pass (seq 16384) three
-    // regions put some 335 MiB on the denoise stage's plan -- the difference
-    // between a plan that a 12 GB card admits and one that no card on maltose
-    // ever did (jobs 34483739.., 2026-11-17: the stage waited until cancelled).
-    // Nothing needs the regions side by side: each one's attention reads only
-    // its own K/V, and the composite is a sum over regions.
-    //
-    // The same arithmetic as regional_composite: each region's masked output is
-    // formed at the working precision, the sum over regions is carried in fp32
-    // in region order, and it is rounded once at the end. (Byte for byte what
-    // the batched reduction gave for up to four regions, which is as many
-    // partial sums as that kernel keeps; from five up it may have added them
-    // in another order, and the last bit of the sum can differ from it.)
-    // ADDBASE is applied by the caller (forward), which owns the base K/V, so no base here.
-    torch::Tensor sum;
-    for (int64_t region = 0; region < N; ++region) {
-        auto attn = foxburrow::managed_attention(
-            q, k.narrow(0, region, 1), v.narrow(0, region, 1),
-            /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
-        // [1, H, seq, D] → [1, seq, H*D]
-        attn = attn.transpose(1, 2).contiguous().view({1, seq_len, inner});
-        const auto masked = (attn * mask.narrow(0, region, 1).to(attn.dtype())).to(torch::kFloat);
-        if (region == 0) sum = masked;
-        else sum += masked;
-    }
-    return sum.to(x.scalar_type());
+    // One region at a time, composited by the spatial masks at this query grid
+    // (mask: [N,1,lh,lw], lh*lw == seq_len): see regional_attend. ADDBASE is
+    // applied by the caller (forward), which owns the base K/V, so no base here.
+    return regional_attend(q, k, v, state->mask_for_seq_len(seq_len));
 }
 
 torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context,

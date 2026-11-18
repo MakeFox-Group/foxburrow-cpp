@@ -21,6 +21,7 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/pixel_ceiling.hpp"
 
 #include <ATen/Context.h>
 
@@ -865,5 +866,48 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         hires && request.hires_steps > 0 ? request.hires_steps : request.steps,
         producer ? "build" : "reuse", elapsed);
     return plans;
+}
+
+void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepared,
+    const SDXLPipeline::EncodedPrompts& conditioning, const GenerateParams& request,
+    const Gpu& card, const std::string& commitment, const ClipBPE& tokenizer) {
+    if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks) || !conditioning.valid()) return;
+    // Only the lightest denoise says where nothing fits any more: anything
+    // else would put the ceiling below what a lighter job can run.
+    const bool lightest = request.init_image.empty() && request.init_mask.empty()
+        && request.end_image.empty() && request.resolved_loras.empty()
+        && request.subseed_strength == 0.0f && !generate_needs_advanced_cond(request)
+        && (!request.prepared_inpaint ||
+            (!request.prepared_inpaint->active && !request.prepared_inpaint->full_res))
+        && std::ranges::all_of(conditioning.by_text, [](const auto& entry) {
+               return entry.second.num_chunks == 1;
+           });
+    if (!lightest) return;
+    PixelCeilingRequest asking;
+    asking.family = ModelFamily::SDXL;
+    asking.weights = commitment;
+    asking.text_weight = conditioning.by_text.size();
+    asking.architecture = [prepared] {
+        auto shape = prepared->unet_blocks
+            ? make_sdxl_unet_shape(*prepared->unet_blocks, prepared->inference_dtype, prepared->unet_tuning)
+            : make_sdxl_unet_shape(*prepared->unet_representation, prepared->inference_dtype, prepared->unet_tuning);
+        return std::to_string(sdxl_unet_layout(shape).hash) + ":"
+             + std::to_string(static_cast<int>(prepared->inference_dtype));
+    };
+    // A plain picture of the size asked: no hires pass, no source.
+    asking.smallest_plan = [prepared, conditioning, request, card = &card, tokenizer = &tokenizer]
+                           (int width, int height) {
+        auto sized = request;
+        sized.width = width;
+        sized.height = height;
+        sized.hires_upscale = 1.0f;
+        const auto plans = build_sdxl_denoise_resource_plans(*prepared, conditioning, sized,
+            *card, /*hires=*/false, width, height, {}, *tokenizer, /*batch_width=*/1);
+        std::size_t smallest = 0;
+        for (const auto& plan : plans)
+            if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
+        return smallest;
+    };
+    request_pixel_ceiling(card, std::move(asking));
 }
 }

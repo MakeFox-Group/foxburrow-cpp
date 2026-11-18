@@ -823,6 +823,10 @@ public:
     // out-of-range / warming workers.
     std::vector<std::pair<std::string, std::size_t>>
     worker_family_pixels(int worker_index) const;
+    // The same per capability for the burrow: the most any of its cards
+    // takes. What the bot routes a family's jobs by (pixel_limits.by_capability);
+    // the two plain figures of pixel_limits() are SDXL's alone.
+    std::vector<std::pair<std::string, std::size_t>> capability_pixel_limits() const;
 
     // ----- Model residency tracker (phase 4 of the operator-level
     // scheduler rewrite). The placement engine (phase 5) calls

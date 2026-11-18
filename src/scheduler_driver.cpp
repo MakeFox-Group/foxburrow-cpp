@@ -1894,12 +1894,17 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         // Cards whose plan replay kept throwing for this stage are not
         // offered to placement, which would run the replay again here.
+        // They stay kept back for as long as the stage lives, so placement is
+        // told which they are: it counts them as cards that cannot run the
+        // stage, where any other lane kept back is one it may be waiting for.
+        std::set<int> unplannable;
         if (const auto given_up = plans.given_up.find(stage->id()); given_up != plans.given_up.end()) {
             for (const int cuda : given_up->second) {
                 if (cuda < 0 || cuda >= static_cast<int>(Gpus::instance().card_count())) continue;
                 for (const int lane : Gpus::instance().card(cuda).lane_indices()) {
                     excluded.insert(lane);
                     claim_excluded.insert(lane);
+                    unplannable.insert(lane);
                 }
             }
         }
@@ -2182,7 +2187,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     break;
                 }
             }
-            auto decision = scheduler_.place(*stage, excluded, false, inputs);
+            auto decision = scheduler_.place(*stage, excluded, false, inputs, unplannable);
             auto* placement = std::get_if<Placement>(&decision);
             if (!placement) {
                 // Avoid a card that already failed this stage, but never turn
@@ -2224,8 +2229,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // any excluded lane -- OOM-avoided, given up on by plan replay,
                 // refused this pass, outside a cohort's, or held for a building
                 // priority stage -- may be the one it fits, so it waits for a
-                // later pass rather than failing.)
-                if (!reason.transient && excluded.empty()) {
+                // later pass rather than failing. A lane kept back because its
+                // card cannot plan the stage is not one it may fit: placement
+                // has already counted that card as unable to run it.)
+                const bool only_unplannable_kept_back = std::ranges::all_of(excluded, [&](int lane) {
+                    return unplannable.count(lane) > 0;
+                });
+                if (!reason.transient && only_unplannable_kept_back) {
                     ready_pool_.withdraw(original_stage->id());
                     wq.on_stage_failed(original_stage->id(), reason.text);
                 }

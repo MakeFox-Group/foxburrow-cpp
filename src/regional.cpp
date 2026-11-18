@@ -1,4 +1,5 @@
 #include "foxburrow/regional.hpp"
+#include "foxburrow/attention_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
 
 #include <spdlog/spdlog.h>
@@ -415,20 +416,27 @@ thread_local RegionalAttnState* tls_state_ = nullptr;
 RegionalAttnState* current_regional_state() { return tls_state_; }
 void set_current_regional_state(RegionalAttnState* s) { tls_state_ = s; }
 
-torch::Tensor regional_composite(const torch::Tensor& region_out,
-                                 const torch::Tensor& mask,
-                                 const torch::Tensor& base_out,
-                                 float base_ratio)
+torch::Tensor regional_attend(const torch::Tensor& q, const torch::Tensor& k,
+                              const torch::Tensor& v, const torch::Tensor& mask)
 {
-    const auto N     = region_out.size(0);
-    const auto Lq    = region_out.size(1);
-    const auto inner = region_out.size(2);
-    auto m = mask.reshape({N, Lq, 1}).to(region_out.dtype());
-    auto out = reduce_tensor((region_out * m).contiguous(), 0, Fp32Reduction::Sum, true);   // [1, Lq, inner]
-    if (base_out.defined() && base_ratio > 0.0f)
-        out = out * (1.0f - base_ratio) + base_out * base_ratio;
-    (void)inner;
-    return out;
+    const auto N     = k.size(0);
+    const auto H     = q.size(1);
+    const auto Lq    = q.size(2);
+    const auto inner = H * q.size(3);
+    const auto weights = mask.reshape({N, Lq, 1});
+    torch::Tensor sum;
+    c10::ScalarType working = q.scalar_type();
+    for (int64_t region = 0; region < N; ++region) {
+        auto out = managed_attention(q, k.narrow(0, region, 1), v.narrow(0, region, 1),
+                                     /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
+        // [1, H, Lq, Dh] → [1, Lq, H*Dh]
+        out = out.transpose(1, 2).contiguous().view({1, Lq, inner});
+        working = out.scalar_type();
+        const auto masked = (out * weights.narrow(0, region, 1).to(working)).to(torch::kFloat);
+        if (region == 0) sum = masked;
+        else sum += masked;
+    }
+    return sum.to(working);
 }
 
 }  // namespace foxburrow

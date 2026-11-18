@@ -27,6 +27,11 @@ namespace foxburrow {
 struct Schedulable {
     // Temporarily excluded lanes, including rejected physical-card claims.
     std::set<int>   blocked_gpus{};
+    // Lanes of cards on which this stage's plans could not be built (the
+    // driver gave their replay up). They are in blocked_gpus too, and unlike
+    // the rest of it they are not coming back for this stage: placement
+    // counts them as cards that cannot run it, not as cards to wait for.
+    std::set<int>   unplannable_gpus{};
     // PROBE, NOT A DECISION. Suppresses the [placement]/[force] lines.
     //
     // place() is pure, so callers legitimately re-ask it to answer questions
@@ -155,7 +160,8 @@ public:
     PlacementDecision place(const Stage& stage) const;
     // Same, but excluding cards committed to another job (see Schedulable::blocked_gpus).
     PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus,
-                            bool quiet = false, const std::vector<torch::Tensor>& inputs = {}) const;
+                            bool quiet = false, const std::vector<torch::Tensor>& inputs = {},
+                            const std::set<int>& unplannable_gpus = {}) const;
     // A grouped drain may reuse a chosen lane only after EACH member passes
     // the ordinary placement gates there. This does not override a user pin.
     PlacementDecision place_on(const Stage& stage, int gpu_index,

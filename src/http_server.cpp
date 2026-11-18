@@ -3501,6 +3501,14 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         nlohmann::json pl;
         pl["generate"]        = lim.generate_pixels;
         pl["generate_hires"]  = lim.generate_hires_pixels;
+        // Each family by its own figure: the two above are SDXL's, and a bot
+        // that knows this field routes the others by theirs.
+        {
+            nlohmann::json by_capability = nlohmann::json::object();
+            for (const auto& [capability, pixels] : dispatcher.capability_pixel_limits())
+                by_capability[capability] = pixels;
+            pl["by_capability"] = std::move(by_capability);
+        }
         out["pixel_limits"] = std::move(pl);
 
         out["samplers_available"] = build_samplers_available_json();
@@ -5977,6 +5985,12 @@ void handle_one_request(
                             nlohmann::json pl;
                             pl["generate"]       = lim.generate_pixels;
                             pl["generate_hires"] = lim.generate_hires_pixels;
+                            {
+                                nlohmann::json by_capability = nlohmann::json::object();
+                                for (const auto& [capability, pixels] : dispatcher.capability_pixel_limits())
+                                    by_capability[capability] = pixels;
+                                pl["by_capability"] = std::move(by_capability);
+                            }
                             welcome["pixel_limits"] = std::move(pl);
 
                             welcome["samplers_available"] = build_samplers_available_json();

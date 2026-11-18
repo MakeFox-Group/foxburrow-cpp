@@ -246,45 +246,33 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
             const int64_t B = x.size(0), Lq = x.size(1);
             const auto& re = rs->region_embeds;                 // [N, Lk, dim]
             const int64_t N = re.size(0), Lk = re.size(1);
-            // The normalized query over the FULL image is identical for the regional
-            // branch and the ADDBASE branch below, so compute it ONCE and keep the
-            // pre-expand tensor. expand() returns a non-mutating broadcast view, so
-            // q_pre survives intact for qb — this is bit-identical, and it drops one
-            // redundant full-image q_proj GEMM + q_norm per block per step.
-            auto q_pre = q_norm->forward(
-                q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}));               // [B,Lq,H,Dh]
-            auto k = k_norm->forward(k_proj->forward(re).view({N, Lk, n_heads_, head_dim_}));
-            auto v = v_proj->forward(re).view({N, Lk, n_heads_, head_dim_});
-            auto q = q_pre.expand({N, Lq, n_heads_, head_dim_})
-                          .transpose(1, 2).contiguous();                              // [N,H,Lq,Dh]
-            k = k.transpose(1, 2).contiguous();
-            v = v.transpose(1, 2).contiguous();
-            auto o = foxburrow::managed_attention(q, k, v);                       // [N,H,Lq,Dh]
-            // Merge heads BEFORE compositing so the shared regional_composite (which the
-            // SDXL UNet also uses) can do the mask blend + ADDBASE. Bit-identical: the
-            // reduction is over dim 0 across the same N values, so the head layout can't
-            // change the summation order — it just moves this transpose earlier.
-            const int64_t inner = static_cast<int64_t>(n_heads_) * head_dim_;
-            auto o_m = o.transpose(1, 2).contiguous().reshape({N, Lq, inner});         // [N,Lq,inner]
-            auto mask = rs->mask_for_seq_len(Lq).reshape({N, Lq}).to(o.dtype());
+            // The normalized query over the FULL image is the same for every region
+            // and for the ADDBASE branch below: computed ONCE (B==1 on this path).
+            TORCH_CHECK(B == 1, "regional cross-attention takes one sample, got ", B);
+            const auto q = q_norm->forward(
+                    q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}))
+                .transpose(1, 2).contiguous();                                        // [1,H,Lq,Dh]
+            const auto k = k_norm->forward(k_proj->forward(re).view({N, Lk, n_heads_, head_dim_}))
+                .transpose(1, 2).contiguous();                                        // [N,H,Lk,Dh]
+            const auto v = v_proj->forward(re).view({N, Lk, n_heads_, head_dim_})
+                .transpose(1, 2).contiguous();
+            // One region at a time, composited by the spatial masks (shared with
+            // the SDXL UNet: regional_attend).
+            auto composed = regional_attend(q, k, v, rs->mask_for_seq_len(Lq));          // [1,Lq,inner]
             // ADDBASE: a FULL-IMAGE (unmasked) SDPA against the base context, blended into
             // the mask-composited regional output at base_ratio (NOT a masked region).
-            torch::Tensor ob_m;   // [1,Lq,inner] ADDBASE output, heads merged
             if (rs->base_embeds.defined() && rs->base_ratio > 0.0f) {
+                const int64_t inner = static_cast<int64_t>(n_heads_) * head_dim_;
                 const int64_t Lb = rs->base_embeds.size(1);
-                // Reuse the pre-expand query from above (B==1 on this path, so it is
-                // exactly what the base SDPA needs) rather than re-running q_proj+q_norm.
-                auto qb = q_pre.transpose(1, 2).contiguous();                         // [1,H,Lq,Dh]
                 auto kb = k_norm->forward(
                               k_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_}))
                               .transpose(1, 2).contiguous();
                 auto vb = v_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_})
                               .transpose(1, 2).contiguous();
-                auto ob = foxburrow::managed_attention(qb, kb, vb);               // [1,H,Lq,Dh]
-                ob_m = ob.transpose(1, 2).contiguous().reshape({1, Lq, inner});       // [1,Lq,inner]
+                auto ob = foxburrow::managed_attention(q, kb, vb);                    // [1,H,Lq,Dh]
+                const auto ob_m = ob.transpose(1, 2).contiguous().reshape({1, Lq, inner});
+                composed = composed * (1.0f - rs->base_ratio) + ob_m * rs->base_ratio;
             }
-            // Mask composite + ADDBASE blend, shared with the SDXL UNet.
-            auto composed = regional_composite(o_m, mask, ob_m, rs->base_ratio);      // [1,Lq,inner]
             return out_proj->forward(composed);
         }
     }

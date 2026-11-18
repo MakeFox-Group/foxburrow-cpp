@@ -164,29 +164,36 @@ private:
     RegionalAttnState* prev_;
 };
 
-// Composite per-region attention outputs into one, then optionally blend in an
-// unmasked ADDBASE result. Shared by every backbone's regional cross-attention
-// (SDXL UNet CrossAttention, Anima/Cosmos CosmosAttention), which had independently
-// grown the same algorithm.
+// The regional cross-attention itself: the image queries attended to each
+// region's text and the results composited by the regions' spatial masks.
+// Shared by every backbone's regional cross-attention (SDXL UNet
+// CrossAttention, Anima/Cosmos CosmosAttention).
 //
-//   region_out : [N, Lq, inner]  — per-region attention output, HEADS ALREADY MERGED,
-//                                  pre output-projection.
-//   mask       : [N, Lq]         — spatial mask at the query grid; sums to 1 per token.
-//   base_out   : [1, Lq, inner]  — optional ADDBASE (full-image, unmasked) output.
-//   base_ratio : blend weight for base_out; ignored when base_out is undefined or <= 0.
-//   returns    : [1, Lq, inner]  — pre output-projection; caller applies to_out/out_proj.
+//   q       : [1, H, Lq, Dh]  — the image queries, heads split (projected, and
+//                               normalised where the backbone normalises).
+//   k, v    : [N, H, Lk, Dh]  — each region's text keys and values.
+//   mask    : [N, Lq] (or any shape of N*Lq) — spatial mask at the query grid;
+//                               sums to 1 per token.
+//   returns : [1, Lq, H*Dh]   — heads merged, before the output projection.
+//                               The caller blends ADDBASE in and projects.
 //
-// Takes TENSORS, not a RegionalAttnState* — mask_for_seq_len / the grid gate stay at the
-// call site, so this is a pure function with no TLS or layout assumptions.
+// ONE REGION AT A TIME, summed as it goes. The regions used to be attended as
+// one batch: the query copied N times, an [N, H, Lq, Dh] result, its merged
+// copy and its masked copy, all alive together, each N times the size of
+// anything else the backbone allocates at that grid. At a 2048x2048 SDXL hires
+// pass (Lq 16384) three regions put some 335 MiB on the denoise stage's plan:
+// the difference between a plan a 12 GB card admits and one that no card on
+// maltose ever did (jobs 34483739.., 2026-11-17). Nothing needs the regions
+// side by side: each one's attention reads only its own K/V, and the
+// composite is a sum over regions.
 //
-// Callers differ ONLY in head layout: the UNet already composites heads-merged, while
-// Cosmos composites head-split [N,H,Lq,Dh] and must merge (move its final transpose
-// earlier) before calling. That is safe and bit-identical: the reduction is over dim 0
-// across the same N values either way, so the surrounding dim layout cannot change the
-// summation order or result.
-torch::Tensor regional_composite(const torch::Tensor& region_out,
-                                 const torch::Tensor& mask,
-                                 const torch::Tensor& base_out = {},
-                                 float base_ratio = 0.0f);
+// The arithmetic is the batched form's: each region's masked output is formed
+// at the working precision, the sum over regions is carried in fp32 in region
+// order, and it is rounded once at the end. (Byte for byte what the batched
+// reduction gave for up to four regions, which is as many partial sums as
+// that kernel keeps; from five up it may have added them in another order,
+// and the last bit of the sum can differ from it.)
+torch::Tensor regional_attend(const torch::Tensor& q, const torch::Tensor& k,
+                              const torch::Tensor& v, const torch::Tensor& mask);
 
 }  // namespace foxburrow

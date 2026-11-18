@@ -389,6 +389,7 @@ add_library(foxburrow_core STATIC
     src/convolution_plan.cpp
     src/kernel_tuning.cpp
     src/sdxl_resource_plan.cpp
+    src/pixel_ceiling.cpp
     src/demand_tracker.cpp
     src/dit_common.cpp
     src/dispatcher.cpp

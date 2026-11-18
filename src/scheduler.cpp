@@ -488,7 +488,8 @@ PlacementDecision Scheduler::place_on(const Stage& stage, int gpu_index,
 
 PlacementDecision Scheduler::place(const Stage& stage,
                                    const std::set<int>& blocked_gpus,
-                                   bool quiet, const std::vector<torch::Tensor>& inputs) const {
+                                   bool quiet, const std::vector<torch::Tensor>& inputs,
+                                   const std::set<int>& unplannable_gpus) const {
     // Composite execution stages are scheduler-owned and therefore do not
     // have their synthetic physical ID in WorkQueue. Their job_id remains the
     // primary member's admitted owner, which is also the scheduling-policy
@@ -504,6 +505,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     s.stage_id = stage.id();
     s.component_demand = capture_component_demand(stage);
     s.blocked_gpus = blocked_gpus;
+    s.unplannable_gpus = unplannable_gpus;
     s.job_id      = stage.job_id();
     s.attempt_id  = stage.attempt_id();
     s.op_tag      = stage.op_tag();
@@ -844,6 +846,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // Cards that could hold the stage by size and, at rest, still had no plan
     // the ledger would admit.
     int at_rest_refusals = 0, at_rest_lane = -1;
+    // Lanes of cards the stage's plans could not be built on.
+    int unplannable_lanes = 0, unplannable_lane = -1;
     // One line per lane that did not take the stage, for the refusal's text.
     std::vector<std::string> lane_notes;
     bool offline_candidate = false;          // an allowed card was offline: a miss elsewhere is not permanent
@@ -977,6 +981,20 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // wait. Counting every such lane as a reason to wait meant that on a
         // burrow with one card always busy, a stage no card could ever hold
         // was never told so.)
+        // A card the stage's plans could not be built on is not coming back
+        // for this stage: it cannot run it, and it is not a lane kept from
+        // this pass. (Left among the lanes to wait for, it held the stage on
+        // the burrow until the stall watchdog: the driver keeps such a card
+        // back on every pass.)
+        if (sch.unplannable_gpus.count(static_cast<int>(i)) > 0) {
+            if (gpu_op_allowed(static_cast<int>(i), sch.op_tag) && models_allowed(static_cast<int>(i))) {
+                ++unplannable_lanes;
+                if (unplannable_lane < 0) unplannable_lane = static_cast<int>(i);
+                last_reason = lane_tag(gpus, static_cast<int>(i)) + " could not build this stage's plans";
+                lane_notes.push_back(last_reason);
+            }
+            continue;
+        }
         if (!sch.blocked_gpus.empty()
             && sch.blocked_gpus.count(static_cast<int>(i)) > 0) {
             passed_over.push_back(static_cast<int>(i));
@@ -1365,7 +1383,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             account = "no lane takes it:";
             for (const auto& note : lane_notes) account += " [" + note + "]";
         }
-        const int misses = structural_misses + never_fit_lanes + passed_over_misses;
+        const int misses = structural_misses + never_fit_lanes + passed_over_misses + unplannable_lanes;
+        if (structural_miss_lane < 0) structural_miss_lane = unplannable_lane;
         if (misses > 0 && structural_fits == 0 && !wait)
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())
                                 + (offline_candidate
@@ -1402,7 +1421,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // not act on it: a lane kept back may be the one), nor forgotten once
         // given: place() asks a second time when a video's other stages were
         // kept off its DiT's cards, and that asking must get the same answer.
-        const bool every_lane_offered = sch.blocked_gpus.empty();
+        // (A lane kept back because its card cannot plan the stage is not one
+        // of those: it was counted above as a card that cannot run it.)
+        const bool every_lane_offered = std::ranges::all_of(sch.blocked_gpus, [&](int lane) {
+            return sch.unplannable_gpus.count(lane) > 0;
+        });
         const bool only_at_rest = at_rest_refusals > 0 && structural_fits == at_rest_refusals && !wait;
         if (!only_at_rest && every_lane_offered) at_rest_cleared(sch.stage_id);
         if (only_at_rest) {

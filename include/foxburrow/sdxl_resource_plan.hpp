@@ -37,4 +37,12 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer,
     int batch_width = 1);
 
+// Asks for the card's exact SDXL picture ceiling (pixel_ceiling.hpp) with the
+// weights and prompts a denoise stage's plan build has in hand. Taken up only
+// for the lightest denoise: one text chunk a prompt, no regions, no LoRA at
+// the output, no source image.
+void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepared,
+    const SDXLPipeline::EncodedPrompts& conditioning, const GenerateParams& request,
+    const Gpu& card, const std::string& commitment, const ClipBPE& tokenizer);
+
 }

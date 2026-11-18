@@ -191,32 +191,13 @@ private:
 // torchsde's `_randn`: fresh torch::Generator per call, manual_seed(seed),
 // torch::randn into the latent's shape/dtype/device. This is THE reason the
 // port can be bit-faithful — libtorch's randn IS what PyTorch calls.
-//
-// DRAWN ON THE LATENT'S DEVICE, KEPT ON THE HOST. The draw has to be the
-// device's (CUDA's generator is not the CPU's, and A1111 draws on the card);
-// everything the tree then does with it is a handful of fp32 element-wise
-// operations, the same bits on either. The tree keeps up to 45 of these
-// tensors for a whole denoise (W_of's cache), and on the card each of them
-// sat in a workspace block: a block the pool does not split, so a 1 MiB
-// tensor of a size nothing else asks for took whichever larger free block
-// fitted best and held it across the UNet forwards that needed it back. A
-// 2048x2048 hires denoise planned 5,238 MiB of workspace with an SDE sampler
-// against 2,310 with any other (maltose 2026-11-17: the difference between a
-// hires pass that stops at 2048x2048 on a 12 GB card and one that does not).
-// The returned tensor is on the host; the sampler's noise goes back to the
-// card once, as it is handed over (make_brownian_tree_noise_sampler).
 torch::Tensor randn_with_seed(c10::IntArrayRef shape,
                               caffe2::TypeMeta dtype,
                               torch::Device device,
                               std::uint32_t seed)
 {
-    if (device.is_meta()) {
-        // A plan replay: the draw is a device tensor that lives for the copy
-        // to the host and no longer, and the host tensor's contents do not
-        // matter to a replay.
-        { const auto drawn = torch::empty(shape, torch::TensorOptions().dtype(dtype).device(device)); (void)drawn; }
-        return torch::empty(shape, torch::TensorOptions().dtype(dtype).device(torch::kCPU));
-    }
+    if (device.is_meta())
+        return torch::empty(shape, torch::TensorOptions().dtype(dtype).device(device));
     // Build a fresh per-call generator on the latent's device. Cannot use the
     // global default generator: torchsde explicitly constructs a new one per
     // _randn call to keep streams independent (line 31 of brownian_interval.py).
@@ -231,7 +212,7 @@ torch::Tensor randn_with_seed(c10::IntArrayRef shape,
         g.set_current_seed(static_cast<std::uint64_t>(seed));
     }
     auto opts = torch::TensorOptions().dtype(dtype).device(device);
-    return torch::randn(shape, g, opts).to(torch::kCPU);
+    return torch::randn(shape, g, opts);
 }
 
 // Python's `round(x, 6)` is NOT just `nearbyint(x*1e6)/1e6`. CPython
@@ -287,7 +268,8 @@ struct Interval {
     // Per-node W cache. Root's is filled at construction; everyone else's
     // is lazily computed via the bridge formula on first query through it.
     bool   has_W = false;
-    torch::Tensor W;
+    torch::Tensor W;                 // a row of the tree's slab (BrownianInterval::slab_)
+    int    slot = -1;                // which row, while has_W
 };
 
 // Brownian-bridge midpoint formula (k-diff path, _have_H=False — torchsde
@@ -365,17 +347,38 @@ public:
         const float rt1_f = static_cast<float>(rt1);
         const float h_f   = rt1_f - rt0_f;       // fp32 subtraction
         const double sqrt_h = std::sqrt(static_cast<double>(std::max(0.0f, h_f)));
-        root_->W = base_noise * sqrt_h;
+        // ONE BLOCK FOR EVERY W THE TREE KEEPS (the root's and the cache's).
+        //
+        // Each kept W used to be a tensor of its own. The workspace pool
+        // does not split blocks, and a full-latent fp32 tensor is a size
+        // nothing else in a denoise asks for: each one took whichever larger
+        // free block fitted best and held it across the UNet forwards that
+        // needed it back, so the pool grew a second set of its large blocks.
+        // A 2048x2048 hires denoise planned 5,238 MiB of workspace with an
+        // SDE sampler against 2,310 with any other (maltose 2026-11-17: with
+        // these samplers a hires pass stopped at 2048x2048 on a 12 GB card).
+        // The slab is made here, before the first forward, and is the only
+        // thing the tree holds between forwards; a W is a row of it. What
+        // the bridge formula makes on the way (the draw, the products) is
+        // gone before the next forward, as any sampler's arithmetic is.
+        // Everything stays on the latent's device and in the same
+        // arithmetic: nothing waits for the card.
+        std::vector<std::int64_t> slab_shape{static_cast<std::int64_t>(kWCacheSize) + 1};
+        slab_shape.insert(slab_shape.end(), shape_.begin(), shape_.end());
+        slab_ = torch::empty(slab_shape, torch::TensorOptions().dtype(dtype_).device(device_));
+        for (int slot = static_cast<int>(kWCacheSize); slot >= 1; --slot) free_slots_.push_back(slot);
+        root_->slot = 0;
+        root_->W = slab_.select(0, 0);
+        root_->W.copy_(base_noise * sqrt_h);
         root_->has_W = true;
     }
 
     // Query: noise increment for [a, b] over the interval. Returns a tensor
-    // with shape / dtype matching the BrownianInterval's x_like, ON THE HOST
-    // (see randn_with_seed). Caller (BrownianTreeNoiseSampler) divides by
-    // sqrt(|a − b|) to get unit-variance Gaussian noise and hands it to the
-    // latent's device.
+    // with shape / dtype / device matching the BrownianInterval's x_like.
+    // Caller (BrownianTreeNoiseSampler) divides by sqrt(|a − b|) to get
+    // unit-variance Gaussian noise.
     torch::Tensor query(double a, double b) {
-        auto opts = torch::TensorOptions().dtype(dtype_).device(torch::kCPU);
+        auto opts = torch::TensorOptions().dtype(dtype_).device(device_);
         if (a == b) return torch::zeros(shape_, opts);
         int call_sign = 1;
         if (a > b) { std::swap(a, b); call_sign = -1; }
@@ -543,10 +546,16 @@ private:
         // we ask for a child's W (otherwise the child wouldn't exist).
         assert(p->W_seed_set);
         auto noise = randn_with_seed(shape_, dtype_, device_, p->W_seed);
-        node->W = bridge_increment(W_parent, left_diff, right_diff, h,
-                                   node->is_left, noise);
+        const auto value = bridge_increment(W_parent, left_diff, right_diff, h,
+                                            node->is_left, noise);
+        // (the row is taken after the value is made: taking it may give this
+        // node the least recently used W's row, and the parent's W, just
+        // used, is never that one)
+        node->slot = take_slot_();
+        node->W = slab_.select(0, node->slot);
+        node->W.copy_(value);
         node->has_W = true;
-        insert_cached_(node);
+        w_lru_.push_back(node);
         return node->W;
     }
     // LRU bookkeeping for the non-root W cache: a small vector in recency
@@ -558,17 +567,25 @@ private:
         w_lru_.erase(it);
         w_lru_.push_back(node);
     }
-    void insert_cached_(Interval* node) {
-        if (node == root_.get()) return;
-        w_lru_.push_back(node);
-        while (w_lru_.size() > kWCacheSize) {
+    // A free row of the slab for a new W: one never used, or the least
+    // recently used W's (which is then recomputed from its parent if it is
+    // asked for again, to the same bits).
+    int take_slot_() {
+        if (free_slots_.empty()) {
             Interval* victim = w_lru_.front();
             w_lru_.erase(w_lru_.begin());
+            free_slots_.push_back(victim->slot);
             victim->W = torch::Tensor();
             victim->has_W = false;
+            victim->slot = -1;
         }
+        const int slot = free_slots_.back();
+        free_slots_.pop_back();
+        return slot;
     }
     std::vector<Interval*> w_lru_;
+    torch::Tensor slab_;                 // [kWCacheSize + 1, latent...]: row 0 is the root's
+    std::vector<int> free_slots_;
 
     std::uint64_t       entropy_;
     int                 sign_ = 1;       // BatchedBrownianTree.sign
@@ -681,22 +698,18 @@ BrownianNoiseSampler make_brownian_tree_noise_sampler(
     // fp32 here is also closer to the k-diffusion/torchsde reference numerics;
     // we cast the unit-variance result back to the caller's latent dtype.
     const auto out_dtype = x.scalar_type();
-    const auto out_device = x.device();
     auto x32 = x.to(torch::kFloat32);
     auto tree = std::make_shared<BatchedBrownianTree>(x32, sigma_min, sigma_max, seeds);
-    return [tree, out_dtype, out_device](double a, double b) -> torch::Tensor {
-        // (the tree's tensors are the host's: see randn_with_seed. The noise
-        // is scaled and rounded there, as it was on the card, and handed to
-        // the latent's device once.)
+    return [tree, out_dtype](double a, double b) -> torch::Tensor {
         auto w = (*tree)(a, b);
         // a == b is a zero-width interval: the Brownian increment is 0 and the
         // unit-variance normalization 1/sqrt(|a-b|) would be 1/0 = inf, turning
         // 0*inf into NaN. No current caller hits a==b, but guard the limit
         // (return 0) so it can never poison the SDE re-noise term. a!=b is
         // numerically identical to before.
-        if (a == b) return torch::zeros_like(w).to(out_dtype).to(out_device);
+        if (a == b) return torch::zeros_like(w).to(out_dtype);
         const double scale = 1.0 / std::sqrt(std::abs(a - b));
-        return (w * scale).to(out_dtype).to(out_device);
+        return (w * scale).to(out_dtype);
     };
 }
 

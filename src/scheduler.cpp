@@ -686,13 +686,24 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     }
     const auto upcoming_for_evict = [&](const Gpu& card) { return &upcoming_evict.at(card.cuda_index()); };
     std::unordered_map<int, std::optional<StagePlanSelection>> selected_plans;
+    // Each lane's alternatives as its card offers them (before the streamed
+    // gate), built once for this decision: the selection, the structural test
+    // and the refusal's own account of itself all read the same plans. A
+    // prompt graph that has no shared template is replayed per build, and the
+    // structural test used to replay it a second time for every lane.
+    std::unordered_map<int, std::vector<StageResourcePlan>> lane_plans;
+    auto plans_of = [&](int lane) -> const std::vector<StageResourcePlan>& {
+        auto [entry, inserted] = lane_plans.try_emplace(lane);
+        if (inserted && sch.plans_for) entry->second = sch.plans_for(gpus.lane(lane).card());
+        return entry->second;
+    };
     auto selection_for = [&](int lane) -> const std::optional<StagePlanSelection>& {
         const auto& card = gpus.lane(lane).card();
         auto [entry, inserted] = selected_plans.try_emplace(lane);
         if (inserted && sch.plans_for) {
             // (a streamed plan the card may use only when clearly best is
             // dropped unless it is; structural fit still counts it)
-            auto plans = sch.plans_for(card);
+            auto plans = plans_of(lane);
             gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
                                 sch.component_demand.get(), plans, upcoming_for_evict(card));
             entry->second = select_stage_resource_plan(card, plans,
@@ -731,14 +742,44 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // rerouted 67 hires jobs on 2026-09-22/23 that maltose then ran --
         // one bounced five times and took 325 s.
         bool any_complete = false;
-        for (const auto& plan : sch.plans_for(card)) {
+        for (const auto& plan : plans_of(idx)) {
             if (!plan.complete) continue;
             any_complete = true;
             if (plan.total_bytes() <= capacity) return true;
         }
         return !any_complete;
     };
+    // "<smallest complete plan> of <what the card places> MiB" for a lane's
+    // refusal, from the plans this decision already built.
+    auto fit_figures = [&](int idx) -> std::string {
+        if (!sch.plans_for) return {};
+        std::size_t smallest = 0;
+        for (const auto& plan : plans_of(idx))
+            if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest))
+                smallest = plan.total_bytes();
+        if (smallest == 0) return " (no complete plan yet)";
+        return " (smallest plan " + std::to_string(smallest >> 20) + " MiB, card places "
+             + std::to_string(gpus.lane(idx).card().placeable_vram() >> 20) + " MiB)";
+    };
+    // Nothing is running on the card and nothing is on its way to it: what it
+    // offers a stage now is the most it will offer until something changes.
+    auto card_at_rest = [&](const Gpu& card) {
+        for (const int lane : card.lane_indices()) {
+            const auto& sibling = gpus.lane(lane);
+            if (sibling.busy_status() == Gpu::Busy::Busy || sibling.pending_work() > 0) return false;
+        }
+        return card.stage_completion_quotes().empty();
+    };
     int structural_misses = 0, structural_fits = 0, structural_miss_lane = -1;
+    // Lanes passed over for a reason that passes by itself (held for another
+    // job, defragging, another job's reservation). Whether the stage waits for
+    // them is decided after the loop, by whether any of them could hold it.
+    std::vector<int> passed_over;
+    // Cards that could hold the stage by size and, at rest, still had no plan
+    // the ledger would admit.
+    int at_rest_refusals = 0, at_rest_lane = -1;
+    // One line per lane that did not take the stage, for the refusal's text.
+    std::vector<std::string> lane_notes;
     bool offline_candidate = false;          // an allowed card was offline: a miss elsewhere is not permanent
     int never_fit_lanes = 0, never_fit_lane = -1;   // skipped: the job's DiT can never fit them
 
@@ -794,6 +835,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
         if (candidates.size() > 1) {
             std::vector<std::optional<StagePlanSelection>> results(candidates.size());
+            std::vector<std::vector<StageResourcePlan>> offered(candidates.size());
             std::vector<std::exception_ptr> failures(candidates.size());
             std::vector<std::thread> workers;
             workers.reserve(candidates.size() - 1);
@@ -801,7 +843,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 try {
                     const int lane = candidates[index];
                     const auto& card = gpus.lane(lane).card();
-                    auto plans = sch.plans_for(card);
+                    offered[index] = sch.plans_for(card);
+                    auto plans = offered[index];
                     gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
                                         sch.component_demand.get(), plans, upcoming_for_evict(card));
                     results[index] = select_stage_resource_plan(card, plans, gpus.lane(lane).split_slot(), {}, false,
@@ -813,8 +856,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             build(0);
             for (auto& worker : workers) worker.join();
             for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
-            for (std::size_t index = 0; index < candidates.size(); ++index)
+            for (std::size_t index = 0; index < candidates.size(); ++index) {
                 selected_plans.emplace(candidates[index], std::move(results[index]));
+                lane_plans.emplace(candidates[index], std::move(offered[index]));
+            }
         }
     }
 
@@ -860,19 +905,27 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // scorer picks one of the genuinely free cards instead of re-recommending the
         // card the gate is about to reject. Transient — the hold clears when that job
         // finishes, so the stage stays pooled rather than failing.
+        //
+        // (Whether the stage WAITS for a lane passed over like this is decided
+        // after the loop: only a lane that could hold the stage is worth the
+        // wait. Counting every such lane as a reason to wait meant that on a
+        // burrow with one card always busy, a stage no card could ever hold
+        // was never told so.)
         if (!sch.blocked_gpus.empty()
             && sch.blocked_gpus.count(static_cast<int>(i)) > 0) {
-            deferred_busy = true;
+            passed_over.push_back(static_cast<int>(i));
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " committed to another job (transient)";
+            lane_notes.push_back(last_reason);
             continue;
         }
         if (g.defragging()) {
-            // Sub-second teardown+rebuild; re-wakes via set_defragging(false). Mark the
-            // reject TRANSIENT (deferred_busy) so the stage stays Pooled and retries,
-            // instead of a STRUCTURAL reject that hard-fails the whole DAG over a 1-3s
+            // Sub-second teardown+rebuild; re-wakes via set_defragging(false). A
+            // TRANSIENT reject, so the stage stays Pooled and retries, instead of a
+            // STRUCTURAL reject that hard-fails the whole DAG over a 1-3s
             // quarantine. (Genuine offline stays structural → the bot reroutes.)
-            deferred_busy = true;
+            passed_over.push_back(static_cast<int>(i));
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " defragging (transient)";
+            lane_notes.push_back(last_reason);
             continue;
         }
         // deny gate FIRST. A denied card is not a candidate at all, so fit-testing
@@ -891,21 +944,46 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             ++never_fit_lanes;
             if (never_fit_lane < 0) never_fit_lane = static_cast<int>(i);
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " can never hold this job's DiT";
+            lane_notes.push_back(last_reason);
             continue;
         }
         if (!card_accepts_job(g)) {
-            deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i))
                         + (sch.sched_class == SchedulingClass::Train
                             ? " is not this training job's card, or is still draining for it"
                             : " has an incompatible whole-job reservation");
+            lane_notes.push_back(last_reason);
+            // (a training stage's own card is the only one it is ever offered:
+            // the wait for it is the job's, whatever the card can hold)
+            if (sch.sched_class == SchedulingClass::Train) deferred_busy = true;
+            else passed_over.push_back(static_cast<int>(i));
             continue;
         }
 
         if (!card_fits(static_cast<int>(i))) {
             const bool allowed_edge = card_allows_edge(static_cast<int>(i));
             const bool structural = allowed_edge && card_structurally_fits(static_cast<int>(i));
-            if (structural) { deferred_busy = true; ++structural_fits; }
+            // A card that could hold the stage by size and admits no plan of it:
+            // while anything is running on the card or headed for it, the room
+            // may yet come. At rest the card is offering all it has -- every
+            // resident is priced for eviction and there is no peer to finish --
+            // so the same answer is all that waiting will get. (A stage with no
+            // complete plan yet is not refused by anything: it waits to be
+            // planned. A training stage waits for its own card.)
+            bool at_rest_refusal = false;
+            if (structural) {
+                ++structural_fits;
+                bool any_complete = false;
+                if (sch.plans_for)
+                    for (const auto& plan : plans_of(static_cast<int>(i))) any_complete |= plan.complete;
+                at_rest_refusal = any_complete && sch.sched_class != SchedulingClass::Train && card_at_rest(g);
+                if (at_rest_refusal) {
+                    ++at_rest_refusals;
+                    if (at_rest_lane < 0) at_rest_lane = static_cast<int>(i);
+                } else {
+                    deferred_busy = true;
+                }
+            }
             else if (allowed_edge) {
                 ++structural_misses;
                 structural_miss_lane = static_cast<int>(i);
@@ -913,7 +991,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 // setup, so its later jobs keep off the card from the start.
                 if (sch.dit_shape && sch.op_tag == sch.dit_shape->op_tag && sch.plans_for) {
                     std::size_t smallest = 0;
-                    for (const auto& plan : sch.plans_for(g))
+                    for (const auto& plan : plans_of(static_cast<int>(i)))
                         if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest))
                             smallest = plan.total_bytes();
                     note_dit_never_fits(g.cuda_index(), *sch.dit_shape, smallest);
@@ -927,8 +1005,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             }
             last_reason = lane_tag(gpus, static_cast<int>(i))
                         + (!allowed_edge ? " exceeds configured output edge"
+                           : at_rest_refusal ? " could hold it by size and, at rest, admits no plan of it"
                            : structural ? " has no complete currently admissible execution plan"
                                         : " has no complete execution plan that fits its arena");
+            lane_notes.push_back(last_reason + (allowed_edge ? fit_figures(static_cast<int>(i)) : std::string{}));
             continue;
         }
         ++structural_fits;
@@ -1185,13 +1265,65 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // structural miss; for a stage other than the DiT, place() then asks
         // again without the skip.)
         if (structural_miss_lane < 0) structural_miss_lane = never_fit_lane;
-        if (structural_misses + never_fit_lanes > 0 && structural_fits == 0 && !deferred_busy)
+        // A lane passed over for a reason that passes is worth waiting for
+        // only if it could hold the stage once the reason has passed. One that
+        // could not is a miss like any other. (A card whose plans cannot be
+        // built here -- its replay was given up on -- is not known to be
+        // unable: the stage waits for it.)
+        bool wait = deferred_busy;
+        int passed_over_misses = 0;
+        for (const int lane : passed_over) {
+            if (wait) break;
+            if (!gpu_op_allowed(lane, sch.op_tag) || !models_allowed(lane) || !card_allows_edge(lane)) continue;
+            bool may_hold = sch.never_fit_gpus.count(lane) == 0;
+            if (may_hold) {
+                try {
+                    may_hold = card_structurally_fits(lane);
+                } catch (const std::exception&) {
+                    may_hold = true;
+                }
+            }
+            if (may_hold) {
+                wait = true;
+            } else {
+                ++passed_over_misses;
+                if (structural_miss_lane < 0) structural_miss_lane = lane;
+                lane_notes.push_back(lane_tag(gpus, lane) + " could not hold it in any case" + fit_figures(lane));
+            }
+        }
+        // The refusal says what every lane said, not only the last one asked.
+        std::string account = last_reason;
+        if (lane_notes.size() > 1) {
+            account = "no lane takes it:";
+            for (const auto& note : lane_notes) account += " [" + note + "]";
+        }
+        const int misses = structural_misses + never_fit_lanes + passed_over_misses;
+        if (misses > 0 && structural_fits == 0 && !wait)
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())
                                 + (offline_candidate
                                        ? " (resolution too large for this GPU); a card that might hold it is offline"
                                        : " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow"),
                                 /*transient=*/false};
-        return RejectReason{last_reason, /*transient=*/deferred_busy};
+        // Every card that could hold the stage by size is at rest and admits
+        // no plan of it, and no other lane is worth a wait: nothing on this
+        // burrow is going to change that answer. The stage is given its
+        // service budget first (what an at-rest card still holds of other
+        // jobs' results between their stages is let go within it); once the
+        // stage is forcing, it is refused for good and the bot takes the job
+        // to another burrow. Left to wait, it sat until the job was cancelled
+        // or the bot's stall watchdog took it (maltose 2026-11-17, a regional
+        // 2048x2048 hires denoise, five minutes a time).
+        if (at_rest_refusals > 0 && structural_fits == at_rest_refusals && !wait) {
+            if (urg.phase != foxburrow::UrgencyPhase::Forcing)
+                return RejectReason{account, /*transient=*/true};
+            return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(at_rest_lane).card().cuda_index())
+                                + (offline_candidate
+                                       ? " (resolution too large for this GPU); a card that might hold it is offline"
+                                       : " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow"
+                                         " as it stands -- " + account),
+                                /*transient=*/false};
+        }
+        return RejectReason{account, /*transient=*/wait};
     }
 
     // ---- arm the layout dwell, if this placement rotates the card ---------

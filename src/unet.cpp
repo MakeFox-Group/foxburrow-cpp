@@ -275,30 +275,44 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     TORCH_CHECK(inner == H * D,
                 "CrossAttention: inner_dim mismatch (", inner, " vs ", H * D, ")");
 
-    // Q from the single UNet feature batch, expanded N times (contiguous so
-    // the head-split reshape works without a transpose+copy bouncing through
-    // the strided layout).
-    auto q = to_q->forward(x);                            // [1, seq, inner]
-    q = q.expand({N, -1, -1}).contiguous();               // [N, seq, inner]
+    // Q once: every region attends from the same UNet features.
+    const auto q = to_q->forward(x).view({1, seq_len, H, D}).transpose(1, 2);     // [1, H, seq, D]
 
-    // K/V from per-region text embeddings.
-    auto k = to_k->forward(region_embeds);                // [N, 77, inner]
-    auto v = to_v->forward(region_embeds);                // [N, 77, inner]
+    // K/V from per-region text embeddings (N x 77 rows: small).
+    const auto k = to_k->forward(region_embeds).view({N, -1, H, D}).transpose(1, 2);   // [N, H, 77, D]
+    const auto v = to_v->forward(region_embeds).view({N, -1, H, D}).transpose(1, 2);
 
-    q = q.view({N, seq_len, H, D}).transpose(1, 2);       // [N, H, seq, D]
-    k = k.view({N, -1,      H, D}).transpose(1, 2);       // [N, H, 77, D]
-    v = v.view({N, -1,      H, D}).transpose(1, 2);
+    // Spatial masks at this query grid (mask: [N,1,lh,lw], lh*lw == seq_len).
+    const auto mask = state->mask_for_seq_len(seq_len).reshape({N, seq_len, 1});
 
-    auto attn = foxburrow::managed_attention(
-        q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
-    // [N, H, seq, D] → [N, seq, H*D]
-    attn = attn.transpose(1, 2).contiguous().view({N, seq_len, inner});
-
-    // Spatial composite via the shared helper (mask: [N,1,lh,lw], lh*lw == seq_len).
-    // Reshaping the mask to [N,seq] and compositing in [N,seq,inner] is bit-identical to
-    // the old [N,lh,lw,inner] form: same elements, same memory order, same dim-0 reduction.
+    // ONE REGION AT A TIME, summed as it goes.
+    //
+    // The regions were attended as one batch: the query copied N times, an
+    // [N, H, seq, D] result, its merged copy and its masked copy, all alive
+    // together. Every one of those is N times the size of anything else the
+    // UNet allocates at that grid, and at a 2048 hires pass (seq 16384) three
+    // regions put some 335 MiB on the denoise stage's plan -- the difference
+    // between a plan that a 12 GB card admits and one that no card on maltose
+    // ever did (jobs 34483739.., 2026-11-17: the stage waited until cancelled).
+    // Nothing needs the regions side by side: each one's attention reads only
+    // its own K/V, and the composite is a sum over regions.
+    //
+    // The same arithmetic as regional_composite: each region's masked output is
+    // formed at the working precision, the sum over regions is carried in fp32
+    // in region order, and it is rounded once at the end.
     // ADDBASE is applied by the caller (forward), which owns the base K/V, so no base here.
-    return regional_composite(attn, state->mask_for_seq_len(seq_len).reshape({N, seq_len}));
+    torch::Tensor sum;
+    for (int64_t region = 0; region < N; ++region) {
+        auto attn = foxburrow::managed_attention(
+            q, k.narrow(0, region, 1), v.narrow(0, region, 1),
+            /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
+        // [1, H, seq, D] → [1, seq, H*D]
+        attn = attn.transpose(1, 2).contiguous().view({1, seq_len, inner});
+        const auto masked = (attn * mask.narrow(0, region, 1).to(attn.dtype())).to(torch::kFloat);
+        if (region == 0) sum = masked;
+        else sum += masked;
+    }
+    return sum.to(x.scalar_type());
 }
 
 torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context,

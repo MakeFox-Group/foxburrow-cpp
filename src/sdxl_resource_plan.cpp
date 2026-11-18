@@ -888,6 +888,7 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
     if (!pixel_ceiling_wanted(ModelFamily::SDXL, commitment, conditioning.by_text.size())) return;
     PixelCeilingRequest asking;
     asking.family = ModelFamily::SDXL;
+    asking.op = "sdxl_denoise_base";
     asking.weights = commitment;
     asking.text_weight = conditioning.by_text.size();
     asking.architecture = [prepared] {

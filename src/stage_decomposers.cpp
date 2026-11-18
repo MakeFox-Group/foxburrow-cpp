@@ -2597,6 +2597,7 @@ static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
         request.hires_upscale = 1.0f;
         PixelCeilingRequest asking;
         asking.family = ModelFamily::Anima;
+        asking.op = stage.op_tag();
         asking.weights = architecture;
         asking.text_weight = text;
         asking.step = 16;   // an eighth for the latent, two more for the DiT's patch

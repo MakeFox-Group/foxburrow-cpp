@@ -19,9 +19,10 @@
 // plan at placement.
 //
 // Asked for by a denoise stage's own plan build, with the weights and prompts
-// that build has in hand, and then worked out for EVERY card of the burrow on
-// a background thread, once per architecture (again when a lighter prompt is
-// seen): the burrow's figure is the
+// that build has in hand, and then worked out for EVERY card of the burrow
+// that runs the family, on a background thread, once per architecture (again
+// when a lighter prompt is seen, and for a card that was away or being
+// rebuilt the first time): the burrow's figure is the
 // most among its cards, and one card left at the old figure would hide what
 // the others had learned. Nothing is said of a card until it has been worked
 // out, which a burrow just started owes to its first plain job.
@@ -43,6 +44,9 @@ class Gpu;
 
 struct PixelCeilingRequest {
     ModelFamily family = ModelFamily::Unknown;
+    // The family's denoise op: a card that allows it on no lane never runs
+    // the family, and is not planned for it.
+    std::string op;
     // What the asking is about besides the cards: the weights' identity, cheap
     // to form. One asking per value is taken up.
     std::string weights;
@@ -68,9 +72,10 @@ bool pixel_ceiling_wanted(ModelFamily family, const std::string& weights, std::s
 void request_pixel_ceiling(PixelCeilingRequest request);
 
 // The most pixels any denoise of the family can have on the card with the
-// whole card to itself; 0 while that has not been worked out. (What a tagger
-// or another job takes of the card is the exact plan's to judge at placement.)
-std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family);
+// whole card (`whole`: Gpu::whole_vram now) to itself; 0 while that has not
+// been worked out for at least that budget. (What a tagger or another job
+// takes of the card is the exact plan's to judge at placement.)
+std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family, std::size_t whole);
 
 // Ends the background thread. Called before the dispatcher and the cards go.
 void stop_pixel_ceilings();

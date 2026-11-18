@@ -2,12 +2,14 @@
 
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/scheduler.hpp"   // gpu_op_allowed
 
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -24,13 +26,21 @@ constexpr std::size_t kPixelLimit = 8ULL * 1024 * 1024;
 // The smallest side tried. A card that cannot hold this is advertised for
 // nothing larger.
 constexpr int kFloorSide = 512;
-// How often one asking is taken up again after its plans threw.
+// How often one card's plans may throw for one asking before the card is
+// left out of it.
 constexpr int kAttempts = 3;
+// An asking that left a card out for a passing reason (offline, being
+// rebuilt) is taken up again by a later plan build, this long after at the
+// soonest: a card away for good is not asked about at every plan build.
+constexpr auto kAskAgain = std::chrono::seconds(30);
 
 struct Asked {
     bool taken = false;              // waiting, running or done
-    int failures = 0;
     std::size_t text_weight = 0;     // the lightest taken up so far
+    // (set when a card was left out for a passing reason: the asking is
+    // taken up again from then on, at the same text weight)
+    bool incomplete = false;
+    std::chrono::steady_clock::time_point again{};
 };
 
 // One card's figure for one architecture and text weight.
@@ -41,25 +51,36 @@ struct Asked {
 // was unknown again at every change (the advertisement fell back to the old
 // formula each time). With less room than the whole card nothing more fits, so
 // the whole card's figure bounds the card at all times; what the tagger takes
-// is the exact plan's to judge at placement.
+// is the exact plan's to judge at placement. The budget it was worked out for
+// is kept: a card whose budget has grown since is not bounded by it.
 struct Found {
     int cuda = -1;
     ModelFamily family = ModelFamily::Unknown;
+    std::size_t whole = 0;
     std::size_t ceiling = 0;         // SIZE_MAX: everything up to the limit fits
 };
 
 struct State {
     std::mutex mu;
+    std::condition_variable wake;
     std::unordered_map<std::string, Asked> asked;
     std::deque<std::pair<PixelCeilingRequest, std::string>> waiting;   // with its asked key
-    bool running = false;
+    bool started = false;
     bool stopping = false;
-    std::unordered_map<std::string, Found> found;   // card, family, architecture, text weight
-    // A thread of its own, not an OwnedTasks worker: those carry over the
-    // execution and committed-plan scopes of whichever thread started them,
-    // and a plan replay under another stage's committed plan is not this one.
+    std::unordered_map<std::string, Found> found;      // card, family, architecture, text weight
+    std::unordered_map<std::string, int> card_throws;  // the same key -> throws in a row
+    // One thread of its own for the life of the process, not an OwnedTasks
+    // worker: those carry over the execution and committed-plan scopes of
+    // whichever thread started them, and a plan replay under another stage's
+    // committed plan is not this one.
     std::thread worker;
     ~State() {
+        // (stop_pixel_ceilings has joined it on every ordinary way out)
+        {
+            std::lock_guard lock(mu);
+            stopping = true;
+        }
+        wake.notify_all();
         if (worker.joinable()) worker.join();
     }
 };
@@ -75,14 +96,17 @@ std::string asked_key(ModelFamily family, const std::string& weights) {
 // The first size of this shape (aw:ah) that does not fit, in pixels; SIZE_MAX
 // when every size up to the limit fits; 0 when not even the floor does.
 std::size_t first_size_that_misses(const PixelCeilingRequest& request, const Gpu& card, int aw, int ah,
-                                   std::size_t placeable, int max_edge) {
+                                   std::size_t whole, int max_edge) {
     const int step = std::max(1, request.step);
     const auto pixels = [&](int k) {
         return static_cast<std::size_t>(aw) * k * step * static_cast<std::size_t>(ah) * k * step;
     };
     const auto fits = [&](int k) {
         const auto smallest = request.smallest_plan(card, aw * k * step, ah * k * step);
-        return smallest != 0 && smallest <= placeable;
+        // (no complete plan at all is not a size that misses: the family's
+        // plans cannot be made here at the moment)
+        if (smallest == 0) throw std::runtime_error("no complete plan");
+        return smallest <= whole;
     };
     int low = std::max(1, kFloorSide / step / std::max(aw, ah));
     // (the largest multiple inside the edge limit and just past the pixel limit)
@@ -100,39 +124,60 @@ std::size_t first_size_that_misses(const PixelCeilingRequest& request, const Gpu
     return pixels(high);
 }
 
+enum class Outcome { Done, NotThisCard, LeftOut };
+
 // One card for one asking. Throws what the plans throw.
-void work_out_card(State& s, const PixelCeilingRequest& request, const std::string& architecture, Gpu& card) {
+Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::string& architecture, Gpu& card) {
+    // A card that never runs the family is not planned for it: its plans
+    // would be cuDNN and attention state the card has no other use for, and
+    // its figure would bound nothing (the dispatcher advertises it nothing).
+    const bool runs_family = std::ranges::any_of(card.lane_indices(), [&](int lane) {
+        return gpu_op_allowed(lane, request.op);
+    });
+    if (!runs_family) return Outcome::NotThisCard;
+    // Away, being rebuilt, or without a sealed budget yet: asked about again.
+    const auto whole = card.whole_vram();
+    if (card.power_status() != Gpu::Power::Online || card.defragging() || whole <= 1) return Outcome::LeftOut;
     const auto family = std::string(family_to_string(request.family));
-    const auto placeable = card.whole_vram();
-    if (card.power_status() != Gpu::Power::Online || placeable == 0) return;
     const auto key = card.uuid() + ":" + family + ":" + architecture + ":" + std::to_string(request.text_weight);
     {
         std::lock_guard lock(s.mu);
-        if (s.found.count(key)) return;
+        if (const auto known = s.found.find(key); known != s.found.end() && known->second.whole >= whole)
+            return Outcome::Done;
+        if (const auto throws = s.card_throws.find(key); throws != s.card_throws.end() && throws->second >= kAttempts)
+            return Outcome::NotThisCard;
     }
     const auto begin = std::chrono::steady_clock::now();
     const int max_edge = card.max_output_edge() > 0 ? card.max_output_edge() : 4096;
     // Square, tall and wide: the most pixels any of them fits is the ceiling.
     std::size_t ceiling = 0;
-    for (const auto& [aw, ah] : {std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1}}) {
-        const auto miss = first_size_that_misses(request, card, aw, ah, placeable, max_edge);
-        // (not even the floor: advertised for nothing as large as the floor)
-        const auto top = miss == SIZE_MAX ? SIZE_MAX
-            : (miss == 0 ? static_cast<std::size_t>(kFloorSide) * kFloorSide - 1 : miss - 1);
-        ceiling = std::max(ceiling, top);
+    try {
+        for (const auto& [aw, ah] : {std::pair{1, 1}, std::pair{1, 2}, std::pair{2, 1}}) {
+            const auto miss = first_size_that_misses(request, card, aw, ah, whole, max_edge);
+            // (not even the floor: advertised for nothing as large as the floor)
+            const auto top = miss == SIZE_MAX ? SIZE_MAX
+                : (miss == 0 ? static_cast<std::size_t>(kFloorSide) * kFloorSide - 1 : miss - 1);
+            ceiling = std::max(ceiling, top);
+        }
+    } catch (...) {
+        std::lock_guard lock(s.mu);
+        ++s.card_throws[key];
+        throw;
     }
     const double elapsed = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - begin).count();
     {
         std::lock_guard lock(s.mu);
-        s.found[key] = Found{card.cuda_index(), request.family, ceiling};
+        s.found[key] = Found{card.cuda_index(), request.family, whole, ceiling};
+        s.card_throws.erase(key);
     }
     if (ceiling == SIZE_MAX)
         spdlog::info("[pixel-ceiling] cuda={} family={} whole card {} MiB: every size up to the limit fits ({:.0f} ms)",
-            card.cuda_index(), family, placeable >> 20, elapsed);
+            card.cuda_index(), family, whole >> 20, elapsed);
     else
         spdlog::info("[pixel-ceiling] cuda={} family={} whole card {} MiB: the largest denoise is {} px ({:.0f} ms)",
-            card.cuda_index(), family, placeable >> 20, ceiling, elapsed);
+            card.cuda_index(), family, whole >> 20, ceiling, elapsed);
+    return Outcome::Done;
 }
 
 void work_out() {
@@ -141,16 +186,16 @@ void work_out() {
         PixelCeilingRequest request;
         std::string key;
         {
-            std::lock_guard lock(s.mu);
-            if (s.stopping || s.waiting.empty()) {
-                s.running = false;
-                return;
-            }
+            std::unique_lock lock(s.mu);
+            s.wake.wait(lock, [&] { return s.stopping || !s.waiting.empty(); });
+            if (s.stopping) return;
             request = std::move(s.waiting.front().first);
             key = std::move(s.waiting.front().second);
             s.waiting.pop_front();
         }
-        bool failed = false;
+        // A card left out for a passing reason, or whose plans threw (fewer
+        // times than it is allowed), has the asking taken up again later.
+        bool again = false;
         try {
             torch::NoGradGuard no_grad;
             const auto architecture = request.architecture();
@@ -158,79 +203,87 @@ void work_out() {
             for (auto* card : Gpus::instance().all()) {
                 {
                     std::lock_guard lock(s.mu);
-                    if (s.stopping) break;
+                    if (s.stopping) return;
                 }
                 if (!card) continue;
                 try {
-                    work_out_card(s, request, architecture, *card);
+                    if (work_out_card(s, request, architecture, *card) == Outcome::LeftOut) again = true;
                 } catch (const std::exception& error) {
-                    failed = true;
+                    again = true;
                     spdlog::warn("[pixel-ceiling] cuda={} family={}: could not be worked out: {}",
                         card->cuda_index(), family_to_string(request.family), error.what());
                 }
             }
         } catch (const std::exception& error) {
-            failed = true;
+            again = true;
             spdlog::warn("[pixel-ceiling] family={}: could not be worked out: {}",
                 family_to_string(request.family), error.what());
         }
-        if (failed) {
-            // (taken up again by a later plan build, a bounded number of times;
-            // the cards that were worked out are kept)
+        if (again) {
             std::lock_guard lock(s.mu);
-            if (const auto asked = s.asked.find(key); asked != s.asked.end())
-                if (++asked->second.failures < kAttempts) asked->second.taken = false;
+            if (const auto asked = s.asked.find(key); asked != s.asked.end()) {
+                asked->second.taken = false;
+                asked->second.incomplete = true;
+                asked->second.again = std::chrono::steady_clock::now() + kAskAgain;
+            }
         }
     }
+}
+
+// Whether an asking of this weight is taken up, as things stand (lock held).
+bool wanted_locked(const State& s, const std::string& key, std::size_t text_weight) {
+    if (s.stopping) return false;
+    const auto asked = s.asked.find(key);
+    if (asked == s.asked.end()) return true;
+    if (asked->second.taken) return text_weight < asked->second.text_weight;
+    if (!asked->second.incomplete) return true;
+    // (taken up again for the cards it left out: by a prompt no heavier than
+    // the one it was worked out for, so the cards it did work out stand)
+    return text_weight <= asked->second.text_weight
+        && std::chrono::steady_clock::now() >= asked->second.again;
 }
 }  // namespace
 
 bool pixel_ceiling_wanted(ModelFamily family, const std::string& weights, std::size_t text_weight) {
     auto& s = state();
     std::lock_guard lock(s.mu);
-    if (s.stopping) return false;
-    const auto asked = s.asked.find(asked_key(family, weights));
-    if (asked == s.asked.end()) return true;
-    if (asked->second.taken) return text_weight < asked->second.text_weight;
-    return asked->second.failures < kAttempts;
+    return wanted_locked(s, asked_key(family, weights), text_weight);
 }
 
 void request_pixel_ceiling(PixelCeilingRequest request) {
-    if (!request.smallest_plan || !request.architecture) return;
+    if (!request.smallest_plan || !request.architecture || request.op.empty()) return;
     auto& s = state();
     const auto key = asked_key(request.family, request.weights);
-    std::lock_guard lock(s.mu);
-    if (s.stopping) return;
-    auto& asked = s.asked[key];
-    if (asked.taken && request.text_weight >= asked.text_weight) return;
-    if (!asked.taken && asked.failures >= kAttempts) return;
-    asked.taken = true;
-    asked.text_weight = request.text_weight;
-    s.waiting.emplace_back(std::move(request), key);
-    if (s.running) return;
-    // (the thread before this one has set `running` false as its last act
-    // under this lock, and takes no lock after it)
-    if (s.worker.joinable()) s.worker.join();
-    s.running = true;
-    try {
-        s.worker = std::thread([] { work_out(); });
-    } catch (const std::exception& error) {
-        s.running = false;
-        s.waiting.pop_back();
-        asked.taken = false;
-        ++asked.failures;
-        spdlog::warn("[pixel-ceiling] background thread could not start: {}", error.what());
+    {
+        std::lock_guard lock(s.mu);
+        if (!wanted_locked(s, key, request.text_weight)) return;
+        if (!s.started) {
+            try {
+                s.worker = std::thread([] { work_out(); });
+            } catch (const std::exception& error) {
+                spdlog::warn("[pixel-ceiling] background thread could not start: {}", error.what());
+                return;
+            }
+            s.started = true;
+        }
+        auto& asked = s.asked[key];
+        asked.taken = true;
+        asked.incomplete = false;
+        asked.text_weight = request.text_weight;
+        s.waiting.emplace_back(std::move(request), key);
     }
+    s.wake.notify_one();
 }
 
-std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family) {
+std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family, std::size_t whole) {
     auto& s = state();
     std::lock_guard lock(s.mu);
-    // The most among the architectures and prompts worked out on the card.
+    // The most among the architectures and prompts worked out on the card
+    // with at least the budget it has now.
     std::size_t most = 0;
     for (const auto& [key, found] : s.found) {
         (void)key;
-        if (found.cuda != cuda_index || found.family != family) continue;
+        if (found.cuda != cuda_index || found.family != family || found.whole < whole) continue;
         most = std::max(most, found.ceiling);
     }
     return most;
@@ -245,6 +298,7 @@ void stop_pixel_ceilings() {
         s.waiting.clear();
         worker = std::move(s.worker);
     }
+    s.wake.notify_all();
     if (worker.joinable()) worker.join();
 }
 

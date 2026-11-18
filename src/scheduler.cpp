@@ -567,33 +567,41 @@ PlacementDecision Scheduler::place(const Stage& stage,
 
 namespace {
 // Since when each stage has been refused only by cards at rest (see the
-// refusal at the end of score_and_pick). A stage leaves the table when a pass
-// answers anything else; one that was cancelled while in it is dropped when
-// the table is next full.
+// refusal at the end of score_and_pick), and when it was last refused so. A
+// stage leaves the table when it is placed or when a pass offered every lane
+// answers something else. One that ended while in it (refused for good,
+// cancelled) is dropped when the table is next full: the stage refused so
+// longest ago goes, which is one that is no longer being asked about.
+struct AtRest {
+    std::chrono::steady_clock::time_point since;
+    std::chrono::steady_clock::time_point last;
+};
 std::mutex g_at_rest_mu;
-std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_at_rest_since;
+std::unordered_map<std::string, AtRest> g_at_rest;
 constexpr std::size_t kAtRestStages = 1024;
 
-// How long the stage has been refused that way without a break (0 the first time).
+// How long the stage has been refused that way (0 the first time).
 double at_rest_refused_ms(const std::string& stage) {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard lock(g_at_rest_mu);
-    const auto found = g_at_rest_since.find(stage);
-    if (found != g_at_rest_since.end())
-        return std::chrono::duration<double, std::milli>(now - found->second).count();
-    if (g_at_rest_since.size() >= kAtRestStages) {
-        auto oldest = g_at_rest_since.begin();
-        for (auto it = g_at_rest_since.begin(); it != g_at_rest_since.end(); ++it)
-            if (it->second < oldest->second) oldest = it;
-        g_at_rest_since.erase(oldest);
+    const auto found = g_at_rest.find(stage);
+    if (found != g_at_rest.end()) {
+        found->second.last = now;
+        return std::chrono::duration<double, std::milli>(now - found->second.since).count();
     }
-    g_at_rest_since.emplace(stage, now);
+    if (g_at_rest.size() >= kAtRestStages) {
+        auto stalest = g_at_rest.begin();
+        for (auto it = g_at_rest.begin(); it != g_at_rest.end(); ++it)
+            if (it->second.last < stalest->second.last) stalest = it;
+        g_at_rest.erase(stalest);
+    }
+    g_at_rest.emplace(stage, AtRest{now, now});
     return 0.0;
 }
 
 void at_rest_cleared(const std::string& stage) {
     std::lock_guard lock(g_at_rest_mu);
-    g_at_rest_since.erase(stage);
+    g_at_rest.erase(stage);
 }
 }  // namespace
 
@@ -739,19 +747,24 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     };
     auto selection_for = [&](int lane) -> const std::optional<StagePlanSelection>& {
         const auto& card = gpus.lane(lane).card();
-        auto [entry, inserted] = selected_plans.try_emplace(lane);
-        if (inserted && sch.plans_for) {
-            // (a streamed plan the card may use only when clearly best is
-            // dropped unless it is; structural fit still counts it)
-            auto plans = plans_of(lane);
-            gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
-                                sch.component_demand.get(), plans, upcoming_for_evict(card));
-            entry->second = select_stage_resource_plan(card, plans,
-                                                       gpus.lane(lane).split_slot(), {}, false,
-                                                       sch.component_demand.get(), sch.stage_id,
-                                                       upcoming_for_evict(card));
+        auto found = selected_plans.find(lane);
+        if (found == selected_plans.end()) {
+            // (kept only once made, as the plans are)
+            std::optional<StagePlanSelection> selected;
+            if (sch.plans_for) {
+                // (a streamed plan the card may use only when clearly best is
+                // dropped unless it is; structural fit still counts it)
+                auto plans = plans_of(lane);
+                gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
+                                    sch.component_demand.get(), plans, upcoming_for_evict(card));
+                selected = select_stage_resource_plan(card, plans,
+                                                      gpus.lane(lane).split_slot(), {}, false,
+                                                      sch.component_demand.get(), sch.stage_id,
+                                                      upcoming_for_evict(card));
+            }
+            found = selected_plans.emplace(lane, std::move(selected)).first;
         }
-        return entry->second;
+        return found->second;
     };
     auto card_vram_feasible = [&](int lane) { return selection_for(lane).has_value(); };
 
@@ -810,7 +823,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const auto& sibling = gpus.lane(lane);
             if (sibling.busy_status() == Gpu::Busy::Busy || sibling.pending_work() > 0) return false;
         }
-        return card.active_stage_count() == 0;
+        // (nor a tag job: the tagger's own claims are kept apart from the stages')
+        return card.active_stage_count() == 0 && card.tag_jobs() == 0;
     };
     int structural_misses = 0, structural_fits = 0, structural_miss_lane = -1;
     // Lanes passed over for a reason that passes by itself (held for another
@@ -1360,21 +1374,32 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // or the stall watchdog took it (maltose 2026-11-17, a regional
         // 2048x2048 hires denoise, five minutes a time).
         //
-        // The budget is counted from this stage's first such refusal, and
-        // starts again whenever a pass answers anything else. (The stage's
-        // own urgency counts from when its JOB was queued: a hires denoise is
-        // often forcing the moment it is ready, and would have been refused
-        // for good by the first pass that found the card still holding a
-        // free not yet fenced off.) The premium budget for every tier: it is
-        // there to outlast what a card at rest lets go by itself, which is
-        // seconds, not to rank the job.
+        // The budget is counted from this stage's first such refusal. (The
+        // stage's own urgency counts from when its JOB was queued: a hires
+        // denoise is often forcing the moment it is ready, and would have been
+        // refused for good by the first pass that found the card still holding
+        // a free not yet fenced off.) The premium budget for every tier
+        // ([scheduler] urgency_premium_budget_ms): it is there to outlast what
+        // a card at rest lets go by itself, which is seconds, not to rank the
+        // job.
+        //
+        // The count starts again only when a pass that was offered EVERY lane
+        // answers something else. A pass the caller kept lanes from says
+        // nothing about the stage: the driver asks once without the cards the
+        // stage ran out of memory on and then again with them, every pass, and
+        // the first of the two would have started the count again each time.
+        // Nor is the refusal given for good on such a pass (the driver would
+        // not act on it: a lane kept back may be the one), nor forgotten once
+        // given: place() asks a second time when a video's other stages were
+        // kept off its DiT's cards, and that asking must get the same answer.
+        const bool every_lane_offered = sch.blocked_gpus.empty();
         const bool only_at_rest = at_rest_refusals > 0 && structural_fits == at_rest_refusals && !wait;
-        if (!only_at_rest) at_rest_cleared(sch.stage_id);
+        if (!only_at_rest && every_lane_offered) at_rest_cleared(sch.stage_id);
         if (only_at_rest) {
             const double refused_ms = at_rest_refused_ms(sch.stage_id);
-            if (!foxburrow::broker_instance().urgency(refused_ms, foxburrow::ServiceTier::Premium).force)
+            if (!every_lane_offered
+                || !foxburrow::broker_instance().urgency(refused_ms, foxburrow::ServiceTier::Premium).force)
                 return RejectReason{account, /*transient=*/true};
-            at_rest_cleared(sch.stage_id);
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(at_rest_lane).card().cuda_index())
                                 + (offline_candidate
                                        ? " (resolution too large for this GPU); a card that might hold it is offline"

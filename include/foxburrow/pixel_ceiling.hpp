@@ -44,6 +44,10 @@ class Gpu;
 
 struct PixelCeilingRequest {
     ModelFamily family = ModelFamily::Unknown;
+    // Which denoise: a hires pass is not a first pass at the hires size. SDXL's
+    // hires denoise plans well over twice the workspace of a first pass of
+    // that size, and each has its own figure.
+    bool hires = false;
     // The family's denoise op: a card that allows it on no lane never runs
     // the family, and is not planned for it.
     std::string op;
@@ -66,16 +70,18 @@ struct PixelCeilingRequest {
 
 // Whether an asking with these would be taken up: the cheap test a plan build
 // makes before it gathers what a request holds.
-bool pixel_ceiling_wanted(ModelFamily family, const std::string& weights, std::size_t text_weight);
+bool pixel_ceiling_wanted(ModelFamily family, bool hires, const std::string& weights, std::size_t text_weight);
 
 // Takes the asking up for every card, unless it is had already.
 void request_pixel_ceiling(PixelCeilingRequest request);
 
-// The most pixels any denoise of the family can have on the card with the
-// whole card (`whole`: Gpu::whole_vram now) to itself; 0 while that has not
-// been worked out for at least that budget. (What a tagger or another job
-// takes of the card is the exact plan's to judge at placement.)
-std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family, std::size_t whole);
+// The most pixels any denoise of the family (its hires pass, or its first
+// pass) can have on the card with the whole card (`whole`: Gpu::whole_vram
+// now) to itself; 0 while that has not been worked out for at least that
+// budget. A hires pass not worked out yet is bounded by the first pass's
+// figure, which is never less. (What a tagger or another job takes of the
+// card is the exact plan's to judge at placement.)
+std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family, bool hires, std::size_t whole);
 
 // Ends the background thread. Called before the dispatcher and the cards go.
 void stop_pixel_ceilings();

@@ -885,41 +885,62 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
     if (!lightest) return;
     // (asked before anything a request holds is gathered: this runs in every
     // plain denoise's plan build)
-    if (!pixel_ceiling_wanted(ModelFamily::SDXL, commitment, conditioning.by_text.size())) return;
-    PixelCeilingRequest asking;
-    asking.family = ModelFamily::SDXL;
-    asking.op = "sdxl_denoise_base";
-    asking.weights = commitment;
-    asking.text_weight = conditioning.by_text.size();
-    asking.architecture = [prepared] {
+    (void)card;   // (every card is worked out, not only the one whose plan build asked)
+    const auto text_weight = conditioning.by_text.size();
+    const auto architecture = [prepared] {
         auto shape = prepared->unet_blocks
             ? make_sdxl_unet_shape(*prepared->unet_blocks, prepared->inference_dtype, prepared->unet_tuning)
             : make_sdxl_unet_shape(*prepared->unet_representation, prepared->inference_dtype, prepared->unet_tuning);
         return std::to_string(sdxl_unet_layout(shape).hash) + ":"
              + std::to_string(static_cast<int>(prepared->inference_dtype));
     };
-    // A plain picture of the size asked: no hires pass, no source, and none
-    // of what the job in hand chose that makes a denoise heavier than the
-    // lightest (a feature cache keeps deep features; some samplers keep
-    // earlier steps).
-    asking.smallest_plan = [prepared, conditioning, request, tokenizer = &tokenizer]
-                           (const Gpu& on, int width, int height) {
-        auto sized = request;
-        sized.width = width;
-        sized.height = height;
-        sized.hires_upscale = 1.0f;
-        sized.cache_interval = 1;
-        sized.hires_cache_interval = 0;
-        sized.sampler = "euler";
-        sized.scheduler = "normal";
-        const auto plans = build_sdxl_denoise_resource_plans(*prepared, conditioning, sized,
-            on, /*hires=*/false, width, height, {}, *tokenizer, /*batch_width=*/1);
-        std::size_t smallest = 0;
-        for (const auto& plan : plans)
-            if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
-        return smallest;
-    };
-    (void)card;   // (every card is worked out, not only the one whose plan build asked)
-    request_pixel_ceiling(std::move(asking));
+    // THE FIRST PASS AND THE HIRES PASS, each with its own figure. A hires
+    // denoise is not a first pass at the hires size: on a 12 GB card a first
+    // pass of 8 megapixels has a complete plan that fits, and a hires pass
+    // stops at 2048x2048 (maltose 2026-11-17: 10,135 MiB of 10,446 there, and
+    // no plan at 2304x2304). One figure for both, taken from the first pass,
+    // advertised every size the hires pass cannot run.
+    for (const bool hires : {false, true}) {
+        // (asked before anything a request holds is gathered: this runs in
+        // every plain denoise's plan build)
+        if (!pixel_ceiling_wanted(ModelFamily::SDXL, hires, commitment, text_weight)) continue;
+        PixelCeilingRequest asking;
+        asking.family = ModelFamily::SDXL;
+        asking.hires = hires;
+        asking.op = hires ? "sdxl_denoise_hires" : "sdxl_denoise_base";
+        asking.weights = commitment;
+        asking.text_weight = text_weight;
+        // (a hires picture's sides are whole multiples of 64, as the pipeline
+        // rounds them from the first pass's)
+        asking.step = hires ? 64 : 8;
+        asking.architecture = architecture;
+        // The lightest picture of the size asked: no source, and none of what
+        // the job in hand chose that makes a denoise heavier (a feature cache
+        // keeps deep features; some samplers keep earlier steps). The hires
+        // pass starts, as the real one does, from the upscaled latent.
+        asking.smallest_plan = [prepared, conditioning, request, hires, tokenizer = &tokenizer]
+                               (const Gpu& on, int width, int height) {
+            auto sized = request;
+            sized.width = hires ? width / 2 : width;
+            sized.height = hires ? height / 2 : height;
+            sized.hires_upscale = hires ? 2.0f : 1.0f;
+            if (hires && !(sized.hires_denoise > 0.0f)) sized.hires_denoise = 0.33f;
+            sized.cache_interval = 1;
+            sized.hires_cache_interval = 0;
+            sized.sampler = "euler";
+            sized.scheduler = "normal";
+            std::vector<torch::Tensor> inputs;
+            if (hires)
+                inputs.push_back(torch::empty({1, 4, height / 8, width / 8},
+                    torch::TensorOptions().dtype(prepared->inference_dtype)));
+            const auto plans = build_sdxl_denoise_resource_plans(*prepared, conditioning, sized,
+                on, hires, width, height, inputs, *tokenizer, /*batch_width=*/1);
+            std::size_t smallest = 0;
+            for (const auto& plan : plans)
+                if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
+            return smallest;
+        };
+        request_pixel_ceiling(std::move(asking));
+    }
 }
 }

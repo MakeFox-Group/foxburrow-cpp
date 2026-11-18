@@ -2579,7 +2579,7 @@ static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
             + ":stream=" + std::to_string(runtime_tuning().stream_always("anima_dit"));
         // (asked before anything a request holds is gathered: this runs in every
         // plain sample stage's plan build)
-        if (!pixel_ceiling_wanted(ModelFamily::Anima, architecture, text)) return;
+        if (!pixel_ceiling_wanted(ModelFamily::Anima, /*hires=*/false, architecture, text)) return;
         // The stage is read on a background thread: held for as long as that takes.
         std::shared_ptr<Stage> held;
         for (const auto& candidate : WorkQueue::instance().stages_of(stage.job_id()))

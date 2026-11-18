@@ -483,8 +483,11 @@ private:
     // worker_generate_pixels() (one card) so there's one coefficient home +
     // one budget formula. Caller must hold w.gpu_mu (shared). Returns 0 if the
     // card can't host SDXL or denies the op.
+    // `hires`: the ceiling of a hires pass, which the card's exact figure
+    // (pixel_ceiling.hpp) tells apart from a first pass: at one size the
+    // hires denoise plans well over twice the workspace.
     static std::size_t worker_pixel_ceiling_locked(const Worker& w,
-                                                   const char* op_tag);
+                                                   const char* op_tag, bool hires = false);
 
     // The family-generic form (D14): the SAME budget formula fed by the
     // family's OWN registered gate coefficient and weights reserve
@@ -493,7 +496,7 @@ private:
     // that advertise no pixels-only ceiling (gate_bpp == 0), cards without
     // residency, or denied ops. Caller must hold w.gpu_mu (shared).
     static std::size_t worker_family_pixel_ceiling_locked(
-        const Worker& w, const struct FamilyTraits& t, const char* op_tag);
+        const Worker& w, const struct FamilyTraits& t, const char* op_tag, bool hires = false);
 
 public:
     // Install a callback fired whenever something happens that

@@ -56,6 +56,7 @@ struct Asked {
 struct Found {
     int cuda = -1;
     ModelFamily family = ModelFamily::Unknown;
+    bool hires = false;
     std::size_t whole = 0;
     std::size_t ceiling = 0;         // SIZE_MAX: everything up to the limit fits
 };
@@ -89,8 +90,13 @@ State& state() {
     return s;
 }
 
-std::string asked_key(ModelFamily family, const std::string& weights) {
-    return std::string(family_to_string(family)) + ":" + weights;
+// "sdxl" / "sdxl_hires": the family and which of its denoises.
+std::string kind_of(ModelFamily family, bool hires) {
+    return std::string(family_to_string(family)) + (hires ? "_hires" : "");
+}
+
+std::string asked_key(ModelFamily family, bool hires, const std::string& weights) {
+    return kind_of(family, hires) + ":" + weights;
 }
 
 // The first size of this shape (aw:ah) that does not fit, in pixels; SIZE_MAX
@@ -103,6 +109,9 @@ std::size_t first_size_that_misses(const PixelCeilingRequest& request, const Gpu
     };
     const auto fits = [&](int k) {
         const auto smallest = request.smallest_plan(card, aw * k * step, ah * k * step);
+        spdlog::debug("[pixel-ceiling] cuda={} {} {}x{}: smallest complete plan {} MiB of {} MiB",
+            card.cuda_index(), kind_of(request.family, request.hires), aw * k * step, ah * k * step,
+            smallest >> 20, whole >> 20);
         // (no complete plan at all is not a size that misses: the family's
         // plans cannot be made here at the moment)
         if (smallest == 0) throw std::runtime_error("no complete plan");
@@ -138,7 +147,7 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
     // Away, being rebuilt, or without a sealed budget yet: asked about again.
     const auto whole = card.whole_vram();
     if (card.power_status() != Gpu::Power::Online || card.defragging() || whole <= 1) return Outcome::LeftOut;
-    const auto family = std::string(family_to_string(request.family));
+    const auto family = kind_of(request.family, request.hires);
     const auto key = card.uuid() + ":" + family + ":" + architecture + ":" + std::to_string(request.text_weight);
     {
         std::lock_guard lock(s.mu);
@@ -168,14 +177,14 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
         std::chrono::steady_clock::now() - begin).count();
     {
         std::lock_guard lock(s.mu);
-        s.found[key] = Found{card.cuda_index(), request.family, whole, ceiling};
+        s.found[key] = Found{card.cuda_index(), request.family, request.hires, whole, ceiling};
         s.card_throws.erase(key);
     }
     if (ceiling == SIZE_MAX)
-        spdlog::info("[pixel-ceiling] cuda={} family={} whole card {} MiB: every size up to the limit fits ({:.0f} ms)",
+        spdlog::info("[pixel-ceiling] cuda={} {} whole card {} MiB: every size up to the limit fits ({:.0f} ms)",
             card.cuda_index(), family, whole >> 20, elapsed);
     else
-        spdlog::info("[pixel-ceiling] cuda={} family={} whole card {} MiB: the largest denoise is {} px ({:.0f} ms)",
+        spdlog::info("[pixel-ceiling] cuda={} {} whole card {} MiB: the largest denoise is {} px ({:.0f} ms)",
             card.cuda_index(), family, whole >> 20, ceiling, elapsed);
     return Outcome::Done;
 }
@@ -210,14 +219,14 @@ void work_out() {
                     if (work_out_card(s, request, architecture, *card) == Outcome::LeftOut) again = true;
                 } catch (const std::exception& error) {
                     again = true;
-                    spdlog::warn("[pixel-ceiling] cuda={} family={}: could not be worked out: {}",
-                        card->cuda_index(), family_to_string(request.family), error.what());
+                    spdlog::warn("[pixel-ceiling] cuda={} {}: could not be worked out: {}",
+                        card->cuda_index(), kind_of(request.family, request.hires), error.what());
                 }
             }
         } catch (const std::exception& error) {
             again = true;
-            spdlog::warn("[pixel-ceiling] family={}: could not be worked out: {}",
-                family_to_string(request.family), error.what());
+            spdlog::warn("[pixel-ceiling] {}: could not be worked out: {}",
+                kind_of(request.family, request.hires), error.what());
         }
         if (again) {
             std::lock_guard lock(s.mu);
@@ -244,16 +253,16 @@ bool wanted_locked(const State& s, const std::string& key, std::size_t text_weig
 }
 }  // namespace
 
-bool pixel_ceiling_wanted(ModelFamily family, const std::string& weights, std::size_t text_weight) {
+bool pixel_ceiling_wanted(ModelFamily family, bool hires, const std::string& weights, std::size_t text_weight) {
     auto& s = state();
     std::lock_guard lock(s.mu);
-    return wanted_locked(s, asked_key(family, weights), text_weight);
+    return wanted_locked(s, asked_key(family, hires, weights), text_weight);
 }
 
 void request_pixel_ceiling(PixelCeilingRequest request) {
     if (!request.smallest_plan || !request.architecture || request.op.empty()) return;
     auto& s = state();
-    const auto key = asked_key(request.family, request.weights);
+    const auto key = asked_key(request.family, request.hires, request.weights);
     {
         std::lock_guard lock(s.mu);
         if (!wanted_locked(s, key, request.text_weight)) return;
@@ -275,18 +284,25 @@ void request_pixel_ceiling(PixelCeilingRequest request) {
     s.wake.notify_one();
 }
 
-std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family, std::size_t whole) {
+std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family, bool hires, std::size_t whole) {
     auto& s = state();
     std::lock_guard lock(s.mu);
     // The most among the architectures and prompts worked out on the card
     // with at least the budget it has now.
-    std::size_t most = 0;
-    for (const auto& [key, found] : s.found) {
-        (void)key;
-        if (found.cuda != cuda_index || found.family != family || found.whole < whole) continue;
-        most = std::max(most, found.ceiling);
-    }
-    return most;
+    const auto most_of = [&](bool which) {
+        std::size_t most = 0;
+        for (const auto& [key, found] : s.found) {
+            (void)key;
+            if (found.cuda != cuda_index || found.family != family || found.hires != which
+                || found.whole < whole) continue;
+            most = std::max(most, found.ceiling);
+        }
+        return most;
+    };
+    const auto own = most_of(hires);
+    // (a hires pass not worked out yet is bounded by the first pass's figure:
+    // it never fits where a first pass of that size does not)
+    return own == 0 && hires ? most_of(false) : own;
 }
 
 void stop_pixel_ceilings() {

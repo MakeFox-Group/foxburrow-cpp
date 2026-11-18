@@ -3132,7 +3132,7 @@ Dispatcher::residency_of(const std::string& model_id) const
 // + one budget formula. Returns 0 if the card can't host SDXL or denies the
 // op. Caller holds the worker's gpu_mu shared lock.
 std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
-                                                    const char* op_tag) {
+                                                    const char* op_tag, bool hires) {
     // EXPECTATIONS implicit §17: pixel limit must derive from the activation
     // memory model, not hardcoded constants.
     //
@@ -3174,7 +3174,7 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // megapixels of a 12 GB card whose exact plans stop near 4. Once the card's
     // exact figure has been worked out (pixel_ceiling.hpp), that bounds it.
     std::size_t ceiling = std::min<std::size_t>(px, kSdxlPixelCeiling);
-    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), ModelFamily::SDXL, card.whole_vram()))
+    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), ModelFamily::SDXL, hires, card.whole_vram()))
         ceiling = std::min(ceiling, exact);
     return ceiling;
 }
@@ -3186,7 +3186,7 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
 // geometries reality hasn't visited; the measured term never lowers it, only
 // lifts it where completed runs prove the coefficient shy.
 std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
-    const Worker& w, const FamilyTraits& t, const char* op_tag) {
+    const Worker& w, const FamilyTraits& t, const char* op_tag, bool hires) {
     if (t.gate_bpp <= 0.0) return 0;   // family advertises no pixel ceiling
     if (!w.device.is_cuda()) return 0;   // card_for_device throws on a non-CUDA worker
     auto& card = card_for_device(w.device);
@@ -3218,14 +3218,14 @@ std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
     // worked out, as worker_pixel_ceiling_locked is: the measured term above
     // can raise the formula, and neither knows what the family's exact plans
     // take.)
-    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), t.family, card.whole_vram()))
+    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), t.family, hires, card.whole_vram()))
         ceiling = std::min(ceiling, exact);
     // SDXL has one figure, not two: its rows are no more than the plain
     // ceiling the burrow's `generate` pair is made of (this function's
     // measured term can lift a row above it, and a bot that routes by the row
     // would then send what the pair had kept away).
     if (t.family == ModelFamily::SDXL)
-        if (const auto plain = worker_pixel_ceiling_locked(w, "unet_sample")) ceiling = std::min(ceiling, plain);
+        if (const auto plain = worker_pixel_ceiling_locked(w, "unet_sample", hires)) ceiling = std::min(ceiling, plain);
     return ceiling;
 }
 
@@ -3241,11 +3241,12 @@ Dispatcher::worker_family_pixels(int worker_index) const {
         const FamilyTraits& t = FamilyRegistry::instance().get(f);
         if (t.gate_bpp <= 0.0) continue;
         // One row per capability the worker actually derives — the bot routes
-        // by capability strings, and the plain/_hires pair share a ceiling.
+        // by capability strings. The plain/_hires pair share the formula and
+        // differ by the card's exact figures once those are worked out.
         for (const auto& cap : t.capabilities) {
             if (w->gpu.capabilities_derived.count(cap) == 0) continue;
             const std::size_t px =
-                worker_family_pixel_ceiling_locked(*w, t, t.defining_stage);
+                worker_family_pixel_ceiling_locked(*w, t, t.defining_stage, cap.ends_with("_hires"));
             if (px > 0) out.emplace_back(cap, px);
         }
     }
@@ -3266,22 +3267,24 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
 {
     // Returns the maximum across all workers that allow the op tag — i.e.
     // "any single card can fit a job up to N pixels".
-    auto max_pixels_for_kind = [&](const char* op_tag) -> std::size_t {
+    auto max_pixels_for_kind = [&](const char* op_tag, bool hires) -> std::size_t {
         std::size_t best = 0;
         for (const auto& w : workers_) {
             if (w->warming_up.load()) continue;
             std::shared_lock lk(w->gpu_mu);
-            best = std::max(best, worker_pixel_ceiling_locked(*w, op_tag));
+            best = std::max(best, worker_pixel_ceiling_locked(*w, op_tag, hires));
         }
         return best;
     };
 
     PixelLimits out;
-    out.generate_pixels       = max_pixels_for_kind("unet_sample");
-    // For hires we need the SAME unet_sample to fit but at the
-    // higher resolution; the limit is the same since the gate
-    // applies to whichever pixel count is bigger at runtime.
-    out.generate_hires_pixels = out.generate_pixels;
+    out.generate_pixels       = max_pixels_for_kind("unet_sample", false);
+    // The hires pass is the same UNet at the higher resolution, and by the
+    // formula its limit is the first pass's. By the cards' exact plans it is
+    // not: at one size the hires denoise plans well over twice the workspace
+    // (maltose 2026-11-17: 2048x2048 hires is the most a 12 GB card places,
+    // where a first pass of 8 megapixels still fits).
+    out.generate_hires_pixels = max_pixels_for_kind("unet_sample", true);
     return out;
 }
 

@@ -555,9 +555,13 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // Keeping a video's other stages off the cards its DiT can never fit only
     // steers them toward where the DiT runs; it never makes one unplaceable. A
     // stage other than the DiT that only those cards can take or hold goes
-    // there (its DiT then runs on another card).
+    // there (its DiT then runs on another card). So is one whose other cards
+    // are at rest and admit no plan of it: nothing there will end, and the
+    // cards it was kept off are asked in the same pass, not when that wait
+    // has run out.
     if (s.dit_shape && s.op_tag != s.dit_shape->op_tag && !s.never_fit_gpus.empty()) {
-        if (const auto* reject = std::get_if<RejectReason>(&decision); reject && !reject->transient) {
+        if (const auto* reject = std::get_if<RejectReason>(&decision);
+            reject && (!reject->transient || reject->at_rest_only)) {
             s.never_fit_gpus.clear();
             decision = score_and_pick(s);
         }
@@ -579,13 +583,19 @@ struct AtRest {
 std::mutex g_at_rest_mu;
 std::unordered_map<std::string, AtRest> g_at_rest;
 constexpr std::size_t kAtRestStages = 1024;
+// A stage waiting on placement is asked at least every driver heartbeat (5 s).
+// One not refused at rest for several of them was not being refused at rest
+// all that time (it was not asked, or only with lanes kept back): its count
+// starts again, so that an old first refusal cannot make a new one final.
+constexpr auto kAtRestContinuity = std::chrono::seconds(20);
 
-// How long the stage has been refused that way (0 the first time).
+// How long the stage has been refused that way without such a gap (0 the first time).
 double at_rest_refused_ms(const std::string& stage) {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard lock(g_at_rest_mu);
     const auto found = g_at_rest.find(stage);
     if (found != g_at_rest.end()) {
+        if (now - found->second.last > kAtRestContinuity) found->second.since = now;
         found->second.last = now;
         return std::chrono::duration<double, std::milli>(now - found->second.since).count();
     }
@@ -1399,7 +1409,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const double refused_ms = at_rest_refused_ms(sch.stage_id);
             if (!every_lane_offered
                 || !foxburrow::broker_instance().urgency(refused_ms, foxburrow::ServiceTier::Premium).force)
-                return RejectReason{account, /*transient=*/true};
+                return RejectReason{account, /*transient=*/true, /*at_rest_only=*/true};
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(at_rest_lane).card().cuda_index())
                                 + (offline_candidate
                                        ? " (resolution too large for this GPU); a card that might hold it is offline"

@@ -101,6 +101,10 @@ struct RejectReason {
     // job/stage Ready and retries on the next GpuReady/tick instead of failing it
     // out to the bot. transient=false (default) → structural reject → fail+reroute.
     bool        transient = false;
+    // A transient refusal that no lane's work will end: every card that could
+    // hold the stage by size is at rest and admits no plan of it. It is
+    // waited out for a bounded time and then given for good (score_and_pick).
+    bool        at_rest_only = false;
 };
 
 using PlacementDecision = std::variant<Placement, RejectReason>;

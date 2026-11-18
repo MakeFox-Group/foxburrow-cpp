@@ -299,7 +299,10 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     //
     // The same arithmetic as regional_composite: each region's masked output is
     // formed at the working precision, the sum over regions is carried in fp32
-    // in region order, and it is rounded once at the end.
+    // in region order, and it is rounded once at the end. (Byte for byte what
+    // the batched reduction gave for up to four regions, which is as many
+    // partial sums as that kernel keeps; from five up it may have added them
+    // in another order, and the last bit of the sum can differ from it.)
     // ADDBASE is applied by the caller (forward), which owns the base K/V, so no base here.
     torch::Tensor sum;
     for (int64_t region = 0; region < N; ++region) {

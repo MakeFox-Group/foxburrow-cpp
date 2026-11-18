@@ -23,6 +23,8 @@
 #include <exception>
 #include <thread>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 
 namespace foxburrow {
 
@@ -563,6 +565,38 @@ PlacementDecision Scheduler::place(const Stage& stage,
     return decision;
 }
 
+namespace {
+// Since when each stage has been refused only by cards at rest (see the
+// refusal at the end of score_and_pick). A stage leaves the table when a pass
+// answers anything else; one that was cancelled while in it is dropped when
+// the table is next full.
+std::mutex g_at_rest_mu;
+std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_at_rest_since;
+constexpr std::size_t kAtRestStages = 1024;
+
+// How long the stage has been refused that way without a break (0 the first time).
+double at_rest_refused_ms(const std::string& stage) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(g_at_rest_mu);
+    const auto found = g_at_rest_since.find(stage);
+    if (found != g_at_rest_since.end())
+        return std::chrono::duration<double, std::milli>(now - found->second).count();
+    if (g_at_rest_since.size() >= kAtRestStages) {
+        auto oldest = g_at_rest_since.begin();
+        for (auto it = g_at_rest_since.begin(); it != g_at_rest_since.end(); ++it)
+            if (it->second < oldest->second) oldest = it;
+        g_at_rest_since.erase(oldest);
+    }
+    g_at_rest_since.emplace(stage, now);
+    return 0.0;
+}
+
+void at_rest_cleared(const std::string& stage) {
+    std::lock_guard lock(g_at_rest_mu);
+    g_at_rest_since.erase(stage);
+}
+}  // namespace
+
 PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     if (!Gpus::initialised()) {
         return RejectReason{"Gpus not initialised"};
@@ -693,9 +727,15 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // structural test used to replay it a second time for every lane.
     std::unordered_map<int, std::vector<StageResourcePlan>> lane_plans;
     auto plans_of = [&](int lane) -> const std::vector<StageResourcePlan>& {
-        auto [entry, inserted] = lane_plans.try_emplace(lane);
-        if (inserted && sch.plans_for) entry->second = sch.plans_for(gpus.lane(lane).card());
-        return entry->second;
+        auto found = lane_plans.find(lane);
+        if (found == lane_plans.end()) {
+            // (kept only once built: a replay that throws leaves no entry that
+            // a later reader would take for "this card has no plans")
+            std::vector<StageResourcePlan> built;
+            if (sch.plans_for) built = sch.plans_for(gpus.lane(lane).card());
+            found = lane_plans.emplace(lane, std::move(built)).first;
+        }
+        return found->second;
     };
     auto selection_for = [&](int lane) -> const std::optional<StagePlanSelection>& {
         const auto& card = gpus.lane(lane).card();
@@ -761,18 +801,20 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         return " (smallest plan " + std::to_string(smallest >> 20) + " MiB, card places "
              + std::to_string(gpus.lane(idx).card().placeable_vram() >> 20) + " MiB)";
     };
-    // Nothing is running on the card and nothing is on its way to it: what it
-    // offers a stage now is the most it will offer until something changes.
+    // Nothing is running on the card and nothing is on its way to it. (Every
+    // stage claim counts, not only those with a completion quote: a claim
+    // with no budget yet, or one past its predicted finish, has no quote and
+    // is still a stage on the card.)
     auto card_at_rest = [&](const Gpu& card) {
         for (const int lane : card.lane_indices()) {
             const auto& sibling = gpus.lane(lane);
             if (sibling.busy_status() == Gpu::Busy::Busy || sibling.pending_work() > 0) return false;
         }
-        return card.stage_completion_quotes().empty();
+        return card.active_stage_count() == 0;
     };
     int structural_misses = 0, structural_fits = 0, structural_miss_lane = -1;
     // Lanes passed over for a reason that passes by itself (held for another
-    // job, defragging, another job's reservation). Whether the stage waits for
+    // job, another job's reservation). Whether the stage waits for
     // them is decided after the loop, by whether any of them could hold it.
     std::vector<int> passed_over;
     // Cards that could hold the stage by size and, at rest, still had no plan
@@ -923,7 +965,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // TRANSIENT reject, so the stage stays Pooled and retries, instead of a
             // STRUCTURAL reject that hard-fails the whole DAG over a 1-3s
             // quarantine. (Genuine offline stays structural → the bot reroutes.)
-            passed_over.push_back(static_cast<int>(i));
+            // Waited for whatever it could hold: it is back within the second,
+            // and its plans are not replayed while it is being rebuilt.
+            deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " defragging (transient)";
             lane_notes.push_back(last_reason);
             continue;
@@ -1306,16 +1350,31 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                                 /*transient=*/false};
         // Every card that could hold the stage by size is at rest and admits
         // no plan of it, and no other lane is worth a wait: nothing on this
-        // burrow is going to change that answer. The stage is given its
-        // service budget first (what an at-rest card still holds of other
-        // jobs' results between their stages is let go within it); once the
-        // stage is forcing, it is refused for good and the bot takes the job
-        // to another burrow. Left to wait, it sat until the job was cancelled
+        // burrow is going to change that answer. The stage is given a
+        // service budget of that first (what an at-rest card still holds of
+        // other jobs' results between their stages is let go within it); when
+        // it has had the same answer for the whole of it, it is refused for
+        // good and the bot takes the job to another burrow. (Never again here,
+        // for this job: handed back after a cooldown it would do the same
+        // again.) Left to wait, it sat until the job was cancelled
         // or the stall watchdog took it (maltose 2026-11-17, a regional
         // 2048x2048 hires denoise, five minutes a time).
-        if (at_rest_refusals > 0 && structural_fits == at_rest_refusals && !wait) {
-            if (urg.phase != foxburrow::UrgencyPhase::Forcing)
+        //
+        // The budget is counted from this stage's first such refusal, and
+        // starts again whenever a pass answers anything else. (The stage's
+        // own urgency counts from when its JOB was queued: a hires denoise is
+        // often forcing the moment it is ready, and would have been refused
+        // for good by the first pass that found the card still holding a
+        // free not yet fenced off.) The premium budget for every tier: it is
+        // there to outlast what a card at rest lets go by itself, which is
+        // seconds, not to rank the job.
+        const bool only_at_rest = at_rest_refusals > 0 && structural_fits == at_rest_refusals && !wait;
+        if (!only_at_rest) at_rest_cleared(sch.stage_id);
+        if (only_at_rest) {
+            const double refused_ms = at_rest_refused_ms(sch.stage_id);
+            if (!foxburrow::broker_instance().urgency(refused_ms, foxburrow::ServiceTier::Premium).force)
                 return RejectReason{account, /*transient=*/true};
+            at_rest_cleared(sch.stage_id);
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(at_rest_lane).card().cuda_index())
                                 + (offline_candidate
                                        ? " (resolution too large for this GPU); a card that might hold it is offline"
@@ -1325,6 +1384,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
         return RejectReason{account, /*transient=*/wait};
     }
+    at_rest_cleared(sch.stage_id);
 
     // ---- arm the layout dwell, if this placement rotates the card ---------
     //

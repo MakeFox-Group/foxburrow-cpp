@@ -1385,6 +1385,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
         const int misses = structural_misses + never_fit_lanes + passed_over_misses + unplannable_lanes;
         if (structural_miss_lane < 0) structural_miss_lane = unplannable_lane;
+        // A card that could not PLAN the stage has not been found too small
+        // for it: its replay threw (a planner fault for one shape, or a device
+        // that was busy capturing each time it was asked). The burrow cannot
+        // run this attempt, and says so with the reason; but that is not "no
+        // card here will ever hold it", and the bot is not told so: the job
+        // goes to another burrow now and may be offered here again.
+        if (misses > 0 && structural_fits == 0 && !wait && unplannable_lanes > 0)
+            return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(unplannable_lane).card().cuda_index())
+                                + " (resolution too large for this GPU, or its plans could not be built): " + account,
+                                /*transient=*/false};
         if (misses > 0 && structural_fits == 0 && !wait)
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())
                                 + (offline_candidate

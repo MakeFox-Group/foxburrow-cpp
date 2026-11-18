@@ -883,6 +883,9 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
                return entry.second.num_chunks == 1;
            });
     if (!lightest) return;
+    // (asked before anything a request holds is gathered: this runs in every
+    // plain denoise's plan build)
+    if (!pixel_ceiling_wanted(ModelFamily::SDXL, commitment, conditioning.by_text.size())) return;
     PixelCeilingRequest asking;
     asking.family = ModelFamily::SDXL;
     asking.weights = commitment;
@@ -894,20 +897,28 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
         return std::to_string(sdxl_unet_layout(shape).hash) + ":"
              + std::to_string(static_cast<int>(prepared->inference_dtype));
     };
-    // A plain picture of the size asked: no hires pass, no source.
-    asking.smallest_plan = [prepared, conditioning, request, card = &card, tokenizer = &tokenizer]
-                           (int width, int height) {
+    // A plain picture of the size asked: no hires pass, no source, and none
+    // of what the job in hand chose that makes a denoise heavier than the
+    // lightest (a feature cache keeps deep features; some samplers keep
+    // earlier steps).
+    asking.smallest_plan = [prepared, conditioning, request, tokenizer = &tokenizer]
+                           (const Gpu& on, int width, int height) {
         auto sized = request;
         sized.width = width;
         sized.height = height;
         sized.hires_upscale = 1.0f;
+        sized.cache_interval = 1;
+        sized.hires_cache_interval = 0;
+        sized.sampler = "euler";
+        sized.scheduler = "normal";
         const auto plans = build_sdxl_denoise_resource_plans(*prepared, conditioning, sized,
-            *card, /*hires=*/false, width, height, {}, *tokenizer, /*batch_width=*/1);
+            on, /*hires=*/false, width, height, {}, *tokenizer, /*batch_width=*/1);
         std::size_t smallest = 0;
         for (const auto& plan : plans)
             if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
         return smallest;
     };
-    request_pixel_ceiling(card, std::move(asking));
+    (void)card;   // (every card is worked out, not only the one whose plan build asked)
+    request_pixel_ceiling(std::move(asking));
 }
 }

@@ -1,4 +1,5 @@
 #include "foxburrow/gpu_recovery.hpp"
+#include "foxburrow/pixel_ceiling.hpp"
 #include "foxburrow/llm_service.hpp"
 #include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -2833,6 +2834,9 @@ int main(int argc, char** argv) {
     // unwinding is not a card that has stopped answering)
     if (foxburrow::Gpus::initialised())
         for (auto* card : foxburrow::Gpus::instance().all()) card->stop_pulse();
+    // (the picture ceilings' background thread reads the cards and the
+    // dispatcher's tokenizer: ended before either goes)
+    foxburrow::stop_pixel_ceilings();
     teardown();   // Keep the recovery watchdog alive while CUDA owners unwind.
     shutdown_watcher.request_stop();
     shutdown_watcher.join();

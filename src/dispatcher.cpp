@@ -3174,7 +3174,7 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // megapixels of a 12 GB card whose exact plans stop near 4. Once the card's
     // exact figure has been worked out (pixel_ceiling.hpp), that bounds it.
     std::size_t ceiling = std::min<std::size_t>(px, kSdxlPixelCeiling);
-    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), ModelFamily::SDXL, card.placeable_vram()))
+    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), ModelFamily::SDXL))
         ceiling = std::min(ceiling, exact);
     return ceiling;
 }
@@ -3218,8 +3218,14 @@ std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
     // worked out, as worker_pixel_ceiling_locked is: the measured term above
     // can raise the formula, and neither knows what the family's exact plans
     // take.)
-    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), t.family, card.placeable_vram()))
+    if (const auto exact = exact_pixel_ceiling(card.cuda_index(), t.family))
         ceiling = std::min(ceiling, exact);
+    // SDXL has one figure, not two: its rows are no more than the plain
+    // ceiling the burrow's `generate` pair is made of (this function's
+    // measured term can lift a row above it, and a bot that routes by the row
+    // would then send what the pair had kept away).
+    if (t.family == ModelFamily::SDXL)
+        if (const auto plain = worker_pixel_ceiling_locked(w, "unet_sample")) ceiling = std::min(ceiling, plain);
     return ceiling;
 }
 

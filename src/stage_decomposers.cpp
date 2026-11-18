@@ -2572,6 +2572,14 @@ static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
         const auto latent = inputs[3].sizes().vec();
         if (latent.size() < 2 || latent[latent.size() - 2] != height / 8
             || latent[latent.size() - 1] != width / 8) return;
+        std::size_t text = 0;
+        for (std::size_t index = 0; index < 3; ++index) text += static_cast<std::size_t>(inputs[index].numel());
+        const auto architecture = prepared->bundle.primary.content_tag()
+            + ":fp8=" + std::to_string(runtime_tuning().anima.fp8_enabled)
+            + ":stream=" + std::to_string(runtime_tuning().stream_always("anima_dit"));
+        // (asked before anything a request holds is gathered: this runs in every
+        // plain sample stage's plan build)
+        if (!pixel_ceiling_wanted(ModelFamily::Anima, architecture, text)) return;
         // The stage is read on a background thread: held for as long as that takes.
         std::shared_ptr<Stage> held;
         for (const auto& candidate : WorkQueue::instance().stages_of(stage.job_id()))
@@ -2582,24 +2590,18 @@ static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
             c10::ScalarType dtype;
         };
         std::vector<Shape> shapes;
-        std::size_t text = 0;
-        for (std::size_t index = 0; index < inputs.size(); ++index) {
-            shapes.push_back({inputs[index].sizes().vec(), inputs[index].scalar_type()});
-            if (index < 3) text += static_cast<std::size_t>(inputs[index].numel());
-        }
+        for (const auto& input : inputs)
+            shapes.push_back({input.sizes().vec(), input.scalar_type()});
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         request.hires_upscale = 1.0f;
-        const auto architecture = prepared->bundle.primary.content_tag()
-            + ":fp8=" + std::to_string(runtime_tuning().anima.fp8_enabled)
-            + ":stream=" + std::to_string(runtime_tuning().stream_always("anima_dit"));
         PixelCeilingRequest asking;
         asking.family = ModelFamily::Anima;
         asking.weights = architecture;
         asking.text_weight = text;
         asking.step = 16;   // an eighth for the latent, two more for the DiT's patch
         asking.architecture = [architecture] { return architecture; };
-        asking.smallest_plan = [held, prepared, request, shapes, card = &card](int w, int h) {
+        asking.smallest_plan = [held, prepared, request, shapes](const Gpu& on, int w, int h) {
             auto sized = request;
             sized.width = w;
             sized.height = h;
@@ -2613,13 +2615,13 @@ static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
                 metadata.push_back(torch::empty(sizes,
                     torch::TensorOptions().dtype(shapes[index].dtype).device(torch::kMeta)));
             }
-            const auto plans = AnimaPipeline::resource_plans(*held, *card, metadata, sized, w, h);
+            const auto plans = AnimaPipeline::resource_plans(*held, on, metadata, sized, w, h);
             std::size_t smallest = 0;
             for (const auto& plan : plans)
                 if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
             return smallest;
         };
-        request_pixel_ceiling(card, std::move(asking));
+        request_pixel_ceiling(std::move(asking));
     } catch (const std::exception& error) {
         spdlog::warn("[pixel-ceiling] cuda={} family=anima: asking failed: {}", card.cuda_index(), error.what());
     }

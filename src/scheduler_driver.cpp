@@ -2184,6 +2184,19 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     for (const int lane : oom_excluded) excluded.erase(lane);
                     may_retry_oom_card = false;
                 } else {
+                    // Every lane kept back, and each because its card cannot
+                    // plan the stage: no later pass has a lane to offer. The
+                    // burrow cannot run this attempt and says so, for the bot
+                    // to take the job elsewhere (not "never here": see
+                    // Scheduler::score_and_pick on unplannable cards).
+                    if (!unplannable.empty() && std::ranges::all_of(excluded, [&](int lane) {
+                            return unplannable.count(lane) > 0;
+                        })) {
+                        ready_pool_.withdraw(original_stage->id());
+                        wq.on_stage_failed(original_stage->id(),
+                            "won't fit on this burrow (resolution too large for this GPU, or its plans "
+                            "could not be built): no card could build this stage's plans");
+                    }
                     break;
                 }
             }

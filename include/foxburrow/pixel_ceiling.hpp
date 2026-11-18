@@ -19,9 +19,17 @@
 // plan at placement.
 //
 // Asked for by a denoise stage's own plan build, with the weights and prompts
-// that build has in hand; worked out on a background thread, once per card and
-// architecture (again when a lighter prompt is seen). Nothing is said of a
-// card until it has been worked out.
+// that build has in hand, and then worked out for EVERY card of the burrow on
+// a background thread, once per architecture (again when a lighter prompt is
+// seen): the burrow's figure is the
+// most among its cards, and one card left at the old figure would hide what
+// the others had learned. Nothing is said of a card until it has been worked
+// out, which a burrow just started owes to its first plain job.
+//
+// A card's figure is the most among the architectures worked out on it. An
+// architecture not yet seen there that is lighter than those is advertised
+// too low until its first plain job (of any size the figure lets through)
+// has it worked out as well.
 
 #include "foxburrow/model_family.hpp"
 
@@ -35,8 +43,8 @@ class Gpu;
 
 struct PixelCeilingRequest {
     ModelFamily family = ModelFamily::Unknown;
-    // What the asking is about besides the card and what it places: the
-    // weights' identity, cheap to form. One asking per value is taken up.
+    // What the asking is about besides the cards: the weights' identity, cheap
+    // to form. One asking per value is taken up.
     std::string weights;
     // How light the prompts in hand are (text elements; less is lighter). An
     // asking is taken up again only for a lighter one than any before it.
@@ -47,16 +55,24 @@ struct PixelCeilingRequest {
     // The architecture the plans depend on (may be dear to form: called on
     // the background thread). Cards are worked out once per value.
     std::function<std::string()> architecture;
-    // The smallest complete plan of the lightest denoise at this size, in
-    // bytes; 0 when there is none. Owns everything it needs.
-    std::function<std::size_t(int width, int height)> smallest_plan;
+    // The smallest complete plan of the lightest denoise at this size on this
+    // card, in bytes; 0 when there is none. Owns everything it needs.
+    std::function<std::size_t(const Gpu& card, int width, int height)> smallest_plan;
 };
 
-// Takes the asking up unless this card has it already. Cheap when it has.
-void request_pixel_ceiling(const Gpu& card, PixelCeilingRequest request);
+// Whether an asking with these would be taken up: the cheap test a plan build
+// makes before it gathers what a request holds.
+bool pixel_ceiling_wanted(ModelFamily family, const std::string& weights, std::size_t text_weight);
 
-// The most pixels any denoise of the family can have on the card, which
-// places `placeable` bytes now; 0 while that has not been worked out.
-std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family, std::size_t placeable);
+// Takes the asking up for every card, unless it is had already.
+void request_pixel_ceiling(PixelCeilingRequest request);
+
+// The most pixels any denoise of the family can have on the card with the
+// whole card to itself; 0 while that has not been worked out. (What a tagger
+// or another job takes of the card is the exact plan's to judge at placement.)
+std::size_t exact_pixel_ceiling(int cuda_index, ModelFamily family);
+
+// Ends the background thread. Called before the dispatcher and the cards go.
+void stop_pixel_ceilings();
 
 }  // namespace foxburrow

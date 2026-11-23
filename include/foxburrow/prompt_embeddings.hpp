@@ -11,7 +11,8 @@
 // prompt preparation then puts them in place of that word's tokens, as it
 // does for the embeddings bundled in LoRAs.
 //
-// The store walks its directory at start and every kRescanSeconds after,
+// The store walks its directory in the background at start, again when inotify
+// reports a change, and every [dirs] reconcile_minutes for what inotify lost,
 // reading only files it has not seen at their current size and time; each is
 // read once, and checked and hashed from those same bytes. What it advertises
 // is what passed the check a prompt needs: a safetensors file with "clip_l"
@@ -49,7 +50,10 @@ public:
     // where the walk keeps what it learnt (path, size, time, sha256) across
     // restarts, so a restart reads only new or changed files; empty = none.
     // The watcher is stopped at process exit if nothing stopped it before.
-    void start(const std::filesystem::path& dir, const std::filesystem::path& index);
+    // Changes are picked up through inotify within seconds, and by a full
+    // sweep every `sweep_minutes` ([dirs] reconcile_minutes, as for LoRAs;
+    // 0 = no sweep) for whatever inotify lost.
+    void start(const std::filesystem::path& dir, const std::filesystem::path& index, int sweep_minutes);
     void stop();
 
     // Called (on the store's thread) after a walk that changed the set.

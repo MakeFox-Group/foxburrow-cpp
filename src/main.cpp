@@ -1192,7 +1192,8 @@ int main(int argc, char** argv) {
         // reaches the bot as an inventory delta)
         foxburrow::EmbeddingStore::instance().start(
             ini.dirs.embeddings,
-            ini.dirs.cache.empty() ? std::filesystem::path() : ini.dirs.cache / "embeddings_index.tsv");
+            ini.dirs.cache.empty() ? std::filesystem::path() : ini.dirs.cache / "embeddings_index.tsv",
+            ini.dirs.reconcile_minutes);
         if (!ini.dirs.zimage.empty())      zimage_dirs.push_back(ini.dirs.zimage.string());
         if (!ini.dirs.flux2.empty())       flux2_dirs.push_back(ini.dirs.flux2.string());
         if (!ini.dirs.anima.empty())       anima_dirs.push_back(ini.dirs.anima.string());

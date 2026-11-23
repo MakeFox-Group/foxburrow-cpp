@@ -18,12 +18,20 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <limits>
+#include <optional>
+
+#include <cerrno>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <unistd.h>
 
 namespace foxburrow {
 
 namespace {
 
-constexpr int kRescanSeconds = 30;
+constexpr int kRetrySeconds = 60;           // after a walk that failed
 constexpr int kMaxVectors = 75;               // what one 75-token chunk can hold
 constexpr std::uint64_t kMaxHeaderBytes = 16 * 1024 * 1024;
 // The largest an SDXL embedding can be is 75 x (768 + 1280) fp32 values,
@@ -144,6 +152,7 @@ struct EmbeddingStore::State {
     bool starting = false;      // a start() is under way (stop() and another start() wait it out)
     std::thread::id walker;     // the walker's id while it runs, under mu (set_on_change reads it)
     std::thread thread;
+    int wake_fd = -1;           // eventfd: stop() wakes the walker out of poll() (kept for the process)
     std::condition_variable cv;
     bool stop = false;
     bool running = false;
@@ -218,7 +227,7 @@ struct EmbeddingStore::State {
         std::error_code ec;
         // A directory that is not there holds no embeddings: an ordinary,
         // empty walk, said once (and again when it comes back), not a failed
-        // one every 30 s.
+        // one at every sweep.
         if (std::error_code missing; !std::filesystem::exists(root, missing) && !missing) {
             if (!root_missing) spdlog::warn("[embeddings] {} does not exist: no embeddings until it does", root.string());
             root_missing = true;
@@ -298,7 +307,8 @@ EmbeddingStore::State& EmbeddingStore::state() const {
     return state;
 }
 
-void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesystem::path& index) {
+void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesystem::path& index,
+                           int sweep_minutes) {
     auto& s = state();
     {
         std::unique_lock lock(s.mu);
@@ -342,23 +352,90 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
     // the store holds nothing, and the bot learns of what it finds through
     // on_change (an inventory delta), as with any file added later. With an
     // index, the first walk only stats the files it already knows.
+    //
+    // Like the LoRA registry, later walks come from two sources: inotify, so
+    // a file copied in is seen within seconds, and a sweep every
+    // `sweep_minutes` ([dirs] reconcile_minutes; 0 = none) for whatever
+    // inotify lost (a queue overflow, a directory made while unwatched).
+    // Between them the thread sleeps in poll(): no timer wakes it.
+    if (s.wake_fd < 0) s.wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (s.wake_fd < 0) throw std::runtime_error("[embeddings] eventfd failed");
+    std::uint64_t drained = 0;
+    while (::read(s.wake_fd, &drained, sizeof drained) > 0) {}   // (a stop() before this start())
     std::unique_lock thread_lock(s.mu);
-    s.thread = std::thread([&s, dir] {
+    s.thread = std::thread([&s, dir, sweep_minutes] {
         {
             std::lock_guard lock(s.mu);
             s.walker = std::this_thread::get_id();
         }
+        const int inotify_fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (inotify_fd < 0)
+            spdlog::warn("[embeddings] inotify_init1 failed (errno {}): files added are seen only by the sweep",
+                         errno);
+        // (re-adding a watch a directory already has is harmless: same descriptor)
+        const auto watch_tree = [&] {
+            if (inotify_fd < 0) return;
+            std::error_code ec;
+            if (!std::filesystem::is_directory(dir, ec)) return;
+            constexpr auto kMask = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE |
+                                   IN_ONLYDIR | IN_DONT_FOLLOW;
+            ::inotify_add_watch(inotify_fd, dir.c_str(), kMask);
+            for (auto it = std::filesystem::recursive_directory_iterator(
+                     dir, std::filesystem::directory_options::skip_permission_denied, ec);
+                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                std::error_code de;
+                if (it->is_directory(de)) ::inotify_add_watch(inotify_fd, it->path().c_str(), kMask);
+            }
+        };
+        using Clock = std::chrono::steady_clock;
+        const auto sweep_every = std::chrono::minutes(std::max(0, sweep_minutes));
+        // (a copy fires a burst of events: the walk waits for them to settle)
+        constexpr auto kSettle = std::chrono::seconds(2);
+        auto next_sweep = Clock::now() + sweep_every;
+        std::optional<Clock::time_point> settle_until;
         for (bool first = true;; first = false) {
             if (!first) {
-                std::unique_lock lock(s.mu);
-                if (s.cv.wait_for(lock, std::chrono::seconds(kRescanSeconds), [&] { return s.stop; })) {
-                    s.walker = {};
-                    return;
+                // Sleep until an event settles, the sweep is due, or stop().
+                for (;;) {
+                    const auto now = Clock::now();
+                    if (settle_until && now >= *settle_until) break;
+                    if (sweep_every.count() > 0 && now >= next_sweep) break;
+                    std::optional<Clock::time_point> until = settle_until;
+                    if (sweep_every.count() > 0 && (!until || next_sweep < *until)) until = next_sweep;
+                    const int timeout_ms =
+                        until ? static_cast<int>(std::clamp<long long>(
+                                    std::chrono::ceil<std::chrono::milliseconds>(*until - now).count(), 0,
+                                    std::numeric_limits<int>::max()))
+                              : -1;
+                    pollfd fds[2] = {{s.wake_fd, POLLIN, 0}, {inotify_fd, POLLIN, 0}};
+                    const int r = ::poll(fds, inotify_fd >= 0 ? 2 : 1, timeout_ms);
+                    {
+                        std::lock_guard lock(s.mu);
+                        if (s.stop) {
+                            s.walker = {};
+                            if (inotify_fd >= 0) ::close(inotify_fd);
+                            return;
+                        }
+                    }
+                    if (r < 0 && errno != EINTR) {
+                        spdlog::error("[embeddings] poll failed (errno {}); sweeping only", errno);
+                        std::unique_lock lock(s.mu);
+                        if (s.cv.wait_for(lock, std::chrono::minutes(1), [&] { return s.stop; })) continue;
+                        break;
+                    }
+                    if (r > 0 && inotify_fd >= 0 && (fds[1].revents & POLLIN)) {
+                        alignas(inotify_event) char buffer[8192];
+                        while (::read(inotify_fd, buffer, sizeof buffer) > 0) {}
+                        settle_until = Clock::now() + kSettle;
+                    }
                 }
             }
+            settle_until.reset();
+            if (sweep_every.count() > 0 && Clock::now() >= next_sweep) next_sweep = Clock::now() + sweep_every;
             try {
-                const auto begun = std::chrono::steady_clock::now();
+                const auto begun = Clock::now();
                 bool used = false;
+                watch_tree();   // (before the walk: what lands during it fires an event)
                 const bool changed = s.walk(&used);
                 if (first && used) {
                     std::size_t count = 0;
@@ -367,8 +444,8 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                         count = s.by_hash.size();
                     }
                     spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), count,
-                                 std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now() - begun).count());
+                                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begun)
+                                     .count());
                 }
                 if (!changed) continue;
                 std::function<void()> callback;
@@ -394,9 +471,11 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                     s.cv.notify_all();
                 }
             } catch (const std::exception& error) {
-                spdlog::error("[embeddings] walk failed (next one in {} s): {}", kRescanSeconds, error.what());
+                spdlog::error("[embeddings] walk failed (next one in {} s): {}", kRetrySeconds, error.what());
+                settle_until = Clock::now() + std::chrono::seconds(kRetrySeconds);
             } catch (...) {
-                spdlog::error("[embeddings] walk failed with a non-std exception (next one in {} s)", kRescanSeconds);
+                spdlog::error("[embeddings] walk failed with a non-std exception (next one in {} s)", kRetrySeconds);
+                settle_until = Clock::now() + std::chrono::seconds(kRetrySeconds);
             }
         }
     });
@@ -414,6 +493,8 @@ void EmbeddingStore::stop() {
         s.stop = true;
     }
     s.cv.notify_all();
+    const std::uint64_t one = 1;
+    if (s.wake_fd >= 0) (void)::write(s.wake_fd, &one, sizeof one);   // (out of poll())
     if (s.thread.joinable()) s.thread.join();
     std::lock_guard lock(s.mu);
     s.running = false;

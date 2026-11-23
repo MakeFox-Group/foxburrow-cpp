@@ -388,16 +388,20 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
             // watches are dropped by rebuilding when the root resolves elsewhere)
             std::error_code ce;
             const auto resolved = std::filesystem::canonical(dir, ce);
-            if (!ce && resolved != watched_root) fresh_watches = true;
+            // (only a root that was watched has watches to drop: one that is
+            // missing or no directory is retried without a new instance each time)
+            if (!watched_root.empty() && (ce || resolved != watched_root)) fresh_watches = true;
             if (fresh_watches || inotify_fd < 0) {
                 fresh_watches = false;
                 watched_root.clear();
                 if (inotify_fd >= 0) ::close(inotify_fd);
                 inotify_fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-                const int e = errno;
-                if (inotify_fd < 0 && watch_errors_logged.insert(-e).second)
-                    spdlog::warn("[embeddings] inotify_init1 failed (errno {}): walking every {} s until it works",
-                                 e, kRetrySeconds);
+                if (inotify_fd < 0) {
+                    const int e = errno;
+                    if (watch_errors_logged.insert(-e).second)
+                        spdlog::warn("[embeddings] inotify_init1 failed (errno {}): walking every {} s until it works",
+                                     e, kRetrySeconds);
+                }
             }
             if (inotify_fd < 0) return false;
             constexpr auto kMask = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE |

@@ -26,7 +26,10 @@ namespace {
 constexpr int kRescanSeconds = 30;
 constexpr int kMaxVectors = 75;               // what one 75-token chunk can hold
 constexpr std::uint64_t kMaxHeaderBytes = 16 * 1024 * 1024;
-constexpr std::uintmax_t kMaxFileBytes = 64ull * 1024 * 1024;   // an SDXL embedding is KBs to a few MB
+// The largest an SDXL embedding can be is 75 x (768 + 1280) fp32 values,
+// 600 KiB, and a header: 4 MiB is room to spare, and bounds what a request
+// naming 64 of them reads and hashes at submit.
+constexpr std::uintmax_t kMaxFileBytes = 4ull * 1024 * 1024;
 
 std::string lower(std::string_view text) {
     std::string out(text);
@@ -135,6 +138,7 @@ struct EmbeddingStore::State {
     std::map<std::filesystem::path, Seen> seen;   // every file walked, by path
     std::map<std::string, std::filesystem::path> by_hash;
     std::uint64_t generation = 0;
+    bool root_missing = false;   // the walker's own (and start()'s, before the walker exists)
     std::function<void()> on_change;
     std::thread thread;
     std::condition_variable cv;
@@ -157,8 +161,10 @@ struct EmbeddingStore::State {
             const std::string hash = line.substr(0, a);
             if (hash != "-" && !is_sha256(hash)) continue;
             Seen file;
+            const std::string size_text = line.substr(a + 1, b - a - 1);
+            if (size_text.empty() || !std::isdigit(static_cast<unsigned char>(size_text.front()))) continue;
             try {
-                file.size = std::stoull(line.substr(a + 1, b - a - 1));
+                file.size = std::stoull(size_text);
                 file.time = std::filesystem::file_time_type(
                     std::filesystem::file_time_type::duration(std::stoll(line.substr(b + 1, c - b - 1))));
             } catch (const std::exception&) {
@@ -204,7 +210,18 @@ struct EmbeddingStore::State {
         }
         std::map<std::filesystem::path, Seen> next;
         std::error_code ec;
-        for (auto it = std::filesystem::recursive_directory_iterator(
+        // A directory that is not there holds no embeddings: an ordinary,
+        // empty walk, said once (and again when it comes back), not a failed
+        // one every 30 s.
+        if (std::error_code missing; !std::filesystem::exists(root, missing) && !missing) {
+            if (!root_missing) spdlog::warn("[embeddings] {} does not exist: no embeddings until it does", root.string());
+            root_missing = true;
+        } else {
+            if (root_missing) spdlog::info("[embeddings] {} is there now", root.string());
+            root_missing = false;
+        }
+        for (auto it = root_missing ? std::filesystem::recursive_directory_iterator()
+                                    : std::filesystem::recursive_directory_iterator(
                  root, std::filesystem::directory_options::skip_permission_denied, ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
             const auto& entry = *it;

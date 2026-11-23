@@ -1457,6 +1457,9 @@ public:
     }
 
     void shutdown() {
+        // (here and not only at the server's stop: whatever path ends this
+        // broadcaster, the store must not call into it afterwards)
+        foxburrow::EmbeddingStore::instance().set_on_change({});
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!running_) return;
@@ -1484,6 +1487,25 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         dirty_ = true;
         cv_.notify_one();
+    }
+
+    // For a session registered for broadcasts after its inventory was built:
+    // the embedding set as it is now, when it changed since generation `sent`
+    // (a delta broadcast in that gap went to every session but this one).
+    // Under send_mu_, as the loop's frames are: whichever of the two reads the
+    // store later also reaches the session later, so it never ends a
+    // generation behind.
+    void send_embeddings_if_changed(WSSession& session, std::uint64_t sent) {
+        std::lock_guard<std::mutex> lk(send_mu_);
+        auto now = foxburrow::EmbeddingStore::instance().snapshot();
+        if (now.generation == sent) return;
+        nlohmann::json f;
+        f["type"]    = "inventory_delta";
+        f["added"]   = nlohmann::json::array();
+        f["removed"] = nlohmann::json::array();
+        f["renamed"] = nlohmann::json::array();
+        f["embeddings"] = std::move(now.hashes);
+        session.push_json(f);
     }
 
     // Keep both names dirty. Notifications can arrive after another registry
@@ -1531,6 +1553,8 @@ private:
                 dirty_ = false;
             }
             if (!dispatcher_) continue;
+            // (see send_embeddings_if_changed)
+            std::lock_guard<std::mutex> send_lock(send_mu_);
             // Per-iteration guard, same reason as StatusBroadcaster::loop
             // (round-6): one bad delta must not end inventory deltas for
             // the process life.
@@ -1657,6 +1681,9 @@ private:
     // last frame that carried them). Set at install, from the same store the
     // welcome reads.
     std::vector<std::string> embeddings_sent_;
+    // Held while a frame is built and sent, by the loop and by
+    // send_embeddings_if_changed: the two read the store and send in one order.
+    std::mutex send_mu_;
 };
 
 // ===========================================================================
@@ -1844,21 +1871,6 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     done["embeddings"] = std::move(embeddings.hashes);
     session.push_json(done);
     return embeddings.generation;
-}
-
-// For a session registered for broadcasts after its inventory was built: the
-// embedding set as it is now, when it changed since generation `sent` (a delta
-// broadcast in that gap went to every session but this one).
-void send_embeddings_if_changed(WSSession& session, std::uint64_t sent) {
-    auto now = foxburrow::EmbeddingStore::instance().snapshot();
-    if (now.generation == sent) return;
-    nlohmann::json f;
-    f["type"]    = "inventory_delta";
-    f["added"]   = nlohmann::json::array();
-    f["removed"] = nlohmann::json::array();
-    f["renamed"] = nlohmann::json::array();
-    f["embeddings"] = std::move(now.hashes);
-    session.push_json(f);
 }
 
 // Live training jobs and the pictures they read, which the retention sweep
@@ -6138,7 +6150,7 @@ void handle_one_request(
                     WSManager::get().add(session);
                     // (an embedding change broadcast between the two went to every
                     // session but this one; the store's walks are 30 s apart)
-                    send_embeddings_if_changed(*session, embeddings_sent);
+                    InventoryDeltaBroadcaster::get().send_embeddings_if_changed(*session, embeddings_sent);
                     // A new connection must receive the canonical ownership and
                     // terminal-outbox view immediately. Welcome carries the compact
                     // restart baseline, while status_update carries active_jobs and

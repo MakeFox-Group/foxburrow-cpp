@@ -52,6 +52,18 @@ namespace foxburrow {
 
 namespace {
 
+// A video is encoded at its output size on the card's retained NVENC session, whose geometry is fixed at boot
+// ([defaults] nvenc_max_width/height). A video larger than that would fail at the encoder after its whole render
+// (H3 caps only the area, so a long, thin request keeps its long edge): it is refused here, when the job is taken.
+// ("out of range": a bad request, ParamInvalid, see classify_error.)
+void require_encodable(int out_width, int out_height) {
+    const auto& tuning = runtime_tuning();
+    if (out_width > tuning.nvenc_max_width || out_height > tuning.nvenc_max_height)
+        throw std::invalid_argument("video size " + std::to_string(out_width) + "x" + std::to_string(out_height)
+            + " out of range for the video encoder (at most " + std::to_string(tuning.nvenc_max_width) + "x"
+            + std::to_string(tuning.nvenc_max_height) + ")");
+}
+
 const GenerateJob& as_generate(const Job& job) {
     auto* g = dynamic_cast<const GenerateJob*>(&job);
     if (!g) {
@@ -3397,6 +3409,7 @@ LtxStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // Snap ONCE so every cost formula and the run itself see the same legal
     // geometry (dims /32, frames 8N-7).
     const auto geo = LtxPipeline::geometry_for(g.params());
+    require_encodable(geo.out_width, geo.out_height);
 
     const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;
@@ -3814,6 +3827,7 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
     // Snap ONCE so every cost formula and the run itself see the same legal
     // geometry (canvas /32 under the area cap, frames on the 17k+5 grid).
     const auto geo = MinimaxH3Pipeline::geometry_for(g.params());
+    require_encodable(geo.out_width, geo.out_height);
 
     const auto prepared = std::make_shared<PreparedGenerateModel>(mk(ModelSubkind::Unknown));
     std::vector<std::shared_ptr<Stage>> stages;

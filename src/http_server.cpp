@@ -287,6 +287,26 @@ struct TerminalRecord {
 std::map<std::string, TerminalRecord> g_term_outbox;
 constexpr std::size_t kTermOutboxCap = 2048;   // runaway backstop, never near it
 
+// The jobs whose ACCEPTED claim came from a session that declared durable result delivery in its hello
+// (`result_rest_v1`, which is the bot's: it acks every terminal it is presented). Only these get an
+// outbox record. Any other claimer (Arden, a test client: no hello at all) is sent its result live, once,
+// on its own socket, and nothing is kept for it: it never acks, so its records stayed until the cap pushed
+// them out. Carbohydrate 2026-11-23: the outbox sat at its 2,048 cap of `arden-` jobs, 216,485 "at cap"
+// drops in its log, and every status frame carried all 2,048 terminals. Written at claim time, under
+// g_claim_fence_mu, beside the fence it belongs to.
+std::unordered_set<std::string> g_durable_terminal_jobs;
+
+void note_claim_durability(const std::string& job_id, bool durable) {
+    // (caller holds g_claim_fence_mu)
+    if (durable) g_durable_terminal_jobs.insert(job_id);
+    else g_durable_terminal_jobs.erase(job_id);
+}
+
+bool take_claim_durability(const std::string& job_id) {
+    std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+    return g_durable_terminal_jobs.erase(job_id) > 0;
+}
+
 // The accepted-claim epoch for a job, read from the fence. MUST be called
 // before retire_claim_fence for the same id — the terminal handlers capture it
 // first for exactly that reason. {0,0} when no fence entry exists.
@@ -305,6 +325,8 @@ void outbox_note_terminal(const std::string& job_id, std::string state,
     // result contract; inserting them here filled the bounded bot outbox with
     // records no bot could acknowledge.
     if (attempt < foxburrow::GENESIS_EPOCH) return;
+    // (nor a claim from a session that never asked for durable delivery: see g_durable_terminal_jobs)
+    if (!take_claim_durability(job_id)) return;
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     if (g_term_outbox.size() >= kTermOutboxCap &&
         g_term_outbox.find(job_id) == g_term_outbox.end()) {
@@ -2549,6 +2571,7 @@ void ws_handle_claim(WSSession& session,
             std::lock_guard<std::mutex> lk(g_claim_fence_mu);
             g_claim_fence[job_id] = attempt_epoch;
             g_retired_claim_fence.erase(job_id);
+            note_claim_durability(job_id, session.supports_result_rest());
         }
         nlohmann::json ok;
         ok["type"]          = "claim_ok";
@@ -3204,6 +3227,7 @@ void ws_handle_claim(WSSession& session,
         std::lock_guard<std::mutex> lk(g_claim_fence_mu);
         g_claim_fence[job_id] = attempt_epoch;
         g_retired_claim_fence.erase(job_id);
+        note_claim_durability(job_id, session.supports_result_rest());
     }
     admission.unlock();
     // The job is taken HERE. A readiness hint registered for it on this burrow

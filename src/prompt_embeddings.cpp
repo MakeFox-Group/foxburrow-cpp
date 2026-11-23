@@ -297,6 +297,21 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
         s.index = index;
         s.stop = false;
         s.running = true;
+    }
+    // Anything that ends start() before the walker exists (the index or the
+    // first walk throwing, the thread not being made, a stop() meanwhile)
+    // leaves the store not running, so a later start() can try again.
+    struct NotRunningUnlessMade {
+        State& s;
+        bool made = false;
+        ~NotRunningUnlessMade() {
+            if (made) return;
+            std::lock_guard lock(s.mu);
+            s.running = false;
+        }
+    } guard{s};
+    {
+        std::lock_guard lock(s.mu);
         s.load_index();
     }
     // (registered after the state exists, so it runs before the state is
@@ -311,13 +326,11 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
     spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), hashes().size(),
                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count());
     std::unique_lock thread_lock(s.mu);
-    // (a thread that cannot be made leaves the store not running, so a later
-    // start() can try again)
-    struct NotRunningUnlessMade {
-        State& s;
-        bool made = false;
-        ~NotRunningUnlessMade() { if (!made) s.running = false; }
-    } guard{s};
+    // (stopped while the first walk ran: no walker to make)
+    if (s.stop || !s.running) {
+        thread_lock.unlock();
+        return;
+    }
     s.thread = std::thread([&s] {
         {
             std::lock_guard lock(s.mu);

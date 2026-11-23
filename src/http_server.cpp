@@ -1436,6 +1436,10 @@ public:
     }
 
     void install(Dispatcher* d) {
+        // (before the snapshot below, so a change after it always wakes the
+        // loop; and outside mu_: set_on_change waits out a callback in flight,
+        // and the callback takes mu_)
+        foxburrow::EmbeddingStore::instance().set_on_change([this] { on_embeddings_changed(); });
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (running_) return;
@@ -1455,9 +1459,6 @@ public:
                 }
             });
         }
-        // (outside mu_: set_on_change waits out a callback in flight, and the
-        // callback takes mu_)
-        foxburrow::EmbeddingStore::instance().set_on_change([this] { on_embeddings_changed(); });
     }
 
     void shutdown() {

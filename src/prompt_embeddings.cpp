@@ -141,6 +141,7 @@ struct EmbeddingStore::State {
     bool root_missing = false;   // the walker's own (and start()'s, before the walker exists)
     std::function<void()> on_change;
     bool in_callback = false;   // the walker is inside on_change (set_on_change waits it out)
+    std::thread::id walker;     // the walker's id while it runs, under mu (set_on_change reads it)
     std::thread thread;
     std::condition_variable cv;
     bool stop = false;
@@ -309,11 +310,19 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
     s.walk();
     spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), hashes().size(),
                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count());
+    std::lock_guard thread_lock(s.mu);
     s.thread = std::thread([&s] {
+        {
+            std::lock_guard lock(s.mu);
+            s.walker = std::this_thread::get_id();
+        }
         for (;;) {
             {
                 std::unique_lock lock(s.mu);
-                if (s.cv.wait_for(lock, std::chrono::seconds(kRescanSeconds), [&] { return s.stop; })) return;
+                if (s.cv.wait_for(lock, std::chrono::seconds(kRescanSeconds), [&] { return s.stop; })) {
+                    s.walker = {};
+                    return;
+                }
             }
             try {
                 if (!s.walk()) continue;
@@ -341,6 +350,8 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                 }
             } catch (const std::exception& error) {
                 spdlog::error("[embeddings] walk failed (next one in {} s): {}", kRescanSeconds, error.what());
+            } catch (...) {
+                spdlog::error("[embeddings] walk failed with a non-std exception (next one in {} s)", kRescanSeconds);
             }
         }
     });
@@ -365,7 +376,7 @@ void EmbeddingStore::set_on_change(std::function<void()> callback) {
     s.on_change = std::move(callback);
     // (a call already under way finishes before this returns: whoever clears
     // the callback can then let its target go; never called from inside it)
-    if (std::this_thread::get_id() != s.thread.get_id())
+    if (std::this_thread::get_id() != s.walker)
         s.cv.wait(lock, [&] { return !s.in_callback; });
 }
 

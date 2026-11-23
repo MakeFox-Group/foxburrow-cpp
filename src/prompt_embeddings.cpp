@@ -138,7 +138,7 @@ struct EmbeddingStore::State {
     std::map<std::filesystem::path, Seen> seen;   // every file walked, by path
     std::map<std::string, std::filesystem::path> by_hash;
     std::uint64_t generation = 0;
-    bool root_missing = false;   // the walker's own (and start()'s, before the walker exists)
+    bool root_missing = false;   // the walker's own
     std::function<void()> on_change;
     bool in_callback = false;   // the walker is inside on_change (set_on_change waits it out)
     bool starting = false;      // a start() is under way (stop() and another start() wait it out)
@@ -303,8 +303,8 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
         s.running = true;
         s.starting = true;
     }
-    // Anything that ends start() before the walker exists (the index or the
-    // first walk throwing, the thread not being made) leaves the store not
+    // Anything that ends start() before the walker exists (the index
+    // throwing, the thread not being made) leaves the store not
     // running, so a later start() can try again. Either way start() is over:
     // stop() and another start(), which wait while it runs, may go on.
     struct EndOfStart {
@@ -328,18 +328,19 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
         return true;
     }();
     (void)stopped_at_exit;
-    const auto begun = std::chrono::steady_clock::now();
-    s.walk();
-    spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), hashes().size(),
-                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count());
+    // Every walk, the first included, runs on the walker thread, like the
+    // LoRA hashers: start-up does not wait for it. Until the first walk ends
+    // the store holds nothing, and the bot learns of what it finds through
+    // on_change (an inventory delta), as with any file added later. With an
+    // index, the first walk only stats the files it already knows.
     std::unique_lock thread_lock(s.mu);
-    s.thread = std::thread([&s] {
+    s.thread = std::thread([&s, dir] {
         {
             std::lock_guard lock(s.mu);
             s.walker = std::this_thread::get_id();
         }
-        for (;;) {
-            {
+        for (bool first = true;; first = false) {
+            if (!first) {
                 std::unique_lock lock(s.mu);
                 if (s.cv.wait_for(lock, std::chrono::seconds(kRescanSeconds), [&] { return s.stop; })) {
                     s.walker = {};
@@ -347,7 +348,14 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                 }
             }
             try {
-                if (!s.walk()) continue;
+                const auto begun = std::chrono::steady_clock::now();
+                const bool changed = s.walk();
+                if (first)
+                    spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(),
+                                 EmbeddingStore::instance().hashes().size(),
+                                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - begun).count());
+                if (!changed) continue;
                 std::function<void()> callback;
                 std::size_t count = 0;
                 {
@@ -384,9 +392,8 @@ void EmbeddingStore::stop() {
     auto& s = state();
     {
         std::unique_lock lock(s.mu);
-        // (a start() under way is let finish: its first walk must not outlive
-        // a stop() that has returned, and its walker, if it makes one, is
-        // joined below)
+        // (a start() under way is let finish: its walker, if it makes one, is
+        // joined below, a first walk still running included)
         s.cv.wait(lock, [&] { return !s.starting; });
         if (!s.running) return;
         s.stop = true;

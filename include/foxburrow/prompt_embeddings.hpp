@@ -41,8 +41,9 @@ class EmbeddingStore {
 public:
     static EmbeddingStore& instance();
 
-    // Start watching `dir` (no-op for an empty path). The first walk runs
-    // before this returns, so the welcome inventory is complete. `index` is
+    // Start watching `dir` (no-op for an empty path). Every walk, the first
+    // included, runs on a background thread, so start-up does not wait; what
+    // a walk finds reaches the bot through on_change (inventory delta). `index` is
     // where the walk keeps what it learnt (path, size, time, sha256) across
     // restarts, so a restart reads only new or changed files; empty = none.
     // The watcher is stopped at process exit if nothing stopped it before.

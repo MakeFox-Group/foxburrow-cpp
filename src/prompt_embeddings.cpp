@@ -202,9 +202,11 @@ struct EmbeddingStore::State {
     }
 
     // One walk: re-examine new or changed files, drop vanished ones. True when
-    // the advertised set changed. A walk the directory listing broke off is
-    // thrown away whole: what it did not reach is not gone.
-    bool walk() {
+    // the advertised set changed. A walk the directory listing broke off, or
+    // stop() cut short, is thrown away whole: what it did not reach is not
+    // gone. `used` (if given) says whether the walk was kept.
+    bool walk(bool* used = nullptr) {
+        if (used) *used = false;
         std::map<std::filesystem::path, Seen> previous;
         std::filesystem::path root;
         {
@@ -228,6 +230,12 @@ struct EmbeddingStore::State {
                                     : std::filesystem::recursive_directory_iterator(
                  root, std::filesystem::directory_options::skip_permission_denied, ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            {
+                // (a stop() does not wait for a long walk: shutdown during a
+                // first walk that hashes every file must not hang on it)
+                std::lock_guard lock(mu);
+                if (stop) return false;
+            }
             const auto& entry = *it;
             std::error_code fe;
             if (!entry.is_regular_file(fe) || lower(entry.path().extension().string()) != ".safetensors") continue;
@@ -268,6 +276,7 @@ struct EmbeddingStore::State {
             });
         // (not while the directory is gone: when it comes back, what was there need not be read again)
         if (files_changed && !root_missing) save_index(next);
+        if (used) *used = true;
         std::lock_guard lock(mu);
         const bool changed = hashes.size() != by_hash.size() ||
             !std::equal(hashes.begin(), hashes.end(), by_hash.begin(),
@@ -349,12 +358,18 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
             }
             try {
                 const auto begun = std::chrono::steady_clock::now();
-                const bool changed = s.walk();
-                if (first)
-                    spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(),
-                                 EmbeddingStore::instance().hashes().size(),
+                bool used = false;
+                const bool changed = s.walk(&used);
+                if (first && used) {
+                    std::size_t count = 0;
+                    {
+                        std::lock_guard lock(s.mu);
+                        count = s.by_hash.size();
+                    }
+                    spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), count,
                                  std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - begun).count());
+                }
                 if (!changed) continue;
                 std::function<void()> callback;
                 std::size_t count = 0;

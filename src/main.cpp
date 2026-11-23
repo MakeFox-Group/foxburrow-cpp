@@ -1188,8 +1188,8 @@ int main(int argc, char** argv) {
         // Dirs from INI.
         if (!ini.dirs.checkpoints.empty()) models_dirs.push_back(ini.dirs.checkpoints.string());
         if (!ini.dirs.loras.empty())       loras_dirs.push_back(ini.dirs.loras.string());
-        // (walked once here, before the server answers anyone: the welcome
-        // inventory lists what it found)
+        // (walked in the background, the first walk included: what it finds
+        // reaches the bot as an inventory delta)
         foxburrow::EmbeddingStore::instance().start(
             ini.dirs.embeddings,
             ini.dirs.cache.empty() ? std::filesystem::path() : ini.dirs.cache / "embeddings_index.tsv");

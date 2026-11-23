@@ -6157,8 +6157,9 @@ void handle_one_request(
                     // so a status_update / inventory_delta can never overtake the base
                     // snapshot on a freshly-connected session.
                     WSManager::get().add(session);
-                    // (an embedding change broadcast between the two went to every
-                    // session but this one; the store's walks are 30 s apart)
+                    // (an embedding change broadcast between the two, such as the
+                    // end of the store's first walk, went to every session but
+                    // this one: it is sent here)
                     InventoryDeltaBroadcaster::get().send_embeddings_if_changed(*session, embeddings_sent);
                     // A new connection must receive the canonical ownership and
                     // terminal-outbox view immediately. Welcome carries the compact

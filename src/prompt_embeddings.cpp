@@ -377,37 +377,51 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
         // left the tree (its watch would go on firing for an unrelated tree).
         int inotify_fd = -1;
         bool fresh_watches = true;
+        std::filesystem::path watched_root;   // what the root resolved to when watched
         std::set<int> watch_errors_logged;
         // Watches the tree; true when the root itself is watched. (Re-adding a
-        // watch a directory already has is harmless: same descriptor.)
+        // watch a directory already has is harmless: same descriptor.) A root
+        // that is unwatchable is walked every kRetrySeconds instead: with the
+        // index that is a stat per file.
         const auto watch_tree = [&]() -> bool {
-            if (fresh_watches) {
+            // (a root symlink repointed fires nothing on the old target: its
+            // watches are dropped by rebuilding when the root resolves elsewhere)
+            std::error_code ce;
+            const auto resolved = std::filesystem::canonical(dir, ce);
+            if (!ce && resolved != watched_root) fresh_watches = true;
+            if (fresh_watches || inotify_fd < 0) {
                 fresh_watches = false;
+                watched_root.clear();
                 if (inotify_fd >= 0) ::close(inotify_fd);
                 inotify_fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-                if (inotify_fd < 0 && watch_errors_logged.insert(-errno).second)
-                    spdlog::warn("[embeddings] inotify_init1 failed (errno {}): changes are seen every {} s",
-                                 errno, kRetrySeconds);
+                const int e = errno;
+                if (inotify_fd < 0 && watch_errors_logged.insert(-e).second)
+                    spdlog::warn("[embeddings] inotify_init1 failed (errno {}): walking every {} s until it works",
+                                 e, kRetrySeconds);
             }
             if (inotify_fd < 0) return false;
             constexpr auto kMask = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE |
                                    IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR;
             const auto add = [&](const std::filesystem::path& d, std::uint32_t mask) {
                 if (::inotify_add_watch(inotify_fd, d.c_str(), mask) >= 0) return true;
-                if (watch_errors_logged.insert(errno).second)
-                    spdlog::warn("[embeddings] watching {}: errno {} (changes there wait for a sweep)",
-                                 d.string(), errno);
+                const int e = errno;
+                if (watch_errors_logged.insert(e).second)
+                    spdlog::warn("[embeddings] watching {}: errno {} (changes there wait for a later walk)",
+                                 d.string(), e);
                 return false;
             };
             std::error_code ec;
-            if (!std::filesystem::is_directory(dir, ec)) return false;
+            if (ce || !std::filesystem::is_directory(resolved, ec)) return false;
             // (the root may be a symlink, which the walk follows: so does its watch)
-            if (!add(dir, kMask)) return false;
+            if (!add(resolved, kMask)) return false;
+            watched_root = resolved;
             for (auto it = std::filesystem::recursive_directory_iterator(
                      dir, std::filesystem::directory_options::skip_permission_denied, ec);
                  !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
                 if (stopping()) break;
                 std::error_code de;
+                // (directory symlinks below the root are not walked, so not watched)
+                if (it->is_symlink(de)) continue;
                 if (it->is_directory(de)) add(it->path(), kMask | IN_DONT_FOLLOW);
             }
             return true;
@@ -480,6 +494,7 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                 bool used = false;
                 // (before the walk: what lands during it fires an event)
                 root_watched = watch_tree();
+                if (stopping()) continue;   // (the wait loop sees it and ends the thread)
                 // Unwatched (no root yet, or no inotify): look again in a minute.
                 if (!root_watched) settle_until = Clock::now() + std::chrono::seconds(kRetrySeconds);
                 const bool changed = s.walk(&used);

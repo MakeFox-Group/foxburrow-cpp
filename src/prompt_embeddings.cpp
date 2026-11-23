@@ -304,9 +304,9 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
         s.starting = true;
     }
     // Anything that ends start() before the walker exists (the index or the
-    // first walk throwing, the thread not being made, a stop() meanwhile)
-    // leaves the store not running, so a later start() can try again. Either
-    // way start() is over: stop() and another start() may go on.
+    // first walk throwing, the thread not being made) leaves the store not
+    // running, so a later start() can try again. Either way start() is over:
+    // stop() and another start(), which wait while it runs, may go on.
     struct EndOfStart {
         State& s;
         bool made = false;
@@ -333,8 +333,6 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
     spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), hashes().size(),
                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count());
     std::unique_lock thread_lock(s.mu);
-    // (stopped while the first walk ran: no walker to make)
-    if (s.stop || !s.running) return;
     s.thread = std::thread([&s] {
         {
             std::lock_guard lock(s.mu);

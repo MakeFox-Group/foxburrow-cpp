@@ -141,6 +141,7 @@ struct EmbeddingStore::State {
     bool root_missing = false;   // the walker's own (and start()'s, before the walker exists)
     std::function<void()> on_change;
     bool in_callback = false;   // the walker is inside on_change (set_on_change waits it out)
+    bool starting = false;      // a start() is under way (stop() and another start() wait it out)
     std::thread::id walker;     // the walker's id while it runs, under mu (set_on_change reads it)
     std::thread thread;
     std::condition_variable cv;
@@ -291,23 +292,29 @@ EmbeddingStore::State& EmbeddingStore::state() const {
 void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesystem::path& index) {
     auto& s = state();
     {
-        std::lock_guard lock(s.mu);
+        std::unique_lock lock(s.mu);
+        // (one start() at a time: a second one waits for the first to finish,
+        // then finds the store running, or not, as the first left it)
+        s.cv.wait(lock, [&] { return !s.starting; });
         if (s.running || dir.empty()) return;
         s.dir = dir;
         s.index = index;
         s.stop = false;
         s.running = true;
+        s.starting = true;
     }
     // Anything that ends start() before the walker exists (the index or the
     // first walk throwing, the thread not being made, a stop() meanwhile)
-    // leaves the store not running, so a later start() can try again.
-    struct NotRunningUnlessMade {
+    // leaves the store not running, so a later start() can try again. Either
+    // way start() is over: stop() and another start() may go on.
+    struct EndOfStart {
         State& s;
         bool made = false;
-        ~NotRunningUnlessMade() {
-            if (made) return;
+        ~EndOfStart() {
             std::lock_guard lock(s.mu);
-            s.running = false;
+            if (!made) s.running = false;
+            s.starting = false;
+            s.cv.notify_all();
         }
     } guard{s};
     {
@@ -327,10 +334,7 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count());
     std::unique_lock thread_lock(s.mu);
     // (stopped while the first walk ran: no walker to make)
-    if (s.stop || !s.running) {
-        thread_lock.unlock();
-        return;
-    }
+    if (s.stop || !s.running) return;
     s.thread = std::thread([&s] {
         {
             std::lock_guard lock(s.mu);
@@ -381,7 +385,11 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
 void EmbeddingStore::stop() {
     auto& s = state();
     {
-        std::lock_guard lock(s.mu);
+        std::unique_lock lock(s.mu);
+        // (a start() under way is let finish: its first walk must not outlive
+        // a stop() that has returned, and its walker, if it makes one, is
+        // joined below)
+        s.cv.wait(lock, [&] { return !s.starting; });
         if (!s.running) return;
         s.stop = true;
     }

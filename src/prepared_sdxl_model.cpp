@@ -151,7 +151,8 @@ void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& r
             if (!named.empty()) named += ' ';
             named += hash.substr(0, 12);
         }
-        spdlog::info("[embeddings] job {} attempt {}: {} embedding(s): {}", owner.id(), attempt_,
+        // (attempt= is the attempt's id, as the other lines that name one spell it)
+        spdlog::info("[embeddings] job={} attempt={} embeddings={}: {}", owner.id(), attempt_,
                      req.embeddings.size(), named);
     }
     owner.add_hold(std::const_pointer_cast<PreparedSdxlPrompts>(prompts));

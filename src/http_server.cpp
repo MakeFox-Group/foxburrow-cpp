@@ -1436,24 +1436,28 @@ public:
     }
 
     void install(Dispatcher* d) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (running_) return;
-        dispatcher_ = d;
-        running_ = true;
-        stop_ = false;
-        embeddings_sent_ = foxburrow::EmbeddingStore::instance().hashes();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_) return;
+            dispatcher_ = d;
+            running_ = true;
+            stop_ = false;
+            embeddings_sent_ = foxburrow::EmbeddingStore::instance().hashes();
+            // Same reasoning as StatusBroadcaster: an unguarded thread entry turns
+            // any transient fault in inventory serialisation into a process kill.
+            thr_ = std::thread([this] {
+                try { loop(); }
+                catch (const std::exception& e) {
+                    spdlog::error("inventory-delta broadcaster died (deltas stop, daemon "
+                                  "survives): {}", e.what());
+                } catch (...) {
+                    spdlog::error("inventory-delta broadcaster died with a non-std exception");
+                }
+            });
+        }
+        // (outside mu_: set_on_change waits out a callback in flight, and the
+        // callback takes mu_)
         foxburrow::EmbeddingStore::instance().set_on_change([this] { on_embeddings_changed(); });
-        // Same reasoning as StatusBroadcaster: an unguarded thread entry turns
-        // any transient fault in inventory serialisation into a process kill.
-        thr_ = std::thread([this] {
-            try { loop(); }
-            catch (const std::exception& e) {
-                spdlog::error("inventory-delta broadcaster died (deltas stop, daemon "
-                              "survives): {}", e.what());
-            } catch (...) {
-                spdlog::error("inventory-delta broadcaster died with a non-std exception");
-            }
-        });
     }
 
     void shutdown() {

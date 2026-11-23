@@ -140,6 +140,7 @@ struct EmbeddingStore::State {
     std::uint64_t generation = 0;
     bool root_missing = false;   // the walker's own (and start()'s, before the walker exists)
     std::function<void()> on_change;
+    bool in_callback = false;   // the walker is inside on_change (set_on_change waits it out)
     std::thread thread;
     std::condition_variable cv;
     bool stop = false;
@@ -170,7 +171,8 @@ struct EmbeddingStore::State {
             } catch (const std::exception&) {
                 continue;
             }
-            file.sha256 = hash == "-" ? std::string() : hash;
+            // (a file over the cap is no embedding, whatever an older build wrote down for it)
+            file.sha256 = hash == "-" || file.size > kMaxFileBytes ? std::string() : hash;
             seen[line.substr(c + 1)] = std::move(file);
             ++count;
         }
@@ -262,7 +264,8 @@ struct EmbeddingStore::State {
                 return a.first == b.first && a.second.size == b.second.size && a.second.time == b.second.time &&
                        a.second.sha256 == b.second.sha256;
             });
-        if (files_changed) save_index(next);
+        // (not while the directory is gone: when it comes back, what was there need not be read again)
+        if (files_changed && !root_missing) save_index(next);
         std::lock_guard lock(mu);
         const bool changed = hashes.size() != by_hash.size() ||
             !std::equal(hashes.begin(), hashes.end(), by_hash.begin(),
@@ -320,9 +323,22 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                     std::lock_guard lock(s.mu);
                     callback = s.on_change;
                     count = s.by_hash.size();
+                    s.in_callback = static_cast<bool>(callback);
                 }
                 spdlog::info("[embeddings] now {} embedding(s)", count);
-                if (callback) callback();
+                if (callback) {
+                    try {
+                        callback();
+                    } catch (...) {
+                        std::lock_guard lock(s.mu);
+                        s.in_callback = false;
+                        s.cv.notify_all();
+                        throw;
+                    }
+                    std::lock_guard lock(s.mu);
+                    s.in_callback = false;
+                    s.cv.notify_all();
+                }
             } catch (const std::exception& error) {
                 spdlog::error("[embeddings] walk failed (next one in {} s): {}", kRescanSeconds, error.what());
             }
@@ -345,8 +361,12 @@ void EmbeddingStore::stop() {
 
 void EmbeddingStore::set_on_change(std::function<void()> callback) {
     auto& s = state();
-    std::lock_guard lock(s.mu);
+    std::unique_lock lock(s.mu);
     s.on_change = std::move(callback);
+    // (a call already under way finishes before this returns: whoever clears
+    // the callback can then let its target go; never called from inside it)
+    if (std::this_thread::get_id() != s.thread.get_id())
+        s.cv.wait(lock, [&] { return !s.in_callback; });
 }
 
 bool EmbeddingStore::has(std::string_view sha256) const {

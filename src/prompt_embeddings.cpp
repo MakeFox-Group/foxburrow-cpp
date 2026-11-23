@@ -310,7 +310,14 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
     s.walk();
     spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), hashes().size(),
                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count());
-    std::lock_guard thread_lock(s.mu);
+    std::unique_lock thread_lock(s.mu);
+    // (a thread that cannot be made leaves the store not running, so a later
+    // start() can try again)
+    struct NotRunningUnlessMade {
+        State& s;
+        bool made = false;
+        ~NotRunningUnlessMade() { if (!made) s.running = false; }
+    } guard{s};
     s.thread = std::thread([&s] {
         {
             std::lock_guard lock(s.mu);
@@ -355,6 +362,7 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
             }
         }
     });
+    guard.made = true;
 }
 
 void EmbeddingStore::stop() {

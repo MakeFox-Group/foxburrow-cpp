@@ -55,7 +55,7 @@ namespace {
 // A video is encoded at its output size on the card's retained NVENC session, whose geometry is fixed at boot
 // ([defaults] nvenc_max_width/height). A video larger than that would fail at the encoder after its whole render
 // (H3 caps only the area, so a long, thin request keeps its long edge): it is refused here, when the job is taken.
-// ("out of range": a bad request, ParamInvalid, see classify_error.)
+// (WontFitForever, see classify_error: never here again, while a burrow configured larger may still take it.)
 void require_encodable(int out_width, int out_height) {
     const auto& tuning = runtime_tuning();
     if (out_width > tuning.nvenc_max_width || out_height > tuning.nvenc_max_height)

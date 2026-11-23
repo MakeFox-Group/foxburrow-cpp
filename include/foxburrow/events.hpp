@@ -249,6 +249,11 @@ inline ErrorClass classify_error(const std::string& s) {
     // The placement's PERMANENT form (every allowed card structurally too small, none busy, none
     // offline: Scheduler::place) says so: never re-offered to this burrow (WontFitForever).
     if (s.find("fits any card's arena on this burrow") != std::string::npos) return ErrorClass::WontFitForever;
+    // A video larger than this burrow's NVENC envelope ([defaults] nvenc_max_width/height, require_encodable in
+    // stage_decomposers.cpp): this burrow can never encode it, another configured larger may. Never re-offered
+    // here; the bot ends the job only once every capable burrow has said so. MUST precede the "out of range"
+    // ParamInvalid rule below, which the message also matches.
+    if (s.find("out of range for the video encoder") != std::string::npos) return ErrorClass::WontFitForever;
     if (s.find("won't fit on cuda") != std::string::npos
      || s.find("resolution too large") != std::string::npos) return ErrorClass::OutOfMemoryHard;
     // Deterministic "the named model can't be resolved" — terminal. Covers

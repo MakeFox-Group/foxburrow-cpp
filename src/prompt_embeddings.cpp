@@ -20,6 +20,7 @@
 #include <thread>
 #include <limits>
 #include <optional>
+#include <set>
 
 #include <cerrno>
 #include <poll.h>
@@ -368,34 +369,64 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
             std::lock_guard lock(s.mu);
             s.walker = std::this_thread::get_id();
         }
-        const int inotify_fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (inotify_fd < 0)
-            spdlog::warn("[embeddings] inotify_init1 failed (errno {}): files added are seen only by the sweep",
-                         errno);
-        // (re-adding a watch a directory already has is harmless: same descriptor)
-        const auto watch_tree = [&] {
-            if (inotify_fd < 0) return;
-            std::error_code ec;
-            if (!std::filesystem::is_directory(dir, ec)) return;
+        const auto stopping = [&s] {
+            std::lock_guard lock(s.mu);
+            return s.stop;
+        };
+        // The inotify instance is made afresh when a watched directory has
+        // left the tree (its watch would go on firing for an unrelated tree).
+        int inotify_fd = -1;
+        bool fresh_watches = true;
+        std::set<int> watch_errors_logged;
+        // Watches the tree; true when the root itself is watched. (Re-adding a
+        // watch a directory already has is harmless: same descriptor.)
+        const auto watch_tree = [&]() -> bool {
+            if (fresh_watches) {
+                fresh_watches = false;
+                if (inotify_fd >= 0) ::close(inotify_fd);
+                inotify_fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                if (inotify_fd < 0 && watch_errors_logged.insert(-errno).second)
+                    spdlog::warn("[embeddings] inotify_init1 failed (errno {}): changes are seen every {} s",
+                                 errno, kRetrySeconds);
+            }
+            if (inotify_fd < 0) return false;
             constexpr auto kMask = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE |
-                                   IN_ONLYDIR | IN_DONT_FOLLOW;
-            ::inotify_add_watch(inotify_fd, dir.c_str(), kMask);
+                                   IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR;
+            const auto add = [&](const std::filesystem::path& d, std::uint32_t mask) {
+                if (::inotify_add_watch(inotify_fd, d.c_str(), mask) >= 0) return true;
+                if (watch_errors_logged.insert(errno).second)
+                    spdlog::warn("[embeddings] watching {}: errno {} (changes there wait for a sweep)",
+                                 d.string(), errno);
+                return false;
+            };
+            std::error_code ec;
+            if (!std::filesystem::is_directory(dir, ec)) return false;
+            // (the root may be a symlink, which the walk follows: so does its watch)
+            if (!add(dir, kMask)) return false;
             for (auto it = std::filesystem::recursive_directory_iterator(
                      dir, std::filesystem::directory_options::skip_permission_denied, ec);
                  !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                if (stopping()) break;
                 std::error_code de;
-                if (it->is_directory(de)) ::inotify_add_watch(inotify_fd, it->path().c_str(), kMask);
+                if (it->is_directory(de)) add(it->path(), kMask | IN_DONT_FOLLOW);
             }
+            return true;
         };
         using Clock = std::chrono::steady_clock;
-        const auto sweep_every = std::chrono::minutes(std::max(0, sweep_minutes));
-        // (a copy fires a burst of events: the walk waits for them to settle)
+        // (at most a year: steady_clock + a larger span overflows)
+        const auto sweep_every = std::chrono::minutes(std::clamp(sweep_minutes, 0, 365 * 24 * 60));
+        // A copy fires a burst of events: the walk waits for 2 s of quiet,
+        // but never more than 30 s after the burst began.
         constexpr auto kSettle = std::chrono::seconds(2);
+        constexpr auto kSettleAtMost = std::chrono::seconds(30);
         auto next_sweep = Clock::now() + sweep_every;
         std::optional<Clock::time_point> settle_until;
+        std::optional<Clock::time_point> burst_began;
+        bool root_watched = true;
+        bool notify_pending = false;   // a change on_change has not yet been told of
         for (bool first = true;; first = false) {
             if (!first) {
-                // Sleep until an event settles, the sweep is due, or stop().
+                // Sleep until an event settles, the sweep or a retry is due, or stop().
                 for (;;) {
                     const auto now = Clock::now();
                     if (settle_until && now >= *settle_until) break;
@@ -409,34 +440,50 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                               : -1;
                     pollfd fds[2] = {{s.wake_fd, POLLIN, 0}, {inotify_fd, POLLIN, 0}};
                     const int r = ::poll(fds, inotify_fd >= 0 ? 2 : 1, timeout_ms);
-                    {
+                    const int poll_errno = errno;
+                    if (stopping()) {
                         std::lock_guard lock(s.mu);
-                        if (s.stop) {
-                            s.walker = {};
-                            if (inotify_fd >= 0) ::close(inotify_fd);
-                            return;
-                        }
+                        s.walker = {};
+                        if (inotify_fd >= 0) ::close(inotify_fd);
+                        return;
                     }
-                    if (r < 0 && errno != EINTR) {
-                        spdlog::error("[embeddings] poll failed (errno {}); sweeping only", errno);
+                    if (r < 0 && poll_errno != EINTR) {
+                        spdlog::error("[embeddings] poll failed (errno {}); walking every {} s", poll_errno,
+                                      kRetrySeconds);
                         std::unique_lock lock(s.mu);
-                        if (s.cv.wait_for(lock, std::chrono::minutes(1), [&] { return s.stop; })) continue;
+                        if (s.cv.wait_for(lock, std::chrono::seconds(kRetrySeconds), [&] { return s.stop; }))
+                            continue;
                         break;
                     }
                     if (r > 0 && inotify_fd >= 0 && (fds[1].revents & POLLIN)) {
                         alignas(inotify_event) char buffer[8192];
-                        while (::read(inotify_fd, buffer, sizeof buffer) > 0) {}
-                        settle_until = Clock::now() + kSettle;
+                        for (ssize_t n; (n = ::read(inotify_fd, buffer, sizeof buffer)) > 0;) {
+                            for (ssize_t at = 0; at + static_cast<ssize_t>(sizeof(inotify_event)) <= n;) {
+                                inotify_event event;
+                                std::memcpy(&event, buffer + at, sizeof event);
+                                if ((event.mask & IN_ISDIR) && (event.mask & IN_MOVED_FROM)) fresh_watches = true;
+                                if (event.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) fresh_watches = true;
+                                at += static_cast<ssize_t>(sizeof(inotify_event) + event.len);
+                            }
+                        }
+                        const auto at = Clock::now();
+                        if (!burst_began) burst_began = at;
+                        settle_until = std::min(at + kSettle, *burst_began + kSettleAtMost);
                     }
                 }
             }
             settle_until.reset();
+            burst_began.reset();
             if (sweep_every.count() > 0 && Clock::now() >= next_sweep) next_sweep = Clock::now() + sweep_every;
             try {
                 const auto begun = Clock::now();
                 bool used = false;
-                watch_tree();   // (before the walk: what lands during it fires an event)
+                // (before the walk: what lands during it fires an event)
+                root_watched = watch_tree();
+                // Unwatched (no root yet, or no inotify): look again in a minute.
+                if (!root_watched) settle_until = Clock::now() + std::chrono::seconds(kRetrySeconds);
                 const bool changed = s.walk(&used);
+                if (changed) notify_pending = true;
                 if (first && used) {
                     std::size_t count = 0;
                     {
@@ -447,7 +494,8 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                                  std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begun)
                                      .count());
                 }
-                if (!changed) continue;
+                // (a change whose on_change threw is told again at the retry walk)
+                if (!notify_pending) continue;
                 std::function<void()> callback;
                 std::size_t count = 0;
                 {
@@ -456,7 +504,7 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                     count = s.by_hash.size();
                     s.in_callback = static_cast<bool>(callback);
                 }
-                spdlog::info("[embeddings] now {} embedding(s)", count);
+                if (changed) spdlog::info("[embeddings] now {} embedding(s)", count);
                 if (callback) {
                     try {
                         callback();
@@ -470,6 +518,7 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
                     s.in_callback = false;
                     s.cv.notify_all();
                 }
+                notify_pending = false;
             } catch (const std::exception& error) {
                 spdlog::error("[embeddings] walk failed (next one in {} s): {}", kRetrySeconds, error.what());
                 settle_until = Clock::now() + std::chrono::seconds(kRetrySeconds);

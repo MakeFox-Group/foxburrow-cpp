@@ -383,6 +383,13 @@ public:
         reduce();
         auto weighted = pointwise(fp32);
         reduce();
+        {
+            // The token rows' sums (apply_emphasis reads them on the host).
+            const auto rows = memory.tensor({input.shape[0], input.shape[1]}, c10::kFloat);
+            plan.library_workspace_bytes = std::max(plan.library_workspace_bytes,
+                fp32_reduction_workspace(card.cuda_index(), input.shape, 2));
+            trace_reduction_storage(memory, card.cuda_index(), input.shape, 2, c10::kFloat);
+        }
         weighted = pointwise(weighted);
         if (dtype == c10::kHalf) {
             const auto mask = memory.tensor(input.shape, c10::kBool);

@@ -427,7 +427,9 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     // property the encode tripwire kills jobs for.
     float wmax = 0.0f;
     float wmin = std::numeric_limits<float>::infinity();
+    float wsigned_min = std::numeric_limits<float>::infinity();   // > 0: every weight positive
     for (float v : wv) {
+        if (!(v >= wsigned_min)) wsigned_min = v;                 // a NaN weight lands here too
         const float a = std::fabs(v);
         if (!(a <= wmax)) wmax = a;   // NaN-propagating: !(NaN<=x) is true,
         if (!(a >= wmin)) wmin = a;   // so a NaN weight lands in wmax and is
@@ -462,8 +464,54 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     // never reached the isfinite() check below it, and it admitted ratio == 0
     // (from an infinite mean), which then manufactured NaN via inf*0.
     const float ratio = orig_mean / new_mean;
-    if (std::isfinite(new_mean) && std::abs(new_mean) > 1e-4f &&
-        std::isfinite(ratio)    && ratio != 0.0f) {
+
+    // The renorm exists to take the weights' common factor back out, but it
+    // reads that factor off two SIGNED means. Each is a difference of large
+    // terms (the BOS row against the rest), and when the unweighted one
+    // cancels to almost nothing the ratio is no longer about the weights: it
+    // can be any size, or negative. Measured 2026-11-22 (prod job 34657010,
+    // CLIP-L, twelve LoRAs of which three move the encoder, a 75-token chunk
+    // nested 10 deep): mean -5.2e-05 -> +2.7e-03, ratio -0.019, so the chunk
+    // reached the UNet negated at a twentieth of its size and the picture was
+    // a blank white square; 71 of that user's 8,279 jobs that month. A1111's
+    // formula gives the same number (reproduced in plain PyTorch to three
+    // figures); ComfyUI has no renorm at all.
+    //
+    // `sound` is the same quotient with nothing to cancel: each token row's
+    // sum taken by magnitude. Where the rows share a sign it IS A1111's
+    // ratio; on an encoder no LoRA has moved, A1111's sits at 0.72-0.98 of it
+    // (the BOS row's sum has the other sign). A1111's ratio is kept, bit for
+    // bit, while it is within a factor of two of `sound`, and `sound` stands
+    // in for it otherwise: also where the old code skipped the renorm (mean
+    // under 1e-4) and left the chunk at its full weighted size.
+    float sound = 0.0f;
+    if (wsigned_min > 0.0f && wmax < kSafeWMax) {   // every weight positive, vector not scaled down above
+        std::vector<float> rows(wv.size(), 0.0f);
+        {
+            const auto sums = transfer_prepared_tensor(
+                reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum).contiguous(),
+                torch::Device(torch::kCPU)).reshape({-1});
+            if (sums.numel() == static_cast<int64_t>(rows.size()))
+                std::memcpy(rows.data(), sums.data_ptr<float>(), rows.size() * sizeof(float));
+        }
+        double plain = 0.0, weighted = 0.0;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const double magnitude = std::fabs(static_cast<double>(rows[i]));
+            plain    += magnitude;
+            weighted += magnitude * static_cast<double>(wv[i]);
+        }
+        const double quotient = plain / weighted;
+        if (std::isfinite(quotient) && quotient > 0.0) sound = static_cast<float>(quotient);
+    }
+    constexpr float kRenormAgreement = 2.0f;
+    const bool a1111_usable = std::isfinite(new_mean) && std::abs(new_mean) > 1e-4f &&
+                              std::isfinite(ratio)    && ratio != 0.0f;
+    if (sound > 0.0f &&
+        !(a1111_usable && ratio >= sound / kRenormAgreement && ratio <= sound * kRenormAgreement)) {
+        spdlog::warn("[emphasis] renorm ratio {:.4g} (mean {:.4e} -> {:.4e}, width {}) is not the "
+                     "weights' doing: {:.4g} used", ratio, orig_mean, new_mean, z.size(-1), sound);
+        zw = zw * sound;
+    } else if (a1111_usable) {
         zw = zw * ratio;
     } else if (wmax > 1.0e4f || wmin < 1.0e-4f) {
         // Host-side wmin/wmax only — no device sync. Two distinct silent

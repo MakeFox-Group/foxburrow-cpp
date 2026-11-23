@@ -1,8 +1,7 @@
 #include "foxburrow/prompt_embeddings.hpp"
 
-#include "foxburrow/checksum.hpp"
-
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
@@ -11,10 +10,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -39,43 +40,45 @@ bool is_sha256(std::string_view text) {
     });
 }
 
-// The file's bytes, its JSON header and where the data section starts.
-struct SafetensorsBytes {
-    std::vector<char> bytes;
-    nlohmann::json header;
-    std::size_t data_start = 0;
-};
-
-SafetensorsBytes read_safetensors(const std::filesystem::path& path) {
+std::vector<char> read_file(const std::filesystem::path& path) {
     const auto size = std::filesystem::file_size(path);
     if (size < 8 || size > kMaxFileBytes)
         throw std::runtime_error("size " + std::to_string(size) + " is not that of an embedding");
-    SafetensorsBytes file;
-    file.bytes.resize(static_cast<std::size_t>(size));
+    std::vector<char> bytes(static_cast<std::size_t>(size));
     std::ifstream in(path, std::ios::binary);
-    if (!in.read(file.bytes.data(), static_cast<std::streamsize>(size)))
-        throw std::runtime_error("read failed");
-    std::uint64_t header_bytes = 0;
-    for (int i = 7; i >= 0; --i)
-        header_bytes = (header_bytes << 8) | static_cast<unsigned char>(file.bytes[static_cast<std::size_t>(i)]);
-    if (header_bytes == 0 || header_bytes > kMaxHeaderBytes || 8 + header_bytes > size)
-        throw std::runtime_error("not a safetensors file");
-    file.header = nlohmann::json::parse(file.bytes.begin() + 8,
-                                        file.bytes.begin() + 8 + static_cast<std::ptrdiff_t>(header_bytes));
-    if (!file.header.is_object()) throw std::runtime_error("not a safetensors file");
-    file.data_start = 8 + static_cast<std::size_t>(header_bytes);
-    return file;
+    if (!in.read(bytes.data(), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof())
+        throw std::runtime_error("read failed (or the file changed while it was read)");
+    return bytes;
 }
 
-// Tensor `key` as host fp32 [rows, width]; throws when it is absent or not that shape.
-torch::Tensor read_matrix(const SafetensorsBytes& file, const char* key, std::int64_t width) {
-    const auto it = file.header.find(key);
-    if (it == file.header.end()) throw std::runtime_error(std::string("no '") + key + "' tensor");
+std::string sha256_of(const std::vector<char>& bytes) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (!ctx || !EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) ||
+        !EVP_DigestUpdate(ctx.get(), bytes.data(), bytes.size()) ||
+        !EVP_DigestFinal_ex(ctx.get(), digest, &length))
+        throw std::runtime_error("sha256 failed");
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex(length * 2, '0');
+    for (unsigned int i = 0; i < length; ++i) {
+        hex[2 * i] = kHex[digest[i] >> 4];
+        hex[2 * i + 1] = kHex[digest[i] & 15];
+    }
+    return hex;
+}
+
+// Tensor `key` of the safetensors bytes as host fp32 [rows, width]; throws
+// when it is absent, not that shape, or not wholly inside the data section.
+torch::Tensor read_matrix(const std::vector<char>& bytes, const nlohmann::json& header, std::size_t data_start,
+                          const char* key, std::int64_t width) {
+    const auto it = header.find(key);
+    if (it == header.end()) throw std::runtime_error(std::string("no '") + key + "' tensor");
     const auto dtype_name = it->at("dtype").get<std::string>();
     const auto shape = it->at("shape").get<std::vector<std::int64_t>>();
     const auto offsets = it->at("data_offsets").get<std::vector<std::uint64_t>>();
     c10::ScalarType dtype;
-    std::size_t element = 0;
+    std::uint64_t element = 0;
     if (dtype_name == "F32") { dtype = torch::kFloat32; element = 4; }
     else if (dtype_name == "F16") { dtype = torch::kFloat16; element = 2; }
     else if (dtype_name == "BF16") { dtype = torch::kBFloat16; element = 2; }
@@ -83,20 +86,31 @@ torch::Tensor read_matrix(const SafetensorsBytes& file, const char* key, std::in
     if (shape.size() != 2 || shape[1] != width || shape[0] < 1 || shape[0] > kMaxVectors)
         throw std::runtime_error(std::string("'") + key + "' is not [1.." + std::to_string(kMaxVectors) +
                                  ", " + std::to_string(width) + "]");
-    if (offsets.size() != 2 || offsets[1] < offsets[0] ||
-        offsets[1] - offsets[0] != static_cast<std::uint64_t>(shape[0] * shape[1]) * element ||
-        file.data_start + offsets[1] > file.bytes.size())
+    // (each bound by subtraction from a known size: nothing here can wrap)
+    const std::uint64_t data_bytes = bytes.size() - data_start;
+    const std::uint64_t wanted = static_cast<std::uint64_t>(shape[0]) * static_cast<std::uint64_t>(shape[1]) * element;
+    if (offsets.size() != 2 || offsets[0] > offsets[1] || offsets[1] > data_bytes ||
+        offsets[1] - offsets[0] != wanted)
         throw std::runtime_error(std::string("'") + key + "' has bad offsets");
-    auto* data = const_cast<char*>(file.bytes.data() + file.data_start + offsets[0]);
-    return torch::from_blob(data, {shape[0], shape[1]}, torch::TensorOptions().dtype(dtype))
-        .to(torch::kFloat32).clone().contiguous();
+    // (copied into a tensor of its own: the bytes sit at whatever alignment the header left them)
+    auto raw = torch::empty({shape[0], shape[1]}, torch::TensorOptions().dtype(dtype));
+    std::memcpy(raw.data_ptr(), bytes.data() + data_start + offsets[0], static_cast<std::size_t>(wanted));
+    return raw.to(torch::kFloat32).contiguous();
 }
 
-// The pair of matrices, checked to agree on the vector count.
-std::pair<torch::Tensor, torch::Tensor> read_pair(const std::filesystem::path& path) {
-    const auto file = read_safetensors(path);
-    auto left = read_matrix(file, "clip_l", 768);
-    auto right = read_matrix(file, "clip_g", 1280);
+// The pair of matrices of a file's bytes, checked as a prompt needs them.
+std::pair<torch::Tensor, torch::Tensor> read_pair(const std::vector<char>& bytes) {
+    std::uint64_t header_bytes = 0;
+    for (int i = 7; i >= 0; --i)
+        header_bytes = (header_bytes << 8) | static_cast<unsigned char>(bytes[static_cast<std::size_t>(i)]);
+    if (header_bytes == 0 || header_bytes > kMaxHeaderBytes || header_bytes > bytes.size() - 8)
+        throw std::runtime_error("not a safetensors file");
+    const auto header = nlohmann::json::parse(bytes.begin() + 8,
+                                              bytes.begin() + 8 + static_cast<std::ptrdiff_t>(header_bytes));
+    if (!header.is_object()) throw std::runtime_error("not a safetensors file");
+    const std::size_t data_start = 8 + static_cast<std::size_t>(header_bytes);
+    auto left = read_matrix(bytes, header, data_start, "clip_l", 768);
+    auto right = read_matrix(bytes, header, data_start, "clip_g", 1280);
     if (left.size(0) != right.size(0)) throw std::runtime_error("clip_l and clip_g differ in vector count");
     if (!torch::isfinite(left).all().item<bool>() || !torch::isfinite(right).all().item<bool>())
         throw std::runtime_error("non-finite values");
@@ -120,34 +134,38 @@ struct EmbeddingStore::State {
     std::filesystem::path index;
     std::map<std::filesystem::path, Seen> seen;   // every file walked, by path
     std::map<std::string, std::filesystem::path> by_hash;
+    std::uint64_t generation = 0;
     std::function<void()> on_change;
     std::thread thread;
     std::condition_variable cv;
     bool stop = false;
     bool running = false;
 
-    // The index file: one line per file walked, "sha256 size time path", the
-    // hash "-" for a file that did not pass the check (so it is not read again
-    // until it changes). A line that does not parse is skipped.
+    // The index file: one line per file walked, "sha256<TAB>size<TAB>time<TAB>path",
+    // the hash "-" for a file that did not pass the check (so it is not read
+    // again until it changes). A line that does not parse is skipped.
     void load_index() {
         if (index.empty()) return;
         std::ifstream in(index);
         std::string line;
         std::size_t count = 0;
         while (std::getline(in, line)) {
-            std::istringstream fields(line);
-            std::string hash;
-            std::uintmax_t size = 0;
-            long long ticks = 0;
-            if (!(fields >> hash >> size >> ticks)) continue;
-            std::string path;
-            std::getline(fields >> std::ws, path);
-            if (path.empty() || (hash != "-" && !is_sha256(hash))) continue;
+            const auto a = line.find('\t');
+            const auto b = a == std::string::npos ? a : line.find('\t', a + 1);
+            const auto c = b == std::string::npos ? b : line.find('\t', b + 1);
+            if (c == std::string::npos || c + 1 >= line.size()) continue;
+            const std::string hash = line.substr(0, a);
+            if (hash != "-" && !is_sha256(hash)) continue;
             Seen file;
-            file.size = size;
-            file.time = std::filesystem::file_time_type(std::filesystem::file_time_type::duration(ticks));
+            try {
+                file.size = std::stoull(line.substr(a + 1, b - a - 1));
+                file.time = std::filesystem::file_time_type(
+                    std::filesystem::file_time_type::duration(std::stoll(line.substr(b + 1, c - b - 1))));
+            } catch (const std::exception&) {
+                continue;
+            }
             file.sha256 = hash == "-" ? std::string() : hash;
-            seen[path] = std::move(file);
+            seen[line.substr(c + 1)] = std::move(file);
             ++count;
         }
         if (count) spdlog::info("[embeddings] index {}: {} file(s) known", index.string(), count);
@@ -161,8 +179,9 @@ struct EmbeddingStore::State {
         {
             std::ofstream out(part, std::ios::trunc);
             for (const auto& [path, file] : files)
-                out << (file.sha256.empty() ? std::string("-") : file.sha256) << ' ' << file.size << ' '
-                    << static_cast<long long>(file.time.time_since_epoch().count()) << ' ' << path.string() << '\n';
+                out << (file.sha256.empty() ? std::string("-") : file.sha256) << '\t' << file.size << '\t'
+                    << static_cast<long long>(file.time.time_since_epoch().count()) << '\t' << path.string() << '\n';
+            out.close();
             if (!out) {
                 spdlog::warn("[embeddings] index {}: write failed", part);
                 return;
@@ -173,7 +192,8 @@ struct EmbeddingStore::State {
     }
 
     // One walk: re-examine new or changed files, drop vanished ones. True when
-    // the advertised set changed.
+    // the advertised set changed. A walk the directory listing broke off is
+    // thrown away whole: what it did not reach is not gone.
     bool walk() {
         std::map<std::filesystem::path, Seen> previous;
         std::filesystem::path root;
@@ -192,6 +212,8 @@ struct EmbeddingStore::State {
             if (!entry.is_regular_file(fe) || lower(entry.path().extension().string()) != ".safetensors") continue;
             const auto name = entry.path().filename().string();
             if (!name.empty() && name.front() == '.') continue;   // a download still in progress
+            // (a name the index cannot hold on one line is not one this store serves)
+            if (entry.path().string().find_first_of("\t\n\r") != std::string::npos) continue;
             Seen now;
             now.size = entry.file_size(fe);
             if (fe) continue;
@@ -203,14 +225,18 @@ struct EmbeddingStore::State {
                 continue;
             }
             try {
-                read_pair(entry.path());
-                now.sha256 = lower(sha256_file(entry.path()));
+                const auto bytes = read_file(entry.path());
+                read_pair(bytes);
+                now.sha256 = sha256_of(bytes);
             } catch (const std::exception& error) {
                 spdlog::warn("[embeddings] {}: left out ({})", entry.path().string(), error.what());
             }
             next[entry.path()] = std::move(now);
         }
-        if (ec) spdlog::warn("[embeddings] walking {}: {}", root.string(), ec.message());
+        if (ec) {
+            spdlog::warn("[embeddings] walking {}: {} (this walk is not used)", root.string(), ec.message());
+            return false;
+        }
         std::map<std::string, std::filesystem::path> hashes;
         for (const auto& [path, file] : next)
             if (!file.sha256.empty()) hashes.emplace(file.sha256, path);
@@ -221,14 +247,12 @@ struct EmbeddingStore::State {
             });
         if (files_changed) save_index(next);
         std::lock_guard lock(mu);
-        const bool changed = [&] {
-            if (hashes.size() != by_hash.size()) return true;
-            for (auto a = hashes.begin(), b = by_hash.begin(); a != hashes.end(); ++a, ++b)
-                if (a->first != b->first) return true;
-            return false;
-        }();
+        const bool changed = hashes.size() != by_hash.size() ||
+            !std::equal(hashes.begin(), hashes.end(), by_hash.begin(),
+                        [](const auto& a, const auto& b) { return a.first == b.first; });
         seen = std::move(next);
         by_hash = std::move(hashes);
+        if (changed) ++generation;
         return changed;
     }
 };
@@ -254,6 +278,13 @@ void EmbeddingStore::start(const std::filesystem::path& dir, const std::filesyst
         s.running = true;
         s.load_index();
     }
+    // (registered after the state exists, so it runs before the state is
+    // destroyed: an early return from main must not destroy a running thread)
+    static const bool stopped_at_exit = [] {
+        std::atexit([] { EmbeddingStore::instance().stop(); });
+        return true;
+    }();
+    (void)stopped_at_exit;
     const auto begun = std::chrono::steady_clock::now();
     s.walk();
     spdlog::info("[embeddings] {}: {} embedding(s) in {} ms", dir.string(), hashes().size(),
@@ -307,13 +338,20 @@ bool EmbeddingStore::has(std::string_view sha256) const {
     return s.by_hash.count(lower(sha256)) != 0;
 }
 
-std::vector<std::string> EmbeddingStore::hashes() const {
+EmbeddingStore::Snapshot EmbeddingStore::snapshot() const {
     auto& s = state();
     std::lock_guard lock(s.mu);
-    std::vector<std::string> out;
-    out.reserve(s.by_hash.size());
-    for (const auto& [hash, _] : s.by_hash) out.push_back(hash);
+    Snapshot out;
+    out.generation = s.generation;
+    out.hashes.reserve(s.by_hash.size());
+    for (const auto& [hash, _] : s.by_hash) out.hashes.push_back(hash);
     return out;
+}
+
+std::uint64_t EmbeddingStore::generation() const {
+    auto& s = state();
+    std::lock_guard lock(s.mu);
+    return s.generation;
 }
 
 SdxlPromptEmbedding EmbeddingStore::load(std::string_view sha256) const {
@@ -325,17 +363,19 @@ SdxlPromptEmbedding EmbeddingStore::load(std::string_view sha256) const {
         std::lock_guard lock(s.mu);
         const auto it = s.by_hash.find(key);
         if (it == s.by_hash.end())
-            throw std::runtime_error("embedding '" + key + "' is not available on this burrow");
+            throw std::runtime_error("embedding 'sha256=" + key + "' is not available on this burrow");
         path = it->second;
     }
     SdxlPromptEmbedding embedding;
     embedding.name = prompt_embedding_word(key);
     try {
-        auto [left, right] = read_pair(path);
+        const auto bytes = read_file(path);
+        if (sha256_of(bytes) != key) throw std::runtime_error("its content changed");
+        auto [left, right] = read_pair(bytes);
         embedding.clip_l = std::move(left);
         embedding.clip_g = std::move(right);
     } catch (const std::exception& error) {
-        throw std::runtime_error("embedding '" + key + "' (" + path.string() + ") does not read: " + error.what());
+        throw std::runtime_error("embedding 'sha256=" + key + "' (" + path.string() + ") does not read: " + error.what());
     }
     return embedding;
 }

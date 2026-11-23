@@ -1039,7 +1039,7 @@ public:
     // the whole catalogue in one message set instead of assembling it from
     // per-model deltas at the burrow's classification rate.
     std::size_t push_inventory_all(foxburrow::Dispatcher& dispatcher) {
-        void ws_push_inventory(WSSession& session, foxburrow::Dispatcher& dispatcher);
+        std::uint64_t ws_push_inventory(WSSession& session, foxburrow::Dispatcher& dispatcher);
         std::vector<std::shared_ptr<WSSession>> sinks;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1720,7 +1720,10 @@ json_object_to_query_map(const nlohmann::json& obj)
 // first LoRA page; follow-up `inventory_loras` frames stream the
 // remaining pages; `inventory_done` marks completion. Chunk size is
 // chosen so each frame stays under ~1 MiB JSON.
-void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
+// Returns the embedding store's generation the frames carried: a caller that
+// registers the session for broadcasts only afterwards compares it then
+// (send_embeddings_if_changed), so a change in between is not lost.
+std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     auto& reg = dispatcher.registry();
 
     nlohmann::json head;
@@ -1837,8 +1840,25 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     done["private_loras"] = reg.private_loras().hashes;
     // Standalone textual-inversion embeddings, by sha256 (<emb:SHA256>); a
     // change later comes whole in an inventory_delta's `embeddings`.
-    done["embeddings"] = foxburrow::EmbeddingStore::instance().hashes();
+    auto embeddings = foxburrow::EmbeddingStore::instance().snapshot();
+    done["embeddings"] = std::move(embeddings.hashes);
     session.push_json(done);
+    return embeddings.generation;
+}
+
+// For a session registered for broadcasts after its inventory was built: the
+// embedding set as it is now, when it changed since generation `sent` (a delta
+// broadcast in that gap went to every session but this one).
+void send_embeddings_if_changed(WSSession& session, std::uint64_t sent) {
+    auto now = foxburrow::EmbeddingStore::instance().snapshot();
+    if (now.generation == sent) return;
+    nlohmann::json f;
+    f["type"]    = "inventory_delta";
+    f["added"]   = nlohmann::json::array();
+    f["removed"] = nlohmann::json::array();
+    f["renamed"] = nlohmann::json::array();
+    f["embeddings"] = std::move(now.hashes);
+    session.push_json(f);
 }
 
 // Live training jobs and the pictures they read, which the retention sweep
@@ -4676,11 +4696,23 @@ std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, Generat
     if (p.embeddings.size() > foxburrow::kMaxPromptEmbeddings)
         return "the prompts name " + std::to_string(p.embeddings.size()) +
                " embeddings, limit is " + std::to_string(foxburrow::kMaxPromptEmbeddings);
-    // (an empty model is the first Ready checkpoint, which the dispatcher
-    // picks later: only a named non-SDXL one is refused here)
-    if (!p.model.empty())
-        if (const auto entry = reg.find_checkpoint(p.model); entry && family_of(entry->kind) != ModelFamily::SDXL)
-            return "embeddings (<emb:...>) are for SDXL models; '" + p.model + "' is not one";
+    // (an empty model is whichever checkpoint the dispatcher picks later, of
+    // any family: a request naming embeddings names its checkpoint)
+    if (p.model.empty())
+        return "a request naming embeddings (<emb:...>) must name its SDXL checkpoint";
+    if (const auto entry = reg.find_checkpoint(p.model); entry && family_of(entry->kind) != ModelFamily::SDXL)
+        return "embeddings (<emb:...>) are for SDXL models; '" + p.model + "' is not one";
+    // The vectors are read now, before the job is accepted: a file removed or
+    // changed later cannot fail it.
+    auto vectors = std::make_shared<std::vector<foxburrow::SdxlPromptEmbedding>>();
+    for (const auto& hash : p.embeddings) {
+        try {
+            vectors->push_back(store.load(hash));
+        } catch (const std::exception& error) {
+            return std::string(error.what());
+        }
+    }
+    p.embedding_vectors = std::move(vectors);
     return std::nullopt;
 }
 
@@ -6098,12 +6130,15 @@ void handle_one_request(
                     // (models + loras + GPU residency). The bot uses this to
                     // pre-populate its routing decisions; later changes
                     // arrive as deltas + via status_update.
-                    ws_push_inventory(*session, dispatcher);
+                    const auto embeddings_sent = ws_push_inventory(*session, dispatcher);
 
                     // Register for broadcasts ONLY AFTER welcome + inventory are pushed,
                     // so a status_update / inventory_delta can never overtake the base
                     // snapshot on a freshly-connected session.
                     WSManager::get().add(session);
+                    // (an embedding change broadcast between the two went to every
+                    // session but this one; the store's walks are 30 s apart)
+                    send_embeddings_if_changed(*session, embeddings_sent);
                     // A new connection must receive the canonical ownership and
                     // terminal-outbox view immediately. Welcome carries the compact
                     // restart baseline, while status_update carries active_jobs and

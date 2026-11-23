@@ -110,8 +110,11 @@ struct GenerateParams {
     std::vector<LoraRequest> loras;
     // Standalone textual-inversion embeddings the prompts name, by sha256
     // (lower-case), each once. The submit path fills it while swapping each
-    // <emb:SHA256> tag for prompt_embedding_word (prompt_embeddings.hpp).
+    // <emb:SHA256> tag for prompt_embedding_word (prompt_embeddings.hpp), and
+    // reads their vectors into embedding_vectors, in the same order, before the
+    // job is accepted (a file that changes after that cannot fail the job).
     std::vector<std::string> embeddings;
+    std::shared_ptr<const std::vector<SdxlPromptEmbedding>> embedding_vectors;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> resolved_loras;
     // Internal per-attempt identity/ownership handoff; never serialized.
     std::shared_ptr<PreparedSdxlModel> prepared_sdxl;

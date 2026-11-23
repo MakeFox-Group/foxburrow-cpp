@@ -9,7 +9,6 @@
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
-#include "foxburrow/prompt_embeddings.hpp"
 
 #include <array>
 #include <bit>
@@ -127,14 +126,16 @@ void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& r
     // The textual-inversion embeddings bundled in this request's LoRAs can be
     // named in its prompts. They come with the baked checkpoint: the LoRA
     // files themselves are released by now. The standalone ones the prompts
-    // name by hash (their tags already swapped for their words at submit)
-    // come from the store, after them.
+    // name by hash (their tags swapped for their words, and their vectors
+    // read, at submit) come after them.
     std::shared_ptr<const std::vector<SdxlPromptEmbedding>> embeddings =
         weights->checkpoint ? weights->checkpoint->prompt_embeddings : nullptr;
     if (!req.embeddings.empty()) {
+        if (!req.embedding_vectors || req.embedding_vectors->size() != req.embeddings.size())
+            throw std::logic_error("the request names embeddings whose vectors were not read at submit");
         auto merged = std::make_shared<std::vector<SdxlPromptEmbedding>>();
         if (embeddings) *merged = *embeddings;
-        for (const auto& hash : req.embeddings) merged->push_back(EmbeddingStore::instance().load(hash));
+        merged->insert(merged->end(), req.embedding_vectors->begin(), req.embedding_vectors->end());
         embeddings = std::move(merged);
     }
     const auto prompts = prepare_sdxl_prompts_host(req, tokenizer, /*weights_used=*/true, embeddings);

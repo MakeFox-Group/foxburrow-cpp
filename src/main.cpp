@@ -1,5 +1,6 @@
 #include "foxburrow/gpu_recovery.hpp"
 #include "foxburrow/pixel_ceiling.hpp"
+#include "foxburrow/prompt_embeddings.hpp"
 #include "foxburrow/llm_service.hpp"
 #include "foxburrow/stage_output_fingerprint.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -1187,6 +1188,11 @@ int main(int argc, char** argv) {
         // Dirs from INI.
         if (!ini.dirs.checkpoints.empty()) models_dirs.push_back(ini.dirs.checkpoints.string());
         if (!ini.dirs.loras.empty())       loras_dirs.push_back(ini.dirs.loras.string());
+        // (walked once here, before the server answers anyone: the welcome
+        // inventory lists what it found)
+        foxburrow::EmbeddingStore::instance().start(
+            ini.dirs.embeddings,
+            ini.dirs.cache.empty() ? std::filesystem::path() : ini.dirs.cache / "embeddings_index.tsv");
         if (!ini.dirs.zimage.empty())      zimage_dirs.push_back(ini.dirs.zimage.string());
         if (!ini.dirs.flux2.empty())       flux2_dirs.push_back(ini.dirs.flux2.string());
         if (!ini.dirs.anima.empty())       anima_dirs.push_back(ini.dirs.anima.string());
@@ -2837,6 +2843,7 @@ int main(int argc, char** argv) {
     // (the picture ceilings' background thread reads the cards and the
     // dispatcher's tokenizer: ended before either goes)
     foxburrow::stop_pixel_ceilings();
+    foxburrow::EmbeddingStore::instance().stop();
     teardown();   // Keep the recovery watchdog alive while CUDA owners unwind.
     shutdown_watcher.request_stop();
     shutdown_watcher.join();

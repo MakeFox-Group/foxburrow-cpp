@@ -9,6 +9,7 @@
 #include "foxburrow/sdxl_components.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/prompt_embeddings.hpp"
 
 #include <array>
 #include <bit>
@@ -125,9 +126,18 @@ void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& r
     require_live();
     // The textual-inversion embeddings bundled in this request's LoRAs can be
     // named in its prompts. They come with the baked checkpoint: the LoRA
-    // files themselves are released by now.
-    const auto prompts = prepare_sdxl_prompts_host(req, tokenizer, /*weights_used=*/true,
-        weights->checkpoint ? weights->checkpoint->prompt_embeddings : nullptr);
+    // files themselves are released by now. The standalone ones the prompts
+    // name by hash (their tags already swapped for their words at submit)
+    // come from the store, after them.
+    std::shared_ptr<const std::vector<SdxlPromptEmbedding>> embeddings =
+        weights->checkpoint ? weights->checkpoint->prompt_embeddings : nullptr;
+    if (!req.embeddings.empty()) {
+        auto merged = std::make_shared<std::vector<SdxlPromptEmbedding>>();
+        if (embeddings) *merged = *embeddings;
+        for (const auto& hash : req.embeddings) merged->push_back(EmbeddingStore::instance().load(hash));
+        embeddings = std::move(merged);
+    }
+    const auto prompts = prepare_sdxl_prompts_host(req, tokenizer, /*weights_used=*/true, embeddings);
     require_live();
     owner.add_hold(std::const_pointer_cast<PreparedSdxlPrompts>(prompts));
     owner.add_hold(std::const_pointer_cast<PreparedInpaint>(prepared));

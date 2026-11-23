@@ -40,6 +40,9 @@ enabled = false
 # "configured model directory does not exist" after changing these.)
 checkpoints = /var/lib/foxburrow/models/sdxl
 loras       = /var/lib/foxburrow/models/loras
+# Standalone textual-inversion embeddings (SDXL .safetensors with clip_l and clip_g), any
+# layout; a prompt names one as <emb:SHA256>. Indexed at start into <cache>/embeddings_index.tsv.
+embeddings  = /var/lib/foxburrow/models/embeddings
 zimage      = /var/lib/foxburrow/models/zimage
 upscalers   = /var/lib/foxburrow/models/upscalers
 

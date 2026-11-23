@@ -813,6 +813,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->values.find("cache"); it != s->values.end()) c.dirs.cache = it->second;
         if (auto it = s->values.find("checkpoints"); it != s->values.end()) c.dirs.checkpoints = it->second;
         if (auto it = s->values.find("loras");       it != s->values.end()) c.dirs.loras       = it->second;
+        if (auto it = s->values.find("embeddings");  it != s->values.end()) c.dirs.embeddings  = it->second;
         if (auto it = s->values.find("zimage");      it != s->values.end()) c.dirs.zimage      = it->second;
         if (auto it = s->values.find("flux2");       it != s->values.end()) c.dirs.flux2       = it->second;
         if (auto it = s->values.find("anima");       it != s->values.end()) c.dirs.anima       = it->second;

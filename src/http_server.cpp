@@ -83,6 +83,7 @@
 #include <unordered_map>
 #include "foxburrow/config.hpp"   // gpu_allows_op (Finding 3: pin must respect deny_ops)
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/prompt_embeddings.hpp"
 #include <unordered_set>
 #include <vector>
 
@@ -1245,6 +1246,7 @@ nlohmann::json entry_to_slim_json(const ModelIdentity& e);
 inline constexpr std::string_view kLoraShaPrefix = "sha256=";
 std::optional<std::string> validate_models_ready(
     ModelRegistry& reg, GenerateParams& p);
+std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, GenerateParams& p);
 GenerateParams parse_generate_query(
     const std::unordered_map<std::string, std::string>& q);
 
@@ -1439,6 +1441,8 @@ public:
         dispatcher_ = d;
         running_ = true;
         stop_ = false;
+        embeddings_sent_ = foxburrow::EmbeddingStore::instance().hashes();
+        foxburrow::EmbeddingStore::instance().set_on_change([this] { on_embeddings_changed(); });
         // Same reasoning as StatusBroadcaster: an unguarded thread entry turns
         // any transient fault in inventory serialisation into a process kill.
         thr_ = std::thread([this] {
@@ -1473,6 +1477,13 @@ public:
 
     void on_removed(const std::string& name) {
         on_added(name);
+    }
+
+    // The embedding store's set changed: the next frame carries it whole.
+    void on_embeddings_changed() {
+        std::lock_guard<std::mutex> lk(mu_);
+        dirty_ = true;
+        cv_.notify_one();
     }
 
     // Keep both names dirty. Notifications can arrive after another registry
@@ -1598,7 +1609,10 @@ private:
 
             const bool private_changed = private_now.hashes != private_hashes_sent_;
             private_names_ = std::move(private_keys);
-            if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty() && !private_changed) continue;
+            auto embeddings_now = foxburrow::EmbeddingStore::instance().hashes();
+            const bool embeddings_changed = embeddings_now != embeddings_sent_;
+            if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty() && !private_changed &&
+                !embeddings_changed) continue;
             nlohmann::json f;
             f["type"]    = "inventory_delta";
             f["added"]   = std::move(add_arr);
@@ -1609,6 +1623,11 @@ private:
             // only one, when the name lists are empty).
             f["private_loras"] = private_now.hashes;
             private_hashes_sent_ = private_now.hashes;
+            // The whole embedding set, only when it changed (absent = as before).
+            if (embeddings_changed) {
+                f["embeddings"] = embeddings_now;
+                embeddings_sent_ = std::move(embeddings_now);
+            }
             WSManager::get().broadcast({"status"}, f);
             } catch (const std::exception& e) {
                 spdlog::error("inventory delta broadcaster: frame failed (skipped, "
@@ -1634,6 +1653,10 @@ private:
     // saw them, and the hashes the last frame carried.
     std::set<std::string> private_names_;
     std::vector<std::string> private_hashes_sent_;
+    // The embedding hashes as every session last learnt them (welcome or the
+    // last frame that carried them). Set at install, from the same store the
+    // welcome reads.
+    std::vector<std::string> embeddings_sent_;
 };
 
 // ===========================================================================
@@ -1812,6 +1835,9 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // Private LoRAs are in no list above (a bot catalogues those); their
     // hashes go here so a job naming one can be routed to this burrow.
     done["private_loras"] = reg.private_loras().hashes;
+    // Standalone textual-inversion embeddings, by sha256 (<emb:SHA256>); a
+    // change later comes whole in an inventory_delta's `embeddings`.
+    done["embeddings"] = foxburrow::EmbeddingStore::instance().hashes();
     session.push_json(done);
 }
 
@@ -4588,6 +4614,73 @@ std::optional<std::string> validate_models_ready(
                    "' is not available (unknown or not finished hashing)";
         }
     }
+    return resolve_prompt_embeddings(reg, p);
+}
+
+// <emb:SHA256> names a standalone textual-inversion embedding by content.
+// Each tag becomes prompt_embedding_word(hash) — with a space either side, so
+// it is a word of its own whatever it touched — and the hash is listed once in
+// p.embeddings. Every prompt text a job reads (schedules, AND parts, regions,
+// hires) is cut from these two strings, so this one rewrite reaches them all.
+// A tag that is not 64 hex digits is left as typed, the way a name nothing
+// knows is text. SDXL only: the vectors are CLIP-L's and CLIP-G's.
+std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, GenerateParams& p) {
+    constexpr std::string_view kOpen = "<emb:";
+    const auto& store = foxburrow::EmbeddingStore::instance();
+    std::optional<std::string> refusal;
+    const auto rewrite = [&](std::string& text) {
+        if (text.find('<') == std::string::npos) return;
+        std::string out;
+        std::size_t from = 0;
+        for (;;) {
+            std::size_t at = std::string::npos;
+            for (std::size_t i = text.find('<', from); i != std::string::npos; i = text.find('<', i + 1))
+                if (text.size() - i >= kOpen.size() &&
+                    std::equal(kOpen.begin(), kOpen.end(), text.begin() + static_cast<std::ptrdiff_t>(i),
+                               [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); })) {
+                    at = i;
+                    break;
+                }
+            if (at == std::string::npos) break;
+            const std::size_t hex_at = at + kOpen.size();
+            const std::size_t close = hex_at + 64;
+            const bool tag = close < text.size() && text[close] == '>' &&
+                std::all_of(text.begin() + static_cast<std::ptrdiff_t>(hex_at),
+                            text.begin() + static_cast<std::ptrdiff_t>(close),
+                            [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+            if (!tag) {
+                out.append(text, from, hex_at - from);
+                from = hex_at;
+                continue;
+            }
+            std::string hash = text.substr(hex_at, 64);
+            for (auto& c : hash) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (!refusal && !store.has(hash))
+                refusal = "embedding 'sha256=" + hash + "' is not available on this burrow";
+            if (std::find(p.embeddings.begin(), p.embeddings.end(), hash) == p.embeddings.end())
+                p.embeddings.push_back(hash);
+            out.append(text, from, at - from);
+            out += ' ';
+            out += foxburrow::prompt_embedding_word(hash);
+            out += ' ';
+            from = close + 1;
+        }
+        if (from == 0) return;
+        out.append(text, from, std::string::npos);
+        text = std::move(out);
+    };
+    rewrite(p.positive_prompt);
+    rewrite(p.negative_prompt);
+    if (refusal) return refusal;
+    if (p.embeddings.empty()) return std::nullopt;
+    if (p.embeddings.size() > foxburrow::kMaxPromptEmbeddings)
+        return "the prompts name " + std::to_string(p.embeddings.size()) +
+               " embeddings, limit is " + std::to_string(foxburrow::kMaxPromptEmbeddings);
+    // (an empty model is the first Ready checkpoint, which the dispatcher
+    // picks later: only a named non-SDXL one is refused here)
+    if (!p.model.empty())
+        if (const auto entry = reg.find_checkpoint(p.model); entry && family_of(entry->kind) != ModelFamily::SDXL)
+            return "embeddings (<emb:...>) are for SDXL models; '" + p.model + "' is not one";
     return std::nullopt;
 }
 
@@ -5926,6 +6019,9 @@ void handle_one_request(
                                  "lora_sha256",
                                  // inventory_done / inventory_delta carry private_loras.
                                  "lora_private",
+                                 // <emb:SHA256> names a standalone embedding; inventory_done
+                                 // carries `embeddings`, an inventory_delta carries it when it changed.
+                                 "embeddings_sha256",
                                  // A training claim may list its pictures (params.dataset.images, each
                                  // by sha256; train_pictures_check / train_picture bring them), and
                                  // readiness[] says per card which training could start now
@@ -8534,6 +8630,7 @@ void HttpServer::stop() {
     // they were joined only during static destruction, by which point they had
     // been dereferencing freed objects on their 5 s heartbeat.
     StatusBroadcaster::get().shutdown();
+    foxburrow::EmbeddingStore::instance().set_on_change({});
     InventoryDeltaBroadcaster::get().shutdown();
     // The WS handler pool and the tagger pool are function-local STATICS
     // constructed after every main local, so they are joined only at static

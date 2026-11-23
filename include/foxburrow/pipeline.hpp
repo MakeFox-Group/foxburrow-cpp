@@ -108,6 +108,10 @@ struct GenerateParams {
     // LoRAs to apply on top of the base for this request. SDXL-only for now;
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
     std::vector<LoraRequest> loras;
+    // Standalone textual-inversion embeddings the prompts name, by sha256
+    // (lower-case), each once. The submit path fills it while swapping each
+    // <emb:SHA256> tag for prompt_embedding_word (prompt_embeddings.hpp).
+    std::vector<std::string> embeddings;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> resolved_loras;
     // Internal per-attempt identity/ownership handoff; never serialized.
     std::shared_ptr<PreparedSdxlModel> prepared_sdxl;

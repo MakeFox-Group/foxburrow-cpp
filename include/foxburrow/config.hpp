@@ -92,6 +92,9 @@ struct DirsConfig {
     std::filesystem::path cache;
     std::filesystem::path checkpoints;
     std::filesystem::path loras;
+    // Standalone textual-inversion embeddings (prompt_embeddings.hpp): any
+    // tree of .safetensors files; a prompt names one by its content's sha256.
+    std::filesystem::path embeddings;
     std::filesystem::path zimage;
     std::filesystem::path flux2;
     std::filesystem::path anima;

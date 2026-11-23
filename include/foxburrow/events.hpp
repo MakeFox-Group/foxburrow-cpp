@@ -194,14 +194,14 @@ inline ErrorClass classify_error(const std::string& s) {
     if (s.find("exceeds its committed resource plan") != std::string::npos)
                                                           return ErrorClass::Capacity;
     // A committed stage whose streaming ring the card could not fund when the ring was first touched
-    // (block_prefetcher: "committed streaming ring ... could not be materialized", or its entry
-    // "unavailable"): the card is a few MiB short at that instant, which is the card's state, never the
-    // request's. It read as plain `retryable`, charged against the job's few fault retries with an error
+    // (block_prefetcher: "committed streaming [module] ring could not be materialized"): the card is a few
+    // MiB short at that instant, which is the card's state, never the request's. (Not "ring entry is
+    // unavailable": that is a guard of the arena's or an abandoned arena, a fault, and stays retryable.) It read as plain `retryable`, charged against the job's few fault retries with an error
     // at the user each time (glucose 2026-11-18 10:08:51, an LTX text encode 12 MiB over a 14,370 MiB
     // budget while an SDXL UNet was still being unmapped; the same job ran on sucrose seconds later).
     // Capacity re-routes it at once to another card or burrow, with the per-burrow cooldown.
-    if (s.find("committed streaming ring") != std::string::npos
-     || s.find("committed streaming module ring") != std::string::npos)
+    if (s.find("committed streaming ring could not be materialized") != std::string::npos
+     || s.find("committed streaming module ring could not be materialized") != std::string::npos)
                                                           return ErrorClass::Capacity;
     // CO-RESIDENCY / per-type-lane-cap reject: the card is FULL of other work
     // right now (another family holds the lanes, or a distinct-pin headroom

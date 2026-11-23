@@ -470,11 +470,14 @@ struct DefaultsConfig {
     // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
     // other processes. Runtime-configurable via the INI (never an env var).
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions
-    // The retained sessions' geometry, held in VRAM on every video card for the life of the process:
-    // the largest edge any video engine produces (kLtxMaxSide, portrait or landscape), no more. 4096x4096
-    // took 634 MiB of the 5080's budget on glucose, enough to keep large LTX videos off it (2026-11-23).
-    int nvenc_max_width = 1920;
-    int nvenc_max_height = 1920;
+    // The retained sessions' geometry, held in VRAM on every video card for the life of the process: the
+    // largest edge a video can be ENCODED at, either way round, no more. 4096x4096 took 634 MiB of the 5080's
+    // budget on glucose, enough to keep large LTX videos off it (2026-11-23). LTX caps its long edge at
+    // kLtxMaxSide (1920), but H3 caps only the area and encodes at the requested size, and the bot asks, for
+    // a picture of a long shape, up to 12/11 of its largest preset's 1920 = 2094: 2112, the next multiple
+    // of 64, holds every size the bot can send.
+    int nvenc_max_width = 2112;
+    int nvenc_max_height = 2112;
     // [defaults] always_stream: components that stream their blocks REGARDLESS
     // of whether the checkpoint would fit resident. Names are the vram-registry
     // labels, e.g. `always_stream = h3_dit`.

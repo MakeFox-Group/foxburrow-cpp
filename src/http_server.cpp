@@ -8487,7 +8487,15 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
-                ws_push_result_ready(*sp, *info, ev.job_id);
+                // (caught, as JobDone's is: a push that throws must not skip the outbox record below, which
+                // is how a durable claimer learns of the failure after all)
+                try {
+                    ws_push_result_ready(*sp, *info, ev.job_id);
+                } catch (const std::exception& e) {
+                    spdlog::error("ws: could not push the failure of job {} live: {}", ev.job_id, e.what());
+                } catch (...) {
+                    spdlog::error("ws: could not push the failure of job {} live", ev.job_id);
+                }
             }
         }
         // After the live delivery — see the JobDone note (audit HIGH).
@@ -8513,7 +8521,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             frame_for(ev.job_id, kind, "cancelled"));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
-                ws_push_result_ready(*sp, *info, ev.job_id);
+                // (caught, as JobDone's is: see JobFailed)
+                try {
+                    ws_push_result_ready(*sp, *info, ev.job_id);
+                } catch (const std::exception& e) {
+                    spdlog::error("ws: could not push the cancellation of job {} live: {}", ev.job_id, e.what());
+                } catch (...) {
+                    spdlog::error("ws: could not push the cancellation of job {} live", ev.job_id);
+                }
             }
         }
         // After the live delivery — see the JobDone note (audit HIGH).

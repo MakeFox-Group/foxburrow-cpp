@@ -182,8 +182,8 @@ struct RuntimeTuning {
     int video_model_sticky_ms   = 45000;
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
-    int nvenc_max_width = 4096;
-    int nvenc_max_height = 4096;
+    int nvenc_max_width = 2112;    // (set from [defaults] at boot; see config.hpp for why 2112)
+    int nvenc_max_height = 2112;
     std::string thermal_trace_path;    // [defaults] thermal_trace: per-GPU thermal CSV ('' = off)
     // [defaults] always_stream: vram-registry labels that stream their blocks
     // regardless of whether the checkpoint would fit resident, e.g. `h3_dit`.

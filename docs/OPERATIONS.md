@@ -157,8 +157,10 @@ is commented out; carbohydrate's burrow pins JTP-3 on its dedicated card).
 Local restoration configuration, 2026-09-14: the 5090 permits tag/tagging
 for the requested JTP-3 workload; the 5080 tagging prohibition remains. Both
 cards retain their existing family prohibitions and lane counts. Local INI
-sets [defaults] nvenc_max_width=4096 and nvenc_max_height=4096 for persistent
-encoder initialization. Automatic service restarting remains disabled during
+sets [defaults] nvenc_max_width and nvenc_max_height for persistent encoder
+initialization: 2112x2112 since 2026-11-23 (the default too), the largest
+edge a video can be encoded at. 4096x4096 before cost each video card about
+634 MiB of its budget. Automatic service restarting remains disabled during
 validation. Encoder pool reuse and late-allocation behavior still need real
 workload evidence.
 

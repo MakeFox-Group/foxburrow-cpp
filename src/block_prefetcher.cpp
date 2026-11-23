@@ -103,9 +103,12 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
     auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
     if (!arena) throw std::logic_error("streaming module has no managed arena");
     const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
-    if (!arena->ensure_ring(ring_owner_, layout.hash, depth, ring_bytes_.at(layout.hash), tenant_) ||
-        !arena->begin_ring_block(ring_owner_, layout.hash, block_seq_, depth))
+    // (two messages: the ring's memory refused is the card's state at that instant and re-routes as capacity,
+    // see classify_error; an entry the arena will not hand out is a guard or an abandoned arena, a fault)
+    if (!arena->ensure_ring(ring_owner_, layout.hash, depth, ring_bytes_.at(layout.hash), tenant_))
         throw std::logic_error("committed streaming module ring could not be materialized");
+    if (!arena->begin_ring_block(ring_owner_, layout.hash, block_seq_, depth))
+        throw std::logic_error("committed streaming module ring entry is unavailable");
     struct RingScope {
         fb::Arena* arena;
         ~RingScope() { arena->end_ring_block(); }

@@ -10,6 +10,8 @@
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <array>
 #include <bit>
 #include <cmath>
@@ -137,17 +139,21 @@ void PreparedSdxlModel::prepare_image_inputs(Job& owner, const GenerateParams& r
         if (embeddings) *merged = *embeddings;
         merged->insert(merged->end(), req.embedding_vectors->begin(), req.embedding_vectors->end());
         embeddings = std::move(merged);
-        // (one line per job that names any: which ones a picture was made with,
-        // for a user's report or an alias that did not do what was meant)
+    }
+    const auto prompts = prepare_sdxl_prompts_host(req, tokenizer, /*weights_used=*/true, embeddings);
+    require_live();
+    // (one line per attempt that names any, once its prompts are prepared with
+    // them: which ones a picture was made with, for a user's report or an
+    // alias that did not do what was meant)
+    if (!req.embeddings.empty()) {
         std::string named;
         for (const auto& hash : req.embeddings) {
             if (!named.empty()) named += ' ';
             named += hash.substr(0, 12);
         }
-        spdlog::info("[embeddings] job {}: {} embedding(s): {}", owner.id(), req.embeddings.size(), named);
+        spdlog::info("[embeddings] job {} attempt {}: {} embedding(s): {}", owner.id(), attempt_,
+                     req.embeddings.size(), named);
     }
-    const auto prompts = prepare_sdxl_prompts_host(req, tokenizer, /*weights_used=*/true, embeddings);
-    require_live();
     owner.add_hold(std::const_pointer_cast<PreparedSdxlPrompts>(prompts));
     owner.add_hold(std::const_pointer_cast<PreparedInpaint>(prepared));
     std::lock_guard lock(mu_);

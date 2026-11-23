@@ -2597,10 +2597,14 @@ struct SdxlTextOutput {
 };
 
 // One encoder's states [rows, 77, C] with each token scaled by its weight
-// [rows, 77, 1] and every window's mean restored, in fp32 as generation does
-// it. A window whose scaled mean is too near zero to divide by keeps the
-// scaled states (generation's rule), and the half range is kept on the way
-// back.
+// [rows, 77, 1] and every window's mean restored, in fp32. A window whose
+// scaled mean is too near zero to divide by keeps the scaled states, and the
+// half range is kept on the way back. This is A1111's rule as it stands.
+// Generation (apply_emphasis, pipeline.cpp) has since 062a92f9 one thing
+// more: a ratio that cancellation rather than the weights produced is
+// replaced there. That is NOT done here, so a weighted caption on an encoder
+// whose window mean has cancelled trains against the ratio generation would
+// have replaced.
 at::Tensor sdxl_emphasised(const at::Tensor& states, const at::Tensor& weights) {
     const auto plain = states.to(at::kFloat);
     const auto scaled = plain * weights;

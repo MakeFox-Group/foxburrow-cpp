@@ -371,7 +371,7 @@ public:
         plan.compute_operations += hidden * hidden * 2.0;
         return {sequence, pooled};
     }
-    PlannedValue emphasis(const PlannedValue& input) {
+    PlannedValue emphasis(const PlannedValue& input, bool token_rows) {
         const auto weights = memory.tensor({input.shape[1]}, c10::kFloat);
         const auto fp32 = memory.cast(input, c10::kFloat);
         const auto workspace = fp32_reduction_workspace(card.cuda_index(), input.shape, -1);
@@ -383,7 +383,7 @@ public:
         reduce();
         auto weighted = pointwise(fp32);
         reduce();
-        {
+        if (token_rows) {
             // The token rows' sums (apply_emphasis reads them on the host).
             const auto rows = memory.tensor({input.shape[0], input.shape[1]}, c10::kFloat);
             plan.library_workspace_bytes = std::max(plan.library_workspace_bytes,
@@ -407,7 +407,8 @@ public:
                 throw std::logic_error("CLIP prepared chunk differs from positional embedding geometry");
             auto l = encode(false, count, !prepared.clip_l[i].overrides.empty()).first;
             auto [g, p] = encode(true, count, !prepared.clip_g[i].overrides.empty());
-            l = emphasis(l); g = emphasis(g);
+            l = emphasis(l, emphasis_reads_token_rows(prepared.clip_l[i].weights));
+            g = emphasis(g, emphasis_reads_token_rows(prepared.clip_g[i].weights));
             left_pieces.push_back(l); right_pieces.push_back(g);
             if (!i) pooled = p;
             tokens += count;

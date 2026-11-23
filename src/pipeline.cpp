@@ -396,6 +396,8 @@ encode_clip_g_chunk(CLIPGEncoder& clip, const PromptChunk& chunk, torch::Device 
 // penultimate-layer outputs are roughly zero-centered), so we compute the
 // means in fp32 and skip the rescale when it would be degenerate — that was
 // the instability the old code sidestepped by dropping renorm entirely.
+// Where the weights differ within the chunk, a ratio the weights cannot
+// account for is replaced by one that cannot cancel (see `sound` below).
 torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& weights) {
     // A1111 PARITY, and the fix for job 31862023. Upstream keeps the multipliers
     // in fp32 (`torch.asarray(batch_multipliers).to(devices.device)` — device
@@ -427,9 +429,7 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     // property the encode tripwire kills jobs for.
     float wmax = 0.0f;
     float wmin = std::numeric_limits<float>::infinity();
-    float wsigned_min = std::numeric_limits<float>::infinity();   // > 0: every weight positive
     for (float v : wv) {
-        if (!(v >= wsigned_min)) wsigned_min = v;                 // a NaN weight lands here too
         const float a = std::fabs(v);
         if (!(a <= wmax)) wmax = a;   // NaN-propagating: !(NaN<=x) is true,
         if (!(a >= wmin)) wmin = a;   // so a NaN weight lands in wmax and is
@@ -484,15 +484,25 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     // bit, while it is within a factor of two of `sound`, and `sound` stands
     // in for it otherwise: also where the old code skipped the renorm (mean
     // under 1e-4) and left the chunk at its full weighted size.
+    //
+    // The window of two is a measured one, not a derived one: a ratio outside
+    // it can only come from cancellation, but so, less badly, can one inside
+    // it, and a prompt whose A1111 ratio was (say) four times `sound` and
+    // drew well loses that ratio here.
+    //
+    // A chunk whose weights are all alike has nothing to read: its ratio is
+    // one over the weight whatever the means are, bar their rounding, and it
+    // is left exactly as it was (no row sums, no word in the log).
     float sound = 0.0f;
-    if (wsigned_min > 0.0f && wmax < kSafeWMax) {   // every weight positive, vector not scaled down above
+    if (emphasis_reads_token_rows(weights)) {   // positive, not uniform, not scaled down above
         std::vector<float> rows(wv.size(), 0.0f);
         {
             const auto sums = transfer_prepared_tensor(
                 reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum).contiguous(),
                 torch::Device(torch::kCPU)).reshape({-1});
-            if (sums.numel() == static_cast<int64_t>(rows.size()))
-                std::memcpy(rows.data(), sums.data_ptr<float>(), rows.size() * sizeof(float));
+            if (sums.numel() != static_cast<int64_t>(rows.size()) || sums.scalar_type() != torch::kFloat32)
+                throw std::logic_error("emphasis: the token rows' sums do not match the weights");
+            std::memcpy(rows.data(), sums.data_ptr<float>(), rows.size() * sizeof(float));
         }
         double plain = 0.0, weighted = 0.0;
         for (std::size_t i = 0; i < rows.size(); ++i) {

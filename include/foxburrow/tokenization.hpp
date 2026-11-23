@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -151,6 +154,23 @@ struct PromptChunk {
     struct Override { int slot = 0; int embedding = 0; int row = 0; };
     std::vector<Override> overrides;
 };
+
+// Whether SDXL's emphasis (apply_emphasis, pipeline.cpp) takes a chunk's token
+// rows' sums to check its renorm against: every weight positive and finite,
+// the weights not all alike, and the largest below the bound past which the
+// vector is scaled down for the fp32 range. The run and its resource plan ask
+// here, so they cannot disagree.
+inline bool emphasis_reads_token_rows(const std::vector<float>& weights) {
+    constexpr float kLargest = std::numeric_limits<float>::max() / 65504.0f;
+    float smallest = std::numeric_limits<float>::infinity();
+    float largest = 0.0f;
+    for (const float weight : weights) {
+        if (!(weight > 0.0f) || !std::isfinite(weight)) return false;
+        smallest = std::min(smallest, weight);
+        largest = std::max(largest, weight);
+    }
+    return smallest < largest && largest < kLargest;
+}
 
 // A textual-inversion embedding a prompt can name: the name as this tokenizer
 // encodes it, and how many vectors (token slots) the embedding fills.

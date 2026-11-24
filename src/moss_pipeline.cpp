@@ -218,8 +218,8 @@ int fixed_steps_of(const GenerateParams& req) {
 }
 
 int requested_steps(const GenerateParams& req, bool hires) {
-    if (!hires)
-        if (const int fixed = fixed_steps_of(req); fixed > 0) return fixed;
+    // A baked distilled DiT runs its own steps in every pass (base, hires, enhance).
+    if (const int fixed = fixed_steps_of(req); fixed > 0) return fixed;
     if (hires) return req.hires_steps > 0 ? req.hires_steps : (req.steps > 0 ? req.steps : 50);
     return req.steps > 0 ? req.steps : 50;
 }

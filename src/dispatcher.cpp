@@ -1755,21 +1755,14 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         bundle.text_encoder = ModelSource(moss_path(moss_settings().text_encoder)).selected({kQwen35Prefix});
         bundle.vae = ModelSource(moss_path(moss_settings().vae));
         // A file with its distillation baked in (tools/moss_bake_lora.py) runs
-        // as it was distilled: its own steps, CFG 1, Euler on the release
-        // schedule. Up to twice its steps is run at its own (owner,
-        // 2026-11-23); more, a source image or a hires pass is refused here,
-        // before any work.
+        // as it was distilled, whatever the request asked (owner, 2026-11-24:
+        // enforced, never refused): its own steps for the base and any hires
+        // or enhance pass, CFG 1, Euler on the release schedule.
         if (const int fixed = moss_baked_steps(bundle.primary); fixed > 0) {
-            const std::string what = "invalid request: the " + std::to_string(fixed) + "-step MOSS model ";
-            if (!req.init_image.empty())
-                throw std::invalid_argument(what + "does not support img2img, enhance or inpaint");
-            if (req.hires_upscale > 1.001f) throw std::invalid_argument(what + "has no hires pass");
-            if (req.steps > 2 * fixed)
-                throw std::invalid_argument(what + "runs " + std::to_string(fixed) + " steps; set /steps to " +
-                                            std::to_string(fixed));
             // (This copy feeds preparation only; every stage reads the step
             // count from the prepared text: PreparedMossText::fixed_steps.)
             req.steps = fixed;
+            if (req.hires_steps > 0) req.hires_steps = fixed;
             req.cfg_scale = 1.0f;
             req.sampler = "euler";
         }

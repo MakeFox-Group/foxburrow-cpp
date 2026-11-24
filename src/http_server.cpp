@@ -1706,6 +1706,9 @@ private:
                 // "<stem>8step" beside its plain "<stem>", or a LoRA, whose file
                 // map takes removals too), and only where a variant could be
                 // offered at all. A name no client knows is ignored on removal.
+                // (Removal is untyped on the wire: where a LoRA has the variant's
+                // name, the gone variant stays listed until the next full
+                // inventory rather than the live LoRA being dropped.)
                 else if ((owners.checkpoint ? owners.checkpoint->kind == ModelKind::MossDiT : !owners.lora)
                          && foxburrow::moss_distill_available()) {
                     const auto variant_name = name + foxburrow::moss_settings().distill_suffix;

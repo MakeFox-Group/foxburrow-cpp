@@ -1216,6 +1216,7 @@ int main(int argc, char** argv) {
             moss.uncond_skip_layers = ini.moss.uncond_skip_layers;
             moss.cfg_interval_low = ini.moss.cfg_interval_low;
             moss.cfg_interval_high = ini.moss.cfg_interval_high;
+            moss.sage = ini.moss.sage;
             foxburrow::set_moss_settings(std::move(moss));
         }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());

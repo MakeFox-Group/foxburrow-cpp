@@ -67,6 +67,8 @@ struct MossSettings {
     // the steps; [0, 1] = every step (the release). Off by default: MOSS was
     // released with CFG on every step and no measured interval.
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
+    // Quantized joint attention in the DiT (see MossDiTImpl::sage).
+    bool sage = true;
 };
 void set_moss_settings(MossSettings settings);
 const MossSettings& moss_settings();

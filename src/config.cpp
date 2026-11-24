@@ -1237,6 +1237,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                 c.moss.uncond_skip_layers.push_back(layer);
             }
         }
+        c.moss.sage              = get_or<bool>(*s, "sage", c.moss.sage);
         c.moss.cfg_interval_low  = get_or<double>(*s, "cfg_interval_low",  c.moss.cfg_interval_low);
         c.moss.cfg_interval_high = get_or<double>(*s, "cfg_interval_high", c.moss.cfg_interval_high);
         if (!(c.moss.cfg_interval_low >= 0.0 && c.moss.cfg_interval_low <= c.moss.cfg_interval_high &&

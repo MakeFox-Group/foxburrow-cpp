@@ -11,6 +11,7 @@
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/moss_kernels.hpp"
+#include "foxburrow/sage_attention.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/weights.hpp"
 
@@ -301,10 +302,17 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     auto time = run_linear(time_embedding->first, embedding.to(time_dtype));
     time = torch::silu(time);
     time = run_linear(time_embedding->second, time).to(torch::kFloat32);
-    const auto modulation = run_linear(shared_block_modulation,
-        time.to(shared_block_modulation->weight.scalar_type())).to(torch::kFloat32).view({6, dim});
-    const auto head = run_linear(video_head_modulation,
-        time.to(video_head_modulation->weight.scalar_type())).to(torch::kFloat32).view({2, dim});
+    // The release runs these in the weight's dtype. The distilled variant's
+    // biases are fp32 replacements ("keep these modules in fp32"): then the
+    // whole projection runs in fp32.
+    const auto project = [&](nn::Linear& linear) {
+        const auto weight_dtype = linear->weight.scalar_type();
+        if (linear->bias.defined() && linear->bias.scalar_type() != weight_dtype)
+            return at::linear(time, linear->weight.to(torch::kFloat32), linear->bias.to(torch::kFloat32));
+        return run_linear(linear, time.to(weight_dtype)).to(torch::kFloat32);
+    };
+    const auto modulation = project(shared_block_modulation).view({6, dim});
+    const auto head = project(video_head_modulation).view({2, dim});
 
     // [image | text] in fp32: the reference's fp32 gates carry the residual in fp32.
     auto video = x.flatten(2).transpose(1, 2).squeeze(0).to(dtype).contiguous();
@@ -329,7 +337,14 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         y = torch::Tensor{};
         auto q = moss::qk_norm_rope(qkv, 0, heads, block->q_norm->weight, cosine, sine, kNormEps);
         auto k = moss::qk_norm_rope(qkv, dim, heads, block->k_norm->weight, cosine, sine, kNormEps);
-        auto attended = managed_attention(q, k, value_heads(qkv, dim, heads), mask);
+        torch::Tensor attended;
+        if (sage && !mask && sage_fp8_supported(device)) {
+            auto v = value_heads(qkv, dim, heads).contiguous();
+            qkv = torch::Tensor{};
+            attended = sage_attn_fp8_owned(q, k, v);
+        } else {
+            attended = managed_attention(q, k, value_heads(qkv, dim, heads), mask);
+        }
         q = k = qkv = torch::Tensor{};
         residual.addcmul_(run_linear(proj->o, merge_heads(attended)), modulation[2]);
         attended = torch::Tensor{};

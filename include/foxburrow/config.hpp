@@ -1016,6 +1016,7 @@ struct MossConfig {
     std::string distill_suffix = "8step";
     std::vector<int> uncond_skip_layers{22};
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
+    bool sage = true;
 };
 
 struct LtxConfig {

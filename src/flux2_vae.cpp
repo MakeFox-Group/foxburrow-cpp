@@ -149,13 +149,23 @@ struct ConvWrapImpl : torch::nn::Cloneable<ConvWrapImpl> {
         : in_ch_(in_ch), out_ch_(out_ch), stride_(stride)
     { ConvWrapImpl::reset(); }
     void reset() override {
+        // The encoder's stride-2 downsample is diffusers' Downsample2D with
+        // padding 0: the input is zero-padded on the right and bottom only, then
+        // convolved unpadded. Symmetric padding 1 samples a grid one pixel off
+        // and corrupts the latent's borders (seen as a frame on every MOSS
+        // hires/img2img pass, the first users of this encoder).
         conv = register_module("conv",
             foxburrow::nn::Conv2d(in_ch_, out_ch_,
                                   /*kernel_size=*/3,
                                   /*stride=*/stride_,
-                                  /*padding=*/1));
+                                  /*padding=*/stride_ == 2 ? 0 : 1));
     }
-    torch::Tensor forward(const torch::Tensor& x) { return conv->forward(x); }
+    torch::Tensor forward(const torch::Tensor& x) {
+        if (stride_ == 2)
+            return conv->forward(torch::nn::functional::pad(x,
+                torch::nn::functional::PadFuncOptions({0, 1, 0, 1}).mode(torch::kConstant).value(0)));
+        return conv->forward(x);
+    }
     foxburrow::nn::Conv2d conv{nullptr};
     int in_ch_, out_ch_, stride_;
 };

@@ -151,6 +151,10 @@ struct MossDiTImpl : torch::nn::Module {
     nn::Linear video_head_modulation{nullptr};
 
     std::uint64_t metadata_forward_count = 0;
+    // Quantized joint attention (SageAttention2++: INT8 QK, FP8 PV) where the
+    // card supports it and no logit bias applies. The checkpoint itself names
+    // INT8 attention for every block (comfy_attention.config).
+    bool sage = false;
 
 private:
     std::shared_ptr<const Weights> stream_host_;

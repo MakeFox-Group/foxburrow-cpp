@@ -338,6 +338,7 @@ MossDiT shape_dit(const MossDitConfig& config) {
     ShapeModuleConstructionScope shape;
     MossDiT model(config);
     model->prepare_int8_shell();
+    model->sage = moss_settings().sage;
     return model;
 }
 

@@ -958,6 +958,8 @@ private:
     // due: THE TAGGER COMES FIRST, so the card starts no other stage until
     // the seat's reservation is held.
     [[nodiscard]] bool tagger_seat_due_locked_() const;
+    // occupied_lane_count with stage_claim_mu_ already held.
+    [[nodiscard]] std::size_t occupied_lanes_locked_() const;
     std::unordered_map<std::string, StageClaim> tag_claims_;
     std::atomic<int> tagger_running_{0};
     struct JobReservation {

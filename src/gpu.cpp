@@ -1239,6 +1239,22 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "configured parallelism limit";
         return false;
     }
+    // ONE JOB PER LANE, whatever its family (owner, 2026-11-24: two jobs never
+    // run in parallel except where a card's parallel_stages and max_parallel
+    // say so). A job's reservation holds its lane through every gap in its DAG,
+    // so a job new to this card starts only on a lane no other job holds. The
+    // bot's openings already said so (Dispatcher: lanes_free); this is where it
+    // is enforced. The 5080 (one lane) admitted a second SDXL, upscale or MOSS
+    // job in the first job's gaps over 5,500 times before this.
+    if (!all_reserved) {
+        std::size_t incoming = 0;
+        for (const auto& key : reservation_keys)
+            if (!job_reservations_.count(key)) ++incoming;
+        if (occupied_lanes_locked_() + incoming > lane_indices_.size()) {
+            reason = "every lane of this card is held by another job";
+            return false;
+        }
+    }
     std::vector<std::string> inserted_reservations;
     for (const auto& member : claim_members) {
         const auto key = member.job + "@" + std::to_string(member.attempt);
@@ -1607,6 +1623,9 @@ std::size_t Gpu::job_reservation_count() const {
 }
 std::size_t Gpu::occupied_lane_count() const {
     std::lock_guard lk(stage_claim_mu_);
+    return occupied_lanes_locked_();
+}
+std::size_t Gpu::occupied_lanes_locked_() const {
     std::size_t occupied = job_reservations_.size();
     std::unordered_map<std::string, std::size_t> claims_by_attempt;
     for (const auto& [id, claim] : stage_claims_)
@@ -2218,6 +2237,10 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     if (video_demanded() && !family_is_video(family)
         && !(embed_exclusive() && !not_embed)
         && (own.empty() || !job_reservations_.count(own))) return false;
+    // One job per lane (see try_claim_stage): a job new to this card needs a
+    // lane no other job holds.
+    if ((own.empty() || !job_reservations_.count(own))
+        && occupied_lanes_locked_() >= lane_indices_.size()) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));
     // Draining stops new jobs. Existing image owners must finish their DAGs

@@ -311,17 +311,14 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
     };
     if (detect_regional_keywords(req.positive_prompt))
         throw std::invalid_argument("invalid prompt: regional prompting (ADDCOL/ADDROW) is not supported by MOSS-Image");
-    // The distilled sampler starts from pure noise (its data-space walk has no
-    // partial schedule) and has no hires pass: refuse before any GPU work.
+    // The run-time distilled variant (distill_dir; off by default, superseded by
+    // baked files) samples from pure noise: its data-space walk has no partial
+    // schedule and no hires pass, so it cannot run those at all. Its step count
+    // is enforced below, never refused (owner, 2026-11-24).
     if (distilled && !req.init_image.empty())
-        throw std::invalid_argument("invalid request: the 8-step MOSS model does not support img2img, enhance or inpaint");
+        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not support img2img, enhance or inpaint");
     if (distilled && req.hires_upscale > 1.001f)
-        throw std::invalid_argument("invalid request: the 8-step MOSS model has no hires pass");
-    // Owner, 2026-11-23: up to twice its steps runs at its own 8; more is refused.
-    if (distilled && req.steps > 2 * kMossDistillSteps)
-        throw std::invalid_argument("invalid request: the 8-step MOSS model runs " +
-                                    std::to_string(kMossDistillSteps) + " steps; set /steps to " +
-                                    std::to_string(kMossDistillSteps));
+        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant has no hires pass");
     result->positive = add(req.positive_prompt);
     result->negative = add(req.negative_prompt);
     const auto schedule = [&](int steps, PreparedMossSchedule& target) {
@@ -333,8 +330,11 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
             for (const auto& entry : negative) target.negative.emplace_back(entry.end_at_step, add(entry.text));
         }
     };
-    const int base_steps = fixed_steps > 0 ? fixed_steps
-        : distilled ? std::max(1, std::min<int>(req.steps > 0 ? req.steps : kMossDistillSteps, kMossDistillSteps))
+    // A baked file's request arrives with steps already set to its fixed count
+    // (Dispatcher), so the schedule here is that count, shortened for img2img
+    // exactly as the sampler walks it.
+    const int base_steps = distilled && fixed_steps <= 0
+        ? kMossDistillSteps
         : std::max(1, static_cast<int>(moss_schedule(req, false).size()) - 1);
     schedule(base_steps, result->base);
     if (req.hires_upscale > 1.001f)
@@ -903,7 +903,7 @@ MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GeneratePar
     auto noise = build_init_noise_for(generator, req.subseed, req.subseed_strength, {1, 128, h, w}, impl_->device);
     if (req.init_image.empty()) return {noise, {}};
     if (distilled_request(req))
-        throw std::invalid_argument("invalid request: the 8-step MOSS model does not take a source image");
+        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not take a source image");
     InpaintConditioning inpaint;
     if (!req.init_mask.empty()) inpaint = stage_inpaint_encode(req, w * kLatentStride, h * kLatentStride);
     const auto& pixels = image_inputs(req, w * kLatentStride, h * kLatentStride);
@@ -1004,7 +1004,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
 
     // ---- the distilled 8-step data-space sampler ----
     if (distilled_request(req)) {
-        if (hires) throw std::invalid_argument("invalid request: the 8-step MOSS model has no hires pass");
+        if (hires) throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant has no hires pass");
         const auto& space = moss_distill_space();
         const int steps = std::min<int>(schedule.steps, static_cast<int>(space.step_codes.size()));
         // The distillation's fp32 time MLP and modulation biases, for this stage.

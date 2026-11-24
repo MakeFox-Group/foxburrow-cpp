@@ -16,7 +16,7 @@ OUT_INT8    the baked file in the published ConvRot layout ([N, K] int8); run to
 Each block linear is merged in fp32 (W + strength * alpha/rank * up @ down, q/k/v into their rows of the
 fused qkv) and quantized once from that; nothing passes through int8 twice. With --steps the file's
 __metadata__ carries foxburrow_moss_steps: the engine then runs it as a distilled model (that many
-steps, CFG 1, no img2img/hires). --compare quantizes BASE_BF16 *without* the LoRA first and checks it
+steps, CFG 1 and Euler in every pass, img2img/hires/enhance included). --compare quantizes BASE_BF16 *without* the LoRA first and checks it
 against a published int8 file, which proves the pipeline reproduces the published quantization.
 """
 from __future__ import annotations
@@ -123,6 +123,8 @@ def compare(out, reference):
             if ref.dtype == torch.int8:
                 same += (ref == out[key]).sum().item()
                 total += ref.numel()
+    if not total:
+        raise SystemExit(f"{reference} has no int8 tensors to compare against")
     print(f"unmerged base vs {reference}: int8 values equal {100 * same / total:.4f}%", flush=True)
     return same / total
 
@@ -137,6 +139,10 @@ def main():
     parser.add_argument("--steps", type=int, default=0)
     parser.add_argument("--compare")
     args = parser.parse_args()
+    # The engine reads 1..64 (moss_baked_steps); anything else would only fail
+    # once jobs ran on the file.
+    if args.steps and not 1 <= args.steps <= 64:
+        parser.error("--steps must be 1..64")
     torch.set_grad_enabled(False)
     quantizer = load_quantizer(args.quantizer)
     started = time.time()

@@ -118,14 +118,21 @@ namespace {
 std::vector<ModelEntry> moss_offered_checkpoints(const ModelRegistry& reg) {
     std::vector<ModelEntry> out;
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::MossDiT)) {
-        out.push_back(e);
-        // A baked distilled file says its own step count in its header.
+        // A baked distilled file says its own step count in its header. A file
+        // whose header cannot be read is not offered: every job on it would fail
+        // at preparation, and offering it without its step count would tell the
+        // bot it is a plain model.
+        int baked_steps = 0;
         try {
-            out.back().moss_steps = foxburrow::moss_baked_steps(ModelSource(e.path));
-        } catch (const std::exception&) {
-            out.back().moss_steps = 0;   // unreadable header: offered plain, refused at preparation
+            baked_steps = foxburrow::moss_baked_steps(ModelSource(e.path));
+        } catch (const std::exception& error) {
+            spdlog::warn("moss: {} is not offered: {}", e.name, error.what());
+            continue;
         }
-        if (foxburrow::moss_distill_available()) {
+        out.push_back(e);
+        out.back().moss_steps = baked_steps;
+        // A baked file is already distilled: no run-time variant of it.
+        if (baked_steps == 0 && foxburrow::moss_distill_available()) {
             ModelEntry variant = e;
             variant.name += foxburrow::moss_settings().distill_suffix;
             variant.moss_steps = foxburrow::kMossDistillSteps;
@@ -4099,8 +4106,8 @@ void entry_fill_identity(nlohmann::json& j, const E& e) {
     }
     if (e.kind == ModelKind::LoRA && !e.lora_arch.empty()) j["arch"] = e.lora_arch;
     // A distilled MOSS DiT (a baked file, or the virtual variant) runs its own
-    // step count: the bot refuses a request far above it with a message the
-    // user can act on.
+    // step count, CFG 1 and Euler whatever is asked: the bot records those on
+    // the queue row.
     if constexpr (requires { e.moss_steps; })
         if (e.kind == ModelKind::MossDiT && e.moss_steps > 0) j["steps"] = e.moss_steps;
 }

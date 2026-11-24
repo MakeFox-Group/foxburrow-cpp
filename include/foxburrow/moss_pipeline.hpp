@@ -73,15 +73,15 @@ struct MossSettings {
 void set_moss_settings(MossSettings settings);
 MossSettings moss_settings();
 std::filesystem::path moss_path(const std::string& relative);
-// The distilled variant's base DiT stem, or empty when `name` is no distilled name.
 // The distilled variant's own step count (its data space has one code per step).
 inline constexpr int kMossDistillSteps = 8;
+// The distilled variant's base DiT stem, or empty when `name` is no distilled name.
 std::string moss_distilled_base(const std::string& name);
 bool moss_distill_available();
 // A DiT file with a distillation baked in (tools/moss_bake_lora.py) names its
 // step count in its __metadata__ (foxburrow_moss_steps); 0 for any other file.
-// It then runs as distilled: that many steps, CFG 1, Euler, no source image
-// and no hires pass. Reads the header only.
+// It then runs that many steps at CFG 1 with Euler in every pass (base,
+// img2img, hires, enhance), whatever the request asks. Reads the header only.
 int moss_baked_steps(const ModelSource& dit);
 std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer();
 

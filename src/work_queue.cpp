@@ -958,6 +958,7 @@ double rtt_budget_ms(const Job& j) {
             case ModelFamily::LTX:
             case ModelFamily::MinimaxH3: return 30000.0;   // typically 10-25s
             case ModelFamily::Anima:     return 0.0;       // wildcard by nature
+            case ModelFamily::Moss:      return 0.0;       // 50 guided steps of a 5B DiT: no single budget
             default:                     return 4000.0;    // SDXL and friends
         }
     }

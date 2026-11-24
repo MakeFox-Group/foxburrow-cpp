@@ -155,7 +155,7 @@ struct ModelType {
         static constexpr ModelFamily kFamilies[] = {
             ModelFamily::SDXL,  ModelFamily::SD15,  ModelFamily::ZImage,
             ModelFamily::Flux2, ModelFamily::Anima,
-            ModelFamily::LTX,   ModelFamily::MinimaxH3,
+            ModelFamily::LTX,   ModelFamily::MinimaxH3, ModelFamily::Moss,
         };
         static constexpr ModelRole kRoles[] = {
             ModelRole::Checkpoint, ModelRole::Lora, ModelRole::Bake, ModelRole::Vae,

@@ -252,6 +252,17 @@ torch::Tensor tiled_vae_decode(QwenImageVAE& vae, const torch::Tensor& z,
         dev, tile_batch, dt);
 }
 
+torch::Tensor tiled_vae_decode(Flux2VAE& vae, const torch::Tensor& z32,
+                               int tile_size, int overlap, int tile_batch) {
+    auto params = vae->parameters();   // keep the vector alive
+    auto dev = params.front().device();
+    auto dt  = params.front().scalar_type();
+    return tiled_vae_decode_impl(
+        z32, tile_size, overlap,
+        [&](const torch::Tensor& t) { return vae->decoder->forward(vae->post_quant_conv->forward(t)); },
+        dev, tile_batch, dt);
+}
+
 // ── generic tiled encode-mean core (shared by AutoencoderKL 4-ch + Wan/Qwen 16-ch) ──
 namespace {
 int latent_extent_to_pixels(int extent) {
@@ -414,6 +425,20 @@ torch::Tensor tiled_vae_encode_mean(QwenImageVAE& vae, const torch::Tensor& img,
         img, tile_size, overlap,
         [&](const torch::Tensor& t) { return vae->encode(t); },
         dev, dt, tile_batch, /*latent_channels=*/16);
+}
+
+torch::Tensor tiled_vae_encode_mean(Flux2VAE& vae, const torch::Tensor& img,
+                                    int tile_size, int overlap, int tile_batch)
+{
+    auto params = vae->parameters();   // keep alive
+    auto dev = params.front().device();
+    auto dt  = params.front().scalar_type();
+    return tiled_vae_encode_mean_impl(
+        img, tile_size, overlap,
+        [&](const torch::Tensor& t) {
+            return vae->quant_conv->forward(vae->encoder->forward(t)).chunk(2, /*dim=*/1)[0];
+        },
+        dev, dt, tile_batch, /*latent_channels=*/32);
 }
 
 }  // namespace foxburrow

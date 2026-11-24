@@ -24,6 +24,7 @@
 #include "foxburrow/broker.hpp"   // spec perf subsystems: feasibility/AOC/value/keeper/heat/speculation
 #include "foxburrow/pcie_topology.hpp"   // §7.6.1 switch_of() for the bandwidth ledger key
 #include "foxburrow/model_registry.hpp"
+#include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
@@ -110,6 +111,23 @@ namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 
 namespace {
+
+// MOSS-Image checkpoints as offered: each DiT, and its 8-step distilled
+// variant (the same file under "<stem><distill_suffix>") when the
+// distillation files are present.
+std::vector<ModelEntry> moss_offered_checkpoints(const ModelRegistry& reg) {
+    std::vector<ModelEntry> out;
+    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::MossDiT)) {
+        out.push_back(e);
+        if (foxburrow::moss_distill_available()) {
+            ModelEntry variant = e;
+            variant.name += foxburrow::moss_settings().distill_suffix;
+            out.push_back(std::move(variant));
+        }
+    }
+    return out;
+}
+
 
 bool terminal_job_state(JobState state) noexcept {
     return state == JobState::Done || state == JobState::Failed
@@ -1844,6 +1862,9 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         ckpts.push_back(entry_to_slim_json(e));
     }
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
+        ckpts.push_back(entry_to_slim_json(e));
+    }
+    for (const auto& e : moss_offered_checkpoints(reg)) {
         ckpts.push_back(entry_to_slim_json(e));
     }
     // LTX-2.3. Omitting this was once why /video silently ran the other engine:
@@ -4046,6 +4067,7 @@ const char* model_kind_wire(ModelKind k) {
         case ModelKind::AnimaDiT:       return "anima";
         case ModelKind::LtxDiT:         return "ltx";
         case ModelKind::H3DiT:          return "h3";
+        case ModelKind::MossDiT:        return "moss";
         case ModelKind::LoRA:           return "lora";
         default:                        return "unknown";
     }
@@ -6336,6 +6358,8 @@ void handle_one_request(
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
+                    for (auto& e : moss_offered_checkpoints(dispatcher.registry()))
+                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     body["loras"] = loras_json("");
                     if (!write_json(body)) break;
                     if (!req.keep_alive()) break;
@@ -6366,6 +6390,11 @@ void handle_one_request(
                     if (!req.keep_alive()) break;
                     continue;
                 }
+                if (path_only == "/models/moss") {
+                    if (!write_json(ser(moss_offered_checkpoints(dispatcher.registry())))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
                 if (path_only == "/models/anima") {
                     if (!write_json(ser(ckpts_of(ModelKind::AnimaDiT)))) break;
                     if (!req.keep_alive()) break;
@@ -6389,6 +6418,7 @@ void handle_one_request(
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::LtxDiT))         all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::H3DiT))          all.push_back(e);
+                    for (auto& e : moss_offered_checkpoints(dispatcher.registry())) all.push_back(e);
                     if (!write_json(ser(all))) break;
                     if (!req.keep_alive()) break;
                     continue;

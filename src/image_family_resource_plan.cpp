@@ -3,6 +3,7 @@
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/anima_text.hpp"
 #include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -236,7 +237,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (!prepared) throw std::logic_error("image resource planning preceded host metadata preparation");
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("image resource planning has no dispatcher");
-    const auto dtype = prepared->family == ModelFamily::Anima ? c10::kBFloat16 : dispatcher->config().inference_dtype;
+    const auto dtype = prepared->family == ModelFamily::Anima || prepared->family == ModelFamily::Moss
+        ? c10::kBFloat16 : dispatcher->config().inference_dtype;
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
     std::ostringstream key;
@@ -255,6 +257,25 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     for (const auto& tensor : inputs) {
         key << ':' << static_cast<int>(tensor.scalar_type());
         for (const auto extent : tensor.sizes()) key << ',' << extent;
+    }
+    if (prepared->family == ModelFamily::Moss) {
+        // The prepared masters and factors identify the representation; the
+        // geometry, prompt layout and inputs are in the key above.
+        const auto factors_moss = prepared->dit_lora_factors ? prepared->dit_lora_factors->snapshot() : nullptr;
+        if (factors_moss) key << ":moss-lora:" << factors_moss->key().hash.digest.hex();
+        if (prepared->moss_text) key << ":moss-text:" << prepared->moss_text->tokens << ':'
+                                     << prepared->moss_text->prompts.size();
+        key << ":moss-stream=" << runtime_tuning().stream_always("moss_dit");
+        return stage.cached_resource_plans(key.str(), [&] {
+            const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
+            if (!owner) throw std::logic_error("MOSS resource planning lost its owning job");
+            auto request = owner->params();
+            request.prepared_host = prepared;
+            request.resolved_loras = prepared->loras;
+            if (const auto storage = stage.retain_host_preparation())
+                request.prepared_anima_image = storage->anima_image;
+            return MossPipeline::resource_plans(stage, card, inputs, request, width, height);
+        });
     }
     auto plans = stage.cached_resource_plans(key.str(), [&] {
         if (stage.op_tag().find("text_encode") != std::string::npos)

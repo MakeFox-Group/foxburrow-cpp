@@ -136,6 +136,12 @@ inline constexpr double kFlux2DitGateBpp      = 1100.0;
 // measured peak (fragmentation + margin); still only ~2.1 GiB reserved at 2048².
 inline constexpr double kAnimaDitGateBpp      = 512.0;
 inline constexpr double kEsrganGateBpp        = 4500.0;
+// MOSS-Image DiT working set / output px for the STATIC advertisement only (admission
+// uses the exact Meta replay). One token is 16x16 px; a token's peak live state is the
+// fp32-free residual (6 KiB), the fused [hidden|gate] FFN projection (32 KiB) and its
+// int8 quantisation (8 KiB): ~46 KiB/256 px = ~184 B/px, x2 for CFG's second branch
+// and fragmentation margin. MEASURED value replaces this after the first real run.
+inline constexpr double kMossDitGateBpp       = 400.0;
 // The Wan constants are REMOVED with the family (plan section 0.7). One idea in
 // them outlived it and is now LTX's and H3's too: a video DiT's working set is
 // NOT a function of image area. It attends over T_latent × (H/32) × (W/32)

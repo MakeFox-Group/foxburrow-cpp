@@ -3,6 +3,7 @@
 #include "foxburrow/vae.hpp"
 #include "foxburrow/flux_vae.hpp"
 #include "foxburrow/qwenimage_vae.hpp"   // Anima (Wan/Qwen 16-ch VAE) tiled decode+encode
+#include "foxburrow/flux2_vae.hpp"       // MOSS-Image (FLUX.2 VAE) tiled decode+encode
 
 #include <torch/torch.h>
 
@@ -39,6 +40,16 @@ torch::Tensor tiled_vae_decode(
     int overlap   = 8,
     int tile_batch = 1);
 
+// The FLUX.2 VAE (MOSS-Image) on its 32-channel /8 latent: the caller undoes
+// the batch norm and the 2x2 patch first (Flux2VAE::decode's first half), so the
+// tiles are the decoder's own input. Tile/overlap in /8 latent units.
+torch::Tensor tiled_vae_decode(
+    Flux2VAE& vae,
+    const torch::Tensor& z32,
+    int tile_size = 64,
+    int overlap   = 8,
+    int tile_batch = 1);
+
 // Encode an image with optional tiling. tile_size is in IMAGE pixels (image
 // shape [B, 3, H, W]; output latent [B, 4, H/8, W/8]). Overlap is in image
 // pixels as well; the latent-space overlap is overlap/8 (rounded). Returns
@@ -56,6 +67,15 @@ torch::Tensor tiled_vae_encode_mean(
 // units, same contract as the AutoencoderKL overload.
 torch::Tensor tiled_vae_encode_mean(
     QwenImageVAE& vae,
+    const torch::Tensor& img,
+    int tile_size = 64,
+    int overlap   = 8,
+    int tile_batch = 1);
+
+// The FLUX.2 VAE's encoder mean on the 32-channel /8 latent (before its 2x2
+// patch and batch norm, which the caller applies to the whole latent).
+torch::Tensor tiled_vae_encode_mean(
+    Flux2VAE& vae,
     const torch::Tensor& img,
     int tile_size = 64,
     int overlap   = 8,

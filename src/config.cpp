@@ -1,3 +1,4 @@
+#include <sstream>
 #include <cstring>
 #include "foxburrow/config.hpp"
 
@@ -302,6 +303,9 @@ void compute_derived_caps(GpuConfig& g) {
         // default; deny per-GPU with deny_capabilities = anima.
         g.capabilities_derived.insert("anima");
         g.capabilities_derived.insert("anima_hires");
+        // MOSS-Image: the same op-set (text_encode, dit_sample, vae_decode).
+        g.capabilities_derived.insert("moss");
+        g.capabilities_derived.insert("moss_hires");
         if (allows({"vae_encode", "esrgan", "bicubic"})) {
             g.capabilities_derived.insert("sdxl_hires");
             g.capabilities_derived.insert("flux2_hires");
@@ -364,7 +368,7 @@ void compute_derived_caps(GpuConfig& g) {
     // drop the hires variant too. Without this, deny_capabilities=zimage left
     // zimage_hires advertised (zimage:0 / zimage_hires:N), and the same latent
     // inconsistency existed for sdxl/flux2.
-    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2", "anima"}) {
+    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2", "anima", "moss"}) {
         if (!g.capabilities_derived.count(fam))
             g.capabilities_derived.erase(std::string(fam) + "_hires");
     }
@@ -385,6 +389,7 @@ const std::set<std::string>& known_capabilities() {
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "anima", "anima_hires",
+        "moss", "moss_hires",
         "ltx", "h3",
         "upscale", "tag", "tags", "bgremove", "embed",
         "sdxl_train", "anima_train",
@@ -428,6 +433,7 @@ const std::set<std::string>& slot_capabilities() {
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "anima", "anima_hires",
+        "moss", "moss_hires",
         "ltx", "h3",
         "upscale", "bgremove", "embed",
     };
@@ -437,7 +443,7 @@ const std::set<std::string>& slot_capabilities() {
 const std::set<std::string>& main_lane_generate_families() {
     // Keep in sync with the hires-cleanup family list in finalize_gpu_capabilities.
     static const std::set<std::string> fams = {
-        "sdxl", "sd15", "zimage", "flux2", "anima", "ltx", "h3",
+        "sdxl", "sd15", "zimage", "flux2", "anima", "moss", "ltx", "h3",
     };
     return fams;
 }
@@ -819,6 +825,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->values.find("anima");       it != s->values.end()) c.dirs.anima       = it->second;
         if (auto it = s->values.find("ltx");         it != s->values.end()) c.dirs.ltx         = it->second;
         if (auto it = s->values.find("h3");          it != s->values.end()) c.dirs.h3          = it->second;
+        if (auto it = s->values.find("moss");        it != s->values.end()) c.dirs.moss        = it->second;
         if (auto it = s->values.find("upscalers");   it != s->values.end()) c.dirs.upscalers   = it->second;
         if (auto it = s->values.find("taggers");     it != s->values.end()) c.dirs.taggers     = it->second;
         if (auto it = s->values.find("bgremovers");  it != s->values.end()) c.dirs.bgremovers  = it->second;
@@ -1209,6 +1216,32 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // (a relative table path is the INI's neighbour, not the daemon's working directory's)
         if (!c.kernel_tuning.table.empty() && c.kernel_tuning.table.is_relative())
             c.kernel_tuning.table = path.parent_path() / c.kernel_tuning.table;
+    }
+
+    // [moss] — MOSS-Image files (inside [dirs] moss) and sampling.
+    if (auto* s = find_section(ini, "moss")) {
+        c.moss.text_encoder   = get_or<std::string>(*s, "text_encoder",   c.moss.text_encoder);
+        c.moss.vae            = get_or<std::string>(*s, "vae",            c.moss.vae);
+        c.moss.tokenizer      = get_or<std::string>(*s, "tokenizer",      c.moss.tokenizer);
+        c.moss.distill_dir    = get_or<std::string>(*s, "distill_dir",    c.moss.distill_dir);
+        c.moss.distill_suffix = get_or<std::string>(*s, "distill_suffix", c.moss.distill_suffix);
+        if (auto it = s->values.find("uncond_skip_layers"); it != s->values.end()) {
+            c.moss.uncond_skip_layers.clear();
+            std::stringstream list(it->second);
+            for (std::string item; std::getline(list, item, ',');) {
+                item.erase(0, item.find_first_not_of(" \t"));
+                item.erase(item.find_last_not_of(" \t") + 1);
+                if (item.empty()) continue;
+                const int layer = std::stoi(item);
+                if (layer < 0) throw std::runtime_error("config: [moss] uncond_skip_layers must be block indices >= 0");
+                c.moss.uncond_skip_layers.push_back(layer);
+            }
+        }
+        c.moss.cfg_interval_low  = get_or<double>(*s, "cfg_interval_low",  c.moss.cfg_interval_low);
+        c.moss.cfg_interval_high = get_or<double>(*s, "cfg_interval_high", c.moss.cfg_interval_high);
+        if (!(c.moss.cfg_interval_low >= 0.0 && c.moss.cfg_interval_low <= c.moss.cfg_interval_high &&
+              c.moss.cfg_interval_high <= 1.0))
+            throw std::runtime_error("config: [moss] cfg_interval_low/high must satisfy 0 <= low <= high <= 1");
     }
 
     // [anima] — Cosmos DiT family tunables (all formerly env vars).

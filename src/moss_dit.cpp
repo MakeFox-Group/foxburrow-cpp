@@ -1,0 +1,442 @@
+// MOSS-Image DiT (moss_dit.hpp). The arithmetic is the official
+// pipeline_moss_image.py; the operator chains are fused where ComfyUI's
+// comfy_kitchen fuses them (adaLN norm, q/k norm + RoPE, SITU), and the text
+// embedder runs once per prompt rather than once per forward.
+
+#include "foxburrow/moss_dit.hpp"
+
+#include "foxburrow/attention_plan.hpp"
+#include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/fused_norm.hpp"
+#include "foxburrow/int8_convrot.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/moss_kernels.hpp"
+#include "foxburrow/shape_module_construction.hpp"
+#include "foxburrow/weights.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace foxburrow {
+
+namespace {
+constexpr double kNormEps = 1e-6;
+thread_local const MossAdapterScope::Records* g_adapters = nullptr;
+
+// Same at-output arithmetic as LinearImpl's own adapter path, applied from the
+// stage's scope instead of the module: out += scale * (x A^T) B^T (rows, when
+// sliced), or scale * x D^T, plus any bias delta.
+torch::Tensor run_linear(nn::Linear& linear, const torch::Tensor& input) {
+    auto out = linear->forward(input);
+    const auto* adapters = g_adapters;
+    if (!adapters) return out;
+    const auto found = adapters->find(linear.get());
+    if (found == adapters->end()) return out;
+    auto in2 = input.reshape({-1, input.size(-1)});
+    auto out2 = out.view({-1, out.size(-1)});
+    for (const auto& record : found->second) {
+        torch::Tensor delta;
+        if (record.A.defined() && record.B.defined()) {
+            const auto low = at::mm(in2.to(record.A.scalar_type()), record.A.transpose(0, 1));
+            delta = at::mm(low, record.B.transpose(0, 1));
+            if (input.is_meta())
+                if (auto* scope = MetaOperatorPlanningScope::current()) {
+                    scope->plan().compute_operations += 2.0 * static_cast<double>(in2.size(0)) *
+                        static_cast<double>(record.A.size(0)) *
+                        static_cast<double>(in2.size(1) + record.B.size(0));
+                    scope->plan().operator_invocations += 2;
+                }
+        } else if (record.D.defined()) {
+            delta = at::mm(in2.to(record.D.scalar_type()), record.D.transpose(0, 1));
+        }
+        if (delta.defined()) {
+            auto target = record.row_size > 0 ? out2.narrow(1, record.row_offset, record.row_size) : out2;
+            target.add_(delta.to(out2.scalar_type()), record.scale);
+        }
+        if (record.bias_delta.defined()) {
+            auto target = record.row_size > 0 ? out2.narrow(1, record.row_offset, record.row_size) : out2;
+            target.add_(record.bias_delta.to(out2.scalar_type()), record.scale);
+        }
+    }
+    return out;
+}
+
+// [1, H, N, D] attention output back to [N, H*D] rows.
+torch::Tensor merge_heads(const torch::Tensor& attended) {
+    const auto heads = attended.size(1), tokens = attended.size(2), width = attended.size(3);
+    return attended.squeeze(0).transpose(0, 1).reshape({tokens, heads * width});
+}
+
+// v of a fused qkv output, [N, 3*dim] -> [1, H, N, D] (a strided view).
+torch::Tensor value_heads(const torch::Tensor& qkv, int64_t dim, int64_t heads) {
+    const auto tokens = qkv.size(0);
+    return qkv.narrow(1, 2 * dim, dim).view({tokens, heads, dim / heads}).permute({1, 0, 2}).unsqueeze(0);
+}
+
+torch::Tensor situ_split(const torch::Tensor& hidden, const torch::Tensor& gate) {
+    const auto g = gate.to(torch::kFloat32);
+    const auto h = hidden.to(torch::kFloat32);
+    return ((4.0 * torch::tanh(g / 4.0) * torch::sigmoid(g)) * (25.0 * torch::tanh(h / 25.0)))
+        .to(hidden.scalar_type());
+}
+
+void shell_int8(nn::Linear& linear) {
+    torch::NoGradGuard no_grad;
+    const auto meta = torch::TensorOptions().device(torch::kMeta);
+    const auto n = linear->weight.size(0), k = linear->weight.size(1);
+    linear->use_int8_convrot(torch::empty({n, k}, meta.dtype(torch::kInt8)),
+                             torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+    bind_inference_tensor(linear->weight, torch::empty({0}, linear->weight.options()));
+}
+
+std::string underscored(std::string name) {
+    std::replace(name.begin(), name.end(), '.', '_');
+    return name;
+}
+
+std::vector<std::string> stems_of(const std::string& module) {
+    return {module, "diffusion_model." + module, "model.diffusion_model." + module, "transformer." + module,
+            "lora_unet_" + underscored(module), "lycoris_" + underscored(module)};
+}
+}  // namespace
+
+MossNormImpl::MossNormImpl(int64_t dim) {
+    weight = register_parameter("weight", nn::construction_empty({dim}), /*requires_grad=*/false);
+}
+
+MossDitConfig MossDitConfig::from_names(const std::vector<std::string>& names, const std::string& qkv_dtype) {
+    MossDitConfig config;
+    int64_t layers = 0;
+    for (const auto& name : names) {
+        if (!name.starts_with("layers.")) continue;
+        const auto dot = name.find('.', 7);
+        if (dot == std::string::npos) continue;
+        layers = std::max<int64_t>(layers, std::stoll(name.substr(7, dot - 7)) + 1);
+    }
+    if (layers == 0) throw std::runtime_error("MOSS DiT has no transformer layers");
+    config.layers = layers;
+    config.int8 = qkv_dtype == "I8";
+    if (!config.int8 && qkv_dtype != "BF16" && qkv_dtype != "F16" && qkv_dtype != "F32")
+        throw std::runtime_error("MOSS DiT projection representation is not supported: " + qkv_dtype);
+    return config;
+}
+
+MossTextBlockImpl::MossTextBlockImpl(const MossDitConfig& c) {
+    qkv = register_module("qkv", nn::Linear(c.dim, 3 * c.dim, true));
+    proj = register_module("proj", nn::Linear(c.dim, c.dim, true));
+    ffn_gate = register_module("ffn_gate", nn::Linear(c.dim, c.ffn, true));
+    ffn_up = register_module("ffn_up", nn::Linear(c.dim, c.ffn, true));
+    ffn_down = register_module("ffn_down", nn::Linear(c.ffn, c.dim, true));
+    norm1 = register_module("norm1", MossNorm(c.dim));
+    norm2 = register_module("norm2", MossNorm(c.dim));
+    q_norm = register_module("q_norm", MossNorm(c.head_width()));
+    k_norm = register_module("k_norm", MossNorm(c.head_width()));
+}
+
+MossTextEmbedderImpl::MossTextEmbedderImpl(const MossDitConfig& c) {
+    proj = register_module("proj", nn::Linear(c.text_dim, c.dim, true));
+    blocks = register_module("blocks", torch::nn::ModuleList());
+    for (int i = 0; i < 2; ++i) blocks->push_back(MossTextBlock(c));
+}
+
+MossProjImpl::MossProjImpl(const MossDitConfig& c) {
+    qkv = register_module("qkv", nn::Linear(c.dim, 3 * c.dim, false));
+    o = register_module("o", nn::Linear(c.dim, c.dim, false));
+    ffn_up_gate = register_module("ffn_up_gate", nn::Linear(c.dim, 2 * c.ffn, false));
+    ffn_down = register_module("ffn_down", nn::Linear(c.ffn, c.dim, false));
+}
+
+MossBlockImpl::MossBlockImpl(const MossDitConfig& c) {
+    proj = register_module("proj", MossProj(c));
+    norm1 = register_module("norm1", MossNorm(c.dim));
+    norm2 = register_module("norm2", MossNorm(c.dim));
+    q_norm = register_module("q_norm", MossNorm(c.head_width()));
+    k_norm = register_module("k_norm", MossNorm(c.head_width()));
+}
+
+MossTimeEmbeddingImpl::MossTimeEmbeddingImpl(const MossDitConfig& c) {
+    first = register_module("0", nn::Linear(c.freq_dim, c.dim, true));
+    second = register_module("2", nn::Linear(c.dim, c.dim, true));
+}
+
+MossAdapterScope::MossAdapterScope(const Records* records) : previous_(g_adapters) { g_adapters = records; }
+MossAdapterScope::~MossAdapterScope() { g_adapters = previous_; }
+const MossAdapterScope::Records* MossAdapterScope::current() { return g_adapters; }
+
+MossDiTImpl::MossDiTImpl(MossDitConfig c) : config(c) {
+    if (c.dim % c.heads || c.head_width() != 128)
+        throw std::invalid_argument("MOSS DiT requires 128-wide heads");
+    video_embedder = register_module("video_embedder", nn::Linear(c.latent, c.dim, true));
+    text_embedder = register_module("text_embedder", MossTextEmbedder(c));
+    time_embedding = register_module("time_embedding", MossTimeEmbedding(c));
+    shared_block_modulation = register_module("shared_block_modulation", nn::Linear(c.dim, 6 * c.dim, true));
+    layers = register_module("layers", torch::nn::ModuleList());
+    for (int64_t i = 0; i < c.layers; ++i) layers->push_back(MossBlock(c));
+    final_norm_video = register_module("final_norm_video", MossNorm(c.dim));
+    final_linear_video = register_module("final_linear_video", nn::Linear(c.dim, c.latent, false));
+    video_head_modulation = register_module("video_head_modulation", nn::Linear(c.dim, 2 * c.dim, true));
+}
+
+void MossDiTImpl::prepare_int8_shell() {
+    if (!config.int8) return;
+    for (std::size_t i = 0; i < layers->size(); ++i) {
+        auto& proj = layers->ptr<MossBlockImpl>(i)->proj;
+        for (auto* linear : {&proj->qkv, &proj->o, &proj->ffn_up_gate, &proj->ffn_down}) shell_int8(*linear);
+    }
+}
+
+void MossDiTImpl::hold_int8_transposed() {
+    if (!config.int8) return;
+    for (std::size_t i = 0; i < layers->size(); ++i) {
+        auto& proj = layers->ptr<MossBlockImpl>(i)->proj;
+        for (auto* linear : {&proj->qkv, &proj->o, &proj->ffn_up_gate, &proj->ffn_down})
+            (*linear)->hold_int8_transposed();
+    }
+}
+
+std::vector<std::pair<std::string, nn::LinearImpl*>> MossDiTImpl::named_linears() {
+    std::vector<std::pair<std::string, nn::LinearImpl*>> out;
+    for (const auto& item : named_modules("", /*include_self=*/false))
+        if (auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get())) out.emplace_back(item.key(), linear);
+    return out;
+}
+
+std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
+                                                         int64_t head_width, double base, torch::Device device) {
+    const int64_t bands = head_width / 8;           // per axis; four axes, sin and cos halves
+    const int64_t half = head_width / 2;
+    const int64_t tokens = height * width + text_length;
+    if (device.is_meta()) {
+        const auto options = torch::TensorOptions().device(device).dtype(torch::kFloat32);
+        return {torch::empty({tokens, half}, options), torch::empty({tokens, half}, options)};
+    }
+    // The reference builds the bands in fp32 on the CPU (1 / base**(i/n)) and
+    // the phases in fp32: same order of operations here.
+    std::vector<float> band(static_cast<std::size_t>(bands));
+    for (int64_t i = 0; i < bands; ++i)
+        band[static_cast<std::size_t>(i)] = 1.0f / std::pow(static_cast<float>(base),
+            static_cast<float>(i) / static_cast<float>(bands));
+    auto cosine = torch::empty({tokens, half}, torch::TensorOptions().dtype(torch::kFloat32));
+    auto sine = torch::empty({tokens, half}, torch::TensorOptions().dtype(torch::kFloat32));
+    float* c = cosine.data_ptr<float>();
+    float* s = sine.data_ptr<float>();
+    const auto fill = [&](int64_t token, const float coords[4]) {
+        for (int axis = 0; axis < 4; ++axis)
+            for (int64_t i = 0; i < bands; ++i) {
+                const float phase = coords[axis] * band[static_cast<std::size_t>(i)];
+                c[token * half + axis * bands + i] = std::cos(phase);
+                s[token * half + axis * bands + i] = std::sin(phase);
+            }
+    };
+    for (int64_t y = 0; y < height; ++y)
+        for (int64_t x = 0; x < width; ++x) {
+            const float coords[4] = {0.f, static_cast<float>(text_length),
+                                     static_cast<float>(y) - static_cast<float>(height - 1) / 2.f,
+                                     static_cast<float>(x) - static_cast<float>(width - 1) / 2.f};
+            fill(y * width + x, coords);
+        }
+    for (int64_t t = 0; t < text_length; ++t) {
+        const float coords[4] = {0.f, static_cast<float>(t), 0.f, 0.f};
+        fill(height * width + t, coords);
+    }
+    return {transfer_prepared_tensor(cosine, device), transfer_prepared_tensor(sine, device)};
+}
+
+MossTextTokens MossDiTImpl::embed_text(const torch::Tensor& context, const torch::Tensor& emphasis) {
+    torch::NoGradGuard no_grad;
+    const auto dtype = text_embedder->proj->weight.scalar_type();
+    auto states = context.dim() == 3 ? context.squeeze(0) : context;
+    const auto length = states.size(0);
+    if (length == 0) throw std::invalid_argument("MOSS text conditioning has no tokens");
+    auto [cosine, sine] = moss_rope_tables(0, 0, length, config.head_width(), config.rope_base, states.device());
+    std::optional<torch::Tensor> mask;
+    if (emphasis.defined()) mask = emphasis.to(states.device(), torch::kFloat32).reshape({1, 1, 1, length});
+    auto x = run_linear(text_embedder->proj, states.to(dtype));
+    for (std::size_t i = 0; i < text_embedder->blocks->size(); ++i) {
+        auto block = text_embedder->blocks->ptr<MossTextBlockImpl>(i);
+        auto y = fused::rms_norm_w_fused(x, block->norm1->weight, kNormEps);
+        auto qkv = run_linear(block->qkv, y);
+        auto q = moss::qk_norm_rope(qkv, 0, config.heads, block->q_norm->weight, cosine, sine, kNormEps);
+        auto k = moss::qk_norm_rope(qkv, config.dim, config.heads, block->k_norm->weight, cosine, sine, kNormEps);
+        auto attended = managed_attention(q, k, value_heads(qkv, config.dim, config.heads), mask);
+        x = x + run_linear(block->proj, merge_heads(attended));
+        y = fused::rms_norm_w_fused(x, block->norm2->weight, kNormEps);
+        x = x + run_linear(block->ffn_down, situ_split(run_linear(block->ffn_up, y), run_linear(block->ffn_gate, y)));
+    }
+    MossTextTokens out;
+    out.tokens = x.contiguous();
+    if (emphasis.defined()) out.bias = emphasis.to(states.device(), torch::kFloat32).contiguous();
+    return out;
+}
+
+torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, const MossTextTokens& text,
+                                   const std::vector<int>& skip) {
+    torch::NoGradGuard no_grad;
+    if (stream_host_ && !streamed_blocks_)
+        throw std::logic_error("streamed MOSS forward has no execution session");
+    const auto device = x.device();
+    if (device.is_meta()) ++metadata_forward_count;
+    const auto dtype = video_embedder->weight.scalar_type();
+    const int64_t height = x.size(2), width = x.size(3), grid = height * width;
+    const int64_t length = text.tokens.size(0), tokens = grid + length;
+    const int64_t dim = config.dim, heads = config.heads;
+
+    // Timestep: the sinusoid in float64, the MLP fed float32, as trained.
+    torch::Tensor embedding;
+    {
+        const int64_t half = config.freq_dim / 2;
+        auto host = torch::empty({1, config.freq_dim}, torch::TensorOptions().dtype(torch::kFloat32));
+        float* values = host.data_ptr<float>();
+        for (int64_t i = 0; i < half; ++i) {
+            const double frequency = std::pow(10000.0, -static_cast<double>(i) / static_cast<double>(half));
+            const double phase = timestep * frequency;
+            values[i] = static_cast<float>(std::cos(phase));
+            values[half + i] = static_cast<float>(std::sin(phase));
+        }
+        embedding = device.is_meta() ? host.to(device) : transfer_prepared_tensor(host, device);
+    }
+    const auto time_dtype = time_embedding->first->weight.scalar_type();
+    auto time = run_linear(time_embedding->first, embedding.to(time_dtype));
+    time = torch::silu(time);
+    time = run_linear(time_embedding->second, time).to(torch::kFloat32);
+    const auto modulation = run_linear(shared_block_modulation,
+        time.to(shared_block_modulation->weight.scalar_type())).to(torch::kFloat32).view({6, dim});
+    const auto head = run_linear(video_head_modulation,
+        time.to(video_head_modulation->weight.scalar_type())).to(torch::kFloat32).view({2, dim});
+
+    // [image | text] in fp32: the reference's fp32 gates carry the residual in fp32.
+    auto video = x.flatten(2).transpose(1, 2).squeeze(0).to(dtype).contiguous();
+    auto residual = torch::empty({tokens, dim}, video.options().dtype(torch::kFloat32));
+    residual.narrow(0, 0, grid).copy_(run_linear(video_embedder, video));
+    residual.narrow(0, grid, length).copy_(text.tokens);
+    auto [cosine, sine] = moss_rope_tables(height, width, length, config.head_width(), config.rope_base, device);
+    std::optional<torch::Tensor> mask;
+    if (text.bias.defined()) {
+        auto bias = torch::zeros({1, 1, 1, tokens}, residual.options());
+        bias.narrow(3, grid, length).copy_(text.bias.reshape({1, 1, 1, length}));
+        mask = bias;
+    }
+    const std::unordered_set<int> skipped(skip.begin(), skip.end());
+
+    const auto block_forward = [&](std::size_t index) {
+        if (skipped.count(static_cast<int>(index))) return;
+        auto block = layers->ptr<MossBlockImpl>(index);
+        auto& proj = block->proj;
+        auto y = moss::rms_norm_modulate(residual, block->norm1->weight, modulation[1], modulation[0], kNormEps, dtype);
+        auto qkv = run_linear(proj->qkv, y);
+        y = torch::Tensor{};
+        auto q = moss::qk_norm_rope(qkv, 0, heads, block->q_norm->weight, cosine, sine, kNormEps);
+        auto k = moss::qk_norm_rope(qkv, dim, heads, block->k_norm->weight, cosine, sine, kNormEps);
+        auto attended = managed_attention(q, k, value_heads(qkv, dim, heads), mask);
+        q = k = qkv = torch::Tensor{};
+        residual.addcmul_(run_linear(proj->o, merge_heads(attended)), modulation[2]);
+        attended = torch::Tensor{};
+        y = moss::rms_norm_modulate(residual, block->norm2->weight, modulation[4], modulation[3], kNormEps, dtype);
+        auto activated = moss::situ(run_linear(proj->ffn_up_gate, y));
+        y = torch::Tensor{};
+        residual.addcmul_(run_linear(proj->ffn_down, activated), modulation[5]);
+    };
+    if (streamed_blocks_) streamed_blocks_->run(0, layers->size(), block_forward);
+    else for (std::size_t index = 0; index < layers->size(); ++index) block_forward(index);
+
+    auto normed = moss::rms_norm_modulate(residual.narrow(0, 0, grid).contiguous(), final_norm_video->weight,
+                                          head[1], head[0], kNormEps, dtype);
+    auto out = run_linear(final_linear_video, normed).to(torch::kFloat32);   // [grid, latent]
+    return out.transpose(0, 1).reshape({1, config.latent, height, width});
+}
+
+void MossDiTImpl::set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,
+                                       c10::ScalarType dtype, std::string tenant) {
+    if (config.int8)
+        throw std::logic_error("MOSS DiT block streaming is implemented for the dense representation only");
+    stream_host_ = std::move(host);
+    stream_device_ = device;
+    stream_dtype_ = dtype;
+    stream_tenant_ = std::move(tenant);
+}
+
+void MossDiTImpl::begin_stream_session() {
+    if (!stream_host_ || streamed_blocks_)
+        throw std::logic_error("MOSS streaming session requires an idle prepared representation");
+    std::vector<StreamedBlockSequence::Block> sequence;
+    for (std::size_t index = 0; index < layers->size(); ++index)
+        sequence.push_back({"layers." + std::to_string(index) + ".", layers->ptr(index), {}, {}, {}});
+    streamed_blocks_ = std::make_unique<StreamedBlockSequence>(stream_host_, stream_device_,
+        stream_dtype_, stream_tenant_, std::move(sequence));
+}
+
+void MossDiTImpl::end_stream_session() { streamed_blocks_.reset(); }
+
+std::vector<LoraPreparationTarget> moss_dit_lora_targets(const MossDitConfig& config,
+    const std::function<torch::Tensor(const std::string&, torch::Device, c10::ScalarType)>& clean_weight) {
+    std::vector<LoraPreparationTarget> targets;
+    const auto add = [&](const std::string& module, std::vector<int64_t> shape, const std::string& stem_module,
+                         int row_offset = 0, int row_size = 0) {
+        LoraPreparationTarget target;
+        target.module_name = module;
+        target.kind = LoraFactorKind::Linear;
+        target.shape = std::move(shape);
+        target.source_stems = stems_of(stem_module);
+        target.row_offset = row_offset;
+        target.row_size = row_size;
+        if (clean_weight)
+            target.clean_weight = [clean_weight, module, row_offset, row_size](torch::Device device, c10::ScalarType dtype) {
+                auto weight = clean_weight(module, device, dtype);
+                return row_size > 0 ? weight.narrow(0, row_offset, row_size) : weight;
+            };
+        targets.push_back(std::move(target));
+    };
+    const auto d = config.dim, f = config.ffn;
+    for (int64_t i = 0; i < config.layers; ++i) {
+        const auto p = "layers." + std::to_string(i) + ".proj.";
+        add(p + "qkv", {3 * d, d}, p + "qkv");
+        add(p + "qkv", {d, d}, p + "q", 0, static_cast<int>(d));
+        add(p + "qkv", {d, d}, p + "k", static_cast<int>(d), static_cast<int>(d));
+        add(p + "qkv", {d, d}, p + "v", static_cast<int>(2 * d), static_cast<int>(d));
+        add(p + "o", {d, d}, p + "o");
+        add(p + "ffn_up_gate", {2 * f, d}, p + "ffn_up_gate");
+        add(p + "ffn_down", {d, f}, p + "ffn_down");
+    }
+    for (int i = 0; i < 2; ++i) {
+        const auto p = "text_embedder.blocks." + std::to_string(i) + ".";
+        add(p + "qkv", {3 * d, d}, p + "qkv");
+        add(p + "proj", {d, d}, p + "proj");
+        add(p + "ffn_gate", {f, d}, p + "ffn_gate");
+        add(p + "ffn_up", {f, d}, p + "ffn_up");
+        add(p + "ffn_down", {d, f}, p + "ffn_down");
+    }
+    add("text_embedder.proj", {d, config.text_dim}, "text_embedder.proj");
+    add("video_embedder", {d, config.latent}, "video_embedder");
+    add("final_linear_video", {config.latent, d}, "final_linear_video");
+    return targets;
+}
+
+MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const PreparedLoraFactors& factors,
+                                               torch::Device device) {
+    std::unordered_map<std::string, nn::LinearImpl*> linears;
+    for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
+    MossAdapterScope::Records records;
+    for (const auto& factor : factors.records) {
+        const auto found = linears.find(factor.module_name);
+        if (found == linears.end())
+            throw std::logic_error("MOSS LoRA factor targets no DiT linear: " + factor.module_name);
+        nn::LinearImpl::LoraRec record;
+        const auto upload = [&](const torch::Tensor& tensor) {
+            return tensor.defined() ? (device.is_meta() ? tensor.to(device) : transfer_prepared_tensor(tensor, device))
+                                    : torch::Tensor{};
+        };
+        record.A = upload(factor.A);
+        record.B = upload(factor.B);
+        record.D = upload(factor.D);
+        record.bias_delta = upload(factor.bias_delta);
+        record.scale = factor.scale;
+        record.row_offset = factor.row_offset;
+        record.row_size = factor.row_size;
+        records[found->second].push_back(std::move(record));
+    }
+    return records;
+}
+
+}  // namespace foxburrow

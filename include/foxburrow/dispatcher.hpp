@@ -72,6 +72,7 @@ public:
         std::vector<std::filesystem::path> anima_dirs;
         std::vector<std::filesystem::path> ltx_dirs;
         std::vector<std::filesystem::path> h3_dirs;
+        std::vector<std::filesystem::path> moss_dirs;
         // RealESRGAN-style .pth (or .safetensors) upscalers. Looked up by file
         // stem in the hires-fix path (e.g. `?hires_upscaler=RealESRGAN_x2plus`).
         std::vector<std::filesystem::path> upscaler_dirs;

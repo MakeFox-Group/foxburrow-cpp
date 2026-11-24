@@ -74,6 +74,13 @@ enum class ModelSubkind : std::uint8_t {
     H3Dit          = 58,
     H3VideoVae     = 59,
     H3AudioVae     = 63,
+    // MOSS-Image: the Qwen3.5-9B text encoder (hybrid Gated DeltaNet), the
+    // 5B single-stream DiT and the FLUX.2 autoencoder. Three independently
+    // evictable components: on a 12 GiB card the int8 encoder and the int8
+    // DiT do not fit together, the W4A8 encoder and the DiT do.
+    MossText       = 90,
+    MossDit        = 91,
+    MossVae        = 92,
     // Auxiliary
     Upscaler       = 60,    // RealESRGAN-family
     Tagger         = 61,    // PILOT2 / JTP-3

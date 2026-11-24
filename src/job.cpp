@@ -1285,6 +1285,7 @@ ModelRef GenerateJob::primary_model() const {
         case ModelFamily::Anima:  sk = ModelSubkind::AnimaDit;    break;
         case ModelFamily::LTX:    sk = ModelSubkind::LtxDit;      break;
         case ModelFamily::MinimaxH3: sk = ModelSubkind::H3Dit;   break;
+        case ModelFamily::Moss:   sk = ModelSubkind::MossDit;     break;
         default:                  sk = ModelSubkind::Unknown;     break;
     }
     return ModelRef{family_, sk, params_.model};

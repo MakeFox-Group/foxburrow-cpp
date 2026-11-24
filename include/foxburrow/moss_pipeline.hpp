@@ -1,0 +1,200 @@
+#pragma once
+
+// foxburrow::MossPipeline — MOSS-Image (OpenMOSS): Qwen3.5-9B text encoder,
+// the 5B single-stream DiT and the FLUX.2 autoencoder.
+//
+// Stages (stage_decomposers.cpp, MossStageDecomposer):
+//   moss_text_encode   every distinct prompt of the request through Qwen3.5,
+//                      packed into one [1, tokens, 4096] tensor
+//   moss_init_latent   seeded noise (variation seeds), or the img2img / inpaint
+//                      source encoded and mixed at the schedule's first sigma
+//   moss_dit_sample    the sampler: the release schedule (shift 5 snapped to the
+//                      training grid) with CFG and the negative branch's block-22
+//                      skip, any flow sampler of the menu, prompt scheduling,
+//                      composable AND, LoRA, emphasis; or the 8-step data-space DMD
+//                      sampler of a distilled model (no CFG)
+//   moss_vae_decode    FLUX.2 decode (BN + 2x2 patch undone, tiled when planned)
+//   moss_finalize      PNG
+// plus the hires and enhance branches (ESRGAN or latent upscale, re-encode,
+// re-noise, hires denoise) and the inpaint conditioning stage.
+//
+// Memory: every GPU stage's plans are an exact Meta replay of this pipeline's
+// own code (component_plans), as for SDXL/Anima/H3: resident weights from the
+// prepared host masters, activations, workspaces, VAE tile ladder, attention
+// query tiles, LoRA factors.
+
+#include "foxburrow/anima_image.hpp"
+#include "foxburrow/lora.hpp"
+#include "foxburrow/model_base.hpp"
+#include "foxburrow/pipeline.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/weights.hpp"
+
+#include <torch/torch.h>
+
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+struct Qwen3Tokenizer;
+class Stage;
+class Gpu;
+class Qwen35TextEncoderImpl; struct Qwen35TextEncoder;
+class MossDiTImpl;           struct MossDiT;
+class Flux2VAEImpl;          struct Flux2VAE;
+
+// ---- configuration ([dirs] moss + [moss]) -----------------------------------
+struct MossSettings {
+    std::filesystem::path dir;
+    std::string text_encoder = "qwen3.5_9b_int8_convrot.safetensors";
+    std::string vae = "flux2-vae.safetensors";
+    std::string tokenizer = "tokenizer/tokenizer.json";
+    // The DMD 8-step distillation: lora.safetensors (rank-128, unmerged),
+    // time_embedding.safetensors (fp32 time MLP + modulation biases) and
+    // dataspace.safetensors (latent mix Q, step codes), in this subdirectory.
+    // Each DiT is also offered as <stem><distill_suffix> when the files exist.
+    std::string distill_dir = "dmd";
+    std::string distill_suffix = "8step";
+    // The release's negative-branch block skip (zero-based; empty disables).
+    std::vector<int> uncond_skip_layers{22};
+    // Guidance interval (NVIDIA arXiv 2404.07724): CFG only on this fraction of
+    // the steps; [0, 1] = every step (the release). Off by default: MOSS was
+    // released with CFG on every step and no measured interval.
+    double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
+};
+void set_moss_settings(MossSettings settings);
+const MossSettings& moss_settings();
+std::filesystem::path moss_path(const std::string& relative);
+// The distilled variant's base DiT stem, or empty when `name` is no distilled name.
+std::string moss_distilled_base(const std::string& name);
+bool moss_distill_available();
+std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer();
+
+// ---- CPU preparation ----------------------------------------------------------
+struct PreparedMossPrompt {
+    std::string text;
+    std::vector<std::int64_t> ids;      // the templated prompt's tokens
+    std::vector<float> bias;            // per token, log(emphasis); empty when none
+    std::int64_t offset = 0;            // row in the packed encode
+};
+struct PreparedMossSchedule {
+    int steps = 0;
+    std::vector<std::pair<int, std::size_t>> positive, negative;   // (end step, prompt)
+};
+struct PreparedMossText {
+    std::vector<PreparedMossPrompt> prompts;
+    std::int64_t tokens = 0;
+    std::size_t positive = 0, negative = 0;
+    PreparedMossSchedule base, hires;
+    bool composable = false;
+    std::vector<std::pair<float, std::size_t>> composable_prompts;
+};
+// `distilled`: the request runs the 8-step distilled sampler (at most 8 steps).
+std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& request,
+                                                          const Qwen3Tokenizer& tokenizer, bool distilled);
+
+// A prepared host master: the component's tensors under its module names.
+class PreparedMossWeights final : public HostOnlyModel {
+public:
+    PreparedMossWeights(ContentKey key, Weights value)
+        : HostOnlyModel(std::move(key)), weights(std::move(value)) {}
+    const Weights weights;
+    std::size_t host_bytes() const noexcept override { return weights.bytes(); }
+    void for_each_host_alloc(const HostAllocationVisitor& visitor) const override {
+        weights.for_each_host_alloc(visitor);
+    }
+};
+class PreparedMossPublication {
+public:
+    void publish(const std::shared_ptr<PreparedMossWeights>& value) { std::lock_guard lock(mu_); value_ = value; }
+    std::shared_ptr<PreparedMossWeights> snapshot() const { std::lock_guard lock(mu_); return value_.lock(); }
+private:
+    mutable std::mutex mu_;
+    std::weak_ptr<PreparedMossWeights> value_;
+};
+struct MossHostPlan {
+    ContentKey key;
+    std::size_t destination_bytes = 0, peak_bytes = 0;
+};
+MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
+std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared,
+                                                              const MossHostPlan& plan);
+MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared);
+std::shared_ptr<PreparedMossWeights> prepare_moss_text_weights(const PreparedGenerateHost& prepared,
+                                                               const MossHostPlan& plan);
+LoraFactorPlan plan_moss_dit_lora(const PreparedGenerateHost& prepared);
+std::shared_ptr<const PreparedLoraFactors> prepare_moss_dit_lora(const PreparedGenerateHost& prepared,
+                                                                 const LoraFactorPlan& plan);
+// The source tensors a MOSS component reads at a dtype other than the file's.
+c10::ScalarType moss_host_tensor_dtype(const PreparedGenerateHost& prepared, const ModelSource& source,
+                                       const std::string& key, c10::ScalarType stored);
+
+// The distilled sampler's data-space constants.
+struct MossDistillSpace {
+    torch::Tensor mix;      // [128, 128] fp32
+    std::vector<double> step_codes;
+};
+const MossDistillSpace& moss_distill_space();
+
+// ---- the pipeline -------------------------------------------------------------
+class MossPipeline : public Pipeline {
+public:
+    MossPipeline(torch::Device device, c10::ScalarType dtype);
+    ~MossPipeline() override;
+
+    ModelFamily family() const override { return ModelFamily::Moss; }
+    void set_bundle(Bundle bundle) override;
+    void invalidate_loaded() override;
+
+    static std::vector<StageResourcePlan> resource_plans(const Stage& stage, const Gpu& card,
+        const std::vector<torch::Tensor>& inputs, const GenerateParams& request, int width, int height);
+
+    torch::Device device() const;
+
+    struct InpaintConditioning { torch::Tensor clean, keep; };
+    struct InitLatentOutput { torch::Tensor noise; InpaintConditioning inpaint; };
+
+    torch::Tensor stage_text_encode(const GenerateParams& req);
+    InitLatentOutput stage_init_latent(const GenerateParams& req);
+    InpaintConditioning stage_inpaint_encode(const GenerateParams& req, int width, int height);
+    torch::Tensor stage_dit_sample(const GenerateParams& req, const torch::Tensor& text,
+                                   const torch::Tensor& x_init, const InpaintConditioning& inpaint);
+    torch::Tensor stage_dit_sample_hires(const GenerateParams& req, const torch::Tensor& text,
+                                         const torch::Tensor& x_init, const InpaintConditioning& inpaint);
+    torch::Tensor stage_vae_decode(const GenerateParams& req, const torch::Tensor& latent);
+    GeneratedImage stage_pack_image(const GenerateParams& req, const torch::Tensor& image);
+    torch::Tensor stage_decode_init_pixels(const GenerateParams& req);
+    torch::Tensor stage_esrgan_upscale(const GenerateParams& req, const torch::Tensor& base);
+    torch::Tensor stage_hires_encode(const GenerateParams& req, const torch::Tensor& upscaled);
+    torch::Tensor stage_hires_init(const GenerateParams& req, const torch::Tensor& base_latent);
+    torch::Tensor stage_encode_init_only(const GenerateParams& req);
+
+    // The hires target, /16 pixels (even /8 latent for the 2x2 patch).
+    static std::pair<int, int> hires_size(const GenerateParams& req);
+
+private:
+    Qwen35TextEncoder& load_text(const PreparedGenerateHost& prepared);
+    MossDiT& load_dit(const PreparedGenerateHost& prepared);
+    Flux2VAE& load_vae();
+    void release_text();
+    void release_dit();
+    void release_vae();
+    torch::Tensor run_sampler(const GenerateParams& req, const torch::Tensor& text, const torch::Tensor& x_init,
+                              const InpaintConditioning& inpaint, bool hires);
+    torch::Tensor encode_pixels(const torch::Tensor& pixels);
+
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// The sigma schedule a MOSS denoise walks (base or hires, truncated by its
+// strength), shared by the init-latent mix and the sampler.
+std::vector<double> moss_schedule(const GenerateParams& req, bool hires);
+
+}  // namespace foxburrow

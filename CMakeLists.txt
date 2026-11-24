@@ -444,6 +444,7 @@ add_library(foxburrow_core STATIC
     src/runtime_tuning.cpp
     src/fused_norm.cu
     src/anima_fused.cu
+    src/moss_kernels.cu
     src/group_norm_nhwc.cu
     src/fp8_quant.cu
     src/sdxl_fp8_gemm.cu
@@ -496,6 +497,9 @@ add_library(foxburrow_core STATIC
     src/cosmos_dit.cpp
     src/qwenimage_vae.cpp
     src/anima_pipeline.cpp
+    src/moss_dit.cpp
+    src/moss_pipeline.cpp
+    src/qwen35_encoder.cpp
     src/s3_dit.cpp
     src/safetensors.cpp
     src/safetensors_writer.cpp

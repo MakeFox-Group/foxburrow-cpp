@@ -53,6 +53,15 @@ public:
         decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
+// MOSS-Image: Qwen3.5 text encode, init latent, DiT sample, FLUX.2 decode,
+// finalize, with Anima's hires / enhance / inpaint branches.
+class MossStageDecomposer : public StageDecomposer {
+public:
+    ModelFamily family() const override { return ModelFamily::Moss; }
+    std::vector<std::shared_ptr<Stage>>
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
+};
+
 // WanStageDecomposer is REMOVED with the Wan family (plan section 0.7).
 //
 // LTX-2.3 22B (video). Five stages, each naming its OWN component so the VRAM

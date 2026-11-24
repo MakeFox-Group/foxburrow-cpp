@@ -106,6 +106,9 @@ struct DirsConfig {
     // video and audio VAEs, and the tokenizer. Laid out as the upstream repo
     // ships it (text_encoders/, vae/, tokenizer/) so a fresh download drops in.
     std::filesystem::path h3;
+    // MOSS-Image: the DiT checkpoints, plus the Qwen3.5 text encoder, the FLUX.2
+    // VAE, the tokenizer and the 8-step distillation that [moss] names.
+    std::filesystem::path moss;
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;
@@ -1004,6 +1007,17 @@ struct MinimaxH3Config_ {
 };
 
 // [ltx] — LTX-2.3 (video) family tunables.
+// [moss] — MOSS-Image family settings (files inside [dirs] moss).
+struct MossConfig {
+    std::string text_encoder = "qwen3.5_9b_int8_convrot.safetensors";
+    std::string vae = "flux2-vae.safetensors";
+    std::string tokenizer = "tokenizer/tokenizer.json";
+    std::string distill_dir = "dmd";
+    std::string distill_suffix = "8step";
+    std::vector<int> uncond_skip_layers{22};
+    double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
+};
+
 struct LtxConfig {
     // Capture the resident DiT step into a CUDA graph and replay it each sampler
     // step, cutting per-step kernel-launch overhead. Self-verifying (diffed
@@ -1372,6 +1386,7 @@ struct Config {
     KernelTuningConfig kernel_tuning;       // [kernel_tuning] section — measured cuBLASLt choices
     LtxConfig        ltx;                    // [ltx] section — LTX-2.3 video family tunables
     MinimaxH3Config_ minimax_h3;            // [minimax_h3] section — H3 family tunables
+    MossConfig       moss;                  // [moss] section — MOSS-Image files and sampling
     TrainingConfig   training;              // [training] section — LoRA training limits
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section
 };

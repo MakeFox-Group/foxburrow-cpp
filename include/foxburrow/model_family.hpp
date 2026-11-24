@@ -22,6 +22,7 @@ enum class ModelFamily {
     // so there is nothing for the label to name.
     LTX,          // LTX-2.3 22B video: Gemma 3 12B + connector + LTX DiT + TAEHV + NVENC
     MinimaxH3,    // MiniMax-H3 fl2va: Qwen3-VL-32B + packed audio+video DiT + two VAEs
+    Moss,         // MOSS-Image 5B single-stream DiT + Qwen3.5-9B text encoder + FLUX.2 VAE
 };
 
 inline std::string_view family_to_string(ModelFamily f) {
@@ -33,6 +34,7 @@ inline std::string_view family_to_string(ModelFamily f) {
         case ModelFamily::Anima:  return "anima";
         case ModelFamily::LTX:    return "ltx";
         case ModelFamily::MinimaxH3: return "h3";
+        case ModelFamily::Moss:   return "moss";
         case ModelFamily::Unknown:
         default:                  return "unknown";
     }
@@ -65,7 +67,7 @@ inline bool family_is_video(ModelFamily f) {
 inline bool family_is_image(ModelFamily f) {
     return f == ModelFamily::SDXL || f == ModelFamily::SD15
         || f == ModelFamily::ZImage || f == ModelFamily::Flux2
-        || f == ModelFamily::Anima;
+        || f == ModelFamily::Anima || f == ModelFamily::Moss;
 }
 
 // The cap key a family shares with its group, or empty when it is capped only
@@ -82,6 +84,7 @@ inline ModelFamily family_from_string(std::string_view s) {
     if (s == "anima")  return ModelFamily::Anima;
     if (s == "ltx")    return ModelFamily::LTX;
     if (s == "h3")     return ModelFamily::MinimaxH3;
+    if (s == "moss")   return ModelFamily::Moss;
     return ModelFamily::Unknown;
 }
 

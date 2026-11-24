@@ -1,4 +1,5 @@
 #include "foxburrow/model_registry.hpp"
+#include "foxburrow/moss_pipeline.hpp"
 
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/content_digest.hpp"
@@ -201,7 +202,8 @@ static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::LtxTAE, "lt_tae"}, {ModelKind::LtxTextEncoder, "lt_te"},
     {ModelKind::LtxTextProjection, "lt_proj"}, {ModelKind::H3DiT, "h3_dit"},
     {ModelKind::H3TextEncoder, "h3_te"}, {ModelKind::H3VideoVAE, "h3_vvae"},
-    {ModelKind::H3AudioVAE, "h3_avae"}
+    {ModelKind::H3AudioVAE, "h3_avae"}, {ModelKind::MossDiT, "ms_dit"},
+    {ModelKind::MossTextEncoder, "ms_te"}
 };
 
 std::optional<ModelKind> cached_kind(std::string_view token) {
@@ -256,7 +258,7 @@ bool checkpoint_kind(ModelKind kind) {
     return kind == ModelKind::SDXLCheckpoint || kind == ModelKind::SD15Checkpoint ||
            kind == ModelKind::ZImageDiT || kind == ModelKind::Flux2DiT ||
            kind == ModelKind::AnimaDiT || kind == ModelKind::LtxDiT ||
-           kind == ModelKind::H3DiT;
+           kind == ModelKind::H3DiT || kind == ModelKind::MossDiT;
 }
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
@@ -304,6 +306,15 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // diffusion_model.blocks. prefix but gates on Cosmos module names
     // (adaln_modulation / self_attn / cross_attn) that H3 never uses.
     bool h3_lora_keys      = false;
+    // MOSS-Image. The DiT's shared_block_modulation + fused block projections,
+    // the Qwen3.5 language model's Gated DeltaNet projection, and a LoRA on the
+    // block projections (layers.N.proj.{q,k,v,o,qkv,ffn_up_gate,ffn_down} in any
+    // trainer's spelling). MOSS was added without a classifier bump, as H3 was:
+    // no cached entry was ever a MOSS file.
+    bool moss_dit_modulation = false;
+    bool moss_dit_proj = false;
+    bool moss_te_deltanet = false;
+    bool moss_lora_keys = false;
 
     // Flux2 (klein 9b/4b) signatures.
     bool flux2_dit_doubleblocks = false;   // double_blocks.0.img_attn.qkv.weight
@@ -528,6 +539,33 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
             wan_lora_keys = true;
         }
 
+        // ---- MOSS-Image markers ----
+        {
+            std::string_view kv(k);
+            for (const std::string_view prefix : {"", "diffusion_model.", "model.diffusion_model."}) {
+                if (kv.substr(0, prefix.size()) != prefix) continue;
+                const auto rest = kv.substr(prefix.size());
+                if (rest == "shared_block_modulation.weight") moss_dit_modulation = true;
+                if (rest == "layers.0.proj.ffn_up_gate.weight") moss_dit_proj = true;
+            }
+            if (k == "model.language_model.layers.0.linear_attn.in_proj_qkv.weight") moss_te_deltanet = true;
+            const bool factor = k.find("lora_A") != std::string::npos || k.find("lora_B") != std::string::npos ||
+                                k.find("lora_down") != std::string::npos || k.find("lora_up") != std::string::npos ||
+                                k.find(".alpha") != std::string::npos || k.find("lokr_") != std::string::npos ||
+                                k.find("hada_") != std::string::npos;
+            const bool dotted = k.find("layers.") != std::string::npos &&
+                (k.find(".proj.q.") != std::string::npos || k.find(".proj.k.") != std::string::npos ||
+                 k.find(".proj.v.") != std::string::npos || k.find(".proj.o.") != std::string::npos ||
+                 k.find(".proj.qkv.") != std::string::npos || k.find(".proj.ffn_up_gate.") != std::string::npos ||
+                 k.find(".proj.ffn_down.") != std::string::npos);
+            const bool kohya = (k.rfind("lora_unet_layers_", 0) == 0 || k.rfind("lycoris_layers_", 0) == 0) &&
+                (k.find("_proj_q.") != std::string::npos || k.find("_proj_k.") != std::string::npos ||
+                 k.find("_proj_v.") != std::string::npos || k.find("_proj_o.") != std::string::npos ||
+                 k.find("_proj_qkv.") != std::string::npos || k.find("_proj_ffn_up_gate.") != std::string::npos ||
+                 k.find("_proj_ffn_down.") != std::string::npos);
+            if (factor && (dotted || kohya)) moss_lora_keys = true;
+        }
+
         // Z-Image LoRA: diffusion_model.layers.N.<target>.lora_A/B.weight
         // (No `model.` prefix, no `lora_unet_` prefix — distinguishes from SDXL.)
         if (k.rfind("diffusion_model.layers.", 0) == 0 &&
@@ -651,6 +689,16 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
             const char c = k.size() > 17 ? k[17] : '\0';   // char after "lora_unet_blocks_"
             if (c >= '0' && c <= '9') anima_lora_keys = true;
         }
+    }
+
+    // ---- MOSS-Image classification: before Z-Image, whose LoRA test
+    // (diffusion_model.layers.N...lora_A) a MOSS ai-toolkit LoRA also passes. ----
+    if (moss_dit_modulation && moss_dit_proj) { out.kind = ModelKind::MossDiT; return; }
+    if (moss_te_deltanet) { out.kind = ModelKind::MossTextEncoder; return; }
+    if (moss_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "moss";
+        return;
     }
 
     // ---- Z-Image LoRA classification (before generic LoRA) ----
@@ -1094,6 +1142,7 @@ void ModelRegistry::start() {
         for (const auto& d : cfg_.anima_dirs)  walk(d, ModelKind::Unknown);
         for (const auto& d : cfg_.ltx_dirs)    walk(d, ModelKind::Unknown);
         for (const auto& d : cfg_.h3_dirs)     walk(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.moss_dirs)   walk(d, ModelKind::Unknown);
         publish_new();
 
         // TIER 3 — LoRAs, ALWAYS LAST. The bulk of the tree, and unusable
@@ -1183,6 +1232,7 @@ void ModelRegistry::start() {
         seed(cfg_.anima_dirs);
         seed(cfg_.ltx_dirs);
         seed(cfg_.h3_dirs);
+        seed(cfg_.moss_dirs);
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
@@ -1617,6 +1667,7 @@ std::size_t ModelRegistry::reconcile(const char* why) {
     sweep(cfg_.anima_dirs,  ModelKind::Unknown);
     sweep(cfg_.ltx_dirs,    ModelKind::Unknown);
     sweep(cfg_.h3_dirs,     ModelKind::Unknown);
+    sweep(cfg_.moss_dirs,   ModelKind::Unknown);
     sweep(cfg_.lora_dirs,   ModelKind::LoRA);
 
     std::size_t after = 0;
@@ -2332,8 +2383,19 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
     const std::string lname = to_lower(std::string(name));
     std::shared_lock lock(mu_);
     auto it = ckpt_by_lname_.find(lname);
-    if (it == ckpt_by_lname_.end()) return std::nullopt;
-    return *it->second;
+    if (it != ckpt_by_lname_.end()) return *it->second;
+    // A MOSS-Image DiT's 8-step distilled variant: the same file under
+    // "<stem><distill_suffix>" when the distillation files are present. The
+    // entry keeps the requested name; the pipeline reads the variant from it.
+    if (const auto base = moss_distilled_base(std::string(name)); !base.empty() && moss_distill_available()) {
+        auto found = ckpt_by_lname_.find(to_lower(base));
+        if (found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT) {
+            ModelEntry variant = *found->second;
+            variant.name = std::string(name);
+            return variant;
+        }
+    }
+    return std::nullopt;
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const {

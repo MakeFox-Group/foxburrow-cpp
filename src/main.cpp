@@ -29,6 +29,7 @@
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
+#include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/config.hpp"
@@ -800,6 +801,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> anima_dirs;
     std::vector<std::string> ltx_dirs;
     std::vector<std::string> h3_dirs;
+    std::vector<std::string> moss_dirs;
     std::string t5_tokenizer_dir;
     std::vector<std::string> upscalers_dirs;
     std::vector<std::string> taggers_dirs;
@@ -1202,6 +1204,20 @@ int main(int argc, char** argv) {
         foxburrow::ltx_set_cuda_graph(ini.ltx.cuda_graph);
         if (!ini.dirs.h3.empty())        { h3_dirs.push_back(ini.dirs.h3.string());
                                            foxburrow::set_h3_dir(ini.dirs.h3); }
+        if (!ini.dirs.moss.empty()) {
+            moss_dirs.push_back(ini.dirs.moss.string());
+            foxburrow::MossSettings moss;
+            moss.dir = ini.dirs.moss;
+            moss.text_encoder = ini.moss.text_encoder;
+            moss.vae = ini.moss.vae;
+            moss.tokenizer = ini.moss.tokenizer;
+            moss.distill_dir = ini.moss.distill_dir;
+            moss.distill_suffix = ini.moss.distill_suffix;
+            moss.uncond_skip_layers = ini.moss.uncond_skip_layers;
+            moss.cfg_interval_low = ini.moss.cfg_interval_low;
+            moss.cfg_interval_high = ini.moss.cfg_interval_high;
+            foxburrow::set_moss_settings(std::move(moss));
+        }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
@@ -1401,6 +1417,7 @@ int main(int argc, char** argv) {
     for (const auto& d : anima_dirs)     cfg.anima_dirs.emplace_back(d);
     for (const auto& d : ltx_dirs)       cfg.ltx_dirs.emplace_back(d);
     for (const auto& d : h3_dirs)        cfg.h3_dirs.emplace_back(d);
+    for (const auto& d : moss_dirs)      cfg.moss_dirs.emplace_back(d);
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);

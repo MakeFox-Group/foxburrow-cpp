@@ -28,6 +28,7 @@
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/anima_image.hpp"
+#include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_resource_plan.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
@@ -235,6 +236,7 @@ public:
                 case ModelFamily::ZImage: components.push_back(ModelSubkind::ZImageVae); break;
                 case ModelFamily::Flux2: components.push_back(ModelSubkind::Flux2Vae); break;
                 case ModelFamily::Anima: components.push_back(ModelSubkind::AnimaVae); break;
+                case ModelFamily::Moss: components.push_back(ModelSubkind::MossVae); break;
                 default: break;
             }
         }
@@ -261,25 +263,30 @@ public:
                 }};
         }
         std::optional<AnimaImagePreparationPlan> anima_image_plan;
-        if (prepared->family == ModelFamily::Anima && !job->params().init_image.empty()) {
+        const bool moss = prepared->family == ModelFamily::Moss;
+        if ((prepared->family == ModelFamily::Anima || moss) && !job->params().init_image.empty()) {
             const auto& req = job->params();
             const auto& op = target->op_tag();
-            const bool image_input = op == "anima_init_latent" || op == "anima_inpaint_encode" ||
-                op == "anima_enhance_encode" || op == "anima_enhance_source" ||
-                (op == "anima_vae_decode" && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f);
+            const std::string family = moss ? "moss_" : "anima_";
+            const bool image_input = op == family + "init_latent" || op == family + "inpaint_encode" ||
+                op == family + "enhance_encode" || op == family + "enhance_source" ||
+                (op == family + "vae_decode" && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f);
             if (image_input) {
-                int height = ((req.height / 8 + 1) / 2) * 16;
-                int width = ((req.width / 8 + 1) / 2) * 16;
-                if (op == "anima_enhance_source") width = height = 0;
-                if (op == "anima_inpaint_encode" || op == "anima_vae_decode") {
+                // Both families' latents are /16 pixels (the DiT's 2x2 patch; MOSS's VAE patches).
+                int height = moss ? std::max(1, (req.height + 8) / 16) * 16 : ((req.height / 8 + 1) / 2) * 16;
+                int width = moss ? std::max(1, (req.width + 8) / 16) * 16 : ((req.width / 8 + 1) / 2) * 16;
+                if (op == family + "enhance_source") width = height = 0;
+                if (op == family + "inpaint_encode" || op == family + "vae_decode") {
                     auto refs = target->inputs();
                     refs.insert(refs.end(),target->after().begin(),target->after().end());
                     const auto retained = bus.retained_inputs(refs);
-                    const auto found = std::find_if(retained.begin(),retained.end(),[](const auto& tensor) {
-                        return tensor.defined() && tensor.dim() == 4 && tensor.size(1) == 16;
+                    const auto channels = moss ? 128 : 16;
+                    const auto stride = moss ? 16 : 8;
+                    const auto found = std::find_if(retained.begin(),retained.end(),[channels](const auto& tensor) {
+                        return tensor.defined() && tensor.dim() == 4 && tensor.size(1) == channels;
                     });
-                    if (found == retained.end()) throw std::logic_error("Anima image preparation lost its latent geometry");
-                    height = found->size(2) * 8; width = found->size(3) * 8;
+                    if (found == retained.end()) throw std::logic_error("image preparation lost its latent geometry");
+                    height = found->size(2) * stride; width = found->size(3) * stride;
                 }
                 anima_image_plan = plan_anima_image(req,width,height);
                 image_step = HostPreparationStep{
@@ -3179,6 +3186,301 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 
 
 // ============================================================================
+// MOSS-Image — real Stage subclasses. Anima's DAG (text_encode → init_latent →
+// dit_sample → vae_decode → finalize, plus hires / enhance / inpaint), each stage
+// naming only its own component so the ledger sequences the 12 GiB cards: the
+// Qwen3.5 encoder and the DiT are separate residents, evicted as needed.
+// ============================================================================
+namespace {
+
+constexpr int kSlotMossText   = 0;   // text_encode output [1, tokens, 4096]
+constexpr int kSlotMossInit   = 0;   // init_latent / hires latent output [1, 128, h, w]
+constexpr int kSlotMossClean  = 1;   // inpaint clean latent
+constexpr int kSlotMossKeep   = 2;   // inpaint keep mask
+constexpr int kSlotMossLatent = 0;   // dit_sample output
+constexpr int kSlotMossImage  = 0;   // vae_decode / pixel outputs [1, 3, H, W]
+
+foxburrow::MossPipeline* ensure_moss_pipeline_for(Lane& lane, foxburrow::GenerateParams& req) {
+    auto* disp = dispatcher_for_generate();
+    if (!disp) throw std::runtime_error("MOSS stage: no Dispatcher set");
+    auto* pipeline = dynamic_cast<foxburrow::MossPipeline*>(disp->prepare_pipeline_for_generate(lane.index(), req));
+    if (!pipeline) throw std::runtime_error("MOSS stage: prepared pipeline is not a MossPipeline");
+    pipeline->set_lane_slot(lane.split_slot());
+    return pipeline;
+}
+
+// The common shape of every MOSS GPU stage: one component, the family's
+// planner, and a body that runs against the lane's pipeline.
+class MossStage : public Stage {
+public:
+    using Body = std::function<void(MossPipeline&, GenerateParams&, StageBus&, MossStage&, torch::Device)>;
+    MossStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef model, StageRole role,
+              std::vector<ModelSubkind> components, int width, int height, bool retriable, Body body)
+        : Stage(std::move(jid), std::move(op), sc, std::move(model)), role_(role),
+          components_(std::move(components)), width_(width), height_(height), retriable_(retriable),
+          body_(std::move(body)) {}
+    StageRole role() const override { return role_; }
+    bool retriable() const override { return retriable_; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        std::vector<ContentKey> keys;
+        for (const auto component : components_)
+            for (auto& key : ref_keep_keys(model_ref(), {component})) keys.push_back(std::move(key));
+        return keys;
+    }
+    std::size_t footprint_pixels() const override {
+        return role_ == StageRole::Denoise ? static_cast<std::size_t>(std::max(0, width_)) * std::max(0, height_) : 0;
+    }
+    std::size_t footprint_edge() const override {
+        return role_ == StageRole::Denoise ? static_cast<std::size_t>(std::max({0, width_, height_})) : 0;
+    }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
+        const std::vector<torch::Tensor>& inputs) const override {
+        return image_family_resource_plans(*this, card, inputs, width_, height_);
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        auto job = generate_job_for(*this);
+        auto request = params_copy_for(*job, this);
+        auto* pipeline = ensure_moss_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        body_(*pipeline, request, bus, *this, lane.card().device());
+    }
+    void input(OutputRef ref) { declare_input(ref); }
+    void output(int slot, int consumers) { declare_output({slot, consumers}); }
+    void after(OutputRef ref) { declare_after(ref); }
+    torch::Tensor take(StageBus& bus, int index, torch::Device device) { return take_or_cached(bus, index, device); }
+    void publish(StageBus& bus, int slot, torch::Tensor value, torch::Device device) {
+        bus.publish(id(), slot, std::move(value), device);
+    }
+    int width() const { return width_; }
+    int height() const { return height_; }
+private:
+    StageRole role_;
+    std::vector<ModelSubkind> components_;
+    int width_, height_;
+    bool retriable_;
+    Body body_;
+};
+
+class MossFinalizeStage final : public Stage {
+public:
+    MossFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef image)
+        : Stage(std::move(jid), "moss_finalize", sc, std::move(m)) { declare_input(image); }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>& inputs) const override {
+        return {image_pack_resource_plan(inputs, 1)};
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        auto job = generate_job_for(*this);
+        auto request = params_copy_for(*job, this);
+        auto* pipeline = ensure_moss_pipeline_for(lane, request);
+        auto image = pipeline->stage_pack_image(request, take_or_cached(bus, 0, lane.card().device()));
+        JobResult result;
+        result.content_type = "image/png";
+        result.bytes = foxburrow::encode_png_rgb(image.width, image.height,
+            std::span<const std::uint8_t>(image.rgb.data(), image.rgb.size()));
+        set_job_result(std::move(result));
+    }
+};
+
+class MossEsrganStage final : public Stage {
+public:
+    MossEsrganStage(JobId jid, SchedulingClass sc, ModelRef m, OutputRef base, int hr_w, int hr_h)
+        : Stage(std::move(jid), "moss_esrgan", sc, std::move(m)), hr_w_(hr_w), hr_h_(hr_h) {
+        declare_input(base);
+        declare_output({kSlotMossImage, 1});
+    }
+    bool retriable() const override { return true; }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<StageResourcePlan> resource_plans(const Gpu& card, const std::vector<torch::Tensor>& inputs) const override {
+        if (inputs.size() != 1 || !inputs.front().defined()) return {};
+        auto alternatives = upscaler_resource_plans(prepared_upscaler_for(*this), card,
+            inputs.front().sizes().vec(), c10::kFloat, 10, 1, 0, false);
+        const auto input = tensor_storage_bytes(inputs.front().sizes().vec(), c10::kFloat);
+        const auto resized = tensor_storage_bytes({1, 3, hr_h_, hr_w_}, c10::kFloat);
+        for (auto& plan : alternatives)
+            plan.workspace_reuse_bytes = checked_resource_add(plan.workspace_reuse_bytes,
+                checked_resource_add(checked_resource_mul(input, 3), checked_resource_mul(resized, 3)));
+        return alternatives;
+    }
+    void run(Lane& lane, StageBus& bus) override {
+        auto job = generate_job_for(*this);
+        auto request = params_copy_for(*job, this);
+        auto* pipeline = ensure_moss_pipeline_for(lane, request);
+        pipeline->set_stage_keep(keep_tokens(lane.card()));
+        auto base = take_or_cached(bus, 0, lane.card().device());
+        bus.publish(id(), kSlotMossImage, pipeline->stage_esrgan_upscale(request, base), lane.card().device());
+    }
+private:
+    int hr_w_, hr_h_;
+};
+
+}  // namespace
+
+std::vector<std::shared_ptr<Stage>>
+MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
+    const auto& g = as_generate(job);
+    const auto& jid = ctx.job_id;
+    const auto& params = g.params();
+    const auto& label = params.model;
+    using S = ModelSubkind;
+    auto mk = [&](ModelSubkind sk) { return ModelRef{ModelFamily::Moss, sk, label}; };
+    // LoRA factors attach for a stage, never mutating the shared DiT, so the
+    // DiT's residency identity is the bare checkpoint: a LoRA job is credited
+    // the card that holds it.
+    const int w = std::max(1, (params.width + 8) / 16) * 16;
+    const int h = std::max(1, (params.height + 8) / 16) * 16;
+    const bool inpaint = !params.init_image.empty() && !params.init_mask.empty();
+    const bool hires = params.hires_upscale > 1.001f;
+    const bool enhance = hires && !params.init_image.empty() && params.init_mask.empty();
+    const auto [hr_w, hr_h] = MossPipeline::hires_size(params);
+    const auto prepared = std::make_shared<PreparedGenerateModel>(mk(S::Unknown));
+    std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<GenerateHostPrepStage>(jid, g.sched_class(), mk(S::Unknown), prepared));
+    auto push = [&](std::shared_ptr<Stage> s) {
+        s->set_model_identity(prepared);
+        const auto preparation = static_cast<int>(stages.size());
+        stages.push_back(std::make_shared<GenerateStageStoragePrep>(s, prepared));
+        s->require_preparation(OutputRef{preparation, 0});
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
+    auto stage = [&](const char* op, ModelSubkind component, StageRole role, int width, int height,
+                     bool retriable, MossStage::Body body) {
+        return std::make_shared<MossStage>(jid, op, g.sched_class(), mk(component), role,
+            component == S::Unknown ? std::vector<ModelSubkind>{} : std::vector<ModelSubkind>{component},
+            width, height, retriable, std::move(body));
+    };
+
+    const int text_consumers = (hires && !enhance) ? 2 : 1;
+    auto text = stage("moss_text_encode", S::MossText, StageRole::Head, 0, 0, true,
+        [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+            s.publish(bus, kSlotMossText, p.stage_text_encode(r), d);
+        });
+    text->output(kSlotMossText, text_consumers);
+    const int te = push(text);
+
+    const auto init_latent = [&]() {
+        auto il = stage("moss_init_latent", params.init_image.empty() ? S::Unknown : S::MossVae, StageRole::Head, w, h, true,
+            [inpaint](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                auto out = p.stage_init_latent(r);
+                s.publish(bus, kSlotMossInit, std::move(out.noise), d);
+                if (inpaint) {
+                    s.publish(bus, kSlotMossClean, std::move(out.inpaint.clean), d);
+                    s.publish(bus, kSlotMossKeep, std::move(out.inpaint.keep), d);
+                }
+            });
+        il->output(kSlotMossInit, 1);
+        if (inpaint) { il->output(kSlotMossClean, 1); il->output(kSlotMossKeep, 1); }
+        return push(il);
+    };
+    const auto denoise = [&](const char* op, int init_stage, int init_slot, int width, int height,
+                             int inpaint_stage, bool hires_pass) {
+        const bool with_inpaint = inpaint_stage >= 0;
+        auto dit = stage(op, S::MossDit, StageRole::Denoise, width, height, true,
+            [with_inpaint, hires_pass](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                auto text_states = s.take(bus, 0, d);
+                auto x = s.take(bus, 1, d);
+                MossPipeline::InpaintConditioning conditioning;
+                if (with_inpaint) conditioning = {s.take(bus, 2, d), s.take(bus, 3, d)};
+                s.publish(bus, kSlotMossLatent, hires_pass ? p.stage_dit_sample_hires(r, text_states, x, conditioning)
+                                                           : p.stage_dit_sample(r, text_states, x, conditioning), d);
+            });
+        dit->input({te, kSlotMossText});
+        dit->input({init_stage, init_slot});
+        if (with_inpaint) { dit->input({inpaint_stage, kSlotMossClean}); dit->input({inpaint_stage, kSlotMossKeep}); }
+        dit->output(kSlotMossLatent, 1);
+        return push(dit);
+    };
+    const auto decode = [&](int latent_stage, int width, int height) {
+        auto vae = stage("moss_vae_decode", S::MossVae, StageRole::TailDrain, width, height, true,
+            [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                s.publish(bus, kSlotMossImage, p.stage_vae_decode(r, s.take(bus, 0, d)), d);
+            });
+        vae->input({latent_stage, kSlotMossLatent});
+        vae->output(kSlotMossImage, 1);
+        return push(vae);
+    };
+    const auto finalize = [&](int image_stage) {
+        push(std::make_shared<MossFinalizeStage>(jid, g.sched_class(), mk(S::MossDit),
+                                                 OutputRef{image_stage, kSlotMossImage}));
+    };
+
+    if (!hires) {
+        const int il = init_latent();
+        const int dit = denoise("moss_dit_sample", il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+        finalize(decode(dit, w, h));
+        return stages;
+    }
+
+    const bool use_esrgan = !params.hires_upscaler.empty() && params.hires_upscaler != "latent";
+    int hr_init;
+    if (use_esrgan) {
+        int base_pixels;
+        if (enhance) {
+            auto source = stage("moss_enhance_source", S::Unknown, StageRole::Head, 0, 0, false,
+                [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                    s.publish(bus, kSlotMossImage, p.stage_decode_init_pixels(r), d);
+                });
+            source->output(kSlotMossImage, 1);
+            base_pixels = push(source);
+        } else {
+            const int il = init_latent();
+            const int dit = denoise("moss_dit_sample", il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+            base_pixels = decode(dit, w, h);
+        }
+        const int esrgan = push(std::make_shared<MossEsrganStage>(jid, g.sched_class(), mk(S::MossVae),
+            OutputRef{base_pixels, kSlotMossImage}, hr_w, hr_h));
+        auto encode = stage("moss_hires_encode", S::MossVae, StageRole::TailDrain, hr_w, hr_h, true,
+            [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                s.publish(bus, kSlotMossInit, p.stage_hires_encode(r, s.take(bus, 0, d)), d);
+            });
+        encode->input({esrgan, kSlotMossImage});
+        encode->output(kSlotMossInit, 1);
+        hr_init = push(encode);
+    } else {
+        int base_latent, base_slot;
+        if (enhance) {
+            auto source = stage("moss_enhance_encode", S::MossVae, StageRole::Head, w, h, true,
+                [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                    s.publish(bus, kSlotMossInit, p.stage_encode_init_only(r), d);
+                });
+            source->output(kSlotMossInit, 1);
+            base_latent = push(source);
+            base_slot = kSlotMossInit;
+        } else {
+            const int il = init_latent();
+            base_latent = denoise("moss_dit_sample", il, kSlotMossInit, w, h, inpaint ? il : -1, false);
+            base_slot = kSlotMossLatent;
+        }
+        auto upscale = stage("moss_hires_latent", S::Unknown, StageRole::Head, hr_w, hr_h, false,
+            [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                s.publish(bus, kSlotMossInit, p.stage_hires_init(r, s.take(bus, 0, d)), d);
+            });
+        upscale->input({base_latent, base_slot});
+        upscale->output(kSlotMossInit, 1);
+        hr_init = push(upscale);
+    }
+    int inpaint_stage = -1;
+    if (inpaint) {
+        auto conditioning = stage("moss_inpaint_encode", S::MossVae, StageRole::TailDrain, hr_w, hr_h, true,
+            [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                auto out = p.stage_inpaint_encode(r, s.width(), s.height());
+                s.publish(bus, kSlotMossClean, std::move(out.clean), d);
+                s.publish(bus, kSlotMossKeep, std::move(out.keep), d);
+            });
+        conditioning->after({hr_init, kSlotMossInit});
+        conditioning->output(kSlotMossClean, 1);
+        conditioning->output(kSlotMossKeep, 1);
+        inpaint_stage = push(conditioning);
+    }
+    const int dh = denoise("moss_dit_sample_hires", hr_init, kSlotMossInit, hr_w, hr_h, inpaint_stage, true);
+    finalize(decode(dh, hr_w, hr_h));
+    return stages;
+}
+
+// ============================================================================
 // Wan 2.2 TI2V-5B (video) — real Stage subclasses.
 //
 // SIX stages, not one, and the split is load-bearing rather than cosmetic. The
@@ -3891,6 +4193,7 @@ void register_all_stage_decomposers() {
     reg.register_pipeline(std::make_shared<ZImageStageDecomposer>());
     reg.register_pipeline(std::make_shared<Flux2StageDecomposer>());
     reg.register_pipeline(std::make_shared<AnimaStageDecomposer>());
+    reg.register_pipeline(std::make_shared<MossStageDecomposer>());
     reg.register_pipeline(std::make_shared<LtxStageDecomposer>());
     reg.register_pipeline(std::make_shared<MinimaxH3StageDecomposer>());
 }

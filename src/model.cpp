@@ -28,6 +28,9 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::H3Dit:           return "h3_dit";
         case ModelSubkind::H3VideoVae:      return "h3_video_vae";
         case ModelSubkind::H3AudioVae:      return "h3_audio_vae";
+        case ModelSubkind::MossText:        return "moss_text";
+        case ModelSubkind::MossDit:         return "moss_dit";
+        case ModelSubkind::MossVae:         return "moss_vae";
         case ModelSubkind::Upscaler:        return "upscaler";
         case ModelSubkind::Tagger:          return "tagger";
         case ModelSubkind::Bgremover:       return "bgremover";

@@ -26,6 +26,8 @@ class PreparedAnimaPublication;
 struct PreparedGenerateHost;
 struct PreparedAnimaText;
 struct PreparedH3Inputs;
+struct PreparedMossText;
+class PreparedMossPublication;
 
 // ---------- Common request/response types (family-agnostic) ----------
 
@@ -451,6 +453,9 @@ public:
         ModelSource                             h3_vdn_adapter;
         ModelSource                             h3_adaln_curve_grid;
         std::string                             h3_auxiliary_identity;
+        // MOSS-Image 8-step distilled variant only: the fp32 time MLP and
+        // modulation biases that replace the base DiT's (time_embedding.safetensors).
+        ModelSource                             moss_distill_time;
         std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
         std::shared_ptr<const struct PreparedSdxlWeights> sdxl_prepared;
     };
@@ -503,6 +508,12 @@ struct PreparedGenerateHost {
     std::shared_ptr<const PreparedH3Inputs> h3_inputs;
     std::shared_ptr<PreparedLoraPublication> text_lora_factors;
     std::shared_ptr<PreparedAnimaPublication> anima_dit_weights;
+    // MOSS-Image: prompt tokens, the DiT and text-encoder host masters, and
+    // the DiT's LoRA factors (the distillation adapter among them).
+    std::shared_ptr<const PreparedMossText> moss_text;
+    std::shared_ptr<PreparedMossPublication> moss_dit_weights;
+    std::shared_ptr<PreparedMossPublication> moss_text_weights;
+    std::shared_ptr<PreparedLoraPublication> dit_lora_factors;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

@@ -50,6 +50,8 @@
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
+#include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/qwen35_encoder.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_host_weights.hpp"
@@ -143,6 +145,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.anima_dirs      = config_.anima_dirs;
     rcfg.ltx_dirs        = config_.ltx_dirs;
     rcfg.h3_dirs         = config_.h3_dirs;
+    rcfg.moss_dirs       = config_.moss_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
     rcfg.reconcile_minutes = config_.reconcile_minutes;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
@@ -981,6 +984,12 @@ Pipeline* ensure_pipeline(WorkerT* w,
             // ModelFamily::Wan is REMOVED (plan section 0.7) -- no pipeline, no
             // case. A request naming a Wan model now falls through to the
             // default below and is rejected by name rather than half-served.
+            case ModelFamily::Moss: {
+                // Resident components from prepared host masters: the Qwen3.5
+                // encoder, the DiT and the FLUX.2 VAE, each its own resident.
+                p = std::make_unique<MossPipeline>(w->device, c10::kBFloat16);
+                break;
+            }
             case ModelFamily::MinimaxH3: {
                 // Same resident-one-at-a-time story as LTX, inverted: here the
                 // TEXT ENCODER streams (25B params would be ~50 GiB dequantised)
@@ -1658,6 +1667,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
       : (family == ModelFamily::Anima)  ? "anima"
       : (family == ModelFamily::LTX)    ? "ltx"
       : (family == ModelFamily::MinimaxH3) ? "h3"
+      : (family == ModelFamily::Moss)   ? "moss"
       : "sdxl";
     if (prepared) {
         req.resolved_loras = prepared->stack;
@@ -1738,7 +1748,22 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     }
 
     Pipeline::Bundle bundle;
-    if (family == ModelFamily::ZImage) {
+    if (family == ModelFamily::Moss) {
+        bundle.primary = ModelSource(entry->path);
+        // Only the language model of the Qwen3.5 file: its LM head, MTP head
+        // and vision tower are never prepared, read or uploaded.
+        bundle.text_encoder = ModelSource(moss_path(moss_settings().text_encoder)).selected({kQwen35Prefix});
+        bundle.vae = ModelSource(moss_path(moss_settings().vae));
+        // (a distilled name resolves to its base file under another name)
+        if (!moss_distilled_base(entry->name).empty() && entry->path.stem().string() != entry->name) {
+            const auto dir = moss_path(moss_settings().distill_dir);
+            bundle.moss_distill_time = ModelSource(dir / "time_embedding.safetensors");
+            // The distillation adapter rides the stack, after the request's own
+            // LoRAs, at its trained strength.
+            req.resolved_loras.emplace_back(
+                lora_master(dir / "lora.safetensors", "moss", entry->name + "#dmd"), 1.0f);
+        }
+    } else if (family == ModelFamily::ZImage) {
         bundle.primary = ModelSource(entry->path);
         auto vae_e = registry_->first_zimage_vae();
         auto te_pref = ModelRegistry::ZImageTEPref::Smallest;
@@ -1863,6 +1888,13 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         result.anima_text = prepare_anima_text(req, *qwen_tok_, *t5_tok_);
         result.anima_dit_weights = std::make_shared<PreparedAnimaPublication>();
     }
+    if (family == ModelFamily::Moss) {
+        result.moss_text = prepare_moss_text(req, *moss_tokenizer(),
+                                             static_cast<bool>(result.bundle.moss_distill_time));
+        result.moss_dit_weights = std::make_shared<PreparedMossPublication>();
+        result.moss_text_weights = std::make_shared<PreparedMossPublication>();
+        result.dit_lora_factors = std::make_shared<PreparedLoraPublication>();
+    }
     if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) {
         if (!qwen_tok_) throw std::runtime_error("diffusion text preparation has no Qwen3 tokenizer");
         result.text_tokens = qwen_tok_->encode(qwen_tok_->apply_chat_template(
@@ -1963,6 +1995,13 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 add(prepared.bundle.vae); break;
             case ModelSubkind::H3AudioVae:
                 add(prepared.bundle.audio_vae); break;
+            case ModelSubkind::MossText:
+                add(prepared.bundle.text_encoder); break;
+            case ModelSubkind::MossDit:
+                add(prepared.bundle.primary);
+                add(prepared.bundle.moss_distill_time); break;
+            case ModelSubkind::MossVae:
+                add(prepared.bundle.vae); break;
             default:
                 throw std::logic_error("generation host preparation has no source mapping for " +
                                        std::string(to_string(component)));
@@ -1970,6 +2009,8 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
     }
     std::optional<LoraFactorPlan> text_plan;
     std::optional<AnimaDitHostPlan> dit_plan;
+    std::optional<MossHostPlan> moss_dit_plan, moss_text_plan;
+    std::optional<LoraFactorPlan> moss_lora_plan;
     std::vector<ModelSource::PreparationOutput> outputs;
     if (prepared.family == ModelFamily::Anima) {
         if (std::find(components.begin(), components.end(), ModelSubkind::AnimaQwen3) != components.end()) {
@@ -1984,6 +2025,24 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             dit_plan = plan_anima_dit_weights(prepared, family_dtype);
             outputs.push_back({dit_plan->key, dit_plan->bake.destination_bytes,
                 checked_resource_add(dit_plan->bake.destination_bytes, dit_plan->bake.scratch_bytes)});
+        }
+    }
+    if (prepared.family == ModelFamily::Moss) {
+        const auto wants = [&](ModelSubkind component) {
+            return std::find(components.begin(), components.end(), component) != components.end();
+        };
+        if (wants(ModelSubkind::MossText)) {
+            if (!prepared.moss_text_weights) throw std::logic_error("MOSS preparation has no text publication");
+            moss_text_plan = plan_moss_text_weights(prepared);
+            outputs.push_back({moss_text_plan->key, moss_text_plan->destination_bytes, moss_text_plan->peak_bytes});
+        }
+        if (wants(ModelSubkind::MossDit)) {
+            if (!prepared.moss_dit_weights || !prepared.dit_lora_factors)
+                throw std::logic_error("MOSS preparation has no DiT publication");
+            moss_dit_plan = plan_moss_dit_weights(prepared);
+            outputs.push_back({moss_dit_plan->key, moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes});
+            moss_lora_plan = plan_moss_dit_lora(prepared);
+            outputs.push_back({moss_lora_plan->key, moss_lora_plan->destination_bytes, moss_lora_plan->peak_bytes});
         }
     }
     if (ltx_text_plan) {
@@ -2039,6 +2098,10 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2 ||
                  prepared.family == ModelFamily::Anima) && c10::isFloatingType(dtype))
                 conversions.emplace_back(key, torch::kFloat32);
+            if (prepared.family == ModelFamily::Moss) {
+                const auto wanted = moss_host_tensor_dtype(prepared, *source, key, dtype);
+                if (wanted != dtype) conversions.emplace_back(key, wanted);
+            }
             if (source == &prepared.bundle.vae && prepared.family == ModelFamily::LTX &&
                 c10::isFloatingType(dtype))
                 conversions.emplace_back(key,
@@ -2060,6 +2123,19 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 auto weights = prepare_anima_dit_weights(prepared, family_dtype, *dit_plan);
                 storage->owners.push_back(weights);
                 prepared.anima_dit_weights->publish(weights);
+            }
+            if (moss_text_plan) {
+                auto weights = prepare_moss_text_weights(prepared, *moss_text_plan);
+                storage->owners.push_back(weights);
+                prepared.moss_text_weights->publish(weights);
+            }
+            if (moss_dit_plan) {
+                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan);
+                storage->owners.push_back(weights);
+                prepared.moss_dit_weights->publish(weights);
+                auto factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
+                storage->prepared_inputs.push_back(factors);
+                prepared.dit_lora_factors->publish(factors);
             }
             if (ltx_text_plan)
                 storage->prepared_inputs.push_back(prepare_ltx_text(prepared.bundle.text_encoder, *ltx_text_plan));
@@ -3397,7 +3473,9 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::Flux2VAE)) {
-            add_if_allowed("flux2_components", e.name);
+            const bool moss_file = std::any_of(config_.moss_dirs.begin(), config_.moss_dirs.end(),
+                [&](const auto& dir) { return e.path.parent_path() == dir; });
+            if (!moss_file) add_if_allowed("flux2_components", e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::Flux2TextEncoder)) {
@@ -3414,6 +3492,14 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::AnimaTextEncoder)) {
             add_if_allowed("anima_components", e.name);
+        }
+        // MOSS-Image: its DiTs, and each one's 8-step distilled variant when
+        // the distillation files are present. (Its FLUX.2 VAE classifies as a
+        // Flux2VAE; the files of [dirs] moss are not offered as FLUX.2.)
+        for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT)) {
+            add_if_allowed("moss_checkpoints", e.name);
+            if (moss_distill_available())
+                add_if_allowed("moss_checkpoints", e.name + moss_settings().distill_suffix);
         }
         // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names
         // its video model with FirstOrDefault() over a sorted set: a mixed bag
@@ -3498,7 +3584,8 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         || !ad.models_available["sd15_checkpoints"].empty()
         || !ad.models_available["zimage_components"].empty()
         || !ad.models_available["flux2_components"].empty()
-        || !ad.models_available["anima_components"].empty();
+        || !ad.models_available["anima_components"].empty()
+        || !ad.models_available["moss_checkpoints"].empty();
     ad.job_kinds.generate =
         have_op("clip_l_encode")
         && have_op("unet_sample")

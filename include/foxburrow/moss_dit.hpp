@@ -1,0 +1,178 @@
+#pragma once
+
+// foxburrow::MossDiT — the MOSS-Image 5B single-stream DiT (OpenMOSS).
+//
+// Module names are the checkpoint's own (Comfy-Org repackage and OpenMOSS
+// release alike), so a prepared host master restores by name:
+//
+//   video_embedder              Linear(128 -> 3072)
+//   text_embedder.proj          Linear(4096 -> 3072)
+//   text_embedder.blocks.{0,1}  qkv / proj / ffn_{gate,up,down} (+bias), norm1/2, q_/k_norm
+//   time_embedding.{0,2}        Linear(256 -> 3072) SiLU Linear(3072 -> 3072)
+//   shared_block_modulation     Linear(3072 -> 6*3072), ONE modulation for all 42 blocks
+//   layers.N.proj.{qkv,o,ffn_up_gate,ffn_down}   (no bias; INT8 ConvRot or bf16)
+//   layers.N.{norm1,norm2,q_norm,k_norm}
+//   final_norm_video, final_linear_video, video_head_modulation
+//
+// A quantised linear's weight is its `weight_int8` / `weight_int8_scale`
+// buffers (prepared master keys of the same names), its bf16 Parameter empty.
+//
+// Arithmetic follows the official pipeline_moss_image.py: fp32 timestep MLP
+// input, fp32 modulation, fp32 residual stream (the reference's fp32 gates
+// promote it), bf16 projections, fp32 velocity.
+
+#include "foxburrow/lora.hpp"
+#include "foxburrow/no_init_layers.hpp"
+
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace foxburrow {
+
+class StreamedBlockSequence;
+class Weights;
+
+struct MossNormImpl : torch::nn::Module {
+    explicit MossNormImpl(int64_t dim);
+    torch::Tensor weight;
+};
+TORCH_MODULE(MossNorm);
+
+struct MossDitConfig {
+    int64_t dim = 3072, ffn = 8192, heads = 24, layers = 42;
+    int64_t text_dim = 4096, freq_dim = 256, latent = 128;
+    double rope_base = 10000.0;
+    bool int8 = false;   // the block projections are INT8 ConvRot
+    int64_t head_width() const { return dim / heads; }
+    // Geometry from a checkpoint's (or master's) tensor names; `qkv_dtype` is
+    // the safetensors spelling of layers.0.proj.qkv.weight ("I8" = INT8 ConvRot).
+    static MossDitConfig from_names(const std::vector<std::string>& names, const std::string& qkv_dtype);
+};
+
+struct MossTextBlockImpl : torch::nn::Module {
+    MossTextBlockImpl(const MossDitConfig& config);
+    nn::Linear qkv{nullptr}, proj{nullptr}, ffn_gate{nullptr}, ffn_up{nullptr}, ffn_down{nullptr};
+    MossNorm norm1{nullptr}, norm2{nullptr}, q_norm{nullptr}, k_norm{nullptr};
+};
+TORCH_MODULE(MossTextBlock);
+
+struct MossTextEmbedderImpl : torch::nn::Module {
+    explicit MossTextEmbedderImpl(const MossDitConfig& config);
+    nn::Linear proj{nullptr};
+    torch::nn::ModuleList blocks{nullptr};
+};
+TORCH_MODULE(MossTextEmbedder);
+
+struct MossProjImpl : torch::nn::Module {
+    explicit MossProjImpl(const MossDitConfig& config);
+    nn::Linear qkv{nullptr}, o{nullptr}, ffn_up_gate{nullptr}, ffn_down{nullptr};
+};
+TORCH_MODULE(MossProj);
+
+struct MossBlockImpl : torch::nn::Module {
+    explicit MossBlockImpl(const MossDitConfig& config);
+    MossProj proj{nullptr};
+    MossNorm norm1{nullptr}, norm2{nullptr}, q_norm{nullptr}, k_norm{nullptr};
+};
+TORCH_MODULE(MossBlock);
+
+struct MossTimeEmbeddingImpl : torch::nn::Module {
+    explicit MossTimeEmbeddingImpl(const MossDitConfig& config);
+    nn::Linear first{nullptr}, second{nullptr};   // registered as "0" and "2"
+};
+TORCH_MODULE(MossTimeEmbedding);
+
+// One prompt's text tokens after the DiT's own text embedder: they depend on
+// the prompt alone, never on the step, so a denoise computes each once.
+struct MossTextTokens {
+    torch::Tensor tokens;     // [L, dim] bf16
+    torch::Tensor bias;       // [L] fp32 attention logit bias (log emphasis), or undefined
+};
+
+// At-output adapter records for one denoise, by linear. Installed for the
+// forwards of a stage on the executing thread only: the resident DiT stays
+// shared and immutable, so lanes with different LoRA stacks run it at once.
+class MossAdapterScope {
+public:
+    using Records = std::unordered_map<const nn::LinearImpl*, std::vector<nn::LinearImpl::LoraRec>>;
+    explicit MossAdapterScope(const Records* records);
+    ~MossAdapterScope();
+    MossAdapterScope(const MossAdapterScope&) = delete;
+    MossAdapterScope& operator=(const MossAdapterScope&) = delete;
+    static const Records* current();
+private:
+    const Records* previous_;
+};
+
+struct MossDiTImpl : torch::nn::Module {
+    // Empty: the component store default-constructs a holder its loader replaces.
+    MossDiTImpl() = default;
+    explicit MossDiTImpl(MossDitConfig config);
+
+    // Registers each block linear's INT8 buffers (shape-only) and empties its
+    // Parameter, so a restore binds the buffers. Construction scope only.
+    void prepare_int8_shell();
+    // Every INT8 linear's weight held as the GEMM multiplies by it.
+    void hold_int8_transposed();
+    // Names of every INT8 / bf16 block linear, for LoRA targeting.
+    std::vector<std::pair<std::string, nn::LinearImpl*>> named_linears();
+
+    MossTextTokens embed_text(const torch::Tensor& context, const torch::Tensor& emphasis = {});
+
+    // One velocity prediction. `x` [1, 128, h, w] (any float dtype), `timestep`
+    // the model's own time value (sigma * 1000 for the release schedule; the
+    // DMD step code for the distilled sampler). `skip` lists block indices the
+    // forward leaves out (the release's negative-branch skip of block 22).
+    // Returns fp32 [1, 128, h, w].
+    torch::Tensor forward(const torch::Tensor& x, double timestep, const MossTextTokens& text,
+                          const std::vector<int>& skip = {});
+
+    // Block streaming: blocks come from the prepared master one at a time.
+    void set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,
+                              c10::ScalarType dtype, std::string tenant);
+    bool streamed() const noexcept { return static_cast<bool>(stream_host_); }
+    void begin_stream_session();
+    void end_stream_session();
+
+    MossDitConfig config;
+    nn::Linear video_embedder{nullptr};
+    MossTextEmbedder text_embedder{nullptr};
+    MossTimeEmbedding time_embedding{nullptr};
+    nn::Linear shared_block_modulation{nullptr};
+    torch::nn::ModuleList layers{nullptr};
+    MossNorm final_norm_video{nullptr};
+    nn::Linear final_linear_video{nullptr};
+    nn::Linear video_head_modulation{nullptr};
+
+    std::uint64_t metadata_forward_count = 0;
+
+private:
+    std::shared_ptr<const Weights> stream_host_;
+    torch::Device stream_device_{torch::kCPU};
+    c10::ScalarType stream_dtype_ = c10::kBFloat16;
+    std::string stream_tenant_;
+    std::unique_ptr<StreamedBlockSequence> streamed_blocks_;
+};
+TORCH_MODULE(MossDiT);
+
+// The four rotary axes' phases for one sequence, fp32 [N, head_width/2] each:
+// image tokens (h, w grid, centred) first, then `text_length` text tokens.
+std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
+                                                         int64_t head_width, double base, torch::Device device);
+
+// The LoRA preparation targets of a MOSS DiT: each projection, with the
+// spellings LoRA trainers use for it, and q/k/v as row slices of the fused qkv.
+std::vector<LoraPreparationTarget> moss_dit_lora_targets(const MossDitConfig& config,
+    const std::function<torch::Tensor(const std::string&, torch::Device, c10::ScalarType)>& clean_weight);
+
+// Upload a prepared stack's factors for one denoise, by the module each targets.
+MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const PreparedLoraFactors& factors,
+                                               torch::Device device);
+
+}  // namespace foxburrow

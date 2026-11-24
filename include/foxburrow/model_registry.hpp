@@ -124,6 +124,10 @@ enum class ModelKind {
     H3TextEncoder,     // Qwen3-VL-32B truncated to 50 layers (visual.deepstack_merger_list.*)
     H3VideoVAE,        // 3D CNN encoder + ViT3D decoder (decoder.register_tokens)
     H3AudioVAE,        // BigVGAN 32 kHz stereo vocoder (SnakeBeta alpha/beta)
+    // MOSS-Image. Its VAE is the FLUX.2 autoencoder (Flux2VAE); the bundle
+    // names it from [moss], so it needs no kind of its own.
+    MossDiT,           // 5B single-stream DiT (shared_block_modulation + layers.N.proj.*)
+    MossTextEncoder,   // Qwen3.5 (model.language_model.* with Gated DeltaNet layers)
 };
 
 // Map a ModelKind to its top-level family.
@@ -148,6 +152,8 @@ inline ModelFamily family_of(ModelKind k) {
         case ModelKind::H3TextEncoder:
         case ModelKind::H3VideoVAE:
         case ModelKind::H3AudioVAE:        return ModelFamily::MinimaxH3;
+        case ModelKind::MossDiT:
+        case ModelKind::MossTextEncoder:   return ModelFamily::Moss;
         case ModelKind::LoRA:
         case ModelKind::Unknown:
         default:                            return ModelFamily::Unknown;
@@ -244,6 +250,7 @@ public:
         // MiniMax-H3. Scanned RECURSIVELY like the others, which matters here:
         // the four files live in text_encoders/ and vae/ subdirectories.
         std::vector<std::filesystem::path> h3_dirs;
+        std::vector<std::filesystem::path> moss_dirs;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
         // [dirs] reconcile_minutes — how often to walk the tree and pick up

@@ -33,6 +33,10 @@ void register_builtin_families(FamilyRegistry& r) {
         {S::Flux2Dit, S::Flux2Qwen3, S::Flux2Vae}, false,
         vram_coeff::kFlux2DitGateBpp, "flux2_dit", vram_coeff::kFlux2DitReserveBytes});
     r.register_family({
+        ModelFamily::Moss, "moss_dit_sample", {"moss", "moss_hires"},
+        {S::MossDit, S::MossText, S::MossVae}, true,
+        vram_coeff::kMossDitGateBpp, "moss_dit", 5004ull * MiB});
+    r.register_family({
         ModelFamily::LTX, "ltx_dit_sample", {"ltx"},
         {S::LtxGemma, S::LtxConnector, S::LtxDit, S::LtxTae}});
     r.register_family({

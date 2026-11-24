@@ -319,6 +319,13 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
             // {"heun",  "", "Heun", false},
         };
         m["anima"] = anima;
+        // MOSS-Image: the release's Euler on its own schedule (shift 5 snapped to
+        // the training grid) is the default; the other one-eval flow samplers run
+        // on the same schedule. Euler a and ER SDE use the rectified-flow noise.
+        m["moss"] = { {"euler",    "", "Euler",    false},
+                      {"euler_a",  "", "Euler a",  false},
+                      {"dpmpp_2m", "", "DPM++ 2M", false},
+                      {"er_sde",   "", "ER SDE",   false} };
         // Z-Image / Flux2 still run a fixed Euler (sampler choice not wired yet).
         const std::vector<SamplerOption> flow = {
             {"euler", "", "Euler", false},

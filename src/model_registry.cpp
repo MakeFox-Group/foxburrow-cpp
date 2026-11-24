@@ -313,6 +313,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // no cached entry was ever a MOSS file.
     bool moss_dit_modulation = false;
     bool moss_dit_proj = false;
+    bool moss_dit_qkv = false;     // the fused q/k/v the loader requires
     bool moss_te_deltanet = false;
     bool moss_lora_keys = false;
 
@@ -546,6 +547,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
                 if (kv.substr(0, prefix.size()) != prefix) continue;
                 const auto rest = kv.substr(prefix.size());
                 if (rest == "shared_block_modulation.weight") moss_dit_modulation = true;
+                if (rest == "layers.0.proj.qkv.weight") moss_dit_qkv = true;
                 if (rest == "layers.0.proj.ffn_up_gate.weight") moss_dit_proj = true;
             }
             if (k == "model.language_model.layers.0.linear_attn.in_proj_qkv.weight") moss_te_deltanet = true;
@@ -693,7 +695,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
 
     // ---- MOSS-Image classification: before Z-Image, whose LoRA test
     // (diffusion_model.layers.N...lora_A) a MOSS ai-toolkit LoRA also passes. ----
-    if (moss_dit_modulation && moss_dit_proj) { out.kind = ModelKind::MossDiT; return; }
+    if (moss_dit_modulation && moss_dit_proj && moss_dit_qkv) { out.kind = ModelKind::MossDiT; return; }
     if (moss_te_deltanet) { out.kind = ModelKind::MossTextEncoder; return; }
     if (moss_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;

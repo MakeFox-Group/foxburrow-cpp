@@ -71,7 +71,7 @@ struct MossSettings {
     bool sage = true;
 };
 void set_moss_settings(MossSettings settings);
-const MossSettings& moss_settings();
+MossSettings moss_settings();
 std::filesystem::path moss_path(const std::string& relative);
 // The distilled variant's base DiT stem, or empty when `name` is no distilled name.
 std::string moss_distilled_base(const std::string& name);

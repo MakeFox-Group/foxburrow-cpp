@@ -54,8 +54,10 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, int64_t col, int64_t heads,
 // `weight` [C], `scale`/`shift` [C] (one modulation for every token), any float
 // dtype. fp32 math; the normalised value is rounded to x's dtype before the
 // weight, as the reference's norm returns x's dtype. Output `out_dtype` [N, C].
+// `round_normed_bf16`: round the normalised value to bf16 even when x is fp32
+// (the reference's first block, whose residual is still bf16).
 torch::Tensor rms_norm_modulate(const torch::Tensor& x, const torch::Tensor& weight,
                                 const torch::Tensor& scale, const torch::Tensor& shift,
-                                double eps, c10::ScalarType out_dtype);
+                                double eps, c10::ScalarType out_dtype, bool round_normed_bf16 = false);
 
 }  // namespace foxburrow::moss

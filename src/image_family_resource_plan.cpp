@@ -266,6 +266,25 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         if (prepared->moss_text) key << ":moss-text:" << prepared->moss_text->tokens << ':'
                                      << prepared->moss_text->prompts.size();
         key << ":moss-stream=" << runtime_tuning().stream_always("moss_dit");
+        // The daemon's MOSS settings shape the replay (attention path, negative
+        // branch skip, guided steps) and the distilled variant swaps the sampler.
+        const auto settings = moss_settings();
+        key << ":moss-sage=" << settings.sage << ":moss-cfg=" << settings.cfg_interval_low << ','
+            << settings.cfg_interval_high << ":moss-skip=";
+        for (const int layer : settings.uncond_skip_layers) key << layer << ',';
+        key << ":moss-distill=" << (prepared->bundle.moss_distill_time ? prepared->bundle.moss_distill_time.content_tag()
+                                                                       : std::string{});
+        if (prepared->moss_text) {
+            const auto& text = *prepared->moss_text;
+            key << ":moss-layout=" << text.positive << ',' << text.negative << ',' << text.composable;
+            for (const auto& schedule : {&text.base, &text.hires}) {
+                key << '|' << schedule->steps;
+                for (const auto& [end, index] : schedule->positive) key << ",p" << end << '/' << index;
+                for (const auto& [end, index] : schedule->negative) key << ",n" << end << '/' << index;
+            }
+            for (const auto& [weight, index] : text.composable_prompts) key << ",c" << weight << '/' << index;
+            for (const auto& prompt : text.prompts) key << ",t" << prompt.ids.size() << (prompt.bias.empty() ? "" : "b");
+        }
         auto moss_plans = stage.cached_resource_plans(key.str(), [&] {
             const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
             if (!owner) throw std::logic_error("MOSS resource planning lost its owning job");

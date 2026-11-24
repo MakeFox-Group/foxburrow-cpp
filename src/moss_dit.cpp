@@ -46,7 +46,7 @@ torch::Tensor run_linear(nn::Linear& linear, const torch::Tensor& input) {
         if (input.is_meta())
             if (auto* scope = MetaOperatorPlanningScope::current()) {
                 scope->plan().compute_operations += 2.0 * static_cast<double>(in2.size(0)) * group.A.size(0) *
-                    static_cast<double>(in2.size(1) + group.B.size(0));
+                    static_cast<double>(in2.size(1) + out2.size(1));
                 scope->plan().operator_invocations += 2;
             }
         if (group.B.defined() && low.scalar_type() == out2.scalar_type() && out2.is_contiguous()) {
@@ -334,13 +334,22 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         bias.narrow(3, grid, length).copy_(text.bias.reshape({1, 1, 1, length}));
         mask = bias;
     }
+    for (const int layer : skip)
+        if (layer < 0 || layer >= static_cast<int>(layers->size()))
+            throw std::invalid_argument("MOSS skip layer " + std::to_string(layer) + " is outside the DiT's " +
+                                        std::to_string(layers->size()) + " blocks");
     const std::unordered_set<int> skipped(skip.begin(), skip.end());
 
+    bool first_block = true;
     const auto block_forward = [&](std::size_t index) {
         if (skipped.count(static_cast<int>(index))) return;
         auto block = layers->ptr<MossBlockImpl>(index);
         auto& proj = block->proj;
-        auto y = moss::rms_norm_modulate(residual, block->norm1->weight, modulation[1], modulation[0], kNormEps, dtype);
+        // Until the first gated update the reference's residual is still bf16,
+        // so its first norm rounds to bf16 (the residual's values already are).
+        auto y = moss::rms_norm_modulate(residual, block->norm1->weight, modulation[1], modulation[0], kNormEps,
+                                         dtype, /*round_normed_bf16=*/first_block);
+        first_block = false;
         auto qkv = run_linear(proj->qkv, y);
         y = torch::Tensor{};
         auto q = moss::qk_norm_rope(qkv, 0, heads, block->q_norm->weight, cosine, sine, kNormEps);
@@ -438,16 +447,16 @@ std::vector<LoraPreparationTarget> moss_dit_lora_targets(const MossDitConfig& co
 
 MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const PreparedLoraFactors& factors,
                                                torch::Device device) {
+    // Every factor uploads as prepared (the plan's H2D is exactly their bytes);
+    // the stacked A and folded B are then built on the card, where the stage's
+    // metadata replay sees every allocation. No host-side copies.
     std::unordered_map<std::string, nn::LinearImpl*> linears;
     for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
     const auto upload = [&](const torch::Tensor& tensor) {
         return tensor.defined() ? (device.is_meta() ? tensor.to(device) : transfer_prepared_tensor(tensor, device))
                                 : torch::Tensor{};
     };
-    // Each linear's low-rank records: A stacked along the rank, B placed in its
-    // rows and rank columns with the record's scale folded in.
-    struct Pending { std::vector<const PreparedLoraFactor*> factors; };
-    std::unordered_map<const nn::LinearImpl*, Pending> pending;
+    std::unordered_map<const nn::LinearImpl*, std::vector<const PreparedLoraFactor*>> pending;
     MossAdapterScope::Records records;
     for (const auto& factor : factors.records) {
         const auto found = linears.find(factor.module_name);
@@ -455,7 +464,7 @@ MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const Prepare
             throw std::logic_error("MOSS LoRA factor targets no DiT linear: " + factor.module_name);
         auto& group = records[found->second];
         if (factor.A.defined() && factor.B.defined() && !factor.D.defined()) {
-            pending[found->second].factors.push_back(&factor);
+            pending[found->second].push_back(&factor);
             if (factor.bias_delta.defined()) {
                 nn::LinearImpl::LoraRec bias;
                 bias.bias_delta = upload(factor.bias_delta);
@@ -474,35 +483,36 @@ MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const Prepare
             group.other.push_back(std::move(record));
         }
     }
-    for (auto& [linear, entry] : pending) {
-        const auto dtype = entry.factors.front()->A.scalar_type();
-        int64_t rank = 0;
-        for (const auto* f : entry.factors) rank += f->A.size(0);
-        const int64_t outputs = linear->weight_int8.defined() && linear->weight_int8.numel()
-            ? linear->weight_int8_scale.numel() : linear->weight.size(0);
-        // A bf16 stack folds into one zero-padded B (two GEMMs, accumulated in
-        // place). An fp32 stack (the distillation adapter, rank 128) keeps each
+    for (auto& [linear, entries] : pending) {
+        auto& group = records[linear];
+        const auto dtype = entries.front()->A.scalar_type();
+        // A bf16 stack folds into one zero-padded B: two GEMMs, accumulated in
+        // place. An fp32 stack (the distillation adapter, rank 128) keeps each
         // record's own B: its products are fp32 and added per record anyway.
         const bool fold = dtype != torch::kFloat32;
-        auto a = torch::empty({rank, entry.factors.front()->A.size(1)}, torch::TensorOptions().dtype(dtype));
-        torch::Tensor b;
-        if (fold) b = torch::zeros({outputs, rank}, torch::TensorOptions().dtype(dtype));
+        const int64_t outputs = linear->weight_int8.defined() && linear->weight_int8.numel()
+            ? linear->weight_int8_scale.numel() : linear->weight.size(0);
+        std::vector<torch::Tensor> as;
+        int64_t rank = 0;
+        for (const auto* f : entries) { as.push_back(upload(f->A).to(dtype)); rank += f->A.size(0); }
+        group.A = as.size() == 1 ? as.front().contiguous() : at::cat(as, 0);
+        as.clear();
+        if (fold) group.B = torch::zeros({outputs, rank}, torch::TensorOptions().device(device).dtype(dtype));
         int64_t offset = 0;
-        for (const auto* f : entry.factors) {
+        for (const auto* f : entries) {
             const auto r = f->A.size(0);
-            a.narrow(0, offset, r).copy_(f->A);
-            const auto scaled = f->scale == 1.0f ? f->B.to(dtype) : f->B.to(torch::kFloat32).mul(f->scale).to(dtype);
+            auto b = upload(f->B);
+            if (f->scale != 1.0f) b = b.to(torch::kFloat32).mul_(f->scale);
+            b = b.to(dtype);
             if (fold) {
-                auto rows = f->row_size > 0 ? b.narrow(0, f->row_offset, f->row_size) : b;
-                rows.narrow(1, offset, r).copy_(scaled);
-                records[linear].slices.push_back({offset, r, f->row_offset, f->row_size, {}});
+                auto rows = f->row_size > 0 ? group.B.narrow(0, f->row_offset, f->row_size) : group.B;
+                rows.narrow(1, offset, r).copy_(b);
+                group.slices.push_back({offset, r, f->row_offset, f->row_size, {}});
             } else {
-                records[linear].slices.push_back({offset, r, f->row_offset, f->row_size, upload(scaled.contiguous())});
+                group.slices.push_back({offset, r, f->row_offset, f->row_size, b.contiguous()});
             }
             offset += r;
         }
-        records[linear].A = upload(a);
-        if (fold) records[linear].B = upload(b);
     }
     return records;
 }

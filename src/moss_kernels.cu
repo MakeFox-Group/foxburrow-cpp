@@ -227,7 +227,7 @@ __global__ void rms_norm_modulate_kernel(const In* __restrict__ x, const void* _
                                          c10::ScalarType weight_type, const void* __restrict__ scale,
                                          c10::ScalarType scale_type, const void* __restrict__ shift,
                                          c10::ScalarType shift_type, Out* __restrict__ out,
-                                         int cols, float eps)
+                                         int cols, float eps, bool round_bf16)
 {
     const long long row = blockIdx.x;
     const In* source = x + row * cols;
@@ -249,7 +249,8 @@ __global__ void rms_norm_modulate_kernel(const In* __restrict__ x, const void* _
     const float inverse = rsqrtf(partial[0] / static_cast<float>(cols) + eps);
     Out* target = out + row * cols;
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-        const float normed = as_f32(from_f32<In>(as_f32(source[c]) * inverse));
+        float normed = as_f32(from_f32<In>(as_f32(source[c]) * inverse));
+        if (round_bf16) normed = __bfloat162float(__float2bfloat16(normed));
         const float value = normed * load_f32(weight, c, weight_type)
                           * (1.f + load_f32(scale, c, scale_type)) + load_f32(shift, c, shift_type);
         target[c] = from_f32<Out>(value);
@@ -306,6 +307,8 @@ torch::Tensor gated_delta_prefill(const torch::Tensor& conv, const torch::Tensor
     TORCH_CHECK(norm_weight.numel() == kHeadWidth, "gated_delta_prefill: head width 128 only");
     auto out = at::empty({conv.size(0), value_heads * kHeadWidth}, conv.options());
     if (conv.is_meta() || !conv.size(0)) return out;
+    for (const auto* t : {&ab, &z, &A_log, &dt_bias, &norm_weight})
+        TORCH_CHECK(conv.is_cuda() && t->device() == conv.device(), "gated_delta_prefill: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(conv.device());
     const auto a_log = A_log.contiguous(), bias = dt_bias.contiguous(), norm = norm_weight.contiguous();
     gated_delta_prefill_kernel<<<static_cast<unsigned>(value_heads), kHeadWidth, 0,
@@ -330,6 +333,7 @@ torch::Tensor situ(const torch::Tensor& hg) {
     shape.back() = width;
     auto out = at::empty(shape, input.options());
     if (hg.is_meta() || !out.numel()) return out;
+    TORCH_CHECK(hg.is_cuda(), "situ: CUDA only");
     c10::cuda::CUDAGuard guard(hg.device());
     const long long rows = input.numel() / (2 * width);
     const long long total = rows * width;
@@ -357,6 +361,8 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, int64_t col, int64_t heads,
                 sin.scalar_type() == torch::kFloat, "qk_norm_rope: cos/sin must be fp32 [N, 64]");
     auto out = at::empty({1, heads, tokens, kHeadWidth}, x.options());
     if (x.is_meta() || !tokens) return out;
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && cos.device() == x.device() &&
+                sin.device() == x.device(), "qk_norm_rope: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(x.device());
     const auto c = cos.contiguous(), s = sin.contiguous(), w = weight.contiguous();
     const long long warps = tokens * heads;
@@ -376,13 +382,15 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, int64_t col, int64_t heads,
 
 torch::Tensor rms_norm_modulate(const torch::Tensor& x, const torch::Tensor& weight,
                                 const torch::Tensor& scale, const torch::Tensor& shift,
-                                double eps, c10::ScalarType out_dtype) {
+                                double eps, c10::ScalarType out_dtype, bool round_normed_bf16) {
     TORCH_CHECK(x.dim() == 2 && x.is_contiguous(), "rms_norm_modulate: x must be contiguous [N, C]");
     const auto cols = x.size(1);
     TORCH_CHECK(weight.numel() == cols && scale.numel() == cols && shift.numel() == cols,
                 "rms_norm_modulate: weight/scale/shift must hold C values");
     auto out = at::empty({x.size(0), cols}, x.options().dtype(out_dtype));
     if (x.is_meta() || !x.size(0)) return out;
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && scale.device() == x.device() &&
+                shift.device() == x.device(), "rms_norm_modulate: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(x.device());
     const auto w = weight.contiguous(), sc = scale.contiguous(), sh = shift.contiguous();
     const auto stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
@@ -393,7 +401,8 @@ torch::Tensor rms_norm_modulate(const torch::Tensor& x, const torch::Tensor& wei
             rms_norm_modulate_kernel<In, Out><<<static_cast<unsigned>(x.size(0)), 256, 0, stream>>>(
                 reinterpret_cast<const In*>(x.const_data_ptr()), w.const_data_ptr(), w.scalar_type(),
                 sc.const_data_ptr(), sc.scalar_type(), sh.const_data_ptr(), sh.scalar_type(),
-                reinterpret_cast<Out*>(out.mutable_data_ptr()), static_cast<int>(cols), static_cast<float>(eps));
+                reinterpret_cast<Out*>(out.mutable_data_ptr()), static_cast<int>(cols), static_cast<float>(eps),
+                round_normed_bf16);
         });
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();

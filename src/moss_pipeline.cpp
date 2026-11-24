@@ -51,6 +51,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <future>
@@ -74,7 +75,7 @@ void set_moss_settings(MossSettings settings) {
     g_settings = std::move(settings);
 }
 
-const MossSettings& moss_settings() {
+MossSettings moss_settings() {
     std::lock_guard lock(g_settings_mu);
     return g_settings;
 }
@@ -95,10 +96,13 @@ bool moss_distill_available() {
 }
 
 std::string moss_distilled_base(const std::string& name) {
-    const auto& suffix = moss_settings().distill_suffix;
-    if (suffix.empty() || name.size() <= suffix.size() ||
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
-        return {};
+    const auto suffix = moss_settings().distill_suffix;
+    if (suffix.empty() || name.size() <= suffix.size()) return {};
+    // Case-insensitive, as checkpoint names are matched elsewhere.
+    for (std::size_t i = 0; i < suffix.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(name[name.size() - suffix.size() + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i])))
+            return {};
     return name.substr(0, name.size() - suffix.size());
 }
 
@@ -277,6 +281,12 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
     };
     if (detect_regional_keywords(req.positive_prompt))
         throw std::invalid_argument("invalid prompt: regional prompting (ADDCOL/ADDROW) is not supported by MOSS-Image");
+    // The distilled sampler starts from pure noise (its data-space walk has no
+    // partial schedule) and has no hires pass: refuse before any GPU work.
+    if (distilled && !req.init_image.empty())
+        throw std::invalid_argument("invalid request: the 8-step MOSS model does not support img2img, enhance or inpaint");
+    if (distilled && req.hires_upscale > 1.001f)
+        throw std::invalid_argument("invalid request: the 8-step MOSS model has no hires pass");
     result->positive = add(req.positive_prompt);
     result->negative = add(req.negative_prompt);
     const auto schedule = [&](int steps, PreparedMossSchedule& target) {
@@ -905,8 +915,9 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     SharedModuleGuard guard(impl_->dit_mu, impl_->device,
         dit->streamed() ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
     record_module_stream(*dit, impl_->device);
-    const auto stream_release = c10::make_scope_exit([&dit] { dit->end_stream_session(); });
-    if (dit->streamed()) dit->begin_stream_session();
+    const bool streamed = dit->streamed();
+    const auto stream_release = c10::make_scope_exit([&dit, streamed] { if (streamed) dit->end_stream_session(); });
+    if (streamed) dit->begin_stream_session();
 
     // LoRA factors: uploaded for this stage, applied from its scope only.
     MossAdapterScope::Records adapters;
@@ -932,6 +943,22 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         return *slot;
     };
     const auto& schedule = hires ? prepared.hires : prepared.base;
+    if (meta) {
+        // The replay walks two steps only; every prompt the full walk embeds
+        // (each embedding lives for the whole stage) is embedded up front so
+        // the trace prices them all.
+        const bool uses_negative = !distilled_request(req) && std::abs(req.cfg_scale - 1.0f) > 1e-3f;
+        if (prepared.composable)
+            for (const auto& entry : prepared.composable_prompts) (void)conditioning(entry.second);
+        else {
+            (void)conditioning(prepared.positive);
+            for (const auto& entry : schedule.positive) (void)conditioning(entry.second);
+        }
+        if (uses_negative) {
+            (void)conditioning(prepared.negative);
+            for (const auto& entry : schedule.negative) (void)conditioning(entry.second);
+        }
+    }
     const auto pick = [&](const std::vector<std::pair<int, std::size_t>>& entries, std::size_t fallback, int step) {
         for (const auto& [end, index] : entries) if (step + 1 <= end) return index;
         return fallback;
@@ -985,7 +1012,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     const int count = static_cast<int>(sig.size());
     const float cfg = req.cfg_scale;
     const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
-    const auto& settings = moss_settings();
+    const auto settings = moss_settings();
     const bool inpaint_active = !req.init_mask.empty() && !req.init_image.empty();
     if (inpaint_active && (!inpaint.clean.defined() || !inpaint.keep.defined()))
         throw std::logic_error("MOSS inpaint denoise requires staged clean latent and keep mask");
@@ -1287,7 +1314,8 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             plan->resident_weights_bytes = dit_resident;
             plan->initial_h2d_bytes = dit_upload;
             if (factors) {
-                plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes, factors->device_bytes);
+                // Factors upload per stage and fold on the card: the replay's
+                // trace prices their device bytes; only the copy is declared here.
                 for (const auto& record : factors->records)
                     for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
                         if (tensor.defined())
@@ -1378,7 +1406,16 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             const std::uint64_t branches = moss_text.composable ? moss_text.composable_prompts.size() : 1;
             const bool guided = std::abs(request.cfg_scale - 1.0f) > 1e-3f && !distilled_request(request);
             const auto steps = static_cast<std::uint64_t>(std::max(1, schedule.steps));
-            plan->forward_count = steps * (branches + (guided ? 1 : 0));
+            std::uint64_t guided_steps = 0;
+            if (guided) {
+                // As run_sampler: step i's fraction is i / steps over the schedule's points.
+                const auto settings = moss_settings();
+                for (std::uint64_t i = 0; i < steps; ++i) {
+                    const double fraction = static_cast<double>(i) / static_cast<double>(steps);
+                    if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) ++guided_steps;
+                }
+            }
+            plan->forward_count = steps * branches + guided_steps;
             const auto replayed = pipeline.impl_->dit->metadata_forward_count;
             if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
             plan->compute_operations *= static_cast<double>(plan->forward_count) / static_cast<double>(replayed);

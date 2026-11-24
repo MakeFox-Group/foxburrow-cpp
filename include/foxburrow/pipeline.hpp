@@ -79,6 +79,10 @@ struct GenerateParams {
     // Checkpoint short-name. For Z-Image, this is the bundle name (the registry
     // resolves the matching DiT/VAE/text-encoder files together).
     std::string model;
+    // The full-file sha256 the client chose `model` as (owner, 2026-11-24: a
+    // job never runs on a model other than the one chosen). When set, a file of
+    // another hash under the name is refused at the claim; empty: any.
+    std::string model_sha256;
 
     // Optional per-request VAE override. Precedence:
     //   "" (empty)   → use [vae].<family> default from foxburrow.ini (or

@@ -4392,6 +4392,7 @@ GenerateParams parse_generate_query(
 {
     GenerateParams g;
     g.model = get_or<std::string>(q, "model", "");
+    g.model_sha256 = get_or<std::string>(q, "model_sha256", "");
 
     // Per-request VAE override. Sanitize: reject path separators so an HTTP
     // caller can't reach arbitrary files. Bare stems and the special
@@ -4725,6 +4726,17 @@ std::optional<std::string> validate_models_ready(
         if (!c || c->status != HashStatus::Ready) {
             return "checkpoint '" + p.model +
                    "' is not available (unknown or not finished hashing)";
+        }
+        // The file under the name must be the one the client chose: a file
+        // replaced on disk before the bot heard of it is another model.
+        if (!p.model_sha256.empty()
+            && !std::equal(p.model_sha256.begin(), p.model_sha256.end(), c->sha256.begin(), c->sha256.end(),
+                           [](char a, char b) {
+                               return std::tolower(static_cast<unsigned char>(a)) ==
+                                      std::tolower(static_cast<unsigned char>(b));
+                           })) {
+            return "checkpoint '" + p.model + "' on this burrow is file " + c->sha256 +
+                   ", not the requested " + p.model_sha256;
         }
     }
     for (auto& l : p.loras) {

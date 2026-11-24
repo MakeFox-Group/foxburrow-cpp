@@ -152,10 +152,13 @@ struct Flux2VAEBnImpl : torch::nn::Cloneable<Flux2VAEBnImpl> {
         Flux2VAEBnImpl::reset();
     }
     void reset() override {
+        // construction_empty: shape-only (Meta) inside a shape-construction
+        // scope, as every other layer of the module, so a metadata replay can
+        // build the VAE without host storage.
         running_mean = register_parameter("running_mean",
-            torch::empty({channels_}), /*requires_grad=*/false);
+            nn::construction_empty({channels_}), /*requires_grad=*/false);
         running_var  = register_parameter("running_var",
-            torch::empty({channels_}), /*requires_grad=*/false);
+            nn::construction_empty({channels_}), /*requires_grad=*/false);
     }
     torch::Tensor running_mean;
     torch::Tensor running_var;

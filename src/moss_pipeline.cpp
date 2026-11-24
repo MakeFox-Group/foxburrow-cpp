@@ -1236,7 +1236,6 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             plan->resident_weights_bytes = text_resident;
             plan->initial_h2d_bytes = text_upload;
             plan->transient_load_bytes = text_transient;
-            plan->prepared_models.push_back(text_master);
         }
         if (denoise) {
             reference.subkind = ModelSubkind::MossDit;
@@ -1245,9 +1244,7 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             plan->resident_weights_bytes = dit_resident;
             plan->initial_h2d_bytes = dit_upload;
             plan->transient_load_bytes = dit_transient;
-            plan->prepared_models.push_back(dit_master);
             if (factors) {
-                plan->prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
                 plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes, factors->device_bytes);
                 for (const auto& record : factors->records)
                     for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
@@ -1284,7 +1281,16 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
                 pipeline.impl_->vae->to(torch::kMeta, torch::kFloat32);
             }
         }
-        StageResourcePlanScope selection(plan);
+        // The replay's loaders read the prepared masters from the committed
+        // plan, as execution does; the cached declaration carries none (the
+        // caller attaches them per attempt).
+        auto replay_plan = std::make_shared<StageResourcePlan>(*plan);
+        if (text) replay_plan->prepared_models.push_back(text_master);
+        if (denoise) {
+            replay_plan->prepared_models.push_back(dit_master);
+            if (factors) replay_plan->prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
+        }
+        StageResourcePlanScope selection(replay_plan);
         MetaOperatorPlanningScope operators(card.cuda_index(), *plan, card.total_vram_bytes());
         torch::AutoGradMode grad(false);
         MetaAllocationTraceScope trace(512, true);

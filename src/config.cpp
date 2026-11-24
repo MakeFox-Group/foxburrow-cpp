@@ -112,7 +112,7 @@ std::string canonical_gate_op(const std::string& op_tag) {
     if (op_tag.rfind("train_", 0) == 0) return "train_step";
 
     std::string s = op_tag;
-    for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_"}) {
+    for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_", "moss_"}) {
         const std::size_t n = std::char_traits<char>::length(fam);
         if (s.size() > n && s.compare(0, n, fam) == 0) { s = s.substr(n); break; }
     }
@@ -144,7 +144,7 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
 
     // Engine prohibitions are explicit policy. Derived whole-job capabilities
     // cannot forbid a permitted stage simply because another stage is absent.
-    for (const char* family : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_", "ltx_", "h3_"}) {
+    for (const char* family : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_", "moss_", "ltx_", "h3_"}) {
         const auto length = std::char_traits<char>::length(family);
         if (op_tag.size() > length && op_tag.compare(0, length, family) == 0) {
             if (g.deny_capabilities.count(std::string(family, length - 1))) return false;

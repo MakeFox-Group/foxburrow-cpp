@@ -266,7 +266,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         if (prepared->moss_text) key << ":moss-text:" << prepared->moss_text->tokens << ':'
                                      << prepared->moss_text->prompts.size();
         key << ":moss-stream=" << runtime_tuning().stream_always("moss_dit");
-        return stage.cached_resource_plans(key.str(), [&] {
+        auto moss_plans = stage.cached_resource_plans(key.str(), [&] {
             const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
             if (!owner) throw std::logic_error("MOSS resource planning lost its owning job");
             auto request = owner->params();
@@ -276,6 +276,23 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 request.prepared_anima_image = storage->anima_image;
             return MossPipeline::resource_plans(stage, card, inputs, request, width, height);
         });
+        // The prepared masters (and the DiT's LoRA factors) ride each attempt's
+        // plans; the loaders read them from the committed plan.
+        const auto& op = stage.op_tag();
+        std::vector<std::shared_ptr<ModelBase>> owners;
+        if (op == "moss_text_encode") {
+            const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr;
+            if (!master) throw std::logic_error("MOSS plan lost prepared text ownership");
+            owners.push_back(master);
+        } else if (op.find("dit_sample") != std::string::npos) {
+            const auto master = prepared->moss_dit_weights ? prepared->moss_dit_weights->snapshot() : nullptr;
+            if (!master) throw std::logic_error("MOSS plan lost prepared DiT ownership");
+            owners.push_back(master);
+            if (factors_moss) owners.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors_moss));
+        }
+        for (auto& plan : moss_plans)
+            for (const auto& owner : owners) plan.prepared_models.push_back(owner);
+        return moss_plans;
     }
     auto plans = stage.cached_resource_plans(key.str(), [&] {
         if (stage.op_tag().find("text_encode") != std::string::npos)

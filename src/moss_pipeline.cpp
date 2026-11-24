@@ -127,14 +127,15 @@ std::optional<int> moss_offered_steps(const std::filesystem::path& dit) {
     };
     struct stat st {};
     Version version;
-    if (::stat(dit.c_str(), &st) == 0)
+    const bool versioned = ::stat(dit.c_str(), &st) == 0;
+    if (versioned)
         version = Version{st.st_dev, st.st_ino, st.st_size,
                           static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec};
     static std::mutex mu;
     static std::unordered_map<std::string, std::pair<Version, int>> known;
     static std::unordered_map<std::string, Version> reported;
     const auto key = dit.string();
-    {
+    if (versioned) {
         std::lock_guard lock(mu);
         if (const auto it = known.find(key); it != known.end() && it->second.first == version)
             return it->second.second;
@@ -142,7 +143,10 @@ std::optional<int> moss_offered_steps(const std::filesystem::path& dit) {
     try {
         const int steps = moss_baked_steps(ModelSource(dit));
         std::lock_guard lock(mu);
-        known[key] = {version, steps};
+        // (kept only under a real version: a file that could not be stat'ed
+        // is read again next time)
+        if (versioned) known[key] = {version, steps};
+        else known.erase(key);
         reported.erase(key);
         return steps;
     } catch (const std::exception& error) {

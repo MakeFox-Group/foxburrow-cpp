@@ -1669,21 +1669,26 @@ std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
         // this card over its lanes, and only one such job at a time
         // (lanes_admit_locked_); while another card would admit it, it goes there.
         if (entry.takes_lane && member.attempt && job) {
+            const auto* generate_job = dynamic_cast<const GenerateJob*>(job.get());
             std::optional<DitShape> shape;
-            if (const auto* generate = dynamic_cast<const GenerateJob*>(job.get()))
-                shape = dit_shape_for(generate->params(), generate->family());
-            // Whether `card` can run this stage at all: online, policy allows it,
-            // the job is not pinned elsewhere, it has not run out of memory there,
-            // and its DiT is not recorded as never fitting there.
+            if (generate_job) shape = dit_shape_for(generate_job->params(), generate_job->family());
+            // Whether `card` can run this stage at all: online with a working
+            // arena, policy allows it, the job is not pinned elsewhere, it has not
+            // run out of memory there, and its DiT is not recorded as never
+            // fitting there. (Whether a complete plan fits right now is the
+            // claim's to find: too costly to build here for every card.)
             const auto pin = job->pinned_gpu();
             const auto can_run = [&](const Gpu& card) {
                 if (card.power_status() != Power::Online || stage.oom_devices().count(card.cuda_index())) return false;
+                if (!card.arena() || card.arena()->failed_completion()) return false;
                 if (shape && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
                 for (const int lane : card.lane_indices())
                     if ((!pin || *pin == lane) && gpu_stage_allowed(lane, stage)) return true;
                 return false;
             };
-            const auto family = stage.model_ref().family;
+            // The job's family, not the stage's: a VAE or upscale stage of an
+            // image job carries its job's caps and image/video exclusion.
+            const auto family = generate_job ? generate_job->family() : stage.model_ref().family;
             const bool embed = job->kind() == JobKind::Embed;
             bool held_elsewhere = false, runnable_where_held = false, admitted_elsewhere = false;
             for (std::size_t i = 0; i < gpus.card_count(); ++i) {

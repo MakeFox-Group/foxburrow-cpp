@@ -78,6 +78,11 @@ std::filesystem::path moss_path(const std::string& relative);
 inline constexpr int kMossDistillSteps = 8;
 std::string moss_distilled_base(const std::string& name);
 bool moss_distill_available();
+// A DiT file with a distillation baked in (tools/moss_bake_lora.py) names its
+// step count in its __metadata__ (foxburrow_moss_steps); 0 for any other file.
+// It then runs as distilled: that many steps, CFG 1, Euler, no source image
+// and no hires pass. Reads the header only.
+int moss_baked_steps(const ModelSource& dit);
 std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer();
 
 // ---- CPU preparation ----------------------------------------------------------

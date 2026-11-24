@@ -119,9 +119,16 @@ std::vector<ModelEntry> moss_offered_checkpoints(const ModelRegistry& reg) {
     std::vector<ModelEntry> out;
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::MossDiT)) {
         out.push_back(e);
+        // A baked distilled file says its own step count in its header.
+        try {
+            out.back().moss_steps = foxburrow::moss_baked_steps(ModelSource(e.path));
+        } catch (const std::exception&) {
+            out.back().moss_steps = 0;   // unreadable header: offered plain, refused at preparation
+        }
         if (foxburrow::moss_distill_available()) {
             ModelEntry variant = e;
             variant.name += foxburrow::moss_settings().distill_suffix;
+            variant.moss_steps = foxburrow::kMossDistillSteps;
             out.push_back(std::move(variant));
         }
     }
@@ -4091,14 +4098,11 @@ void entry_fill_identity(nlohmann::json& j, const E& e) {
         if (e.sdxl_ztsnr)  j["ztsnr"]  = true;
     }
     if (e.kind == ModelKind::LoRA && !e.lora_arch.empty()) j["arch"] = e.lora_arch;
-    // The 8-step distilled MOSS variant (a DiT offered under "<stem><suffix>",
-    // as the dispatcher resolves it) runs its own step count: the bot refuses
-    // a request far above it with a message the user can act on.
-    if (e.kind == ModelKind::MossDiT && !foxburrow::moss_distilled_base(e.name).empty()) {
-        bool variant = true;
-        if constexpr (requires { e.path; }) variant = e.path.stem().string() != e.name;
-        if (variant) j["steps"] = foxburrow::kMossDistillSteps;
-    }
+    // A distilled MOSS DiT (a baked file, or the virtual variant) runs its own
+    // step count: the bot refuses a request far above it with a message the
+    // user can act on.
+    if constexpr (requires { e.moss_steps; })
+        if (e.kind == ModelKind::MossDiT && e.moss_steps > 0) j["steps"] = e.moss_steps;
 }
 
 // Slim serializer — the DEFAULT wire contract for the REST list endpoints and

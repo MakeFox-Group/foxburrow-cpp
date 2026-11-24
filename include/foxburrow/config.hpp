@@ -1014,7 +1014,9 @@ struct MossConfig {
     std::string text_encoder = "qwen3.5_9b_w4a8_gptq.safetensors";
     std::string vae = "flux2-vae.safetensors";
     std::string tokenizer = "tokenizer/tokenizer.json";
-    std::string distill_dir = "dmd";
+    // The run-time data-space DMD variants (<stem><distill_suffix>): off unless
+    // set. Distilled models ship baked instead (tools/moss_bake_lora.py).
+    std::string distill_dir;
     std::string distill_suffix = "8step";
     std::vector<int> uncond_skip_layers{22};
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;

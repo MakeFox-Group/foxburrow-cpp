@@ -1754,6 +1754,23 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         // and vision tower are never prepared, read or uploaded.
         bundle.text_encoder = ModelSource(moss_path(moss_settings().text_encoder)).selected({kQwen35Prefix});
         bundle.vae = ModelSource(moss_path(moss_settings().vae));
+        // A file with its distillation baked in (tools/moss_bake_lora.py) runs
+        // as it was distilled: its own steps, CFG 1, Euler on the release
+        // schedule. Up to twice its steps is run at its own (owner,
+        // 2026-11-23); more, a source image or a hires pass is refused here,
+        // before any work.
+        if (const int fixed = moss_baked_steps(bundle.primary); fixed > 0) {
+            const std::string what = "invalid request: the " + std::to_string(fixed) + "-step MOSS model ";
+            if (!req.init_image.empty())
+                throw std::invalid_argument(what + "does not support img2img, enhance or inpaint");
+            if (req.hires_upscale > 1.001f) throw std::invalid_argument(what + "has no hires pass");
+            if (req.steps > 2 * fixed)
+                throw std::invalid_argument(what + "runs " + std::to_string(fixed) + " steps; set /steps to " +
+                                            std::to_string(fixed));
+            req.steps = fixed;
+            req.cfg_scale = 1.0f;
+            req.sampler = "euler";
+        }
         // (a distilled name resolves to its base file under another name)
         if (!moss_distilled_base(entry->name).empty() && entry->path.stem().string() != entry->name) {
             const auto dir = moss_path(moss_settings().distill_dir);

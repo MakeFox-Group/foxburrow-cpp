@@ -212,6 +212,11 @@ struct ModelEntry {
     // LoRA architecture string (e.g. "sdxl", "sd15") inferred from key prefixes.
     std::string lora_arch;
 
+    // A MOSS DiT distilled to a fixed step count (a baked file's
+    // foxburrow_moss_steps, or the virtual distilled variant): advertised as
+    // the checkpoint's "steps". Set where MOSS checkpoints are offered.
+    int moss_steps = 0;
+
     // Set on a Failed entry whose own bytes proved it corrupt, at the file
     // version that failed; the sweep skips it until the file changes.
     std::optional<FileVersion> defect_version;

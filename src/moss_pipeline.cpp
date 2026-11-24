@@ -48,6 +48,7 @@
 #include "foxburrow/job.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <charconv>
 #include <c10/util/ScopeExit.h>
 #include <spdlog/spdlog.h>
 
@@ -95,6 +96,18 @@ bool moss_distill_available() {
     return std::filesystem::exists(dir / "lora.safetensors") &&
            std::filesystem::exists(dir / "time_embedding.safetensors") &&
            std::filesystem::exists(dir / "dataspace.safetensors");
+}
+
+int moss_baked_steps(const ModelSource& dit) {
+    const auto& meta = dit.metadata();
+    const auto it = meta.find("foxburrow_moss_steps");
+    if (it == meta.end()) return 0;
+    int steps = 0;
+    const auto* end = it->second.data() + it->second.size();
+    if (std::from_chars(it->second.data(), end, steps).ptr != end || steps < 1 || steps > 64)
+        throw std::runtime_error("MOSS: " + dit.path().filename().string() + " names an invalid foxburrow_moss_steps '" +
+                                 it->second + "'");
+    return steps;
 }
 
 std::string moss_distilled_base(const std::string& name) {

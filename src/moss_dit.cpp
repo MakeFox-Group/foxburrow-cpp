@@ -35,31 +35,39 @@ torch::Tensor run_linear(nn::Linear& linear, const torch::Tensor& input) {
     if (!adapters) return out;
     const auto found = adapters->find(linear.get());
     if (found == adapters->end()) return out;
+    const auto& group = found->second;
     auto in2 = input.reshape({-1, input.size(-1)});
     auto out2 = out.view({-1, out.size(-1)});
-    for (const auto& record : found->second) {
-        torch::Tensor delta;
-        if (record.A.defined() && record.B.defined()) {
-            const auto low = at::mm(in2.to(record.A.scalar_type()), record.A.transpose(0, 1));
-            delta = at::mm(low, record.B.transpose(0, 1));
-            if (input.is_meta())
-                if (auto* scope = MetaOperatorPlanningScope::current()) {
-                    scope->plan().compute_operations += 2.0 * static_cast<double>(in2.size(0)) *
-                        static_cast<double>(record.A.size(0)) *
-                        static_cast<double>(in2.size(1) + record.B.size(0));
-                    scope->plan().operator_invocations += 2;
-                }
-        } else if (record.D.defined()) {
-            delta = at::mm(in2.to(record.D.scalar_type()), record.D.transpose(0, 1));
+    if (group.A.defined()) {
+        // Two GEMMs for the whole stack on this linear: x A^T, then into the
+        // whole (contiguous) output in place.
+        const auto low = at::mm(in2.scalar_type() == group.A.scalar_type() ? in2 : in2.to(group.A.scalar_type()),
+                                group.A.transpose(0, 1));
+        if (input.is_meta())
+            if (auto* scope = MetaOperatorPlanningScope::current()) {
+                scope->plan().compute_operations += 2.0 * static_cast<double>(in2.size(0)) * group.A.size(0) *
+                    static_cast<double>(in2.size(1) + group.B.size(0));
+                scope->plan().operator_invocations += 2;
+            }
+        if (group.B.defined() && low.scalar_type() == out2.scalar_type() && out2.is_contiguous()) {
+            out2.addmm_(low, group.B.transpose(0, 1));
+        } else {
+            for (const auto& slice : group.slices) {
+                auto rows = slice.row_size > 0 ? out2.narrow(1, slice.row_offset, slice.row_size) : out2;
+                auto b = slice.b.defined() ? slice.b
+                    : (slice.row_size > 0 ? group.B.narrow(0, slice.row_offset, slice.row_size) : group.B)
+                          .narrow(1, slice.rank_offset, slice.rank);
+                rows.add_(at::mm(low.narrow(1, slice.rank_offset, slice.rank), b.transpose(0, 1))
+                              .to(rows.scalar_type()));
+            }
         }
-        if (delta.defined()) {
-            auto target = record.row_size > 0 ? out2.narrow(1, record.row_offset, record.row_size) : out2;
-            target.add_(delta.to(out2.scalar_type()), record.scale);
-        }
-        if (record.bias_delta.defined()) {
-            auto target = record.row_size > 0 ? out2.narrow(1, record.row_offset, record.row_size) : out2;
-            target.add_(record.bias_delta.to(out2.scalar_type()), record.scale);
-        }
+    }
+    for (const auto& record : group.other) {
+        auto target = record.row_size > 0 ? out2.narrow(1, record.row_offset, record.row_size) : out2;
+        if (record.D.defined())
+            target.add_(at::mm(in2.to(record.D.scalar_type()), record.D.transpose(0, 1)).to(target.scalar_type()),
+                        record.scale);
+        if (record.bias_delta.defined()) target.add_(record.bias_delta.to(target.scalar_type()), record.scale);
     }
     return out;
 }
@@ -83,12 +91,16 @@ torch::Tensor situ_split(const torch::Tensor& hidden, const torch::Tensor& gate)
         .to(hidden.scalar_type());
 }
 
+// An INT8 linear's buffers in the layout the GEMM reads: the weight already
+// transposed and padded ([Kp, Np], int8_convrot_transposed), as the prepared
+// master holds it, so a restore allocates the final storage once.
 void shell_int8(nn::Linear& linear) {
     torch::NoGradGuard no_grad;
     const auto meta = torch::TensorOptions().device(torch::kMeta);
     const auto n = linear->weight.size(0), k = linear->weight.size(1);
-    linear->use_int8_convrot(torch::empty({n, k}, meta.dtype(torch::kInt8)),
-                             torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+    const auto pad8 = [](int64_t v) { return (v + 7) / 8 * 8; };
+    linear->use_int8_convrot_held(torch::empty({pad8(k), pad8(n)}, meta.dtype(torch::kInt8)),
+                                  torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
     bind_inference_tensor(linear->weight, torch::empty({0}, linear->weight.options()));
 }
 
@@ -188,15 +200,6 @@ void MossDiTImpl::prepare_int8_shell() {
     }
 }
 
-void MossDiTImpl::hold_int8_transposed() {
-    if (!config.int8) return;
-    for (std::size_t i = 0; i < layers->size(); ++i) {
-        auto& proj = layers->ptr<MossBlockImpl>(i)->proj;
-        for (auto* linear : {&proj->qkv, &proj->o, &proj->ffn_up_gate, &proj->ffn_down})
-            (*linear)->hold_int8_transposed();
-    }
-}
-
 std::vector<std::pair<std::string, nn::LinearImpl*>> MossDiTImpl::named_linears() {
     std::vector<std::pair<std::string, nn::LinearImpl*>> out;
     for (const auto& item : named_modules("", /*include_self=*/false))
@@ -273,7 +276,7 @@ MossTextTokens MossDiTImpl::embed_text(const torch::Tensor& context, const torch
 }
 
 torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, const MossTextTokens& text,
-                                   const std::vector<int>& skip) {
+                                   const std::vector<int>& skip, const MossTimeOverride* time_override) {
     torch::NoGradGuard no_grad;
     if (stream_host_ && !streamed_blocks_)
         throw std::logic_error("streamed MOSS forward has no execution session");
@@ -298,21 +301,26 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         }
         embedding = device.is_meta() ? host.to(device) : transfer_prepared_tensor(host, device);
     }
-    const auto time_dtype = time_embedding->first->weight.scalar_type();
-    auto time = run_linear(time_embedding->first, embedding.to(time_dtype));
-    time = torch::silu(time);
-    time = run_linear(time_embedding->second, time).to(torch::kFloat32);
-    // The release runs these in the weight's dtype. The distilled variant's
-    // biases are fp32 replacements ("keep these modules in fp32"): then the
-    // whole projection runs in fp32.
-    const auto project = [&](nn::Linear& linear) {
-        const auto weight_dtype = linear->weight.scalar_type();
-        if (linear->bias.defined() && linear->bias.scalar_type() != weight_dtype)
-            return at::linear(time, linear->weight.to(torch::kFloat32), linear->bias.to(torch::kFloat32));
-        return run_linear(linear, time.to(weight_dtype)).to(torch::kFloat32);
-    };
-    const auto modulation = project(shared_block_modulation).view({6, dim});
-    const auto head = project(video_head_modulation).view({2, dim});
+    torch::Tensor modulation, head;
+    if (time_override && time_override->defined()) {
+        // The distilled variant: its own fp32 time MLP and modulation biases,
+        // the modulation weights themselves in fp32 ("keep these in fp32").
+        const auto& o = *time_override;
+        auto time = at::linear(embedding, o.first_weight, o.first_bias);
+        time = at::linear(torch::silu(time), o.second_weight, o.second_bias);
+        modulation = at::linear(time, shared_block_modulation->weight.to(torch::kFloat32), o.modulation_bias)
+            .view({6, dim});
+        head = at::linear(time, video_head_modulation->weight.to(torch::kFloat32), o.head_bias).view({2, dim});
+    } else {
+        const auto time_dtype = time_embedding->first->weight.scalar_type();
+        auto time = run_linear(time_embedding->first, embedding.to(time_dtype));
+        time = torch::silu(time);
+        time = run_linear(time_embedding->second, time).to(torch::kFloat32);
+        modulation = run_linear(shared_block_modulation,
+            time.to(shared_block_modulation->weight.scalar_type())).to(torch::kFloat32).view({6, dim});
+        head = run_linear(video_head_modulation,
+            time.to(video_head_modulation->weight.scalar_type())).to(torch::kFloat32).view({2, dim});
+    }
 
     // [image | text] in fp32: the reference's fp32 gates carry the residual in fp32.
     auto video = x.flatten(2).transpose(1, 2).squeeze(0).to(dtype).contiguous();
@@ -432,24 +440,69 @@ MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const Prepare
                                                torch::Device device) {
     std::unordered_map<std::string, nn::LinearImpl*> linears;
     for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
+    const auto upload = [&](const torch::Tensor& tensor) {
+        return tensor.defined() ? (device.is_meta() ? tensor.to(device) : transfer_prepared_tensor(tensor, device))
+                                : torch::Tensor{};
+    };
+    // Each linear's low-rank records: A stacked along the rank, B placed in its
+    // rows and rank columns with the record's scale folded in.
+    struct Pending { std::vector<const PreparedLoraFactor*> factors; };
+    std::unordered_map<const nn::LinearImpl*, Pending> pending;
     MossAdapterScope::Records records;
     for (const auto& factor : factors.records) {
         const auto found = linears.find(factor.module_name);
         if (found == linears.end())
             throw std::logic_error("MOSS LoRA factor targets no DiT linear: " + factor.module_name);
-        nn::LinearImpl::LoraRec record;
-        const auto upload = [&](const torch::Tensor& tensor) {
-            return tensor.defined() ? (device.is_meta() ? tensor.to(device) : transfer_prepared_tensor(tensor, device))
-                                    : torch::Tensor{};
-        };
-        record.A = upload(factor.A);
-        record.B = upload(factor.B);
-        record.D = upload(factor.D);
-        record.bias_delta = upload(factor.bias_delta);
-        record.scale = factor.scale;
-        record.row_offset = factor.row_offset;
-        record.row_size = factor.row_size;
-        records[found->second].push_back(std::move(record));
+        auto& group = records[found->second];
+        if (factor.A.defined() && factor.B.defined() && !factor.D.defined()) {
+            pending[found->second].factors.push_back(&factor);
+            if (factor.bias_delta.defined()) {
+                nn::LinearImpl::LoraRec bias;
+                bias.bias_delta = upload(factor.bias_delta);
+                bias.scale = factor.scale;
+                bias.row_offset = factor.row_offset;
+                bias.row_size = factor.row_size;
+                group.other.push_back(std::move(bias));
+            }
+        } else {
+            nn::LinearImpl::LoraRec record;
+            record.D = upload(factor.D);
+            record.bias_delta = upload(factor.bias_delta);
+            record.scale = factor.scale;
+            record.row_offset = factor.row_offset;
+            record.row_size = factor.row_size;
+            group.other.push_back(std::move(record));
+        }
+    }
+    for (auto& [linear, entry] : pending) {
+        const auto dtype = entry.factors.front()->A.scalar_type();
+        int64_t rank = 0;
+        for (const auto* f : entry.factors) rank += f->A.size(0);
+        const int64_t outputs = linear->weight_int8.defined() && linear->weight_int8.numel()
+            ? linear->weight_int8_scale.numel() : linear->weight.size(0);
+        // A bf16 stack folds into one zero-padded B (two GEMMs, accumulated in
+        // place). An fp32 stack (the distillation adapter, rank 128) keeps each
+        // record's own B: its products are fp32 and added per record anyway.
+        const bool fold = dtype != torch::kFloat32;
+        auto a = torch::empty({rank, entry.factors.front()->A.size(1)}, torch::TensorOptions().dtype(dtype));
+        torch::Tensor b;
+        if (fold) b = torch::zeros({outputs, rank}, torch::TensorOptions().dtype(dtype));
+        int64_t offset = 0;
+        for (const auto* f : entry.factors) {
+            const auto r = f->A.size(0);
+            a.narrow(0, offset, r).copy_(f->A);
+            const auto scaled = f->scale == 1.0f ? f->B.to(dtype) : f->B.to(torch::kFloat32).mul(f->scale).to(dtype);
+            if (fold) {
+                auto rows = f->row_size > 0 ? b.narrow(0, f->row_offset, f->row_size) : b;
+                rows.narrow(1, offset, r).copy_(scaled);
+                records[linear].slices.push_back({offset, r, f->row_offset, f->row_size, {}});
+            } else {
+                records[linear].slices.push_back({offset, r, f->row_offset, f->row_size, upload(scaled.contiguous())});
+            }
+            offset += r;
+        }
+        records[linear].A = upload(a);
+        if (fold) records[linear].B = upload(b);
     }
     return records;
 }

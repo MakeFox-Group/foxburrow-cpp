@@ -105,8 +105,6 @@ struct Qwen35TextEncoderImpl : torch::nn::Module {
     // Registers each linear's quantised buffers (shape-only) for a restore by
     // name. Construction scope only.
     void prepare_quantized_shell();
-    // Every INT8 linear's weight held as its GEMM multiplies by it.
-    void hold_int8_transposed();
     // Every linear of the decoder, by module name (for representation checks).
     std::vector<std::pair<std::string, nn::LinearImpl*>> named_linears();
 

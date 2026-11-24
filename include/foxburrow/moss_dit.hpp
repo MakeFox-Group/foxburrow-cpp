@@ -95,12 +95,37 @@ struct MossTextTokens {
     torch::Tensor bias;       // [L] fp32 attention logit bias (log emphasis), or undefined
 };
 
+// The 8-step distillation's replacements for the time MLP and the two
+// modulation biases (fp32). Applied per forward, so the distilled variant runs
+// on the base model's resident DiT instead of a second 5 GB copy.
+struct MossTimeOverride {
+    torch::Tensor first_weight, first_bias, second_weight, second_bias;   // time_embedding.{0,2}
+    torch::Tensor modulation_bias, head_bias;     // shared_block_modulation / video_head_modulation
+    bool defined() const { return first_weight.defined(); }
+};
+
 // At-output adapter records for one denoise, by linear. Installed for the
 // forwards of a stage on the executing thread only: the resident DiT stays
 // shared and immutable, so lanes with different LoRA stacks run it at once.
+// One linear's adapters, grouped for the forward: every low-rank record's A
+// concatenated along the rank (one GEMM of the input for all of them, e.g. a
+// LoRA's q, k and v slices of the fused qkv), each B accumulating straight into
+// its rows of the output; full-delta and bias records as they come.
+struct MossLinearAdapters {
+    torch::Tensor A;                         // [R, in]: every low-rank record's A, stacked
+    torch::Tensor B;                         // [out, R]: each record's B in its rows and rank
+                                             // columns, scale folded in (zero elsewhere);
+                                             // undefined for an fp32 stack (see slices)
+    // Each record's rows and rank columns within B: an fp32 stack (the
+    // distillation adapter) multiplies per record, not through B's zeros.
+    struct Slice { int64_t rank_offset = 0, rank = 0; int row_offset = 0, row_size = 0; torch::Tensor b; };
+    std::vector<Slice> slices;
+    std::vector<nn::LinearImpl::LoraRec> other;   // D / bias-only records
+};
+
 class MossAdapterScope {
 public:
-    using Records = std::unordered_map<const nn::LinearImpl*, std::vector<nn::LinearImpl::LoraRec>>;
+    using Records = std::unordered_map<const nn::LinearImpl*, MossLinearAdapters>;
     explicit MossAdapterScope(const Records* records);
     ~MossAdapterScope();
     MossAdapterScope(const MossAdapterScope&) = delete;
@@ -115,11 +140,10 @@ struct MossDiTImpl : torch::nn::Module {
     MossDiTImpl() = default;
     explicit MossDiTImpl(MossDitConfig config);
 
-    // Registers each block linear's INT8 buffers (shape-only) and empties its
+    // Registers each block linear's INT8 buffers (shape-only) in the layout the
+    // GEMM reads ([Kp, Np], as the prepared master holds them) and empties its
     // Parameter, so a restore binds the buffers. Construction scope only.
     void prepare_int8_shell();
-    // Every INT8 linear's weight held as the GEMM multiplies by it.
-    void hold_int8_transposed();
     // Names of every INT8 / bf16 block linear, for LoRA targeting.
     std::vector<std::pair<std::string, nn::LinearImpl*>> named_linears();
 
@@ -131,7 +155,7 @@ struct MossDiTImpl : torch::nn::Module {
     // forward leaves out (the release's negative-branch skip of block 22).
     // Returns fp32 [1, 128, h, w].
     torch::Tensor forward(const torch::Tensor& x, double timestep, const MossTextTokens& text,
-                          const std::vector<int>& skip = {});
+                          const std::vector<int>& skip = {}, const MossTimeOverride* time_override = nullptr);
 
     // Block streaming: blocks come from the prepared master one at a time.
     void set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,

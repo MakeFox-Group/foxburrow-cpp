@@ -1862,6 +1862,19 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         int8_weight_transposed_ = true;
     }
 
+    // INT8 ConvRot whose weight is ALREADY the [Kp, Np] form the GEMM
+    // multiplies by (int8_convrot_transposed, made once on the host when the
+    // master was prepared), so a restore allocates the final layout directly:
+    // no [N, K] copy on the card, no second allocation in the weight slot.
+    // `scale` is per output channel ([N] or [N, 1]).
+    void use_int8_convrot_held(torch::Tensor packed_transposed, torch::Tensor scale,
+                               int64_t group_size) {
+        TORCH_CHECK(packed_transposed.scalar_type() == torch::kInt8 && packed_transposed.dim() == 2,
+                    "use_int8_convrot_held needs an int8 [Kp, Np] weight");
+        use_int8_convrot(std::move(packed_transposed), std::move(scale), group_size);
+        int8_weight_transposed_ = true;
+    }
+
     // W4A8 (asym_w4a8_int8, symmetric): packed nibbles stay RESIDENT at 4 bits;
     // every forward expands them into a transient int8 [N, K] (caching-allocator
     // recycled) and rides the int8_convrot path. The expansion is bandwidth-only

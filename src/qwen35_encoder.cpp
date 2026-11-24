@@ -39,8 +39,10 @@ void shell_linear(nn::Linear& linear, const std::string& representation, int64_t
     const auto meta = torch::TensorOptions().device(torch::kMeta);
     const auto n = linear->weight.size(0), k = linear->weight.size(1);
     if (representation == "I8") {
-        linear->use_int8_convrot(torch::empty({n, k}, meta.dtype(torch::kInt8)),
-                                 torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+        // The GEMM's [Kp, Np] layout, as the prepared master holds it.
+        const auto pad8 = [](int64_t v) { return (v + 7) / 8 * 8; };
+        linear->use_int8_convrot_held(torch::empty({pad8(k), pad8(n)}, meta.dtype(torch::kInt8)),
+                                      torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
     } else if (representation == "W4A8") {
         linear->use_w4a8(torch::empty({n, k / 2}, meta.dtype(torch::kInt8)),
                          torch::empty({n, k / w4_group}, meta.dtype(torch::kFloat8_e4m3fn)),
@@ -157,12 +159,6 @@ void Qwen35TextEncoderImpl::prepare_quantized_shell() {
         // W4A8: one fp8 scale per 16 input columns (the released file's group).
         for (auto* linear : linears) shell_linear(*linear, config.representation, 16);
     }
-}
-
-void Qwen35TextEncoderImpl::hold_int8_transposed() {
-    if (config.representation != "I8") return;
-    for (auto& [name, linear] : named_linears())
-        if (linear->is_int8_convrot()) linear->hold_int8_transposed();
 }
 
 void Qwen35TextEncoderImpl::set_embedding_source(std::shared_ptr<const Weights> host) {

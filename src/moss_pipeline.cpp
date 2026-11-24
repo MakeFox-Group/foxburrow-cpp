@@ -360,9 +360,9 @@ std::vector<std::pair<std::string, torch::Tensor>> module_tensors(torch::nn::Mod
 }
 
 ContentKey dit_master_key(const PreparedGenerateHost& prepared) {
+    // The distilled variant shares this master: its time MLP and modulation
+    // biases are a per-stage override (MossTimeOverride), not a second DiT.
     std::string identity = prepared.bundle.primary.content_tag() + ":moss-dit-master";
-    if (prepared.bundle.moss_distill_time)
-        identity += ":dmd-time:" + prepared.bundle.moss_distill_time.content_tag();
     return {ModelRef{ModelFamily::Moss, ModelSubkind::MossDit, prepared.label}, payload_hash_of(identity)};
 }
 
@@ -371,41 +371,86 @@ ContentKey text_master_key(const PreparedGenerateHost& prepared) {
             payload_hash_of(prepared.bundle.text_encoder.content_tag() + ":moss-text-master")};
 }
 
-// Builds a master that ALIASES the prepared source storage: no tensor is copied.
+// Builds a master over the prepared source storage: every tensor ALIASES the
+// source, except each INT8 weight, which is transposed (and padded) on the
+// host into the GEMM's [Kp, Np] layout, once, into storage declared up front.
 // `pick` returns the (file, key) a module tensor comes from.
 template <class Pick>
 Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& pick,
                      ModelPool::Preparation& preparation) {
+    const auto tensors = module_tensors(shape);
+    const auto held = [](const std::string& key, const torch::Tensor& like) {
+        return key.ends_with(".weight_int8") && like.scalar_type() == torch::kInt8;
+    };
+    std::size_t transposed_bytes = 0;
+    for (const auto& [module_key, like] : tensors)
+        if (held(module_key, like))
+            transposed_bytes += (static_cast<std::size_t>(like.numel()) + 4095) / 4096 * 4096;
+    // The sources first (preparation protects what it reads before it reserves).
+    std::vector<SafetensorsFile*> files;
+    for (const auto& [module_key, like] : tensors) {
+        auto* file = pick(module_key).first;
+        if (std::find(files.begin(), files.end(), file) == files.end()) files.push_back(file);
+    }
+    if (files.empty()) throw std::logic_error("MOSS " + label + ": empty master");
     std::vector<const void*> protected_sources;
-    std::unique_ptr<Weights> weights;
-    for (const auto& [module_key, like] : module_tensors(shape)) {
+    for (auto* file : files)
+        file->for_each_host_alloc([&](const void* allocation, std::size_t, const void*) {
+            protected_sources.push_back(allocation);
+        });
+    preparation.protect(protected_sources);
+    preparation.reserve(transposed_bytes);
+    auto weights = std::make_unique<Weights>(label, "", c10::kBFloat16, files.front()->home_node());
+    weights->set_storage_allocator(files.front()->storage_allocator());
+    if (transposed_bytes) {
+        weights->retain_preparation(preparation.storage(transposed_bytes));
+        if (!weights->reserve_storage(transposed_bytes))
+            throw std::runtime_error("MOSS " + label + ": cannot allocate the admitted INT8 layout");
+    }
+    for (const auto& [module_key, like] : tensors) {
         auto [file, file_key] = pick(module_key);
         const auto entry = file->get(file_key);
+        const auto stored = entry ? safetensors_dtype_to_torch(entry->dtype) : c10::kByte;
+        if (held(module_key, like)) {
+            if (!entry || entry->shape.size() != 2 || stored != torch::kInt8)
+                throw std::runtime_error("MOSS " + label + ": INT8 weight missing: " + file_key);
+            const auto n = entry->shape[0], k = entry->shape[1];
+            if (like.size(0) != (k + 7) / 8 * 8 || like.size(1) != (n + 7) / 8 * 8)
+                throw std::runtime_error("MOSS " + label + ": INT8 weight of the wrong shape: " + file_key);
+            const auto source = file->materialize_ready(file_key, stored);
+            auto target = weights->allocate_host(like.sizes(), torch::kInt8);
+            if (target.size(0) != k || target.size(1) != n) target.zero_();
+            target.narrow(0, 0, k).narrow(1, 0, n).copy_(source.t());
+            weights->insert(module_key, std::move(target));
+            continue;
+        }
         if (!entry || entry->shape != like.sizes().vec())
             throw std::runtime_error("MOSS " + label + ": tensor missing or of the wrong shape: " + file_key);
-        const auto stored = safetensors_dtype_to_torch(entry->dtype);
         auto tensor = file->materialize_ready(file_key, stored);
-        if (!weights) {
-            weights = std::make_unique<Weights>(label, "", c10::kBFloat16, file->home_node());
-            weights->set_storage_allocator(file->storage_allocator());
-        }
         weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
         weights->insert(module_key, std::move(tensor));
     }
-    if (!weights) throw std::logic_error("MOSS " + label + ": empty master");
-    weights->for_each_host_alloc([&](const void* allocation, std::size_t, const void*) {
-        protected_sources.push_back(allocation);
-    });
-    preparation.protect(protected_sources);
-    preparation.reserve(0);
     return std::move(*weights);
+}
+}  // namespace
+
+namespace {
+// The host storage a master's transposed INT8 weights take (alias_master's layout).
+std::size_t held_int8_bytes(torch::nn::Module& shape) {
+    std::size_t bytes = 0;
+    for (const auto& [key, like] : module_tensors(shape))
+        if (key.ends_with(".weight_int8") && like.scalar_type() == torch::kInt8)
+            bytes += (static_cast<std::size_t>(like.numel()) + 4095) / 4096 * 4096;
+    return bytes;
 }
 }  // namespace
 
 MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
     plan.key = dit_master_key(prepared);
-    return plan;   // aliases the prepared sources: no destination storage
+    auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
+    plan.destination_bytes = plan.peak_bytes = held_int8_bytes(*shape);
+    return plan;
 }
 
 std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared,
@@ -415,12 +460,8 @@ std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGene
     auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
     auto result = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         const auto base = prepared.bundle.primary.read();
-        std::shared_ptr<SafetensorsFile> distill;
-        if (prepared.bundle.moss_distill_time) distill = prepared.bundle.moss_distill_time.read();
         auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
         auto weights = alias_master("dit", *shape, [&](const std::string& module_key) {
-            // The distilled time MLP and modulation biases replace the base's (fp32).
-            if (distill && distill->get(module_key)) return std::pair{distill.get(), module_key};
             return std::pair{base.get(), file_key_for(module_key)};
         }, preparation);
         weights.finalize();
@@ -434,6 +475,8 @@ std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGene
 MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
     plan.key = text_master_key(prepared);
+    auto shape = shape_text(text_config_of(prepared.bundle.text_encoder));
+    plan.destination_bytes = plan.peak_bytes = held_int8_bytes(*shape);
     return plan;
 }
 
@@ -652,7 +695,6 @@ Qwen35TextEncoder& MossPipeline::load_text(const PreparedGenerateHost& prepared)
             const auto stats = restore_module_from_host(*model, *host, device, dtype);
             if (!stats.missing.empty() || !stats.shape_mismatches.empty())
                 throw std::logic_error("MOSS text master and module disagree");
-            model->hold_int8_transposed();
             model->set_embedding_source(host);
         }, "moss", nullptr, {}, {}, 0,
         [owner = std::weak_ptr<PreparedMossWeights>(master)](torch::Device, c10::ScalarType) {
@@ -691,7 +733,6 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                 const auto stats = restore_module_from_host(*model, *host, device, dtype);
                 if (!stats.missing.empty() || !stats.shape_mismatches.empty())
                     throw std::logic_error("MOSS DiT master and module disagree");
-                model->hold_int8_transposed();
                 return;
             }
             // Streamed (dense representation only): everything but the blocks resident.
@@ -901,6 +942,21 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         if (hires) throw std::invalid_argument("invalid request: the 8-step MOSS model has no hires pass");
         const auto& space = moss_distill_space();
         const int steps = std::min<int>(schedule.steps, static_cast<int>(space.step_codes.size()));
+        // The distillation's fp32 time MLP and modulation biases, for this stage.
+        MossTimeOverride time;
+        {
+            const auto file = req.prepared_host->bundle.moss_distill_time.read();
+            const auto take = [&](const char* key) {
+                auto host = file->materialize_ready(key, torch::kFloat32);
+                return meta ? host.to(impl_->device) : transfer_prepared_tensor(host, impl_->device);
+            };
+            time.first_weight = take("time_embedding.0.weight");
+            time.first_bias = take("time_embedding.0.bias");
+            time.second_weight = take("time_embedding.2.weight");
+            time.second_bias = take("time_embedding.2.bias");
+            time.modulation_bias = take("shared_block_modulation.bias");
+            time.head_bias = take("video_head_modulation.bias");
+        }
         auto mix = meta ? space.mix.to(impl_->device) : transfer_prepared_tensor(space.mix, impl_->device);
         auto z = x_init.to(torch::kFloat32);
         auto x0 = torch::zeros_like(z);
@@ -910,12 +966,12 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             torch::Tensor v;
             if (prepared.composable) {
                 for (const auto& [weight, index] : prepared.composable_prompts) {
-                    auto part = dit->forward(x, space.step_codes[static_cast<std::size_t>(r)], conditioning(index));
+                    auto part = dit->forward(x, space.step_codes[static_cast<std::size_t>(r)], conditioning(index), {}, &time);
                     v = v.defined() ? v + weight * part : weight * part;
                 }
             } else {
                 v = dit->forward(x, space.step_codes[static_cast<std::size_t>(r)],
-                                 conditioning(pick(schedule.positive, prepared.positive, r)));
+                                 conditioning(pick(schedule.positive, prepared.positive, r)), {}, &time);
             }
             x0 = z - v;
         }
@@ -1123,15 +1179,6 @@ std::size_t master_bytes(const Weights& weights, const std::function<bool(const 
     return bytes;
 }
 
-// The largest INT8 linear's [N, K] form while hold_int8_transposed builds its
-// held copy: the load's own transient beside the final weights.
-std::size_t int8_hold_transient(torch::nn::Module& module) {
-    std::size_t largest = 0;
-    for (const auto& item : module.named_modules("", false))
-        if (auto* linear = dynamic_cast<nn::LinearImpl*>(item.value().get()); linear && linear->is_int8_convrot())
-            largest = std::max<std::size_t>(largest, linear->weight_int8.nbytes());
-    return largest ? aligned_device_tensor_bytes(largest) : 0;
-}
 }  // namespace
 
 std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
@@ -1170,8 +1217,8 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     if (encode && request.vae_enc_tile_batch > 0) maximum_batch = request.vae_enc_tile_batch;
 
     // Weights are the same for every tile candidate: measured once on Meta.
-    std::size_t text_resident = 0, text_transient = 0, text_upload = 0;
-    std::size_t dit_resident = 0, dit_transient = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0;
+    std::size_t text_resident = 0, text_upload = 0;
+    std::size_t dit_resident = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0;
     std::size_t vae_resident = 0, vae_upload = 0;
     MossDitConfig dit_config;
     std::vector<StreamingLayoutPlan> block_layouts;
@@ -1181,8 +1228,6 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         const auto loaded = restore_module_from_host(*shape, text_master->weights, torch::kMeta, dtype);
         if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
             throw std::logic_error("MOSS text master does not match its module");
-        text_transient = int8_hold_transient(*shape);
-        shape->hold_int8_transposed();
         text_resident = weights.live_bytes();
         text_upload = master_bytes(text_master->weights, [](const std::string& key) {
             return !key.starts_with("embed_tokens."); });
@@ -1194,8 +1239,6 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         const auto loaded = restore_module_from_host(*shape, dit_master->weights, torch::kMeta, dtype);
         if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
             throw std::logic_error("MOSS DiT master does not match its module");
-        dit_transient = int8_hold_transient(*shape);
-        shape->hold_int8_transposed();
         dit_resident = weights.live_bytes();
         dit_upload = master_bytes(dit_master->weights, {});
         dit_block_upload = master_bytes(dit_master->weights, [](const std::string& key) { return key.starts_with("layers."); });
@@ -1236,7 +1279,6 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
                 component_representation_hash(text_master->key().hash, dtype, "moss_text")});
             plan->resident_weights_bytes = text_resident;
             plan->initial_h2d_bytes = text_upload;
-            plan->transient_load_bytes = text_transient;
         }
         if (denoise) {
             reference.subkind = ModelSubkind::MossDit;
@@ -1244,7 +1286,6 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
                 component_representation_hash(dit_master->key().hash, dtype, "moss_dit")});
             plan->resident_weights_bytes = dit_resident;
             plan->initial_h2d_bytes = dit_upload;
-            plan->transient_load_bytes = dit_transient;
             if (factors) {
                 plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes, factors->device_bytes);
                 for (const auto& record : factors->records)
@@ -1269,12 +1310,10 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             if (text) {
                 pipeline.impl_->text = shape_text(text_config_of(prepared.bundle.text_encoder));
                 (void)restore_module_from_host(*pipeline.impl_->text, text_master->weights, torch::kMeta, dtype);
-                pipeline.impl_->text->hold_int8_transposed();
             }
             if (denoise) {
                 pipeline.impl_->dit = shape_dit(dit_config);
                 (void)restore_module_from_host(*pipeline.impl_->dit, dit_master->weights, torch::kMeta, dtype);
-                pipeline.impl_->dit->hold_int8_transposed();
                 pipeline.impl_->dit_payload_held = dit_master->key().hash;
             }
             if (vae) {

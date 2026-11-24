@@ -427,6 +427,9 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
             protected_sources.push_back(allocation);
         });
     preparation.protect(protected_sources);
+    // The pool requires every preparation to declare its new host storage:
+    // none, as the master aliases the file's own.
+    preparation.reserve(0);
     auto weights = std::make_unique<Weights>(label, "", c10::kBFloat16, files.front()->home_node());
     weights->set_storage_allocator(files.front()->storage_allocator());
     for (const auto& [module_key, like] : tensors) {

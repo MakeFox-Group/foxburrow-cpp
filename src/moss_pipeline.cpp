@@ -110,6 +110,21 @@ int moss_baked_steps(const ModelSource& dit) {
     return steps;
 }
 
+std::optional<int> moss_offered_steps(const std::filesystem::path& dit) {
+    try {
+        return moss_baked_steps(ModelSource(dit));
+    } catch (const std::exception& error) {
+        spdlog::warn("moss: {} is not offered: {}", dit.filename().string(), error.what());
+        return std::nullopt;
+    }
+}
+
+bool moss_variant_offered(const std::filesystem::path& dit) {
+    if (!moss_distill_available()) return false;
+    const auto steps = moss_offered_steps(dit);
+    return steps && *steps == 0;
+}
+
 std::string moss_distilled_base(const std::string& name) {
     const auto suffix = moss_settings().distill_suffix;
     if (suffix.empty() || name.size() <= suffix.size()) return {};

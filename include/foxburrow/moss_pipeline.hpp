@@ -33,6 +33,7 @@
 #include <torch/torch.h>
 
 #include <filesystem>
+#include <optional>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -83,6 +84,15 @@ bool moss_distill_available();
 // It then runs that many steps at CFG 1 with Euler in every pass (base,
 // img2img, hires, enhance), whatever the request asks. Reads the header only.
 int moss_baked_steps(const ModelSource& dit);
+// What every listing and lookup offers a DiT file as (one decision for the
+// inventory, the ops advertisement and find_checkpoint): its baked step count
+// (0: a plain DiT), or nullopt when its header cannot be read, and then it is
+// not offered at all.
+std::optional<int> moss_offered_steps(const std::filesystem::path& dit);
+// Whether "<stem><distill_suffix>" (the run-time 8-step variant) is offered
+// for this file: the distillation files are present and the file is a plain,
+// readable DiT (a baked file is already distilled).
+bool moss_variant_offered(const std::filesystem::path& dit);
 std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer();
 
 // ---- CPU preparation ----------------------------------------------------------

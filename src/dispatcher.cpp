@@ -2789,8 +2789,8 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
                 allowed = 0;
             const int lim = card.max_parallel_for(fam_key);
             // <0 = uncapped (no entry); 0 = disabled here. Never raise the count
-            // above the lanes that actually exist.
-            if (lim >= 0) allowed = std::min<std::size_t>(lanes, static_cast<std::size_t>(lim));
+            // above the lanes that actually exist, nor above a refusal just made.
+            if (lim >= 0) allowed = std::min<std::size_t>(allowed, static_cast<std::size_t>(lim));
 
             // SUBTRACT WHAT IS ALREADY RUNNING. This is the difference between
             // advertising a CAP and advertising CAPACITY.
@@ -3518,9 +3518,13 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         // MOSS-Image: its DiTs, and each one's 8-step distilled variant when
         // the distillation files are present. (Its FLUX.2 VAE classifies as a
         // Flux2VAE; the files of [dirs] moss are not offered as FLUX.2.)
+        // The same decision as the inventory (moss_offered_steps): an unreadable
+        // file is not offered, and a baked file has no run-time variant.
         for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT)) {
+            const auto steps = moss_offered_steps(e.path);
+            if (!steps) continue;
             add_if_allowed("moss_checkpoints", e.name);
-            if (moss_distill_available())
+            if (*steps == 0 && moss_distill_available())
                 add_if_allowed("moss_checkpoints", e.name + moss_settings().distill_suffix);
         }
         // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names

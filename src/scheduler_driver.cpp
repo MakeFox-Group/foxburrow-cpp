@@ -1983,6 +1983,27 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     if (const auto pin = peer_owner->pinned_gpu(); pin && *pin != lane) continue;
                     candidate.members.push_back(peer);
                 }
+                // No wider than this card's lanes allow (one job per lane,
+                // Gpu::lanes_admit_locked_): the members already holding a lane
+                // here plus the lanes free. A cohort waiting for peers that can
+                // get no lane here would wait for them for good, and one wider
+                // than the lanes is only refused at the claim.
+                {
+                    const auto lanes = card.lane_indices().size();
+                    const auto occupied = card.occupied_lane_count();
+                    std::size_t holding = 0;
+                    for (const auto& member : candidate.members) {
+                        const auto member_owner = wq.get_job_for_stage(member.stage->id());
+                        if (member_owner && card.has_job_reservation(member_owner->id(), member_owner->attempt_id()))
+                            ++holding;
+                    }
+                    const auto fits = holding + (lanes > occupied ? lanes - occupied : 0);
+                    candidate.width = static_cast<int>(std::min<std::size_t>(
+                        static_cast<std::size_t>(candidate.width), std::max<std::size_t>(1, fits)));
+                    if (candidate.width <= 1) continue;
+                    if (candidate.members.size() > static_cast<std::size_t>(candidate.width))
+                        candidate.members.resize(static_cast<std::size_t>(candidate.width));
+                }
                 candidate.potential = candidate.members.size();
                 for (const auto& peer : future_peers) {
                     if (candidate.potential >= static_cast<std::size_t>(candidate.width)) break;

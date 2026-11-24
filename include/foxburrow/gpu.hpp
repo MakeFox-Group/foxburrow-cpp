@@ -960,6 +960,16 @@ private:
     [[nodiscard]] bool tagger_seat_due_locked_() const;
     // occupied_lane_count with stage_claim_mu_ already held.
     [[nodiscard]] std::size_t occupied_lanes_locked_() const;
+    // One job per lane (try_claim_stage). A claim member's standing, read
+    // before stage_claim_mu_ (the work queue and the other cards lock their own).
+    struct MemberLane {
+        std::string key;            // job@attempt
+        bool takes_lane = true;     // Job::counts_toward_main_lane
+        bool forced_move = false;   // held on another card that cannot run this stage
+    };
+    [[nodiscard]] std::vector<MemberLane> member_lanes_(const Stage& stage) const;
+    // Whether the members new to this card find lanes for themselves here.
+    [[nodiscard]] bool lanes_admit_locked_(const std::vector<MemberLane>& members) const;
     std::unordered_map<std::string, StageClaim> tag_claims_;
     std::atomic<int> tagger_running_{0};
     struct JobReservation {
@@ -972,6 +982,9 @@ private:
         // card's policy row until its final local claim retires: parallel DAG
         // branches may still be executing here during the migration.
         bool moved = false;
+        // The job holds one of the card's lanes (Job::counts_toward_main_lane:
+        // a text embed does not, so it never waits for a lane or takes one).
+        bool takes_lane = true;
     };
     // Per-card job ownership outlives individual stage claims. In particular,
     // video:1 must remain held while a video job moves from text encode through

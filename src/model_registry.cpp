@@ -2390,20 +2390,26 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
 
 std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) const {
     const std::string lname = to_lower(std::string(name));
-    std::shared_lock lock(mu_);
-    auto it = ckpt_by_lname_.find(lname);
-    if (it != ckpt_by_lname_.end()) return *it->second;
-    // A MOSS-Image DiT's 8-step distilled variant: the same file under
-    // "<stem><distill_suffix>" when the distillation files are present. The
-    // entry keeps the requested name; the pipeline reads the variant from it.
-    if (const auto base = moss_distilled_base(std::string(name)); !base.empty() && moss_distill_available()) {
-        auto found = ckpt_by_lname_.find(to_lower(base));
-        if (found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT) {
-            ModelEntry variant = *found->second;
-            variant.name = std::string(name);
-            return variant;
+    std::optional<ModelEntry> variant;
+    {
+        std::shared_lock lock(mu_);
+        auto it = ckpt_by_lname_.find(lname);
+        if (it != ckpt_by_lname_.end()) return *it->second;
+        // A MOSS-Image DiT's 8-step distilled variant: the same file under
+        // "<stem><distill_suffix>" when the distillation files are present. The
+        // entry keeps the requested name; the pipeline reads the variant from it.
+        if (const auto base = moss_distilled_base(std::string(name)); !base.empty() && moss_distill_available()) {
+            auto found = ckpt_by_lname_.find(to_lower(base));
+            if (found != ckpt_by_lname_.end() && found->second->kind == ModelKind::MossDiT) {
+                variant = *found->second;
+                variant->name = std::string(name);
+            }
         }
     }
+    // Only where it is offered (moss_variant_offered: never for a baked file,
+    // which would stack the run-time distillation on its own). The header is
+    // read outside the registry lock.
+    if (variant && moss_variant_offered(variant->path)) return variant;
     return std::nullopt;
 }
 

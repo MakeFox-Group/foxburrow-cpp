@@ -1102,6 +1102,16 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
+    // One job per lane: refused before any planning when there is no lane for
+    // it (checked again, authoritatively, under the claim lock below).
+    const auto member_lanes = member_lanes_(stage);
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        if (!lanes_admit_locked_(member_lanes)) {
+            reason = "every lane of this card is held by another job";
+            return false;
+        }
+    }
     const auto transfer_demand = capture_component_demand(stage);
     auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
     alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
@@ -1239,27 +1249,18 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "configured parallelism limit";
         return false;
     }
-    // ONE JOB PER LANE, whatever its family (owner, 2026-11-24: two jobs never
-    // run in parallel except where a card's parallel_stages and max_parallel
-    // say so). A job's reservation holds its lane through every gap in its DAG,
-    // so a job new to this card starts only on a lane no other job holds. The
-    // bot's openings already said so (Dispatcher: lanes_free); this is where it
-    // is enforced. The 5080 (one lane) admitted a second SDXL, upscale or MOSS
-    // job in the first job's gaps over 5,500 times before this.
-    if (!all_reserved) {
-        std::size_t incoming = 0;
-        for (const auto& key : reservation_keys)
-            if (!job_reservations_.count(key)) ++incoming;
-        if (occupied_lanes_locked_() + incoming > lane_indices_.size()) {
-            reason = "every lane of this card is held by another job";
-            return false;
-        }
+    // ONE JOB PER LANE (lanes_admit_locked_).
+    if (!all_reserved && !lanes_admit_locked_(member_lanes)) {
+        reason = "every lane of this card is held by another job";
+        return false;
     }
     std::vector<std::string> inserted_reservations;
     for (const auto& member : claim_members) {
         const auto key = member.job + "@" + std::to_string(member.attempt);
-        if (job_reservations_.try_emplace(key,
-            JobReservation{member.job, member.attempt, family, false, false, false}).second)
+        JobReservation reservation{member.job, member.attempt, family, false, false, false};
+        for (const auto& entry : member_lanes)
+            if (entry.key == key) reservation.takes_lane = entry.takes_lane;
+        if (job_reservations_.try_emplace(key, std::move(reservation)).second)
             inserted_reservations.push_back(key);
     }
     const auto execution = claim.execution;
@@ -1626,16 +1627,68 @@ std::size_t Gpu::occupied_lane_count() const {
     return occupied_lanes_locked_();
 }
 std::size_t Gpu::occupied_lanes_locked_() const {
-    std::size_t occupied = job_reservations_.size();
+    // A lane-holding job takes one lane for its reservation, and one more for
+    // each further stage of it running here at once (parallel DAG branches).
+    // A job that holds no lane (a text embed) takes none.
+    std::size_t occupied = 0;
+    for (const auto& [key, held] : job_reservations_)
+        if (held.takes_lane) ++occupied;
     std::unordered_map<std::string, std::size_t> claims_by_attempt;
     for (const auto& [id, claim] : stage_claims_)
         for (const auto& member : claim.members)
             ++claims_by_attempt[member.job + "@" + std::to_string(member.attempt)];
     for (const auto& [attempt, claims] : claims_by_attempt) {
-        const std::size_t covered = job_reservations_.count(attempt) ? 1 : 0;
+        const auto held = job_reservations_.find(attempt);
+        if (held != job_reservations_.end() && !held->second.takes_lane) continue;
+        const std::size_t covered = held != job_reservations_.end() ? 1 : 0;
         occupied += claims > covered ? claims - covered : 0;
     }
     return occupied;
+}
+
+std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
+    std::vector<MemberLane> out;
+    for (const auto& member : stage.execution_members()) {
+        MemberLane entry;
+        entry.key = member.job + "@" + std::to_string(member.attempt);
+        const auto job = WorkQueue::instance().get_job_for_stage(member.stage);
+        entry.takes_lane = !job || job->counts_toward_main_lane();
+        // A job that holds another card whose lanes cannot run this stage (its
+        // policy forbids it there, it ran out of memory there, the card went
+        // offline) has to move: it may take this card even when every lane is
+        // held, for the moment until its other card's claims retire. Refusing
+        // it could hold two cards against each other for good (each full, each
+        // job needing the other card next).
+        if (entry.takes_lane && member.attempt) {
+            bool held_elsewhere = false, runnable_there = false;
+            auto& gpus = Gpus::instance();
+            for (std::size_t i = 0; i < gpus.card_count(); ++i) {
+                const auto& card = gpus.card(static_cast<int>(i));
+                if (&card == this || !card.has_job_reservation(member.job, member.attempt)) continue;
+                held_elsewhere = true;
+                if (card.power_status() != Power::Online || stage.oom_devices().count(card.cuda_index()))
+                    continue;
+                for (const int lane : card.lane_indices())
+                    if (gpu_stage_allowed(lane, stage)) runnable_there = true;
+            }
+            entry.forced_move = held_elsewhere && !runnable_there;
+        }
+        out.push_back(std::move(entry));
+    }
+    return out;
+}
+
+bool Gpu::lanes_admit_locked_(const std::vector<MemberLane>& members) const {
+    // ONE JOB PER LANE, whatever its family (owner, 2026-11-24: two jobs never
+    // run on a card at once except where its parallel_stages and max_parallel
+    // say so). A job's reservation holds its lane through every gap in its DAG,
+    // so a job new to this card starts only on a lane no other job holds. The
+    // 5080 (one lane) admitted a second SDXL, upscale or MOSS job in the first
+    // job's gaps over 5,500 times before this was checked here.
+    std::size_t incoming = 0;
+    for (const auto& member : members)
+        if (member.takes_lane && !member.forced_move && !job_reservations_.count(member.key)) ++incoming;
+    return incoming == 0 || occupied_lanes_locked_() + incoming <= lane_indices_.size();
 }
 bool Gpu::has_job_reservation(const std::string& job, std::uint64_t attempt) const {
     std::lock_guard lk(stage_claim_mu_);
@@ -2213,6 +2266,16 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
                              std::uint64_t attempt, std::optional<bool> embed) const {
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
+    // Read before this card's lock (the work queue and other cards lock their own).
+    bool takes_lane = true, held_elsewhere = false;
+    if (!job.empty()) {
+        if (const auto owner = WorkQueue::instance().get_job(job)) takes_lane = owner->counts_toward_main_lane();
+        auto& gpus = Gpus::instance();
+        for (std::size_t i = 0; i < gpus.card_count(); ++i) {
+            const auto& card = gpus.card(static_cast<int>(i));
+            if (&card != this && card.has_job_reservation(job, attempt)) held_elsewhere = true;
+        }
+    }
     std::lock_guard lk(stage_claim_mu_);
     // A card designated to a training job starts nothing new for anyone else:
     // jobs already reserved here finish, every other job waits or goes
@@ -2237,9 +2300,11 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     if (video_demanded() && !family_is_video(family)
         && !(embed_exclusive() && !not_embed)
         && (own.empty() || !job_reservations_.count(own))) return false;
-    // One job per lane (see try_claim_stage): a job new to this card needs a
-    // lane no other job holds.
-    if ((own.empty() || !job_reservations_.count(own))
+    // One job per lane (lanes_admit_locked_): a job new to this card needs a
+    // lane no other job holds. Not asked of a job that holds no lane (a text
+    // embed), nor of one already holding another card: whether it is forced
+    // off that card depends on the stage, which try_claim_stage decides.
+    if (takes_lane && !held_elsewhere && (own.empty() || !job_reservations_.count(own))
         && occupied_lanes_locked_() >= lane_indices_.size()) return false;
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));

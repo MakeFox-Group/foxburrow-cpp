@@ -122,17 +122,12 @@ std::vector<ModelEntry> moss_offered_checkpoints(const ModelRegistry& reg) {
         // whose header cannot be read is not offered: every job on it would fail
         // at preparation, and offering it without its step count would tell the
         // bot it is a plain model.
-        int baked_steps = 0;
-        try {
-            baked_steps = foxburrow::moss_baked_steps(ModelSource(e.path));
-        } catch (const std::exception& error) {
-            spdlog::warn("moss: {} is not offered: {}", e.name, error.what());
-            continue;
-        }
+        const auto baked_steps = foxburrow::moss_offered_steps(e.path);
+        if (!baked_steps) continue;
         out.push_back(e);
-        out.back().moss_steps = baked_steps;
+        out.back().moss_steps = *baked_steps;
         // A baked file is already distilled: no run-time variant of it.
-        if (baked_steps == 0 && foxburrow::moss_distill_available()) {
+        if (*baked_steps == 0 && foxburrow::moss_distill_available()) {
             ModelEntry variant = e;
             variant.name += foxburrow::moss_settings().distill_suffix;
             variant.moss_steps = foxburrow::kMossDistillSteps;

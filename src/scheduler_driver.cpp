@@ -1991,10 +1991,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 {
                     const auto lanes = card.lane_indices().size();
                     const auto occupied = card.occupied_lane_count();
-                    const auto holds_lane = [&](const PooledStage& member) {
+                    std::set<StageId> holders;
+                    for (const auto& member : candidate.members) {
                         const auto member_owner = wq.get_job_for_stage(member.stage->id());
-                        return member_owner
-                            && card.has_job_reservation(member_owner->id(), member_owner->attempt_id());
+                        if (member_owner
+                            && card.has_job_reservation(member_owner->id(), member_owner->attempt_id()))
+                            holders.insert(member.stage->id());
+                    }
+                    const auto holds_lane = [&](const PooledStage& member) {
+                        return holders.count(member.stage->id()) != 0;
                     };
                     // Peers holding a lane here first (after this stage), so a
                     // trim keeps the members that need no lane of their own.

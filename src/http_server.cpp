@@ -1699,6 +1699,16 @@ private:
                     && !reg.is_private_lora(owners.lora->path);
                 if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*checkpoint));
                 if (moss_variant) add_arr.push_back(entry_to_slim_json(*moss_variant));
+                // A MOSS name that changed without its variant offered now (the
+                // file was removed, became baked, or cannot be read) takes the
+                // variant's name with it.
+                // Never the name of a real file (a baked "<stem>8step" beside its
+                // plain "<stem>"), and only where a variant could be offered.
+                else if (owners.checkpoint && owners.checkpoint->kind == ModelKind::MossDiT
+                         && foxburrow::moss_distill_available()) {
+                    const auto variant_name = name + foxburrow::moss_settings().distill_suffix;
+                    if (!reg.find_checkpoint(variant_name)) rm_arr.push_back(variant_name);
+                }
                 if (lora_ready && !rekeyed_to.count(name))
                     add_arr.push_back(entry_to_slim_json(*owners.lora));
                 // Removal is untyped on the wire; a Pending checkpoint cannot

@@ -103,10 +103,15 @@ struct PreparedMossText {
     PreparedMossSchedule base, hires;
     bool composable = false;
     std::vector<std::pair<float, std::size_t>> composable_prompts;
+    // A baked distilled DiT (moss_baked_steps): every stage runs it at these
+    // steps, CFG 1 and Euler, whatever its own copy of the request says.
+    int fixed_steps = 0;
 };
 // `distilled`: the request runs the 8-step distilled sampler (at most 8 steps).
+// `fixed_steps`: the DiT file's baked step count (0: none).
 std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& request,
-                                                          const Qwen3Tokenizer& tokenizer, bool distilled);
+                                                          const Qwen3Tokenizer& tokenizer, bool distilled,
+                                                          int fixed_steps = 0);
 
 // A prepared host master: the component's tensors under its module names.
 class PreparedMossWeights final : public HostOnlyModel {

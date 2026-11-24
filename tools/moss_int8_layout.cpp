@@ -27,7 +27,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s IN.safetensors OUT.safetensors\n", argv[0]);
         return 2;
     }
-    const std::filesystem::path in = argv[1], out = argv[2];
+    // Absolute: the durable write syncs the output's directory, which a bare
+    // file name would leave empty.
+    const std::filesystem::path in = argv[1], out = std::filesystem::absolute(argv[2]);
     std::error_code ec;
     if (std::filesystem::equivalent(in, out, ec)) {
         std::fprintf(stderr, "IN and OUT are the same file\n");

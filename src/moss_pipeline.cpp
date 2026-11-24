@@ -211,10 +211,23 @@ std::vector<double> truncate_schedule(std::vector<double> sig, float strength) {
     return sig;
 }
 
+// A baked distilled DiT's step count, from the prepared text every stage shares
+// (each stage holds its own copy of the request, unaltered).
+int fixed_steps_of(const GenerateParams& req) {
+    return req.prepared_host && req.prepared_host->moss_text ? req.prepared_host->moss_text->fixed_steps : 0;
+}
+
 int requested_steps(const GenerateParams& req, bool hires) {
+    if (!hires)
+        if (const int fixed = fixed_steps_of(req); fixed > 0) return fixed;
     if (hires) return req.hires_steps > 0 ? req.hires_steps : (req.steps > 0 ? req.steps : 50);
     return req.steps > 0 ? req.steps : 50;
 }
+
+// The guidance scale and sampler a request runs at: a baked distilled DiT
+// runs CFG 1 and Euler, as it was distilled.
+float moss_cfg(const GenerateParams& req) { return fixed_steps_of(req) > 0 ? 1.0f : req.cfg_scale; }
+std::string moss_sampler(const GenerateParams& req) { return fixed_steps_of(req) > 0 ? "euler" : req.sampler; }
 }  // namespace
 
 std::vector<double> moss_schedule(const GenerateParams& req, bool hires) {
@@ -228,8 +241,10 @@ std::vector<double> moss_schedule(const GenerateParams& req, bool hires) {
 // ---- prompt preparation -------------------------------------------------------
 
 std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& req,
-                                                          const Qwen3Tokenizer& tokenizer, bool distilled) {
+                                                          const Qwen3Tokenizer& tokenizer, bool distilled,
+                                                          int fixed_steps) {
     auto result = std::make_shared<PreparedMossText>();
+    result->fixed_steps = fixed_steps;
     std::unordered_map<std::string, std::size_t> indices;
     const auto prefix = tokenizer.encode("<|im_start|>user\n");
     const auto suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n");
@@ -318,8 +333,8 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
             for (const auto& entry : negative) target.negative.emplace_back(entry.end_at_step, add(entry.text));
         }
     };
-    const int base_steps = distilled
-        ? std::max(1, std::min<int>(req.steps > 0 ? req.steps : kMossDistillSteps, kMossDistillSteps))
+    const int base_steps = fixed_steps > 0 ? fixed_steps
+        : distilled ? std::max(1, std::min<int>(req.steps > 0 ? req.steps : kMossDistillSteps, kMossDistillSteps))
         : std::max(1, static_cast<int>(moss_schedule(req, false).size()) - 1);
     schedule(base_steps, result->base);
     if (req.hires_upscale > 1.001f)
@@ -970,7 +985,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         // The replay walks two steps only; every prompt the full walk embeds
         // (each embedding lives for the whole stage) is embedded up front so
         // the trace prices them all.
-        const bool uses_negative = !distilled_request(req) && std::abs(req.cfg_scale - 1.0f) > 1e-3f;
+        const bool uses_negative = !distilled_request(req) && std::abs(moss_cfg(req) - 1.0f) > 1e-3f;
         if (prepared.composable)
             for (const auto& entry : prepared.composable_prompts) (void)conditioning(entry.second);
         else {
@@ -1031,7 +1046,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
 
     // ---- the release sampler (and the flow sampler menu) ----
     auto sig = moss_schedule(req, hires);
-    const float cfg = req.cfg_scale;
+    const float cfg = moss_cfg(req);
     const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
     const auto settings = moss_settings();
     // Whether any step of the full walk falls inside the guidance interval: the
@@ -1084,9 +1099,10 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             std::max(0.0, static_cast<double>(req.soft_mask_blend_scale)),
             std::max(0.01, static_cast<double>(req.soft_inpaint_detail_preservation)));
     };
-    if (!sampler_supported("moss", req.sampler))
-        throw std::runtime_error("invalid sampler '" + req.sampler + "' for MOSS-Image models");
-    const auto key = normalize_sampler_key(req.sampler);
+    const auto sampler_name = moss_sampler(req);
+    if (!sampler_supported("moss", sampler_name))
+        throw std::runtime_error("invalid sampler '" + sampler_name + "' for MOSS-Image models");
+    const auto key = normalize_sampler_key(sampler_name);
     const std::vector<float> floats(sig.begin(), sig.end());
     auto sigmas = torch::tensor(floats, torch::TensorOptions().dtype(torch::kFloat32));
     auto generator = make_job_generator(impl_->device, static_cast<std::uint64_t>(request_seed(req)) + 1);
@@ -1098,7 +1114,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     else if (key == "eulera")
         out = sample_euler_ancestral_rf(x, sigmas, denoise, &generator, noise_scale, noise_scale);
     else
-        out = sample(parse_sampler(req.sampler).value_or(Sampler::Euler), x, sigmas, denoise, &generator,
+        out = sample(parse_sampler(sampler_name).value_or(Sampler::Euler), x, sigmas, denoise, &generator,
                      noise_scale, noise_scale);
     release_dit();
     return out;
@@ -1444,7 +1460,7 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             const auto& moss_text = *request.prepared_host->moss_text;
             const auto& schedule = op.find("hires") != std::string::npos ? moss_text.hires : moss_text.base;
             const std::uint64_t branches = moss_text.composable ? moss_text.composable_prompts.size() : 1;
-            const bool guided = std::abs(request.cfg_scale - 1.0f) > 1e-3f && !distilled_request(request);
+            const bool guided = std::abs(moss_cfg(request) - 1.0f) > 1e-3f && !distilled_request(request);
             const auto steps = static_cast<std::uint64_t>(std::max(1, schedule.steps));
             std::uint64_t guided_steps = 0;
             if (guided) {

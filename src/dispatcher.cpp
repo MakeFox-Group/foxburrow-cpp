@@ -1767,6 +1767,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             if (req.steps > 2 * fixed)
                 throw std::invalid_argument(what + "runs " + std::to_string(fixed) + " steps; set /steps to " +
                                             std::to_string(fixed));
+            // (This copy feeds preparation only; every stage reads the step
+            // count from the prepared text: PreparedMossText::fixed_steps.)
             req.steps = fixed;
             req.cfg_scale = 1.0f;
             req.sampler = "euler";
@@ -1907,7 +1909,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     }
     if (family == ModelFamily::Moss) {
         result.moss_text = prepare_moss_text(req, *moss_tokenizer(),
-                                             static_cast<bool>(result.bundle.moss_distill_time));
+                                             static_cast<bool>(result.bundle.moss_distill_time),
+                                             moss_baked_steps(result.bundle.primary));
         result.moss_dit_weights = std::make_shared<PreparedMossPublication>();
         result.moss_text_weights = std::make_shared<PreparedMossPublication>();
         result.dit_lora_factors = std::make_shared<PreparedLoraPublication>();

@@ -336,8 +336,8 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     }
     for (const int layer : skip)
         if (layer < 0 || layer >= static_cast<int>(layers->size()))
-            throw std::invalid_argument("MOSS skip layer " + std::to_string(layer) + " is outside the DiT's " +
-                                        std::to_string(layers->size()) + " blocks");
+            throw std::runtime_error("MOSS config: [moss] uncond_skip_layers block " + std::to_string(layer) +
+                                     " is outside the DiT's " + std::to_string(layers->size()) + " blocks");
     const std::unordered_set<int> skipped(skip.begin(), skip.end());
 
     bool first_block = true;
@@ -345,10 +345,11 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         if (skipped.count(static_cast<int>(index))) return;
         auto block = layers->ptr<MossBlockImpl>(index);
         auto& proj = block->proj;
-        // Until the first gated update the reference's residual is still bf16,
-        // so its first norm rounds to bf16 (the residual's values already are).
+        // Until the first gated update the release's residual is still in the
+        // model dtype, so its first norm is a bf16 norm (the residual's values
+        // already are bf16). MOSS always runs bf16; another dtype keeps fp32.
         auto y = moss::rms_norm_modulate(residual, block->norm1->weight, modulation[1], modulation[0], kNormEps,
-                                         dtype, /*round_normed_bf16=*/first_block);
+                                         dtype, /*round_normed_bf16=*/first_block && dtype == torch::kBFloat16);
         first_block = false;
         auto qkv = run_linear(proj->qkv, y);
         y = torch::Tensor{};
@@ -502,7 +503,8 @@ MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const Prepare
         for (const auto* f : entries) {
             const auto r = f->A.size(0);
             auto b = upload(f->B);
-            if (f->scale != 1.0f) b = b.to(torch::kFloat32).mul_(f->scale);
+            // Out of place: the upload may alias the prepared factor.
+            if (f->scale != 1.0f) b = b.to(torch::kFloat32).mul(f->scale);
             b = b.to(dtype);
             if (fold) {
                 auto rows = f->row_size > 0 ? group.B.narrow(0, f->row_offset, f->row_size) : group.B;

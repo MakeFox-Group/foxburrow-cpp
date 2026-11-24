@@ -1008,11 +1008,18 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
 
     // ---- the release sampler (and the flow sampler menu) ----
     auto sig = moss_schedule(req, hires);
-    if (meta && sig.size() > 3) sig = {sig[0], sig[1], sig.back()};   // every step allocates alike
-    const int count = static_cast<int>(sig.size());
     const float cfg = req.cfg_scale;
     const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
     const auto settings = moss_settings();
+    // Whether any step of the full walk falls inside the guidance interval: the
+    // two-step replay then runs the negative branch, so its peak holds it.
+    bool any_guided_step = false;
+    for (std::size_t i = 0; guided && i + 1 < sig.size(); ++i) {
+        const double fraction = static_cast<double>(i) / static_cast<double>(sig.size() - 1);
+        if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) any_guided_step = true;
+    }
+    if (meta && sig.size() > 3) sig = {sig[0], sig[1], sig.back()};   // every step allocates alike
+    const int count = static_cast<int>(sig.size());
     const bool inpaint_active = !req.init_mask.empty() && !req.init_image.empty();
     if (inpaint_active && (!inpaint.clean.defined() || !inpaint.keep.defined()))
         throw std::logic_error("MOSS inpaint denoise requires staged clean latent and keep mask");
@@ -1040,7 +1047,8 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         } else {
             v = dit->forward(input, timestep, conditioning(pick(schedule.positive, prepared.positive, index)));
         }
-        const bool apply_cfg = guided && fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high;
+        const bool apply_cfg = meta ? any_guided_step
+            : guided && fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high;
         if (apply_cfg) {
             auto uncond = dit->forward(input, timestep, conditioning(pick(schedule.negative, prepared.negative, index)),
                                        settings.uncond_skip_layers);
@@ -1261,6 +1269,11 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     }
     if (denoise) {
         dit_config = dit_config_of(prepared.bundle.primary);
+        // A daemon config fault, refused before any GPU work (not a request error).
+        for (const int layer : moss_settings().uncond_skip_layers)
+            if (layer >= static_cast<int>(dit_config.layers))
+                throw std::runtime_error("MOSS config: [moss] uncond_skip_layers block " + std::to_string(layer) +
+                                         " is outside the DiT's " + std::to_string(dit_config.layers) + " blocks");
         MetaAllocationTraceScope weights(512);
         auto shape = shape_dit(dit_config);
         const auto loaded = restore_module_from_host(*shape, dit_master->weights, torch::kMeta, dtype);

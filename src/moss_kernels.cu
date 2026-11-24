@@ -250,9 +250,15 @@ __global__ void rms_norm_modulate_kernel(const In* __restrict__ x, const void* _
     Out* target = out + row * cols;
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
         float normed = as_f32(from_f32<In>(as_f32(source[c]) * inverse));
-        if (round_bf16) normed = __bfloat162float(__float2bfloat16(normed));
-        const float value = normed * load_f32(weight, c, weight_type)
-                          * (1.f + load_f32(scale, c, scale_type)) + load_f32(shift, c, shift_type);
+        float weighted;
+        if (round_bf16) {
+            // The release's bf16 RMSNorm: y.to(bf16) * weight, a bf16 product.
+            normed = __bfloat162float(__float2bfloat16(normed));
+            weighted = __bfloat162float(__float2bfloat16(normed * load_f32(weight, c, weight_type)));
+        } else {
+            weighted = normed * load_f32(weight, c, weight_type);
+        }
+        const float value = weighted * (1.f + load_f32(scale, c, scale_type)) + load_f32(shift, c, shift_type);
         target[c] = from_f32<Out>(value);
     }
 }

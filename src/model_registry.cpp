@@ -696,6 +696,13 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // ---- MOSS-Image classification: before Z-Image, whose LoRA test
     // (diffusion_model.layers.N...lora_A) a MOSS ai-toolkit LoRA also passes. ----
     if (moss_dit_modulation && moss_dit_proj && moss_dit_qkv) { out.kind = ModelKind::MossDiT; return; }
+    if (moss_dit_modulation && moss_dit_proj) {
+        // A MOSS DiT with separate q/k/v (no fused layers.0.proj.qkv): the
+        // loader reads the fused layout only. Declined, never another family.
+        out.kind = ModelKind::Unknown;
+        unknown_reason = "MOSS-Image DiT with unfused q/k/v (only the fused proj.qkv layout is supported)";
+        return;
+    }
     if (moss_te_deltanet) { out.kind = ModelKind::MossTextEncoder; return; }
     if (moss_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;

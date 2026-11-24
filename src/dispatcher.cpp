@@ -3471,15 +3471,19 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
                 ModelKind::Flux2DiT)) {
             add_if_allowed("flux2_components", e.name);
         }
+        // The MOSS VAE lives in a moss dir; it is MOSS's, not a FLUX.2 component.
+        std::vector<std::filesystem::path> moss_dirs;
+        for (const auto& dir : config_.moss_dirs) {
+            std::error_code dir_ec;
+            auto canonical = std::filesystem::weakly_canonical(dir, dir_ec);
+            if (!dir_ec && !canonical.empty()) moss_dirs.push_back(std::move(canonical));
+        }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::Flux2VAE)) {
             std::error_code ec;
             const auto parent = std::filesystem::weakly_canonical(e.path.parent_path(), ec);
-            const bool moss_file = std::any_of(config_.moss_dirs.begin(), config_.moss_dirs.end(),
-                [&](const auto& dir) {
-                    std::error_code dir_ec;
-                    return std::filesystem::weakly_canonical(dir, dir_ec) == parent;
-                });
+            const bool moss_file = !ec && !parent.empty() &&
+                std::find(moss_dirs.begin(), moss_dirs.end(), parent) != moss_dirs.end();
             if (!moss_file) add_if_allowed("flux2_components", e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(

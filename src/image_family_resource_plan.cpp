@@ -16,6 +16,7 @@
 #include "foxburrow/lora.hpp"
 
 #include <algorithm>
+#include <iomanip>
 #include <sstream>
 
 namespace foxburrow {
@@ -269,6 +270,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         // The daemon's MOSS settings shape the replay (attention path, negative
         // branch skip, guided steps) and the distilled variant swaps the sampler.
         const auto settings = moss_settings();
+        key << std::setprecision(17);
         key << ":moss-sage=" << settings.sage << ":moss-cfg=" << settings.cfg_interval_low << ','
             << settings.cfg_interval_high << ":moss-skip=";
         for (const int layer : settings.uncond_skip_layers) key << layer << ',';

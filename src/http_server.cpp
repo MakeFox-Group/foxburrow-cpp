@@ -1703,13 +1703,14 @@ private:
                 // MOSS file that became baked or cannot be read, or any file that
                 // is gone: the registry no longer says which kind it was) takes
                 // "<name><suffix>" with it. Never the name of a real file (a baked
-                // "<stem>8step" beside its plain "<stem>"), and only where a
-                // variant could be offered at all. A name no client knows is
-                // ignored on removal.
+                // "<stem>8step" beside its plain "<stem>", or a LoRA, whose file
+                // map takes removals too), and only where a variant could be
+                // offered at all. A name no client knows is ignored on removal.
                 else if ((owners.checkpoint ? owners.checkpoint->kind == ModelKind::MossDiT : !owners.lora)
                          && foxburrow::moss_distill_available()) {
                     const auto variant_name = name + foxburrow::moss_settings().distill_suffix;
-                    if (!reg.find_checkpoint(variant_name)) rm_arr.push_back(variant_name);
+                    if (!reg.find_checkpoint(variant_name) && !reg.find_lora(variant_name))
+                        rm_arr.push_back(variant_name);
                 }
                 if (lora_ready && !rekeyed_to.count(name))
                     add_arr.push_back(entry_to_slim_json(*owners.lora));

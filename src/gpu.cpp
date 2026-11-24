@@ -21,6 +21,7 @@
 #include "foxburrow/shared_module_guard.hpp"   // unpoison_device on recovery
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/dit_fit_record.hpp"   // member_lanes_: a DiT that never fits a card
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -1648,30 +1649,48 @@ std::size_t Gpu::occupied_lanes_locked_() const {
 
 std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
     std::vector<MemberLane> out;
+    std::set<std::string> seen;
+    auto& gpus = Gpus::instance();
     for (const auto& member : stage.execution_members()) {
         MemberLane entry;
         entry.key = member.job + "@" + std::to_string(member.attempt);
+        // One lane per job, however many of its stages a composite carries.
+        if (!seen.insert(entry.key).second) continue;
         const auto job = WorkQueue::instance().get_job_for_stage(member.stage);
         entry.takes_lane = !job || job->counts_toward_main_lane();
-        // A job that holds another card whose lanes cannot run this stage (its
-        // policy forbids it there, it ran out of memory there, the card went
-        // offline) has to move: it may take this card even when every lane is
-        // held, for the moment until its other card's claims retire. Refusing
-        // it could hold two cards against each other for good (each full, each
-        // job needing the other card next).
+        // Whether `card` can run this stage at all: online, policy allows it,
+        // it has not run out of memory there, and its DiT is not recorded as
+        // never fitting there.
+        std::optional<DitShape> shape;
+        if (const auto* generate = dynamic_cast<const GenerateJob*>(job.get()))
+            shape = dit_shape_for(generate->params(), generate->family());
+        const auto can_run = [&](const Gpu& card) {
+            if (card.power_status() != Power::Online || stage.oom_devices().count(card.cuda_index())) return false;
+            if (shape && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
+            for (const int lane : card.lane_indices())
+                if (gpu_stage_allowed(lane, stage)) return true;
+            return false;
+        };
+        // A FORCED MOVE. A job holding another card that cannot run this stage
+        // has to move, and when every card that could take it is full, refusing
+        // it everywhere could hold two cards against each other for good (each
+        // full, each job needing the other card next). Only then may it take
+        // this card over its lanes, and only one such job at a time
+        // (lanes_admit_locked_); while any card that can run the stage has a
+        // free lane, it goes there instead.
         if (entry.takes_lane && member.attempt) {
-            bool held_elsewhere = false, runnable_there = false;
-            auto& gpus = Gpus::instance();
+            bool held_elsewhere = false, runnable_where_held = false, free_elsewhere = false;
             for (std::size_t i = 0; i < gpus.card_count(); ++i) {
                 const auto& card = gpus.card(static_cast<int>(i));
-                if (&card == this || !card.has_job_reservation(member.job, member.attempt)) continue;
-                held_elsewhere = true;
-                if (card.power_status() != Power::Online || stage.oom_devices().count(card.cuda_index()))
-                    continue;
-                for (const int lane : card.lane_indices())
-                    if (gpu_stage_allowed(lane, stage)) runnable_there = true;
+                if (&card == this) continue;
+                if (card.has_job_reservation(member.job, member.attempt)) {
+                    held_elsewhere = true;
+                    if (can_run(card)) runnable_where_held = true;
+                } else if (can_run(card) && card.occupied_lane_count() < card.lane_indices().size()) {
+                    free_elsewhere = true;
+                }
             }
-            entry.forced_move = held_elsewhere && !runnable_there;
+            entry.forced_move = held_elsewhere && !runnable_where_held && !free_elsewhere;
         }
         out.push_back(std::move(entry));
     }
@@ -1685,10 +1704,18 @@ bool Gpu::lanes_admit_locked_(const std::vector<MemberLane>& members) const {
     // so a job new to this card starts only on a lane no other job holds. The
     // 5080 (one lane) admitted a second SDXL, upscale or MOSS job in the first
     // job's gaps over 5,500 times before this was checked here.
-    std::size_t incoming = 0;
-    for (const auto& member : members)
-        if (member.takes_lane && !member.forced_move && !job_reservations_.count(member.key)) ++incoming;
-    return incoming == 0 || occupied_lanes_locked_() + incoming <= lane_indices_.size();
+    std::size_t incoming = 0, forced = 0;
+    for (const auto& member : members) {
+        if (!member.takes_lane || job_reservations_.count(member.key)) continue;
+        ++(member.forced_move ? forced : incoming);
+    }
+    if (incoming == 0 && forced == 0) return true;
+    const auto occupied = occupied_lanes_locked_();
+    const auto lanes = lane_indices_.size();
+    // A forced move (member_lanes_) may take the card one job over its lanes,
+    // never further: the next one waits for a job here to finish.
+    if (forced) return incoming == 0 && forced == 1 && occupied <= lanes;
+    return occupied + incoming <= lanes;
 }
 bool Gpu::has_job_reservation(const std::string& job, std::uint64_t attempt) const {
     std::lock_guard lk(stage_claim_mu_);
@@ -2264,11 +2291,17 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
 }
 
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
-                             std::uint64_t attempt, std::optional<bool> embed) const {
+                             std::uint64_t attempt, std::optional<bool> embed, const Stage* stage) const {
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
-    // Read before this card's lock (the work queue and other cards lock their own).
+    // Read before this card's lock (the work queue and other cards lock their
+    // own). With the stage at hand, the lane rule is exactly the claim's
+    // (member_lanes_: a forced move included). Without it, a job already on
+    // another card is left to the claim, which knows the stage.
+    std::optional<std::vector<MemberLane>> member_lanes;
     bool takes_lane = true, held_elsewhere = false;
-    if (!job.empty()) {
+    if (stage) {
+        member_lanes = member_lanes_(*stage);
+    } else if (!job.empty()) {
         if (const auto owner = WorkQueue::instance().get_job(job)) takes_lane = owner->counts_toward_main_lane();
         auto& gpus = Gpus::instance();
         for (std::size_t i = 0; i < gpus.card_count(); ++i) {
@@ -2302,10 +2335,14 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
         && (own.empty() || !job_reservations_.count(own))) return false;
     // One job per lane (lanes_admit_locked_): a job new to this card needs a
     // lane no other job holds. Not asked of a job that holds no lane (a text
-    // embed), nor of one already holding another card: whether it is forced
-    // off that card depends on the stage, which try_claim_stage decides.
-    if (takes_lane && !held_elsewhere && (own.empty() || !job_reservations_.count(own))
-        && occupied_lanes_locked_() >= lane_indices_.size()) return false;
+    // embed).
+    if (own.empty() || !job_reservations_.count(own)) {
+        if (member_lanes) {
+            if (!lanes_admit_locked_(*member_lanes)) return false;
+        } else if (takes_lane && !held_elsewhere && occupied_lanes_locked_() >= lane_indices_.size()) {
+            return false;
+        }
+    }
     if (family == ModelFamily::Unknown) return true;
     const auto family_name = std::string(family_to_string(family));
     // Draining stops new jobs. Existing image owners must finish their DAGs

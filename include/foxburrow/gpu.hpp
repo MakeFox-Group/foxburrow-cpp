@@ -248,7 +248,8 @@ public:
     [[nodiscard]] bool accepts_job_family(ModelFamily family,
                                           const std::string& job = {},
                                           std::uint64_t attempt = 0,
-                                          std::optional<bool> embed = std::nullopt) const;
+                                          std::optional<bool> embed = std::nullopt,
+                                          const Stage* stage = nullptr) const;
 
     // ------- THE CARD'S TAGGER -------
     //

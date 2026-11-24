@@ -503,6 +503,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     Schedulable s;
     s.quiet        = quiet;
     s.stage_id = stage.id();
+    s.stage = &stage;
     s.component_demand = capture_component_demand(stage);
     s.blocked_gpus = blocked_gpus;
     s.unplannable_gpus = unplannable_gpus;
@@ -888,7 +889,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         return sch.sched_class == SchedulingClass::Train
             ? card.accepts_training_job(sch.job_id, sch.attempt_id)
             : card.accepts_job_family(sch.model_ref.family, sch.job_id, sch.attempt_id,
-                                      sch.sched_class == SchedulingClass::Embed);
+                                      sch.sched_class == SchedulingClass::Embed, sch.stage);
     };
     if (sch.plans_for) {
         std::vector<int> candidates;

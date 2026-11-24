@@ -1674,13 +1674,31 @@ private:
             nlohmann::json add_arr = nlohmann::json::array();
             nlohmann::json rm_arr = nlohmann::json::array();
             for (const auto& [name, owners] : current) {
-                const bool checkpoint_ready = owners.checkpoint
-                    && owners.checkpoint->status == HashStatus::Ready;
+                auto checkpoint = owners.checkpoint;
+                bool checkpoint_ready = checkpoint && checkpoint->status == HashStatus::Ready;
+                // A MOSS DiT is offered as the full inventory offers it
+                // (moss_offered_checkpoints): with its baked step count, its
+                // run-time variant beside a plain file, and not at all when its
+                // header cannot be read.
+                std::optional<ModelEntry> moss_variant;
+                if (checkpoint_ready && checkpoint->kind == ModelKind::MossDiT) {
+                    if (const auto steps = foxburrow::moss_offered_steps(checkpoint->path)) {
+                        checkpoint->moss_steps = *steps;
+                        if (*steps == 0 && foxburrow::moss_distill_available()) {
+                            moss_variant = *checkpoint;
+                            moss_variant->name += foxburrow::moss_settings().distill_suffix;
+                            moss_variant->moss_steps = foxburrow::kMossDistillSteps;
+                        }
+                    } else {
+                        checkpoint_ready = false;
+                    }
+                }
                 if (private_only(name) && !checkpoint_ready) continue;
                 // A private LoRA is never an addition by name.
                 const bool lora_ready = owners.lora && owners.lora->status == HashStatus::Ready
                     && !reg.is_private_lora(owners.lora->path);
-                if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*owners.checkpoint));
+                if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*checkpoint));
+                if (moss_variant) add_arr.push_back(entry_to_slim_json(*moss_variant));
                 if (lora_ready && !rekeyed_to.count(name))
                     add_arr.push_back(entry_to_slim_json(*owners.lora));
                 // Removal is untyped on the wire; a Pending checkpoint cannot

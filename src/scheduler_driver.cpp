@@ -1018,7 +1018,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             const bool drain_card = drain != video_drain_card_.end() && drain->second == card.cuda_index();
             if (training.empty() && !drain_card
                 && !card.accepts_job_family(stage->model_ref().family, owner->id(), owner->attempt_id(),
-                                            owner->kind() == JobKind::Embed)) continue;
+                                            owner->kind() == JobKind::Embed, stage.get())) continue;
             if (asked.count(card.cuda_index())) continue;
             if (!inputs) {
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }
@@ -1991,13 +1991,20 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 {
                     const auto lanes = card.lane_indices().size();
                     const auto occupied = card.occupied_lane_count();
-                    std::size_t holding = 0;
-                    for (const auto& member : candidate.members) {
+                    const auto holds_lane = [&](const PooledStage& member) {
                         const auto member_owner = wq.get_job_for_stage(member.stage->id());
-                        if (member_owner && card.has_job_reservation(member_owner->id(), member_owner->attempt_id()))
-                            ++holding;
-                    }
-                    const auto fits = holding + (lanes > occupied ? lanes - occupied : 0);
+                        return member_owner
+                            && card.has_job_reservation(member_owner->id(), member_owner->attempt_id());
+                    };
+                    // Peers holding a lane here first (after this stage), so a
+                    // trim keeps the members that need no lane of their own.
+                    std::stable_partition(candidate.members.begin() + 1, candidate.members.end(), holds_lane);
+                    const auto holding = static_cast<std::size_t>(
+                        std::count_if(candidate.members.begin(), candidate.members.end(), holds_lane));
+                    const auto free = lanes > occupied ? lanes - occupied : 0;
+                    // This stage itself needs a lane here when its job holds none.
+                    if (!holds_lane(candidate.members.front()) && free == 0) continue;
+                    const auto fits = holding + free;
                     candidate.width = static_cast<int>(std::min<std::size_t>(
                         static_cast<std::size_t>(candidate.width), std::max<std::size_t>(1, fits)));
                     if (candidate.width <= 1) continue;

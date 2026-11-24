@@ -55,6 +55,8 @@ struct Schedulable {
     std::function<std::vector<StageResourcePlan>(const Gpu&)> plans_for{};
     std::shared_ptr<const ComponentDemandSnapshot> component_demand;
     std::string stage_id;
+    // The stage being placed, for the duration of place() (Gpu::accepts_job_family's lane rule).
+    const Stage* stage = nullptr;
     // Component keys for model restrictions and exact resident-content scoring.
     std::function<std::vector<ContentKey>(const Gpu&)> keep_keys_for{};
     // How long this work has waited since submit (ms). Drives two-phase urgency:

@@ -111,12 +111,36 @@ int moss_baked_steps(const ModelSource& dit) {
 }
 
 std::optional<int> moss_offered_steps(const std::filesystem::path& dit) {
+    // Asked on every status frame (the ops advertisement) and inventory: the
+    // answer is kept per file until its size or modification time changes, and
+    // an unreadable file is reported once per version, not per frame.
+    struct Known {
+        std::uintmax_t size = 0;
+        std::filesystem::file_time_type modified{};
+        std::optional<int> steps;
+    };
+    static std::mutex mu;
+    static std::unordered_map<std::string, Known> known;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(dit, ec);
+    const auto modified = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(dit, ec);
+    if (!ec) {
+        std::lock_guard lock(mu);
+        if (const auto it = known.find(dit.string());
+            it != known.end() && it->second.size == size && it->second.modified == modified)
+            return it->second.steps;
+    }
+    std::optional<int> steps;
     try {
-        return moss_baked_steps(ModelSource(dit));
+        steps = moss_baked_steps(ModelSource(dit));
     } catch (const std::exception& error) {
         spdlog::warn("moss: {} is not offered: {}", dit.filename().string(), error.what());
-        return std::nullopt;
     }
+    if (!ec) {
+        std::lock_guard lock(mu);
+        known[dit.string()] = Known{size, modified, steps};
+    }
+    return steps;
 }
 
 bool moss_variant_offered(const std::filesystem::path& dit) {

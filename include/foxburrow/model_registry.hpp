@@ -16,7 +16,9 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <cctype>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +26,19 @@
 #include <pthread.h>
 
 namespace foxburrow {
+
+// Whether a file's sha256 is the one a client asked for (owner, 2026-11-24:
+// a job never runs on a model other than the one chosen). Hex, any case; an
+// empty request asks for no particular file.
+inline bool sha256_is_requested(std::string_view requested, std::string_view file) {
+    if (requested.empty()) return true;
+    if (requested.size() != file.size()) return false;
+    for (std::size_t i = 0; i < requested.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(requested[i])) !=
+            std::tolower(static_cast<unsigned char>(file[i])))
+            return false;
+    return true;
+}
 
 // A FAIR (FIFO) reader-writer mutex for the registry lock. Neither readers nor
 // writers are preferred: every lock request takes a monotonically-increasing

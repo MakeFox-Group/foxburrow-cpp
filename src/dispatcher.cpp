@@ -1654,6 +1654,13 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             std::lock_guard<std::mutex> lk(ckpt_resolve_mu_);
             ckpt_resolve_cache_[lname] = *entry;
         }
+        // Again at the run, not only at the claim (validate_models_ready): a
+        // file replaced and rehashed while the job waited is another model.
+        // "accept: " classifies Capacity, so the bot sends the job to a burrow
+        // that has the file it chose.
+        if (!sha256_is_requested(req.model_sha256, entry->sha256))
+            throw std::runtime_error("accept: checkpoint '" + model_name + "' is now file " + entry->sha256 +
+                                     ", not the requested " + req.model_sha256);
     }
     const ModelFamily family = family_of(entry->kind);
 

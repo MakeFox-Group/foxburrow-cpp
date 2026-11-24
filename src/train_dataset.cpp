@@ -301,6 +301,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     else throw std::runtime_error("invalid training family '" + family + "'");
     out.model = field<std::string>(p, "model", "");
     if (out.model.empty()) throw std::runtime_error("invalid training request: model is required");
+    out.model_sha256 = field<std::string>(p, "model_sha256", "");
     // A request lists its pictures (dataset.images, each by the sha256 of its
     // bytes); the list, which is part of what the digest below is taken over,
     // is its dataset.

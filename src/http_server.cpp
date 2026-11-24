@@ -2892,6 +2892,9 @@ void ws_handle_claim(WSSession& session,
             if (!entry || entry->status != foxburrow::HashStatus::Ready)
                 return err("model_not_ready", "checkpoint '" + train.model
                     + "' is not available (unknown or not finished hashing)");
+            if (!foxburrow::sha256_is_requested(train.model_sha256, entry->sha256))
+                return err("model_not_ready", "checkpoint '" + train.model + "' on this burrow is file "
+                    + entry->sha256 + ", not the requested " + train.model_sha256);
             if (family_of(entry->kind) != train.family)
                 return err("bad_params", "checkpoint '" + train.model
                     + "' does not belong to the requested training family");
@@ -4729,12 +4732,7 @@ std::optional<std::string> validate_models_ready(
         }
         // The file under the name must be the one the client chose: a file
         // replaced on disk before the bot heard of it is another model.
-        if (!p.model_sha256.empty()
-            && !std::equal(p.model_sha256.begin(), p.model_sha256.end(), c->sha256.begin(), c->sha256.end(),
-                           [](char a, char b) {
-                               return std::tolower(static_cast<unsigned char>(a)) ==
-                                      std::tolower(static_cast<unsigned char>(b));
-                           })) {
+        if (!foxburrow::sha256_is_requested(p.model_sha256, c->sha256)) {
             return "checkpoint '" + p.model + "' on this burrow is file " + c->sha256 +
                    ", not the requested " + p.model_sha256;
         }

@@ -158,6 +158,7 @@ struct TrainSample {
 struct TrainParams {
     ModelFamily family = ModelFamily::SDXL;
     std::string model;                     // base checkpoint short name
+    std::string model_sha256;              // the base file the client chose (empty: any)
     // The request lists its pictures (its dataset.images), each a file of
     // its own on this burrow (train_picture_path). This is the hash of that
     // list: the dataset's name wherever one is recorded.

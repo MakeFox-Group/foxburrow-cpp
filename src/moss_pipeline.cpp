@@ -69,6 +69,7 @@ std::mutex g_settings_mu;
 MossSettings g_settings;
 constexpr std::int64_t kMaxPromptTokens = 4096;
 constexpr int kLatentStride = 16;        // pixels per latent cell (VAE /8, then the 2x2 patch)
+constexpr int kMossMinVaeTile = 32;      // smallest VAE tile, in /8 latent units (256 px)
 }
 
 void set_moss_settings(MossSettings settings) {
@@ -1253,7 +1254,11 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     if (vae && request.vae_tile_size > 0) tiles = {request.vae_tile_size};
     else if (vae) {
         const int extent = std::max(latent_w, latent_h);
-        for (int tile = extent / 2; tile >= (encode ? 8 : 1); tile /= 2) tiles.push_back(tile);
+        // Never below 32 latent units (256 px): the FLUX.2 VAE's mid-block
+        // attention sees one tile at a time, and smaller tiles (whose 8-unit
+        // overlap collapses to a sliver) leave a visible square grid. Memory
+        // short of a 32 tile is made by eviction, not by smaller tiles.
+        for (int tile = extent / 2; tile >= kMossMinVaeTile; tile /= 2) tiles.push_back(tile);
     }
     const auto* dispatcher = dispatcher_for_generate();
     int maximum_batch = request.vae_tile_batch > 0 ? request.vae_tile_batch

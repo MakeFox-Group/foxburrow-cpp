@@ -697,6 +697,11 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
                 "config: [" + where + "] max_parallel video must be 1; "
                 "video jobs are exclusive for the lifetime of the job");
         }
+        if (key == "moss" && n > 1) {
+            throw std::runtime_error(
+                "config: [" + where + "] max_parallel moss must be 0 or 1; "
+                "never two MOSS-Image jobs on one card");
+        }
         // A tag job takes none of a card's scheduler slots: it runs on the
         // card's tagger, one at a time, and the rest queue there. A cap on
         // it would cap nothing, and a key that silently does nothing reads as

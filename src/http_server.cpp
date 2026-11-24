@@ -4091,6 +4091,14 @@ void entry_fill_identity(nlohmann::json& j, const E& e) {
         if (e.sdxl_ztsnr)  j["ztsnr"]  = true;
     }
     if (e.kind == ModelKind::LoRA && !e.lora_arch.empty()) j["arch"] = e.lora_arch;
+    // The 8-step distilled MOSS variant (a DiT offered under "<stem><suffix>",
+    // as the dispatcher resolves it) runs its own step count: the bot refuses
+    // a request far above it with a message the user can act on.
+    if (e.kind == ModelKind::MossDiT && !foxburrow::moss_distilled_base(e.name).empty()) {
+        bool variant = true;
+        if constexpr (requires { e.path; }) variant = e.path.stem().string() != e.name;
+        if (variant) j["steps"] = foxburrow::kMossDistillSteps;
+    }
 }
 
 // Slim serializer — the DEFAULT wire contract for the REST list endpoints and

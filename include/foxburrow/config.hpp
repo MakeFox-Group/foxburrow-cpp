@@ -1009,7 +1009,9 @@ struct MinimaxH3Config_ {
 // [ltx] — LTX-2.3 (video) family tunables.
 // [moss] — MOSS-Image family settings (files inside [dirs] moss).
 struct MossConfig {
-    std::string text_encoder = "qwen3.5_9b_int8_convrot.safetensors";
+    // W4A8 on every card (owner, 2026-11-23): the INT8 encoder's images at
+    // 3.7 GB on the card instead of 6.6.
+    std::string text_encoder = "qwen3.5_9b_w4a8_gptq.safetensors";
     std::string vae = "flux2-vae.safetensors";
     std::string tokenizer = "tokenizer/tokenizer.json";
     std::string distill_dir = "dmd";
@@ -1553,7 +1555,9 @@ inline int eff_batch_max(const GpuConfig& g, const DefaultsConfig& d) {
 // [defaults] or the card's own section wins.
 inline std::map<std::string, int>
 eff_max_parallel(const GpuConfig& g, const DefaultsConfig& d) {
-    std::map<std::string, int> out = { {"video", 1} };
+    // Built in, whatever the INI says: one video job and one MOSS-Image job per
+    // card (owner, 2026-11-23: never two MOSS jobs on one card).
+    std::map<std::string, int> out = { {"video", 1}, {"moss", 1} };
     for (const auto& [k, v] : d.max_parallel) out[k] = v;
     for (const auto& [k, v] : g.max_parallel) out[k] = v;
     return out;

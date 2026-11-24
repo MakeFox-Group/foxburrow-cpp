@@ -24,6 +24,7 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/moss_dit.hpp"
+#include "foxburrow/moss_int8_layout.hpp"
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/prepared_generate_model.hpp"
@@ -287,6 +288,11 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
         throw std::invalid_argument("invalid request: the 8-step MOSS model does not support img2img, enhance or inpaint");
     if (distilled && req.hires_upscale > 1.001f)
         throw std::invalid_argument("invalid request: the 8-step MOSS model has no hires pass");
+    // Owner, 2026-11-23: up to twice its steps runs at its own 8; more is refused.
+    if (distilled && req.steps > 2 * kMossDistillSteps)
+        throw std::invalid_argument("invalid request: the 8-step MOSS model runs " +
+                                    std::to_string(kMossDistillSteps) + " steps; set /steps to " +
+                                    std::to_string(kMossDistillSteps));
     result->positive = add(req.positive_prompt);
     result->negative = add(req.negative_prompt);
     const auto schedule = [&](int steps, PreparedMossSchedule& target) {
@@ -299,7 +305,7 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
         }
     };
     const int base_steps = distilled
-        ? std::max(1, std::min<int>(req.steps > 0 ? req.steps : 8, 8))
+        ? std::max(1, std::min<int>(req.steps > 0 ? req.steps : kMossDistillSteps, kMossDistillSteps))
         : std::max(1, static_cast<int>(moss_schedule(req, false).size()) - 1);
     schedule(base_steps, result->base);
     if (req.hires_upscale > 1.001f)
@@ -381,22 +387,34 @@ ContentKey text_master_key(const PreparedGenerateHost& prepared) {
             payload_hash_of(prepared.bundle.text_encoder.content_tag() + ":moss-text-master")};
 }
 
+// Whether a module tensor is an INT8 GEMM weight (read as [Kp, Np]).
+bool gemm_int8_weight(const std::string& key, const torch::Tensor& like) {
+    return key.ends_with(".weight_int8") && like.scalar_type() == torch::kInt8;
+}
+
+// A file with INT8 GEMM weights must be in the converted layout: nothing is
+// rebuilt at load (owner, 2026-11-23). Checked at planning, before any read.
+void require_converted_layout(const std::string& label, const ModelSource& source, torch::nn::Module& shape) {
+    bool any = false;
+    for (const auto& [key, like] : module_tensors(shape))
+        if (gemm_int8_weight(key, like)) { any = true; break; }
+    if (!any) return;
+    const auto& meta = source.metadata();
+    const auto it = meta.find(std::string(kMossInt8LayoutKey));
+    if (it == meta.end() || it->second != kMossInt8LayoutValue)
+        throw std::runtime_error("MOSS " + label + ": " + source.path().filename().string() +
+                                 " is in the published INT8 layout; convert it once with "
+                                 "moss_int8_layout (weights are never rebuilt at load)");
+}
+
 // Builds a master over the prepared source storage: every tensor ALIASES the
-// source, except each INT8 weight, which is transposed (and padded) on the
-// host into the GEMM's [Kp, Np] layout, once, into storage declared up front.
-// `pick` returns the (file, key) a module tensor comes from.
+// source, the INT8 weights included (the converted file already stores the
+// GEMM's [Kp, Np] layout). `pick` returns the (file, key) a module tensor
+// comes from.
 template <class Pick>
 Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& pick,
                      ModelPool::Preparation& preparation) {
     const auto tensors = module_tensors(shape);
-    const auto held = [](const std::string& key, const torch::Tensor& like) {
-        return key.ends_with(".weight_int8") && like.scalar_type() == torch::kInt8;
-    };
-    std::size_t transposed_bytes = 0;
-    for (const auto& [module_key, like] : tensors)
-        if (held(module_key, like))
-            transposed_bytes += (static_cast<std::size_t>(like.numel()) + 4095) / 4096 * 4096;
-    // The sources first (preparation protects what it reads before it reserves).
     std::vector<SafetensorsFile*> files;
     for (const auto& [module_key, like] : tensors) {
         auto* file = pick(module_key).first;
@@ -409,30 +427,19 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
             protected_sources.push_back(allocation);
         });
     preparation.protect(protected_sources);
-    preparation.reserve(transposed_bytes);
     auto weights = std::make_unique<Weights>(label, "", c10::kBFloat16, files.front()->home_node());
     weights->set_storage_allocator(files.front()->storage_allocator());
-    if (transposed_bytes) {
-        weights->retain_preparation(preparation.storage(transposed_bytes));
-        if (!weights->reserve_storage(transposed_bytes))
-            throw std::runtime_error("MOSS " + label + ": cannot allocate the admitted INT8 layout");
-    }
     for (const auto& [module_key, like] : tensors) {
         auto [file, file_key] = pick(module_key);
         const auto entry = file->get(file_key);
         const auto stored = entry ? safetensors_dtype_to_torch(entry->dtype) : c10::kByte;
-        if (held(module_key, like)) {
-            if (!entry || entry->shape.size() != 2 || stored != torch::kInt8)
+        if (gemm_int8_weight(module_key, like)) {
+            const auto it = file->metadata().find(std::string(kMossInt8LayoutKey));
+            if (it == file->metadata().end() || it->second != kMossInt8LayoutValue)
+                throw std::runtime_error("MOSS " + label + ": " + file->path().filename().string() +
+                                         " is in the published INT8 layout; convert it once with moss_int8_layout");
+            if (!entry || stored != torch::kInt8)
                 throw std::runtime_error("MOSS " + label + ": INT8 weight missing: " + file_key);
-            const auto n = entry->shape[0], k = entry->shape[1];
-            if (like.size(0) != (k + 7) / 8 * 8 || like.size(1) != (n + 7) / 8 * 8)
-                throw std::runtime_error("MOSS " + label + ": INT8 weight of the wrong shape: " + file_key);
-            const auto source = file->materialize_ready(file_key, stored);
-            auto target = weights->allocate_host(like.sizes(), torch::kInt8);
-            if (target.size(0) != k || target.size(1) != n) target.zero_();
-            target.narrow(0, 0, k).narrow(1, 0, n).copy_(source.t());
-            weights->insert(module_key, std::move(target));
-            continue;
         }
         if (!entry || entry->shape != like.sizes().vec())
             throw std::runtime_error("MOSS " + label + ": tensor missing or of the wrong shape: " + file_key);
@@ -444,22 +451,12 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
 }
 }  // namespace
 
-namespace {
-// The host storage a master's transposed INT8 weights take (alias_master's layout).
-std::size_t held_int8_bytes(torch::nn::Module& shape) {
-    std::size_t bytes = 0;
-    for (const auto& [key, like] : module_tensors(shape))
-        if (key.ends_with(".weight_int8") && like.scalar_type() == torch::kInt8)
-            bytes += (static_cast<std::size_t>(like.numel()) + 4095) / 4096 * 4096;
-    return bytes;
-}
-}  // namespace
-
 MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
     plan.key = dit_master_key(prepared);
     auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
-    plan.destination_bytes = plan.peak_bytes = held_int8_bytes(*shape);
+    require_converted_layout("DiT", prepared.bundle.primary, *shape);
+    plan.destination_bytes = plan.peak_bytes = 0;   // the master aliases the file
     return plan;
 }
 
@@ -486,7 +483,8 @@ MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
     plan.key = text_master_key(prepared);
     auto shape = shape_text(text_config_of(prepared.bundle.text_encoder));
-    plan.destination_bytes = plan.peak_bytes = held_int8_bytes(*shape);
+    require_converted_layout("text encoder", prepared.bundle.text_encoder, *shape);
+    plan.destination_bytes = plan.peak_bytes = 0;   // the master aliases the file
     return plan;
 }
 
@@ -550,15 +548,23 @@ std::vector<LoraPreparationTarget> dit_lora_targets(const PreparedGenerateHost& 
     // Base-dependent adapters (DoRA, OFT, GLoRA, IA3) read the true weight: an
     // INT8 projection is dequantised (rotated back) for them.
     const auto& source = prepared.bundle.primary;
-    clean = [resident, metadata_only, config, &source](const std::string& module, torch::Device device,
-                                                         c10::ScalarType dtype) -> torch::Tensor {
+    // A converted file stores each INT8 weight as [K, N] (moss_int8_layout).
+    const auto layout = source.metadata().find(std::string(kMossInt8LayoutKey));
+    const bool transposed = layout != source.metadata().end() && layout->second == kMossInt8LayoutValue;
+    clean = [resident, metadata_only, transposed, &source](const std::string& module, torch::Device device,
+                                                           c10::ScalarType dtype) -> torch::Tensor {
         const auto key = module + ".weight";
         const auto entry = source.get(key);
         if (!entry) throw std::runtime_error("MOSS LoRA target has no weight: " + key);
-        if (metadata_only)
-            return torch::empty(entry->shape, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
-        if (entry->dtype == "I8") {
+        const bool int8 = entry->dtype == "I8";
+        if (metadata_only) {
+            auto shape = entry->shape;
+            if (int8 && transposed && shape.size() == 2) std::swap(shape[0], shape[1]);
+            return torch::empty(shape, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
+        }
+        if (int8) {
             auto weight = resident->materialize(key).to(device);
+            if (transposed) weight = weight.t().contiguous();
             auto scale = resident->materialize(module + ".weight_scale").to(device);
             return int8cr::dequantize_weight(weight, scale, int8cr::kGroupSize, dtype);
         }

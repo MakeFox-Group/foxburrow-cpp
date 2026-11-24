@@ -74,6 +74,8 @@ void set_moss_settings(MossSettings settings);
 MossSettings moss_settings();
 std::filesystem::path moss_path(const std::string& relative);
 // The distilled variant's base DiT stem, or empty when `name` is no distilled name.
+// The distilled variant's own step count (its data space has one code per step).
+inline constexpr int kMossDistillSteps = 8;
 std::string moss_distilled_base(const std::string& name);
 bool moss_distill_available();
 std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer();

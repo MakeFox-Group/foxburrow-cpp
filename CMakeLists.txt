@@ -724,6 +724,15 @@ target_link_libraries(st_roundtrip PRIVATE
     Threads::Threads
 )
 
+# moss_int8_layout — converts a MOSS-Image INT8 file into the engine's [Kp, Np]
+# weight layout, once, offline (the engine refuses unconverted files).
+add_executable(moss_int8_layout tools/moss_int8_layout.cpp)
+target_link_libraries(moss_int8_layout PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # st_read_check — the parallel cold-read must be byte-identical to a plain
 # read. Compares every tensor against a single-pread ground truth at several
 # (threads, chunk) settings. Takes a real model path, so it is not a default

@@ -1358,7 +1358,8 @@ template <> bool        get_or(const std::unordered_map<std::string, std::string
 //   MOSS      an explicit target exactly (hires_width/hires_height, checked by
 //             parse_generate_query), else width*ratio to the nearest 16
 //   others    width*ratio to the nearest 16 (Anima)
-// never below width*ratio itself. A model the registry cannot resolve is priced
+// (each never below width*ratio itself, except the Z-Image/FLUX.2 floor, which
+// is what they render). A model the registry cannot resolve is priced
 // at the largest of all of them, a target included. All three pre-checks (REST,
 // WS submit, WS claim) use this, so one request gets one price.
 std::pair<long, long> priced_generate_size(const std::unordered_map<std::string, std::string>& q,

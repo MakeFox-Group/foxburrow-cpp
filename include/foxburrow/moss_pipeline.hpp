@@ -156,11 +156,12 @@ struct MossHostPlan {
 // keeps its factors (its fp32 adapter delta is finer than an INT8 row holds).
 bool moss_bakes_dit_loras(const PreparedGenerateHost& prepared);
 MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
-// `factors` builds the stack's factors; called only when a baked master is
-// prepared (not when the pool already holds it).
+// `factors`: the stack's factors, built beforehand when a baked master is not
+// in the pool (null otherwise; a baked master produced without them is a
+// logic error).
 std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
     const PreparedGenerateHost& prepared, const MossHostPlan& plan,
-    const std::function<std::shared_ptr<const PreparedLoraFactors>()>& factors);
+    const std::shared_ptr<const PreparedLoraFactors>& factors);
 MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared);
 std::shared_ptr<PreparedMossWeights> prepare_moss_text_weights(const PreparedGenerateHost& prepared,
                                                                const MossHostPlan& plan);

@@ -2060,9 +2060,28 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
             if (!prepared.moss_dit_weights || !prepared.dit_lora_factors)
                 throw std::logic_error("MOSS preparation has no DiT publication");
             moss_dit_plan = plan_moss_dit_weights(prepared);
-            outputs.push_back({moss_dit_plan->key, moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes});
-            moss_lora_plan = plan_moss_dit_lora(prepared);
-            outputs.push_back({moss_lora_plan->key, moss_lora_plan->destination_bytes, moss_lora_plan->peak_bytes});
+            if (moss_dit_plan->bake) {
+                // A baked master: its factors are built FIRST, only to merge, so they are
+                // quoted before it -- and quoted as nothing when the pool already holds
+                // that master, which the quote then holds through publication (so it
+                // cannot be evicted between this snapshot and the preparation below).
+                moss_lora_plan = *moss_dit_plan->bake;
+                const auto master = moss_dit_plan->key;
+                const auto lora = *moss_lora_plan;
+                outputs.push_back({lora.key, lora.destination_bytes, lora.peak_bytes, [master, lora] {
+                    ModelSource::PreparationOutput::Quote quote{lora.destination_bytes, lora.peak_bytes, {}, {}};
+                    if (auto held = ModelCache::system().pool_for(ModelType::of(master.ref)).get(master)) {
+                        quote = {};
+                        quote.holds.push_back(std::move(held));
+                    }
+                    return quote;
+                }});
+                outputs.push_back({moss_dit_plan->key, moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes});
+            } else {
+                outputs.push_back({moss_dit_plan->key, moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes});
+                moss_lora_plan = plan_moss_dit_lora(prepared);
+                outputs.push_back({moss_lora_plan->key, moss_lora_plan->destination_bytes, moss_lora_plan->peak_bytes});
+            }
         }
     }
     if (ltx_text_plan) {
@@ -2150,11 +2169,24 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 prepared.moss_text_weights->publish(weights);
             }
             if (moss_dit_plan) {
-                // A baked master carries its LoRAs: the factors are built only to
-                // merge (and only when the pool does not hold that master), and are
-                // never published, so the DiT applies nothing at run time.
-                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan,
-                    [&] { return prepare_moss_dit_lora(prepared, *moss_lora_plan); });
+                // A baked master carries its LoRAs: its factors are built first (as
+                // quoted), only when the pool lacks that master (held from here, so
+                // it stays), only to merge; never published, so the DiT applies
+                // nothing at run time, and dropped from the pool once merged.
+                std::shared_ptr<const PreparedLoraFactors> bake_factors;
+                std::shared_ptr<ModelBase> warm_master;
+                if (moss_dit_plan->bake) {
+                    warm_master = ModelCache::system().pool_for(ModelType::of(moss_dit_plan->key.ref))
+                        .get(moss_dit_plan->key);
+                    if (!warm_master) bake_factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
+                }
+                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan, bake_factors);
+                warm_master.reset();
+                if (bake_factors) {
+                    const auto key = bake_factors->key();
+                    bake_factors.reset();
+                    ModelCache::system().pool_for(key.type()).erase(key);
+                }
                 storage->owners.push_back(weights);
                 prepared.moss_dit_weights->publish(weights);
                 if (!moss_dit_plan->bake) {

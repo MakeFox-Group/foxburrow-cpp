@@ -771,7 +771,7 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
 
 std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
     const PreparedGenerateHost& prepared, const MossHostPlan& plan,
-    const std::function<std::shared_ptr<const PreparedLoraFactors>()>& factors) {
+    const std::shared_ptr<const PreparedLoraFactors>& factors) {
     if (plan.bake.has_value() != moss_bakes_dit_loras(prepared) ||
         (!plan.bake && plan.key != dit_master_key(prepared)))
         throw std::logic_error("MOSS DiT master differs from its preparation identity");
@@ -785,8 +785,8 @@ std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
         std::optional<Weights> baked;
         if (plan.bake) {
             const auto begin = std::chrono::steady_clock::now();
-            const auto stack = factors ? factors() : nullptr;
-            if (!stack) throw std::logic_error("MOSS LoRA bake has no factors");
+            const auto& stack = factors;
+            if (!stack) throw std::logic_error("MOSS LoRA bake has no factors (the master left the pool after planning)");
             const auto modules = moss_bake_modules(*shape, *plan.bake);
             baked.emplace(bake_moss_dit(weights, *stack, modules, plan.destination_bytes, plan.bake_workers, preparation));
             spdlog::info("[moss-bake] {}: {} LoRA(s) merged into {} DiT modules on {} CPU workers in {:.1f}s "

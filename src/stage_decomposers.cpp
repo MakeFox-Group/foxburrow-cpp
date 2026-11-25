@@ -3228,16 +3228,30 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         const auto owner = std::dynamic_pointer_cast<GenerateJob>(
             WorkQueue::instance().get_job_for_stage(stage.id()));
         if (!owner) return;
-        auto request = owner->params();
-        if (!request.init_image.empty() || !request.init_mask.empty() || request.hires_upscale > 1.001f) return;
-        // The starting latent: 128 channels, a sixteenth of the picture a side.
+        {
+            // (read in place: nothing of the request is copied unless the asking is taken up)
+            const auto& peek = owner->params();
+            if (!peek.init_image.empty() || !peek.init_mask.empty() || peek.hires_upscale > 1.001f) return;
+        }
+        // The starting latent: 128 channels, a sixteenth of the picture a side,
+        // exactly as the pipeline rounds it.
         const auto latent = inputs[1].sizes().vec();
-        if (latent.size() < 2 || latent[latent.size() - 2] * 16 < height - 15
-            || latent[latent.size() - 1] * 16 < width - 15) return;
+        if (latent.size() < 2 || latent[latent.size() - 2] != (height + 8) / 16
+            || latent[latent.size() - 1] != (width + 8) / 16) return;
         const std::size_t text = static_cast<std::size_t>(inputs[0].numel());
+        // Everything that shapes the plans is in the key (as the MOSS plan cache
+        // key has it): attention path, weight streaming, guidance interval, the
+        // negative branch's skipped layers, the distilled variant. The replay
+        // samples with Euler, the lightest sampler: a heavier one is judged at
+        // placement by its own exact plan.
         const auto settings = moss_settings();
+        std::string skip;
+        for (const int layer : settings.uncond_skip_layers) skip += std::to_string(layer) + ',';
         const auto architecture = prepared->bundle.primary.content_tag()
             + ":moss-sage=" + std::to_string(settings.sage)
+            + ":stream=" + std::to_string(runtime_tuning().stream_always("moss_dit"))
+            + ":cfg=" + std::to_string(settings.cfg_interval_low) + ',' + std::to_string(settings.cfg_interval_high)
+            + ":skip=" + skip
             + ":distill=" + (prepared->bundle.moss_distill_time ? prepared->bundle.moss_distill_time.content_tag()
                                                                 : std::string{});
         // (asked before anything a request holds is gathered: this runs in every
@@ -3255,10 +3269,18 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         std::vector<Shape> shapes;
         for (const auto& input : inputs)
             shapes.push_back({input.sizes().vec(), input.scalar_type()});
+        // The DiT and text masters are published weakly; the replay runs later on
+        // the ceiling thread, so it keeps them alive itself (a master gone by then
+        // would throw, and three throws drop the card for the key).
+        const auto dit_keep = prepared->moss_dit_weights ? prepared->moss_dit_weights->snapshot() : nullptr;
+        const auto text_keep = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr;
+        if (!dit_keep) return;
+        auto request = owner->params();
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         request.hires_upscale = 1.0f;
         request.hires_width = request.hires_height = 0;
+        request.sampler = "euler";
         PixelCeilingRequest asking;
         asking.family = ModelFamily::Moss;
         asking.op = stage.op_tag();
@@ -3266,7 +3288,7 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         asking.text_weight = text;
         asking.step = 16;   // the latent is a sixteenth of the picture a side
         asking.architecture = [architecture] { return architecture; };
-        asking.smallest_plan = [held, prepared, request, shapes](const Gpu& on, int w, int h) {
+        asking.smallest_plan = [held, prepared, dit_keep, text_keep, request, shapes](const Gpu& on, int w, int h) {
             auto sized = request;
             sized.width = w;
             sized.height = h;

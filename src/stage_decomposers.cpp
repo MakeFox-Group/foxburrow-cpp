@@ -3209,6 +3209,89 @@ foxburrow::MossPipeline* ensure_moss_pipeline_for(Lane& lane, foxburrow::Generat
     return pipeline;
 }
 
+// Asks for the card's exact MOSS picture ceiling (pixel_ceiling.hpp) with what a
+// plain first-pass DiT sample stage's plan build has in hand: taken up only for
+// the lightest denoise (text to image, no source image or mask, no LoRA). A
+// 12 GB card cannot plan 2 MP of MOSS (maltose 2026-11-25: 1152x1792 refused on
+// every 4070 SUPER), and without this the burrow advertised the generic 8 MP, so
+// the bot sent work no card could take. Nothing here throws into the plan build.
+static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
+    const std::vector<torch::Tensor>& inputs, int width, int height) {
+    try {
+        if (stage.op_tag() != "moss_dit_sample" || inputs.size() != 2 || width < 16 || height < 16) return;
+        for (const auto& input : inputs)
+            if (!input.defined()) return;
+        const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
+        const auto prepared = identity ? identity->snapshot() : nullptr;
+        if (!prepared || prepared->family != ModelFamily::Moss || !prepared->bundle.primary
+            || !prepared->loras.empty()) return;
+        const auto owner = std::dynamic_pointer_cast<GenerateJob>(
+            WorkQueue::instance().get_job_for_stage(stage.id()));
+        if (!owner) return;
+        auto request = owner->params();
+        if (!request.init_image.empty() || !request.init_mask.empty() || request.hires_upscale > 1.001f) return;
+        // The starting latent: 128 channels, a sixteenth of the picture a side.
+        const auto latent = inputs[1].sizes().vec();
+        if (latent.size() < 2 || latent[latent.size() - 2] * 16 < height - 15
+            || latent[latent.size() - 1] * 16 < width - 15) return;
+        const std::size_t text = static_cast<std::size_t>(inputs[0].numel());
+        const auto settings = moss_settings();
+        const auto architecture = prepared->bundle.primary.content_tag()
+            + ":moss-sage=" + std::to_string(settings.sage)
+            + ":distill=" + (prepared->bundle.moss_distill_time ? prepared->bundle.moss_distill_time.content_tag()
+                                                                : std::string{});
+        // (asked before anything a request holds is gathered: this runs in every
+        // plain sample stage's plan build)
+        if (!pixel_ceiling_wanted(ModelFamily::Moss, /*hires=*/false, architecture, text)) return;
+        // The stage is read on a background thread: held for as long as that takes.
+        std::shared_ptr<Stage> held;
+        for (const auto& candidate : WorkQueue::instance().stages_of(stage.job_id()))
+            if (candidate && candidate->id() == stage.id()) held = candidate;
+        if (!held) return;
+        struct Shape {
+            std::vector<std::int64_t> sizes;
+            c10::ScalarType dtype;
+        };
+        std::vector<Shape> shapes;
+        for (const auto& input : inputs)
+            shapes.push_back({input.sizes().vec(), input.scalar_type()});
+        request.prepared_host = prepared;
+        request.resolved_loras = prepared->loras;
+        request.hires_upscale = 1.0f;
+        request.hires_width = request.hires_height = 0;
+        PixelCeilingRequest asking;
+        asking.family = ModelFamily::Moss;
+        asking.op = stage.op_tag();
+        asking.weights = architecture;
+        asking.text_weight = text;
+        asking.step = 16;   // the latent is a sixteenth of the picture a side
+        asking.architecture = [architecture] { return architecture; };
+        asking.smallest_plan = [held, prepared, request, shapes](const Gpu& on, int w, int h) {
+            auto sized = request;
+            sized.width = w;
+            sized.height = h;
+            std::vector<torch::Tensor> metadata;
+            for (std::size_t index = 0; index < shapes.size(); ++index) {
+                auto sizes = shapes[index].sizes;
+                if (index == 1) {
+                    sizes[sizes.size() - 2] = h / 16;
+                    sizes[sizes.size() - 1] = w / 16;
+                }
+                metadata.push_back(torch::empty(sizes,
+                    torch::TensorOptions().dtype(shapes[index].dtype).device(torch::kMeta)));
+            }
+            const auto plans = MossPipeline::resource_plans(*held, on, metadata, sized, w, h);
+            std::size_t smallest = 0;
+            for (const auto& plan : plans)
+                if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
+            return smallest;
+        };
+        request_pixel_ceiling(std::move(asking));
+    } catch (const std::exception& error) {
+        spdlog::warn("[pixel-ceiling] cuda={} family=moss: asking failed: {}", card.cuda_index(), error.what());
+    }
+}
+
 // The common shape of every MOSS GPU stage: one component, the family's
 // planner, and a body that runs against the lane's pipeline.
 class MossStage : public Stage {
@@ -3235,6 +3318,8 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
+        if (role_ == StageRole::Denoise)
+            request_moss_pixel_ceiling(*this, card, inputs, width_, height_);
         return image_family_resource_plans(*this, card, inputs, width_, height_);
     }
     void run(Lane& lane, StageBus& bus) override {

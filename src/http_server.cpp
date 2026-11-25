@@ -1349,34 +1349,52 @@ template <> double      get_or(const std::unordered_map<std::string, std::string
 template <> bool        get_or(const std::unordered_map<std::string, std::string>&,
                                const std::string&, bool);
 
-// The size a generate renders, per side, as the pixel pre-checks price it.
-// Without hires it is width x height. A hires pass renders width*ratio at its
-// family's own rounding (SDXL to 64 px; Anima, Z-Image, FLUX.2 and the rest to
-// 16), never priced below width*ratio itself; MOSS renders an explicit target
-// (hires_width/hires_height, checked by parse_generate_query) exactly. A model
-// the registry cannot resolve is priced at the larger of both roundings and its
-// target is not trusted. All three pre-checks (REST, WS submit, WS claim) use
-// this, so one request gets one price.
+// The size a generate renders, per side, as the pixel pre-checks price it --
+// each family's own sizing, as GenerateJob and the pipelines apply it:
+//   SDXL      the base rounded to 8 (job.cpp), the hires pass to 64 of that
+//             (pipeline.cpp)
+//   Z-Image,  one pass at width*ratio rounded down to 16 (job.cpp)
+//   FLUX.2
+//   MOSS      an explicit target exactly (hires_width/hires_height, checked by
+//             parse_generate_query), else width*ratio to the nearest 16
+//   others    width*ratio to the nearest 16 (Anima)
+// never below width*ratio itself. A model the registry cannot resolve is priced
+// at the largest of all of them, a target included. All three pre-checks (REST,
+// WS submit, WS claim) use this, so one request gets one price.
 std::pair<long, long> priced_generate_size(const std::unordered_map<std::string, std::string>& q,
                                            const Dispatcher& dispatcher) {
+    constexpr int kMaxEdge = 8192;   // GenerateJob's own clamp
     const double up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
     const int width  = get_or<int>(q, "width",  kDefaultGenWidth);
     const int height = get_or<int>(q, "height", kDefaultGenHeight);
-    if (up <= 1.001) return {width, height};
+    const bool hires = up > 1.001;
     std::optional<ModelFamily> family;
     if (auto entry = dispatcher.registry().find_checkpoint(get_or<std::string>(q, "model", std::string{})))
         family = family_of(entry->kind);
-    const auto side = [&](int base, const char* target_key) -> long {
+    const auto round8 = [&](int value) { return std::max(8, ((std::clamp(value, 1, kMaxEdge) + 4) / 8) * 8); };
+    const auto sdxl = [&](int base) -> long {
+        const int b = round8(base);
+        if (!hires) return b;
+        const double x = b * up;
+        return std::max(std::lround(x), std::lround(x / 64.0) * 64);
+    };
+    const auto floor16 = [&](int base) -> long {
+        if (!hires) return base;
+        const int s = static_cast<int>(std::min(static_cast<double>(base) * up, static_cast<double>(kMaxEdge)) + 0.5);
+        return std::max(16, (s / 16) * 16);
+    };
+    const auto nearest16 = [&](int base) -> long {
+        if (!hires) return base;
         const double x = base * up;
-        const long plain = std::lround(x);
-        const long r16 = std::lround(x / 16.0) * 16, r64 = std::lround(x / 64.0) * 64;
-        if (family == ModelFamily::Moss) {
-            const int target = get_or<int>(q, target_key, 0);
-            return target > 0 ? target : std::max(plain, r16);
-        }
-        if (family == ModelFamily::SDXL) return std::max(plain, r64);
-        if (family) return std::max(plain, r16);
-        return std::max({plain, r16, r64});
+        return std::max(std::lround(x), std::lround(x / 16.0) * 16);
+    };
+    const auto side = [&](int base, const char* target_key) -> long {
+        const int target = hires ? get_or<int>(q, target_key, 0) : 0;
+        if (family == ModelFamily::SDXL) return sdxl(base);
+        if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) return floor16(base);
+        if (family == ModelFamily::Moss) return target > 0 ? target : nearest16(base);
+        if (family) return nearest16(base);
+        return std::max({sdxl(base), floor16(base), nearest16(base), static_cast<long>(target)});
     };
     return {side(width, "hires_width"), side(height, "hires_height")};
 }
@@ -6797,8 +6815,24 @@ void handle_one_request(
                                 // generate on a burrow whose limit falls between
                                 // the two got a 503 wont_fit while the
                                 // byte-identical WS submit was accepted.
-                                // (the size the job renders, as the WS paths price it)
-                                const auto [w, h] = priced_generate_size(q, dispatcher);
+                                // (the size the job renders, as the WS paths price it; a
+                                // malformed number is the client's bad_params)
+                                long w = 0, h = 0;
+                                try {
+                                    std::tie(w, h) = priced_generate_size(q, dispatcher);
+                                } catch (const std::exception& e) {
+                                    http::response<http::string_body> r{http::status::bad_request, req.version()};
+                                    r.set(http::field::content_type, "application/json");
+                                    r.set(http::field::server, "foxburrow-cpp");
+                                    nlohmann::json body;
+                                    body["status"]      = "rejected";
+                                    body["error"]       = e.what();
+                                    body["error_class"] = "bad_params";
+                                    r.body() = body.dump();
+                                    r.prepare_payload();
+                                    write_http(socket, r, ec);
+                                    return;
+                                }
                                 const std::size_t want_px = (w > 0 && h > 0)
                                     ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
                                 const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels

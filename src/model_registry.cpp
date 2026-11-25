@@ -190,6 +190,10 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        "text_encoder.*" ones stays unknown ("7" called it an SDXL LoRA).
 //   "9"  An H3 LoRA in kohya's spelling (lora_unet_blocks_N_attn_qkv_proj...)
 //        is an H3 LoRA: it was stamped arch=anima and refused on every H3 job.
+//   "10" MOSS checkpoints and LoRAs. A pre-MOSS daemon filed them as Unknown,
+//        as Z-Image LoRAs, or (kohya / ComfyUI spellings) as SDXL; the reuse
+//        rule below re-reads only those kinds and anything under a "moss"
+//        directory, so the rest of the library keeps its cached rows.
 static constexpr const char* kClassifierVersion = "10";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
@@ -1900,11 +1904,23 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // before its restart, and "9" was its version too. So those two
                 // kinds are read again; every other row "9" classified stands,
                 // its header unread (the library host's ~37,000 LoRAs).
+                // A kohya-spelled MOSS LoRA (lora_unet_layers_N_proj_*) came out of
+                // a pre-MOSS daemon as an SDXL LoRA, and a ComfyUI-prefixed MOSS
+                // DiT as an SDXL checkpoint; re-reading every SDXL row would be the
+                // whole library, so those are caught where MOSS files live: any
+                // path under a "moss" directory (the bot files MOSS LoRAs in
+                // loras/moss, and [dirs] moss holds the checkpoints). MOSS DiT rows
+                // are read again too: their rule changed three times under "9".
                 const bool cached_unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
                 const bool cached_zimage_lora = parsed_kind && *parsed_kind == ModelKind::LoRA &&
                     cached_arch != row->extras.end() && cached_arch->second == "zimage";
+                const bool cached_moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
+                bool under_moss_dir = false;
+                for (const auto& part : de.path().parent_path())
+                    if (part == "moss") { under_moss_dir = true; break; }
                 const bool untouched_by_10 = cvit != row->extras.end() && !cached_unknown &&
-                    !cached_zimage_lora && (cvit->second == "9" || untouched_by_9);
+                    !cached_zimage_lora && !cached_moss_dit && !under_moss_dir &&
+                    (cvit->second == "9" || untouched_by_9);
                 const bool classifier_current = cvit != row->extras.end() &&
                     (cvit->second == kClassifierVersion || untouched_by_10);
 

@@ -64,6 +64,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
+#include <c10/util/ScopeExit.h>
 
 #include <algorithm>
 #include <cctype>
@@ -2180,13 +2181,21 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                         .get(moss_dit_plan->key);
                     if (!warm_master) bake_factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
                 }
-                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan, bake_factors);
-                warm_master.reset();
-                if (bake_factors) {
+                // (dropped whether the merge succeeds or throws; a pool entry another
+                // holder still reads -- this transaction's warm snapshot, a concurrent
+                // bake of the same stack -- stays, idle and evictable, and is logged)
+                const auto drop_factors = c10::make_scope_exit([&bake_factors] {
+                    if (!bake_factors) return;
                     const auto key = bake_factors->key();
                     bake_factors.reset();
-                    ModelCache::system().pool_for(key.type()).erase(key);
-                }
+                    auto& pool = ModelCache::system().pool_for(key.type());
+                    pool.erase(key);
+                    if (pool.get(key))
+                        spdlog::info("[moss-bake] LoRA factors {} still held elsewhere: left to the pool's LRU",
+                                     key.hash.digest.hex().substr(0, 12));
+                });
+                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan, bake_factors);
+                warm_master.reset();
                 storage->owners.push_back(weights);
                 prepared.moss_dit_weights->publish(weights);
                 if (!moss_dit_plan->bake) {

@@ -786,7 +786,8 @@ std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
         if (plan.bake) {
             const auto begin = std::chrono::steady_clock::now();
             const auto& stack = factors;
-            if (!stack) throw std::logic_error("MOSS LoRA bake has no factors (the master left the pool after planning)");
+            if (!stack) throw std::logic_error("MOSS LoRA bake has no factors: the dispatcher found this master "
+                                               "warm, yet it is being produced");
             const auto modules = moss_bake_modules(*shape, *plan.bake);
             baked.emplace(bake_moss_dit(weights, *stack, modules, plan.destination_bytes, plan.bake_workers, preparation));
             spdlog::info("[moss-bake] {}: {} LoRA(s) merged into {} DiT modules on {} CPU workers in {:.1f}s "

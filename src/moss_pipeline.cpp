@@ -46,8 +46,6 @@
 #include "foxburrow/vae_tile_selector.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/job.hpp"
-#include "foxburrow/cpu_preparation_scope.hpp"
-#include "foxburrow/thread_guard.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <charconv>
@@ -55,6 +53,10 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <fstream>
+#include <limits>
+#include <thread>
+#include <nlohmann/json.hpp>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -551,18 +553,29 @@ bool moss_bakes_dit_loras(const PreparedGenerateHost& prepared) {
 
 // ---- LoRA bake -------------------------------------------------------------------
 //
-// A full DiT takes its LoRAs merged into its own weights, as SDXL and Anima do:
-// the card holds one DiT the size of the clean one, with no factors beside it
-// (rank-384 factors for one FurryPlus are ~1.8 GB on the card at run time, which
-// is what kept a 1152x1792 job off a 12 GB card). The master is content-keyed by
-// the stack, so each stack is baked once and reused while the host pool holds it.
+// A full DiT takes its LoRAs merged into its own weights, as SDXL does: the card
+// that runs the DiT holds one DiT the size of the clean one, with no factors
+// beside it (rank-384 factors for one FurryPlus were ~1.8 GB on the card at run
+// time, which is what kept a 1152x1792 job off a 12 GB card).
+//
+// Exactly SDXL's GPU bake: the DiT's CPU storage preparation warms the clean
+// master and the stack's factors and funds the baked master's host RAM; the
+// moss_lora_bake stage merges on its admitted card, module by module, and pulls
+// each merged module back into that funded host storage; the baked master is a
+// pool entry of its own (role Bake, "<label>#bake=<16 hex>", so a config can give
+// MOSS bakes their own small pool as it does SDXL's), and later stages load it
+// from there. Every baked master is also written to the disk store ([moss]
+// bake_dir), one file per stack, whose modification time is set on every use:
+// a stack not in RAM is read back from there (no merge), and the store drops its
+// least recently used files past [moss] bake_dir_gib.
 //
 // An INT8 ConvRot weight is stored rotated: W_rot = W R, R the normalised
 // regular Hadamard per 256-column group (symmetric, R R = I), one fp32 scale per
 // output row. The merge stays in that basis: W_rot + delta R, with delta = s B A
 // rotated through A (r x K, cheap) rather than through the product. The row is
 // then quantised again exactly as the file was: scale = row absmax / 127, round
-// half to even, clamp to +-127. A bf16 linear takes the delta as it is.
+// half to even, clamp to +-127 (kromoss: every row reaches 127). A bf16 linear
+// takes the delta as it is.
 namespace {
 constexpr std::size_t kBakePlacement = 256;   // HostWeightSlab's placement alignment
 std::size_t placed_bytes(std::size_t bytes) { return (bytes + kBakePlacement - 1) / kBakePlacement * kBakePlacement; }
@@ -571,7 +584,8 @@ struct MossBakeModule {
     std::string name;
     std::int64_t out = 0, in = 0;     // N, K: the true (unpadded) linear
     bool int8 = false, bias = false;
-    std::size_t destination = 0, scratch = 0;
+    std::size_t destination = 0;      // host bytes of its merged tensors
+    std::size_t device = 0;           // card working set of its merge
 };
 
 std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const LoraFactorPlan& factors) {
@@ -589,7 +603,7 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
         m.bias = listed.bias;
         if (find(m.name + ".weight_w4"))
             throw std::runtime_error("MOSS LoRA bake: " + m.name + " is a W4 weight, which a LoRA cannot be merged into");
-        std::size_t weight_bytes = 0;
+        std::size_t weight_bytes = 0, scale_bytes = 0, bias_bytes = 0;
         if (const auto* q = find(m.name + ".weight_int8")) {
             const auto* scale = find(m.name + ".weight_int8_scale");
             if (!scale) throw std::logic_error("MOSS LoRA bake: " + m.name + " has an INT8 weight without its scale");
@@ -600,34 +614,34 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
             if (m.in % int8cr::kGroupSize)
                 throw std::logic_error("MOSS LoRA bake: " + m.name + " input width is not whole rotation groups");
             weight_bytes = static_cast<std::size_t>(q->numel());
-            m.destination = placed_bytes(weight_bytes) + placed_bytes(scale->nbytes());
+            scale_bytes = scale->nbytes();
         } else if (const auto* w = find(m.name + ".weight")) {
             if (w->dim() != 2 || w->size(1) != m.in)
                 throw std::logic_error("MOSS LoRA bake: " + m.name + " weight does not match its targets");
             m.out = w->size(0);
             weight_bytes = w->nbytes();
-            m.destination = placed_bytes(weight_bytes);
         } else {
             throw std::logic_error("MOSS LoRA bake: no DiT weight for LoRA target " + m.name);
         }
         if (m.bias) {
             const auto* b = find(m.name + ".bias");
             if (!b) throw std::runtime_error("MOSS LoRA bake: the LoRA changes the bias of " + m.name + ", which has none");
-            m.destination += placed_bytes(b->nbytes());
+            bias_bytes = b->nbytes();
         }
-        // The merge's own working set: the fp32 row block, the fp32 quotient the
-        // rows are quantised from, the int8 result and its transpose, and every
-        // factor read at fp32 and rotated (two copies).
+        m.destination = placed_bytes(weight_bytes) + placed_bytes(scale_bytes) + placed_bytes(bias_bytes);
+        // On the card, beside the resident DiT: the fp32 rows, the fp32 |rows|
+        // the scale is reduced from, the int8 rows, every factor as uploaded
+        // (at most fp32) and at fp32 rotated, the scale and bias at fp32.
         const auto cells = static_cast<std::size_t>(m.out) * static_cast<std::size_t>(m.in);
-        m.scratch = cells * sizeof(float) * 2 + cells * 2 + listed.factor_fp32_bytes * 2
-                  + static_cast<std::size_t>(m.out) * sizeof(float) * 2;
+        m.device = cells * sizeof(float) * 2 + cells + listed.factor_fp32_bytes * 3
+                 + scale_bytes * 2 + bias_bytes * 3 + static_cast<std::size_t>(m.out) * sizeof(float) * 2;
         modules.push_back(std::move(m));
     }
     return modules;
 }
 
 torch::Tensor rotate_rows(const torch::Tensor& x, std::int64_t in) {
-    const auto& h = int8cr::hadamard_regular(int8cr::kGroupSize, torch::kCPU, torch::kFloat32);
+    const auto& h = int8cr::hadamard_regular(int8cr::kGroupSize, x.device(), torch::kFloat32);
     const auto rows = x.to(torch::kFloat32).contiguous();
     return at::matmul(rows.reshape({rows.size(0), in / int8cr::kGroupSize, int8cr::kGroupSize}), h)
         .reshape({rows.size(0), in});
@@ -635,31 +649,35 @@ torch::Tensor rotate_rows(const torch::Tensor& x, std::int64_t in) {
 
 struct BakedModule { torch::Tensor weight, scale, bias; };
 
-BakedModule bake_module(const Weights& clean, Weights& baked, const MossBakeModule& m,
-                        const std::vector<const PreparedLoraFactor*>& records) {
-    const auto get = [&](const std::string& key) -> const torch::Tensor& {
-        const auto* tensor = clean.get(key);
-        if (!tensor) throw std::logic_error("MOSS LoRA bake: the master has no " + key);
-        return *tensor;
+// One module of the resident DiT, merged in place on its card: the stack's
+// factors for it are uploaded for the merge only, and nothing is copied back.
+void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
+                  const std::vector<const PreparedLoraFactor*>& records, torch::Device device) {
+    const auto up = [&](const torch::Tensor& t) {
+        return device.is_meta() ? t.to(device) : transfer_prepared_tensor(t, device);
     };
     torch::Tensor rows;   // [N, K] fp32, in the stored basis
     if (m.int8) {
-        const auto& q = get(m.name + ".weight_int8");
-        const auto& scale = get(m.name + ".weight_int8_scale");
-        rows = q.narrow(0, 0, m.in).narrow(1, 0, m.out).t().to(torch::kFloat32).contiguous();
-        rows.mul_(scale.reshape({m.out, 1}).to(torch::kFloat32));
+        if (linear.weight_int8.dim() != 2 || linear.weight_int8.size(0) != moss_int8_pad8(m.in) ||
+            linear.weight_int8.size(1) != moss_int8_pad8(m.out) || linear.weight_int8_scale.numel() != m.out)
+            throw std::logic_error("MOSS LoRA bake: resident " + m.name + " is not its [Kp, Np] INT8 layout");
+        rows = linear.weight_int8.narrow(0, 0, m.in).narrow(1, 0, m.out).t().to(torch::kFloat32).contiguous();
+        rows.mul_(linear.weight_int8_scale.reshape({m.out, 1}).to(torch::kFloat32));
     } else {
-        rows = get(m.name + ".weight").to(torch::kFloat32).contiguous().clone();
+        rows = linear.weight.to(torch::kFloat32).contiguous().clone();
     }
     torch::Tensor bias;
-    if (m.bias) bias = get(m.name + ".bias").to(torch::kFloat32).clone();
+    if (m.bias) {
+        if (!linear.bias.defined()) throw std::logic_error("MOSS LoRA bake: resident " + m.name + " has no bias");
+        bias = linear.bias.to(torch::kFloat32).clone();
+    }
     for (const auto* f : records) {
         auto target = f->row_size > 0 ? rows.narrow(0, f->row_offset, f->row_size) : rows;
         if (f->A.defined() && f->B.defined() && !f->D.defined()) {
-            const auto a = m.int8 ? rotate_rows(f->A, m.in) : f->A.to(torch::kFloat32);
-            target.addmm_(f->B.to(torch::kFloat32), a, 1.0, f->scale);
+            const auto a = m.int8 ? rotate_rows(up(f->A), m.in) : up(f->A).to(torch::kFloat32);
+            target.addmm_(up(f->B).to(torch::kFloat32), a, 1.0, f->scale);
         } else if (f->D.defined()) {
-            const auto d = m.int8 ? rotate_rows(f->D, m.in) : f->D.to(torch::kFloat32);
+            const auto d = m.int8 ? rotate_rows(up(f->D), m.in) : up(f->D).to(torch::kFloat32);
             target.add_(d, f->scale);
         } else if (!f->bias_delta.defined()) {
             throw std::logic_error("MOSS LoRA bake: a factor of " + m.name + " carries no delta");
@@ -667,142 +685,396 @@ BakedModule bake_module(const Weights& clean, Weights& baked, const MossBakeModu
         if (f->bias_delta.defined()) {
             if (!bias.defined()) throw std::logic_error("MOSS LoRA bake: unplanned bias delta on " + m.name);
             auto part = f->row_size > 0 ? bias.narrow(0, f->row_offset, f->row_size) : bias;
-            part.add_(f->bias_delta.to(torch::kFloat32).reshape(part.sizes()), f->scale);
+            part.add_(up(f->bias_delta).to(torch::kFloat32).reshape(part.sizes()), f->scale);
         }
     }
-    BakedModule out;
     if (m.int8) {
-        const auto& stored_scale = get(m.name + ".weight_int8_scale");
         auto scale = rows.abs().amax(1).div_(127.0f).clamp_min_(std::numeric_limits<float>::min());
         rows.div_(scale.unsqueeze(1)).round_().clamp_(-127.0, 127.0);
-        const auto q = rows.to(torch::kInt8);
-        out.weight = baked.allocate_host({moss_int8_pad8(m.in), moss_int8_pad8(m.out)}, torch::kInt8);
-        out.weight.zero_();
-        out.weight.narrow(0, 0, m.in).narrow(1, 0, m.out).copy_(q.t());
-        out.scale = baked.allocate_host(stored_scale.sizes(), stored_scale.scalar_type());
-        out.scale.copy_(scale.reshape(stored_scale.sizes()));
+        linear.weight_int8.narrow(0, 0, m.in).narrow(1, 0, m.out).copy_(rows.to(torch::kInt8).t());
+        linear.weight_int8_scale.copy_(scale.reshape(linear.weight_int8_scale.sizes()));
     } else {
-        const auto& stored = get(m.name + ".weight");
-        out.weight = baked.allocate_host(stored.sizes(), stored.scalar_type());
-        out.weight.copy_(rows);
+        linear.weight.copy_(rows.to(linear.weight.scalar_type()));
     }
-    if (bias.defined()) {
-        const auto& stored = get(m.name + ".bias");
-        out.bias = baked.allocate_host(stored.sizes(), stored.scalar_type());
-        out.bias.copy_(bias);
-    }
+    if (bias.defined()) linear.bias.copy_(bias.to(linear.bias.scalar_type()));
+}
+
+// A merged module's tensors, pulled back once from the card into `baked`.
+BakedModule pull_module(nn::LinearImpl& linear, const MossBakeModule& m, Weights& baked) {
+    const auto pull = [&](const torch::Tensor& source) {
+        auto host = baked.allocate_host(source.sizes(), source.scalar_type());
+        host.copy_(source);
+        return host;
+    };
+    BakedModule out;
+    out.weight = pull(m.int8 ? linear.weight_int8 : linear.weight);
+    if (m.int8) out.scale = pull(linear.weight_int8_scale);
+    if (m.bias) out.bias = pull(linear.bias);
     return out;
 }
 
-Weights bake_moss_dit(const Weights& clean, const PreparedLoraFactors& factors,
-                      const std::vector<MossBakeModule>& modules, std::size_t destination,
-                      unsigned workers, ModelPool::Preparation& preparation) {
-    std::unordered_map<std::string, std::vector<const PreparedLoraFactor*>> by_module;
-    for (const auto& record : factors.records) by_module[record.module_name].push_back(&record);
-    for (const auto& [name, records] : by_module) {
-        (void)records;
-        if (std::none_of(modules.begin(), modules.end(), [&](const MossBakeModule& m) { return m.name == name; }))
-            throw std::logic_error("MOSS LoRA bake: factors for " + name + " were not planned");
-    }
-    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
-    if (destination) {
-        baked.retain_preparation(preparation.storage(destination));
-        if (!baked.reserve_storage(destination))
-            throw std::runtime_error("MOSS LoRA bake: cannot allocate the admitted destination");
-    }
-    std::vector<BakedModule> outputs(modules.size());
-    std::atomic<std::size_t> next{0};
-    run_pool(std::max(1u, workers), [&] {
-        CpuPreparationThreadScope single;
-        torch::NoGradGuard no_grad;
-        for (;;) {
-            const auto index = next.fetch_add(1);
-            if (index >= modules.size()) break;
-            const auto found = by_module.find(modules[index].name);
-            if (found == by_module.end())
-                throw std::logic_error("MOSS LoRA bake: planned module " + modules[index].name + " has no factors");
-            outputs[index] = bake_module(clean, baked, modules[index], found->second);
-        }
-    }, "moss-lora-bake");
-    std::unordered_map<std::string, torch::Tensor> replaced;
-    for (std::size_t i = 0; i < modules.size(); ++i) {
-        const auto& m = modules[i];
-        replaced.emplace(m.name + (m.int8 ? ".weight_int8" : ".weight"), outputs[i].weight);
-        if (m.int8) replaced.emplace(m.name + ".weight_int8_scale", outputs[i].scale);
-        if (outputs[i].bias.defined()) replaced.emplace(m.name + ".bias", outputs[i].bias);
-    }
+// The tensor names a module's merge replaces.
+std::vector<std::string> replaced_names(const MossBakeModule& m) {
+    std::vector<std::string> names{m.name + (m.int8 ? ".weight_int8" : ".weight")};
+    if (m.int8) names.push_back(m.name + ".weight_int8_scale");
+    if (m.bias) names.push_back(m.name + ".bias");
+    return names;
+}
+
+// A baked master over `clean`: the replaced tensors from `replaced`, every other
+// tensor `clean`'s own (aliasing the DiT file's storage).
+Weights assemble_baked(const Weights& clean, Weights baked,
+                       const std::unordered_map<std::string, torch::Tensor>& replaced) {
     for (const auto& key : clean.keys()) {
         const auto it = replaced.find(key);
         baked.insert(key, it != replaced.end() ? it->second : *clean.get(key));
     }
     if (baked.param_count() != clean.param_count())
         throw std::logic_error("MOSS LoRA bake: the baked master lost tensors");
-    // (the tensors left as they were still alias the file's storage)
     baked.retain_shared_storage(clean);
     return baked;
+}
+
+Weights funded_storage(const Weights& clean, std::size_t destination, ModelPool::Preparation& preparation) {
+    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
+    if (destination) {
+        baked.retain_preparation(preparation.storage(destination));
+        if (!baked.reserve_storage(destination))
+            throw std::runtime_error("MOSS LoRA bake: cannot allocate the admitted destination");
+    }
+    return baked;
+}
+
+struct MossStoredBakeRejected : std::runtime_error {
+    MossStoredBakeRejected() : std::runtime_error("MOSS stored bake rejected") {}
+};
+
+// ---- disk store --------------------------------------------------------------------
+//
+// One safetensors file per baked master, named by its content key, holding only
+// the merged tensors (the rest is the clean DiT file's). Written to a temporary
+// name and renamed, so a reader never sees a partial file. Its modification time
+// is set on every use: the store drops the oldest past its cap.
+
+std::optional<std::filesystem::path> bake_file(const ContentKey& key) {
+    const auto& dir = moss_settings().bake_dir;
+    if (dir.empty()) return std::nullopt;
+    return dir / (key.hash.digest.hex() + ".safetensors");
+}
+
+const char* safetensors_dtype_name(c10::ScalarType type) {
+    switch (type) {
+        case torch::kInt8: return "I8";
+        case torch::kFloat32: return "F32";
+        case torch::kBFloat16: return "BF16";
+        case torch::kFloat16: return "F16";
+        default: throw std::logic_error("MOSS bake store: unsupported tensor dtype");
+    }
+}
+
+void trim_bake_store(const std::filesystem::path& keep) {
+    const auto settings = moss_settings();
+    const auto cap = static_cast<std::uintmax_t>(settings.bake_dir_gib) << 30;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    std::uintmax_t total = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(settings.bake_dir, ec)) {
+        if (!entry.is_regular_file(ec) || entry.path().extension() != ".safetensors") continue;
+        total += entry.file_size(ec);
+        files.emplace_back(entry.last_write_time(ec), entry.path());
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& [when, path] : files) {
+        if (total <= cap) break;
+        if (path == keep) continue;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (std::filesystem::remove(path, ec)) {
+            total -= std::min(total, size);
+            spdlog::info("[moss-bake] disk store over {} GiB: dropped least recently used {}",
+                         settings.bake_dir_gib, path.filename().string());
+        }
+    }
+}
+
+// Writes the master's merged tensors in the background (the host master is held
+// until written). One writer at a time.
+void store_bake(const ContentKey& key, std::shared_ptr<const PreparedMossWeights> master,
+                std::vector<std::string> names) {
+    const auto path = bake_file(key);
+    if (!path) return;
+    std::thread([path = *path, key, master = std::move(master), names = std::move(names)] {
+        static std::mutex writer;
+        std::lock_guard lock(writer);
+        const auto begin = std::chrono::steady_clock::now();
+        const auto temporary = path.string() + ".partial";
+        try {
+            nlohmann::json header;
+            header["__metadata__"] = {{"foxburrow_moss_bake", key.hash.digest.hex()}};
+            std::size_t offset = 0;
+            std::vector<const torch::Tensor*> tensors;
+            for (const auto& name : names) {
+                const auto* tensor = master->weights.get(name);
+                if (!tensor || !tensor->is_contiguous()) throw std::logic_error("baked tensor " + name + " is not storable");
+                header[name] = {{"dtype", safetensors_dtype_name(tensor->scalar_type())},
+                                {"shape", tensor->sizes().vec()},
+                                {"data_offsets", {offset, offset + tensor->nbytes()}}};
+                offset += tensor->nbytes();
+                tensors.push_back(tensor);
+            }
+            const auto text = header.dump();
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            const std::uint64_t length = text.size();
+            out.write(reinterpret_cast<const char*>(&length), sizeof(length));
+            out.write(text.data(), static_cast<std::streamsize>(text.size()));
+            for (const auto* tensor : tensors)
+                out.write(static_cast<const char*>(tensor->const_data_ptr()), static_cast<std::streamsize>(tensor->nbytes()));
+            out.close();
+            if (!out) throw std::runtime_error("write failed");
+            std::filesystem::rename(temporary, path);
+            spdlog::info("[moss-bake] stored {} ({:.2f} GiB) in {:.1f}s", path.filename().string(),
+                         offset / double(1ull << 30),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+            trim_bake_store(path);
+        } catch (const std::exception& e) {
+            std::error_code ec;
+            std::filesystem::remove(temporary, ec);
+            spdlog::warn("[moss-bake] could not store {}: {}", path.filename().string(), e.what());
+        }
+    }).detach();
+}
+
+// Reads a stored bake's merged tensors into `baked`'s host storage; empty when
+// the store has no file for the key. A file that does not hold exactly the
+// expected tensors is removed (and the stack is merged again).
+std::optional<std::unordered_map<std::string, torch::Tensor>> load_stored_bake(
+    const std::filesystem::path& path, const Weights& clean, Weights& baked, const std::vector<MossBakeModule>& modules) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    const auto reject = [&](const std::string& why) {
+        in.close();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        spdlog::warn("[moss-bake] stored {} {}: removed, the stack is merged again", path.filename().string(), why);
+        return std::nullopt;
+    };
+    std::uint64_t length = 0;
+    in.read(reinterpret_cast<char*>(&length), sizeof(length));
+    if (!in || length == 0 || length > (64u << 20)) return reject("has no readable header");
+    std::string text(length, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(length));
+    if (!in) return reject("has a truncated header");
+    const auto header = nlohmann::json::parse(text, nullptr, false);
+    if (header.is_discarded() || !header.is_object()) return reject("has an unreadable header");
+    const auto base = static_cast<std::uint64_t>(sizeof(length)) + length;
+    std::unordered_map<std::string, torch::Tensor> replaced;
+    std::size_t expected = 0;
+    for (const auto& m : modules) {
+        for (const auto& name : replaced_names(m)) {
+            ++expected;
+            const auto* like = clean.get(name);
+            const auto entry = header.find(name);
+            if (!like || entry == header.end()) return reject("lacks " + name);
+            const auto shape = entry->value("shape", std::vector<std::int64_t>{});
+            const auto dtype = entry->value("dtype", std::string{});
+            const auto offsets = entry->value("data_offsets", std::vector<std::uint64_t>{});
+            if (shape != like->sizes().vec() || dtype != safetensors_dtype_name(like->scalar_type()) ||
+                offsets.size() != 2 || offsets[1] - offsets[0] != like->nbytes())
+                return reject("does not match " + name);
+            auto tensor = baked.allocate_host(like->sizes(), like->scalar_type());
+            in.seekg(static_cast<std::streamoff>(base + offsets[0]));
+            in.read(static_cast<char*>(tensor.data_ptr()), static_cast<std::streamsize>(tensor.nbytes()));
+            if (!in) return reject("is truncated at " + name);
+            replaced.emplace(name, std::move(tensor));
+        }
+    }
+    if (header.size() != expected + 1) return reject("holds tensors this stack does not merge");
+    return replaced;
+}
+
+void touch(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+}
+}  // namespace
+
+namespace {
+// What a card needs to merge a stack as it loads the clean DiT: registered by
+// the DiT stage that merges it, by the baked master's key. The component store
+// keeps a copy's FIRST loader for every later reload of that copy, so the
+// loader carries only the key and looks these up when it runs: the baked host
+// master when the pool holds one (restored as it is), else this registration
+// (the clean master merged on the card), else an error -- never the clean DiT
+// under the baked identity.
+struct MossMergeSource {
+    std::weak_ptr<PreparedMossWeights> clean;
+    std::weak_ptr<const PreparedLoraFactors> factors;
+    std::vector<MossBakeModule> modules;
+};
+std::mutex& merge_sources_mutex() { static std::mutex m; return m; }
+std::unordered_map<std::string, MossMergeSource>& merge_sources() {
+    static std::unordered_map<std::string, MossMergeSource> sources;
+    return sources;
+}
+
+// The stack's merge, in place on a restored clean DiT.
+void merge_dit(MossDiTImpl& model, const PreparedLoraFactors& factors, const std::vector<MossBakeModule>& modules,
+               torch::Device device) {
+    torch::NoGradGuard no_grad;
+    const auto begin = std::chrono::steady_clock::now();
+    std::unordered_map<std::string, std::vector<const PreparedLoraFactor*>> by_module;
+    for (const auto& record : factors.records) by_module[record.module_name].push_back(&record);
+    std::unordered_map<std::string, nn::LinearImpl*> linears;
+    for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
+    for (const auto& m : modules) {
+        const auto records = by_module.find(m.name);
+        const auto linear = linears.find(m.name);
+        if (records == by_module.end() || linear == linears.end())
+            throw std::logic_error("MOSS LoRA bake: planned module " + m.name + " has no factors or linear");
+        merge_module(*linear->second, m, records->second, device);
+        by_module.erase(records);
+    }
+    if (!by_module.empty())
+        throw std::logic_error("MOSS LoRA bake: factors for " + by_module.begin()->first + " were not planned");
+    if (!device.is_meta())
+        spdlog::info("[moss-bake] {} DiT modules merged on {} in {:.1f}s", modules.size(), device.str(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+}
+
+// The card's merge is done: the merged modules are pulled back ONCE from the
+// resident DiT into the host RAM the storage preparation funded, as the baked
+// master, which the job holds and publishes and the disk store keeps.
+std::shared_ptr<PreparedMossWeights> publish_merged_dit(const PreparedGenerateHost& prepared, MossPendingBake& pending,
+    const std::shared_ptr<PreparedMossWeights>& clean, const std::vector<MossBakeModule>& modules, MossDiTImpl& model) {
+    const auto& plan = pending.plan;
+    std::unordered_map<std::string, nn::LinearImpl*> linears;
+    for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
+    auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
+    std::shared_ptr<PreparedMossWeights> typed;
+    bool pulled = false;
+    // The credit the storage preparation funded (one shot: a retry reserves afresh).
+    auto fund = std::exchange(pending.fund, nullptr);
+    (void)ModelSource::prepare_batch({}, plan.key.ref, nullptr,
+        {ModelSource::PreparationOutput{plan.key, plan.destination_bytes, plan.peak_bytes}}, [&] {
+        auto result = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+            preparation.reserve(plan.peak_bytes);
+            const auto begin = std::chrono::steady_clock::now();
+            auto storage = funded_storage(clean->weights, plan.destination_bytes, preparation);
+            std::unordered_map<std::string, torch::Tensor> replaced;
+            for (const auto& m : modules) {
+                const auto found = linears.find(m.name);
+                if (found == linears.end()) throw std::logic_error("MOSS LoRA bake: the DiT has no linear " + m.name);
+                auto out = pull_module(*found->second, m, storage);
+                const auto names = replaced_names(m);
+                replaced.emplace(names[0], std::move(out.weight));
+                if (m.int8) replaced.emplace(names[1], std::move(out.scale));
+                if (out.bias.defined()) replaced.emplace(names.back(), std::move(out.bias));
+            }
+            auto baked = assemble_baked(clean->weights, std::move(storage), replaced);
+            baked.finalize();
+            pulled = true;
+            spdlog::info("[moss-bake] {}: merged modules pulled back to host ({:.2f} GiB) in {:.1f}s",
+                         prepared.label, plan.destination_bytes / double(1ull << 30),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+            return std::make_shared<PreparedMossWeights>(plan.key, std::move(baked));
+        });
+        typed = std::dynamic_pointer_cast<PreparedMossWeights>(result);
+    }, std::move(fund));
+    if (!typed) throw std::logic_error("MOSS baked master key collided with another model type");
+    // The job's later stages run the baked master, and nothing applies the
+    // factors again (they were merged).
+    prepared.moss_bake->complete(typed);
+    prepared.moss_dit_weights->publish(typed);
+    prepared.dit_lora_factors->publish(nullptr);
+    if (pulled) {
+        std::vector<std::string> names;
+        for (const auto& m : modules)
+            for (auto& name : replaced_names(m)) names.push_back(std::move(name));
+        store_bake(plan.key, typed, std::move(names));
+    }
+    return typed;
 }
 }  // namespace
 
 MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
-    plan.key = dit_master_key(prepared);
+    plan.clean_key = plan.key = dit_master_key(prepared);
     auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
     require_converted_layout("DiT", prepared.bundle.primary, *shape);
     plan.destination_bytes = plan.peak_bytes = 0;   // the master aliases the file
     if (!moss_bakes_dit_loras(prepared)) return plan;
     plan.bake = plan_moss_dit_lora(prepared);
-    plan.key = {plan.key.ref, payload_hash_of(plan.key.hash.digest.hex() + ":lora-bake-v1:" +
-                                              plan.bake->key.hash.digest.hex())};
-    const auto modules = moss_bake_modules(*shape, *plan.bake);
-    std::vector<std::size_t> scratch;
-    for (const auto& m : modules) {
+    const auto hash = payload_hash_of(plan.key.hash.digest.hex() + ":lora-bake-v2:" + plan.bake->key.hash.digest.hex());
+    plan.key = {ModelRef{ModelFamily::Moss, ModelSubkind::MossDit,
+                         prepared.label + "#bake=" + hash.digest.hex().substr(0, 16)}, hash};
+    for (const auto& m : moss_bake_modules(*shape, *plan.bake)) {
         plan.destination_bytes = checked_resource_add(plan.destination_bytes, m.destination);
-        scratch.push_back(m.scratch);
+        plan.device_bytes = std::max(plan.device_bytes, m.device);
     }
     if (plan.destination_bytes) plan.destination_bytes = checked_resource_add(plan.destination_bytes, kBakePlacement);
-    plan.bake_workers = std::max(1u, std::min<unsigned>(lora_host_bake_threads(),
-                                                        static_cast<unsigned>(std::max<std::size_t>(1, modules.size()))));
-    std::sort(scratch.begin(), scratch.end(), std::greater<>());
     plan.peak_bytes = plan.destination_bytes;
-    for (std::size_t i = 0; i < std::min<std::size_t>(plan.bake_workers, scratch.size()); ++i)
-        plan.peak_bytes = checked_resource_add(plan.peak_bytes, scratch[i]);
     return plan;
 }
 
-std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
-    const PreparedGenerateHost& prepared, const MossHostPlan& plan,
-    const std::shared_ptr<const PreparedLoraFactors>& factors) {
-    if (plan.bake.has_value() != moss_bakes_dit_loras(prepared) ||
-        (!plan.bake && plan.key != dit_master_key(prepared)))
-        throw std::logic_error("MOSS DiT master differs from its preparation identity");
-    auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
-    auto result = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared) {
+    const auto key = dit_master_key(prepared);
+    auto& pool = ModelCache::system().pool_for(ModelType::of(key.ref));
+    auto result = pool.get_or_prepare(key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         const auto base = prepared.bundle.primary.read();
         auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
         auto weights = alias_master("dit", *shape, [&](const std::string& module_key) {
             return std::pair{base.get(), file_key_for(module_key)};
-        }, preparation, plan.peak_bytes);
-        std::optional<Weights> baked;
-        if (plan.bake) {
-            const auto begin = std::chrono::steady_clock::now();
-            const auto& stack = factors;
-            if (!stack) throw std::logic_error("MOSS LoRA bake has no factors: the dispatcher found this master "
-                                               "warm, yet it is being produced");
-            const auto modules = moss_bake_modules(*shape, *plan.bake);
-            baked.emplace(bake_moss_dit(weights, *stack, modules, plan.destination_bytes, plan.bake_workers, preparation));
-            spdlog::info("[moss-bake] {}: {} LoRA(s) merged into {} DiT modules on {} CPU workers in {:.1f}s "
-                         "({:.2f} GiB new)", prepared.label, prepared.loras.size(), modules.size(), plan.bake_workers,
-                         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(),
-                         plan.destination_bytes / double(1ull << 30));
-        }
-        auto& master = baked ? *baked : weights;
-        master.finalize();
-        return std::make_shared<PreparedMossWeights>(plan.key, std::move(master));
+        }, preparation);
+        weights.finalize();
+        return std::make_shared<PreparedMossWeights>(key, std::move(weights));
     });
     auto typed = std::dynamic_pointer_cast<PreparedMossWeights>(result);
     if (!typed) throw std::logic_error("MOSS DiT master key collided with another model type");
     return typed;
 }
+
+std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const MossHostPlan& plan) {
+    if (!plan.bake) throw std::logic_error("MOSS baked master lookup without a stack");
+    auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
+    auto typed = std::dynamic_pointer_cast<PreparedMossWeights>(pool.get(plan.key));
+    if (typed) if (const auto path = bake_file(plan.key)) touch(*path);
+    return typed;
+}
+
+std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateHost& prepared,
+                                                         const MossHostPlan& plan) {
+    if (!plan.bake) throw std::logic_error("MOSS stored bake read without a stack");
+    const auto path = bake_file(plan.key);
+    std::error_code ec;
+    if (!path || !std::filesystem::is_regular_file(*path, ec)) return nullptr;
+    touch(*path);
+    const auto clean = prepare_moss_dit_weights(prepared);
+    if (clean->key() != plan.clean_key) throw std::logic_error("MOSS stored bake planned on another clean master");
+    auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
+    const auto modules = moss_bake_modules(*shape, *plan.bake);
+    auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
+    std::shared_ptr<ModelBase> result;
+    try {
+    result = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
+        preparation.reserve(plan.peak_bytes);
+        const auto begin = std::chrono::steady_clock::now();
+        auto storage = funded_storage(clean->weights, plan.destination_bytes, preparation);
+        auto replaced = load_stored_bake(*path, clean->weights, storage, modules);
+        if (!replaced) throw MossStoredBakeRejected{};
+        auto baked = assemble_baked(clean->weights, std::move(storage), *replaced);
+        baked.finalize();
+        spdlog::info("[moss-bake] {}: read stored {} ({} modules, {:.2f} GiB) in {:.1f}s", prepared.label,
+                     path->filename().string(), modules.size(), plan.destination_bytes / double(1ull << 30),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+        return std::make_shared<PreparedMossWeights>(plan.key, std::move(baked));
+    });
+    } catch (const MossStoredBakeRejected&) {
+        return nullptr;   // (removed and logged by the reader; the stack is merged again)
+    }
+    auto typed = std::dynamic_pointer_cast<PreparedMossWeights>(result);
+    if (!typed) throw std::logic_error("MOSS baked master key collided with another model type");
+    return typed;
+}
+
 
 MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
@@ -987,6 +1259,8 @@ struct MossPipeline::Impl {
     Flux2VAE vae{nullptr};
     std::shared_ptr<std::shared_mutex> text_mu, dit_mu, vae_mu;
     ComponentPayloadHash dit_payload_held;
+    // The held DiT carries its LoRA stack merged in: no factors are applied at run time.
+    bool dit_merged = false;
     Impl(torch::Device d, c10::ScalarType t) : device(d), dtype(t) {}
 };
 
@@ -1054,7 +1328,26 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     const int depth = streamed ? plan->prefetch_depth : 0;
     const auto master = plan_master(plan, ModelSubkind::MossDit);
     if (!master) throw std::logic_error("MOSS DiT loading has no prepared master");
-    const auto payload = dit_payload(master->key(), streamed, depth);
+    // A pending bake: this plan carries the clean master and the stack's factors;
+    // the DiT is merged here, on this card, as it loads, and kept as the baked
+    // master's copy (the job runs on it; nothing is uploaded twice).
+    const auto pending = prepared.moss_bake ? prepared.moss_bake->pending() : nullptr;
+    const bool merge = pending && master->key() == pending->plan.clean_key;
+    std::vector<MossBakeModule> merge_modules;
+    std::optional<ContentKey> baked_key;
+    if (merge) {
+        if (streamed) throw std::logic_error("MOSS LoRA bake planned on a streamed DiT");
+        const auto factors = plan_factors(plan);
+        if (!factors) throw std::logic_error("MOSS LoRA bake plan carries no factors");
+        auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
+        merge_modules = moss_bake_modules(*shape, *pending->plan.bake);
+        baked_key = pending->plan.key;
+        std::lock_guard lock(merge_sources_mutex());
+        merge_sources()[baked_key->hash.digest.hex()] = {master, factors, merge_modules};
+    } else if (ModelType::of(master->key().ref).role == ModelRole::Bake) {
+        baked_key = master->key();
+    }
+    const auto payload = dit_payload(baked_key ? *baked_key : master->key(), streamed, depth);
     if (impl_->dit && impl_->dit_payload_held == payload) return impl_->dit;
     impl_->dit = MossDiT{nullptr};
     const auto config = dit_config_of(prepared.bundle.primary);
@@ -1066,14 +1359,37 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("MOSS-DiT"));
     auto loaded = moss_dit_cache().get(payload, impl_->device, impl_->dtype, "moss_dit",
         stage_model_or("MOSS-DiT"), 0.5, prepared.bundle.primary.path(),
-        [config, streamed](MossDiT& model, torch::Device device, c10::ScalarType dtype,
+        [config, streamed, baked_key](MossDiT& model, torch::Device device, c10::ScalarType dtype,
                            const std::shared_ptr<const Weights>& host) {
             if (!host) throw std::logic_error("MOSS DiT has no prepared master");
             model = shape_dit(config);
             if (!streamed) {
-                const auto stats = restore_module_from_host(*model, *host, device, dtype);
+                // A baked identity: its host master when the pool holds it,
+                // else the clean master merged here from its registered stack.
+                std::shared_ptr<PreparedMossWeights> baked, clean;
+                std::shared_ptr<const PreparedLoraFactors> factors;
+                std::vector<MossBakeModule> modules;
+                if (baked_key) {
+                    baked = std::dynamic_pointer_cast<PreparedMossWeights>(
+                        ModelCache::system().pool_for(ModelType::of(baked_key->ref)).get(*baked_key));
+                    if (!baked) {
+                        std::lock_guard lock(merge_sources_mutex());
+                        const auto found = merge_sources().find(baked_key->hash.digest.hex());
+                        if (found != merge_sources().end()) {
+                            clean = found->second.clean.lock();
+                            factors = found->second.factors.lock();
+                            modules = found->second.modules;
+                        }
+                        if (!clean || !factors)
+                            throw std::logic_error("MOSS baked DiT " + baked_key->ref.label +
+                                                   " has neither its host master nor its stack to merge");
+                    }
+                }
+                const Weights& source = baked ? baked->weights : clean ? clean->weights : *host;
+                const auto stats = restore_module_from_host(*model, source, device, dtype);
                 if (!stats.missing.empty() || !stats.shape_mismatches.empty())
                     throw std::logic_error("MOSS DiT master and module disagree");
+                if (clean) merge_dit(*model, *factors, modules, device);
                 return;
             }
             // Streamed (dense representation only): everything but the blocks resident.
@@ -1096,6 +1412,14 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     impl_->dit = loaded.model;
     impl_->dit_mu = loaded.mu;
     impl_->dit_payload_held = payload;
+    impl_->dit_merged = baked_key.has_value();
+    // The merged copy's master pulled back to the host (a no-op when another
+    // lane or card already published it).
+    if (merge) {
+        publish_merged_dit(prepared, *pending, master, merge_modules, *impl_->dit);
+        std::lock_guard lock(merge_sources_mutex());
+        merge_sources().erase(baked_key->hash.digest.hex());
+    }
     spdlog::info("[moss-dit-plan] job={} representation={} weights={} depth={} cuda={}",
         stage_load_job_id(), streamed ? "streamed" : "resident", config.int8 ? "int8-convrot" : "dense",
         depth, impl_->device.index());
@@ -1256,7 +1580,8 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
 
     // LoRA factors: uploaded for this stage, applied from its scope only.
     MossAdapterScope::Records adapters;
-    if (const auto factors = plan_factors(StageResourcePlanScope::current()); factors && !factors->records.empty())
+    if (const auto factors = plan_factors(StageResourcePlanScope::current());
+        factors && !factors->records.empty() && !impl_->dit_merged)
         adapters = moss_adapter_records(*dit, *factors, impl_->device);
     MossAdapterScope adapter_scope(adapters.empty() ? nullptr : &adapters);
 
@@ -1572,6 +1897,11 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     const auto text_master = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
     const auto factors = prepared.dit_lora_factors ? prepared.dit_lora_factors->snapshot() : nullptr;
     if (denoise && !dit_master) throw std::logic_error("MOSS DiT planning preceded weight preparation");
+    // A pending bake: this stage merges the stack on its card as it loads the
+    // clean DiT, and its card copy is the baked master's.
+    const auto pending_bake = denoise && prepared.moss_bake ? prepared.moss_bake->pending() : nullptr;
+    const bool merging = pending_bake && dit_master->key() == pending_bake->plan.clean_key;
+    const auto dit_identity = !denoise ? ContentKey{} : merging ? pending_bake->plan.key : dit_master->key();
     if (text && !text_master) throw std::logic_error("MOSS text planning preceded weight preparation");
 
     const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);
@@ -1663,12 +1993,14 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         if (denoise) {
             reference.subkind = ModelSubkind::MossDit;
             plan->retained_components.push_back({reference,
-                component_representation_hash(dit_master->key().hash, dtype, "moss_dit")});
+                component_representation_hash(dit_identity.hash, dtype, "moss_dit")});
             plan->resident_weights_bytes = dit_resident;
             plan->initial_h2d_bytes = dit_upload;
             if (factors) {
-                // Factors upload per stage and fold on the card: the replay's
-                // trace prices their device bytes; only the copy is declared here.
+                // Factors upload per stage, to fold on the card at run time or
+                // to merge as the DiT loads: the replay's trace prices the fold's
+                // device bytes (the merge's are added below); only the copy is
+                // declared here.
                 for (const auto& record : factors->records)
                     for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
                         if (tensor.defined())
@@ -1695,7 +2027,8 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             if (denoise) {
                 pipeline.impl_->dit = shape_dit(dit_config);
                 (void)restore_module_from_host(*pipeline.impl_->dit, dit_master->weights, torch::kMeta, dtype);
-                pipeline.impl_->dit_payload_held = dit_master->key().hash;
+                pipeline.impl_->dit_payload_held = dit_identity.hash;
+                pipeline.impl_->dit_merged = merging || ModelType::of(dit_master->key().ref).role == ModelRole::Bake;
             }
             if (vae) {
                 pipeline.impl_->vae = Flux2VAE();
@@ -1751,6 +2084,8 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         const auto peak = trace.peak_bytes();
         const auto described = checked_resource_add(plan->output_bytes, plan->library_workspace_bytes);
         plan->activation_bytes = peak > described ? peak - described : 0;
+        // The merge runs as the DiT loads, before any forward: the larger of the two.
+        if (merging) plan->activation_bytes = std::max(plan->activation_bytes, pending_bake->plan.device_bytes);
         plan->workspace_reuse_bytes = trace.graph_pool_bytes();
         if (denoise) {
             // The replay ran two steps (each allocates alike); every forward is priced.

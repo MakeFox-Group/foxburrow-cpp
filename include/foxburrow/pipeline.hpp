@@ -503,6 +503,7 @@ private:
 };
 
 // Immutable CPU preparation handed to every independently placed GPU stage.
+class MossBakeSlot;
 struct PreparedGenerateHost {
     ModelFamily family = ModelFamily::Unknown;
     std::string label;
@@ -523,6 +524,8 @@ struct PreparedGenerateHost {
     std::shared_ptr<PreparedMossPublication> moss_dit_weights;
     std::shared_ptr<PreparedMossPublication> moss_text_weights;
     std::shared_ptr<PreparedLoraPublication> dit_lora_factors;
+    // A LoRA stack the DiT stage merges on its card (moss_pipeline.hpp).
+    std::shared_ptr<MossBakeSlot> moss_bake;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

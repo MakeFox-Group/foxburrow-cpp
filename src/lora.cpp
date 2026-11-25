@@ -2826,8 +2826,6 @@ std::vector<LoraFactorPlanModule> lora_factor_plan_modules(const LoraFactorPlan&
     return modules;
 }
 
-unsigned lora_host_bake_threads() { return bake_threads(); }
-
 std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     const LoraFactorPlan& plan, const std::vector<LoraPreparationTarget>& targets,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {

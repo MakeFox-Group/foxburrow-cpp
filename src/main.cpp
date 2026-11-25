@@ -1217,6 +1217,15 @@ int main(int argc, char** argv) {
             moss.cfg_interval_low = ini.moss.cfg_interval_low;
             moss.cfg_interval_high = ini.moss.cfg_interval_high;
             moss.sage = ini.moss.sage;
+            moss.bake_dir = ini.moss.bake_dir;
+            moss.bake_dir_gib = ini.moss.bake_dir_gib;
+            if (!moss.bake_dir.empty()) {
+                std::filesystem::create_directories(moss.bake_dir);
+                spdlog::info("[moss-bake] disk store {} (up to {} GiB, least recently used dropped)",
+                             moss.bake_dir.string(), moss.bake_dir_gib);
+            } else {
+                spdlog::info("[moss-bake] no disk store ([moss] bake_dir unset): merged stacks live in RAM only");
+            }
             foxburrow::set_moss_settings(std::move(moss));
         }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());

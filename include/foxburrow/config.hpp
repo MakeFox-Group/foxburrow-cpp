@@ -1021,6 +1021,9 @@ struct MossConfig {
     std::vector<int> uncond_skip_layers{22};
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     bool sage = true;
+    // The disk store of LoRA-merged DiTs and its size cap (MossSettings::bake_dir).
+    std::filesystem::path bake_dir;
+    std::uint64_t bake_dir_gib = 0;
 };
 
 struct LtxConfig {

@@ -26,6 +26,7 @@
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/model_cache.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/weights.hpp"
@@ -70,6 +71,11 @@ struct MossSettings {
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     // Quantized joint attention in the DiT (see MossDiTImpl::sage).
     bool sage = true;
+    // The disk store of LoRA-merged DiTs: one file per stack (only its merged
+    // tensors), its modification time set on every use, the least recently
+    // used dropped past bake_dir_gib. Empty: no disk store.
+    std::filesystem::path bake_dir;
+    std::uint64_t bake_dir_gib = 0;
 };
 void set_moss_settings(MossSettings settings);
 MossSettings moss_settings();
@@ -143,25 +149,52 @@ private:
     std::weak_ptr<PreparedMossWeights> value_;
 };
 struct MossHostPlan {
-    ContentKey key;
+    // The master the request runs (the baked one when it carries a stack) and
+    // the clean DiT master it is built on.
+    ContentKey key, clean_key;
     std::size_t destination_bytes = 0, peak_bytes = 0;
-    // The LoRA stack merged into the DiT master (moss_bakes_dit_loras): the
-    // factors the merge reads, planned with the master.
+    // The LoRA stack merged into the DiT (moss_bakes_dit_loras): the factors the
+    // merge reads, and the card working set of its largest module.
     std::optional<LoraFactorPlan> bake;
-    unsigned bake_workers = 0;
+    std::size_t device_bytes = 0;
 };
-// Whether a request's DiT LoRAs are merged into its DiT master (a baked master,
-// one per stack, the size of the clean one on the card) rather than applied as
+// Whether a request's DiT LoRAs are merged into its DiT (a baked master, one
+// per stack, the size of the clean one on the card) rather than applied as
 // factors at run time. Every full DiT bakes; the run-time distilled variant
 // keeps its factors (its fp32 adapter delta is finer than an INT8 row holds).
 bool moss_bakes_dit_loras(const PreparedGenerateHost& prepared);
 MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
-// `factors`: the stack's factors, built beforehand when a baked master is not
-// in the pool (null otherwise; a baked master produced without them is a
-// logic error).
-std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
-    const PreparedGenerateHost& prepared, const MossHostPlan& plan,
-    const std::shared_ptr<const PreparedLoraFactors>& factors);
+// The clean DiT master.
+std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared);
+// A stack's baked master from the host pool, or null.
+std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const MossHostPlan& plan);
+// A stack's baked master read from the disk store into the host pool (no
+// merge), or null when the store has none (or held a file it had to reject).
+std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateHost& prepared,
+                                                         const MossHostPlan& plan);
+// A stack in neither: its DiT stage merges it on its own card as it loads the
+// clean DiT (the card keeps the merged DiT, keyed as the baked master, and the
+// job runs on it), then pulls the merged modules back once into the host RAM
+// funded here, the baked master. Set by the DiT's storage preparation.
+struct MossPendingBake {
+    MossHostPlan plan;
+    std::shared_ptr<ModelPool::HostReservation> fund;
+};
+class MossBakeSlot {
+public:
+    void set(std::shared_ptr<MossPendingBake> pending) { std::lock_guard lock(mu_); pending_ = std::move(pending); }
+    std::shared_ptr<MossPendingBake> pending() const { std::lock_guard lock(mu_); return pending_; }
+    // The merge is done: its master is held for the job's remaining stages.
+    void complete(std::shared_ptr<PreparedMossWeights> baked) {
+        std::lock_guard lock(mu_);
+        pending_.reset();
+        baked_ = std::move(baked);
+    }
+private:
+    mutable std::mutex mu_;
+    std::shared_ptr<MossPendingBake> pending_;
+    std::shared_ptr<PreparedMossWeights> baked_;
+};
 MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared);
 std::shared_ptr<PreparedMossWeights> prepare_moss_text_weights(const PreparedGenerateHost& prepared,
                                                                const MossHostPlan& plan);

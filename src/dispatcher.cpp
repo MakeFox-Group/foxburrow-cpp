@@ -64,7 +64,6 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
-#include <c10/util/ScopeExit.h>
 
 #include <algorithm>
 #include <cctype>
@@ -1915,6 +1914,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         result.moss_dit_weights = std::make_shared<PreparedMossPublication>();
         result.moss_text_weights = std::make_shared<PreparedMossPublication>();
         result.dit_lora_factors = std::make_shared<PreparedLoraPublication>();
+        result.moss_bake = std::make_shared<MossBakeSlot>();
     }
     if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) {
         if (!qwen_tok_) throw std::runtime_error("diffusion text preparation has no Qwen3 tokenizer");
@@ -2062,13 +2062,15 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 throw std::logic_error("MOSS preparation has no DiT publication");
             moss_dit_plan = plan_moss_dit_weights(prepared);
             if (moss_dit_plan->bake) {
-                // A baked master: its factors are built FIRST, only to merge, so they are
-                // quoted before it -- and quoted as nothing when the pool already holds
-                // that master, which the quote then holds through publication (so it
-                // cannot be evicted between this snapshot and the preparation below).
+                // A stack: its baked master from the host pool (quoted as nothing,
+                // held), else read from the disk store, else merged by the DiT
+                // stage on its card -- for which the clean master and the factors
+                // are prepared here and the baked master's host RAM funded. The
+                // quote covers the costliest: the factors and the baked master.
                 moss_lora_plan = *moss_dit_plan->bake;
                 const auto master = moss_dit_plan->key;
                 const auto lora = *moss_lora_plan;
+                outputs.push_back({moss_dit_plan->clean_key, 0, 0});
                 outputs.push_back({lora.key, lora.destination_bytes, lora.peak_bytes, [master, lora] {
                     ModelSource::PreparationOutput::Quote quote{lora.destination_bytes, lora.peak_bytes, {}, {}};
                     if (auto held = ModelCache::system().pool_for(ModelType::of(master.ref)).get(master)) {
@@ -2169,40 +2171,36 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 storage->owners.push_back(weights);
                 prepared.moss_text_weights->publish(weights);
             }
-            if (moss_dit_plan) {
-                // A baked master carries its LoRAs: its factors are built first (as
-                // quoted), only when the pool lacks that master (held from here, so
-                // it stays), only to merge; never published, so the DiT applies
-                // nothing at run time, and dropped from the pool once merged.
-                std::shared_ptr<const PreparedLoraFactors> bake_factors;
-                std::shared_ptr<ModelBase> warm_master;
-                if (moss_dit_plan->bake) {
-                    warm_master = ModelCache::system().pool_for(ModelType::of(moss_dit_plan->key.ref))
-                        .get(moss_dit_plan->key);
-                    if (!warm_master) bake_factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
-                }
-                // (dropped whether the merge succeeds or throws; a pool entry another
-                // holder still reads -- this transaction's warm snapshot, a concurrent
-                // bake of the same stack -- stays, idle and evictable, and is logged)
-                const auto drop_factors = c10::make_scope_exit([&bake_factors] {
-                    if (!bake_factors) return;
-                    const auto key = bake_factors->key();
-                    bake_factors.reset();
-                    auto& pool = ModelCache::system().pool_for(key.type());
-                    pool.erase(key);
-                    if (pool.get(key))
-                        spdlog::info("[moss-bake] LoRA factors {} still held elsewhere: left to the pool's LRU",
-                                     key.hash.digest.hex().substr(0, 12));
-                });
-                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan, bake_factors);
-                warm_master.reset();
-                storage->owners.push_back(weights);
-                prepared.moss_dit_weights->publish(weights);
-                if (!moss_dit_plan->bake) {
+            if (moss_dit_plan && moss_dit_plan->bake) {
+                auto baked = find_moss_baked_dit(*moss_dit_plan);
+                if (!baked) baked = load_moss_baked_dit(prepared, *moss_dit_plan);
+                if (baked) {
+                    storage->owners.push_back(baked);
+                    prepared.moss_dit_weights->publish(baked);
+                } else {
+                    // Merged by the DiT stage on its card: it runs the clean master
+                    // with the stack's factors (as the run-time path would) and
+                    // pulls the merged modules back into the RAM funded here.
+                    auto clean = prepare_moss_dit_weights(prepared);
                     auto factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
+                    storage->owners.push_back(clean);
                     storage->prepared_inputs.push_back(factors);
+                    auto pending = std::make_shared<MossPendingBake>();
+                    pending->plan = *moss_dit_plan;
+                    auto& pool = ModelCache::system().pool_for(ModelType::of(moss_dit_plan->key.ref));
+                    pending->fund = std::make_shared<ModelPool::HostReservation>(
+                        pool.reserve_host(moss_dit_plan->destination_bytes, &moss_dit_plan->key));
+                    prepared.moss_bake->set(std::move(pending));
+                    prepared.moss_dit_weights->publish(clean);
                     prepared.dit_lora_factors->publish(factors);
                 }
+            } else if (moss_dit_plan) {
+                auto weights = prepare_moss_dit_weights(prepared);
+                storage->owners.push_back(weights);
+                prepared.moss_dit_weights->publish(weights);
+                auto factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
+                storage->prepared_inputs.push_back(factors);
+                prepared.dit_lora_factors->publish(factors);
             }
             if (ltx_text_plan)
                 storage->prepared_inputs.push_back(prepare_ltx_text(prepared.bundle.text_encoder, *ltx_text_plan));

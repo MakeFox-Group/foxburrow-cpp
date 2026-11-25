@@ -134,8 +134,6 @@ struct LoraFactorPlanModule {
     std::size_t factor_fp32_bytes = 0;   // every factor tensor of the module, at fp32
 };
 std::vector<LoraFactorPlanModule> lora_factor_plan_modules(const LoraFactorPlan& plan);
-// The CPU workers a host bake fans out over (the bake lane's per-bake budget).
-unsigned lora_host_bake_threads();
 
 // The fp32 change the production host bake makes to component weight `key`
 // when it merges `lora` at strength 1: the bake of `zero`, an all-zero fp32

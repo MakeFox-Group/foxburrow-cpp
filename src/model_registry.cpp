@@ -194,8 +194,9 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        as Z-Image LoRAs, or (kohya / ComfyUI spellings) as SDXL. The reuse
 //        rule below re-reads Unknown rows, Z-Image LoRA rows, MossDiT rows and
 //        any file in a configured [dirs] moss or a directory named "moss"
-//        (any case) at or below the scan root; SDXL rows elsewhere keep their cached
-//        kind (a kohya MOSS LoRA outside a moss directory is a known gap).
+//        (any case) at or below the scan root; SDXL rows elsewhere keep
+//        their cached kind (a kohya MOSS LoRA outside a moss directory is a
+//        known gap).
 static constexpr const char* kClassifierVersion = "10";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},

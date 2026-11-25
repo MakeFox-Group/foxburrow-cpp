@@ -193,9 +193,9 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //   "10" MOSS checkpoints and LoRAs. A pre-MOSS daemon filed them as Unknown,
 //        as Z-Image LoRAs, or (kohya / ComfyUI spellings) as SDXL. The reuse
 //        rule below re-reads Unknown rows, Z-Image LoRA rows, MossDiT rows and
-//        any file under a directory named "moss" (any case, at any depth of
-//        its path); SDXL rows elsewhere keep their cached kind (a kohya MOSS
-//        LoRA outside a moss directory is a known gap).
+//        any file in a directory named "moss" (any case; the scanned
+//        directory or one below it); SDXL rows elsewhere keep their cached
+//        kind (a kohya MOSS LoRA outside a moss directory is a known gap).
 static constexpr const char* kClassifierVersion = "10";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
@@ -1899,29 +1899,38 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const bool untouched_by_9 = cvit != row->extras.end() && cvit->second == "8" &&
                     !(parsed_kind && *parsed_kind == ModelKind::LoRA &&
                       cached_arch != row->extras.end() && cached_arch->second == "anima");
-                // Version "10": MOSS checkpoints and LoRAs are recognised. A pre-MOSS daemon called a MOSS file Unknown, or (an
-                // ai-toolkit MOSS LoRA) a Z-Image LoRA -- both seen on maltose,
-                // 2026-11-25, where the old daemon scanned the MOSS LoRAs minutes
-                // before its restart, and "9" was its version too. So those two
-                // kinds are read again; every other row "9" classified stands,
-                // its header unread (the library host's ~37,000 LoRAs).
-                // A kohya-spelled MOSS LoRA (lora_unet_layers_N_proj_*) came out of
-                // a pre-MOSS daemon as an SDXL LoRA, and a ComfyUI-prefixed MOSS
-                // DiT as an SDXL checkpoint; re-reading every SDXL row would be the
-                // whole library, so those are caught where MOSS files live: any
-                // path under a "moss" directory (the bot files MOSS LoRAs in
-                // loras/moss, and [dirs] moss holds the checkpoints). MOSS DiT rows
-                // are read again too: their rule changed three times under "9".
+                // Version "10": MOSS checkpoints and LoRAs are recognised. A
+                // pre-MOSS daemon called a MOSS file Unknown, or (an ai-toolkit
+                // MOSS LoRA) a Z-Image LoRA -- both seen on maltose, 2026-11-25,
+                // where the old daemon scanned the MOSS LoRAs minutes before its
+                // restart, and "9" was its version too. A kohya-spelled MOSS LoRA
+                // (lora_unet_layers_N_proj_*) came out of it as an SDXL LoRA and a
+                // ComfyUI-prefixed MOSS DiT as an SDXL checkpoint; re-reading every
+                // SDXL row would be the whole library, so those are caught where
+                // MOSS files live. So "10" re-reads: Unknown rows, Z-Image LoRA
+                // rows, MossDiT rows (their rule changed three times under "9"),
+                // and any file in a directory named "moss" (any case) -- the
+                // scanned directory itself or one below it, never a directory
+                // above the scan root. Every other "9" row stands, its header
+                // unread (the library host's ~37,000 LoRAs).
                 const bool cached_unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
                 const bool cached_zimage_lora = parsed_kind && *parsed_kind == ModelKind::LoRA &&
                     cached_arch != row->extras.end() && cached_arch->second == "zimage";
                 const bool cached_moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
                 bool under_moss_dir = false;
-                for (const auto& part : de.path().parent_path()) {
-                    std::string name = part.string();
-                    std::transform(name.begin(), name.end(), name.begin(),
-                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    if (name == "moss") { under_moss_dir = true; break; }
+                {
+                    const auto is_moss = [](const std::filesystem::path& part) {
+                        std::string name = part.string();
+                        std::transform(name.begin(), name.end(), name.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        return name == "moss";
+                    };
+                    // (a configured "/x/moss/" has an empty filename(): its last component)
+                    const auto root = dir.lexically_normal();
+                    under_moss_dir = is_moss(root.has_filename() ? root.filename()
+                                                                 : root.parent_path().filename());
+                    for (const auto& part : de.path().lexically_relative(dir).parent_path())
+                        if (!under_moss_dir && is_moss(part)) under_moss_dir = true;
                 }
                 const bool untouched_by_10 = cvit != row->extras.end() && !cached_unknown &&
                     !cached_zimage_lora && !cached_moss_dit && !under_moss_dir &&

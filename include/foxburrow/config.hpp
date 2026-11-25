@@ -209,6 +209,15 @@ struct CachesConfig {
     // checkpoint that keeps being served keeps its entry and a one-off ages out.
     int fp8_disk_cache_gib = -1;
 
+    // [caches] moss_bake_disk_cache_gib — the on-disk cache of MOSS DiT masters
+    // with a LoRA stack merged in (moss_pipeline.cpp), one entry per (checkpoint,
+    // stack with its weights), ~4.4 GiB each. The same cache as the one above
+    // (weight_disk_cache.hpp), in the same directory, with the same values:
+    // absent or -1 disabled, 0 no limit, N capped at N GiB with the least
+    // recently USED evicted first. A stack served from it costs a file read and
+    // no merge, and survives a restart.
+    int moss_bake_disk_cache_gib = -1;
+
     // ---- Baked-LoRA (SDXL) — LoRAs are always baked into the checkpoint. ----
     // Evict priority of a resident BAKED checkpoint variant (clean = 1.0). Lower
     // = evicted first; baked variants are single-user/single-prompt, low reuse
@@ -1021,9 +1030,6 @@ struct MossConfig {
     std::vector<int> uncond_skip_layers{22};
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     bool sage = true;
-    // The disk store of LoRA-merged DiTs and its size cap (MossSettings::bake_dir).
-    std::filesystem::path bake_dir;
-    std::uint64_t bake_dir_gib = 0;
 };
 
 struct LtxConfig {

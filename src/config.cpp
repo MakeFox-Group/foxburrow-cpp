@@ -1074,6 +1074,15 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                 " is not a size. Use -1 (or omit the key) to disable, 0 for no "
                 "limit, or a positive number of GiB.");
         }
+        c.caches.moss_bake_disk_cache_gib =
+            get_or<int>(*s, "moss_bake_disk_cache_gib", c.caches.moss_bake_disk_cache_gib);
+        if (c.caches.moss_bake_disk_cache_gib < -1) {
+            throw std::runtime_error(
+                "config: [caches] moss_bake_disk_cache_gib = " +
+                std::to_string(c.caches.moss_bake_disk_cache_gib) +
+                " is not a size. Use -1 (or omit the key) to disable, 0 for no "
+                "limit, or a positive number of GiB.");
+        }
         c.caches.sdxl_baked_evict_priority =
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
@@ -1243,14 +1252,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             }
         }
         // The disk store of LoRA-merged DiTs (a relative path is the INI's neighbour).
-        c.moss.bake_dir = get_or<std::string>(*s, "bake_dir", "");
-        if (!c.moss.bake_dir.empty() && c.moss.bake_dir.is_relative())
-            c.moss.bake_dir = path.parent_path() / c.moss.bake_dir;
-        const auto bake_gib = get_or<int>(*s, "bake_dir_gib", 0);
-        if (bake_gib < 0) throw std::runtime_error("config: [moss] bake_dir_gib must be >= 0");
-        c.moss.bake_dir_gib = static_cast<std::uint64_t>(bake_gib);
-        if (!c.moss.bake_dir.empty() && c.moss.bake_dir_gib == 0)
-            throw std::runtime_error("config: [moss] bake_dir needs bake_dir_gib, the store's size cap");
         c.moss.sage              = get_or<bool>(*s, "sage", c.moss.sage);
         c.moss.cfg_interval_low  = get_or<double>(*s, "cfg_interval_low",  c.moss.cfg_interval_low);
         c.moss.cfg_interval_high = get_or<double>(*s, "cfg_interval_high", c.moss.cfg_interval_high);

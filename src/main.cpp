@@ -1073,7 +1073,7 @@ int main(int argc, char** argv) {
                     // were calibrated with. Same directory for the same reason:
                     // both are things measured once from a checkpoint's content
                     // that should not be recomputed on every restart.
-                    foxburrow::fp8w::set_weight_cache_dir(cdir);
+                    foxburrow::fp8w::cache().set_dir(cdir);
                     // OFF unless this burrow asked for it -- one entry is the
                     // whole fp8 UNet (~3.2 GiB) and there is one per checkpoint,
                     // so the size of this cache is a per-host decision about
@@ -1083,8 +1083,8 @@ int main(int argc, char** argv) {
                         const bool on = g >= 0;
                         const std::size_t cap =
                             (g > 0) ? static_cast<std::size_t>(g) << 30 : 0;
-                        foxburrow::fp8w::configure(on, cap);
-                        const auto [used, n] = foxburrow::fp8w::weight_cache_usage();
+                        foxburrow::fp8w::cache().configure(on, cap);
+                        const auto [used, n] = foxburrow::fp8w::cache().usage();
                         if (!on) {
                             spdlog::info("[fp8] weight cache: DISABLED "
                                          "([caches] fp8_disk_cache_gib unset)");
@@ -1094,6 +1094,27 @@ int main(int argc, char** argv) {
                                          cdir.string(),
                                          cap ? fmt::format("cap {} GiB", g)
                                              : std::string("NO LIMIT"),
+                                         n, n == 1 ? "y" : "ies", used >> 20);
+                        }
+                    }
+                    // The MOSS DiT masters with a LoRA stack merged in: the same
+                    // cache, the same directory, its own budget ([caches]
+                    // moss_bake_disk_cache_gib; OFF unless asked for, like the one
+                    // above).
+                    {
+                        const int g = ini.caches.moss_bake_disk_cache_gib;
+                        const bool on = g >= 0;
+                        const std::size_t cap = (g > 0) ? static_cast<std::size_t>(g) << 30 : 0;
+                        auto& bakes = foxburrow::moss_bake_cache();
+                        bakes.set_dir(cdir);
+                        bakes.configure(on, cap);
+                        if (!on) {
+                            spdlog::info("[mossbake] disk cache: DISABLED ([caches] moss_bake_disk_cache_gib "
+                                         "unset): merged LoRA stacks live in RAM only");
+                        } else {
+                            const auto [used, n] = bakes.usage();
+                            spdlog::info("[mossbake] disk cache: {} — {}, holding {} entr{} / {} MiB",
+                                         cdir.string(), cap ? fmt::format("cap {} GiB", g) : std::string("NO LIMIT"),
                                          n, n == 1 ? "y" : "ies", used >> 20);
                         }
                     }
@@ -1217,32 +1238,7 @@ int main(int argc, char** argv) {
             moss.cfg_interval_low = ini.moss.cfg_interval_low;
             moss.cfg_interval_high = ini.moss.cfg_interval_high;
             moss.sage = ini.moss.sage;
-            moss.bake_dir = ini.moss.bake_dir;
-            moss.bake_dir_gib = ini.moss.bake_dir_gib;
-            if (!moss.bake_dir.empty()) {
-                std::filesystem::create_directories(moss.bake_dir);
-                // A write an exit cut short leaves "<key>.safetensors.<pid>.partial": removed
-                // unless that process is still alive (outside the store's cap otherwise).
-                std::error_code partial_ec;
-                for (const auto& entry : std::filesystem::directory_iterator(moss.bake_dir, partial_ec)) {
-                    if (entry.path().extension() != ".partial") continue;
-                    const auto stem = entry.path().stem().string();   // <key>.safetensors.<pid>
-                    const auto dot = stem.rfind('.');
-                    const long pid = dot == std::string::npos ? 0 : std::strtol(stem.c_str() + dot + 1, nullptr, 10);
-                    // Kept while its writer lives (EPERM: alive, another user's); this
-                    // process's own pid is a previous run's (a container reuses it).
-                    if (pid > 0 && pid != ::getpid() && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM)) continue;
-                    std::error_code remove_ec;
-                    if (std::filesystem::remove(entry.path(), remove_ec))
-                        spdlog::info("[moss-bake] removed unfinished store write {}", entry.path().filename().string());
-                }
-                spdlog::info("[moss-bake] disk store {} (up to {} GiB, least recently used dropped)",
-                             moss.bake_dir.string(), moss.bake_dir_gib);
-            } else {
-                spdlog::info("[moss-bake] no disk store ([moss] bake_dir unset): merged stacks live in RAM only");
-            }
             foxburrow::set_moss_settings(std::move(moss));
-            foxburrow::scan_moss_bake_store();
         }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
@@ -2777,7 +2773,8 @@ int main(int argc, char** argv) {
         // can return and run static destruction over spdlog and the cache's
         // own function-local statics while a writer thread is still using
         // both.
-        foxburrow::fp8w::drain();
+        foxburrow::fp8w::cache().drain();
+        foxburrow::moss_bake_cache().drain();
         // The Gpus collection is a function-local STATIC holding raw pointers
         // to the EventBus, and its per-card NVML/recovery probe threads
         // publish into it on a 5 s tick. Static destruction runs long after
@@ -2888,7 +2885,6 @@ int main(int argc, char** argv) {
     // dispatcher's tokenizer: ended before either goes)
     foxburrow::stop_pixel_ceilings();
     foxburrow::EmbeddingStore::instance().stop();
-    foxburrow::stop_moss_bake_store();
     teardown();   // Keep the recovery watchdog alive while CUDA owners unwind.
     shutdown_watcher.request_stop();
     shutdown_watcher.join();

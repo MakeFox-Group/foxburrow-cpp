@@ -53,10 +53,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <fstream>
 #include <limits>
-#include <thread>
-#include <nlohmann/json.hpp>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -68,13 +65,6 @@
 #include <sys/stat.h>
 #include <set>
 #include <atomic>
-#include <condition_variable>
-#include <cstring>
-#include <deque>
-#include <fcntl.h>
-#include <tuple>
-#include <unistd.h>
-#include <unordered_set>
 
 namespace foxburrow {
 
@@ -576,10 +566,11 @@ bool moss_bakes_dit_loras(const PreparedGenerateHost& prepared) {
 // identity, and pulls the merged modules back to the funded host storage once.
 // The baked master is a pool entry of its own (role Bake, "<label>#bake=<16
 // hex>", so a config can give MOSS bakes their own small pool as it does
-// SDXL's); later jobs with the stack load it from there. Every baked master is also written to the disk store ([moss]
-// bake_dir), one file per stack, whose modification time is set on every use:
-// a stack not in RAM is read back from there (no merge), and the store drops its
-// least recently used files past [moss] bake_dir_gib.
+// SDXL's); later jobs with the stack load it from there. Every baked master is
+// also offered to the disk cache of derived weights (weight_disk_cache.hpp,
+// [caches] moss_bake_disk_cache_gib), one entry per stack: a stack not in RAM is
+// read back from there with no merge, and the cache drops its least recently
+// used entries past its budget.
 //
 // An INT8 ConvRot weight is stored rotated: W_rot = W R, R the normalised
 // regular Hadamard per 256-column group (symmetric, R R = I), one fp32 scale per
@@ -761,301 +752,44 @@ struct MossStoredBakeRejected : std::runtime_error {
     MossStoredBakeRejected() : std::runtime_error("MOSS stored bake rejected") {}
 };
 
-// ---- disk store --------------------------------------------------------------------
+// ---- disk cache ---------------------------------------------------------------------
 //
-// One safetensors file per baked master, named by its content key, holding only
-// the merged tensors (the rest is the clean DiT file's). Written to a temporary
-// name and renamed, so a reader never sees a partial file. Its modification time
-// is set on every use: the store drops the oldest past its cap.
+// The baked masters' third level, under the card and the host pool: an instance
+// of the shared cache of derived weights (weight_disk_cache.hpp). An entry holds
+// only the merged tensors (the rest is the clean DiT file's), is read by the
+// loader every model is read with, straight into the host storage its
+// preparation funded, and carries the checkpoint and the stack's display
+// signature the status advert names it by.
 
-std::optional<std::filesystem::path> bake_file(const ContentKey& key) {
-    const auto& dir = moss_settings().bake_dir;
-    if (dir.empty()) return std::nullopt;
-    return dir / (key.hash.digest.hex() + ".safetensors");
+WeightDiskCache::Id bake_cache_id(const MossHostPlan& plan) {
+    return {plan.clean_key.hash.digest.hex(), "dit", plan.key.hash.digest.hex()};
 }
 
-const char* safetensors_dtype_name(c10::ScalarType type) {
-    switch (type) {
-        case torch::kInt8: return "I8";
-        case torch::kFloat32: return "F32";
-        case torch::kBFloat16: return "BF16";
-        case torch::kFloat16: return "F16";
-        default: throw std::logic_error("MOSS bake store: unsupported tensor dtype");
-    }
-}
-
-// What the disk store holds, by file name: the (checkpoint, display stack
-// signature) each file was written with. Filled at start from the files' headers
-// and kept as files are written, dropped and refused; the status advert reads it.
-struct BakeStoreIndex {
-    std::mutex mu;
-    std::unordered_map<std::string, std::pair<std::string, std::string>> files;
-    static BakeStoreIndex& instance() {
-        static auto* index = new BakeStoreIndex();
-        return *index;
-    }
-    void add(const std::filesystem::path& path, std::string checkpoint, std::string sig) {
-        if (checkpoint.empty() || sig.empty()) return;
-        std::lock_guard lock(mu);
-        files[path.filename().string()] = {std::move(checkpoint), std::move(sig)};
-    }
-    void remove(const std::filesystem::path& path) {
-        std::lock_guard lock(mu);
-        files.erase(path.filename().string());
-    }
-};
-
-void trim_bake_store(const std::filesystem::path& keep) {
-    const auto settings = moss_settings();
-    const auto cap = static_cast<std::uintmax_t>(settings.bake_dir_gib) << 30;
-    std::vector<std::tuple<std::filesystem::file_time_type, std::filesystem::path, std::uintmax_t>> files;
-    std::uintmax_t total = 0;
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(settings.bake_dir, ec)) {
-        std::error_code entry_ec;
-        if (!entry.is_regular_file(entry_ec) || entry.path().extension() != ".safetensors") continue;
-        // A file gone between the listing and its stat (a reader rejected it) is skipped,
-        // never counted as its error value.
-        const auto size = entry.file_size(entry_ec);
-        if (entry_ec) continue;
-        const auto when = entry.last_write_time(entry_ec);
-        if (entry_ec) continue;
-        total += size;
-        files.emplace_back(when, entry.path(), size);
-    }
-    std::sort(files.begin(), files.end());
-    for (const auto& [when, path, size] : files) {
-        if (total <= cap) break;
-        if (path == keep) continue;
-        if (std::filesystem::remove(path, ec)) {
-            BakeStoreIndex::instance().remove(path);
-            total -= std::min(total, size);
-            spdlog::info("[moss-bake] disk store over {} GiB: dropped least recently used {}",
-                         settings.bake_dir_gib, path.filename().string());
-        }
-    }
-}
-
-// A word-wise checksum of the stored tensor bytes, kept in the file's metadata: a
-// file of the right length holding the wrong bytes (a crash before the data
-// reached the disk) is refused on read. Not cryptographic; it catches zeroed or
-// stale blocks, at memory speed.
-struct BakeChecksum {
-    std::uint64_t h = 0x9e3779b97f4a7c15ull;
-    void add(const void* data, std::size_t bytes) {
-        const auto* p = static_cast<const unsigned char*>(data);
-        std::size_t i = 0;
-        for (; i + 8 <= bytes; i += 8) {
-            std::uint64_t w;
-            std::memcpy(&w, p + i, 8);
-            h = (h ^ w) * 0x100000001b3ull;
-            h ^= h >> 29;
-        }
-        for (; i < bytes; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
-        h ^= bytes;
-    }
-    std::string hex() const {
-        char out[17];
-        std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(h));
-        return out;
-    }
-};
-
-void write_all(int fd, const void* data, std::size_t bytes) {
-    const auto* p = static_cast<const char*>(data);
-    while (bytes) {
-        const auto n = ::write(fd, p, std::min<std::size_t>(bytes, 1u << 30));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error(std::string("write: ") + std::strerror(errno));
-        }
-        p += n;
-        bytes -= static_cast<std::size_t>(n);
-    }
-}
-
-void write_bake_file(const std::filesystem::path& path, const ContentKey& key, const PreparedMossWeights& master,
-                     const std::vector<std::string>& names) {
-    nlohmann::json header;
-    std::size_t offset = 0;
-    std::vector<const torch::Tensor*> tensors;
-    BakeChecksum sum;
-    for (const auto& name : names) {
-        const auto* tensor = master.weights.get(name);
-        if (!tensor || !tensor->is_contiguous()) throw std::logic_error("baked tensor " + name + " is not storable");
-        header[name] = {{"dtype", safetensors_dtype_name(tensor->scalar_type())},
-                        {"shape", tensor->sizes().vec()},
-                        {"data_offsets", {offset, offset + tensor->nbytes()}}};
-        offset += tensor->nbytes();
-        tensors.push_back(tensor);
-        sum.add(tensor->const_data_ptr(), tensor->nbytes());
-    }
-    header["__metadata__"] = {{"foxburrow_moss_bake", key.hash.digest.hex()}, {"foxburrow_checksum", sum.hex()},
-                              {"foxburrow_checkpoint", master.baked_checkpoint},
-                              {"foxburrow_stack_sig", master.baked_lora_sig}};
-    const auto text = header.dump();
-    // Named per process: two burrows sharing a store never write one temporary.
-    const auto temporary = path.string() + "." + std::to_string(::getpid()) + ".partial";
-    int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) throw std::runtime_error("open " + temporary + ": " + std::strerror(errno));
-    try {
-        const std::uint64_t length = text.size();
-        write_all(fd, &length, sizeof(length));
-        write_all(fd, text.data(), text.size());
-        for (const auto* tensor : tensors) write_all(fd, tensor->const_data_ptr(), tensor->nbytes());
-        // On the disk before the name says it is whole.
-        if (::fsync(fd) != 0) throw std::runtime_error(std::string("fsync: ") + std::strerror(errno));
-        const int closed = ::close(fd);
-        fd = -1;   // released even when close fails: never closed twice
-        if (closed != 0) throw std::runtime_error(std::string("close: ") + std::strerror(errno));
-    } catch (...) {
-        if (fd >= 0) ::close(fd);
-        std::error_code ec;
-        std::filesystem::remove(temporary, ec);
-        throw;
-    }
-    try {
-        std::filesystem::rename(temporary, path);
-    } catch (...) {
-        std::error_code ec;
-        std::filesystem::remove(temporary, ec);
-        throw;
-    }
-    const int dir = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir >= 0) {
-        (void)::fsync(dir);
-        ::close(dir);
-    }
-}
-
-// The disk store's one writer: a long-lived thread over a short queue. Each
-// pending bake (queued or being written) holds its host master until written, so
-// at most two are pending: a bake that finds the writer full is not stored now,
-// and is offered again the next time a job finds it in RAM without its file
-// (only then: a file the store dropped is not rewritten). stop() (daemon
-// shutdown, before static teardown) drops what is queued and joins the thread
-// after the write in progress; a write cut short by a crash leaves only a
-// .partial file, which the next start removes.
-class BakeStoreWriter {
-public:
-    static BakeStoreWriter& instance() {
-        static auto* writer = new BakeStoreWriter();
-        return *writer;
-    }
-    void enqueue(const std::filesystem::path& path, const ContentKey& key,
-                 std::shared_ptr<const PreparedMossWeights> master, std::vector<std::string> names) {
-        std::lock_guard lock(mu_);
-        if (stopping_) return;
-        const auto name = path.filename().string();
-        if (queued_.count(name)) return;
-        if (queue_.size() + (writing_ ? 1 : 0) >= kMaxPending) {
-            refused_.insert(name);
-            spdlog::warn("[moss-bake] disk store writer busy ({} bakes pending): {} not stored now, offered again on its next use",
-                         queue_.size() + (writing_ ? 1 : 0), name);
-            return;
-        }
-        refused_.erase(name);
-        queued_.insert(name);
-        queue_.push_back({path, key, std::move(master), std::move(names)});
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
-        cv_.notify_one();
-    }
-    // True once for a bake the writer turned away while full.
-    bool take_refused(const std::string& name) {
-        std::lock_guard lock(mu_);
-        return refused_.erase(name) > 0;
-    }
-    void stop() {
-        {
-            std::lock_guard lock(mu_);
-            stopping_ = true;
-            queue_.clear();
-            cv_.notify_all();
-        }
-        if (thread_.joinable()) thread_.join();
-    }
-private:
-    static constexpr std::size_t kMaxPending = 2;
-    struct Job {
-        std::filesystem::path path;
-        ContentKey key;
-        std::shared_ptr<const PreparedMossWeights> master;
-        std::vector<std::string> names;
-    };
-    void run() {
-        for (;;) {
-            Job job;
-            {
-                std::unique_lock lock(mu_);
-                cv_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
-                if (stopping_) return;
-                job = std::move(queue_.front());
-                queue_.pop_front();
-                writing_ = true;
+// Offers a baked master's merged tensors to the disk cache, in the background
+// (the master is held until written).
+void store_bake(const MossHostPlan& plan, const std::shared_ptr<const PreparedMossWeights>& master,
+                std::vector<std::string> names) {
+    WeightDiskCache::Metadata described{{"checkpoint", master->baked_checkpoint},
+                                        {"stack_sig", master->baked_lora_sig}};
+    moss_bake_cache().save_async(bake_cache_id(plan),
+        [master, names = std::move(names)] {
+            WeightDiskCache::Tensors tensors;
+            for (const auto& name : names) {
+                const auto* tensor = master->weights.get(name);
+                if (!tensor) throw std::logic_error("baked tensor " + name + " is missing");
+                tensors.emplace(name, *tensor);
             }
-            const auto name = job.path.filename().string();
-            const auto begin = std::chrono::steady_clock::now();
-            try {
-                std::error_code ec;
-                const bool present = std::filesystem::exists(job.path, ec);
-                if (!present) write_bake_file(job.path, job.key, *job.master, job.names);
-                // Indexed once the file is whole (one already there, written by another burrow
-                // sharing the store, too).
-                BakeStoreIndex::instance().add(job.path, job.master->baked_checkpoint, job.master->baked_lora_sig);
-                if (!present) {
-                    spdlog::info("[moss-bake] stored {} in {:.1f}s", name,
-                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
-                    trim_bake_store(job.path);
-                }
-            } catch (const std::exception& e) {
-                spdlog::warn("[moss-bake] could not store {}: {}", name, e.what());
-            }
-            job.master.reset();
-            std::lock_guard lock(mu_);
-            queued_.erase(name);
-            writing_ = false;
-        }
-    }
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<Job> queue_;
-    std::unordered_set<std::string> queued_, refused_;
-    std::thread thread_;
-    bool writing_ = false, stopping_ = false;
-};
-
+            return tensors;
+        }, std::move(described));
+}
 }  // namespace
 
-void stop_moss_bake_store() { BakeStoreWriter::instance().stop(); }
-
-void scan_moss_bake_store() {
-    const auto& dir = moss_settings().bake_dir;
-    if (dir.empty()) return;
-    std::size_t indexed = 0;
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        std::error_code entry_ec;
-        if (!entry.is_regular_file(entry_ec) || entry.path().extension() != ".safetensors") continue;
-        // The header only (the tensors are checked when the file is read for a job).
-        std::ifstream in(entry.path(), std::ios::binary);
-        std::uint64_t length = 0;
-        in.read(reinterpret_cast<char*>(&length), sizeof(length));
-        if (!in || length == 0 || length > (64u << 20)) continue;
-        std::string text(length, '\0');
-        in.read(text.data(), static_cast<std::streamsize>(length));
-        if (!in) continue;
-        const auto header = nlohmann::json::parse(text, nullptr, false);
-        if (!header.is_object()) continue;
-        const auto metadata = header.find("__metadata__");
-        if (metadata == header.end() || !metadata->is_object()) continue;
-        const auto checkpoint = metadata->find("foxburrow_checkpoint");
-        const auto sig = metadata->find("foxburrow_stack_sig");
-        if (checkpoint == metadata->end() || sig == metadata->end() || !checkpoint->is_string() || !sig->is_string())
-            continue;
-        BakeStoreIndex::instance().add(entry.path(), checkpoint->get<std::string>(), sig->get<std::string>());
-        ++indexed;
-    }
-    spdlog::info("[moss-bake] disk store holds {} merged stack(s) it can advertise", indexed);
+WeightDiskCache& moss_bake_cache() {
+    // Never destroyed: a background save may still be running when static
+    // teardown starts (drain() is what shutdown waits on). Durable: an entry is
+    // trusted for good once its identity matches.
+    static auto* cache = new WeightDiskCache("mossbake", "foxburrow-moss-bake", "1", /*durable=*/true);
+    return *cache;
 }
 
 std::vector<std::pair<std::string, std::string>> moss_baked_variants() {
@@ -1066,116 +800,15 @@ std::vector<std::pair<std::string, std::string>> moss_baked_variants() {
             if (baked && !baked->baked_lora_sig.empty())
                 variants.emplace(baked->baked_checkpoint, baked->baked_lora_sig);
         });
-    {
-        // Only files still there: one removed by hand, or by another burrow sharing the
-        // store, is dropped from the index here rather than advertised.
-        const auto dir = moss_settings().bake_dir;
-        auto& index = BakeStoreIndex::instance();
-        std::lock_guard lock(index.mu);
-        for (auto it = index.files.begin(); it != index.files.end();) {
-            std::error_code ec;
-            if (std::filesystem::exists(dir / it->first, ec)) {
-                variants.insert(it->second);
-                ++it;
-            } else {
-                it = index.files.erase(it);
-            }
-        }
+    for (const auto& described : moss_bake_cache().entries()) {
+        const auto checkpoint = described.find("checkpoint");
+        const auto sig = described.find("stack_sig");
+        if (checkpoint != described.end() && sig != described.end() && !checkpoint->second.empty() &&
+            !sig->second.empty())
+            variants.emplace(checkpoint->second, sig->second);
     }
     return {variants.begin(), variants.end()};
 }
-
-namespace {
-void store_bake(const ContentKey& key, std::shared_ptr<const PreparedMossWeights> master,
-                std::vector<std::string> names) {
-    const auto path = bake_file(key);
-    if (!path) return;
-    std::error_code ec;
-    if (std::filesystem::exists(*path, ec)) return;
-    BakeStoreWriter::instance().enqueue(*path, key, std::move(master), std::move(names));
-}
-
-struct StoredBakeInvalid : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-// Reads a stored bake's merged tensors into `baked`'s host storage; empty when
-// the store has no file for the key. A file that does not hold exactly the
-// expected tensors, for this key, with their checksum, is removed (and the stack
-// is merged again).
-std::optional<std::unordered_map<std::string, torch::Tensor>> load_stored_bake(
-    const std::filesystem::path& path, const ContentKey& key, const Weights& clean, Weights& baked,
-    const std::vector<MossBakeModule>& modules) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::nullopt;
-    try {
-        std::uint64_t length = 0;
-        in.read(reinterpret_cast<char*>(&length), sizeof(length));
-        if (!in || length == 0 || length > (64u << 20)) throw StoredBakeInvalid("has no readable header");
-        std::string text(length, '\0');
-        in.read(text.data(), static_cast<std::streamsize>(length));
-        if (!in) throw StoredBakeInvalid("has a truncated header");
-        const auto header = nlohmann::json::parse(text);
-        if (!header.is_object()) throw StoredBakeInvalid("has an unreadable header");
-        const auto& metadata = header.at("__metadata__");
-        if (metadata.at("foxburrow_moss_bake").get<std::string>() != key.hash.digest.hex())
-            throw StoredBakeInvalid("belongs to another stack");
-        const auto checksum = metadata.at("foxburrow_checksum").get<std::string>();
-        const auto base = static_cast<std::uint64_t>(sizeof(length)) + length;
-        std::unordered_map<std::string, torch::Tensor> replaced;
-        std::vector<std::pair<std::uint64_t, std::string>> order;
-        std::size_t expected = 0;
-        for (const auto& m : modules) {
-            for (const auto& name : replaced_names(m)) {
-                ++expected;
-                const auto* like = clean.get(name);
-                if (!like || !header.contains(name)) throw StoredBakeInvalid("lacks " + name);
-                const auto& entry = header.at(name);
-                const auto shape = entry.at("shape").get<std::vector<std::int64_t>>();
-                const auto dtype = entry.at("dtype").get<std::string>();
-                const auto offsets = entry.at("data_offsets").get<std::vector<std::uint64_t>>();
-                if (shape != like->sizes().vec() || dtype != safetensors_dtype_name(like->scalar_type()) ||
-                    offsets.size() != 2 || offsets[1] < offsets[0] || offsets[1] - offsets[0] != like->nbytes())
-                    throw StoredBakeInvalid("does not match " + name);
-                auto tensor = baked.allocate_host(like->sizes(), like->scalar_type());
-                in.seekg(static_cast<std::streamoff>(base + offsets[0]));
-                in.read(static_cast<char*>(tensor.data_ptr()), static_cast<std::streamsize>(tensor.nbytes()));
-                if (!in) throw StoredBakeInvalid("is truncated at " + name);
-                order.emplace_back(offsets[0], name);
-                replaced.emplace(name, std::move(tensor));
-            }
-        }
-        if (header.size() != expected + 1) throw StoredBakeInvalid("holds tensors this stack does not merge");
-        // The checksum runs in the order the writer wrote: by offset.
-        std::sort(order.begin(), order.end());
-        BakeChecksum sum;
-        for (const auto& [offset, name] : order) {
-            const auto& tensor = replaced.at(name);
-            sum.add(tensor.const_data_ptr(), tensor.nbytes());
-        }
-        if (sum.hex() != checksum) throw StoredBakeInvalid("fails its checksum");
-        return replaced;
-    } catch (const std::exception& e) {
-        // A bad file (its header malformed, wrong types included) is removed, never
-        // left to fail every job with this stack. Anything else (allocation, an
-        // accounting fault) is not the file's: it propagates, the file kept.
-        const bool invalid = dynamic_cast<const StoredBakeInvalid*>(&e) != nullptr;
-        if (!invalid && !dynamic_cast<const nlohmann::json::exception*>(&e)) throw;
-        in.close();
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-        BakeStoreIndex::instance().remove(path);
-        spdlog::warn("[moss-bake] stored {} {}: removed, the stack is merged again", path.filename().string(),
-                     invalid ? std::string(e.what()) : std::string("is malformed: ") + e.what());
-        return std::nullopt;
-    }
-}
-
-void touch(const std::filesystem::path& path) {
-    std::error_code ec;
-    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
-}
-}  // namespace
 
 namespace {
 // What a card needs to merge a stack as it loads the clean DiT: registered by
@@ -1289,7 +922,7 @@ std::shared_ptr<PreparedMossWeights> publish_merged_dit(const PreparedGenerateHo
         std::vector<std::string> names;
         for (const auto& m : modules)
             for (auto& name : replaced_names(m)) names.push_back(std::move(name));
-        store_bake(plan.key, typed, std::move(names));
+        store_bake(plan, typed, std::move(names));
     }
     return typed;
 }
@@ -1338,18 +971,16 @@ std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const PreparedGenerateH
     auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
     auto typed = std::dynamic_pointer_cast<PreparedMossWeights>(pool.get(plan.key));
     if (!typed) return nullptr;
-    if (const auto path = bake_file(plan.key)) {
-        std::error_code ec;
-        if (std::filesystem::exists(*path, ec)) {
-            touch(*path);
-        } else if (BakeStoreWriter::instance().take_refused(path->filename().string())) {
-            // In RAM without its file because the writer was full when it was made: offered again.
-            auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
-            std::vector<std::string> names;
-            for (const auto& m : moss_bake_modules(*shape, *plan.bake))
-                for (auto& name : replaced_names(m)) names.push_back(std::move(name));
-            store_bake(plan.key, typed, std::move(names));
-        }
+    // Marked used in the disk cache; one the cache turned away while it was busy
+    // writing (so in RAM without its file) is offered again.
+    auto& cache = moss_bake_cache();
+    const auto id = bake_cache_id(plan);
+    if (!cache.touch(id) && cache.take_turned_away(id)) {
+        auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
+        std::vector<std::string> names;
+        for (const auto& m : moss_bake_modules(*shape, *plan.bake))
+            for (auto& name : replaced_names(m)) names.push_back(std::move(name));
+        store_bake(plan, typed, std::move(names));
     }
     return typed;
 }
@@ -1357,10 +988,9 @@ std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const PreparedGenerateH
 std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateHost& prepared,
                                                          const MossHostPlan& plan) {
     if (!plan.bake) throw std::logic_error("MOSS stored bake read without a stack");
-    const auto path = bake_file(plan.key);
-    std::error_code ec;
-    if (!path || !std::filesystem::is_regular_file(*path, ec)) return nullptr;
-    touch(*path);
+    auto& cache = moss_bake_cache();
+    const auto id = bake_cache_id(plan);
+    if (!cache.touch(id)) return nullptr;   // (not on disk, or no disk cache)
     const auto clean = prepare_moss_dit_weights(prepared);
     if (clean->key() != plan.clean_key) throw std::logic_error("MOSS stored bake planned on another clean master");
     auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
@@ -1370,22 +1000,40 @@ std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateH
     try {
     result = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
         preparation.reserve(plan.peak_bytes);
-        const auto begin = std::chrono::steady_clock::now();
-        auto storage = funded_storage(clean->weights, plan.destination_bytes, preparation);
-        auto replaced = load_stored_bake(*path, plan.key, clean->weights, storage, modules);
-        if (!replaced) throw MossStoredBakeRejected{};
-        auto baked = assemble_baked(clean->weights, std::move(storage), *replaced);
+        const auto& source = clean->weights;
+        // Read by the loader every model is read with, into the storage funded here.
+        const auto stored = cache.load(id, source.label(), source.prefix(), source.dtype(),
+            [&](std::size_t bytes) { return preparation.storage(bytes); });
+        if (!stored) throw MossStoredBakeRejected{};
+        // Exactly the tensors this stack merges, as this DiT holds them; an entry
+        // that is anything else is removed (left, it would be a miss for good).
+        std::unordered_map<std::string, torch::Tensor> replaced;
+        const auto refuse = [&](const std::string& why) {
+            cache.discard(id, why);
+            throw MossStoredBakeRejected{};
+        };
+        for (const auto& m : modules)
+            for (const auto& name : replaced_names(m)) {
+                const auto* like = source.get(name);
+                const auto* tensor = stored->get(name);
+                if (!like || !tensor || tensor->sizes() != like->sizes() || tensor->scalar_type() != like->scalar_type())
+                    refuse("does not hold " + name + " as this DiT does");
+                replaced.emplace(name, *tensor);
+            }
+        if (stored->param_count() != replaced.size()) refuse("holds tensors this stack does not merge");
+        auto baked = assemble_baked(source, Weights(source.label(), source.prefix(), source.dtype(), source.home_node()),
+                                    replaced);
+        baked.retain_shared_storage(*stored);
         baked.finalize();
-        spdlog::info("[moss-bake] {}: read stored {} ({} modules, {:.2f} GiB) in {:.1f}s", prepared.label,
-                     path->filename().string(), modules.size(), plan.destination_bytes / double(1ull << 30),
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+        spdlog::info("[moss-bake] {}: merged stack read from the disk cache ({} modules, no merge)", prepared.label,
+                     modules.size());
         auto master = std::make_shared<PreparedMossWeights>(plan.key, std::move(baked));
         master->baked_checkpoint = prepared.label;
         master->baked_lora_sig = prepared.display_stack_sig;
         return master;
     });
     } catch (const MossStoredBakeRejected&) {
-        return nullptr;   // (removed and logged by the reader; the stack is merged again)
+        return nullptr;   // (logged by the cache; the stack is merged again)
     }
     auto typed = std::dynamic_pointer_cast<PreparedMossWeights>(result);
     if (!typed) throw std::logic_error("MOSS baked master key collided with another model type");

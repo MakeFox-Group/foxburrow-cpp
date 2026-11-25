@@ -27,6 +27,7 @@
 #include "foxburrow/lora.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/model_cache.hpp"
+#include "foxburrow/weight_disk_cache.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/weights.hpp"
@@ -71,11 +72,6 @@ struct MossSettings {
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     // Quantized joint attention in the DiT (see MossDiTImpl::sage).
     bool sage = true;
-    // The disk store of LoRA-merged DiTs: one file per stack (only its merged
-    // tensors), its modification time set on every use, the least recently
-    // used dropped past bake_dir_gib. Empty: no disk store.
-    std::filesystem::path bake_dir;
-    std::uint64_t bake_dir_gib = 0;
 };
 void set_moss_settings(MossSettings settings);
 MossSettings moss_settings();
@@ -172,14 +168,15 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
 std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared);
 // A stack's baked master from the host pool, or null.
 // The baked DiT masters this burrow can serve without a merge, as (checkpoint,
-// display stack signature): those in host RAM and those in the disk store. The
+// display stack signature): those in host RAM and those in the disk cache. The
 // status advert's warm_baked.
 std::vector<std::pair<std::string, std::string>> moss_baked_variants();
-// Daemon start, once [moss] is configured: index the disk store's files.
-void scan_moss_bake_store();
-// Daemon shutdown: the bake store's writer drops its queue and finishes the
-// write in progress (before static teardown).
-void stop_moss_bake_store();
+// The disk cache of baked DiT masters: an instance of the shared cache of
+// derived weights (weight_disk_cache.hpp), files "mossbake-<clean DiT>-dit-
+// <baked key>.safetensors" in [dirs] cache holding only the merged tensors,
+// enabled and capped by [caches] moss_bake_disk_cache_gib. main() sets its
+// directory, configures it and drains it at shutdown.
+WeightDiskCache& moss_bake_cache();
 std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const PreparedGenerateHost& prepared,
                                                          const MossHostPlan& plan);
 // A stack's baked master read from the disk store into the host pool (no

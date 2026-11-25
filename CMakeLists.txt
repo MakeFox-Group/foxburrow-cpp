@@ -504,6 +504,7 @@ add_library(foxburrow_core STATIC
     src/safetensors.cpp
     src/safetensors_writer.cpp
     src/fp8_weight_cache.cpp
+    src/weight_disk_cache.cpp
     src/sdxl_host_recipe.cpp
     src/sdxl_checkpoint_loader.cpp
     src/io_meter.cpp

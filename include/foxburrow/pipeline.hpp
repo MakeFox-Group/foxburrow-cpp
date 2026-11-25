@@ -508,6 +508,9 @@ struct PreparedGenerateHost {
     ModelFamily family = ModelFamily::Unknown;
     std::string label;
     std::string request_signature;
+    // canonical_stack_sig of the request's LoRAs: what the status advert names a baked
+    // variant by (routing only; never an identity).
+    std::string display_stack_sig;
     std::uint64_t attempt_id = 0;
     Pipeline::Bundle bundle;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras;

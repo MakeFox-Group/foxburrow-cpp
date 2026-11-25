@@ -135,6 +135,10 @@ public:
     PreparedMossWeights(ContentKey key, Weights value)
         : HostOnlyModel(std::move(key)), weights(std::move(value)) {}
     const Weights weights;
+    // A baked DiT master only: the checkpoint and the display signature of the stack
+    // merged into it (canonical_stack_sig), which the status advert's warm_baked
+    // names it by. Set before the master is published; empty for every other master.
+    std::string baked_checkpoint, baked_lora_sig;
     std::size_t host_bytes() const noexcept override { return weights.bytes(); }
     void for_each_host_alloc(const HostAllocationVisitor& visitor) const override {
         weights.for_each_host_alloc(visitor);
@@ -167,6 +171,12 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
 // The clean DiT master.
 std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared);
 // A stack's baked master from the host pool, or null.
+// The baked DiT masters this burrow can serve without a merge, as (checkpoint,
+// display stack signature): those in host RAM and those in the disk store. The
+// status advert's warm_baked.
+std::vector<std::pair<std::string, std::string>> moss_baked_variants();
+// Daemon start, once [moss] is configured: index the disk store's files.
+void scan_moss_bake_store();
 // Daemon shutdown: the bake store's writer drops its queue and finishes the
 // write in progress (before static teardown).
 void stop_moss_bake_store();

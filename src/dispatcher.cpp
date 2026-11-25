@@ -1898,6 +1898,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     result.family = family;
     result.label = entry->name;
     result.request_signature = lora_request_identity(req.loras);
+    result.display_stack_sig = canonical_stack_sig(req.loras);
     result.bundle = std::move(bundle);
     result.loras = req.resolved_loras;
     if (family == ModelFamily::MinimaxH3)

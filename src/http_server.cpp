@@ -3834,6 +3834,14 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         j["sig"]        = std::move(wb.second);
         warm_baked.push_back(std::move(j));
     }
+    // MOSS: the merged DiT masters in host RAM and those in the disk store (read
+    // back with no merge), so the bot sends a stack where it is already baked.
+    for (auto& [checkpoint, sig] : foxburrow::moss_baked_variants()) {
+        nlohmann::json j;
+        j["checkpoint"] = checkpoint;
+        j["sig"]        = sig;
+        warm_baked.push_back(std::move(j));
+    }
     out["warm_baked"] = std::move(warm_baked);
 
     // The bot-authored host cache map's reflection (host_warmer.hpp): the SDXL

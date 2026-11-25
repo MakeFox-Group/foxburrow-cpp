@@ -1242,6 +1242,7 @@ int main(int argc, char** argv) {
                 spdlog::info("[moss-bake] no disk store ([moss] bake_dir unset): merged stacks live in RAM only");
             }
             foxburrow::set_moss_settings(std::move(moss));
+            foxburrow::scan_moss_bake_store();
         }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());

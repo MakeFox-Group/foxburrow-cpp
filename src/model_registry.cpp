@@ -1894,13 +1894,17 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     !(parsed_kind && *parsed_kind == ModelKind::LoRA &&
                       cached_arch != row->extras.end() && cached_arch->second == "anima");
                 // Version "10" changed one thing: MOSS checkpoints and LoRAs are
-                // recognised, so a file "9" (or an earlier version) called
-                // Unknown may be one of them -- a MOSS LoRA scanned by a pre-MOSS
-                // daemon stayed unadvertised after the upgrade. Every row "9"
-                // classified as something else stands, its header unread.
+                // recognised. A pre-MOSS daemon called a MOSS file Unknown, or (an
+                // ai-toolkit MOSS LoRA) a Z-Image LoRA -- both seen on maltose,
+                // 2026-11-25, where the old daemon scanned the MOSS LoRAs minutes
+                // before its restart, and "9" was its version too. So those two
+                // kinds are read again; every other row "9" classified stands,
+                // its header unread (the library host's ~37,000 LoRAs).
                 const bool cached_unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
+                const bool cached_zimage_lora = parsed_kind && *parsed_kind == ModelKind::LoRA &&
+                    cached_arch != row->extras.end() && cached_arch->second == "zimage";
                 const bool untouched_by_10 = cvit != row->extras.end() && !cached_unknown &&
-                    (cvit->second == "9" || untouched_by_9);
+                    !cached_zimage_lora && (cvit->second == "9" || untouched_by_9);
                 const bool classifier_current = cvit != row->extras.end() &&
                     (cvit->second == kClassifierVersion || untouched_by_10);
 

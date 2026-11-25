@@ -997,9 +997,12 @@ private:
             const auto begin = std::chrono::steady_clock::now();
             try {
                 std::error_code ec;
-                if (!std::filesystem::exists(job.path, ec)) {
-                    write_bake_file(job.path, job.key, *job.master, job.names);
-                    BakeStoreIndex::instance().add(job.path, job.master->baked_checkpoint, job.master->baked_lora_sig);
+                const bool present = std::filesystem::exists(job.path, ec);
+                if (!present) write_bake_file(job.path, job.key, *job.master, job.names);
+                // Indexed once the file is whole (one already there, written by another burrow
+                // sharing the store, too).
+                BakeStoreIndex::instance().add(job.path, job.master->baked_checkpoint, job.master->baked_lora_sig);
+                if (!present) {
                     spdlog::info("[moss-bake] stored {} in {:.1f}s", name,
                                  std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
                     trim_bake_store(job.path);
@@ -1064,9 +1067,20 @@ std::vector<std::pair<std::string, std::string>> moss_baked_variants() {
                 variants.emplace(baked->baked_checkpoint, baked->baked_lora_sig);
         });
     {
+        // Only files still there: one removed by hand, or by another burrow sharing the
+        // store, is dropped from the index here rather than advertised.
+        const auto dir = moss_settings().bake_dir;
         auto& index = BakeStoreIndex::instance();
         std::lock_guard lock(index.mu);
-        for (const auto& [file, variant] : index.files) variants.insert(variant);
+        for (auto it = index.files.begin(); it != index.files.end();) {
+            std::error_code ec;
+            if (std::filesystem::exists(dir / it->first, ec)) {
+                variants.insert(it->second);
+                ++it;
+            } else {
+                it = index.files.erase(it);
+            }
+        }
     }
     return {variants.begin(), variants.end()};
 }

@@ -4562,6 +4562,17 @@ GenerateParams parse_generate_query(
                 "hires output edge exceeds max (" + std::to_string(max_output_edge_limit()) + ")", 0);
         }
     }
+    // An explicit hires target (MOSS): both sides, multiples of 16, larger than the
+    // base and within the output edge limit; otherwise ignored (0).
+    g.hires_width  = get_or<int>(q, "hires_width", 0);
+    g.hires_height = get_or<int>(q, "hires_height", 0);
+    if (g.hires_width || g.hires_height) {
+        const int lim = static_cast<int>(max_output_edge_limit());
+        if (g.hires_width <= 0 || g.hires_height <= 0 || g.hires_width % 16 || g.hires_height % 16 ||
+            g.hires_width > lim || g.hires_height > lim)
+            throw BadParamError("hires_width",
+                "hires_width/hires_height must both be positive multiples of 16 up to " + std::to_string(lim), 0);
+    }
     g.hires_steps    = get_or<int>(q, "hires_steps", 0);
     // 0 = "inherit req.steps", so only a positive value is bounded here.
     if (g.hires_steps < 0 || g.hires_steps > kMaxSteps)

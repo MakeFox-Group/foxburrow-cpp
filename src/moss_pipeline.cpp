@@ -910,6 +910,10 @@ torch::Tensor MossPipeline::stage_text_encode(const GenerateParams& req) {
 }
 
 std::pair<int, int> MossPipeline::hires_size(const GenerateParams& req) {
+    // (the client's exact target when it sent one: one float ratio cannot always land
+    // both sides on the 16-pixel grid)
+    if (req.hires_width > 0 && req.hires_height > 0)
+        return {req.hires_width, req.hires_height};
     return {static_cast<int>(std::lround(req.width * req.hires_upscale / 16.0) * 16),
             static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16)};
 }

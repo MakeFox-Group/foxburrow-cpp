@@ -301,6 +301,11 @@ struct GenerateParams {
     // ---- Hires fix (SDXL only, ignored by Z-Image for now) ----
     // Upscale factor applied to BOTH width/height for the second pass. 1.0 = off.
     float hires_upscale = 1.0f;
+    // The hires target size, when the client sends it (MOSS uses it over
+    // width*hires_upscale, which a single float ratio cannot always land on the
+    // 16-pixel grid for both sides). 0 = not sent.
+    int hires_width = 0;
+    int hires_height = 0;
     // Steps for the hires (second) pass. If 0, falls back to req.steps.
     int   hires_steps = 0;
     // Denoise strength for hires pass: 0.0 = no change, 1.0 = full re-noise.

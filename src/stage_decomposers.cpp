@@ -3239,11 +3239,11 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         if (latent.size() < 2 || latent[latent.size() - 2] != (height + 8) / 16
             || latent[latent.size() - 1] != (width + 8) / 16) return;
         const std::size_t text = static_cast<std::size_t>(inputs[0].numel());
-        // Everything that shapes the plans is in the key (as the MOSS plan cache
-        // key has it): attention path, weight streaming, guidance interval, the
+        // The settings that shape the plans are in the key (as the MOSS plan cache
+        // key has them): attention path, weight streaming, guidance interval, the
         // negative branch's skipped layers, the distilled variant. The replay
-        // samples with Euler, the lightest sampler: a heavier one is judged at
-        // placement by its own exact plan.
+        // samples with Euler and CFG 3 (a typical guided job): a job that plans
+        // heavier is judged at placement by its own exact plan.
         const auto settings = moss_settings();
         std::string skip;
         for (const int layer : settings.uncond_skip_layers) skip += std::to_string(layer) + ',';
@@ -3269,11 +3269,12 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         std::vector<Shape> shapes;
         for (const auto& input : inputs)
             shapes.push_back({input.sizes().vec(), input.scalar_type()});
-        // The DiT and text masters are published weakly; the replay runs later on
-        // the ceiling thread, so it keeps them alive itself (a master gone by then
-        // would throw, and three throws drop the card for the key).
+        // The DiT master is published weakly; the replay runs later on the ceiling
+        // thread, so it keeps it alive itself (a master gone by then would throw,
+        // and three throws drop the card for the key). Held only while the asking
+        // waits in the ceiling queue and is worked out.
+        // (the denoise plan reads the DiT master only)
         const auto dit_keep = prepared->moss_dit_weights ? prepared->moss_dit_weights->snapshot() : nullptr;
-        const auto text_keep = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr;
         if (!dit_keep) return;
         auto request = owner->params();
         request.prepared_host = prepared;
@@ -3281,6 +3282,10 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         request.hires_upscale = 1.0f;
         request.hires_width = request.hires_height = 0;
         request.sampler = "euler";
+        // A full MOSS job runs guided (CFG 3 by default, negative branch on): the figure is for such a
+        // job, so a CFG 1 request asking first does not set a ceiling no guided job reaches. (The
+        // distilled variant never guides; its own key.)
+        if (!prepared->bundle.moss_distill_time) request.cfg_scale = 3.0f;
         PixelCeilingRequest asking;
         asking.family = ModelFamily::Moss;
         asking.op = stage.op_tag();
@@ -3288,7 +3293,7 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         asking.text_weight = text;
         asking.step = 16;   // the latent is a sixteenth of the picture a side
         asking.architecture = [architecture] { return architecture; };
-        asking.smallest_plan = [held, prepared, dit_keep, text_keep, request, shapes](const Gpu& on, int w, int h) {
+        asking.smallest_plan = [held, prepared, dit_keep, request, shapes](const Gpu& on, int w, int h) {
             auto sized = request;
             sized.width = w;
             sized.height = h;

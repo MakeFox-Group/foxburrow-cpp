@@ -2338,10 +2338,11 @@ void ws_handle_submit(WSSession& session,
             up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
             w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
             h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
-            // (an explicit hires target is the size rendered: priced as itself)
-            if (up > 1.001 && get_or<int>(q, "hires_width", 0) > 0 && get_or<int>(q, "hires_height", 0) > 0) {
-                w = get_or<int>(q, "hires_width", 0);
-                h = get_or<int>(q, "hires_height", 0);
+            // (an explicit hires target -- the size MOSS renders -- is priced too; the larger
+            // of it and width*ratio per side, since the other families render by the ratio)
+            if (up > 1.001) {
+                w = std::max<long>(w, get_or<int>(q, "hires_width", 0));
+                h = std::max<long>(h, get_or<int>(q, "hires_height", 0));
             }
         } catch (const std::exception& e) {
             return err("bad_params", e.what());
@@ -3003,10 +3004,11 @@ void ws_handle_claim(WSSession& session,
             up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
             w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
             h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
-            // (an explicit hires target is the size rendered: priced as itself)
-            if (up > 1.001 && get_or<int>(q, "hires_width", 0) > 0 && get_or<int>(q, "hires_height", 0) > 0) {
-                w = get_or<int>(q, "hires_width", 0);
-                h = get_or<int>(q, "hires_height", 0);
+            // (an explicit hires target -- the size MOSS renders -- is priced too; the larger
+            // of it and width*ratio per side, since the other families render by the ratio)
+            if (up > 1.001) {
+                w = std::max<long>(w, get_or<int>(q, "hires_width", 0));
+                h = std::max<long>(h, get_or<int>(q, "hires_height", 0));
             }
         } catch (const std::exception& e) {
             return err("bad_params", e.what());
@@ -4563,8 +4565,7 @@ GenerateParams parse_generate_query(
     // width*hires (and width*height*channels at the hires resolution) can't
     // overflow. A normal hires (e.g. 1024 * 2.0 = 2048) passes; a hostile
     // combination (huge width * large upscale) is rejected here.
-    // (with an explicit hires target the target's own edges are checked below instead)
-    if (g.hires_upscale > 1.001f && !(get_or<int>(q, "hires_width", 0) > 0 && get_or<int>(q, "hires_height", 0) > 0)) {
+    if (g.hires_upscale > 1.001f) {
         const double up = static_cast<double>(g.hires_upscale);
         if (up <= 0.0 ||
             g.width  * up > static_cast<double>(max_output_edge_limit()) ||
@@ -4577,7 +4578,8 @@ GenerateParams parse_generate_query(
     // the other families size their hires pass by the ratio). It comes with the
     // ratio (hires_upscale > 1), both sides positive multiples of 16 within the
     // output edge limit and no smaller than the base. The pixel pre-checks price
-    // the target itself, so the ratio only says "hires on".
+    // the larger of the target and width*ratio per side, and the ratio's own edge
+    // check still applies, so neither can be used to understate the other.
     g.hires_width  = get_or<int>(q, "hires_width", 0);
     g.hires_height = get_or<int>(q, "hires_height", 0);
     if (g.hires_width || g.hires_height) {
@@ -6775,13 +6777,14 @@ void handle_one_request(
                                 // generate on a burrow whose limit falls between
                                 // the two got a 503 wont_fit while the
                                 // byte-identical WS submit was accepted.
-                                const bool target = up > 1.001 && get_or<int>(q, "hires_width", 0) > 0
-                                                    && get_or<int>(q, "hires_height", 0) > 0;
-                                // (an explicit hires target is the size rendered: priced as itself)
-                                const long w = target ? get_or<int>(q, "hires_width", 0)
-                                                      : std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
-                                const long h = target ? get_or<int>(q, "hires_height", 0)
-                                                      : std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
+                                // (an explicit hires target is priced too: the larger of it and
+                                // width*ratio per side, as the WS paths do)
+                                long w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
+                                long h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
+                                if (up > 1.001) {
+                                    w = std::max<long>(w, get_or<int>(q, "hires_width", 0));
+                                    h = std::max<long>(h, get_or<int>(q, "hires_height", 0));
+                                }
                                 const std::size_t want_px = (w > 0 && h > 0)
                                     ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
                                 const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels

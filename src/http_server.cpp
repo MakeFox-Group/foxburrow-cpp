@@ -1349,6 +1349,38 @@ template <> double      get_or(const std::unordered_map<std::string, std::string
 template <> bool        get_or(const std::unordered_map<std::string, std::string>&,
                                const std::string&, bool);
 
+// The size a generate renders, per side, as the pixel pre-checks price it.
+// Without hires it is width x height. A hires pass renders width*ratio at its
+// family's own rounding (SDXL to 64 px; Anima, Z-Image, FLUX.2 and the rest to
+// 16), never priced below width*ratio itself; MOSS renders an explicit target
+// (hires_width/hires_height, checked by parse_generate_query) exactly. A model
+// the registry cannot resolve is priced at the larger of both roundings and its
+// target is not trusted. All three pre-checks (REST, WS submit, WS claim) use
+// this, so one request gets one price.
+std::pair<long, long> priced_generate_size(const std::unordered_map<std::string, std::string>& q,
+                                           const Dispatcher& dispatcher) {
+    const double up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
+    const int width  = get_or<int>(q, "width",  kDefaultGenWidth);
+    const int height = get_or<int>(q, "height", kDefaultGenHeight);
+    if (up <= 1.001) return {width, height};
+    std::optional<ModelFamily> family;
+    if (auto entry = dispatcher.registry().find_checkpoint(get_or<std::string>(q, "model", std::string{})))
+        family = family_of(entry->kind);
+    const auto side = [&](int base, const char* target_key) -> long {
+        const double x = base * up;
+        const long plain = std::lround(x);
+        const long r16 = std::lround(x / 16.0) * 16, r64 = std::lround(x / 64.0) * 64;
+        if (family == ModelFamily::Moss) {
+            const int target = get_or<int>(q, target_key, 0);
+            return target > 0 ? target : std::max(plain, r16);
+        }
+        if (family == ModelFamily::SDXL) return std::max(plain, r64);
+        if (family) return std::max(plain, r16);
+        return std::max({plain, r16, r64});
+    };
+    return {side(width, "hires_width"), side(height, "hires_height")};
+}
+
 // ?tile_size: 0/absent = auto, else >= kMinExplicitTileSize. Declared here
 // because the upscale entry points above precede BadParamError's definition;
 // defined beside that type, with the reasoning.
@@ -2336,14 +2368,7 @@ void ws_handle_submit(WSSession& session,
         double up = 1.0; long w = 0, h = 0;
         try {   // a malformed numeric here was swallowed by the frame catch-all: no reply at all
             up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
-            w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
-            h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
-            // (an explicit hires target -- the size MOSS renders -- is priced too; the larger
-            // of it and width*ratio per side, since the other families render by the ratio)
-            if (up > 1.001) {
-                w = std::max<long>(w, get_or<int>(q, "hires_width", 0));
-                h = std::max<long>(h, get_or<int>(q, "hires_height", 0));
-            }
+            std::tie(w, h) = priced_generate_size(q, dispatcher);
         } catch (const std::exception& e) {
             return err("bad_params", e.what());
         }
@@ -3002,14 +3027,7 @@ void ws_handle_claim(WSSession& session,
         double up = 1.0; long w = 0, h = 0;
         try {   // a malformed numeric here was swallowed by the frame catch-all: no reply at all
             up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
-            w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
-            h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
-            // (an explicit hires target -- the size MOSS renders -- is priced too; the larger
-            // of it and width*ratio per side, since the other families render by the ratio)
-            if (up > 1.001) {
-                w = std::max<long>(w, get_or<int>(q, "hires_width", 0));
-                h = std::max<long>(h, get_or<int>(q, "hires_height", 0));
-            }
+            std::tie(w, h) = priced_generate_size(q, dispatcher);
         } catch (const std::exception& e) {
             return err("bad_params", e.what());
         }
@@ -4567,9 +4585,11 @@ GenerateParams parse_generate_query(
     // combination (huge width * large upscale) is rejected here.
     if (g.hires_upscale > 1.001f) {
         const double up = static_cast<double>(g.hires_upscale);
+        // (the rounded size, as the pre-checks price it: a ratio of hires_width/width
+        // read as a float lands a hair over an exact edge, 2048.00002)
         if (up <= 0.0 ||
-            g.width  * up > static_cast<double>(max_output_edge_limit()) ||
-            g.height * up > static_cast<double>(max_output_edge_limit())) {
+            std::lround(g.width  * up) > max_output_edge_limit() ||
+            std::lround(g.height * up) > max_output_edge_limit()) {
             throw BadParamError("hires_upscale",
                 "hires output edge exceeds max (" + std::to_string(max_output_edge_limit()) + ")", 0);
         }
@@ -4578,8 +4598,8 @@ GenerateParams parse_generate_query(
     // the other families size their hires pass by the ratio). It comes with the
     // ratio (hires_upscale > 1), both sides positive multiples of 16 within the
     // output edge limit and no smaller than the base. The pixel pre-checks price
-    // the larger of the target and width*ratio per side, and the ratio's own edge
-    // check still applies, so neither can be used to understate the other.
+    // it as the size MOSS renders (priced_generate_size); the ratio's own edge
+    // check still applies.
     g.hires_width  = get_or<int>(q, "hires_width", 0);
     g.hires_height = get_or<int>(q, "hires_height", 0);
     if (g.hires_width || g.hires_height) {
@@ -6777,14 +6797,8 @@ void handle_one_request(
                                 // generate on a burrow whose limit falls between
                                 // the two got a 503 wont_fit while the
                                 // byte-identical WS submit was accepted.
-                                // (an explicit hires target is priced too: the larger of it and
-                                // width*ratio per side, as the WS paths do)
-                                long w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
-                                long h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
-                                if (up > 1.001) {
-                                    w = std::max<long>(w, get_or<int>(q, "hires_width", 0));
-                                    h = std::max<long>(h, get_or<int>(q, "hires_height", 0));
-                                }
+                                // (the size the job renders, as the WS paths price it)
+                                const auto [w, h] = priced_generate_size(q, dispatcher);
                                 const std::size_t want_px = (w > 0 && h > 0)
                                     ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
                                 const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels

@@ -3273,7 +3273,8 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         // thread, so it keeps it alive itself (a master gone by then would throw,
         // and three throws drop the card for the key). Held only while the asking
         // waits in the ceiling queue and is worked out.
-        // (the denoise plan reads the DiT master only)
+        // (the replay plans the denoise op only, which reads the DiT master; the text
+        // master is consulted by the text-encode op's plan, never by this one)
         const auto dit_keep = prepared->moss_dit_weights ? prepared->moss_dit_weights->snapshot() : nullptr;
         if (!dit_keep) return;
         auto request = owner->params();

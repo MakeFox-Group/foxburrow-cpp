@@ -190,7 +190,7 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        "text_encoder.*" ones stays unknown ("7" called it an SDXL LoRA).
 //   "9"  An H3 LoRA in kohya's spelling (lora_unet_blocks_N_attn_qkv_proj...)
 //        is an H3 LoRA: it was stamped arch=anima and refused on every H3 job.
-static constexpr const char* kClassifierVersion = "9";
+static constexpr const char* kClassifierVersion = "10";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
     {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
@@ -1893,8 +1893,16 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const bool untouched_by_9 = cvit != row->extras.end() && cvit->second == "8" &&
                     !(parsed_kind && *parsed_kind == ModelKind::LoRA &&
                       cached_arch != row->extras.end() && cached_arch->second == "anima");
+                // Version "10" changed one thing: MOSS checkpoints and LoRAs are
+                // recognised, so a file "9" (or an earlier version) called
+                // Unknown may be one of them -- a MOSS LoRA scanned by a pre-MOSS
+                // daemon stayed unadvertised after the upgrade. Every row "9"
+                // classified as something else stands, its header unread.
+                const bool cached_unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
+                const bool untouched_by_10 = cvit != row->extras.end() && !cached_unknown &&
+                    (cvit->second == "9" || untouched_by_9);
                 const bool classifier_current = cvit != row->extras.end() &&
-                    (cvit->second == kClassifierVersion || untouched_by_9);
+                    (cvit->second == kClassifierVersion || untouched_by_10);
 
                 // A v3 row is complete by construction: the new writer stores
                 // every flag explicitly, so a missing one means a damaged row.

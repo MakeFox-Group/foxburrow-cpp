@@ -1239,6 +1239,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.moss.tokenizer      = get_or<std::string>(*s, "tokenizer",      c.moss.tokenizer);
         c.moss.distill_dir    = get_or<std::string>(*s, "distill_dir",    c.moss.distill_dir);
         c.moss.distill_suffix = get_or<std::string>(*s, "distill_suffix", c.moss.distill_suffix);
+        for (const char* removed : {"bake_dir", "bake_dir_gib"})
+            if (s->values.count(removed))
+                throw std::runtime_error(std::string("config: [moss] ") + removed + " is removed. The merged-LoRA "
+                    "disk cache is [caches] moss_bake_disk_cache_gib (a size in GiB, in [dirs] cache). Remove this key.");
         if (auto it = s->values.find("uncond_skip_layers"); it != s->values.end()) {
             c.moss.uncond_skip_layers.clear();
             std::stringstream list(it->second);

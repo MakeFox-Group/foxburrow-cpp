@@ -40,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -93,8 +94,10 @@ public:
 
     // Read an entry, or nullptr on ANY miss: no file, unreadable, metadata that
     // does not match `id` exactly, or no tensors. Never throws for a bad entry --
-    // a corrupt cache entry must cost a slow load, never a failed one. (A host
-    // capacity refusal from `allocate` does propagate: it is not the file's.)
+    // a corrupt cache entry must cost a slow load, never a failed one -- and
+    // removes it. (A host capacity refusal from `allocate`, and a logic error --
+    // storage that does not hold the entry -- do propagate: they are not the
+    // file's.)
     //
     // `label`, `prefix` and `dtype` are the bag's own metadata and are not part
     // of the key. `allocate` funds the host storage the tensors are read into.
@@ -147,6 +150,7 @@ private:
     void reap();
     void index(const std::filesystem::path& path, const Metadata& extra);
     void unindex(const std::filesystem::path& path);
+    std::optional<Metadata> described(const std::filesystem::path& path, const Id* id) const;
     bool identity_matches(const std::unordered_map<std::string, std::string>& metadata, const Id& id) const;
 
     const std::string tag_, magic_, version_;

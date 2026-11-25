@@ -9,9 +9,14 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <optional>
 #include <thread>
+
+#include <unistd.h>
 
 namespace foxburrow {
 
@@ -91,6 +96,31 @@ void WeightDiskCache::unindex(const std::filesystem::path& path) {
     index_.erase(path.filename().string());
 }
 
+// A file's own `extra` metadata, from its header alone (no tensor is read); empty
+// when the header cannot be read or is not this cache's magic and version (and,
+// with `id`, not that entry's).
+std::optional<WeightDiskCache::Metadata> WeightDiskCache::described(const std::filesystem::path& path,
+                                                                    const Id* id) const {
+    try {
+        const auto header = SafetensorsFile::open_header(path);
+        const auto& metadata = header->metadata();
+        const auto has = [&](const char* key, const std::string& value) {
+            const auto item = metadata.find(key);
+            return item != metadata.end() && item->second == value;
+        };
+        if (id ? !identity_matches(metadata, *id) : (!has("fb_magic", magic_) || !has("fb_version", version_)))
+            return std::nullopt;
+        Metadata extra;
+        for (const auto& [key, value] : metadata)
+            if (std::none_of(std::begin(kIdentityKeys), std::end(kIdentityKeys),
+                             [&](const char* identity) { return key == identity; }))
+                extra.emplace(key, value);
+        return extra;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
 void WeightDiskCache::configure(bool on, std::size_t budget_bytes) {
     {
         std::lock_guard lock(mu_);
@@ -99,28 +129,33 @@ void WeightDiskCache::configure(bool on, std::size_t budget_bytes) {
         index_.clear();
     }
     if (!on) return;
-    // What is already there, from the headers alone (no tensor is read): an
-    // entry of another magic or version is left out of the index, and is a miss
-    // when asked for.
-    for (const auto& entry : scan_entries()) {
-        try {
-            const auto header = SafetensorsFile::open_header(entry.path);
-            const auto& metadata = header->metadata();
-            const auto has = [&](const char* key, const std::string& value) {
-                const auto item = metadata.find(key);
-                return item != metadata.end() && item->second == value;
-            };
-            if (!has("fb_magic", magic_) || !has("fb_version", version_)) continue;
-            Metadata extra;
-            for (const auto& [key, value] : metadata)
-                if (std::none_of(std::begin(kIdentityKeys), std::end(kIdentityKeys),
-                                 [&](const char* identity) { return key == identity; }))
-                    extra.emplace(key, value);
-            index(entry.path, extra);
-        } catch (const std::exception& e) {
-            spdlog::warn("[{}] {} has an unreadable header ({}): not indexed", tag_,
-                         entry.path.filename().string(), e.what());
+    // A write a crash cut short leaves "<entry>.<pid>.<n>.tmp" (safetensors_write),
+    // which is no entry and so outside the budget: removed here unless the
+    // process that was writing it is alive (EPERM: alive, another user's; this
+    // process's own pid is a previous run's).
+    const auto d = dir();
+    std::error_code ec;
+    if (!d.empty() && std::filesystem::is_directory(d, ec)) {
+        const auto prefix = tag_ + "-";
+        for (const auto& de : std::filesystem::directory_iterator(d, ec)) {
+            const auto name = de.path().filename().string();
+            if (name.rfind(prefix, 0) != 0 || de.path().extension() != ".tmp") continue;
+            // <entry>.safetensors.<pid>.<n>.tmp
+            const auto marker = name.find(".safetensors.");
+            const long pid = marker == std::string::npos
+                ? 0 : std::strtol(name.c_str() + marker + 13, nullptr, 10);
+            if (pid > 0 && pid != ::getpid() && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM)) continue;
+            std::error_code removed;
+            if (std::filesystem::remove(de.path(), removed))
+                spdlog::info("[{}] removed unfinished write {}", tag_, name);
         }
+    }
+    // What is already there: an entry of another magic or version is left out of
+    // the index, and is removed when it is asked for.
+    for (const auto& entry : scan_entries()) {
+        if (const auto extra = described(entry.path, nullptr)) index(entry.path, *extra);
+        else spdlog::warn("[{}] {} is not an entry of this cache's version: not indexed", tag_,
+                          entry.path.filename().string());
     }
 }
 
@@ -237,10 +272,17 @@ std::shared_ptr<const Weights> WeightDiskCache::load(const Id& id, const std::st
         return w;
     } catch (const HostCapacityUnavailable&) {
         throw;
+    } catch (const std::logic_error&) {
+        // Not the file's: a fault of the caller's accounting (the storage it
+        // funded does not hold the entry). Never turned into a quiet miss.
+        throw;
     } catch (const std::exception& e) {
         // A CORRUPT ENTRY COSTS A SLOW LOAD, NEVER A FAILED ONE. Anything at all
-        // wrong with the file -- truncated, wrong dtype, unreadable -- is a miss.
-        spdlog::warn("[{}] {} unusable ({}): a miss", tag_, p.filename().string(), e.what());
+        // wrong with the file -- another version, truncated, wrong dtype,
+        // unreadable -- is a miss, and the file is removed: left in place it would
+        // be a miss on every load and block its own rewrite (save() does not write
+        // over an entry that is there).
+        discard(id, std::string("unusable (") + e.what() + ")");
         return nullptr;
     }
 }
@@ -351,8 +393,14 @@ bool WeightDiskCache::save(const Id& id, const Tensors& tensors, const Metadata&
     if (p.empty()) return false;
     std::error_code ec;
     if (std::filesystem::exists(p, ec)) {
-        index(p, extra);   // (written by another burrow sharing the directory: listed too)
-        return true;       // already cached
+        // Already cached -- when it is this entry. (Indexed by what the FILE says of
+        // itself: it may have been written by another burrow sharing the directory.)
+        // A file of that name that is not this entry is removed and written anew.
+        if (const auto there = described(p, &id)) {
+            index(p, *there);
+            return true;
+        }
+        discard(id, "is not the entry its name says");
     }
 
     // Claim it. A losing thread returns immediately rather than writing the same
@@ -385,6 +433,10 @@ bool WeightDiskCache::save(const Id& id, const Tensors& tensors, const Metadata&
         return false;
     }
     index(p, extra);
+    {
+        std::lock_guard lock(save_mu_);
+        turned_away_.erase(p.string());
+    }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t0).count();
     spdlog::info("[{}] cached {} — {} tensors, {} MiB, {} ms", tag_, p.filename().string(),

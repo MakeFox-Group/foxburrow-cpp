@@ -2065,21 +2065,29 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 // A stack: its baked master from the host pool (quoted as nothing,
                 // held), else read from the disk store, else merged by the DiT
                 // stage on its card -- for which the clean master and the factors
-                // are prepared here and the baked master's host RAM funded. The
-                // quote covers the costliest: the factors and the baked master.
+                // are prepared here and the baked master's host RAM funded. A
+                // master the pool holds is quoted as nothing (held); otherwise the
+                // quote covers the costliest: the factors and the baked master. (A
+                // stored file still quotes the factors: it can be refused as it is
+                // read, and the merge then needs them.)
                 moss_lora_plan = *moss_dit_plan->bake;
                 const auto master = moss_dit_plan->key;
                 const auto lora = *moss_lora_plan;
+                const auto held_or = [master](std::size_t destination, std::size_t peak) {
+                    return [master, destination, peak] {
+                        ModelSource::PreparationOutput::Quote quote{destination, peak, {}, {}};
+                        if (auto held = ModelCache::system().pool_for(ModelType::of(master.ref)).get(master)) {
+                            quote = {};
+                            quote.holds.push_back(std::move(held));
+                        }
+                        return quote;
+                    };
+                };
                 outputs.push_back({moss_dit_plan->clean_key, 0, 0});
-                outputs.push_back({lora.key, lora.destination_bytes, lora.peak_bytes, [master, lora] {
-                    ModelSource::PreparationOutput::Quote quote{lora.destination_bytes, lora.peak_bytes, {}, {}};
-                    if (auto held = ModelCache::system().pool_for(ModelType::of(master.ref)).get(master)) {
-                        quote = {};
-                        quote.holds.push_back(std::move(held));
-                    }
-                    return quote;
-                }});
-                outputs.push_back({moss_dit_plan->key, moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes});
+                outputs.push_back({lora.key, lora.destination_bytes, lora.peak_bytes,
+                                   held_or(lora.destination_bytes, lora.peak_bytes)});
+                outputs.push_back({master, moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes,
+                                   held_or(moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes)});
             } else {
                 outputs.push_back({moss_dit_plan->key, moss_dit_plan->destination_bytes, moss_dit_plan->peak_bytes});
                 moss_lora_plan = plan_moss_dit_lora(prepared);
@@ -2172,7 +2180,7 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 prepared.moss_text_weights->publish(weights);
             }
             if (moss_dit_plan && moss_dit_plan->bake) {
-                auto baked = find_moss_baked_dit(*moss_dit_plan);
+                auto baked = find_moss_baked_dit(prepared, *moss_dit_plan);
                 if (!baked) baked = load_moss_baked_dit(prepared, *moss_dit_plan);
                 if (baked) {
                     storage->owners.push_back(baked);

@@ -1400,7 +1400,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             return RejectReason{"won't fit on cuda:" + std::to_string(gpus.lane(structural_miss_lane).card().cuda_index())
                                 + (offline_candidate
                                        ? " (resolution too large for this GPU); a card that might hold it is offline"
-                                       : " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow"),
+                                       : " (resolution too large for this GPU): no complete execution plan fits any card's arena on this burrow -- " + account),
                                 /*transient=*/false};
         // Every card that could hold the stage by size is at rest and admits
         // no plan of it, and no other lane is worth a wait: nothing on this

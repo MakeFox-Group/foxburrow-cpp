@@ -167,7 +167,8 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
 // The clean DiT master.
 std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared);
 // A stack's baked master from the host pool, or null.
-std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const MossHostPlan& plan);
+std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const PreparedGenerateHost& prepared,
+                                                         const MossHostPlan& plan);
 // A stack's baked master read from the disk store into the host pool (no
 // merge), or null when the store has none (or held a file it had to reject).
 std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateHost& prepared,
@@ -187,13 +188,21 @@ public:
     // The merge is done: its master is held for the job's remaining stages.
     void complete(std::shared_ptr<PreparedMossWeights> baked) {
         std::lock_guard lock(mu_);
+        if (pending_) clean_key_ = pending_->plan.clean_key;
         pending_.reset();
         baked_ = std::move(baked);
+    }
+    // The merged master of `clean`, once this job's merge is done: a stage
+    // planned before it finished (on the clean master) runs this instead.
+    std::shared_ptr<PreparedMossWeights> baked_for(const ContentKey& clean) const {
+        std::lock_guard lock(mu_);
+        return baked_ && clean_key_ == clean ? baked_ : nullptr;
     }
 private:
     mutable std::mutex mu_;
     std::shared_ptr<MossPendingBake> pending_;
     std::shared_ptr<PreparedMossWeights> baked_;
+    ContentKey clean_key_;
 };
 MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared);
 std::shared_ptr<PreparedMossWeights> prepare_moss_text_weights(const PreparedGenerateHost& prepared,

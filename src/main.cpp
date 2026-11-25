@@ -1221,6 +1221,19 @@ int main(int argc, char** argv) {
             moss.bake_dir_gib = ini.moss.bake_dir_gib;
             if (!moss.bake_dir.empty()) {
                 std::filesystem::create_directories(moss.bake_dir);
+                // A write an exit cut short leaves "<key>.safetensors.<pid>.partial": removed
+                // unless that process is still alive (outside the store's cap otherwise).
+                std::error_code partial_ec;
+                for (const auto& entry : std::filesystem::directory_iterator(moss.bake_dir, partial_ec)) {
+                    if (entry.path().extension() != ".partial") continue;
+                    const auto stem = entry.path().stem().string();   // <key>.safetensors.<pid>
+                    const auto dot = stem.rfind('.');
+                    const long pid = dot == std::string::npos ? 0 : std::strtol(stem.c_str() + dot + 1, nullptr, 10);
+                    if (pid > 0 && ::kill(static_cast<pid_t>(pid), 0) == 0) continue;
+                    std::error_code remove_ec;
+                    if (std::filesystem::remove(entry.path(), remove_ec))
+                        spdlog::info("[moss-bake] removed unfinished store write {}", entry.path().filename().string());
+                }
                 spdlog::info("[moss-bake] disk store {} (up to {} GiB, least recently used dropped)",
                              moss.bake_dir.string(), moss.bake_dir_gib);
             } else {

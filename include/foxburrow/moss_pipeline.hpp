@@ -167,6 +167,9 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
 // The clean DiT master.
 std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared);
 // A stack's baked master from the host pool, or null.
+// Daemon shutdown: the bake store's writer drops its queue and finishes the
+// write in progress (before static teardown).
+void stop_moss_bake_store();
 std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const PreparedGenerateHost& prepared,
                                                          const MossHostPlan& plan);
 // A stack's baked master read from the disk store into the host pool (no

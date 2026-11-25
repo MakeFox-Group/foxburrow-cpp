@@ -1229,7 +1229,9 @@ int main(int argc, char** argv) {
                     const auto stem = entry.path().stem().string();   // <key>.safetensors.<pid>
                     const auto dot = stem.rfind('.');
                     const long pid = dot == std::string::npos ? 0 : std::strtol(stem.c_str() + dot + 1, nullptr, 10);
-                    if (pid > 0 && ::kill(static_cast<pid_t>(pid), 0) == 0) continue;
+                    // Kept while its writer lives (EPERM: alive, another user's); this
+                    // process's own pid is a previous run's (a container reuses it).
+                    if (pid > 0 && pid != ::getpid() && (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM)) continue;
                     std::error_code remove_ec;
                     if (std::filesystem::remove(entry.path(), remove_ec))
                         spdlog::info("[moss-bake] removed unfinished store write {}", entry.path().filename().string());
@@ -2885,6 +2887,7 @@ int main(int argc, char** argv) {
     // dispatcher's tokenizer: ended before either goes)
     foxburrow::stop_pixel_ceilings();
     foxburrow::EmbeddingStore::instance().stop();
+    foxburrow::stop_moss_bake_store();
     teardown();   // Keep the recovery watchdog alive while CUDA owners unwind.
     shutdown_watcher.request_stop();
     shutdown_watcher.join();

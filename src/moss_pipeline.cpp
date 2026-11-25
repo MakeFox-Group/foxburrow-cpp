@@ -871,7 +871,7 @@ void write_bake_file(const std::filesystem::path& path, const ContentKey& key, c
     const auto text = header.dump();
     // Named per process: two burrows sharing a store never write one temporary.
     const auto temporary = path.string() + "." + std::to_string(::getpid()) + ".partial";
-    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) throw std::runtime_error("open " + temporary + ": " + std::strerror(errno));
     try {
         const std::uint64_t length = text.size();
@@ -880,9 +880,11 @@ void write_bake_file(const std::filesystem::path& path, const ContentKey& key, c
         for (const auto* tensor : tensors) write_all(fd, tensor->const_data_ptr(), tensor->nbytes());
         // On the disk before the name says it is whole.
         if (::fsync(fd) != 0) throw std::runtime_error(std::string("fsync: ") + std::strerror(errno));
-        if (::close(fd) != 0) throw std::runtime_error(std::string("close: ") + std::strerror(errno));
+        const int closed = ::close(fd);
+        fd = -1;   // released even when close fails: never closed twice
+        if (closed != 0) throw std::runtime_error(std::string("close: ") + std::strerror(errno));
     } catch (...) {
-        ::close(fd);
+        if (fd >= 0) ::close(fd);
         std::error_code ec;
         std::filesystem::remove(temporary, ec);
         throw;
@@ -901,11 +903,13 @@ void write_bake_file(const std::filesystem::path& path, const ContentKey& key, c
     }
 }
 
-// The disk store's one writer: a long-lived thread over a short queue. Each queued
-// bake holds its host master until written, so the queue is bounded: a bake that
-// finds it full is not stored now, and is offered again the next time a job finds
-// it in RAM without its file. The writer is never destroyed (no static teardown
-// can race a write at exit); a write cut short by an exit leaves only a
+// The disk store's one writer: a long-lived thread over a short queue. Each
+// pending bake (queued or being written) holds its host master until written, so
+// at most two are pending: a bake that finds the writer full is not stored now,
+// and is offered again the next time a job finds it in RAM without its file
+// (only then: a file the store dropped is not rewritten). stop() (daemon
+// shutdown, before static teardown) drops what is queued and joins the thread
+// after the write in progress; a write cut short by a crash leaves only a
 // .partial file, which the next start removes.
 class BakeStoreWriter {
 public:
@@ -916,23 +920,37 @@ public:
     void enqueue(const std::filesystem::path& path, const ContentKey& key,
                  std::shared_ptr<const PreparedMossWeights> master, std::vector<std::string> names) {
         std::lock_guard lock(mu_);
+        if (stopping_) return;
         const auto name = path.filename().string();
         if (queued_.count(name)) return;
-        if (queue_.size() >= kMaxQueued) {
-            spdlog::warn("[moss-bake] disk store writer busy ({} bakes queued): {} not stored now, offered again on its next use",
-                         queue_.size(), name);
+        if (queue_.size() + (writing_ ? 1 : 0) >= kMaxPending) {
+            refused_.insert(name);
+            spdlog::warn("[moss-bake] disk store writer busy ({} bakes pending): {} not stored now, offered again on its next use",
+                         queue_.size() + (writing_ ? 1 : 0), name);
             return;
         }
+        refused_.erase(name);
         queued_.insert(name);
         queue_.push_back({path, key, std::move(master), std::move(names)});
-        if (!started_) {
-            started_ = true;
-            std::thread([this] { run(); }).detach();
-        }
+        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
         cv_.notify_one();
     }
+    // True once for a bake the writer turned away while full.
+    bool take_refused(const std::string& name) {
+        std::lock_guard lock(mu_);
+        return refused_.erase(name) > 0;
+    }
+    void stop() {
+        {
+            std::lock_guard lock(mu_);
+            stopping_ = true;
+            queue_.clear();
+            cv_.notify_all();
+        }
+        if (thread_.joinable()) thread_.join();
+    }
 private:
-    static constexpr std::size_t kMaxQueued = 2;
+    static constexpr std::size_t kMaxPending = 2;
     struct Job {
         std::filesystem::path path;
         ContentKey key;
@@ -944,9 +962,11 @@ private:
             Job job;
             {
                 std::unique_lock lock(mu_);
-                cv_.wait(lock, [&] { return !queue_.empty(); });
+                cv_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+                if (stopping_) return;
                 job = std::move(queue_.front());
                 queue_.pop_front();
+                writing_ = true;
             }
             const auto name = job.path.filename().string();
             const auto begin = std::chrono::steady_clock::now();
@@ -964,15 +984,22 @@ private:
             job.master.reset();
             std::lock_guard lock(mu_);
             queued_.erase(name);
+            writing_ = false;
         }
     }
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<Job> queue_;
-    std::unordered_set<std::string> queued_;
-    bool started_ = false;
+    std::unordered_set<std::string> queued_, refused_;
+    std::thread thread_;
+    bool writing_ = false, stopping_ = false;
 };
 
+}  // namespace
+
+void stop_moss_bake_store() { BakeStoreWriter::instance().stop(); }
+
+namespace {
 void store_bake(const ContentKey& key, std::shared_ptr<const PreparedMossWeights> master,
                 std::vector<std::string> names) {
     const auto path = bake_file(key);
@@ -1043,13 +1070,16 @@ std::optional<std::unordered_map<std::string, torch::Tensor>> load_stored_bake(
         if (sum.hex() != checksum) throw StoredBakeInvalid("fails its checksum");
         return replaced;
     } catch (const std::exception& e) {
-        // A malformed header (wrong types included) is a bad file like any other:
-        // removed, never left to fail every job with this stack.
+        // A bad file (its header malformed, wrong types included) is removed, never
+        // left to fail every job with this stack. Anything else (allocation, an
+        // accounting fault) is not the file's: it propagates, the file kept.
+        const bool invalid = dynamic_cast<const StoredBakeInvalid*>(&e) != nullptr;
+        if (!invalid && !dynamic_cast<const nlohmann::json::exception*>(&e)) throw;
         in.close();
         std::error_code ec;
         std::filesystem::remove(path, ec);
         spdlog::warn("[moss-bake] stored {} {}: removed, the stack is merged again", path.filename().string(),
-                     dynamic_cast<const StoredBakeInvalid*>(&e) ? e.what() : (std::string("is malformed: ") + e.what()).c_str());
+                     invalid ? std::string(e.what()) : std::string("is malformed: ") + e.what());
         return std::nullopt;
     }
 }
@@ -1222,8 +1252,8 @@ std::shared_ptr<PreparedMossWeights> find_moss_baked_dit(const PreparedGenerateH
         std::error_code ec;
         if (std::filesystem::exists(*path, ec)) {
             touch(*path);
-        } else {
-            // In RAM without its file (the writer was busy, or the file was dropped): offered again.
+        } else if (BakeStoreWriter::instance().take_refused(path->filename().string())) {
+            // In RAM without its file because the writer was full when it was made: offered again.
             auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
             std::vector<std::string> names;
             for (const auto& m : moss_bake_modules(*shape, *plan.bake))
@@ -1529,7 +1559,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     const bool merge = pending && master->key() == pending->plan.clean_key;
     // A stage planned on the clean master before this job's merge finished runs
     // the merged master (never the clean DiT again with its factors folded).
-    if (!pending && prepared.moss_bake && !streamed)
+    if (!pending && prepared.moss_bake)
         if (auto done = prepared.moss_bake->baked_for(master->key())) master = std::move(done);
     std::vector<MossBakeModule> merge_modules;
     std::shared_ptr<const PreparedLoraFactors> merge_factors;

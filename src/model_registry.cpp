@@ -193,8 +193,8 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //   "10" MOSS checkpoints and LoRAs. A pre-MOSS daemon filed them as Unknown,
 //        as Z-Image LoRAs, or (kohya / ComfyUI spellings) as SDXL. The reuse
 //        rule below re-reads Unknown rows, Z-Image LoRA rows, MossDiT rows and
-//        any file in a directory named "moss" (any case; the scanned
-//        directory or one below it); SDXL rows elsewhere keep their cached
+//        any file in a configured [dirs] moss or a directory named "moss"
+//        (any case) at or below the scan root; SDXL rows elsewhere keep their cached
 //        kind (a kohya MOSS LoRA outside a moss directory is a known gap).
 static constexpr const char* kClassifierVersion = "10";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
@@ -1734,6 +1734,22 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         spdlog::error("registry: cannot walk {}: {}", dir.string(), ec.message());
         return;
     }
+    // Classifier "10": is this scan root a MOSS directory (configured as [dirs]
+    // moss, or named "moss" in any case)? Worked out once per walk; files below
+    // it are checked by their own path (see the reuse rule).
+    const auto is_moss_name = [](const std::filesystem::path& part) {
+        std::string name = part.string();
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return name == "moss";
+    };
+    const bool root_is_moss = [&] {
+        const auto root = dir.lexically_normal();
+        for (const auto& m : cfg_.moss_dirs)
+            if (std::filesystem::path(m).lexically_normal() == root) return true;
+        // (a configured "/x/moss/" has an empty filename(): its last component)
+        return is_moss_name(root.has_filename() ? root.filename() : root.parent_path().filename());
+    }();
     for (; it != end; it.increment(ec)) {
         if (ec) {                                 // ITERATOR error only
             spdlog::error("registry: walk of {} stopped early: {} — models past "
@@ -1909,29 +1925,18 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // SDXL row would be the whole library, so those are caught where
                 // MOSS files live. So "10" re-reads: Unknown rows, Z-Image LoRA
                 // rows, MossDiT rows (their rule changed three times under "9"),
-                // and any file in a directory named "moss" (any case) -- the
-                // scanned directory itself or one below it, never a directory
-                // above the scan root. Every other "9" row stands, its header
+                // and any file in a configured [dirs] moss, or in a directory
+                // named "moss" (any case) at or below the scan root, never above
+                // it. Every other "9" row stands, its header
                 // unread (the library host's ~37,000 LoRAs).
                 const bool cached_unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
                 const bool cached_zimage_lora = parsed_kind && *parsed_kind == ModelKind::LoRA &&
                     cached_arch != row->extras.end() && cached_arch->second == "zimage";
                 const bool cached_moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
-                bool under_moss_dir = false;
-                {
-                    const auto is_moss = [](const std::filesystem::path& part) {
-                        std::string name = part.string();
-                        std::transform(name.begin(), name.end(), name.begin(),
-                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        return name == "moss";
-                    };
-                    // (a configured "/x/moss/" has an empty filename(): its last component)
-                    const auto root = dir.lexically_normal();
-                    under_moss_dir = is_moss(root.has_filename() ? root.filename()
-                                                                 : root.parent_path().filename());
+                bool under_moss_dir = root_is_moss;
+                if (!under_moss_dir)
                     for (const auto& part : de.path().lexically_relative(dir).parent_path())
-                        if (!under_moss_dir && is_moss(part)) under_moss_dir = true;
-                }
+                        if (is_moss_name(part)) { under_moss_dir = true; break; }
                 const bool untouched_by_10 = cvit != row->extras.end() && !cached_unknown &&
                     !cached_zimage_lora && !cached_moss_dit && !under_moss_dir &&
                     (cvit->second == "9" || untouched_by_9);

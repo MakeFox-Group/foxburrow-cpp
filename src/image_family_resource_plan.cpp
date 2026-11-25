@@ -264,6 +264,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         // geometry, prompt layout and inputs are in the key above.
         const auto factors_moss = prepared->dit_lora_factors ? prepared->dit_lora_factors->snapshot() : nullptr;
         if (factors_moss) key << ":moss-lora:" << factors_moss->key().hash.digest.hex();
+        // (a baked DiT master is its stack's own: its identity keys the plans too)
+        if (const auto master = prepared->moss_dit_weights ? prepared->moss_dit_weights->snapshot() : nullptr)
+            key << ":moss-dit:" << master->key().hash.digest.hex();
         if (prepared->moss_text) key << ":moss-text:" << prepared->moss_text->tokens << ':'
                                      << prepared->moss_text->prompts.size();
         key << ":moss-stream=" << runtime_tuning().stream_always("moss_dit");

@@ -122,6 +122,21 @@ std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     const LoraFactorPlan& plan, const std::vector<LoraPreparationTarget>& targets,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
 
+// The modules a planned factor set changes, each once: its input width (the
+// target's last extent), whether any of its records carries a bias delta, and
+// its factors' size at fp32 (what a merge reads them as).
+// For a family that merges the factors into its weights itself (MOSS's INT8
+// bake), so the merge's storage is planned before any factor exists.
+struct LoraFactorPlanModule {
+    std::string module_name;
+    std::int64_t in_features = 0;
+    bool bias = false;
+    std::size_t factor_fp32_bytes = 0;   // every factor tensor of the module, at fp32
+};
+std::vector<LoraFactorPlanModule> lora_factor_plan_modules(const LoraFactorPlan& plan);
+// The CPU workers a host bake fans out over (the bake lane's per-bake budget).
+unsigned lora_host_bake_threads();
+
 // The fp32 change the production host bake makes to component weight `key`
 // when it merges `lora` at strength 1: the bake of `zero`, an all-zero fp32
 // CPU weight of the row's shape (left untouched). An undefined tensor when

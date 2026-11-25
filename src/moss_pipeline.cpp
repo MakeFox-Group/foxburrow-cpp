@@ -46,6 +46,8 @@
 #include "foxburrow/vae_tile_selector.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/job.hpp"
+#include "foxburrow/cpu_preparation_scope.hpp"
+#include "foxburrow/thread_guard.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <charconv>
@@ -501,7 +503,7 @@ void require_converted_layout(const std::string& label, const ModelSource& sourc
 // comes from.
 template <class Pick>
 Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& pick,
-                     ModelPool::Preparation& preparation) {
+                     ModelPool::Preparation& preparation, std::size_t reserve_bytes = 0) {
     const auto tensors = module_tensors(shape);
     std::vector<SafetensorsFile*> files;
     for (const auto& [module_key, like] : tensors) {
@@ -516,8 +518,9 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
         });
     preparation.protect(protected_sources);
     // The pool requires every preparation to declare its new host storage:
-    // none, as the master aliases the file's own.
-    preparation.reserve(0);
+    // none for the master itself, which aliases the file's own (a LoRA bake
+    // built on it declares its own peak here).
+    preparation.reserve(reserve_bytes);
     auto weights = std::make_unique<Weights>(label, "", c10::kBFloat16, files.front()->home_node());
     weights->set_storage_allocator(files.front()->storage_allocator());
     for (const auto& [module_key, like] : tensors) {
@@ -542,18 +545,235 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
 }
 }  // namespace
 
+bool moss_bakes_dit_loras(const PreparedGenerateHost& prepared) {
+    return !prepared.loras.empty() && !prepared.bundle.moss_distill_time;
+}
+
+// ---- LoRA bake -------------------------------------------------------------------
+//
+// A full DiT takes its LoRAs merged into its own weights, as SDXL and Anima do:
+// the card holds one DiT the size of the clean one, with no factors beside it
+// (rank-384 factors for one FurryPlus are ~1.8 GB on the card at run time, which
+// is what kept a 1152x1792 job off a 12 GB card). The master is content-keyed by
+// the stack, so each stack is baked once and reused while the host pool holds it.
+//
+// An INT8 ConvRot weight is stored rotated: W_rot = W R, R the normalised
+// regular Hadamard per 256-column group (symmetric, R R = I), one fp32 scale per
+// output row. The merge stays in that basis: W_rot + delta R, with delta = s B A
+// rotated through A (r x K, cheap) rather than through the product. The row is
+// then quantised again exactly as the file was: scale = row absmax / 127, round
+// half to even, clamp to +-127. A bf16 linear takes the delta as it is.
+namespace {
+constexpr std::size_t kBakePlacement = 256;   // HostWeightSlab's placement alignment
+std::size_t placed_bytes(std::size_t bytes) { return (bytes + kBakePlacement - 1) / kBakePlacement * kBakePlacement; }
+
+struct MossBakeModule {
+    std::string name;
+    std::int64_t out = 0, in = 0;     // N, K: the true (unpadded) linear
+    bool int8 = false, bias = false;
+    std::size_t destination = 0, scratch = 0;
+};
+
+std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const LoraFactorPlan& factors) {
+    std::unordered_map<std::string, torch::Tensor> tensors;
+    for (auto& [key, like] : module_tensors(shape)) tensors.emplace(key, like);
+    const auto find = [&](const std::string& key) -> const torch::Tensor* {
+        const auto it = tensors.find(key);
+        return it == tensors.end() ? nullptr : &it->second;
+    };
+    std::vector<MossBakeModule> modules;
+    for (const auto& listed : lora_factor_plan_modules(factors)) {
+        MossBakeModule m;
+        m.name = listed.module_name;
+        m.in = listed.in_features;
+        m.bias = listed.bias;
+        if (find(m.name + ".weight_w4"))
+            throw std::runtime_error("MOSS LoRA bake: " + m.name + " is a W4 weight, which a LoRA cannot be merged into");
+        std::size_t weight_bytes = 0;
+        if (const auto* q = find(m.name + ".weight_int8")) {
+            const auto* scale = find(m.name + ".weight_int8_scale");
+            if (!scale) throw std::logic_error("MOSS LoRA bake: " + m.name + " has an INT8 weight without its scale");
+            m.int8 = true;
+            m.out = scale->numel();
+            if (q->dim() != 2 || q->size(0) != moss_int8_pad8(m.in) || q->size(1) != moss_int8_pad8(m.out))
+                throw std::logic_error("MOSS LoRA bake: " + m.name + " is not the [Kp, Np] layout of its targets");
+            if (m.in % int8cr::kGroupSize)
+                throw std::logic_error("MOSS LoRA bake: " + m.name + " input width is not whole rotation groups");
+            weight_bytes = static_cast<std::size_t>(q->numel());
+            m.destination = placed_bytes(weight_bytes) + placed_bytes(scale->nbytes());
+        } else if (const auto* w = find(m.name + ".weight")) {
+            if (w->dim() != 2 || w->size(1) != m.in)
+                throw std::logic_error("MOSS LoRA bake: " + m.name + " weight does not match its targets");
+            m.out = w->size(0);
+            weight_bytes = w->nbytes();
+            m.destination = placed_bytes(weight_bytes);
+        } else {
+            throw std::logic_error("MOSS LoRA bake: no DiT weight for LoRA target " + m.name);
+        }
+        if (m.bias) {
+            const auto* b = find(m.name + ".bias");
+            if (!b) throw std::runtime_error("MOSS LoRA bake: the LoRA changes the bias of " + m.name + ", which has none");
+            m.destination += placed_bytes(b->nbytes());
+        }
+        // The merge's own working set: the fp32 row block, the fp32 quotient the
+        // rows are quantised from, the int8 result and its transpose, and every
+        // factor read at fp32 and rotated (two copies).
+        const auto cells = static_cast<std::size_t>(m.out) * static_cast<std::size_t>(m.in);
+        m.scratch = cells * sizeof(float) * 2 + cells * 2 + listed.factor_fp32_bytes * 2
+                  + static_cast<std::size_t>(m.out) * sizeof(float) * 2;
+        modules.push_back(std::move(m));
+    }
+    return modules;
+}
+
+torch::Tensor rotate_rows(const torch::Tensor& x, std::int64_t in) {
+    const auto& h = int8cr::hadamard_regular(int8cr::kGroupSize, torch::kCPU, torch::kFloat32);
+    const auto rows = x.to(torch::kFloat32).contiguous();
+    return at::matmul(rows.reshape({rows.size(0), in / int8cr::kGroupSize, int8cr::kGroupSize}), h)
+        .reshape({rows.size(0), in});
+}
+
+struct BakedModule { torch::Tensor weight, scale, bias; };
+
+BakedModule bake_module(const Weights& clean, Weights& baked, const MossBakeModule& m,
+                        const std::vector<const PreparedLoraFactor*>& records) {
+    const auto get = [&](const std::string& key) -> const torch::Tensor& {
+        const auto* tensor = clean.get(key);
+        if (!tensor) throw std::logic_error("MOSS LoRA bake: the master has no " + key);
+        return *tensor;
+    };
+    torch::Tensor rows;   // [N, K] fp32, in the stored basis
+    if (m.int8) {
+        const auto& q = get(m.name + ".weight_int8");
+        const auto& scale = get(m.name + ".weight_int8_scale");
+        rows = q.narrow(0, 0, m.in).narrow(1, 0, m.out).t().to(torch::kFloat32).contiguous();
+        rows.mul_(scale.reshape({m.out, 1}).to(torch::kFloat32));
+    } else {
+        rows = get(m.name + ".weight").to(torch::kFloat32).contiguous().clone();
+    }
+    torch::Tensor bias;
+    if (m.bias) bias = get(m.name + ".bias").to(torch::kFloat32).clone();
+    for (const auto* f : records) {
+        auto target = f->row_size > 0 ? rows.narrow(0, f->row_offset, f->row_size) : rows;
+        if (f->A.defined() && f->B.defined() && !f->D.defined()) {
+            const auto a = m.int8 ? rotate_rows(f->A, m.in) : f->A.to(torch::kFloat32);
+            target.addmm_(f->B.to(torch::kFloat32), a, 1.0, f->scale);
+        } else if (f->D.defined()) {
+            const auto d = m.int8 ? rotate_rows(f->D, m.in) : f->D.to(torch::kFloat32);
+            target.add_(d, f->scale);
+        } else if (!f->bias_delta.defined()) {
+            throw std::logic_error("MOSS LoRA bake: a factor of " + m.name + " carries no delta");
+        }
+        if (f->bias_delta.defined()) {
+            if (!bias.defined()) throw std::logic_error("MOSS LoRA bake: unplanned bias delta on " + m.name);
+            auto part = f->row_size > 0 ? bias.narrow(0, f->row_offset, f->row_size) : bias;
+            part.add_(f->bias_delta.to(torch::kFloat32).reshape(part.sizes()), f->scale);
+        }
+    }
+    BakedModule out;
+    if (m.int8) {
+        const auto& stored_scale = get(m.name + ".weight_int8_scale");
+        auto scale = rows.abs().amax(1).div_(127.0f).clamp_min_(std::numeric_limits<float>::min());
+        rows.div_(scale.unsqueeze(1)).round_().clamp_(-127.0, 127.0);
+        const auto q = rows.to(torch::kInt8);
+        out.weight = baked.allocate_host({moss_int8_pad8(m.in), moss_int8_pad8(m.out)}, torch::kInt8);
+        out.weight.zero_();
+        out.weight.narrow(0, 0, m.in).narrow(1, 0, m.out).copy_(q.t());
+        out.scale = baked.allocate_host(stored_scale.sizes(), stored_scale.scalar_type());
+        out.scale.copy_(scale.reshape(stored_scale.sizes()));
+    } else {
+        const auto& stored = get(m.name + ".weight");
+        out.weight = baked.allocate_host(stored.sizes(), stored.scalar_type());
+        out.weight.copy_(rows);
+    }
+    if (bias.defined()) {
+        const auto& stored = get(m.name + ".bias");
+        out.bias = baked.allocate_host(stored.sizes(), stored.scalar_type());
+        out.bias.copy_(bias);
+    }
+    return out;
+}
+
+Weights bake_moss_dit(const Weights& clean, const PreparedLoraFactors& factors,
+                      const std::vector<MossBakeModule>& modules, std::size_t destination,
+                      unsigned workers, ModelPool::Preparation& preparation) {
+    std::unordered_map<std::string, std::vector<const PreparedLoraFactor*>> by_module;
+    for (const auto& record : factors.records) by_module[record.module_name].push_back(&record);
+    for (const auto& [name, records] : by_module) {
+        (void)records;
+        if (std::none_of(modules.begin(), modules.end(), [&](const MossBakeModule& m) { return m.name == name; }))
+            throw std::logic_error("MOSS LoRA bake: factors for " + name + " were not planned");
+    }
+    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
+    if (destination) {
+        baked.retain_preparation(preparation.storage(destination));
+        if (!baked.reserve_storage(destination))
+            throw std::runtime_error("MOSS LoRA bake: cannot allocate the admitted destination");
+    }
+    std::vector<BakedModule> outputs(modules.size());
+    std::atomic<std::size_t> next{0};
+    run_pool(std::max(1u, workers), [&] {
+        CpuPreparationThreadScope single;
+        torch::NoGradGuard no_grad;
+        for (;;) {
+            const auto index = next.fetch_add(1);
+            if (index >= modules.size()) break;
+            const auto found = by_module.find(modules[index].name);
+            if (found == by_module.end())
+                throw std::logic_error("MOSS LoRA bake: planned module " + modules[index].name + " has no factors");
+            outputs[index] = bake_module(clean, baked, modules[index], found->second);
+        }
+    }, "moss-lora-bake");
+    std::unordered_map<std::string, torch::Tensor> replaced;
+    for (std::size_t i = 0; i < modules.size(); ++i) {
+        const auto& m = modules[i];
+        replaced.emplace(m.name + (m.int8 ? ".weight_int8" : ".weight"), outputs[i].weight);
+        if (m.int8) replaced.emplace(m.name + ".weight_int8_scale", outputs[i].scale);
+        if (outputs[i].bias.defined()) replaced.emplace(m.name + ".bias", outputs[i].bias);
+    }
+    for (const auto& key : clean.keys()) {
+        const auto it = replaced.find(key);
+        baked.insert(key, it != replaced.end() ? it->second : *clean.get(key));
+    }
+    if (baked.param_count() != clean.param_count())
+        throw std::logic_error("MOSS LoRA bake: the baked master lost tensors");
+    // (the tensors left as they were still alias the file's storage)
+    baked.retain_shared_storage(clean);
+    return baked;
+}
+}  // namespace
+
 MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
     plan.key = dit_master_key(prepared);
     auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
     require_converted_layout("DiT", prepared.bundle.primary, *shape);
     plan.destination_bytes = plan.peak_bytes = 0;   // the master aliases the file
+    if (!moss_bakes_dit_loras(prepared)) return plan;
+    plan.bake = plan_moss_dit_lora(prepared);
+    plan.key = {plan.key.ref, payload_hash_of(plan.key.hash.digest.hex() + ":lora-bake-v1:" +
+                                              plan.bake->key.hash.digest.hex())};
+    const auto modules = moss_bake_modules(*shape, *plan.bake);
+    std::vector<std::size_t> scratch;
+    for (const auto& m : modules) {
+        plan.destination_bytes = checked_resource_add(plan.destination_bytes, m.destination);
+        scratch.push_back(m.scratch);
+    }
+    if (plan.destination_bytes) plan.destination_bytes = checked_resource_add(plan.destination_bytes, kBakePlacement);
+    plan.bake_workers = std::max(1u, std::min<unsigned>(lora_host_bake_threads(),
+                                                        static_cast<unsigned>(std::max<std::size_t>(1, modules.size()))));
+    std::sort(scratch.begin(), scratch.end(), std::greater<>());
+    plan.peak_bytes = plan.destination_bytes;
+    for (std::size_t i = 0; i < std::min<std::size_t>(plan.bake_workers, scratch.size()); ++i)
+        plan.peak_bytes = checked_resource_add(plan.peak_bytes, scratch[i]);
     return plan;
 }
 
-std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared,
-                                                              const MossHostPlan& plan) {
-    if (plan.key != dit_master_key(prepared))
+std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
+    const PreparedGenerateHost& prepared, const MossHostPlan& plan,
+    const std::function<std::shared_ptr<const PreparedLoraFactors>()>& factors) {
+    if (plan.bake.has_value() != moss_bakes_dit_loras(prepared) ||
+        (!plan.bake && plan.key != dit_master_key(prepared)))
         throw std::logic_error("MOSS DiT master differs from its preparation identity");
     auto& pool = ModelCache::system().pool_for(ModelType::of(plan.key.ref));
     auto result = pool.get_or_prepare(plan.key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
@@ -561,9 +781,22 @@ std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGene
         auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
         auto weights = alias_master("dit", *shape, [&](const std::string& module_key) {
             return std::pair{base.get(), file_key_for(module_key)};
-        }, preparation);
-        weights.finalize();
-        return std::make_shared<PreparedMossWeights>(plan.key, std::move(weights));
+        }, preparation, plan.peak_bytes);
+        std::optional<Weights> baked;
+        if (plan.bake) {
+            const auto begin = std::chrono::steady_clock::now();
+            const auto stack = factors ? factors() : nullptr;
+            if (!stack) throw std::logic_error("MOSS LoRA bake has no factors");
+            const auto modules = moss_bake_modules(*shape, *plan.bake);
+            baked.emplace(bake_moss_dit(weights, *stack, modules, plan.destination_bytes, plan.bake_workers, preparation));
+            spdlog::info("[moss-bake] {}: {} LoRA(s) merged into {} DiT modules on {} CPU workers in {:.1f}s "
+                         "({:.2f} GiB new)", prepared.label, prepared.loras.size(), modules.size(), plan.bake_workers,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(),
+                         plan.destination_bytes / double(1ull << 30));
+        }
+        auto& master = baked ? *baked : weights;
+        master.finalize();
+        return std::make_shared<PreparedMossWeights>(plan.key, std::move(master));
     });
     auto typed = std::dynamic_pointer_cast<PreparedMossWeights>(result);
     if (!typed) throw std::logic_error("MOSS DiT master key collided with another model type");

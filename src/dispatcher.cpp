@@ -2150,12 +2150,18 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 prepared.moss_text_weights->publish(weights);
             }
             if (moss_dit_plan) {
-                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan);
+                // A baked master carries its LoRAs: the factors are built only to
+                // merge (and only when the pool does not hold that master), and are
+                // never published, so the DiT applies nothing at run time.
+                auto weights = prepare_moss_dit_weights(prepared, *moss_dit_plan,
+                    [&] { return prepare_moss_dit_lora(prepared, *moss_lora_plan); });
                 storage->owners.push_back(weights);
                 prepared.moss_dit_weights->publish(weights);
-                auto factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
-                storage->prepared_inputs.push_back(factors);
-                prepared.dit_lora_factors->publish(factors);
+                if (!moss_dit_plan->bake) {
+                    auto factors = prepare_moss_dit_lora(prepared, *moss_lora_plan);
+                    storage->prepared_inputs.push_back(factors);
+                    prepared.dit_lora_factors->publish(factors);
+                }
             }
             if (ltx_text_plan)
                 storage->prepared_inputs.push_back(prepare_ltx_text(prepared.bundle.text_encoder, *ltx_text_plan));

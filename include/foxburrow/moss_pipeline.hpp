@@ -145,10 +145,22 @@ private:
 struct MossHostPlan {
     ContentKey key;
     std::size_t destination_bytes = 0, peak_bytes = 0;
+    // The LoRA stack merged into the DiT master (moss_bakes_dit_loras): the
+    // factors the merge reads, planned with the master.
+    std::optional<LoraFactorPlan> bake;
+    unsigned bake_workers = 0;
 };
+// Whether a request's DiT LoRAs are merged into its DiT master (a baked master,
+// one per stack, the size of the clean one on the card) rather than applied as
+// factors at run time. Every full DiT bakes; the run-time distilled variant
+// keeps its factors (its fp32 adapter delta is finer than an INT8 row holds).
+bool moss_bakes_dit_loras(const PreparedGenerateHost& prepared);
 MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared);
-std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(const PreparedGenerateHost& prepared,
-                                                              const MossHostPlan& plan);
+// `factors` builds the stack's factors; called only when a baked master is
+// prepared (not when the pool already holds it).
+std::shared_ptr<PreparedMossWeights> prepare_moss_dit_weights(
+    const PreparedGenerateHost& prepared, const MossHostPlan& plan,
+    const std::function<std::shared_ptr<const PreparedLoraFactors>()>& factors);
 MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared);
 std::shared_ptr<PreparedMossWeights> prepare_moss_text_weights(const PreparedGenerateHost& prepared,
                                                                const MossHostPlan& plan);

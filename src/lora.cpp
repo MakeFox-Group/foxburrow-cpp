@@ -2798,6 +2798,36 @@ LoraFactorPlan plan_lora_factors(ComponentPayloadHash clean_identity,
     return {key, destination_bytes, peak, std::move(data)};
 }
 
+std::vector<LoraFactorPlanModule> lora_factor_plan_modules(const LoraFactorPlan& plan) {
+    if (!plan.data || plan.key != plan.data->key)
+        throw std::logic_error("LoRA factor module listing has no immutable plan");
+    std::vector<LoraFactorPlanModule> modules;
+    for (const auto& row : plan.data->rows) {
+        if (row.records.empty()) continue;
+        if (row.target.shape.empty()) throw std::logic_error("LoRA factor target has no shape: " + row.target.module_name);
+        auto found = std::find_if(modules.begin(), modules.end(),
+            [&](const LoraFactorPlanModule& m) { return m.module_name == row.target.module_name; });
+        if (found == modules.end()) {
+            modules.push_back({row.target.module_name, row.target.shape.back(), false});
+            found = std::prev(modules.end());
+        } else if (found->in_features != row.target.shape.back()) {
+            throw std::logic_error("LoRA factor targets disagree on the input width of " + row.target.module_name);
+        }
+        for (const auto& record : row.records) {
+            if (record.tensors[3].present) found->bias = true;
+            for (const auto& tensor : record.tensors) {
+                if (!tensor.present) continue;
+                std::size_t numel = 1;
+                for (const auto extent : tensor.shape) numel *= static_cast<std::size_t>(extent);
+                add_factor_bytes(found->factor_fp32_bytes, numel * sizeof(float));
+            }
+        }
+    }
+    return modules;
+}
+
+unsigned lora_host_bake_threads() { return bake_threads(); }
+
 std::shared_ptr<const PreparedLoraFactors> prepare_lora_factors(
     const LoraFactorPlan& plan, const std::vector<LoraPreparationTarget>& targets,
     const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {

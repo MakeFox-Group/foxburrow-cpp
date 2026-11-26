@@ -920,6 +920,15 @@ target_link_libraries(convrot_check PRIVATE
     Threads::Threads
 )
 
+# int8_gemm_bench -- the INT8 ConvRot linear end to end on one card: cuBLASLt's s8 GEMM plus
+# the rescale pass against the hand-written s8 kernel, on a list of shapes.
+add_executable(int8_gemm_bench tools/int8_gemm_bench.cpp)
+target_link_libraries(int8_gemm_bench PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 
 # SageAttention3 (see src/sage/sage3/CMakeLists.txt for why it is its own
 # target: compute_120a). Objects are linked into the daemon; the driver

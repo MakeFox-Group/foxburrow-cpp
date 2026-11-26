@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <thread>
 #include <filesystem>
 #include <map>
@@ -280,6 +281,34 @@ struct TrainParams {
 };
 
 TrainParams parse_train_params(const nlohmann::json& params);
+
+// WHICH KEYS OF A TRAINING REQUEST WERE READ. Open one over a claim's params
+// while they are parsed (parse_train_params, train_dataset_from_pictures, on
+// this thread): every key those look up is noted, object by object. A key the
+// request holds that nothing looked up was dropped without a word (a misspelt
+// option trained with its default and reported success); refuse_unread() names
+// them instead. Same rule as a generate's params (RequestParams, http_server.cpp).
+class TrainRequestKeys {
+public:
+    explicit TrainRequestKeys(const nlohmann::json& params);
+    ~TrainRequestKeys();
+    TrainRequestKeys(const TrainRequestKeys&) = delete;
+    TrainRequestKeys& operator=(const TrainRequestKeys&) = delete;
+
+    // Throws std::runtime_error naming every key of the request (and of each
+    // object in it that was read from) that nothing read. `read_elsewhere`:
+    // top-level keys the caller reads itself.
+    void refuse_unread(std::initializer_list<const char*> read_elsewhere) const;
+
+    void note(const nlohmann::json& object, const char* name) { read_.emplace(&object, name); }
+    void enter(const nlohmann::json& object, const char* path) { objects_.emplace(&object, path); }
+
+private:
+    const nlohmann::json& root_;
+    TrainRequestKeys* previous_;
+    std::set<std::pair<const nlohmann::json*, std::string>> read_;
+    std::map<const nlohmann::json*, std::string> objects_;   // each object read from -> its path in the request
+};
 
 struct TrainImage {
     std::uint64_t length = 0;              // the size of the picture's file

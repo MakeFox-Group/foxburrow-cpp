@@ -33,9 +33,21 @@ std::uint64_t mix(std::uint64_t value) {
     return value ^ (value >> 31);
 }
 
+thread_local TrainRequestKeys* g_request_keys = nullptr;
+
+// `object.find(name)`, noted as read (TrainRequestKeys).
+nlohmann::json::const_iterator lookup(const nlohmann::json& object, const char* name) {
+    if (g_request_keys) g_request_keys->note(object, name);
+    return object.find(name);
+}
+// An object of the request whose keys are about to be read: it is checked for unread ones.
+void entering(const nlohmann::json& object, const char* path) {
+    if (g_request_keys && object.is_object()) g_request_keys->enter(object, path);
+}
+
 template <class T>
 T field(const nlohmann::json& object, const char* name, T fallback) {
-    const auto found = object.find(name);
+    const auto found = lookup(object, name);
     if (found == object.end() || found->is_null()) return fallback;
     try { return found->get<T>(); }
     catch (const std::exception&) {
@@ -45,10 +57,11 @@ T field(const nlohmann::json& object, const char* name, T fallback) {
 
 const nlohmann::json& section(const nlohmann::json& object, const char* name) {
     static const nlohmann::json empty = nlohmann::json::object();
-    const auto found = object.find(name);
+    const auto found = lookup(object, name);
     if (found == object.end() || found->is_null()) return empty;
     if (!found->is_object())
         throw std::runtime_error(std::string("invalid training parameter section '") + name + "'");
+    entering(*found, name);
     return *found;
 }
 
@@ -293,6 +306,33 @@ std::size_t sweep_train_data(std::chrono::seconds retention, const std::set<std:
     return removed;
 }
 
+TrainRequestKeys::TrainRequestKeys(const nlohmann::json& params) : root_(params), previous_(g_request_keys) {
+    g_request_keys = this;
+    if (params.is_object()) objects_.emplace(&params, "");
+}
+
+TrainRequestKeys::~TrainRequestKeys() { g_request_keys = previous_; }
+
+void TrainRequestKeys::refuse_unread(std::initializer_list<const char*> read_elsewhere) const {
+    std::set<std::string> unread;
+    for (const auto& [object, path] : objects_)
+        for (const auto& item : object->items()) {
+            if (read_.count({object, item.key()})) continue;
+            if (object == &root_ && std::any_of(read_elsewhere.begin(), read_elsewhere.end(),
+                    [&](const char* name) { return item.key() == name; })) continue;
+            // (a client's own key: bounded before it is echoed into a frame and the log)
+            unread.insert((path.empty() ? std::string{} : path + ".") + item.key().substr(0, 64));
+        }
+    if (unread.empty()) return;
+    std::string message = unread.size() > 1 ? "unknown training parameters:" : "unknown training parameter:";
+    std::size_t listed = 0;
+    for (const auto& name : unread) {
+        if (listed == 16) { message += ", and " + std::to_string(unread.size() - listed) + " more"; break; }
+        message += (listed++ ? ", " : " ") + name;
+    }
+    throw std::runtime_error(message + " (nothing reads them; the job was not run)");
+}
+
 TrainParams parse_train_params(const nlohmann::json& p) {
     TrainParams out;
     const auto family = field<std::string>(p, "family", "sdxl");
@@ -306,13 +346,15 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     // bytes); the list, which is part of what the digest below is taken over,
     // is its dataset.
     {
-        const auto dataset = p.find("dataset");
+        const auto dataset = lookup(p, "dataset");
         if (dataset == p.end() || !dataset->is_object() || !dataset->contains("images")
             || !(*dataset)["images"].is_array())
             throw std::runtime_error("invalid training request: dataset is an object with a list of images");
         // (the dataset's name wherever one is recorded: the hash of the
         // list, which names every picture by its own)
         ContentDigest identity;
+        entering(*dataset, "dataset");
+        (void)lookup(*dataset, "images");
         identity.field("foxburrow-train-pictures-v1");
         identity.field((*dataset)["images"].dump());
         out.dataset_sha256 = identity.finish();
@@ -323,7 +365,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.prior_weight = field<double>(section(p, "regularisation"), "weight", out.prior_weight);
     out.repeats = field<int>(p, "repeats", out.repeats);
     out.batch = field<int>(p, "batch", out.batch);
-    if (const auto resolutions = p.find("resolutions"); resolutions != p.end() && !resolutions->is_null()) {
+    if (const auto resolutions = lookup(p, "resolutions"); resolutions != p.end() && !resolutions->is_null()) {
         if (!resolutions->is_array() || resolutions->empty() || resolutions->size() > 4)
             throw std::runtime_error("invalid training request: resolutions is a list of one to four resolutions");
         for (const auto& entry : *resolutions) {
@@ -377,6 +419,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
             // epoch's LoRA once the run has one. Without that, a run started
             // from a LoRA would be one request before its first epoch and
             // another after it, and could not go on from its own state.
+            (void)lookup(p, "origin_lora");
             if (defining.contains("origin_lora")) {
                 const auto origin = defining["origin_lora"];
                 defining.erase("origin_lora");
@@ -429,7 +472,7 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     out.adapter.loraplus_ratio = field<double>(adapter, "loraplus_ratio", 1.0);
     out.adapter.rank_dropout = field<double>(adapter, "rank_dropout", 0.0);
     out.adapter.module_dropout = field<double>(adapter, "module_dropout", 0.0);
-    if (const auto targets = adapter.find("targets"); targets != adapter.end() && targets->is_array())
+    if (const auto targets = lookup(adapter, "targets"); targets != adapter.end() && targets->is_array())
         out.adapter.targets = targets->get<std::vector<std::string>>();
 
     const auto& optimizer = section(p, "optimizer");
@@ -521,12 +564,12 @@ TrainParams parse_train_params(const nlohmann::json& p) {
         const auto& validation = section(p, "validation");
         // (a whole number, written as one: 2 and 2.0 would be one request
         // with two digests)
-        if (const auto images = validation.find("images");
+        if (const auto images = lookup(validation, "images");
             images != validation.end() && !images->is_null() && !images->is_number_integer())
             bad("validation images is a whole number");
         out.validation_images = field<int>(validation, "images", 0);
         if (out.validation_images < 0 || out.validation_images > 64) bad("validation images out of range (0 to 64)");
-        if (const auto levels = validation.find("levels"); levels != validation.end() && !levels->is_null()) {
+        if (const auto levels = lookup(validation, "levels"); levels != validation.end() && !levels->is_null()) {
             if (!levels->is_array() || levels->empty() || levels->size() > 16)
                 bad("validation levels is a list of one to sixteen noise levels");
             out.validation_levels.clear();
@@ -549,9 +592,10 @@ TrainParams parse_train_params(const nlohmann::json& p) {
     }
     out.sample_baseline = field<bool>(p, "sample_baseline", true);
     out.sample_every_epochs = field<int>(p, "sample_every_epochs", 0);
-    if (const auto samples = p.find("samples"); samples != p.end() && samples->is_array()) {
+    if (const auto samples = lookup(p, "samples"); samples != p.end() && samples->is_array()) {
         for (const auto& entry : *samples) {
             if (!entry.is_object()) bad("samples must be objects");
+            entering(entry, "samples");
             TrainSample sample;
             sample.prompt = field<std::string>(entry, "prompt", "");
             sample.negative = field<std::string>(entry, "negative", "");
@@ -761,6 +805,7 @@ TrainDataset train_dataset_from_pictures(const nlohmann::json& images, const Tra
     const auto now = std::filesystem::file_time_type::clock::now();
     for (const auto& entry : images) {
         if (!entry.is_object()) throw std::runtime_error("invalid training request: dataset.images holds objects");
+        entering(entry, "dataset.images");
         auto image = manifest_image(entry);
         image.sha256 = field<std::string>(entry, "sha256", "");
         const auto path = train_picture_path(image.sha256);
@@ -793,12 +838,12 @@ TrainImage manifest_image(const nlohmann::json& entry) {
     image.height = field<int>(entry, "height", 0);
     image.repeats = field<int>(entry, "repeats", 0);
     image.regularisation = field<bool>(entry, "regularisation", false);
-    if (const auto captions = entry.find("captions"); captions != entry.end() && captions->is_array())
+    if (const auto captions = lookup(entry, "captions"); captions != entry.end() && captions->is_array())
         image.captions = captions->get<std::vector<std::string>>();
-    else if (const auto caption = entry.find("caption"); caption != entry.end() && caption->is_string())
+    else if (const auto caption = lookup(entry, "caption"); caption != entry.end() && caption->is_string())
         image.captions.push_back(caption->get<std::string>());
     if (image.captions.empty()) image.captions.emplace_back();
-    if (const auto natural = entry.find("natural"); natural != entry.end() && natural->is_array())
+    if (const auto natural = lookup(entry, "natural"); natural != entry.end() && natural->is_array())
         image.natural = natural->get<std::vector<std::string>>();
     else if (natural != entry.end() && natural->is_string())
         image.natural.push_back(natural->get<std::string>());

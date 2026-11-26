@@ -1296,8 +1296,46 @@ inline constexpr std::string_view kLoraShaPrefix = "sha256=";
 std::optional<std::string> validate_models_ready(
     ModelRegistry& reg, GenerateParams& p);
 std::optional<std::string> resolve_prompt_embeddings(ModelRegistry& reg, GenerateParams& p);
+// A request's parameters, key -> value as text: a claim's or submit's `params`
+// object (json_object_to_query_map) or an HTTP query string (parse_query).
+//
+// IT REMEMBERS WHICH KEYS WERE ASKED FOR. A key a client sent that nothing
+// looked up was dropped without a word: a misspelt `negative_prompt` (the key is
+// `negative`) ran the job without its negative prompt and reported success.
+// unread() names those keys, and the claim and submit paths refuse the request
+// with them (ws_refuse_unread_params).
+class RequestParams {
+public:
+    using Map = std::unordered_map<std::string, std::string>;
+    using const_iterator = Map::const_iterator;
+
+    const_iterator find(const std::string& key) const { read_.insert(key); return values_.find(key); }
+    const_iterator end() const { return values_.end(); }
+    std::size_t count(const std::string& key) const { read_.insert(key); return values_.count(key); }
+    std::string& operator[](const std::string& key) { return values_[key]; }
+    template <class Key, class Value>
+    void emplace(Key&& key, Value&& value) { values_.emplace(std::forward<Key>(key), std::forward<Value>(value)); }
+
+    // A key this kind of request takes but did not need to look at this time (an
+    // alias of one that was given, a flag consulted on one path only).
+    void accept(const std::string& key) const { read_.insert(key); }
+
+    // The keys that were sent and never looked up, sorted.
+    std::vector<std::string> unread() const {
+        std::vector<std::string> out;
+        for (const auto& [key, value] : values_)
+            if (!read_.count(key)) out.push_back(key);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+private:
+    Map values_;
+    mutable std::unordered_set<std::string> read_;
+};
+
 GenerateParams parse_generate_query(
-    const std::unordered_map<std::string, std::string>& q);
+    const RequestParams& q);
 
 // The generate default resolution, in ONE place.
 //
@@ -1334,19 +1372,19 @@ void validate_init_image_support(const GenerateParams& p, ModelFamily family);
 // declare here. Explicit instantiations are at the original definition
 // site further down.
 template <typename T>
-T get_or(const std::unordered_map<std::string, std::string>& q,
+T get_or(const RequestParams& q,
          const std::string& k, T def);
-template <> std::string get_or(const std::unordered_map<std::string, std::string>&,
+template <> std::string get_or(const RequestParams&,
                                const std::string&, std::string);
-template <> int         get_or(const std::unordered_map<std::string, std::string>&,
+template <> int         get_or(const RequestParams&,
                                const std::string&, int);
-template <> float       get_or(const std::unordered_map<std::string, std::string>&,
+template <> float       get_or(const RequestParams&,
                                const std::string&, float);
-template <> int64_t     get_or(const std::unordered_map<std::string, std::string>&,
+template <> int64_t     get_or(const RequestParams&,
                                const std::string&, int64_t);
-template <> double      get_or(const std::unordered_map<std::string, std::string>&,
+template <> double      get_or(const RequestParams&,
                                const std::string&, double);
-template <> bool        get_or(const std::unordered_map<std::string, std::string>&,
+template <> bool        get_or(const RequestParams&,
                                const std::string&, bool);
 
 // The size a generate renders, per side, as the pixel pre-checks price it --
@@ -1362,7 +1400,7 @@ template <> bool        get_or(const std::unordered_map<std::string, std::string
 // is what they render). A model the registry cannot resolve is priced
 // at the largest of all of them, a target included. All three pre-checks (REST,
 // WS submit, WS claim) use this, so one request gets one price.
-std::pair<long, long> priced_generate_size(const std::unordered_map<std::string, std::string>& q,
+std::pair<long, long> priced_generate_size(const RequestParams& q,
                                            const Dispatcher& dispatcher) {
     constexpr int kMaxEdge = 8192;   // GenerateJob's own clamp
     const double up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
@@ -1403,7 +1441,7 @@ std::pair<long, long> priced_generate_size(const std::unordered_map<std::string,
 // ?tile_size: 0/absent = auto, else >= kMinExplicitTileSize. Declared here
 // because the upscale entry points above precede BadParamError's definition;
 // defined beside that type, with the reasoning.
-int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
+int parse_tile_size(const RequestParams& q);
 
 // An EMBED job (LLM_DESIGN §6.1) from a submit's or claim's params: the image
 // bytes, `model` (a vision tower of this burrow; absent: the first) and
@@ -1412,7 +1450,7 @@ int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
 // A claim's or submit's `priority` (true, "true", or a finite number above 0,
 // nothing else): Job::priority. (A JSON number arrives as its text: 1 as "1",
 // 1.0 as "1.000000".)
-bool is_priority_request(const std::unordered_map<std::string, std::string>& q) {
+bool is_priority_request(const RequestParams& q) {
     const auto found = q.find("priority");
     if (found == q.end() || found->second.empty()) return false;
     const auto& value = found->second;
@@ -1428,10 +1466,29 @@ bool is_priority_request(const std::unordered_map<std::string, std::string>& q) 
 // The most PRIORITY jobs a burrow holds at once (queued or running): past it a
 // priority claim is refused for a moment, so priority traffic cannot take the
 // whole burrow from everything else.
+// The refusal for a claim or submit whose `params` hold keys nothing read: empty
+// when every key was read. Asked once the job is built, so every key its kind
+// takes has been looked up by then.
+std::string unread_params_refusal(const RequestParams& q, const std::string& kind) {
+    // Read for a job of any kind once it is admitted (the callers, further down).
+    for (const char* key : {"priority", "tier", "queued_ms_ago", "urgency_budget_ms"}) q.accept(key);
+    const auto unread = q.unread();
+    if (unread.empty()) return {};
+    std::string message = "unknown parameter";
+    if (unread.size() > 1) message += 's';
+    message += " for a '" + kind + "' request:";
+    for (std::size_t index = 0; index < unread.size(); ++index) {
+        // (a client's own key: bounded before it is echoed into a frame and the log)
+        message += (index ? ", " : " ") + unread[index].substr(0, 64);
+        if (index == 15 && unread.size() > 16) { message += ", and " + std::to_string(unread.size() - 16) + " more"; break; }
+    }
+    return message + " (nothing reads them; the job was not run)";
+}
+
 constexpr std::size_t kMaxPriorityInFlight = 4;
 
 std::shared_ptr<foxburrow::Job> make_embed_job(const std::string& id,
-                                               const std::unordered_map<std::string, std::string>& q,
+                                               const RequestParams& q,
                                                foxburrow::EncodedImageBytes image, std::string& code,
                                                std::string& message) {
     // A text EMBED: `text` (the text itself, UTF-8) or `texts` (an array of
@@ -1863,10 +1920,10 @@ const std::string& ws_instance_id() {
 // existing parse_generate_query / parse_*_query helpers consume. Lets
 // the WS path reuse the HTTP code's mature param-parsing without
 // re-implementing every field.
-std::unordered_map<std::string, std::string>
+RequestParams
 json_object_to_query_map(const nlohmann::json& obj)
 {
-    std::unordered_map<std::string, std::string> out;
+    RequestParams out;
     if (!obj.is_object()) return out;
     for (auto it = obj.begin(); it != obj.end(); ++it) {
         const auto& v = it.value();
@@ -2323,6 +2380,7 @@ void ws_handle_submit(WSSession& session,
             // parse_generate_query fills the full canonical GenerateParams;
             // submit it directly (no lossy field-by-field copy).
             auto p = parse_generate_query(q);
+            q.accept("cold_ok");   // a claim's: consulted only where a cold checkpoint may be refused
             if (kind_str == "img2img") {
                 if (image_bytes.empty())
                     return err("missing_payload",
@@ -2369,6 +2427,10 @@ void ws_handle_submit(WSSession& session,
             return err("bad_params", "gpu lane is out of range");
         job->set_pinned_gpu(lane);
     }
+    // (a training request's params are nested objects, read as JSON: train_dataset.cpp checks its own)
+    if (job && kind_str != "train")
+        if (const auto refusal = unread_params_refusal(q, kind_str); !refusal.empty())
+            return err("bad_params", refusal);
     if (!job) {
         return err("unknown_kind", "unrecognized submit kind: " + kind_str);
     }
@@ -2756,6 +2818,7 @@ void ws_handle_claim(WSSession& session,
             if (!job) return err(code, message);
         } else if (kind_str == "generate" || kind_str == "img2img") {
             auto p = parse_generate_query(q);
+            q.accept("cold_ok");   // a claim's: consulted only where a cold checkpoint may be refused
             if (kind_str == "img2img") {
                 if (image_bytes.empty())
                     return err("missing_payload",
@@ -2908,6 +2971,7 @@ void ws_handle_claim(WSSession& session,
             // hash; the list fixes the buckets and the whole step schedule
             // here, so the job's stage graph and every plan know their shapes
             // before anything is decoded.
+            foxburrow::TrainRequestKeys request_keys(params);
             auto train = foxburrow::parse_train_params(params);
             // SDXL trains against the UNet generation keeps resident, fp8
             // where [sdxl] fp8 promotes it. Anima's base is never fp8 here.
@@ -2930,6 +2994,8 @@ void ws_handle_claim(WSSession& session,
                 // has wrong is the request's (bad_params, below).
                 return err("missing_pictures", e.what());
             }
+            // (the keys this handler reads from the claim itself, for a job of any kind)
+            request_keys.refuse_unread({"gpu", "priority", "tier", "queued_ms_ago", "urgency_budget_ms"});
             {
                 const auto live = live_training();
                 auto pictures = live.pictures;
@@ -3033,6 +3099,10 @@ void ws_handle_claim(WSSession& session,
             return err("bad_params", "gpu lane is out of range");
         job->set_pinned_gpu(lane);
     }
+    // (a training request's params are nested objects, read as JSON: train_dataset.cpp checks its own)
+    if (job && kind_str != "train")
+        if (const auto refusal = unread_params_refusal(q, kind_str); !refusal.empty())
+            return err("bad_params", refusal);
     if (!job)
         return err("unknown_kind", "claim: unsupported kind '" + kind_str + "'");
 
@@ -3977,8 +4047,8 @@ std::string url_decode(std::string_view s) {
 }
 
 // Parse a URL query string ("a=1&b=hello%20world") into key->value map.
-std::unordered_map<std::string, std::string> parse_query(std::string_view target) {
-    std::unordered_map<std::string, std::string> q;
+RequestParams parse_query(std::string_view target) {
+    RequestParams q;
     auto qpos = target.find('?');
     if (qpos == std::string_view::npos) return q;
     std::string_view query = target.substr(qpos + 1);
@@ -4066,7 +4136,7 @@ constexpr int kMinExplicitTileSize = 64;
 // Parse ?tile_size: 0/absent = auto, else >= kMinExplicitTileSize. Shared so the
 // three upscale entry points and the generate path cannot drift apart -- they
 // previously all spelled `std::max(0, ...)`, which bounded only the sign.
-int parse_tile_size(const std::unordered_map<std::string, std::string>& q) {
+int parse_tile_size(const RequestParams& q) {
     const int t = get_or<int>(q, "tile_size", 0);
     if (t <= 0) return 0;                       // auto
     if (t < kMinExplicitTileSize) {
@@ -4126,33 +4196,33 @@ double guarded_stod (const std::string& k, const std::string& s) {
 }  // namespace
 
 template <typename T>
-T get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, T def);
+T get_or(const RequestParams& q, const std::string& k, T def);
 
 template <>
-std::string get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, std::string def) {
+std::string get_or(const RequestParams& q, const std::string& k, std::string def) {
     auto it = q.find(k); return it == q.end() ? def : it->second;
 }
 template <>
-int get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, int def) {
+int get_or(const RequestParams& q, const std::string& k, int def) {
     auto it = q.find(k); return it == q.end() ? def : guarded_stoi(k, it->second);
 }
 template <>
-float get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, float def) {
+float get_or(const RequestParams& q, const std::string& k, float def) {
     auto it = q.find(k); return it == q.end() ? def : guarded_stof(k, it->second);
 }
 template <>
-int64_t get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, int64_t def) {
+int64_t get_or(const RequestParams& q, const std::string& k, int64_t def) {
     auto it = q.find(k); return it == q.end() ? def : guarded_stoll(k, it->second);
 }
 template <>
-double get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, double def) {
+double get_or(const RequestParams& q, const std::string& k, double def) {
     auto it = q.find(k); return it == q.end() ? def : guarded_stod(k, it->second);
 }
 // Booleans arrive as the strings json_object_to_query_map writes ("true"/"false")
 // or as an HTTP query flag; anything else keeps the default rather than throwing
 // — an unparseable flag must never turn a claim into bad_params.
 template <>
-bool get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, bool def) {
+bool get_or(const RequestParams& q, const std::string& k, bool def) {
     auto it = q.find(k);
     if (it == q.end()) return def;
     const std::string& v = it->second;
@@ -4302,7 +4372,7 @@ bool constant_time_eq(std::string_view a, std::string_view b) {
 template <class Body>
 std::string extract_api_token(
     const http::request<Body>& req,
-    const std::unordered_map<std::string, std::string>& query)
+    const RequestParams& query)
 {
     auto auth = req.find(http::field::authorization);
     if (auth != req.end()) {
@@ -4324,7 +4394,7 @@ template <class Body>
 bool auth_ok(
     const std::string& server_token,
     const http::request<Body>& req,
-    const std::unordered_map<std::string, std::string>& query)
+    const RequestParams& query)
 {
     if (server_token.empty()) return true;
     const std::string supplied = extract_api_token(req, query);
@@ -4449,7 +4519,7 @@ void validate_enhance_upscaler(const GenerateParams& p, ModelFamily family) {
 // Build a GenerateParams from a parsed query string. Shared by the legacy
 // sync /generate endpoint and the async /jobs/generate submitter.
 GenerateParams parse_generate_query(
-    const std::unordered_map<std::string, std::string>& q)
+    const RequestParams& q)
 {
     GenerateParams g;
     g.model = get_or<std::string>(q, "model", "");

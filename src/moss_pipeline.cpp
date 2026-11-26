@@ -1690,17 +1690,27 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // First-Block-Cache ([moss] fbcache*, or the request's own "fbcache"): the
     // samplers that evaluate the model once per step, one prompt per branch.
     FBCache fbc;
+    int forwards = 0;   // the single-prompt forwards of this run, for the cache's own log line
     const bool fbcache_wanted = req.fbcache_override >= 0 ? req.fbcache_override == 1 : settings.fbcache;
     const bool single_evaluation = key == "euler" || key == "eulera" || key == "ersde";
-    fbc.active = fbcache_wanted && single_evaluation && !prepared.composable;
+    // One prompt per branch for the whole run: the cache compares and forecasts
+    // from step to step, so a scheduled prompt (another embedding, usually of
+    // another length, part-way) would be compared against the one before it.
+    const bool scheduled = !schedule.positive.empty() || !schedule.negative.empty();
+    // The decision is read from block 0. A branch that skips it shows no change
+    // there and would skip the stack on every step it is allowed to.
+    const bool skips_first_block = std::find(settings.uncond_skip_layers.begin(), settings.uncond_skip_layers.end(), 0)
+        != settings.uncond_skip_layers.end();
+    fbc.active = fbcache_wanted && single_evaluation && !prepared.composable && !scheduled && !skips_first_block;
     fbc.threshold = static_cast<float>(settings.fbcache_threshold);
     fbc.warmup_steps = settings.fbcache_warmup;
     fbc.max_consec_skips = settings.fbcache_max_consec_skips;
     fbc.taylor_order = settings.fbcache_taylor_order;
     fbc.total_steps = static_cast<int>(sig.size()) - 1;
     if (fbcache_wanted && !fbc.active && !meta)
-        spdlog::info("[moss] fbcache not used: sampler '{}'{}", sampler_name,
-                     prepared.composable ? ", composed prompts" : "");
+        spdlog::info("[moss] fbcache not used: sampler '{}'{}{}{}", sampler_name,
+                     prepared.composable ? ", composed prompts" : "", scheduled ? ", scheduled prompts" : "",
+                     skips_first_block ? ", [moss] uncond_skip_layers holds block 0" : "");
     if (meta) {
         // Every step allocates alike. With the cache, the replay walks far
         // enough to hold what a run holds at its peak (each branch's whole
@@ -1738,13 +1748,13 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                 v = v.defined() ? v + weight * part : weight * part;
             }
         } else {
-            fbc.branch = 0; fbc.step = index;
+            fbc.branch = 0; fbc.step = index; ++forwards;
             v = dit->forward(input, timestep, conditioning(pick(schedule.positive, prepared.positive, index)));
         }
         const bool apply_cfg = meta ? any_guided_step
             : guided && fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high;
         if (apply_cfg) {
-            fbc.branch = 1; fbc.step = index;
+            fbc.branch = 1; fbc.step = index; ++forwards;
             auto uncond = dit->forward(input, timestep, conditioning(pick(schedule.negative, prepared.negative, index)),
                                        settings.uncond_skip_layers);
             v = uncond + cfg * (v - uncond);
@@ -1771,7 +1781,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                      noise_scale, noise_scale);
     if (fbc.active && !meta)
         spdlog::info("[moss] fbcache: {} of {} forwards skipped the stack (thr={:.3f} warmup={} maxskip={} taylor={})",
-                     fbc.skipped, (count - 1) * (guided ? 2 : 1), fbc.threshold, fbc.warmup_steps,
+                     fbc.skipped, forwards, fbc.threshold, fbc.warmup_steps,
                      fbc.max_consec_skips, fbc.taylor_order);
     release_dit();
     return out;

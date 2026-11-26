@@ -523,17 +523,17 @@ void PinnedStagingRing::copy_d2h(void* dst, const void* src, std::size_t bytes,
     struct Chunk { std::size_t index, offset, bytes; };
     // THE SAME WAVES AS copy_h2d, the other way round. This was one buffer at a
     // time -- DMA, wait, one thread's memcpy, next -- so the card and the CPU
-    // took turns and a 4.4 GiB pull ran at about 1 GB/s. A wave's DMAs are all
-    // enqueued first; each chunk is then copied out by the ring's copy workers
-    // as its DMA completes, while the later chunks of the wave are still
-    // arriving. Half the ring at most, and never a partial wave held while
-    // waiting for a buffer (see copy_h2d).
+    // took turns and a 4.4 GiB pull ran at about 1 GB/s. Up to a wave of DMAs is
+    // kept in flight: the oldest chunk is copied out by the ring's copy workers
+    // as its DMA completes, and its place is refilled before the next one is
+    // copied, so the card is never idle while the CPU copies. Half the ring at
+    // most, and never chunks held in flight while waiting for a buffer (see
+    // copy_h2d).
     const auto threads = dr.copy_pool->threads();
     const auto wave_buffers = std::max<std::size_t>(1, std::min(threads, dr.bufs.size() / 2));
     std::size_t offset = 0;
-    while (offset < bytes) {
-        std::vector<Chunk> wave;
-        wave.reserve(wave_buffers);
+    std::deque<Chunk> wave;
+    while (offset < bytes || !wave.empty()) {
         while (wave.size() < wave_buffers && offset < bytes) {
             std::size_t index;
             {
@@ -571,11 +571,14 @@ void PinnedStagingRing::copy_d2h(void* dst, const void* src, std::size_t bytes,
             wave.push_back({index, offset, count});
             offset += count;
         }
-        for (const auto& chunk : wave) {
+        {
+            const auto chunk = wave.front();
+            wave.pop_front();
             Buf& buffer = dr.bufs[chunk.index];
             if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
                 throw_staging_cuda_error(device_index, "cudaEventSynchronize D2H", error);
             buffer.ev_pending = false;
+            const auto copy_started = std::chrono::steady_clock::now();
             if (chunk.bytes < (std::size_t{1} << 20) || threads == 1) {
                 std::memcpy(destination + chunk.offset, buffer.ptr, chunk.bytes);
             } else {
@@ -586,6 +589,9 @@ void PinnedStagingRing::copy_d2h(void* dst, const void* src, std::size_t bytes,
                         static_cast<const std::byte*>(buffer.ptr) + at, std::min(part, chunk.bytes - at)});
                 dr.copy_pool->copy(batch);
             }
+            dr.d2h_cpu_copy_ns.fetch_add(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - copy_started).count()), std::memory_order_relaxed);
             {
                 std::lock_guard lock(dr.mu);
                 dr.free.push_back(chunk.index);
@@ -615,6 +621,7 @@ std::vector<PinnedStagingRing::RingStats> PinnedStagingRing::stats() const {
         s.ev_block_ms    = dr->ev_block_ns.load(std::memory_order_relaxed) / 1000000ull;
         s.freelist_waits = dr->freelist_waits.load(std::memory_order_relaxed);
         s.h2d_cpu_copy_ms = dr->h2d_cpu_copy_ns.load(std::memory_order_relaxed) / 1000000ull;
+        s.d2h_cpu_copy_ms = dr->d2h_cpu_copy_ns.load(std::memory_order_relaxed) / 1000000ull;
         s.h2d_worker_cpu_us = dr->h2d_worker_cpu_us.load(std::memory_order_relaxed);
         s.h2d_worker_minor_faults = dr->h2d_worker_minor_faults.load(std::memory_order_relaxed);
         s.h2d_worker_major_faults = dr->h2d_worker_major_faults.load(std::memory_order_relaxed);

@@ -3651,6 +3651,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
                     {"blocked_ms",     r.ev_block_ms},
                     {"freelist_waits", r.freelist_waits},
                     {"h2d_cpu_copy_ms", r.h2d_cpu_copy_ms},
+                    {"d2h_cpu_copy_ms", r.d2h_cpu_copy_ms},
                     {"h2d_worker_cpu_us", r.h2d_worker_cpu_us},
                     {"h2d_worker_minor_faults", r.h2d_worker_minor_faults},
                     {"h2d_worker_major_faults", r.h2d_worker_major_faults},

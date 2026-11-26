@@ -61,6 +61,7 @@
 #include <future>
 #include <random>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <mutex>
 #include <sys/stat.h>
@@ -705,9 +706,16 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
 
 // A merged module's tensors, pulled back once from the card into `baked`.
 BakedModule pull_module(nn::LinearImpl& linear, const MossBakeModule& m, Weights& baked) {
+    // Through the boot-owned pinned ring, as every restore goes up through it
+    // (PinnedStagingRing::copy_d2h): DMA into pinned buffers, copied out by the
+    // ring's workers. A plain copy_ is a synchronous pageable transfer.
     const auto pull = [&](const torch::Tensor& source) {
         auto host = baked.allocate_host(source.sizes(), source.scalar_type());
-        host.copy_(source);
+        if (!source.is_contiguous() || !host.is_contiguous() || host.nbytes() != source.nbytes())
+            throw std::logic_error("MOSS LoRA bake: " + m.name + " is not dense storage to pull back");
+        if (source.nbytes())
+            PinnedStagingRing::instance().copy_d2h(host.data_ptr(), source.const_data_ptr(), source.nbytes(),
+                at::cuda::getCurrentCUDAStream(source.device().index()).stream(), source.device().index());
         return host;
     };
     BakedModule out;
@@ -890,6 +898,10 @@ std::shared_ptr<PreparedMossWeights> publish_merged_dit(const PreparedGenerateHo
             preparation.reserve(plan.peak_bytes);
             const auto begin = std::chrono::steady_clock::now();
             auto storage = funded_storage(clean->weights, plan.destination_bytes, preparation);
+            // Pre-fault the destination while the card sends (as the SDXL GPU
+            // bake does); joined before the bag is finalized.
+            std::thread populate([slabs = storage.storage_slabs()] { for (const auto& slab : slabs) if (slab) slab->populate(); });
+            struct JoinAtExit { std::thread& thread; ~JoinAtExit() { if (thread.joinable()) thread.join(); } } join_populate{populate};
             std::unordered_map<std::string, torch::Tensor> replaced;
             for (const auto& m : modules) {
                 const auto found = linears.find(m.name);
@@ -900,6 +912,7 @@ std::shared_ptr<PreparedMossWeights> publish_merged_dit(const PreparedGenerateHo
                 if (m.int8) replaced.emplace(names[1], std::move(out.scale));
                 if (out.bias.defined()) replaced.emplace(names.back(), std::move(out.bias));
             }
+            populate.join();
             auto baked = assemble_baked(clean->weights, std::move(storage), replaced);
             baked.finalize();
             pulled = true;

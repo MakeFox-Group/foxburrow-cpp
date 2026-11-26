@@ -507,60 +507,93 @@ void PinnedStagingRing::copy_d2h(void* dst, const void* src, std::size_t bytes,
 
     auto* destination = static_cast<std::byte*>(dst);
     const auto* source = static_cast<const std::byte*>(src);
+    // Missing completion proof forbids both reuse and freeing, as on the way up.
+    struct FailureGuard {
+        DeviceRing& ring;
+        bool complete = false;
+        ~FailureGuard() {
+            if (complete) return;
+            {
+                std::lock_guard<std::mutex> lk(ring.mu);
+                ring.transfer_failed.store(true, std::memory_order_release);
+            }
+            ring.cv.notify_all();
+        }
+    } failure{dr};
+    struct Chunk { std::size_t index, offset, bytes; };
+    // THE SAME WAVES AS copy_h2d, the other way round. This was one buffer at a
+    // time -- DMA, wait, one thread's memcpy, next -- so the card and the CPU
+    // took turns and a 4.4 GiB pull ran at about 1 GB/s. A wave's DMAs are all
+    // enqueued first; each chunk is then copied out by the ring's copy workers
+    // as its DMA completes, while the later chunks of the wave are still
+    // arriving. Half the ring at most, and never a partial wave held while
+    // waiting for a buffer (see copy_h2d).
+    const auto threads = dr.copy_pool->threads();
+    const auto wave_buffers = std::max<std::size_t>(1, std::min(threads, dr.bufs.size() / 2));
     std::size_t offset = 0;
     while (offset < bytes) {
-        const auto count = std::min(buf_bytes_, bytes - offset);
-        std::size_t index;
-        {
-            std::unique_lock lock(dr.mu);
-            if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
-            dr.cv.wait(lock, [&] {
-                return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
-            });
-            if (dr.transfer_failed.load(std::memory_order_acquire))
-                throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
-            index = dr.free.front();
-            dr.free.pop_front();
+        std::vector<Chunk> wave;
+        wave.reserve(wave_buffers);
+        while (wave.size() < wave_buffers && offset < bytes) {
+            std::size_t index;
+            {
+                std::unique_lock lock(dr.mu);
+                if (dr.free.empty() && !wave.empty()) break;
+                if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
+                dr.cv.wait(lock, [&] {
+                    return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
+                });
+                if (dr.transfer_failed.load(std::memory_order_acquire))
+                    throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
+                index = dr.free.front();
+                dr.free.pop_front();
+            }
+            Buf& buffer = dr.bufs[index];
+            if (buffer.ev_pending) {
+                const auto started = std::chrono::steady_clock::now();
+                if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
+                    throw_staging_cuda_error(device_index, "cudaEventSynchronize", error);
+                dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
+                dr.ev_block_ns.fetch_add(static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+                buffer.ev_pending = false;
+            }
+            const auto count = std::min(copy_chunk_bytes_, bytes - offset);
+            dr.chunks.fetch_add(1, std::memory_order_relaxed);
+            dr.bytes_staged.fetch_add(count, std::memory_order_relaxed);
+            if (auto error = cudaMemcpyAsync(buffer.ptr, source + offset, count, cudaMemcpyDeviceToHost, stream);
+                error != cudaSuccess)
+                throw_staging_cuda_error(device_index, "cudaMemcpyAsync D2H", error);
+            if (auto error = cudaEventRecord(buffer.ev, stream); error != cudaSuccess)
+                throw_staging_cuda_error(device_index, "cudaEventRecord D2H", error);
+            buffer.ev_pending = true;
+            wave.push_back({index, offset, count});
+            offset += count;
         }
-        Buf& buffer = dr.bufs[index];
-        const auto fail = [&](const char* operation, cudaError_t error) -> void {
+        for (const auto& chunk : wave) {
+            Buf& buffer = dr.bufs[chunk.index];
+            if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
+                throw_staging_cuda_error(device_index, "cudaEventSynchronize D2H", error);
+            buffer.ev_pending = false;
+            if (chunk.bytes < (std::size_t{1} << 20) || threads == 1) {
+                std::memcpy(destination + chunk.offset, buffer.ptr, chunk.bytes);
+            } else {
+                auto batch = std::make_shared<CopyPool::Batch>();
+                const auto part = ((chunk.bytes + threads - 1) / threads + 63) & ~std::size_t{63};
+                for (std::size_t at = 0; at < chunk.bytes; at += part)
+                    batch->slices.push_back({destination + chunk.offset + at,
+                        static_cast<const std::byte*>(buffer.ptr) + at, std::min(part, chunk.bytes - at)});
+                dr.copy_pool->copy(batch);
+            }
             {
                 std::lock_guard lock(dr.mu);
-                dr.transfer_failed.store(true, std::memory_order_release);
+                dr.free.push_back(chunk.index);
             }
-            dr.cv.notify_all();
-            throw_staging_cuda_error(device_index, operation, error);
-        };
-        if (buffer.ev_pending) {
-            const auto started = std::chrono::steady_clock::now();
-            if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
-                fail("cudaEventSynchronize", error);
-            dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
-            dr.ev_block_ns.fetch_add(static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
-            buffer.ev_pending = false;
+            dr.cv.notify_one();
         }
-        dr.chunks.fetch_add(1, std::memory_order_relaxed);
-        dr.bytes_staged.fetch_add(count, std::memory_order_relaxed);
-        if (auto error = cudaMemcpyAsync(buffer.ptr, source + offset, count,
-                                        cudaMemcpyDeviceToHost, stream);
-            error != cudaSuccess)
-            fail("cudaMemcpyAsync D2H", error);
-        if (auto error = cudaEventRecord(buffer.ev, stream); error != cudaSuccess)
-            fail("cudaEventRecord D2H", error);
-        buffer.ev_pending = true;
-        if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
-            fail("cudaEventSynchronize D2H", error);
-        buffer.ev_pending = false;
-        std::memcpy(destination + offset, buffer.ptr, count);
-        {
-            std::lock_guard lock(dr.mu);
-            dr.free.push_back(index);
-        }
-        dr.cv.notify_one();
-        offset += count;
     }
+    failure.complete = true;
 }
 
 

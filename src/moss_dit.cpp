@@ -7,6 +7,7 @@
 
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/fbcache.hpp"
 #include "foxburrow/fused_norm.hpp"
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -25,6 +26,7 @@ namespace foxburrow {
 namespace {
 constexpr double kNormEps = 1e-6;
 thread_local const MossAdapterScope::Records* g_adapters = nullptr;
+thread_local MossRopeScope* g_rope = nullptr;
 
 // Same at-output arithmetic as LinearImpl's own adapter path, applied from the
 // stage's scope instead of the module: out += scale * (x A^T) B^T (rows, when
@@ -248,13 +250,31 @@ std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t
     return {transfer_prepared_tensor(cosine, device), transfer_prepared_tensor(sine, device)};
 }
 
+MossRopeScope::MossRopeScope() : previous_(g_rope) { g_rope = this; }
+MossRopeScope::~MossRopeScope() { g_rope = previous_; }
+
+namespace {
+// The stage's tables for this sequence, built on first use (MossRopeScope).
+std::pair<torch::Tensor, torch::Tensor> rope_tables(int64_t height, int64_t width, int64_t text_length,
+                                                    int64_t head_width, double base, torch::Device device) {
+    auto* scope = g_rope;
+    if (!scope) return moss_rope_tables(height, width, text_length, head_width, base, device);
+    for (const auto& e : scope->entries)
+        if (e.height == height && e.width == width && e.text_length == text_length && e.cosine.device() == device)
+            return {e.cosine, e.sine};
+    auto built = moss_rope_tables(height, width, text_length, head_width, base, device);
+    scope->entries.push_back({height, width, text_length, built.first, built.second});
+    return built;
+}
+}  // namespace
+
 MossTextTokens MossDiTImpl::embed_text(const torch::Tensor& context, const torch::Tensor& emphasis) {
     torch::NoGradGuard no_grad;
     const auto dtype = text_embedder->proj->weight.scalar_type();
     auto states = context.dim() == 3 ? context.squeeze(0) : context;
     const auto length = states.size(0);
     if (length == 0) throw std::invalid_argument("MOSS text conditioning has no tokens");
-    auto [cosine, sine] = moss_rope_tables(0, 0, length, config.head_width(), config.rope_base, states.device());
+    auto [cosine, sine] = rope_tables(0, 0, length, config.head_width(), config.rope_base, states.device());
     std::optional<torch::Tensor> mask;
     if (emphasis.defined()) mask = emphasis.to(states.device(), torch::kFloat32).reshape({1, 1, 1, length});
     auto x = run_linear(text_embedder->proj, states.to(dtype));
@@ -327,7 +347,7 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     auto residual = torch::empty({tokens, dim}, video.options().dtype(torch::kFloat32));
     residual.narrow(0, 0, grid).copy_(run_linear(video_embedder, video));
     residual.narrow(0, grid, length).copy_(text.tokens);
-    auto [cosine, sine] = moss_rope_tables(height, width, length, config.head_width(), config.rope_base, device);
+    auto [cosine, sine] = rope_tables(height, width, length, config.head_width(), config.rope_base, device);
     std::optional<torch::Tensor> mask;
     if (text.bias.defined()) {
         auto bias = torch::zeros({1, 1, 1, tokens}, residual.options());
@@ -371,8 +391,28 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         y = torch::Tensor{};
         residual.addcmul_(run_linear(proj->ffn_down, activated), modulation[5]);
     };
-    if (streamed_blocks_) streamed_blocks_->run(0, layers->size(), block_forward);
-    else for (std::size_t index = 0; index < layers->size(); ++index) block_forward(index);
+    const auto run_blocks = [&](std::size_t begin, std::size_t end) {
+        if (streamed_blocks_) streamed_blocks_->run(begin, end, block_forward);
+        else for (std::size_t index = begin; index < end; ++index) block_forward(index);
+    };
+    auto* fb = current_fbcache();
+    if (fb && fb->active && layers->size() > 1) {
+        // First-Block-Cache, as the Cosmos DiT runs it (fbcache.hpp): block 0,
+        // then its residual decides whether the rest of the stack is computed
+        // or forecast from the steps that were. The residual is updated in
+        // place here, so each point of it that is compared is a copy.
+        const auto before = residual.clone();
+        run_blocks(0, 1);
+        if (fb->decide_skip(residual - before)) {
+            residual.add_(fb->cur().forecast(fb->step, fb->taylor_order));
+        } else {
+            const auto after_first = residual.clone();
+            run_blocks(1, layers->size());
+            fb->cur().push_computed(residual - after_first, fb->step, fb->taylor_order);
+        }
+    } else {
+        run_blocks(0, layers->size());
+    }
 
     auto normed = moss::rms_norm_modulate(residual.narrow(0, 0, grid).contiguous(), final_norm_video->weight,
                                           head[1], head[0], kNormEps, dtype);

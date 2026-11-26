@@ -194,6 +194,23 @@ TORCH_MODULE(MossDiT);
 std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
                                                          int64_t head_width, double base, torch::Device device);
 
+// The rotary tables of one denoise, built once per (grid, text length) instead
+// of once per forward: a stage walks the same two or three sequences a hundred
+// times, and each build is half a million sines on the CPU and an upload. Held
+// by the stage (its scope), so the tables are the stage's memory like every
+// other activation of it. No scope: every forward builds its own, as before.
+class MossRopeScope {
+public:
+    MossRopeScope();
+    ~MossRopeScope();
+    MossRopeScope(const MossRopeScope&) = delete;
+    MossRopeScope& operator=(const MossRopeScope&) = delete;
+    struct Entry { int64_t height, width, text_length; torch::Tensor cosine, sine; };
+    std::vector<Entry> entries;
+private:
+    MossRopeScope* previous_;
+};
+
 // The LoRA preparation targets of a MOSS DiT: each projection, with the
 // spellings LoRA trainers use for it, and q/k/v as row slices of the fused qkv.
 std::vector<LoraPreparationTarget> moss_dit_lora_targets(const MossDitConfig& config,

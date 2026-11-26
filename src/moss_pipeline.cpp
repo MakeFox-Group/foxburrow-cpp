@@ -33,6 +33,7 @@
 #include "foxburrow/regional.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/fbcache.hpp"
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/shared_module_guard.hpp"
@@ -1669,7 +1670,35 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         const double fraction = static_cast<double>(i) / static_cast<double>(sig.size() - 1);
         if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) any_guided_step = true;
     }
-    if (meta && sig.size() > 3) sig = {sig[0], sig[1], sig.back()};   // every step allocates alike
+    const auto sampler_name = moss_sampler(req);
+    if (!sampler_supported("moss", sampler_name))
+        throw std::runtime_error("invalid sampler '" + sampler_name + "' for MOSS-Image models");
+    const auto key = normalize_sampler_key(sampler_name);
+    // First-Block-Cache ([moss] fbcache*, or the request's own "fbcache"): the
+    // samplers that evaluate the model once per step, one prompt per branch.
+    FBCache fbc;
+    const bool fbcache_wanted = req.fbcache_override >= 0 ? req.fbcache_override == 1 : settings.fbcache;
+    const bool single_evaluation = key == "euler" || key == "eulera" || key == "ersde";
+    fbc.active = fbcache_wanted && single_evaluation && !prepared.composable;
+    fbc.threshold = static_cast<float>(settings.fbcache_threshold);
+    fbc.warmup_steps = settings.fbcache_warmup;
+    fbc.max_consec_skips = settings.fbcache_max_consec_skips;
+    fbc.taylor_order = settings.fbcache_taylor_order;
+    fbc.total_steps = static_cast<int>(sig.size()) - 1;
+    if (fbcache_wanted && !fbc.active && !meta)
+        spdlog::info("[moss] fbcache not used: sampler '{}'{}", sampler_name,
+                     prepared.composable ? ", composed prompts" : "");
+    if (meta) {
+        // Every step allocates alike. With the cache, the replay walks far
+        // enough to hold what a run holds at its peak (each branch's whole
+        // history and one forecast): four steps, none of them a warm-up.
+        const std::size_t walked = fbc.active ? 4 : 2;
+        if (sig.size() > walked + 1) { sig.resize(walked); sig.push_back(0.0); }
+        fbc.warmup_steps = 0;
+        fbc.total_steps = static_cast<int>(sig.size());   // the replay's last step is not the run's
+    }
+    FBCacheScope fbcache_scope(fbc.active ? &fbc : nullptr);
+    MossRopeScope rope_scope;
     const int count = static_cast<int>(sig.size());
     const bool inpaint_active = !req.init_mask.empty() && !req.init_image.empty();
     if (inpaint_active && (!inpaint.clean.defined() || !inpaint.keep.defined()))
@@ -1696,11 +1725,13 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                 v = v.defined() ? v + weight * part : weight * part;
             }
         } else {
+            fbc.branch = 0; fbc.step = index;
             v = dit->forward(input, timestep, conditioning(pick(schedule.positive, prepared.positive, index)));
         }
         const bool apply_cfg = meta ? any_guided_step
             : guided && fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high;
         if (apply_cfg) {
+            fbc.branch = 1; fbc.step = index;
             auto uncond = dit->forward(input, timestep, conditioning(pick(schedule.negative, prepared.negative, index)),
                                        settings.uncond_skip_layers);
             v = uncond + cfg * (v - uncond);
@@ -1712,10 +1743,6 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             std::max(0.0, static_cast<double>(req.soft_mask_blend_scale)),
             std::max(0.01, static_cast<double>(req.soft_inpaint_detail_preservation)));
     };
-    const auto sampler_name = moss_sampler(req);
-    if (!sampler_supported("moss", sampler_name))
-        throw std::runtime_error("invalid sampler '" + sampler_name + "' for MOSS-Image models");
-    const auto key = normalize_sampler_key(sampler_name);
     const std::vector<float> floats(sig.begin(), sig.end());
     auto sigmas = torch::tensor(floats, torch::TensorOptions().dtype(torch::kFloat32));
     auto generator = make_job_generator(impl_->device, static_cast<std::uint64_t>(request_seed(req)) + 1);
@@ -1729,6 +1756,10 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     else
         out = sample(parse_sampler(sampler_name).value_or(Sampler::Euler), x, sigmas, denoise, &generator,
                      noise_scale, noise_scale);
+    if (fbc.active && !meta)
+        spdlog::info("[moss] fbcache: {} of {} forwards skipped the stack (thr={:.3f} warmup={} maxskip={} taylor={})",
+                     fbc.skipped, (count - 1) * (guided ? 2 : 1), fbc.threshold, fbc.warmup_steps,
+                     fbc.max_consec_skips, fbc.taylor_order);
     release_dit();
     return out;
 }

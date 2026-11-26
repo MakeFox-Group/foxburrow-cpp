@@ -768,6 +768,7 @@ void validate_numeric_ranges(const Config& c) {
     cache_ranges("[anima]", c.anima);
     cache_ranges("[minimax_h3]", c.minimax_h3);
     cache_ranges("[ltx]", c.ltx);
+    cache_ranges("[moss]", c.moss);
     nonnegative("[ltx] eta", c.ltx.eta);
     if (c.ltx.sched_max_shift < c.ltx.sched_base_shift)
         invalid_scalar("[ltx] sched_max_shift", std::to_string(c.ltx.sched_max_shift), "a value >= sched_base_shift");
@@ -1259,6 +1260,11 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.moss.sage              = get_or<bool>(*s, "sage", c.moss.sage);
         c.moss.cfg_interval_low  = get_or<double>(*s, "cfg_interval_low",  c.moss.cfg_interval_low);
         c.moss.cfg_interval_high = get_or<double>(*s, "cfg_interval_high", c.moss.cfg_interval_high);
+        c.moss.fbcache                  = get_or<bool>(*s, "fbcache", c.moss.fbcache);
+        c.moss.fbcache_threshold        = get_or<double>(*s, "fbcache_threshold", c.moss.fbcache_threshold);
+        c.moss.fbcache_warmup           = get_or<int>(*s, "fbcache_warmup", c.moss.fbcache_warmup);
+        c.moss.fbcache_max_consec_skips = get_or<int>(*s, "fbcache_max_consec_skips", c.moss.fbcache_max_consec_skips);
+        c.moss.fbcache_taylor_order     = get_or<int>(*s, "fbcache_taylor_order", c.moss.fbcache_taylor_order);
         if (!(c.moss.cfg_interval_low >= 0.0 && c.moss.cfg_interval_low <= c.moss.cfg_interval_high &&
               c.moss.cfg_interval_high <= 1.0))
             throw std::runtime_error("config: [moss] cfg_interval_low/high must satisfy 0 <= low <= high <= 1");

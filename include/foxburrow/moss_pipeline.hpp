@@ -72,6 +72,13 @@ struct MossSettings {
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     // Quantized joint attention in the DiT (see MossDiTImpl::sage).
     bool sage = true;
+    // First-Block-Cache step skipping ([moss] fbcache*; fbcache.hpp). Off unless
+    // set, and a request's own "fbcache" wins: it changes the output.
+    bool   fbcache                  = false;
+    double fbcache_threshold        = 0.15;
+    int    fbcache_warmup           = 4;
+    int    fbcache_max_consec_skips = 2;
+    int    fbcache_taylor_order     = 1;
 };
 void set_moss_settings(MossSettings settings);
 MossSettings moss_settings();

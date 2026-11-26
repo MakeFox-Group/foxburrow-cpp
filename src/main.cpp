@@ -1238,6 +1238,11 @@ int main(int argc, char** argv) {
             moss.cfg_interval_low = ini.moss.cfg_interval_low;
             moss.cfg_interval_high = ini.moss.cfg_interval_high;
             moss.sage = ini.moss.sage;
+            moss.fbcache = ini.moss.fbcache;
+            moss.fbcache_threshold = ini.moss.fbcache_threshold;
+            moss.fbcache_warmup = ini.moss.fbcache_warmup;
+            moss.fbcache_max_consec_skips = ini.moss.fbcache_max_consec_skips;
+            moss.fbcache_taylor_order = ini.moss.fbcache_taylor_order;
             foxburrow::set_moss_settings(std::move(moss));
         }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());

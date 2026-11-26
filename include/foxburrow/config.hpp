@@ -1030,6 +1030,13 @@ struct MossConfig {
     std::vector<int> uncond_skip_layers{22};
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     bool sage = true;
+    // [moss] fbcache* -- First-Block-Cache step skipping (fbcache.hpp), the
+    // mechanism Anima, LTX and H3 use. OFF unless set: it changes the output.
+    bool   fbcache                  = false;
+    double fbcache_threshold        = 0.15;
+    int    fbcache_warmup           = 4;
+    int    fbcache_max_consec_skips = 2;
+    int    fbcache_taylor_order     = 1;
 };
 
 struct LtxConfig {

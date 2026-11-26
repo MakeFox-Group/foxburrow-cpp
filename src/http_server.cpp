@@ -1471,7 +1471,7 @@ bool is_priority_request(const RequestParams& q) {
 // takes has been looked up by then.
 std::string unread_params_refusal(const RequestParams& q, const std::string& kind) {
     // Read for a job of any kind once it is admitted (the callers, further down).
-    for (const char* key : {"priority", "tier", "queued_ms_ago", "urgency_budget_ms"}) q.accept(key);
+    for (const char* key : {"gpu", "priority", "tier", "queued_ms_ago", "urgency_budget_ms"}) q.accept(key);
     const auto unread = q.unread();
     if (unread.empty()) return {};
     std::string message = "unknown parameter";
@@ -2381,6 +2381,9 @@ void ws_handle_submit(WSSession& session,
             // submit it directly (no lossy field-by-field copy).
             auto p = parse_generate_query(q);
             q.accept("cold_ok");   // a claim's: consulted only where a cold checkpoint may be refused
+            // The bot writes denoising_strength on every video request, and one
+            // without an input image is a `generate`: there it has nothing to act on.
+            q.accept("denoising_strength");
             if (kind_str == "img2img") {
                 if (image_bytes.empty())
                     return err("missing_payload",
@@ -2819,6 +2822,9 @@ void ws_handle_claim(WSSession& session,
         } else if (kind_str == "generate" || kind_str == "img2img") {
             auto p = parse_generate_query(q);
             q.accept("cold_ok");   // a claim's: consulted only where a cold checkpoint may be refused
+            // The bot writes denoising_strength on every video request, and one
+            // without an input image is a `generate`: there it has nothing to act on.
+            q.accept("denoising_strength");
             if (kind_str == "img2img") {
                 if (image_bytes.empty())
                     return err("missing_payload",
@@ -2827,6 +2833,11 @@ void ws_handle_claim(WSSession& session,
                 p.denoising_strength =
                     get_or<float>(q, "denoising_strength", 0.75f);
             }
+            // Every key a generate takes has been read by here: refused now,
+            // before the gates below can answer cold_model and start a read for
+            // a request that will be refused anyway.
+            if (const auto refusal = unread_params_refusal(q, kind_str); !refusal.empty())
+                return err("bad_params", refusal);
             // See the sibling WS submitter: init_image/init_mask are only
             // populated here, not inside parse_generate_query. Family is
             // resolved BEFORE the enhance check — that rule is SDXL-specific.
@@ -4623,12 +4634,14 @@ GenerateParams parse_generate_query(
         int64_t sub = -1;
         if (auto it = q.find("subseed");        it != q.end()) sub = guarded_stoll("subseed", it->second);
         else if (auto it2 = q.find("variation_seed"); it2 != q.end()) sub = guarded_stoll("variation_seed", it2->second);
+        q.accept("variation_seed");   // the other spelling of subseed: a client may write both
         g.subseed = sub;
     }
     {
         float strength = 0.0f;
         if (auto it = q.find("subseed_strength"); it != q.end()) strength = guarded_stof("subseed_strength", it->second);
         else if (auto it2 = q.find("variation_strength"); it2 != q.end()) strength = guarded_stof("variation_strength", it2->second);
+        q.accept("variation_strength");
         g.subseed_strength = std::clamp(strength, 0.0f, 1.0f);
     }
 

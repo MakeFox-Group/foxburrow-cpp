@@ -141,8 +141,9 @@ struct MossDiTImpl : torch::nn::Module {
     explicit MossDiTImpl(MossDitConfig config);
 
     // Registers each block linear's INT8 buffers (shape-only) in the layout the
-    // GEMM reads ([Kp, Np], as the prepared master holds them) and empties its
-    // Parameter, so a restore binds the buffers. Construction scope only.
+    // GEMM reads ([N, K], as the file stores and the prepared master holds
+    // them) and empties its Parameter, so a restore binds the buffers.
+    // Construction scope only.
     void prepare_int8_shell();
     // Names of every INT8 / bf16 block linear, for LoRA targeting.
     std::vector<std::pair<std::string, nn::LinearImpl*>> named_linears();

@@ -480,30 +480,38 @@ ContentKey text_master_key(const PreparedGenerateHost& prepared) {
             payload_hash_of(prepared.bundle.text_encoder.content_tag() + ":moss-text-master")};
 }
 
-// Whether a module tensor is an INT8 GEMM weight (read as [Kp, Np]).
+// Whether a module tensor is an INT8 GEMM weight (read as stored, [N, K]).
 bool gemm_int8_weight(const std::string& key, const torch::Tensor& like) {
     return key.ends_with(".weight_int8") && like.scalar_type() == torch::kInt8;
 }
 
-// A file with INT8 GEMM weights must be in the converted layout: nothing is
-// rebuilt at load (owner, 2026-11-23). Checked at planning, before any read.
-void require_converted_layout(const std::string& label, const ModelSource& source, torch::nn::Module& shape) {
+// A file with INT8 GEMM weights must store them as published, [N, K]: nothing
+// is rebuilt at load (owner, 2026-11-23), and a file of the retired transposed
+// layout (moss_int8_layout.hpp) would be multiplied as garbage. Checked at
+// planning, before any read.
+std::string retired_layout_refusal(const std::string& label, const std::filesystem::path& file) {
+    return "MOSS " + label + ": " + file.filename().string() +
+           " is in the retired transposed INT8 layout; restore it once with "
+           "`moss_int8_layout --published IN OUT` (weights are never rebuilt at load)";
+}
+
+template <class Metadata>
+bool in_retired_layout(const Metadata& metadata) {
+    return metadata.find(std::string(kMossInt8LayoutKey)) != metadata.end();
+}
+
+void require_published_layout(const std::string& label, const ModelSource& source, torch::nn::Module& shape) {
     bool any = false;
     for (const auto& [key, like] : module_tensors(shape))
         if (gemm_int8_weight(key, like)) { any = true; break; }
     if (!any) return;
-    const auto& meta = source.metadata();
-    const auto it = meta.find(std::string(kMossInt8LayoutKey));
-    if (it == meta.end() || it->second != kMossInt8LayoutValue)
-        throw std::runtime_error("MOSS " + label + ": " + source.path().filename().string() +
-                                 " is in the published INT8 layout; convert it once with "
-                                 "moss_int8_layout (weights are never rebuilt at load)");
+    if (in_retired_layout(source.metadata()))
+        throw std::runtime_error(retired_layout_refusal(label, source.path()));
 }
 
 // Builds a master over the prepared source storage: every tensor ALIASES the
-// source, the INT8 weights included (the converted file already stores the
-// GEMM's [Kp, Np] layout). `pick` returns the (file, key) a module tensor
-// comes from.
+// source, the INT8 weights included (the file stores the GEMM's [N, K]
+// layout). `pick` returns the (file, key) a module tensor comes from.
 template <class Pick>
 Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& pick,
                      ModelPool::Preparation& preparation, std::size_t reserve_bytes = 0) {
@@ -531,10 +539,8 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
         const auto entry = file->get(file_key);
         const auto stored = entry ? safetensors_dtype_to_torch(entry->dtype) : c10::kByte;
         if (gemm_int8_weight(module_key, like)) {
-            const auto it = file->metadata().find(std::string(kMossInt8LayoutKey));
-            if (it == file->metadata().end() || it->second != kMossInt8LayoutValue)
-                throw std::runtime_error("MOSS " + label + ": " + file->path().filename().string() +
-                                         " is in the published INT8 layout; convert it once with moss_int8_layout");
+            if (in_retired_layout(file->metadata()))
+                throw std::runtime_error(retired_layout_refusal(label, file->path()));
             if (!entry || stored != torch::kInt8)
                 throw std::runtime_error("MOSS " + label + ": INT8 weight missing: " + file_key);
         }
@@ -614,8 +620,8 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
             if (!scale) throw std::logic_error("MOSS LoRA bake: " + m.name + " has an INT8 weight without its scale");
             m.int8 = true;
             m.out = scale->numel();
-            if (q->dim() != 2 || q->size(0) != moss_int8_pad8(m.in) || q->size(1) != moss_int8_pad8(m.out))
-                throw std::logic_error("MOSS LoRA bake: " + m.name + " is not the [Kp, Np] layout of its targets");
+            if (q->dim() != 2 || q->size(0) != m.out || q->size(1) != m.in)
+                throw std::logic_error("MOSS LoRA bake: " + m.name + " is not the [N, K] weight of its targets");
             if (m.in % int8cr::kGroupSize)
                 throw std::logic_error("MOSS LoRA bake: " + m.name + " input width is not whole rotation groups");
             weight_bytes = static_cast<std::size_t>(q->numel());
@@ -663,10 +669,10 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
     };
     torch::Tensor rows;   // [N, K] fp32, in the stored basis
     if (m.int8) {
-        if (linear.weight_int8.dim() != 2 || linear.weight_int8.size(0) != moss_int8_pad8(m.in) ||
-            linear.weight_int8.size(1) != moss_int8_pad8(m.out) || linear.weight_int8_scale.numel() != m.out)
-            throw std::logic_error("MOSS LoRA bake: resident " + m.name + " is not its [Kp, Np] INT8 layout");
-        rows = linear.weight_int8.narrow(0, 0, m.in).narrow(1, 0, m.out).t().to(torch::kFloat32).contiguous();
+        if (linear.weight_int8.dim() != 2 || linear.weight_int8.size(0) != m.out ||
+            linear.weight_int8.size(1) != m.in || linear.weight_int8_scale.numel() != m.out)
+            throw std::logic_error("MOSS LoRA bake: resident " + m.name + " is not its [N, K] INT8 weight");
+        rows = linear.weight_int8.to(torch::kFloat32).contiguous();
         rows.mul_(linear.weight_int8_scale.reshape({m.out, 1}).to(torch::kFloat32));
     } else {
         rows = linear.weight.to(torch::kFloat32).contiguous().clone();
@@ -696,7 +702,7 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
     if (m.int8) {
         auto scale = rows.abs().amax(1).div_(127.0f).clamp_min_(std::numeric_limits<float>::min());
         rows.div_(scale.unsqueeze(1)).round_().clamp_(-127.0, 127.0);
-        linear.weight_int8.narrow(0, 0, m.in).narrow(1, 0, m.out).copy_(rows.to(torch::kInt8).t());
+        linear.weight_int8.copy_(rows.to(torch::kInt8));
         linear.weight_int8_scale.copy_(scale.reshape(linear.weight_int8_scale.sizes()));
     } else {
         linear.weight.copy_(rows.to(linear.weight.scalar_type()));
@@ -797,7 +803,8 @@ WeightDiskCache& moss_bake_cache() {
     // Never destroyed: a background save may still be running when static
     // teardown starts (drain() is what shutdown waits on). Durable: an entry is
     // trusted for good once its identity matches.
-    static auto* cache = new WeightDiskCache("mossbake", "foxburrow-moss-bake", "1", /*durable=*/true);
+    // (version 2: the merged INT8 weights are [N, K]; version 1 stored the retired [Kp, Np])
+    static auto* cache = new WeightDiskCache("mossbake", "foxburrow-moss-bake", "2", /*durable=*/true);
     return *cache;
 }
 
@@ -946,7 +953,7 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
     plan.clean_key = plan.key = dit_master_key(prepared);
     auto shape = shape_dit(dit_config_of(prepared.bundle.primary));
-    require_converted_layout("DiT", prepared.bundle.primary, *shape);
+    require_published_layout("DiT", prepared.bundle.primary, *shape);
     plan.destination_bytes = plan.peak_bytes = 0;   // the master aliases the file
     if (!moss_bakes_dit_loras(prepared)) return plan;
     plan.bake = plan_moss_dit_lora(prepared);
@@ -1059,7 +1066,7 @@ MossHostPlan plan_moss_text_weights(const PreparedGenerateHost& prepared) {
     MossHostPlan plan;
     plan.key = text_master_key(prepared);
     auto shape = shape_text(text_config_of(prepared.bundle.text_encoder));
-    require_converted_layout("text encoder", prepared.bundle.text_encoder, *shape);
+    require_published_layout("text encoder", prepared.bundle.text_encoder, *shape);
     plan.destination_bytes = plan.peak_bytes = 0;   // the master aliases the file
     return plan;
 }
@@ -1124,23 +1131,20 @@ std::vector<LoraPreparationTarget> dit_lora_targets(const PreparedGenerateHost& 
     // Base-dependent adapters (DoRA, OFT, GLoRA, IA3) read the true weight: an
     // INT8 projection is dequantised (rotated back) for them.
     const auto& source = prepared.bundle.primary;
-    // A converted file stores each INT8 weight as [K, N] (moss_int8_layout).
-    const auto layout = source.metadata().find(std::string(kMossInt8LayoutKey));
-    const bool transposed = layout != source.metadata().end() && layout->second == kMossInt8LayoutValue;
-    clean = [resident, metadata_only, transposed, &source](const std::string& module, torch::Device device,
-                                                           c10::ScalarType dtype) -> torch::Tensor {
+    // (the file stores each INT8 weight [N, K]; a file of the retired
+    // transposed layout is refused at planning, require_published_layout)
+    if (in_retired_layout(source.metadata()))
+        throw std::runtime_error(retired_layout_refusal("DiT", source.path()));
+    clean = [resident, metadata_only, &source](const std::string& module, torch::Device device,
+                                               c10::ScalarType dtype) -> torch::Tensor {
         const auto key = module + ".weight";
         const auto entry = source.get(key);
         if (!entry) throw std::runtime_error("MOSS LoRA target has no weight: " + key);
         const bool int8 = entry->dtype == "I8";
-        if (metadata_only) {
-            auto shape = entry->shape;
-            if (int8 && transposed && shape.size() == 2) std::swap(shape[0], shape[1]);
-            return torch::empty(shape, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
-        }
+        if (metadata_only)
+            return torch::empty(entry->shape, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
         if (int8) {
             auto weight = resident->materialize(key).to(device);
-            if (transposed) weight = weight.t().contiguous();
             auto scale = resident->materialize(module + ".weight_scale").to(device);
             return int8cr::dequantize_weight(weight, scale, int8cr::kGroupSize, dtype);
         }

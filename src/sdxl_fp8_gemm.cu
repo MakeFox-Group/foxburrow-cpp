@@ -34,6 +34,8 @@ struct Variant {
     Launch plain, residual, geglu;   // geglu is null where a tile cannot hold whole value/gate groups
     // The same tiles on s8 operands with per-row scales (launch_int8_gemm).
     Launch int8_plain, int8_residual, int8_geglu;
+    // ... storing bf16 (the plain epilogue: the linears of the models that run bf16).
+    Launch int8_plain_bf16;
 };
 
 template <int BM, int BN, int BK, int WM, int WN, int ST, int PR, int GR, int MB>
@@ -46,7 +48,8 @@ constexpr Variant make_variant(const char* name) {
     return {name, &sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
             &sdxlk::launch_fp8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>, geglu,
             &sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB>,
-            &sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>, int8_geglu};
+            &sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kResidual, PR, GR, MB>, int8_geglu,
+            &sdxlk::launch_int8_gemm<BM, BN, BK, WM, WN, ST, sdxlk::kPlain, PR, GR, MB, 1>};
 }
 
 // The variants the 4070 SUPER censuses picked (tools/sdxl_kernels: the greedy cover of the
@@ -298,7 +301,11 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
     if (!x_fp8.is_cuda() || (!int8 && x_fp8.scalar_type() != at::kFloat8_e4m3fn) ||
         w_fp8.scalar_type() != x_fp8.scalar_type())
         return false;
-    if (out.scalar_type() != at::kHalf || !out.is_contiguous() || !x_fp8.is_contiguous() || !w_fp8.is_contiguous())
+    // fp16 out; the s8 linears' plain epilogue also stores bf16 (the bias is then bf16 too).
+    const bool bf16 = out.scalar_type() == at::kBFloat16;
+    if (bf16 && (!int8 || epilogue != Epilogue::Plain)) return false;
+    if ((!bf16 && out.scalar_type() != at::kHalf) || !out.is_contiguous() || !x_fp8.is_contiguous() ||
+        !w_fp8.is_contiguous())
         return false;
     if (x_scale.scalar_type() != at::kFloat || w_scale.scalar_type() != at::kFloat || !x_scale.is_contiguous() ||
         !w_scale.is_contiguous())
@@ -325,7 +332,8 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
     if (epilogue == Epilogue::Geglu && (N % (2 * sdxlk::kGegluGroup) || out.numel() != M * (N / 2))) return false;
     if (epilogue != Epilogue::Geglu && out.numel() != M * N) return false;
     const bool has_bias = bias.defined() && bias.numel() > 0;
-    if (has_bias && (bias.scalar_type() != at::kHalf || bias.numel() != N || !bias.is_contiguous())) return false;
+    if (has_bias && (bias.scalar_type() != out.scalar_type() || bias.numel() != N || !bias.is_contiguous()))
+        return false;
     if (epilogue == Epilogue::Residual &&
         (!residual.defined() || residual.scalar_type() != at::kHalf || residual.numel() != M * N ||
          !residual.is_contiguous()))
@@ -339,7 +347,8 @@ bool gemm(const at::Tensor& x_fp8, const at::Tensor& w_fp8, const at::Tensor& x_
     if (!variant && int8) variant = find_variant(kDefaultInt8);
     if (!variant && epilogue == Epilogue::Geglu) variant = find_variant(kDefaultGeglu);
     if (!variant) return false;
-    const Launch launch = epilogue == Epilogue::Plain      ? (int8 ? variant->int8_plain : variant->plain)
+    const Launch launch = bf16                             ? variant->int8_plain_bf16
+                          : epilogue == Epilogue::Plain    ? (int8 ? variant->int8_plain : variant->plain)
                           : epilogue == Epilogue::Residual ? (int8 ? variant->int8_residual : variant->residual)
                                                            : (int8 ? variant->int8_geglu : variant->geglu);
     if (!launch) return false;

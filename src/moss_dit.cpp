@@ -93,16 +93,17 @@ torch::Tensor situ_split(const torch::Tensor& hidden, const torch::Tensor& gate)
         .to(hidden.scalar_type());
 }
 
-// An INT8 linear's buffers in the layout the GEMM reads: the weight already
-// transposed and padded ([Kp, Np], int8_convrot_transposed), as the prepared
-// master holds it, so a restore allocates the final storage once.
+// An INT8 linear's buffers in the layout its GEMM reads, which is the layout
+// the file stores and the prepared master holds: [N, K], so a restore
+// allocates the final storage once. The hand-written s8 GEMM multiplies
+// (int8_convrot.hpp, Int8Gemm::HandWritten).
 void shell_int8(nn::Linear& linear) {
     torch::NoGradGuard no_grad;
     const auto meta = torch::TensorOptions().device(torch::kMeta);
     const auto n = linear->weight.size(0), k = linear->weight.size(1);
-    const auto pad8 = [](int64_t v) { return (v + 7) / 8 * 8; };
-    linear->use_int8_convrot_held(torch::empty({pad8(k), pad8(n)}, meta.dtype(torch::kInt8)),
-                                  torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+    linear->use_int8_convrot(torch::empty({n, k}, meta.dtype(torch::kInt8)),
+                             torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+    linear->use_int8_gemm(int8cr::Int8Gemm::HandWritten);
     bind_inference_tensor(linear->weight, torch::empty({0}, linear->weight.options()));
 }
 

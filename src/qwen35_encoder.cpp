@@ -39,10 +39,11 @@ void shell_linear(nn::Linear& linear, const std::string& representation, int64_t
     const auto meta = torch::TensorOptions().device(torch::kMeta);
     const auto n = linear->weight.size(0), k = linear->weight.size(1);
     if (representation == "I8") {
-        // The GEMM's [Kp, Np] layout, as the prepared master holds it.
-        const auto pad8 = [](int64_t v) { return (v + 7) / 8 * 8; };
-        linear->use_int8_convrot_held(torch::empty({pad8(k), pad8(n)}, meta.dtype(torch::kInt8)),
-                                      torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+        // [N, K], as the file stores and the prepared master holds it; the
+        // hand-written s8 GEMM multiplies (int8_convrot.hpp).
+        linear->use_int8_convrot(torch::empty({n, k}, meta.dtype(torch::kInt8)),
+                                 torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
+        linear->use_int8_gemm(int8cr::Int8Gemm::HandWritten);
     } else if (representation == "W4A8") {
         linear->use_w4a8(torch::empty({n, k / 2}, meta.dtype(torch::kInt8)),
                          torch::empty({n, k / w4_group}, meta.dtype(torch::kFloat8_e4m3fn)),

@@ -18,6 +18,7 @@
 //     dtype once.
 
 #include "foxburrow/int8_convrot.hpp"
+#include "foxburrow/sdxl_fp8_gemm.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -339,6 +340,17 @@ bool has_int8_tensorcores(torch::Device device) {
     return p->major > 7 || (p->major == 7 && p->minor >= 5);
 }
 
+bool has_hand_written_int8_gemm(torch::Device device) {
+    if (device.is_meta()) {
+        const auto* scope = MetaOperatorPlanningScope::current();
+        if (!scope) throw std::logic_error("INT8 Meta capability query requires a native target");
+        device = torch::Device(torch::kCUDA, scope->cuda_index());
+    }
+    if (!device.is_cuda()) return false;
+    const auto* p = at::cuda::getDeviceProperties(device.index());
+    return p->major * 10 + p->minor >= 89;   // (sdxl_fp8::gemm's own floor)
+}
+
 namespace {
 std::atomic<bool> g_force_grouped{false};
 }
@@ -452,7 +464,8 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                                   const torch::Tensor& weight_scale,
                                   const torch::Tensor& bias,
                                   int64_t group_size,
-                                  bool weight_transposed) {
+                                  bool weight_transposed,
+                                  Int8Gemm gemm) {
     TORCH_CHECK(weight.scalar_type() == torch::kInt8,
                 "int8-convrot: weight must be int8, got ", weight.scalar_type());
     TORCH_CHECK(weight.dim() == 2, "int8-convrot: weight must be [N, K]");
@@ -480,6 +493,37 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     auto qr = rotate_and_quantize_rows(x2d, group_size);
     auto q  = qr.first;
     auto rs = qr.second;
+
+    if (gemm == Int8Gemm::HandWritten) {
+        // One kernel: s8 x s8 summed in s32, scaled by the row and column scales, biased and
+        // rounded to the output's format in its epilogue. The allocations below are the real
+        // run's and the planning trace's alike (the kernel itself allocates nothing).
+        const auto dtype = input.scalar_type();
+        if (weight_transposed)
+            throw std::logic_error("int8-convrot: the hand-written GEMM reads the weight as stored, [N, K]");
+        if (dtype != at::kHalf && dtype != at::kBFloat16)
+            throw std::logic_error("int8-convrot: the hand-written GEMM stores fp16 or bf16, not " +
+                                   std::string(c10::toString(dtype)));
+        if (K % 128 || N % 8 || weight_scale.numel() != N)
+            throw std::logic_error("int8-convrot: the hand-written GEMM does not cover K=" + std::to_string(K) +
+                                   " N=" + std::to_string(N) + " with " + std::to_string(weight_scale.numel()) +
+                                   " weight scale(s)");
+        if (!has_hand_written_int8_gemm(input.device()))
+            throw std::runtime_error("int8-convrot: the hand-written GEMM needs an sm_89 or newer card");
+        auto column_scale = weight_scale.to(torch::kFloat32).reshape({-1}).contiguous();
+        auto out = at::empty({M, N}, input.options());
+        torch::Tensor bias_out;
+        if (bias.defined() && bias.numel() > 0) bias_out = bias.to(dtype).contiguous();
+        if (!input.is_meta()) {
+            const torch::Tensor none;
+            if (!sdxl_fp8::gemm(q, weight.contiguous(), rs.reshape({-1}), column_scale, bias_out, none,
+                                sdxl_fp8::Epilogue::Plain, out))
+                throw std::logic_error("int8-convrot: the hand-written GEMM refused a call its conditions cover "
+                                       "(operand alignment, device or contiguity)");
+        }
+        shape.back() = N;
+        return out.reshape(shape);
+    }
 
     // at::_int_mm is cuBLASLt's int8 GEMM. It is picky about shapes -- M a
     // multiple of 8, K and N of 8 -- so pad rather than fall off the tensor-core

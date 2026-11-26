@@ -725,8 +725,9 @@ target_link_libraries(st_roundtrip PRIVATE
     Threads::Threads
 )
 
-# moss_int8_layout — converts a MOSS-Image INT8 file into the engine's [Kp, Np]
-# weight layout, once, offline (the engine refuses unconverted files).
+# moss_int8_layout — restores a MOSS-Image INT8 file from the retired transposed
+# weight layout to the published [N, K] the engine reads, once, offline (the
+# engine refuses a file still in the retired layout).
 add_executable(moss_int8_layout tools/moss_int8_layout.cpp)
 target_link_libraries(moss_int8_layout PRIVATE
     foxburrow_core

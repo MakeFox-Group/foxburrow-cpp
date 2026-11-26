@@ -33,9 +33,12 @@ void configure(bool handwritten, const std::filesystem::path& table);
 bool enabled() noexcept;
 
 // Or s8 operands (both kChar): x_scale [M] (one per activation row), w_scale [N] (one per
-// weight row), summed exactly in s32 -- the per-token s8 linears.
+// weight row), summed exactly in s32 -- the per-token s8 linears. Those also store bf16
+// (Plain only, the bias then bf16 as well): the INT8 ConvRot linears of the models that run
+// bf16 (int8_convrot.hpp, Int8Gemm::HandWritten).
 // out must be a contiguous fp16 [M, N] (or [M, N/2] for Geglu) on x's device. Returns false
-// (out untouched) when the call is outside what the kernels cover: non-fp16 output, K not a
+// (out untouched) when the call is outside what the kernels cover: an output that is neither
+// fp16 nor an s8 Plain call's bf16, a bias not in the output's format, K not a
 // multiple of 128, N not a multiple of 8 (Geglu: of 128), operands not 16-byte aligned or
 // not all on x's device, scales other than one fp32 each (e4m3) or per row (s8), a card
 // below sm_89.

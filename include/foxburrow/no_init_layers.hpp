@@ -310,7 +310,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // function. See int8_convrot.hpp.
             out = foxburrow::int8cr::int8_convrot_linear(
                 input, weight_int8, weight_int8_scale, bias, int8_convrot_group_,
-                /*weight_transposed=*/int8_weight_transposed_);
+                /*weight_transposed=*/int8_weight_transposed_, int8_gemm_);
         } else if (nvfp4_w4a16_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
             // Weight-only: 4-bit weights stay packed and resident, activations
             // stay bf16. See use_nvfp4_weight_only for why this and not the
@@ -1844,6 +1844,16 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         int8_weight_transposed_ = false;
     }
 
+    // The GEMM this INT8 linear multiplies with (int8cr::Int8Gemm). HandWritten
+    // reads the weight as use_int8_convrot adopts it, [N, K]: never together
+    // with a held transposed weight (hold_int8_transposed).
+    void use_int8_gemm(foxburrow::int8cr::Int8Gemm gemm) {
+        TORCH_CHECK(int8_convrot_, "use_int8_gemm needs an INT8 ConvRot linear");
+        TORCH_CHECK(gemm != foxburrow::int8cr::Int8Gemm::HandWritten || !int8_weight_transposed_,
+                    "the hand-written INT8 GEMM reads the weight as stored, not transposed");
+        int8_gemm_ = gemm;
+    }
+
     // A resident INT8 linear's weight held as the [K, N] (padded) the GEMM
     // multiplies by, made ONCE here (int8_convrot_transposed), so no forward
     // transposes it again: each call otherwise copied the whole weight. The
@@ -1856,22 +1866,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     void hold_int8_transposed() {
         TORCH_CHECK(int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0 && !int8_weight_transposed_,
                     "hold_int8_transposed needs a resident, untransposed INT8 weight");
+        TORCH_CHECK(int8_gemm_ == foxburrow::int8cr::Int8Gemm::CublasLt,
+                    "the hand-written INT8 GEMM reads the weight as stored, not transposed");
         TORCH_CHECK(weight_int8_scale.defined() && weight_int8_scale.numel() == weight_int8.size(0),
                     "hold_int8_transposed needs a per-output-channel scale");
         bind_inference_tensor(weight_int8, foxburrow::int8cr::int8_convrot_transposed(weight_int8));
-        int8_weight_transposed_ = true;
-    }
-
-    // INT8 ConvRot whose weight is ALREADY the [Kp, Np] form the GEMM
-    // multiplies by (int8_convrot_transposed, made once on the host when the
-    // master was prepared), so a restore allocates the final layout directly:
-    // no [N, K] copy on the card, no second allocation in the weight slot.
-    // `scale` is per output channel ([N] or [N, 1]).
-    void use_int8_convrot_held(torch::Tensor packed_transposed, torch::Tensor scale,
-                               int64_t group_size) {
-        TORCH_CHECK(packed_transposed.scalar_type() == torch::kInt8 && packed_transposed.dim() == 2,
-                    "use_int8_convrot_held needs an int8 [Kp, Np] weight");
-        use_int8_convrot(std::move(packed_transposed), std::move(scale), group_size);
         int8_weight_transposed_ = true;
     }
 
@@ -1960,6 +1959,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool int8_convrot_registered_ = false;
     bool int8_convrot_ = false;
     bool int8_weight_transposed_ = false;   // (hold_int8_transposed)
+    foxburrow::int8cr::Int8Gemm int8_gemm_ = foxburrow::int8cr::Int8Gemm::CublasLt;   // (use_int8_gemm)
     int64_t int8_convrot_group_ = 256;
 
     torch::Tensor weight_scale_plain;      // [N, K/16] e4m3, unswizzled

@@ -10,6 +10,7 @@
 //
 // No torch or foxburrow headers: tools/sdxl_kernels' benchmarks build it standalone, and
 // sdxl_fp8_gemm.cu instantiates the variants the per-card tables name.
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -177,8 +178,22 @@ struct ConvGeom {
 // rather than one value.
 // INT8: A and B are s8 rather than e4m3 (same layouts, same bytes per element), summed in
 // exact s32 -- no promotion -- and converted to fp32 once in the epilogue.
+// OUT16: the 16-bit float D and the bias are in -- 0 fp16, 1 bf16 (the pointers stay typed
+// __half; kPlain only). The models that run bf16 (MOSS) take the same kernel: the sum is
+// scaled in fp32 either way and rounded once to the output's format.
+template <int OUT16>
+__device__ __forceinline__ uint32_t pack_out2(float a, float b) {
+    if constexpr (OUT16 == 1) {
+        const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+        return *reinterpret_cast<const uint32_t*>(&v);
+    } else {
+        const __half2 v = __floats2half2_rn(a, b);
+        return *reinterpret_cast<const uint32_t*>(&v);
+    }
+}
+
 template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1,
-          int ASCALE = 0, int CONV = 0, int WCOL = 0, int INT8 = 0>
+          int ASCALE = 0, int CONV = 0, int WCOL = 0, int INT8 = 0, int OUT16 = 0>
 __global__ void __launch_bounds__((BM / WM) * (BN / WN) * 32, MINB)
 fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __half* __restrict__ D,
                 const __half* __restrict__ bias, const __half* __restrict__ R, const float* __restrict__ scale_a,
@@ -187,6 +202,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     static_assert(ASCALE != 1 || (PROMOTE > 0 && (kActBlock / 32) % (PROMOTE > 0 ? PROMOTE : 1) == 0),
                   "block scales need promotion within a block");
     static_assert(INT8 == 0 || (PROMOTE == 0 && ASCALE != 1), "s32 accumulates exactly: nothing to promote");
+    static_assert(OUT16 == 0 || EPI == kPlain, "the residual and GEGLU epilogues read their staged tile as fp16");
     constexpr int CHUNKS = BK / 16;
     constexpr int KSTEPS = BK / 32;
     constexpr int WARPS_N = BN / WN;
@@ -408,7 +424,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
     // (Per-row scales, ASCALE 2, multiply in per row below.)
     const float alpha = (ASCALE != 0 ? 1.f : scale_a[0]) * (WCOL == 1 ? 1.f : scale_b[0]);
     const int g = lane >> 2, t = lane & 3;
-    // Stage alpha * sum + bias as fp16 in shared memory, [BM][BN + 8] (the pad breaks
+    // Stage alpha * sum + bias as fp16 (OUT16 1: bf16) in shared memory, [BM][BN + 8] (the pad breaks
     // bank conflicts between the row pairs a thread writes).
     constexpr int SP = BN + 8;
     static_assert(BM * SP * 2 <= STAGES * (BM + BN) * BK, "epilogue tile must fit the pipeline smem");
@@ -418,9 +434,15 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
         const int cl = warp_n * WN + j * 8 + 2 * t;
         float b0 = 0.f, b1 = 0.f, a0 = alpha, a1 = alpha;
         if (bias && block_n + cl < N) {
-            const __half2 bb = *reinterpret_cast<const __half2*>(bias + block_n + cl);
-            b0 = __low2float(bb);
-            b1 = __high2float(bb);
+            if constexpr (OUT16 == 1) {
+                const float2 bb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + block_n + cl));
+                b0 = bb.x;
+                b1 = bb.y;
+            } else {
+                const __half2 bb = *reinterpret_cast<const __half2*>(bias + block_n + cl);
+                b0 = __low2float(bb);
+                b1 = __high2float(bb);
+            }
         }
         if constexpr (WCOL == 1) {
             if (block_n + cl < N) {
@@ -443,10 +465,10 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
                 if constexpr (ASCALE == 2) {
                     // sum * (row scale * column scale) + bias. (Rows past M are never stored.)
                     const float ra = scale_a[min(block_m + rl, M - 1)];
-                    *reinterpret_cast<__half2*>(sD + rl * SP + cl) =
-                        __floats2half2_rn(s0 * (ra * a0) + b0, s1 * (ra * a1) + b1);
+                    *reinterpret_cast<uint32_t*>(sD + rl * SP + cl) =
+                        pack_out2<OUT16>(s0 * (ra * a0) + b0, s1 * (ra * a1) + b1);
                 } else {
-                    *reinterpret_cast<__half2*>(sD + rl * SP + cl) = __floats2half2_rn(s0 * a0 + b0, s1 * a1 + b1);
+                    *reinterpret_cast<uint32_t*>(sD + rl * SP + cl) = pack_out2<OUT16>(s0 * a0 + b0, s1 * a1 + b1);
                 }
             }
     }
@@ -565,7 +587,7 @@ fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __
 }
 
 template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB, int ASCALE,
-          int CONV, int WCOL, int INT8 = 0>
+          int CONV, int WCOL, int INT8 = 0, int OUT16 = 0>
 cudaError_t launch_fp8_impl(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R,
                             const float* sa, const float* sb, int M, int N, int K, cudaStream_t stream,
                             uint8_t* Dq, float* Ds, const ConvGeom& geom) {
@@ -575,7 +597,7 @@ cudaError_t launch_fp8_impl(const uint8_t* A, const uint8_t* B, __half* D, const
     if (K % BK || N % 8 || (ASCALE == 1 && K % kActBlock)) return cudaErrorInvalidValue;
     if (CONV == 1 && (geom.c % BK || K != geom.ks * geom.ks * geom.c)) return cudaErrorInvalidValue;
     if (CONV == 1 && (geom.uh < 0 || geom.uw < 0 || (geom.uh > 0) != (geom.uw > 0))) return cudaErrorInvalidValue;
-    auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB, ASCALE, CONV, WCOL, INT8>;
+    auto kernel = fp8_gemm_kernel<BM, BN, BK, WM, WN, STAGES, EPI, PROMOTE, GROUP, MINB, ASCALE, CONV, WCOL, INT8, OUT16>;
     // More than 48 KiB of dynamic shared memory is a per-device opt-in: every GPU loads its
     // own copy of the kernel, so each one is configured once, and a failure is remembered
     // and returned rather than retried on every call.
@@ -600,11 +622,13 @@ cudaError_t launch_fp8_impl(const uint8_t* A, const uint8_t* B, __half* D, const
 // The per-token s8 linear: A = s8 [M, K] with one fp32 scale per row (sa, [M]), B = s8 [N, K]
 // with one per output row (sb, [N]); D = sum * sa[m] * sb[n] (+ bias) (+ R), summed exactly in
 // s32. (PROMOTE is ignored.) Dq/Ds as launch_fp8_gemm's (Ds: kGeglu's |max| output).
-template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1>
+// OUT16 1: D and the bias are bf16 (kPlain only; see the kernel).
+template <int BM, int BN, int BK, int WM, int WN, int STAGES, int EPI, int PROMOTE, int GROUP, int MINB = 1,
+          int OUT16 = 0>
 cudaError_t launch_int8_gemm(const uint8_t* A, const uint8_t* B, __half* D, const __half* bias, const __half* R,
                              const float* sa, const float* sb, int M, int N, int K, cudaStream_t stream,
                              uint8_t* Dq = nullptr, float* Ds = nullptr) {
-    return launch_fp8_impl<BM, BN, BK, WM, WN, STAGES, EPI, 0, GROUP, MINB, 2, 0, 1, 1>(
+    return launch_fp8_impl<BM, BN, BK, WM, WN, STAGES, EPI, 0, GROUP, MINB, 2, 0, 1, 1, OUT16>(
         A, B, D, bias, R, sa, sb, M, N, K, stream, Dq, Ds, ConvGeom{});
 }
 

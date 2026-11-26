@@ -8,8 +8,7 @@ BASE_BF16   the bf16 ComfyUI single file (fused layers.N.proj.qkv), e.g. lodesto
             or moss_image_sft_bf16.safetensors.
 LORA        a kohya LoRA on the DiT: diffusion_model.layers.N.proj.{q,k,v,o,ffn_up_gate,ffn_down}
             .lora_down.weight / .lora_up.weight / .alpha (the Kromoss 8-step DMD2 LoRA is one).
-OUT_INT8    the baked file in the published ConvRot layout ([N, K] int8); run tools/moss_int8_layout on it
-            before the engine reads it.
+OUT_INT8    the baked file in the published ConvRot layout ([N, K] int8), which is what the engine reads.
 --quantizer lodestones' quantize_convrot.py (huggingface.co/lodestones/Kromoss): its quantize() and blob()
             are used as they are, so the file is the format the published int8 files are.
 

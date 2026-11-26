@@ -107,6 +107,23 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size = kGroupSize
 // sets it. See tools/convrot_check.cpp.
 void set_convrot_force_grouped(bool on);
 
+// The GEMM of an INT8 ConvRot linear.
+//   CublasLt    -- at::_int_mm (cuBLASLt's s8 GEMM) into an s32 [M, N], then the rescale
+//                  kernel. Any shape, any float dtype, any card with int8 tensor cores.
+//   HandWritten -- the hand-written s8 kernel SDXL's per-token linears run
+//                  (sdxl_fp8::gemm): scale and bias applied in its epilogue, the output
+//                  rounded once and stored, no s32 intermediate and no cuBLASLt workspace.
+//                  Measured on MOSS's four linear shapes (tools/int8_gemm_bench): 2.6-3.0x
+//                  cuBLASLt's path on a 4070 SUPER (53-59 -> 139-177 T-ops/s), 2.8-3.4x on a
+//                  4070 Ti. It reads the weight as stored, [N, K] with K contiguous: never
+//                  `weight_transposed`. fp16 or bf16 activations, K a multiple of 128, N of
+//                  8, a per-output-channel scale, sm_89 or newer. A call outside that is an
+//                  error, not a quiet cuBLASLt run: a model asks for this kernel by name.
+enum class Int8Gemm { CublasLt, HandWritten };
+
+// Whether `device` runs Int8Gemm::HandWritten (sm_89 or newer).
+bool has_hand_written_int8_gemm(torch::Device device);
+
 // y = (x @ R) @ W^T * (row_scale (x) col_scale) + bias
 //
 // `weight` is the stored I8 [N, K] (already rotated offline), `weight_scale` its
@@ -116,12 +133,15 @@ void set_convrot_force_grouped(bool on);
 // `weight_transposed`: `weight` is already the contiguous [K, N] the GEMM
 // multiplies by, made once by the caller (int8_convrot_transposed) for several
 // calls in a row; otherwise each call makes that copy for itself.
+//
+// `gemm`: which kernel multiplies (Int8Gemm below).
 torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                                   const torch::Tensor& weight,
                                   const torch::Tensor& weight_scale,
                                   const torch::Tensor& bias,
                                   int64_t group_size = kGroupSize,
-                                  bool weight_transposed = false);
+                                  bool weight_transposed = false,
+                                  Int8Gemm gemm = Int8Gemm::CublasLt);
 // The [K, N] form of an I8 [N, K] weight that int8_convrot_linear's
 // `weight_transposed` takes (padded as the GEMM needs it).
 torch::Tensor int8_convrot_transposed(const torch::Tensor& weight);

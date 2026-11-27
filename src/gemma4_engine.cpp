@@ -119,6 +119,7 @@ struct Engine::Sequence {
     std::size_t thought_from = 0;       // the thought's first token in `tokens`
     bool close_thought = false;         // the next token is the channel's end (fill_mask)
     bool end_answer = false;            // the answer repeats itself: it ends where its turn may end (fill_mask)
+    std::int64_t end_answer_at = 0;     // `generated` when end_answer was set (kLoopEndGrace)
     bool called = false;                // a tool call of the answer is complete (<tool_call|> drawn)
     // DRY: this step's penalized tokens and what each logit loses (fill_dry;
     // empty: none), and how many tokens of the reply were drawn under one.
@@ -200,6 +201,12 @@ constexpr std::int64_t kThoughtGrace = 256;
 constexpr std::size_t kLoopMaxPeriod = 128;
 constexpr std::size_t kLoopThoughtSpan = 64;
 constexpr std::size_t kLoopAnswerSpan = 128;
+// How many more tokens an answer found repeating itself may take to reach a
+// place its grammar lets the turn end. One looping inside a JSON value never
+// reaches it: it ran on to max_tokens and was thrown away by its reader all
+// the same (prod 11-27: a Prompt Assist rewrite looping from token 1565 ran to
+// 5120, 38 s, twice). Past this the reply ends as "length", cut where it is.
+constexpr std::int64_t kLoopEndGrace = 64;
 
 // Whether tokens[from..] end in such a run, over at least `min_span` tokens.
 bool repeating(const std::vector<std::int32_t>& tokens, std::size_t from, std::size_t min_span) {
@@ -2243,7 +2250,7 @@ void Engine::fill_mask(Sequence& s) {
     // An answer repeating itself ends now where the grammar would let its turn
     // end (its free text, before or between tool calls), never inside a call
     // or a JSON value: the grammar's own mask then, until it may (a value
-    // looping inside runs on to max_tokens). Once a call is complete the end
+    // looping inside is cut kLoopEndGrace tokens on, emit()). Once a call is complete the end
     // is <|tool_response> where the grammar allows it, the turn's native end
     // after calls (llm_http reports "tool_calls" from the calls parsed either
     // way); <turn|> otherwise.
@@ -2725,6 +2732,7 @@ bool Engine::emit(const Pending& row) {
     } else if (!s.in_thought && token != kChannelEnd && !s.end_answer
                && repeating(s.tokens, std::max<std::size_t>(s.answer_from, static_cast<std::size_t>(s.prompt_len)), kLoopAnswerSpan)) {
         s.end_answer = true;
+        s.end_answer_at = s.generated;
         s.cut += fmt::format("{}answer repeating itself after {} tokens: ended where its turn may end",
                              s.cut.empty() ? "" : "; ", s.generated);
     }
@@ -2775,6 +2783,13 @@ bool Engine::emit(const Pending& row) {
         }
     }
     if (s.generated >= p.max_tokens) return finish("length");
+    // (fill_mask ends a repeating answer at its next token wherever the turn
+    // may end; still going this much later, it is inside a value it will not
+    // leave)
+    if (s.end_answer && s.generated - s.end_answer_at >= kLoopEndGrace) {
+        s.cut += fmt::format("; cut after {} tokens: still repeating inside a value its grammar does not let end", s.generated);
+        return finish("length");
+    }
     delta.text = std::move(s.held);
     s.held.clear();
     s.stream->push(std::move(delta));

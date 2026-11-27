@@ -1850,10 +1850,12 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // make room. A five-second heartbeat is an observation, not another
         // destructive eviction attempt or another disk read of the same data.
         // (the bound, here as well as where a retry is refused: a preparation
-        // whose retry is never attempted, room never being made, would wait
-        // for ever and hold its place in the admission queue against every
-        // other; kHostDeferralLimit)
-        if (deferred && std::chrono::steady_clock::now() - deferred->since > kHostDeferralLimit) {
+        // whose retry is not attempted, room not being made or its lane staying
+        // full, would wait for ever and hold its place in the admission queue
+        // against every other; kHostDeferralLimit. One whose retry can be
+        // attempted now is attempted, however long it has waited.)
+        const auto too_long = [&] {
+            if (!deferred || std::chrono::steady_clock::now() - deferred->since <= kHostDeferralLimit) return false;
             {
                 std::lock_guard lock(mu_);
                 host_deferred_.erase(stage->id());
@@ -1863,8 +1865,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                          kHostDeferralLimit.count());
             wq.on_stage_failed(stage->id(), "accept: host RAM for this job's models was not granted in "
                 + std::to_string(kHostDeferralLimit.count()) + " s on this burrow");
-            continue;
-        }
+            return true;
+        };
         if (deferred) {
             // A competing producer may already have supplied the missing
             // representation. Requiring its cold peak again would strand a
@@ -1873,9 +1875,12 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             const bool published = (deferred->missing_key &&
                 static_cast<bool>(deferred->pool->get(*deferred->missing_key))) ||
                 (deferred->ready_after_publication && deferred->ready_after_publication());
-            if (deferred->transaction_can_admit) {
-                if (!deferred->transaction_can_admit()) continue;
-            } else if (!published && !deferred->pool->can_admit(deferred->bytes, {}, deferred->ticket)) continue;
+            const bool room = deferred->transaction_can_admit ? deferred->transaction_can_admit()
+                : published || deferred->pool->can_admit(deferred->bytes, {}, deferred->ticket);
+            if (!room) {
+                (void)too_long();
+                continue;
+            }
         }
         const bool load = stage->op_tag().find("_load") != std::string::npos;
         auto& count = load ? load_in_flight_ : bake_in_flight_;
@@ -1892,6 +1897,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 spdlog::info("[prep] {} ({}) waits: {} lane full ({}/{} in flight) deferred={} warm={}",
                              stage->id(), stage->op_tag(), load ? "cpu_load" : "cpu_bake",
                              count.load(), limit, deferred.has_value(), stage->prep_is_warm());
+            (void)too_long();
             continue;
         }
         lane_full_logged_.erase(stage->id());

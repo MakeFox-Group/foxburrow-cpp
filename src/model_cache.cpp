@@ -790,7 +790,7 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
             std::unique_lock lk(mu_);
             throw HostCapacityUnavailable(*blocked.pool, blocked.pool->id(), blocked.requested_bytes,
                 blocked.retained_bytes, blocked.limit_bytes, blocked.missing_key, deferred_ticket_locked_(),
-                blocked.ready_after_publication, blocked.transaction_can_admit);
+                blocked.ready_after_publication);   // (not its transaction check: that holds the producer's ticket)
         }
     }
 

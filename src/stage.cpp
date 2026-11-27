@@ -373,6 +373,10 @@ void StageTimingScope::finish() {
     publish_stage_timing(rec);
 }
 
+void publish_stage_progress(const StageProgress& progress) {
+    if (EventBus* bus = current_event_bus()) bus->publish(progress);
+}
+
 void publish_train_progress(const TrainProgress& progress) {
     if (EventBus* bus = current_event_bus()) bus->publish(progress);
 }
@@ -702,7 +706,10 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     for (std::string_view p : {std::string_view{"sdxl_"}, std::string_view{"zimage_"},
                                std::string_view{"flux2_"}, std::string_view{"sd15_"},
                                std::string_view{"anima_"}, std::string_view{"wan_"},
-                               std::string_view{"ltx_"},  std::string_view{"h3_"}}) {
+                               std::string_view{"ltx_"},  std::string_view{"h3_"},
+                               // (absent until 2026-11-26: every MOSS stage logged, and told the
+                               // bot, UNKNOWN)
+                               std::string_view{"moss_"}}) {
         if (op.size() >= p.size() && op.substr(0, p.size()) == p) {
             op.remove_prefix(p.size());
             break;
@@ -725,6 +732,8 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
         op == "vae_encode" ||
         op == "hires_encode" ||
         op == "enhance_encode" ||
+        // (an inpaint's source and mask into latents: MOSS)
+        op == "inpaint_encode" ||
         // Wan I2V: the reference image → the clean conditioning latent frame.
         op == "image_encode")            return StageKind::VAE_ENCODE;
     // Wan's NVENC stage IS its finalize (it publishes the job result), and

@@ -8433,6 +8433,28 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                       stage_progress_pct(op)));
         StatusBroadcaster::get().notify_dirty();
     });
+    // StageProgress → a `running` job_event that moves the bar WITHIN a sampling
+    // stage: from the stage's own number (stage_progress_pct, what StageStarted
+    // sent) toward the next stage's, by the share of steps done. The base pass
+    // runs to the decode's 60, a hires pass to finalize's 98. Other stages that
+    // report steps have no span of their own and are left at their number.
+    bus.subscribe<StageProgress>([frame_for, stage_progress_pct](const StageProgress& ev) {
+        if (ev.total <= 0) return;
+        const int from = stage_progress_pct(ev.op_tag);
+        const bool sampling = ev.op_tag.find("dit_sample") != std::string::npos
+                              || ev.op_tag.find("denoise") != std::string::npos;
+        if (from < 0 || !sampling) return;
+        const int to = ev.op_tag.find("_hires") != std::string::npos ? 98 : 60;
+        if (to <= from) return;
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
+        if (!j || terminal_job_state(j->state())) return;
+        const int step = std::clamp(ev.step, 0, ev.total);
+        const int percent = from + static_cast<int>(static_cast<std::int64_t>(to - from) * step / ev.total);
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running", ev.gpu_index,
+                      foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent));
+    });
     // TrainProgress → a `running` job_event carrying where the training is:
     // step, total_steps, epoch, loss, loss_ema, lr, samples_per_s. The bar is
     // the share of optimizer steps taken (monotonic through frame_for).

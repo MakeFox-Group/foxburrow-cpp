@@ -489,6 +489,20 @@ struct StageStarted {
                           // this, NOT from parsing stage_id (so positional ids "<job>#<index>" are safe)
 };
 
+// A running stage's progress within itself: the step its sampler is on. Published
+// from the stage's own thread by the step hook (GpuRunner), at most once every
+// two seconds a stage, so a sampling stage that runs for half a minute moves the
+// job's progress while it runs. (StageStarted alone gives one number per stage:
+// a job sat at "20%" for its whole sampling and jumped to 60% at the decode.)
+struct StageProgress {
+    std::string stage_id;
+    std::string job_id;
+    int         gpu_index = -1;
+    std::string op_tag;
+    int         step = 0;     // steps done
+    int         total = 0;
+};
+
 // Progress of a training job, published by the running segment every few
 // optimizer steps and at its end. Surfaced as a `running` job_event carrying
 // these fields, so a job that runs for many minutes shows where it is.

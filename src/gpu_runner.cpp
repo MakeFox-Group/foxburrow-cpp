@@ -636,8 +636,11 @@ void GpuRunner::loop() {
                 // The cancel hook reads the stage's own state, which is what
                 // WorkQueue::cancel() sets, so `Stage::set_state(Cancelled)`
                 // becomes a real stop rather than bookkeeping.
+                // (when the step hook last told the bus where the stage is: see StageProgress)
+                auto progress_published = std::chrono::steady_clock::time_point{};
+                const int progress_lane = static_cast<int>(lane_.index());
                 foxburrow::ThreadStageHooks _hooks(
-                    [&stage](int step, int total) {
+                    [&stage, &progress_published, progress_lane](int step, int total) {
                         if (total <= 0) return;
                         const double progress = 100.0 * static_cast<double>(step)
                                                        / static_cast<double>(total);
@@ -645,6 +648,17 @@ void GpuRunner::loop() {
                         if (members.empty()) stage.set_progress(progress);
                         else for (const auto& member : members)
                             member->set_progress(progress);
+                        // The job's subscribers hear of it every two seconds, not every step (an
+                        // SDXL step is a tenth of a second).
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - progress_published < std::chrono::seconds(2)) return;
+                        progress_published = now;
+                        const auto tell = [&](const foxburrow::Stage& s) {
+                            foxburrow::publish_stage_progress(foxburrow::StageProgress{
+                                s.id(), s.job_id(), progress_lane, s.op_tag(), step, total});
+                        };
+                        if (members.empty()) tell(stage);
+                        else for (const auto& member : members) tell(*member);
                     },
                     [](c10::Device, foxburrow::PipelineStage) { },
                     [&stage] {

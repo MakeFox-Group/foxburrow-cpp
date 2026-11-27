@@ -101,6 +101,10 @@ private:
     std::size_t checkpoint_;
     bool finished_ = false;
 };
+// A running stage's progress within itself (the step hook); a no-op without an
+// event bus.
+struct StageProgress;
+void publish_stage_progress(const StageProgress& progress);
 // A running training segment's progress; a no-op without an event bus.
 struct TrainProgress;
 void publish_train_progress(const TrainProgress& progress);

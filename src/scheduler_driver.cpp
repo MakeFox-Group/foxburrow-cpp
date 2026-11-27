@@ -371,8 +371,9 @@ void SchedulerDriver::loop() {
         const auto decompose_ms = pass_phase();
         reconcile_train_demand(wq);
         reconcile_video_demand(wq);
-        reconcile_image_family_demand(wq);
         reconcile_embed_exclusive(wq);
+        // (after the two above: a card they have just given away is not drained)
+        reconcile_image_family_demand(wq);
         // (after the training reconcile, which is what stops a tagger being
         // withheld, and before placement: the tagger has its memory back
         // before this pass gives the card to anything else)
@@ -836,6 +837,8 @@ void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
                 return;
             }
         };
+        // (no card to clear, none cleared: nothing below can change anything)
+        if (seats.empty()) continue;
         int accepted = 0;
         for (const auto& base : jobs) {
             const auto* job = dynamic_cast<const GenerateJob*>(base.get());
@@ -846,9 +849,14 @@ void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
                     return card->has_job_reservation(job->id(), job->attempt_id());
                 })) continue;
             ++accepted;
-            // (one a card would start now is not waiting: it has not reached its first claim)
+            // One that a card NOT cleared for the family would start now is not
+            // waiting: it has only not reached its first claim. A card cleared
+            // for the family would start it too, and is kept for it until it
+            // has: let go here, it is taken by the family it was cleared of
+            // while this job is still in its CPU preparation.
             if (std::ranges::any_of(cards, [&](const Gpu* card) {
-                    return may_run(*card, *job) && card->accepts_job_family(family, job->id(), job->attempt_id());
+                    return card->image_family_demanded() != family && may_run(*card, *job)
+                        && card->accepts_job_family(family, job->id(), job->attempt_id());
                 })) continue;
             take(job);
         }
@@ -1841,6 +1849,22 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // Only re-enter a refused preparation after its actual owner set can
         // make room. A five-second heartbeat is an observation, not another
         // destructive eviction attempt or another disk read of the same data.
+        // (the bound, here as well as where a retry is refused: a preparation
+        // whose retry is never attempted, room never being made, would wait
+        // for ever and hold its place in the admission queue against every
+        // other; kHostDeferralLimit)
+        if (deferred && std::chrono::steady_clock::now() - deferred->since > kHostDeferralLimit) {
+            {
+                std::lock_guard lock(mu_);
+                host_deferred_.erase(stage->id());
+            }
+            lane_full_logged_.erase(stage->id());
+            spdlog::warn("[prep] {} had no host RAM in {} s: fails, for another burrow to take", stage->id(),
+                         kHostDeferralLimit.count());
+            wq.on_stage_failed(stage->id(), "accept: host RAM for this job's models was not granted in "
+                + std::to_string(kHostDeferralLimit.count()) + " s on this burrow");
+            continue;
+        }
         if (deferred) {
             // A competing producer may already have supplied the missing
             // representation. Requiring its cold peak again would strand a

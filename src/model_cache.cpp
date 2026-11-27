@@ -777,10 +777,21 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
         }
     }
     if (!owner) {
-        std::unique_lock llk(latch->mu);
-        latch->cv.wait(llk, [&] { return latch->done; });
-        if (latch->error) std::rethrow_exception(latch->error);
-        return latch->value;
+        {
+            std::unique_lock llk(latch->mu);
+            latch->cv.wait(llk, [&] { return latch->done; });
+            if (!latch->error) return latch->value;
+        }
+        // The producer's refusal carries the producer's place in the admission
+        // queue. A waiter that took it for its own would be tried again on
+        // another preparation's turn, ahead of everyone between them.
+        try { std::rethrow_exception(latch->error); }
+        catch (const HostCapacityUnavailable& blocked) {
+            std::unique_lock lk(mu_);
+            throw HostCapacityUnavailable(*blocked.pool, blocked.pool->id(), blocked.requested_bytes,
+                blocked.retained_bytes, blocked.limit_bytes, blocked.missing_key, deferred_ticket_locked_(),
+                blocked.ready_after_publication, blocked.transaction_can_admit);
+        }
     }
 
     std::optional<Produced> produced;

@@ -661,7 +661,7 @@ void GpuRunner::loop() {
                             if (!foxburrow::op_tag_is_sampling(s.op_tag())
                                 || s.state() != foxburrow::StageState::Running) return;
                             foxburrow::publish_stage_progress(foxburrow::StageProgress{
-                                s.id(), s.job_id(), progress_lane, s.op_tag(), step, total});
+                                s.id(), s.job_id(), s.attempt_id(), progress_lane, s.op_tag(), step, total});
                         };
                         if (members.empty()) tell(stage);
                         else for (const auto& member : members) tell(*member);

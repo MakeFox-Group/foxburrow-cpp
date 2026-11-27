@@ -497,6 +497,7 @@ struct StageStarted {
 struct StageProgress {
     std::string stage_id;
     std::string job_id;
+    std::uint64_t attempt_id = 0;   // the stage's: progress of an attempt the job has left is dropped
     int         gpu_index = -1;
     std::string op_tag;
     int         step = 0;     // steps done

@@ -8445,12 +8445,23 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         if (to <= from) return;
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
-        if (!j || terminal_job_state(j->state())) return;
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
         const int step = std::clamp(ev.step, 0, ev.total);
         const int percent = from + static_cast<int>(static_cast<std::int64_t>(to - from) * step / ev.total);
+        // WHICH ATTEMPT THE NUMBER IS OF rides the frame: the claim's epoch, the name the
+        // submitter knows the attempt by. It is this attempt's (checked above), so the
+        // job's accepted claim is its own. A submitter that has since started the job
+        // again tells this frame from the new attempt's by it.
+        nlohmann::json extra;
+        {
+            std::lock_guard<std::mutex> fence_lock(g_claim_fence_mu);
+            if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
+                extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
+        }
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running", ev.gpu_index,
-                      foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent));
+                      foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent,
+                      -1.0, -1.0, extra));
     });
     // TrainProgress → a `running` job_event carrying where the training is:
     // step, total_steps, epoch, loss, loss_ema, lr, samples_per_s. The bar is

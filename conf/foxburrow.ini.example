@@ -343,10 +343,6 @@ prefetch_depth = 2
 # 0 = use the eviction-aware net-benefit formula; 1..32 = force that lookahead.
 prefetch_depth_override = 0
 
-# FOX_DEBUG-only fault injection for the runner (was env FOXBURROW_TEST_INJECT). 0 = off;
-# 1 = sticky-context fault, 2 = hardware fault, 3 = stage failure, 4 = OOM. Fires once after start.
-test_fault_inject = 0
-
 [sdxl]
 # SDXL family tunables. fp8 here is EXPERIMENTAL and OFF by default.
 #

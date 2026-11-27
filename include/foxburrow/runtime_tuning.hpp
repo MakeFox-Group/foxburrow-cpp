@@ -180,7 +180,6 @@ struct RuntimeTuning {
     // disables stickiness (revert to per-job model interleave).
     int video_model_sticky_jobs = 3;
     int video_model_sticky_ms   = 45000;
-    int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
     int nvenc_max_width = 2112;    // (set from [defaults] at boot; see config.hpp for why 2112)
     int nvenc_max_height = 2112;

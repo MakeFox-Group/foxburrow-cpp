@@ -1156,7 +1156,6 @@ int main(int argc, char** argv) {
             rt.arena_verify                 = ini.defaults.arena_verify;
             rt.video_model_sticky_jobs      = ini.defaults.video_model_sticky_jobs;
             rt.video_model_sticky_ms        = ini.defaults.video_model_sticky_ms;
-            rt.test_fault_inject            = ini.defaults.test_fault_inject;
             rt.nvenc_max_sessions           = ini.defaults.nvenc_max_sessions;
             rt.nvenc_max_width = ini.defaults.nvenc_max_width;
             rt.nvenc_max_height = ini.defaults.nvenc_max_height;

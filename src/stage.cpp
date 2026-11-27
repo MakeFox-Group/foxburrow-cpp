@@ -802,6 +802,9 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     // was the largest group of UNKNOWN rows there is: 1,452 of the CPU lane's
     // 1,558 rows in the test bot's last 140 jobs (2026-11-26), 148 s of work
     // with no name. Last, so that a named load above keeps its own kind.
+    // (the two preparations whose model has a load kind of its own)
+    if (op == "bgremove_load")           return StageKind::LOAD_BGREMOVE;
+    if (op == "upscale_load")            return StageKind::LOAD_ESRGAN;
     if (constexpr std::string_view load{"_load"};
         op.size() > load.size() && op.substr(op.size() - load.size()) == load)
         return StageKind::LOAD_CHECKPOINT;

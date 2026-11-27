@@ -1110,6 +1110,10 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
         // would notice either. Measured 2026-11-26: the bot dropped a Prompt Assist
         // request 3 s in (its user pressed Cancel) and the reply ran its whole 10 s,
         // 1,454 tokens for nobody, ending "stop".
+        // (peer_gone reads end-of-stream as gone, here as in the lull: a client that
+        // closes its sending side after the request and waits for the answer is taken
+        // to have left. No client of this endpoint does that; one that did was already
+        // cut off whenever its reply paused for a second.)
         if (last_event - last_peer_look >= kPeerPoll) {
             last_peer_look = last_event;
             if (peer_gone(socket)) {

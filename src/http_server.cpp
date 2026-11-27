@@ -1,3 +1,4 @@
+#include "foxburrow/gpu_runner.hpp"   // arm_test_fault (POST /admin/test_fault)
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // /vram map_shadow (Tracer→Ledger A/B)
 #include "foxburrow/llm_http.hpp"
@@ -8079,6 +8080,41 @@ void handle_one_request(
             // emptyCache/prefetch gates — flipping admission mid-flight would
             // account in-flight reservations under one policy and release them
             // under another. The response lists exactly what was applied.
+            if (req.method() == http::verb::post && path_only == "/admin/test_fault") {
+                // A failure made on purpose for ONE NAMED JOB (gpu_runner.hpp, arm_test_fault):
+                //   {"job_id": "<id>", "kind": "stage_failure" | "oom" | "none"}
+                // "none" takes an arming back. There is no form of this without a job id.
+                nlohmann::json out;
+                try {
+                    const auto body = nlohmann::json::parse(req.body());
+                    const auto job_id = body.at("job_id").get<std::string>();
+                    const auto kind = body.at("kind").get<std::string>();
+                    if (job_id.empty()) throw std::invalid_argument("job_id is empty");
+                    if (kind == "none") {
+                        out["status"] = foxburrow::disarm_test_fault(job_id) ? "disarmed" : "not_armed";
+                    } else if (kind == "stage_failure" || kind == "oom") {
+                        foxburrow::arm_test_fault(job_id, kind == "oom" ? foxburrow::TestFault::Oom
+                                                                        : foxburrow::TestFault::StageFailure);
+                        out["status"] = "armed";
+                    } else {
+                        throw std::invalid_argument("kind must be stage_failure, oom or none");
+                    }
+                    out["job_id"] = job_id;
+                } catch (const std::exception& e) {
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::bad_request,
+                        std::string("test_fault: ") + e.what()
+                            + " (body: {\"job_id\": \"<id>\", \"kind\": \"stage_failure\"|\"oom\"|\"none\"})",
+                        "bad_request");
+                    write_http(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
+                if (!write_json(out)) break;
+                if (!req.keep_alive()) break;
+                continue;
+            }
+
             if (req.method() == http::verb::post && path_only == "/admin/reload_config") {
                 // Re-read INI + apply runtime-safe knobs. main.cpp
                 // registers the actual handler via register_reload_handler;

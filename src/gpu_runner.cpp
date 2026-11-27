@@ -4,7 +4,7 @@
 
 #include "foxburrow/progress.hpp"   // ThreadStageHooks: per-stage progress + cancel
 
-#include "foxburrow/runtime_tuning.hpp"   // INI test_fault_inject
+#include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/numa.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
@@ -48,9 +48,58 @@
 #include <fstream>   // /proc snapshot in the host_capacity (bad_alloc) handler
 #include <sstream>
 
-#ifdef FOX_DEBUG
-#include <atomic>
-#endif
+#include <unordered_map>
+
+namespace foxburrow {
+namespace {
+struct ArmedTestFault { TestFault kind; std::chrono::steady_clock::time_point armed; };
+std::mutex g_test_fault_mu;
+std::unordered_map<std::string, ArmedTestFault> g_test_faults;
+// (how many are armed: the stage path reads this and nothing else when none is)
+std::atomic<int> g_test_fault_count{0};
+constexpr auto kTestFaultKept = std::chrono::minutes(10);
+}  // namespace
+
+void arm_test_fault(const std::string& job_id, TestFault kind) {
+    std::lock_guard lock(g_test_fault_mu);
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(g_test_faults, [&](const auto& entry) { return now - entry.second.armed > kTestFaultKept; });
+    g_test_faults[job_id] = ArmedTestFault{kind, now};
+    g_test_fault_count.store(static_cast<int>(g_test_faults.size()), std::memory_order_release);
+    spdlog::warn("[test-fault] armed for job {} ({}): its next stage on a card fails, once",
+                 job_id, kind == TestFault::Oom ? "out of memory" : "stage failure");
+}
+
+bool disarm_test_fault(const std::string& job_id) {
+    std::lock_guard lock(g_test_fault_mu);
+    const bool was = g_test_faults.erase(job_id) > 0;
+    g_test_fault_count.store(static_cast<int>(g_test_faults.size()), std::memory_order_release);
+    if (was) spdlog::warn("[test-fault] disarmed for job {}", job_id);
+    return was;
+}
+
+// Throws the failure armed for the stage's job, if there is one. See gpu_runner.hpp.
+static void throw_armed_test_fault(const Stage& stage) {
+    if (g_test_fault_count.load(std::memory_order_acquire) == 0) return;
+    // (a batch fails as one: it is left alone unless every job in it is the named one)
+    for (const auto& member : stage.composite_members())
+        if (member->job_id() != stage.job_id()) return;
+    TestFault kind;
+    {
+        std::lock_guard lock(g_test_fault_mu);
+        const auto found = g_test_faults.find(stage.job_id());
+        if (found == g_test_faults.end()) return;
+        const bool stale = std::chrono::steady_clock::now() - found->second.armed > kTestFaultKept;
+        kind = found->second.kind;
+        g_test_faults.erase(found);
+        g_test_fault_count.store(static_cast<int>(g_test_faults.size()), std::memory_order_release);
+        if (stale) return;
+    }
+    spdlog::warn("[test-fault] failing stage {} of job {} on purpose", stage.id(), stage.job_id());
+    if (kind == TestFault::Oom) throw std::runtime_error("CUDA out of memory [TEST]");
+    throw std::runtime_error("simulated stage failure [TEST]");
+}
+}  // namespace foxburrow
 
 namespace foxburrow {
 
@@ -522,23 +571,6 @@ void GpuRunner::loop() {
         // (inputs → outputs), so on an OOM we can free the card and run it
         // again from scratch.
         auto run_and_finish = [&]() {
-#ifdef FOX_DEBUG
-            // ===== TEST INJECTION (FOX_DEBUG) — opt-in one-shot fault injector =====
-            // INI test_fault_inject: 1=sticky-context fault, 2=hardware fault, 3=stage failure, 4=OOM.
-            // Fires on the FIRST stage/job after start (exchange→0), then clears. Compiled out unless the
-            // build defines FOX_DEBUG (cmake -DFOX_DEBUG=ON). Proves the round-3 fault paths at runtime
-            // (B3 sticky-local-offline, E#66 hardware-offline+probe, B2 re-decompose, OOM backstop).
-            {
-                static std::atomic<int> g_inject{ runtime_tuning().test_fault_inject };
-                if (int inj = g_inject.exchange(0)) {
-                    if (inj == 1) throw std::runtime_error("CUDA error: an illegal memory access was encountered [TEST]");
-                    if (inj == 2) throw std::runtime_error("CUDA error: device-lost [TEST]");
-                    if (inj == 3) throw std::runtime_error("simulated stage failure [TEST]");
-                    if (inj == 4) throw std::runtime_error("CUDA out of memory [TEST]");
-                }
-            }
-            // ===== END TEST INJECTION =====
-#endif
             // GPU-split: pin this lane's work to its own CUDA stream so concurrent
             // lanes on the same physical card overlap on the hardware. When not split
             // this is the physical device's DEFAULT stream — identical scheduling to
@@ -550,6 +582,8 @@ void GpuRunner::loop() {
                 // (a training run's stages are watched for gaps between them:
                 // a no-op for every other job)
                 const foxburrow::TrainCoverScope train_cover(stage.job_id(), stage.op_tag());
+                // (a failure armed on purpose for this very job: gpu_runner.hpp, arm_test_fault)
+                foxburrow::throw_armed_test_fault(stage);
                 // Keep the execution registered through CUDA unwind and accounting.
                 // The tagger has its own lane but participates in the card's energy split.
                 struct TaggerRun {

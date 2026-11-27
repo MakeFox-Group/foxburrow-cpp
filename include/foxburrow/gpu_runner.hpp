@@ -87,4 +87,21 @@ private:
     std::thread             thread_;
 };
 
+// A FAILURE MADE ON PURPOSE, FOR ONE NAMED JOB (POST /admin/test_fault).
+//
+// To see how the bot and its users are told of a failed attempt, a job has to
+// fail. It is the caller's own job, named by its id: the next stage of THAT job
+// that a card runs throws, once, and no other job is touched. A stage that
+// several jobs share (a batch) is left alone unless every job in it is the
+// named one. An arming that is not used within ten minutes is dropped.
+//
+// This replaces the FOX_DEBUG build's [defaults] test_fault_inject, which
+// failed the first stage that ran after start, whoever's it was: on 2026-11-27
+// that was a production user's video, nine seconds after the daemon came up.
+// There is no way left to arm a failure without naming the job.
+enum class TestFault { StageFailure, Oom };
+void arm_test_fault(const std::string& job_id, TestFault kind);
+// Whether one was armed for the job; it is armed no longer.
+bool disarm_test_fault(const std::string& job_id);
+
 }  // namespace foxburrow

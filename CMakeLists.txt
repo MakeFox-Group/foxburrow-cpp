@@ -90,15 +90,6 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# FOX_DEBUG: opt-in compile flag enabling the fault-injection test harness
-# (the "// ===== TEST INJECTION (FOX_DEBUG) =====" blocks). OFF by default so
-# Release / production builds compile it out; enable with `cmake -DFOX_DEBUG=ON`.
-option(FOX_DEBUG "Compile the opt-in fault-injection test harness" OFF)
-if(FOX_DEBUG)
-    add_compile_definitions(FOX_DEBUG)
-    message(STATUS "FOX_DEBUG enabled — fault-injection test harness compiled IN")
-endif()
-
 # Release defaults to -O3 -DNDEBUG. Layer LTO on top.
 #
 # DEBUGGABILITY: Release also carries -g and keeps frame pointers.

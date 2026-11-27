@@ -8244,9 +8244,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // STARTS. Ordering follows the canonical SDXL/Z-Image/Flux2 DAGs
     // (text_encode → init → denoise_base → [hires: esrgan → vae_encode →
     // denoise_hires →] vae_decode → finalize). Unknown ops report -1
-    // (omitted from the frame). Per-denoise-step granularity would need a
-    // JobProgress event plumbed through the sampler loops — this
-    // stage-level bar is the honest signal available from StageStarted.
+    // (omitted from the frame). Within a sampling stage the bar moves by
+    // its steps: the StageProgress subscriber below.
     auto stage_progress_pct = [](const std::string& op) -> int {
         // HIRES-TAIL STAGES FIRST. These are substring tests, and the hires op
         // tags CONTAIN the base-pass ones: `anima_dit_sample_hires` contains
@@ -8436,14 +8435,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // StageProgress → a `running` job_event that moves the bar WITHIN a sampling
     // stage: from the stage's own number (stage_progress_pct, what StageStarted
     // sent) toward the next stage's, by the share of steps done. The base pass
-    // runs to the decode's 60, a hires pass to finalize's 98. Other stages that
-    // report steps have no span of their own and are left at their number.
+    // runs to the decode's 60, a hires pass to finalize's 98. (Only sampling
+    // stages publish it: op_tag_is_sampling.)
     bus.subscribe<StageProgress>([frame_for, stage_progress_pct](const StageProgress& ev) {
         if (ev.total <= 0) return;
         const int from = stage_progress_pct(ev.op_tag);
-        const bool sampling = ev.op_tag.find("dit_sample") != std::string::npos
-                              || ev.op_tag.find("denoise") != std::string::npos;
-        if (from < 0 || !sampling) return;
+        if (from < 0 || !foxburrow::op_tag_is_sampling(ev.op_tag)) return;
         const int to = ev.op_tag.find("_hires") != std::string::npos ? 98 : 60;
         if (to <= from) return;
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));

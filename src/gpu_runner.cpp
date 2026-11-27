@@ -636,8 +636,9 @@ void GpuRunner::loop() {
                 // The cancel hook reads the stage's own state, which is what
                 // WorkQueue::cancel() sets, so `Stage::set_state(Cancelled)`
                 // becomes a real stop rather than bookkeeping.
-                // (when the step hook last told the bus where the stage is: see StageProgress)
-                auto progress_published = std::chrono::steady_clock::time_point{};
+                // (when the step hook last told the bus where the stage is: see StageProgress. From
+                // the stage's start: StageStarted has just said where the bar stands.)
+                auto progress_published = std::chrono::steady_clock::now();
                 const int progress_lane = static_cast<int>(lane_.index());
                 foxburrow::ThreadStageHooks _hooks(
                     [&stage, &progress_published, progress_lane](int step, int total) {
@@ -653,7 +654,12 @@ void GpuRunner::loop() {
                         const auto now = std::chrono::steady_clock::now();
                         if (now - progress_published < std::chrono::seconds(2)) return;
                         progress_published = now;
+                        // (a sampling loop's steps only, and only while the stage is running: one
+                        // that was cancelled or put back in the queue from another thread is still
+                        // here until its next cancel check, and its job has been told otherwise)
                         const auto tell = [&](const foxburrow::Stage& s) {
+                            if (!foxburrow::op_tag_is_sampling(s.op_tag())
+                                || s.state() != foxburrow::StageState::Running) return;
                             foxburrow::publish_stage_progress(foxburrow::StageProgress{
                                 s.id(), s.job_id(), progress_lane, s.op_tag(), step, total});
                         };

@@ -58,4 +58,9 @@ const char* to_string(StageKind k);
 // family prefix (sdxl_/zimage_/flux2_/sd15_) is stripped first; an unrecognised op → UNKNOWN.
 StageKind stage_kind_from_op_tag(std::string_view op_tag);
 
+// Whether the op is a sampling loop, whose steps move a job's progress bar
+// within the stage (StageProgress). Other stages report steps too (training,
+// caching, previews); those have no span of the bar of their own.
+bool op_tag_is_sampling(std::string_view op_tag);
+
 }  // namespace foxburrow

@@ -675,6 +675,11 @@ const char* to_string(StageKind k) {
     return "UNKNOWN";
 }
 
+bool op_tag_is_sampling(std::string_view op_tag) {
+    return op_tag.find("dit_sample") != std::string_view::npos
+        || op_tag.find("denoise") != std::string_view::npos;
+}
+
 StageKind stage_kind_from_op_tag(std::string_view op) {
     // Training stages are train_<family>_<what>.
     if (constexpr std::string_view train{"train_"}; op.substr(0, train.size()) == train) {
@@ -732,7 +737,7 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
         op == "vae_encode" ||
         op == "hires_encode" ||
         op == "enhance_encode" ||
-        // (an inpaint's source and mask into latents: MOSS)
+        // (an inpaint's source and mask into latents: MOSS and Anima)
         op == "inpaint_encode" ||
         // Wan I2V: the reference image → the clean conditioning latent frame.
         op == "image_encode")            return StageKind::VAE_ENCODE;

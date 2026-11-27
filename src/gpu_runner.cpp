@@ -566,8 +566,9 @@ void GpuRunner::loop() {
         // The actual run + completion. Retryable: a stage is functional
         // (inputs → outputs), so on an OOM we can free the card and run it
         // again from scratch.
-        // (whether the armed test failure has been looked for: on the stage's first run only, never
-        // on the runner's second try of it after an out-of-memory)
+        // (whether the armed test failure has been looked for in this pass over the stage: on its
+        // first run only, never on the runner's second try of it in place after an out-of-memory.
+        // A stage put back in the queue is a pass of its own; the arming was used up by the first.)
         bool test_fault_looked_for = false;
         auto run_and_finish = [&]() {
             // GPU-split: pin this lane's work to its own CUDA stream so concurrent

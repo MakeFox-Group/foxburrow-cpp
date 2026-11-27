@@ -127,7 +127,7 @@ Reused as-is: `pinned_staging.{hpp,cpp}`, `model_loader_gate.hpp`, `safetensors.
 - Eviction/OOM/defrag reimplemented from scratch (per decision) — regressions only
   surface under VRAM pressure. Mitigate: mirror `vram_registry.cpp` logic closely
   in step 1, and run a deliberate pressure test (below) before step 6 retires the
-  original. The FOX_DEBUG fault injector (`gpu_runner.cpp`, `FOXBURROW_TEST_INJECT`)
+  original. The FOX_DEBUG fault injector (`gpu_runner.cpp`, `FOXBURROW_TEST_INJECT`; REMOVED 2026-11-27, see `arm_test_fault` in `gpu_runner.hpp`)
   exercises the OOM/fault ladders.
 - Content-residency sharing (identical CLIP across checkpoints = one resident copy)
   is a real credit/perf feature (`§7.6.2`) — must be preserved in `Model` identity

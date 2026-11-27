@@ -11,6 +11,7 @@
 #include "foxburrow/model.hpp"          // to_string(ModelSubkind) for key_matches_entry
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
+#include "foxburrow/family_traits.hpp"   // drains_for_image_family: the family's defining stage
 #include "foxburrow/scheduler.hpp"   // gate_streamed_plans: stream_when_best at the claim
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
 #include "foxburrow/stage.hpp"     // dyncast in the vram map (stage progress)
@@ -1211,7 +1212,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     if (const auto wanted = image_family_demanded();
         family_is_image(incoming_family) && !all_reserved
         && image_family_priority(incoming_family) < image_family_priority(wanted)) {
-        reason = "card is draining for queued " + std::string(family_to_string(wanted)) + " work";
+        reason = "card is draining for queued " + std::string(family_to_string(wanted))
+            + " work and starts no new " + family + " job";
         return false;
     }
     if (family_is_image(incoming_family)) {
@@ -2471,6 +2473,20 @@ bool Gpu::image_family_excluded(ModelFamily family) const {
         if (family_is_image(family_from_string(held.family)))
             families.insert(held.family);
     return families.size() > static_cast<std::size_t>(limit->second);
+}
+
+bool Gpu::drains_for_image_family(ModelFamily family) const {
+    if (image_family_priority(family) <= 0) return false;
+    const auto* traits = FamilyRegistry::instance().find(family);
+    if (!traits || !traits->defining_stage) return false;
+    const auto name = std::string(family_to_string(family));
+    if (max_parallel_for(name) == 0) return false;
+    bool runs = false;
+    for (const int lane : lane_indices())
+        runs = runs || gpu_op_allowed(lane, traits->defining_stage);
+    if (!runs) return false;
+    return image_family_excluded(family)
+        || (image_family_demanded() == family && family_active_jobs(name) == 0);
 }
 
 int Gpu::max_parallel_for(const std::string& type) const {

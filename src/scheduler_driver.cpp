@@ -371,7 +371,7 @@ void SchedulerDriver::loop() {
         const auto decompose_ms = pass_phase();
         reconcile_train_demand(wq);
         reconcile_video_demand(wq);
-        reconcile_image_family_demand();
+        reconcile_image_family_demand(wq);
         reconcile_embed_exclusive(wq);
         // (after the training reconcile, which is what stops a tagger being
         // withheld, and before placement: the tagger has its memory back
@@ -776,37 +776,68 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
 // A card that runs one image family at a time keeps the family it is on for as
 // long as jobs of it keep arriving, and a job of another family would wait for
 // it to fall idle by chance. When the bot says jobs of an image family wait
-// with no opening anywhere this burrow could give them (the `demand` frame),
-// a card that runs that family, and refuses it only because another image
-// family holds the card, starts no new job of a lower-priority image family:
-// the ones it has finish, the opening for the waiting family appears, and the
-// bot sends the job. The drain ends by itself once the card is free of the
-// other family, or the bot stops saying the jobs wait (~5 s without news).
-void SchedulerDriver::reconcile_image_family_demand() {
+// with no opening anywhere and names this burrow for them (the `demand` frame;
+// the bot names one burrow per job, one whose readiness lists the family in a
+// card's drain_caps), as many cards as there are such jobs start no new job of
+// a lower-priority image family: the ones they have finish, the opening for
+// the waiting family appears, and the bot sends the job. The cards chosen are
+// those that run the family and refuse it only because another image family
+// holds them, the ones nearest to free first. A card stays chosen, idle, until
+// a job of the family has it or the bot stops saying the jobs wait (~5 s
+// without news): freed and offered to every family again, it would be taken by
+// the family it had just been cleared of before the waiting job arrived.
+//
+// A job of the family this burrow has accepted and that has no card yet waits
+// in the same way, and counts with the bot's: two bots, or two claims a moment
+// apart, can each be given the one opening a card showed.
+void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
     auto* dispatcher = dispatcher_for_generate();
-    for (auto* card : Gpus::instance().all()) {
-        ModelFamily wanted = ModelFamily::Unknown;
-        if (dispatcher) {
-            for (const ModelFamily family : kImageFamilies) {
-                if (image_family_priority(family) <= image_family_priority(wanted)) continue;
-                const auto* traits = FamilyRegistry::instance().find(family);
-                if (!traits || !traits->defining_stage) continue;
-                const auto name = std::string(family_to_string(family));
-                if (card->max_parallel_for(name) == 0) continue;
-                bool runs = false;
-                for (const int lane : card->lane_indices())
-                    runs = runs || gpu_op_allowed(lane, traits->defining_stage);
-                if (!runs || !card->image_family_excluded(family)) continue;
-                if (dispatcher->demand_for(name) <= 0) continue;
-                wanted = family;
-            }
+    const auto cards = Gpus::instance().all();
+    std::unordered_map<ModelFamily, int> accepted;
+    for (const auto& base : wq.list_jobs()) {
+        const auto* job = dynamic_cast<const GenerateJob*>(base.get());
+        if (!job || image_family_priority(job->family()) <= 0) continue;
+        const auto state = job->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
+        const bool placed = std::ranges::any_of(cards, [&](const Gpu* card) {
+            return card->has_job_reservation(job->id(), job->attempt_id());
+        });
+        if (!placed) ++accepted[job->family()];
+    }
+    std::unordered_map<int, ModelFamily> wanted;
+    std::vector<ModelFamily> families(kImageFamilies.begin(), kImageFamilies.end());
+    std::erase_if(families, [](ModelFamily family) { return image_family_priority(family) <= 0; });
+    std::ranges::stable_sort(families, [](ModelFamily a, ModelFamily b) {
+        return image_family_priority(a) > image_family_priority(b);
+    });
+    for (const ModelFamily family : families) {
+        if (!dispatcher) break;
+        const auto name = std::string(family_to_string(family));
+        const auto here = accepted.find(family);
+        const int waiting = dispatcher->demand_for(name) + (here == accepted.end() ? 0 : here->second);
+        if (waiting <= 0) continue;
+        std::vector<Gpu*> open;
+        for (auto* card : cards) {
+            if (wanted.count(card->cuda_index()) || !card->drains_for_image_family(family)) continue;
+            open.push_back(card);
         }
+        std::ranges::stable_sort(open, [&](const Gpu* a, const Gpu* b) {
+            const bool held_a = a->image_family_demanded() == family, held_b = b->image_family_demanded() == family;
+            if (held_a != held_b) return held_a;
+            return a->occupied_lane_count() < b->occupied_lane_count();
+        });
+        for (std::size_t i = 0; i < open.size() && i < static_cast<std::size_t>(waiting); ++i)
+            wanted[open[i]->cuda_index()] = family;
+    }
+    for (auto* card : cards) {
+        const auto found = wanted.find(card->cuda_index());
+        const auto now = found == wanted.end() ? ModelFamily::Unknown : found->second;
         const auto was = card->image_family_demanded();
-        if (was == wanted) continue;
-        card->set_image_family_demanded(wanted);
-        if (wanted != ModelFamily::Unknown)
+        if (was == now) continue;
+        card->set_image_family_demanded(now);
+        if (now != ModelFamily::Unknown)
             spdlog::info("[family-drain] cuda:{} starts no new image job below {}: jobs of it wait at the bot",
-                         card->cuda_index(), family_to_string(wanted));
+                         card->cuda_index(), family_to_string(now));
         else
             spdlog::info("[family-drain] cuda:{} no longer drains for {}", card->cuda_index(), family_to_string(was));
     }

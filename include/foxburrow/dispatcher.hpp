@@ -635,6 +635,10 @@ public:
         // that was queued before it waits for a card of that kind, and only
         // then: a video this card does not serve is not ahead of the run here.
         std::vector<std::string> video_caps;
+        // The image families this card would be drained for if the bot said
+        // jobs of them wait (Gpu::drains_for_image_family). The bot names a
+        // burrow for a waiting job only where a card lists the job's family.
+        std::vector<std::string> drain_caps;
     };
     std::map<int, Opening> slot_openings() const;
     // slot_groups() == aggregate_slot_groups(slot_openings()). Exposed so one
@@ -645,16 +649,14 @@ public:
     static std::vector<SlotGroup> aggregate_slot_groups(const std::map<int, Opening>& openings);
 
     // Bot demand (wire v2 `demand`): per family, the jobs that wait at the bot
-    // with no opening anywhere and that this burrow could run, and the top
-    // queued model labels. Read by the image-family drain
-    // (SchedulerDriver::reconcile_image_family_demand). Entries older than
-    // ~5 s are ignored.
-    void set_demand(const std::map<std::string, int>& depths,
-                    const std::vector<std::string>& models);
-    // Fresh waiting depth for a family (0 if none / stale). Thread-safe.
+    // with no opening anywhere and that the bot names this burrow for. Read by
+    // the image-family drain (SchedulerDriver::reconcile_image_family_demand).
+    // Entries older than ~5 s are ignored.
+    void set_demand(const std::map<std::string, int>& depths);
+    // Fresh waiting depth for a family (0 if none / stale), or the live
+    // readiness hints for it if more: a job the bot holds until a card here is
+    // ready for its model waits for this burrow too. Thread-safe.
     int demand_for(const std::string& family) const;
-    // The top queued model labels the bot last reported (for drain prefetch).
-    std::vector<std::string> demand_models() const;
 
     // Count of authoritative slot_openings that can accept this capability
     // now. Lets the
@@ -741,7 +743,6 @@ private:
     // Bot demand hints (wire v2). Guarded; staleness-expired on read.
     mutable std::mutex demand_mu_;
     std::map<std::string, int> demand_depths_;
-    std::vector<std::string>   demand_models_;
     std::chrono::steady_clock::time_point demand_at_{};
 
     // The bot's cache map / readiness hints (host_warmer.hpp). Process-lifetime,

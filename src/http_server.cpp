@@ -3603,6 +3603,7 @@ nlohmann::json build_readiness_json(
         e["train_caps"] = op.train_caps;
         e["train_lane"] = op.train_lane;
         e["video_caps"] = op.video_caps;
+        e["drain_caps"] = op.drain_caps;
         nlohmann::json res = nlohmann::json::array();
         if (dev >= 0 && dev < static_cast<int>(foxburrow::Gpus::instance().card_count())) {
             auto& card = foxburrow::Gpus::instance().card(dev);
@@ -5596,10 +5597,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // Honest Slots (wire v2): per family, the jobs that wait at the bot
         // with no opening anywhere and that this burrow could run. Feeds the
         // image-family drain (SchedulerDriver::reconcile_image_family_demand).
-        // Optional `models` names the top queued checkpoints. Staleness-expired
-        // in the dispatcher (~5 s) so a disconnected bot can't pin a drain.
+        // Staleness-expired in the dispatcher (~5 s) so a disconnected bot
+        // can't pin a drain.
         std::map<std::string, int> depths;
-        std::vector<std::string> models;
         if (auto it = j.find("families"); it != j.end() && it->is_object()) {
             for (auto& [fam, d] : it->items()) {
                 if (d.is_number()) {
@@ -5609,11 +5609,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 }
             }
         }
-        if (auto it = j.find("models"); it != j.end() && it->is_array()) {
-            for (auto& m : *it)
-                if (m.is_string()) models.push_back(m.get<std::string>());
-        }
-        dispatcher.set_demand(depths, models);
+        dispatcher.set_demand(depths);
         nlohmann::json a;
         a["type"] = "ack";
         a["of"]   = "demand";

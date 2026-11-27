@@ -2930,11 +2930,9 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
     return n;
 }
 
-void Dispatcher::set_demand(const std::map<std::string, int>& depths,
-                            const std::vector<std::string>& models) {
+void Dispatcher::set_demand(const std::map<std::string, int>& depths) {
     std::lock_guard<std::mutex> lk(demand_mu_);
     demand_depths_ = depths;
-    demand_models_ = models;
     demand_at_ = std::chrono::steady_clock::now();
 }
 
@@ -2955,13 +2953,6 @@ int Dispatcher::demand_for(const std::string& family) const {
     // vanishes cannot pin a drain through them either.
     if (warmer_) depth = std::max(depth, warmer_->hinted_demand(family));
     return depth;
-}
-
-std::vector<std::string> Dispatcher::demand_models() const {
-    std::lock_guard<std::mutex> lk(demand_mu_);
-    if (std::chrono::steady_clock::now() - demand_at_ > std::chrono::seconds(5))
-        return {};
-    return demand_models_;
 }
 
 std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
@@ -3031,6 +3022,12 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             if (worker->gpu.capabilities_derived.count(name)
                 && std::find(served.begin(), served.end(), name) == served.end())
                 served.push_back(name);
+        }
+        // (once per card: at its first lane)
+        if (out[device].lanes == 1) {
+            for (const ModelFamily member : kImageFamilies)
+                if (card.drains_for_image_family(member))
+                    out[device].drain_caps.emplace_back(family_to_string(member));
         }
         if (!training_unseated && !video && card.training_owner().empty()) {
             auto& opening = out[device];

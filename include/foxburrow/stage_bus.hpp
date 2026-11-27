@@ -80,6 +80,20 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
 struct StageTimingRecord;
 void publish_stage_timing(const StageTimingRecord& rec);
 std::size_t stage_timing_checkpoint();
+
+// WORK A STAGE HANDS TO THREADS OF ITS OWN (LoRA files read side by side). Each
+// such thread sets a load context of its own and its rows are published from
+// there; the stage's thread, which only waits for them, knew nothing of it, so
+// the stage's own row counted that time again and reported no load (measured
+// 2026-11-26, job 990010732: two LoRAs read in 0.7 s and 5.6 s inside a
+// checkpoint stage whose row said 6.9 s of its own and load_ms 0).
+//
+// The worker takes what it timed BEFORE it clears its context; the stage's
+// thread adopts the lot after the join: the intervals count as its children
+// (exclusive_stage_timing) and the clock they cover, each moment once, as load.
+using StageTimedIntervals = std::vector<std::pair<std::int64_t, std::int64_t>>;
+StageTimedIntervals take_stage_timed_intervals();
+void adopt_stage_timed_intervals(const std::vector<StageTimedIntervals>& from_threads);
 StageTimingRecord exclusive_stage_timing(StageTimingRecord rec, std::size_t checkpoint);
 void set_stage_timing_members(std::vector<std::pair<std::string, std::string>> members);
 

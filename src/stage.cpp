@@ -280,6 +280,26 @@ TrainCoverScope::~TrainCoverScope() {
 
 std::size_t stage_timing_checkpoint() { return t_timed_intervals.size(); }
 
+StageTimedIntervals take_stage_timed_intervals() { return std::move(t_timed_intervals); }
+
+void adopt_stage_timed_intervals(const std::vector<StageTimedIntervals>& from_threads) {
+    if (!t_load_active) return;
+    StageTimedIntervals all;
+    for (const auto& intervals : from_threads)
+        all.insert(all.end(), intervals.begin(), intervals.end());
+    if (all.empty()) return;
+    std::sort(all.begin(), all.end());
+    // (the clock they cover: side-by-side reads overlap, and overlap is one stretch of waiting)
+    std::int64_t covered = 0;
+    auto cursor = all.front().first;
+    for (const auto& [a, b] : all) {
+        const auto from = std::max(a, cursor);
+        if (b > from) { covered += b - from; cursor = b; }
+    }
+    t_timed_intervals.insert(t_timed_intervals.end(), all.begin(), all.end());
+    t_load_total_ms += covered;
+}
+
 void set_stage_timing_members(std::vector<std::pair<std::string, std::string>> members) {
     t_timing_members = std::move(members);
 }
@@ -776,6 +796,15 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "bgremove")                return StageKind::BGREMOVE;
     if (op == "embed_load")              return StageKind::LOAD_EMBED;
     if (op == "embed")                   return StageKind::EMBED;
+    // The host-storage preparation ahead of a GPU stage (<stage op>_load:
+    // GenerateStageStoragePrep, and the tag, bgremove and upscale preps). It
+    // reads what the stage needs into host memory on the CPU lane. Unmapped, it
+    // was the largest group of UNKNOWN rows there is: 1,452 of the CPU lane's
+    // 1,558 rows in the test bot's last 140 jobs (2026-11-26), 148 s of work
+    // with no name. Last, so that a named load above keeps its own kind.
+    if (constexpr std::string_view load{"_load"};
+        op.size() > load.size() && op.substr(op.size() - load.size()) == load)
+        return StageKind::LOAD_CHECKPOINT;
     return StageKind::UNKNOWN;
 }
 

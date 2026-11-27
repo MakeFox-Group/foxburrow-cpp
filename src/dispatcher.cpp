@@ -1231,6 +1231,8 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 auto* transaction = ModelPool::current_transaction();
                 const auto load_context = current_stage_load_context();
                 std::vector<std::exception_ptr> failures(resolved_loras.size());
+                // (what each reader timed on rows of its own, for this stage's row: stage_bus.hpp)
+                std::vector<StageTimedIntervals> timed(resolved_loras.size());
                 std::vector<std::thread> readers;
                 readers.reserve(resolved_loras.size());
                 for (std::size_t i = 0; i < resolved_loras.size(); ++i)
@@ -1246,9 +1248,13 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                             masters[i] = lora_master_handle(lora.source.path, "sdxl", lora.name, false,
                                 std::optional<FileContentIdentity>{lora.source});
                         } catch (...) { failures[i] = std::current_exception(); }
-                        if (load_context.active) clear_stage_load_context();
+                        if (load_context.active) {
+                            timed[i] = take_stage_timed_intervals();
+                            clear_stage_load_context();
+                        }
                     });
                 for (auto& reader : readers) reader.join();
+                adopt_stage_timed_intervals(timed);
                 for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
             }
             for (std::size_t i = 0; i < resolved_loras.size(); ++i) {
@@ -1732,6 +1738,8 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             auto* transaction = ModelPool::current_transaction();
             const auto load_context = current_stage_load_context();
             std::vector<std::exception_ptr> failures(loras_kept.size());
+            // (what each reader timed on rows of its own, for this stage's row: stage_bus.hpp)
+            std::vector<StageTimedIntervals> timed(loras_kept.size());
             std::vector<std::thread> readers;
             readers.reserve(loras_kept.size());
             for (std::size_t i = 0; i < loras_kept.size(); ++i)
@@ -1745,9 +1753,13 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
                         CpuMeter::Scope cpu(stage_load_stage_id());
                         loras_resolved[i] = {lora_master(lora_paths[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
                     } catch (...) { failures[i] = std::current_exception(); }
-                    if (load_context.active) clear_stage_load_context();
+                    if (load_context.active) {
+                        timed[i] = take_stage_timed_intervals();
+                        clear_stage_load_context();
+                    }
                 });
             for (auto& reader : readers) reader.join();
+            adopt_stage_timed_intervals(timed);
             for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
         }
         req.loras          = std::move(loras_kept);

@@ -95,12 +95,17 @@ private:
 // several jobs share (a batch) is left alone unless every job in it is the
 // named one. An arming that is not used within ten minutes is dropped.
 //
+// ONE KIND, an ordinary stage failure. It is thrown as a stage starts for the
+// first time and never on the runner's own second try of a stage. There is no
+// out-of-memory kind: the runner answers that text by unloading every other
+// job's model from the card and running the stage again, which fails nobody
+// and costs the others their models (audit of bb8575c5, which offered one).
+//
 // This replaces the FOX_DEBUG build's [defaults] test_fault_inject, which
 // failed the first stage that ran after start, whoever's it was: on 2026-11-27
 // that was a production user's video, nine seconds after the daemon came up.
 // There is no way left to arm a failure without naming the job.
-enum class TestFault { StageFailure, Oom };
-void arm_test_fault(const std::string& job_id, TestFault kind);
+void arm_test_fault(const std::string& job_id);
 // Whether one was armed for the job; it is armed no longer.
 bool disarm_test_fault(const std::string& job_id);
 

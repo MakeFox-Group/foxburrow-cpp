@@ -8082,7 +8082,7 @@ void handle_one_request(
             // under another. The response lists exactly what was applied.
             if (req.method() == http::verb::post && path_only == "/admin/test_fault") {
                 // A failure made on purpose for ONE NAMED JOB (gpu_runner.hpp, arm_test_fault):
-                //   {"job_id": "<id>", "kind": "stage_failure" | "oom" | "none"}
+                //   {"job_id": "<id>", "kind": "stage_failure" | "none"}
                 // "none" takes an arming back. There is no form of this without a job id.
                 nlohmann::json out;
                 try {
@@ -8092,19 +8092,18 @@ void handle_one_request(
                     if (job_id.empty()) throw std::invalid_argument("job_id is empty");
                     if (kind == "none") {
                         out["status"] = foxburrow::disarm_test_fault(job_id) ? "disarmed" : "not_armed";
-                    } else if (kind == "stage_failure" || kind == "oom") {
-                        foxburrow::arm_test_fault(job_id, kind == "oom" ? foxburrow::TestFault::Oom
-                                                                        : foxburrow::TestFault::StageFailure);
+                    } else if (kind == "stage_failure") {
+                        foxburrow::arm_test_fault(job_id);
                         out["status"] = "armed";
                     } else {
-                        throw std::invalid_argument("kind must be stage_failure, oom or none");
+                        throw std::invalid_argument("kind must be stage_failure or none");
                     }
                     out["job_id"] = job_id;
                 } catch (const std::exception& e) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::bad_request,
                         std::string("test_fault: ") + e.what()
-                            + " (body: {\"job_id\": \"<id>\", \"kind\": \"stage_failure\"|\"oom\"|\"none\"})",
+                            + " (body: {\"job_id\": \"<id>\", \"kind\": \"stage_failure\"|\"none\"})",
                         "bad_request");
                     write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;

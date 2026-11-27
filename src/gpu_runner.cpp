@@ -52,22 +52,21 @@
 
 namespace foxburrow {
 namespace {
-struct ArmedTestFault { TestFault kind; std::chrono::steady_clock::time_point armed; };
 std::mutex g_test_fault_mu;
-std::unordered_map<std::string, ArmedTestFault> g_test_faults;
+// (job id -> when it was armed)
+std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_test_faults;
 // (how many are armed: the stage path reads this and nothing else when none is)
 std::atomic<int> g_test_fault_count{0};
 constexpr auto kTestFaultKept = std::chrono::minutes(10);
 }  // namespace
 
-void arm_test_fault(const std::string& job_id, TestFault kind) {
+void arm_test_fault(const std::string& job_id) {
     std::lock_guard lock(g_test_fault_mu);
     const auto now = std::chrono::steady_clock::now();
-    std::erase_if(g_test_faults, [&](const auto& entry) { return now - entry.second.armed > kTestFaultKept; });
-    g_test_faults[job_id] = ArmedTestFault{kind, now};
+    std::erase_if(g_test_faults, [&](const auto& entry) { return now - entry.second > kTestFaultKept; });
+    g_test_faults[job_id] = now;
     g_test_fault_count.store(static_cast<int>(g_test_faults.size()), std::memory_order_release);
-    spdlog::warn("[test-fault] armed for job {} ({}): its next stage on a card fails, once",
-                 job_id, kind == TestFault::Oom ? "out of memory" : "stage failure");
+    spdlog::warn("[test-fault] armed for job {}: its next stage on a card fails, once", job_id);
 }
 
 bool disarm_test_fault(const std::string& job_id) {
@@ -84,19 +83,16 @@ static void throw_armed_test_fault(const Stage& stage) {
     // (a batch fails as one: it is left alone unless every job in it is the named one)
     for (const auto& member : stage.composite_members())
         if (member->job_id() != stage.job_id()) return;
-    TestFault kind;
     {
         std::lock_guard lock(g_test_fault_mu);
         const auto found = g_test_faults.find(stage.job_id());
         if (found == g_test_faults.end()) return;
-        const bool stale = std::chrono::steady_clock::now() - found->second.armed > kTestFaultKept;
-        kind = found->second.kind;
+        const bool stale = std::chrono::steady_clock::now() - found->second > kTestFaultKept;
         g_test_faults.erase(found);
         g_test_fault_count.store(static_cast<int>(g_test_faults.size()), std::memory_order_release);
         if (stale) return;
     }
     spdlog::warn("[test-fault] failing stage {} of job {} on purpose", stage.id(), stage.job_id());
-    if (kind == TestFault::Oom) throw std::runtime_error("CUDA out of memory [TEST]");
     throw std::runtime_error("simulated stage failure [TEST]");
 }
 }  // namespace foxburrow
@@ -570,6 +566,9 @@ void GpuRunner::loop() {
         // The actual run + completion. Retryable: a stage is functional
         // (inputs → outputs), so on an OOM we can free the card and run it
         // again from scratch.
+        // (whether the armed test failure has been looked for: on the stage's first run only, never
+        // on the runner's second try of it after an out-of-memory)
+        bool test_fault_looked_for = false;
         auto run_and_finish = [&]() {
             // GPU-split: pin this lane's work to its own CUDA stream so concurrent
             // lanes on the same physical card overlap on the hardware. When not split
@@ -583,7 +582,7 @@ void GpuRunner::loop() {
                 // a no-op for every other job)
                 const foxburrow::TrainCoverScope train_cover(stage.job_id(), stage.op_tag());
                 // (a failure armed on purpose for this very job: gpu_runner.hpp, arm_test_fault)
-                foxburrow::throw_armed_test_fault(stage);
+                if (!std::exchange(test_fault_looked_for, true)) foxburrow::throw_armed_test_fault(stage);
                 // Keep the execution registered through CUDA unwind and accounting.
                 // The tagger has its own lane but participates in the card's energy split.
                 struct TaggerRun {

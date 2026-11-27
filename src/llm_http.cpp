@@ -1062,6 +1062,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
 
     auto last_event = Clock::now();
     auto last_comment = Clock::now();
+    auto last_peer_look = Clock::now();
     for (;;) {
         // A client that left is looked for every kPeerPoll, streamed or not,
         // waiting its turn or running: one gone while it waited leaves the
@@ -1077,6 +1078,7 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             return false;
         }
         if (!event) {
+            last_peer_look = Clock::now();
             if (peer_gone(socket)) {
                 stream->cancel();
                 log_end("client left", prompt_cached, generated);
@@ -1102,6 +1104,20 @@ bool run_chat(tcp::socket& socket, unsigned version, bool keep_alive, LlmService
             continue;
         }
         last_event = Clock::now();
+        // BY THE CLOCK, NOT ONLY IN A LULL. The look above runs when a second passes
+        // with no event, and a reply in full flow has no such second: a reply that is
+        // not streamed writes nothing to the socket until its end, so nothing else
+        // would notice either. Measured 2026-11-26: the bot dropped a Prompt Assist
+        // request 3 s in (its user pressed Cancel) and the reply ran its whole 10 s,
+        // 1,454 tokens for nobody, ending "stop".
+        if (last_event - last_peer_look >= kPeerPoll) {
+            last_peer_look = last_event;
+            if (peer_gone(socket)) {
+                stream->cancel();
+                log_end("client left", prompt_cached, generated);
+                return false;
+            }
+        }
         if (event->kind == gemma4::GenerationEvent::Kind::Failed) {
             log_end("failed: " + event->error, event->cached_tokens, event->completion_tokens);
             if (sse) { chunk(Json::object(), "error", nullptr); return false; }

@@ -117,7 +117,8 @@ void set_convrot_force_grouped(bool on);
 //                  cuBLASLt's path on a 4070 SUPER (53-59 -> 139-177 T-ops/s), 2.8-3.4x on a
 //                  4070 Ti. It reads the weight as stored, [N, K] with K contiguous: never
 //                  `weight_transposed`. fp16 or bf16 activations, K a multiple of 128, N of
-//                  8, a per-output-channel scale, sm_89 or newer. A call outside that is an
+//                  8, a per-output-channel scale ([N]; cuBLASLt's path also takes one scale
+//                  for the tensor), a bias already in the activations' format, sm_89 or newer. A call outside that is an
 //                  error, not a quiet cuBLASLt run: a model asks for this kernel by name.
 enum class Int8Gemm { CublasLt, HandWritten };
 
@@ -134,7 +135,7 @@ bool has_hand_written_int8_gemm(torch::Device device);
 // multiplies by, made once by the caller (int8_convrot_transposed) for several
 // calls in a row; otherwise each call makes that copy for itself.
 //
-// `gemm`: which kernel multiplies (Int8Gemm below).
+// `gemm`: which kernel multiplies (Int8Gemm above).
 torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                                   const torch::Tensor& weight,
                                   const torch::Tensor& weight_scale,

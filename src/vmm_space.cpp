@@ -2671,6 +2671,25 @@ void VmmSpace::note_overdraft_locked_(ExecutionClaim& claim, std::size_t kind, s
                      "funded beyond the plan (planner defect to fix)",
             device_, claim.owner ? *claim.owner : std::string{}, kind < 3 ? kKinds[kind] : "?",
             bytes, planned, claim.budget.bytes[kind]);
+        // WHAT THE STAGE HOLDS AT THAT MOMENT, largest first: the plan was built from a
+        // trace of the same code, so the span the trace did not have is in this list. (The
+        // warning alone named a defect and nothing to look at.)
+        std::vector<std::pair<std::size_t, const FundedSpan*>> held;
+        std::size_t total = 0;
+        for (const auto& [base, span] : funded_spans_) {
+            (void)base;
+            if (span.owner != claim.owner || static_cast<std::size_t>(span.kind) != kind) continue;
+            held.emplace_back(span.bytes, &span);
+            total += span.bytes;
+        }
+        std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string listed;
+        for (std::size_t i = 0; i < held.size() && i < 24; ++i)
+            listed += fmt::format("{}{}{}", i ? ", " : "", held[i].first,
+                                  held[i].second->resource.empty() ? "" : "(" + held[i].second->resource + ")");
+        spdlog::warn("[execution-overdraft] dev={} owner={} holds {} {} span(s), {} byte(s), the largest: {}",
+            device_, claim.owner ? *claim.owner : std::string{}, held.size(), kind < 3 ? kKinds[kind] : "?",
+            total, listed);
     } catch (...) {}
 }
 

@@ -510,16 +510,36 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                                    " weight scale(s)");
         if (!has_hand_written_int8_gemm(input.device()))
             throw std::runtime_error("int8-convrot: the hand-written GEMM needs an sm_89 or newer card");
+        // The kernel reads the bias in the output's format and adds it in fp32 before the one
+        // rounding. A bias in another format would be rounded to it first (cuBLASLt's path adds
+        // an fp32 bias unrounded): refused rather than computed differently.
+        const bool biased = bias.defined() && bias.numel() > 0;
+        if (biased && bias.scalar_type() != dtype)
+            throw std::logic_error("int8-convrot: the hand-written GEMM takes its bias in the output's format (" +
+                                   std::string(c10::toString(dtype)) + "), not " +
+                                   std::string(c10::toString(bias.scalar_type())));
         auto column_scale = weight_scale.to(torch::kFloat32).reshape({-1}).contiguous();
         auto out = at::empty({M, N}, input.options());
         torch::Tensor bias_out;
-        if (bias.defined() && bias.numel() > 0) bias_out = bias.to(dtype).contiguous();
+        if (biased) bias_out = bias.contiguous();
         if (!input.is_meta()) {
             const torch::Tensor none;
-            if (!sdxl_fp8::gemm(q, weight.contiguous(), rs.reshape({-1}), column_scale, bias_out, none,
-                                sdxl_fp8::Epilogue::Plain, out))
-                throw std::logic_error("int8-convrot: the hand-written GEMM refused a call its conditions cover "
-                                       "(operand alignment, device or contiguity)");
+            const auto stored = weight.contiguous();
+            if (!sdxl_fp8::gemm(q, stored, rs.reshape({-1}), column_scale, bias_out, none,
+                                sdxl_fp8::Epilogue::Plain, out)) {
+                // What is left of sdxl_fp8::gemm's conditions once the checks above passed: an
+                // operand on another device, or one not 16-byte aligned (the arena places every
+                // allocation on kAlign = 512). Named, so a refusal says which.
+                const auto at16 = [](const torch::Tensor& t) {
+                    return reinterpret_cast<std::uintptr_t>(t.const_data_ptr()) % 16;
+                };
+                throw std::logic_error(
+                    "int8-convrot: the hand-written GEMM refused a call its conditions cover: activation on " +
+                    q.device().str() + " (address mod 16 = " + std::to_string(at16(q)) + "), weight on " +
+                    stored.device().str() + " (" + std::to_string(at16(stored)) + "), output on " +
+                    out.device().str() + " (" + std::to_string(at16(out)) + "), scales on " +
+                    rs.device().str() + " / " + column_scale.device().str());
+            }
         }
         shape.back() = N;
         return out.reshape(shape);

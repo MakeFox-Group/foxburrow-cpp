@@ -593,7 +593,7 @@ std::size_t placed_bytes(std::size_t bytes) { return (bytes + kBakePlacement - 1
 
 struct MossBakeModule {
     std::string name;
-    std::int64_t out = 0, in = 0;     // N, K: the true (unpadded) linear
+    std::int64_t out = 0, in = 0;     // N, K of the linear
     bool int8 = false, bias = false;
     std::size_t destination = 0;      // host bytes of its merged tensors
     std::size_t device = 0;           // card working set of its merge
@@ -1428,7 +1428,26 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     impl_->dit_merged = baked_key.has_value();
     // The merged copy's master pulled back to the host (a no-op when another
     // lane or card already published it).
-    if (merge && !impl_->device.is_meta()) publish_merged_dit(prepared, *pending, master, merge_modules, *impl_->dit);
+    if (merge && !impl_->device.is_meta()) {
+        publish_merged_dit(prepared, *pending, master, merge_modules, *impl_->dit);
+        // THE MERGE'S SCRATCH MUST BE GONE BEFORE THE FIRST FORWARD. The stage's plan
+        // holds the larger of the merge's working set and the sampling's peak, not
+        // their sum. The merge's freed blocks do not leave on their own: they sit
+        // cached in the stage's workspace pool, still funded, for a reuse the
+        // sampling never makes (its tensors are other sizes). Measured 2026-11-26 with
+        // the pool's spans listed at the first overdraft: 192, 192, 108 and 108 MiB of
+        // fp32 rows, the feed-forward's and the attention's, in a 630 MiB plan with
+        // 8 MiB left at the first forward; the job finished 166 MiB over plan across 16
+        // allocations. The pool is closed here and its cached blocks retire; the first
+        // forward opens a fresh one (as the tagger does between jobs,
+        // retire_execution_pool). The lane's stream is quiet: the pull-back above
+        // waited for its transfers.
+        if (auto* arena = Gpus::instance().card(impl_->device.index()).arena(); arena != nullptr) {
+            if (const auto& execution = fb::ExecutionScope::current()) arena->retire_execution_pool(*execution);
+            const auto settled = arena->settle_wait_all();
+            spdlog::info("[moss-bake] merge scratch retired before sampling ({} MiB settled)", settled >> 20);
+        }
+    }
     spdlog::info("[moss-dit-plan] job={} representation={} weights={} depth={} cuda={}",
         stage_load_job_id(), streamed ? "streamed" : "resident", config.int8 ? "int8-convrot" : "dense",
         depth, impl_->device.index());

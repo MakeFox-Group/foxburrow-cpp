@@ -1,4 +1,7 @@
 #include "foxburrow/config.hpp"
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/gpu_class.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/model_registry.hpp"
 
 #include <cuda_runtime.h>
@@ -189,6 +192,27 @@ void apply_gpu_model_gates(
         if (warn) {
             spdlog::info("gpu '{}': not advertising 'h3' — the op-set allows it but "
                          "no MiniMax-H3 DiT is installed ([dirs] h3)", g.name);
+        }
+    }
+    // MOSS NEEDS sm_89. Its INT8 linears run the hand-written s8 GEMM
+    // (int8_convrot.hpp, Int8Gemm::HandWritten), which has no path on an older
+    // card: a MOSS stage planned there fails ("needs an sm_89 or newer card"),
+    // every time, and nothing would stop the bot routing the next one to it.
+    // Not advertised there, and gpu_allows_op refuses its stages (the raw deny
+    // list, as an operator's own `deny_capabilities = moss` would).
+    if (g.capabilities_derived.count("moss") || g.capabilities_derived.count("moss_hires")) {
+        const auto cards = Gpus::initialised() ? Gpus::instance().all() : std::vector<Gpu*>{};
+        for (const auto* card : cards) {
+            if (!card || card->uuid() != g.uuid) continue;
+            const auto cls = GpuClass::of(*card);
+            if (cls.cc() >= 89) break;
+            g.capabilities_derived.erase("moss");
+            g.capabilities_derived.erase("moss_hires");
+            g.deny_capabilities.insert("moss");
+            if (warn)
+                spdlog::info("gpu '{}': not advertising 'moss' — its INT8 GEMM needs sm_89 and this card is sm_{}",
+                             g.name, cls.cc());
+            break;
         }
     }
     // EMBED likewise: no vision tower and no text embedder ([dirs] embedders),

@@ -10,11 +10,9 @@
 // gated producer every job uses (load_checkpoint_pooled_master), and into a
 // retention PREFERENCE on the pool's eviction order (ModelPool::set_wanted_lookup).
 //
-// Modelled on the slot-drain path (owner addendum 2026-09-03): a live hint for a
-// family counts as demand for that family in Dispatcher::demand_for, so a card
-// that cannot advertise the family drains toward it exactly as the bot's
-// `demand` frame makes it; readiness is then advertised per (card, model) in
-// status_update.readiness and the bot dispatches when it sees an opening.
+// Readiness is advertised per (card, model) in status_update.readiness and the
+// bot dispatches when it sees an opening. (A hint clears no card for its
+// family: the image-family drain reads the bot's `demand` frame alone.)
 //
 // What this is NOT: a VRAM pin, a host pin, or a reservation. Everything here
 // is a preference with a lease — past the lease wanted_rank() answers 0 for
@@ -97,8 +95,6 @@ public:
     // host_full | not_ready | failed | unknown_model | unsupported.
     HintAck set_hint(const std::string& hint_id, const std::string& stem, int ttl_ms);
     bool    cancel_hint(const std::string& hint_id);
-    // Live hints for `family` — the drain rule's demand term.
-    int     hinted_demand(std::string_view family) const;
     // Live hints naming `stem` (readiness advert: which models the bot is waiting on).
     bool    hinted(std::string_view stem) const;
 

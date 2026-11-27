@@ -775,59 +775,84 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
 
 // A card that runs one image family at a time keeps the family it is on for as
 // long as jobs of it keep arriving, and a job of another family would wait for
-// it to fall idle by chance. When the bot says jobs of an image family wait
-// with no opening anywhere and names this burrow for them (the `demand` frame;
-// the bot names one burrow per job, one whose readiness lists the family in a
-// card's drain_caps), as many cards as there are such jobs start no new job of
-// a lower-priority image family: the ones they have finish, the opening for
-// the waiting family appears, and the bot sends the job. The cards chosen are
-// those that run the family and refuse it only because another image family
-// holds them, the ones nearest to free first. A card stays chosen, idle, until
-// a job of the family has it or the bot stops saying the jobs wait (~5 s
-// without news): freed and offered to every family again, it would be taken by
-// the family it had just been cleared of before the waiting job arrived.
-//
-// A job of the family this burrow has accepted and that has no card yet waits
-// in the same way, and counts with the bot's: two bots, or two claims a moment
-// apart, can each be given the one opening a card showed.
+// it to fall idle by chance. Cards are freed for the jobs of an image family
+// that wait:
+//   - a job this burrow has accepted that no card would start now (two bots,
+//     or two claims a moment apart, can each be given the one opening a card
+//     showed): a card it may run on (its pin, the lane's models);
+//   - the jobs the bot says wait with no opening anywhere and names this
+//     burrow for (the `demand` frame; one burrow per job, one whose readiness
+//     lists the family in a card's drain_caps), less the ones accepted here
+//     since, which the bot's next frame no longer counts.
+// A card chosen starts no new job of a lower-priority image family: the ones
+// it has finish, the opening for the waiting family appears, and the job is
+// placed or the bot sends it. The cards are those Gpu::drains_for_image_family
+// allows, the ones already chosen first, then the nearest to free, and each
+// is charged as many jobs as it runs of the family at once. A card stays
+// chosen, idle, until a job of the family has it or nothing waits any more (the
+// bot's count goes stale after ~5 s without news): freed and offered to every
+// family again, it would be taken by the family it had just been cleared of
+// before the waiting job arrived.
 void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
     auto* dispatcher = dispatcher_for_generate();
     const auto cards = Gpus::instance().all();
-    std::unordered_map<ModelFamily, int> accepted;
-    for (const auto& base : wq.list_jobs()) {
-        const auto* job = dynamic_cast<const GenerateJob*>(base.get());
-        if (!job || image_family_priority(job->family()) <= 0) continue;
-        const auto state = job->state();
-        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
-        const bool placed = std::ranges::any_of(cards, [&](const Gpu* card) {
-            return card->has_job_reservation(job->id(), job->attempt_id());
-        });
-        if (!placed) ++accepted[job->family()];
-    }
+    // (what a card is doing, read once: it changes under the sort otherwise)
+    struct Seat { Gpu* card; ModelFamily held; std::size_t occupied; int room; };
     std::unordered_map<int, ModelFamily> wanted;
     std::vector<ModelFamily> families(kImageFamilies.begin(), kImageFamilies.end());
     std::erase_if(families, [](ModelFamily family) { return image_family_priority(family) <= 0; });
     std::ranges::stable_sort(families, [](ModelFamily a, ModelFamily b) {
         return image_family_priority(a) > image_family_priority(b);
     });
+    const auto jobs = wq.list_jobs();
     for (const ModelFamily family : families) {
         if (!dispatcher) break;
+        const auto* traits = FamilyRegistry::instance().find(family);
+        if (!traits || !traits->defining_stage) continue;
         const auto name = std::string(family_to_string(family));
-        const auto here = accepted.find(family);
-        const int waiting = dispatcher->demand_for(name) + (here == accepted.end() ? 0 : here->second);
-        if (waiting <= 0) continue;
-        std::vector<Gpu*> open;
+        const auto may_run = [&](const Gpu& card, const GenerateJob& job) {
+            const auto pin = job.pinned_gpu();
+            for (const int lane : card.lane_indices())
+                if ((!pin || *pin == lane) && gpu_op_allowed(lane, traits->defining_stage)
+                    && gpu_model_allowed(lane, job.primary_model().label)) return true;
+            return false;
+        };
+        std::vector<Seat> seats;
         for (auto* card : cards) {
             if (wanted.count(card->cuda_index()) || !card->drains_for_image_family(family)) continue;
-            open.push_back(card);
+            const int limit = card->max_parallel_for(name);
+            seats.push_back({card, card->image_family_demanded(), card->occupied_lane_count(),
+                             limit > 0 ? limit : static_cast<int>(card->lane_indices().size())});
         }
-        std::ranges::stable_sort(open, [&](const Gpu* a, const Gpu* b) {
-            const bool held_a = a->image_family_demanded() == family, held_b = b->image_family_demanded() == family;
-            if (held_a != held_b) return held_a;
-            return a->occupied_lane_count() < b->occupied_lane_count();
+        std::ranges::stable_sort(seats, [&](const Seat& a, const Seat& b) {
+            if ((a.held == family) != (b.held == family)) return a.held == family;
+            return a.occupied < b.occupied;
         });
-        for (std::size_t i = 0; i < open.size() && i < static_cast<std::size_t>(waiting); ++i)
-            wanted[open[i]->cuda_index()] = family;
+        const auto take = [&](const GenerateJob* job) {
+            for (auto& seat : seats) {
+                if (seat.room <= 0 || (job && !may_run(*seat.card, *job))) continue;
+                --seat.room;
+                wanted[seat.card->cuda_index()] = family;
+                return;
+            }
+        };
+        int accepted = 0;
+        for (const auto& base : jobs) {
+            const auto* job = dynamic_cast<const GenerateJob*>(base.get());
+            if (!job || job->family() != family) continue;
+            const auto state = job->state();
+            if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) continue;
+            if (std::ranges::any_of(cards, [&](const Gpu* card) {
+                    return card->has_job_reservation(job->id(), job->attempt_id());
+                })) continue;
+            ++accepted;
+            // (one a card would start now is not waiting: it has not reached its first claim)
+            if (std::ranges::any_of(cards, [&](const Gpu* card) {
+                    return may_run(*card, *job) && card->accepts_job_family(family, job->id(), job->attempt_id());
+                })) continue;
+            take(job);
+        }
+        for (int named = dispatcher->demand_for(name) - accepted; named > 0; --named) take(nullptr);
     }
     for (auto* card : cards) {
         const auto found = wanted.find(card->cuda_index());
@@ -836,7 +861,7 @@ void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
         if (was == now) continue;
         card->set_image_family_demanded(now);
         if (now != ModelFamily::Unknown)
-            spdlog::info("[family-drain] cuda:{} starts no new image job below {}: jobs of it wait at the bot",
+            spdlog::info("[family-drain] cuda:{} starts no new image job below {}: jobs of it wait for a card",
                          card->cuda_index(), family_to_string(now));
         else
             spdlog::info("[family-drain] cuda:{} no longer drains for {}", card->cuda_index(), family_to_string(was));
@@ -1853,8 +1878,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         if (counted) count.fetch_add(1, std::memory_order_acq_rel);
         try {
-            prep_tasks_.start([this, stage, load, counted, ticket = deferred ? deferred->ticket : nullptr] {
-                try { run_prep_on_cpu(stage, ticket); }
+            prep_tasks_.start([this, stage, load, counted, ticket = deferred ? deferred->ticket : nullptr,
+                               since = deferred ? std::optional{deferred->since} : std::nullopt] {
+                try { run_prep_on_cpu(stage, ticket, since); }
                 catch (const std::exception& e) {
                     try { WorkQueue::instance().on_stage_failed(stage->id(), e.what()); } catch (...) {}
                 } catch (...) {
@@ -2571,7 +2597,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
 }
 
 void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
-                                     std::shared_ptr<HostAdmissionTicket> ticket) {
+                                     std::shared_ptr<HostAdmissionTicket> ticket,
+                                     std::optional<std::chrono::steady_clock::time_point> deferred_since) {
     HostPreparationScope preparation_scope(std::move(ticket));
     auto& wq = WorkQueue::instance();
     int home = 0;
@@ -2612,10 +2639,19 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         wq.on_stage_complete(s->id());
     } catch (const HostCapacityUnavailable& e) {
         clear_stage_load_context();
+        const auto now = std::chrono::steady_clock::now();
+        const auto since = deferred_since.value_or(now);
+        if (now - since > kHostDeferralLimit) {
+            spdlog::warn("[prep] {} refused host RAM for {} s: fails, for another burrow to take ({})", s->id(),
+                         std::chrono::duration_cast<std::chrono::seconds>(now - since).count(), e.what());
+            wq.on_stage_failed(s->id(), std::string("accept: host RAM for this job's models was not granted in ")
+                + std::to_string(kHostDeferralLimit.count()) + " s on this burrow (" + e.what() + ")");
+            return;
+        }
         {
             std::lock_guard lock(mu_);
             host_deferred_[s->id()] = HostDeferred{e.pool, e.requested_bytes, s, e.missing_key, e.ticket,
-                                                  e.ready_after_publication, e.transaction_can_admit};
+                                                  e.ready_after_publication, e.transaction_can_admit, since};
         }
         if (s->set_state(StageState::Ready))
             spdlog::info("[prep] {} deferred for physical host capacity: {}", s->id(), e.what());

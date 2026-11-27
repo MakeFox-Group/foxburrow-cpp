@@ -2477,6 +2477,11 @@ bool Gpu::image_family_excluded(ModelFamily family) const {
 
 bool Gpu::drains_for_image_family(ModelFamily family) const {
     if (image_family_priority(family) <= 0) return false;
+    // (a card that is given to video, to EMBED or to a training run, or that
+    // is off or being defragmented, takes no job of the family whatever it is
+    // cleared of: accepts_job_family)
+    if (video_demanded() || embed_exclusive() || !training_owner().empty()
+        || power_status() != Power::Online || defragging()) return false;
     const auto* traits = FamilyRegistry::instance().find(family);
     if (!traits || !traits->defining_stage) return false;
     const auto name = std::string(family_to_string(family));

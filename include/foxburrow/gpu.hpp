@@ -480,9 +480,10 @@ public:
     // with this one, are more than the card may run at once.
     [[nodiscard]] bool image_family_excluded(ModelFamily family) const;
     // Whether this card could be drained for jobs of this image family now: it
-    // runs the family, some image family is below it (image_family_priority),
-    // and either it is refused here by the image_families limit alone, or the
-    // card is already draining for it and no job of it has the card yet.
+    // is on, not given to video, EMBED or training, it runs the family, some
+    // image family is below it (image_family_priority), and either it is
+    // refused here by the image_families limit alone, or the card is already
+    // draining for it and no job of it has the card yet.
     [[nodiscard]] bool drains_for_image_family(ModelFamily family) const;
     // Held for EMBED (owner, 2026-10-16; LLM_DESIGN §4.3): a raw image at the
     // LLM endpoint needs an encoding. Jobs already reserved here finish; no

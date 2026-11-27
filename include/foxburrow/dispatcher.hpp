@@ -653,9 +653,9 @@ public:
     // the image-family drain (SchedulerDriver::reconcile_image_family_demand).
     // Entries older than ~5 s are ignored.
     void set_demand(const std::map<std::string, int>& depths);
-    // Fresh waiting depth for a family (0 if none / stale), or the live
-    // readiness hints for it if more: a job the bot holds until a card here is
-    // ready for its model waits for this burrow too. Thread-safe.
+    // Fresh waiting depth for a family (0 if none / stale). Thread-safe. (A
+    // readiness hint is not counted: the bot hints several burrows for one
+    // job, and each would clear a card for it.)
     int demand_for(const std::string& family) const;
 
     // Count of authoritative slot_openings that can accept this capability

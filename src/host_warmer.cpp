@@ -347,15 +347,6 @@ bool HostWarmer::cancel_hint(const std::string& hint_id) {
     return true;
 }
 
-int HostWarmer::hinted_demand(std::string_view family) const {
-    std::lock_guard lk(mu_);
-    const auto now = std::chrono::steady_clock::now();
-    int n = 0;
-    for (const auto& [id, h] : hints_)
-        if (h.deadline > now && h.family == family) ++n;
-    return n;
-}
-
 bool HostWarmer::hinted(std::string_view stem) const {
     std::lock_guard lk(mu_);
     const auto now = std::chrono::steady_clock::now();

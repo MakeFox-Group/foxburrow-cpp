@@ -38,6 +38,26 @@ public:
     ~HostPreparationScope();
     HostPreparationScope(const HostPreparationScope&) = delete;
     HostPreparationScope& operator=(const HostPreparationScope&) = delete;
+    // The calling thread's preparation, or null.
+    [[nodiscard]] static HostPreparationScope* current() noexcept;
+    // A HELPER THREAD inside the current thread's preparation. The scope is
+    // thread-local, and with it the preparation's turn in the admission queue:
+    // a worker the preparation fans out to (parallel LoRA master reads)
+    // reserved as a newcomer, behind every waiter, the preparation's own
+    // ticket among them. A job with two LoRAs that had once been deferred was
+    // then refused by its own place in the queue on every retry, for as long
+    // as it lived, with room free (maltose, 2026-11-27: four jobs, the oldest
+    // 46 minutes), and every cold read behind it was refused meanwhile. The
+    // owning thread's scope must outlive every attached helper.
+    class Attach {
+    public:
+        explicit Attach(HostPreparationScope* scope);
+        ~Attach();
+        Attach(const Attach&) = delete;
+        Attach& operator=(const Attach&) = delete;
+    private:
+        HostPreparationScope* previous_;
+    };
 private:
     friend class ModelPool;
     HostPreparationScope* previous_ = nullptr;

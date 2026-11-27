@@ -1229,6 +1229,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 }
             } else {
                 auto* transaction = ModelPool::current_transaction();
+                auto* preparation = HostPreparationScope::current();
                 const auto load_context = current_stage_load_context();
                 std::vector<std::exception_ptr> failures(resolved_loras.size());
                 // (what each reader timed on rows of its own, for this stage's row: stage_bus.hpp)
@@ -1239,6 +1240,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                     readers.emplace_back([&, i] {
                         try {
                             ModelPool::TransactionAttach attach(transaction);
+                            HostPreparationScope::Attach turn(preparation);
                             if (load_context.active)
                                 set_stage_load_context(load_context.job_id,
                                     load_context.stage_id + "#lora" + std::to_string(i), -1,
@@ -1736,6 +1738,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
                 loras_resolved[i] = {lora_master(lora_paths[i], want_arch, loras_kept[i].name), loras_kept[i].scale};
         } else {
             auto* transaction = ModelPool::current_transaction();
+            auto* preparation = HostPreparationScope::current();
             const auto load_context = current_stage_load_context();
             std::vector<std::exception_ptr> failures(loras_kept.size());
             // (what each reader timed on rows of its own, for this stage's row: stage_bus.hpp)
@@ -1746,6 +1749,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
                 readers.emplace_back([&, i] {
                     try {
                         ModelPool::TransactionAttach attach(transaction);
+                        HostPreparationScope::Attach turn(preparation);
                         if (load_context.active)
                             set_stage_load_context(load_context.job_id,
                                 load_context.stage_id + "#lora" + std::to_string(i), -1,
@@ -2946,12 +2950,6 @@ int Dispatcher::demand_for(const std::string& family) const {
             if (it != demand_depths_.end()) depth = it->second;
         }
     }
-    // A live readiness HINT is demand too (owner addendum: the hint is modelled
-    // on the slot-drain path). A job the bot is holding until some card here is
-    // ready for its model must make a card drain toward its family exactly as a
-    // queued job of that family does; hints carry their own ttl, so a bot that
-    // vanishes cannot pin a drain through them either.
-    if (warmer_) depth = std::max(depth, warmer_->hinted_demand(family));
     return depth;
 }
 

@@ -54,6 +54,11 @@ HostPreparationScope::HostPreparationScope(std::shared_ptr<HostAdmissionTicket> 
     host_preparation_scope = this;
 }
 HostPreparationScope::~HostPreparationScope() { host_preparation_scope = previous_; }
+HostPreparationScope* HostPreparationScope::current() noexcept { return host_preparation_scope; }
+HostPreparationScope::Attach::Attach(HostPreparationScope* scope) : previous_(host_preparation_scope) {
+    host_preparation_scope = scope;
+}
+HostPreparationScope::Attach::~Attach() { host_preparation_scope = previous_; }
 
 ModelPool::ModelPool(PoolId id, std::size_t size_bytes, bool forever)
     : ModelPool(std::move(id), size_bytes, forever, std::make_shared<HostLedger>(size_bytes)) {}

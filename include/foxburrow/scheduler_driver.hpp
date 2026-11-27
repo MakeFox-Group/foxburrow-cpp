@@ -166,7 +166,8 @@ private:
     void reconcile_train_demand(WorkQueue& wq);
     void run_stage_pool_tick(WorkQueue& wq);   // all ready GPU stages use this dispatch path
     void run_prep_on_cpu(const std::shared_ptr<Stage>& s,
-                         std::shared_ptr<HostAdmissionTicket> ticket = {});  // off-GPU CPU bake (no set_busy/bump_pending)
+                         std::shared_ptr<HostAdmissionTicket> ticket = {},
+                         std::optional<std::chrono::steady_clock::time_point> deferred_since = {});  // off-GPU CPU bake (no set_busy/bump_pending)
     void wake();
 
     EventBus&                events_;
@@ -212,7 +213,14 @@ private:
         std::shared_ptr<HostAdmissionTicket> ticket;
         std::function<bool()> ready_after_publication;
         std::function<bool()> transaction_can_admit;
+        // When the preparation was first refused: kept through its retries.
+        std::chrono::steady_clock::time_point since{};
     };
+    // A preparation refused host RAM is tried again when room can be made. One
+    // that is still refused this long after its first refusal fails as a
+    // capacity refusal ("accept:"), and the bot gives the job to another
+    // burrow: it does not wait here for ever (owner, 2026-11-27).
+    static constexpr std::chrono::seconds kHostDeferralLimit{60};
     std::unordered_map<StageId, HostDeferred> host_deferred_;
     // PLAN REPLAYS RUN ON THEIR OWN THREADS. One stage's first plan on a card
     // can take seconds (a training segment replays a whole optimiser step),

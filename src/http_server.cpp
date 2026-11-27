@@ -2948,12 +2948,10 @@ void ws_handle_claim(WSSession& session,
                                 const int eta = hk.eta_ms > 0 ? hk.eta_ms : pr.eta_ms;
                                 spdlog::info("[claim] job {} refused cold_model: '{}' not in host RAM "
                                              "(hint {}, eta {} ms)", job_id, p.model, hk.state, eta);
-                                // The registered hint is drain demand (demand_for) and
-                                // its read is now loading/pending: advertise both in
-                                // the next frame, as the WS hint handler does, instead
-                                // of at the heartbeat — the bot skips a burrow whose
-                                // frame shows the read, and the drain rule runs per
-                                // frame.
+                                // The registered hint's read is now loading/pending:
+                                // advertise it in the next frame, as the WS hint
+                                // handler does, instead of at the heartbeat — the
+                                // bot skips a burrow whose frame shows the read.
                                 dispatcher.fire_status_dirty();
                                 return err("cold_model",
                                     "checkpoint '" + p.model + "' is not in host RAM on this burrow ("
@@ -5700,7 +5698,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             if (hk.eta_ms > 0) a["eta_ms"] = hk.eta_ms;
         }
         session->push_json(a);
-        // A hint changes demand_for() (drain rule) and the readiness advert.
+        // A hint changes the readiness advert.
         dispatcher.fire_status_dirty();
     } else if (type == "result_ack") {
         // Bot confirms it received the binary

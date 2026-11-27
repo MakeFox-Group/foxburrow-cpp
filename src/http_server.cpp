@@ -5593,11 +5593,10 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["upcoming_count"]  = upcoming;
         session->push_json(a);
     } else if (type == "demand") {
-        // Honest Slots (wire v2): per-family queued-work depths from the bot.
-        // Feeds the drain rule (a card starving for a family it can't advertise
-        // right now stops offering competing families and drains toward it) and
-        // the learner's additive recovery. Optional `models` names the top
-        // queued checkpoints so a draining card can prefetch. Staleness-expired
+        // Honest Slots (wire v2): per family, the jobs that wait at the bot
+        // with no opening anywhere and that this burrow could run. Feeds the
+        // image-family drain (SchedulerDriver::reconcile_image_family_demand).
+        // Optional `models` names the top queued checkpoints. Staleness-expired
         // in the dispatcher (~5 s) so a disconnected bot can't pin a drain.
         std::map<std::string, int> depths;
         std::vector<std::string> models;

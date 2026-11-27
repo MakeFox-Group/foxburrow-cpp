@@ -155,6 +155,9 @@ private:
     // queues there, or fails at once when the burrow has no tagger for it.
     void place_tag_stage(const std::shared_ptr<Stage>& stage, const std::shared_ptr<Job>& owner);
     void reconcile_video_demand(WorkQueue& wq);
+    // Sets each card's image-family drain (Gpu::image_family_demanded) from the
+    // bot's count of jobs that wait with no opening anywhere.
+    void reconcile_image_family_demand();
     // Raw images at the LLM endpoint (owner, 2026-10-16): each exclusive EMBED
     // job is given a card, which finishes the jobs reserved on it and starts
     // nothing else until no EMBED is pending for it.

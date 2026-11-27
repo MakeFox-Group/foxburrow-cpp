@@ -1208,6 +1208,12 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "card is held for image embedding";
         return false;
     }
+    if (const auto wanted = image_family_demanded();
+        family_is_image(incoming_family) && !all_reserved
+        && image_family_priority(incoming_family) < image_family_priority(wanted)) {
+        reason = "card is draining for queued " + std::string(family_to_string(wanted)) + " work";
+        return false;
+    }
     if (family_is_image(incoming_family)) {
         const auto limit = max_parallel_.find("image_families");
         if (limit != max_parallel_.end()) {
@@ -2363,6 +2369,9 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     // before video can acquire the mutually exclusive whole-job reservation.
     if (family_is_image(family) && video_demanded()
         && (own.empty() || !job_reservations_.count(own))) return false;
+    // Draining for an image family of higher priority (image_family_demanded).
+    if (family_is_image(family) && (own.empty() || !job_reservations_.count(own))
+        && image_family_priority(family) < image_family_priority(image_family_demanded())) return false;
     if (family_is_image(family)) {
         const auto limit = max_parallel_.find("image_families");
         if (limit != max_parallel_.end()) {
@@ -2450,6 +2459,18 @@ void Gpu::set_max_parallel(std::map<std::string, int> caps) {
         spdlog::info("[cuda:{}] max_parallel {} = {}{}", cuda_index_, k, v,
                      v == 0 ? " (disabled on this card)" : "");
     }
+}
+
+bool Gpu::image_family_excluded(ModelFamily family) const {
+    if (!family_is_image(family)) return false;
+    std::lock_guard lk(stage_claim_mu_);
+    const auto limit = max_parallel_.find("image_families");
+    if (limit == max_parallel_.end()) return false;
+    std::set<std::string> families{std::string(family_to_string(family))};
+    for (const auto& [key, held] : job_reservations_)
+        if (family_is_image(family_from_string(held.family)))
+            families.insert(held.family);
+    return families.size() > static_cast<std::size_t>(limit->second);
 }
 
 int Gpu::max_parallel_for(const std::string& type) const {

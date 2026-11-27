@@ -1572,10 +1572,11 @@ inline int eff_batch_max(const GpuConfig& g, const DefaultsConfig& d) {
 // [defaults] or the card's own section wins.
 inline std::map<std::string, int>
 eff_max_parallel(const GpuConfig& g, const DefaultsConfig& d) {
-    // Built in: one video job and one MOSS-Image job per card (owner,
-    // 2026-11-23: never two MOSS jobs on one card). The INI may only lower
-    // these (video:1 is required, moss may be 0 to disable it on a card);
-    // parse_max_parallel refuses anything higher.
+    // Built in: one video job and one MOSS-Image job per card. video:1 is
+    // required (parse_max_parallel refuses anything else). moss:1 is the
+    // default only: a card's own moss:N raises it where N jobs fit (owner,
+    // 2026-11-27; two jobs with the same LoRA stack share one merged DiT, two
+    // with different stacks hold one each), and moss:0 disables it there.
     std::map<std::string, int> out = { {"video", 1}, {"moss", 1} };
     for (const auto& [k, v] : d.max_parallel) out[k] = v;
     for (const auto& [k, v] : g.max_parallel) out[k] = v;

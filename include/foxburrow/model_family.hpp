@@ -64,10 +64,23 @@ inline bool family_is_video(ModelFamily f) {
     return false;
 }
 
+// THE list of image families, as kVideoFamilies is of video.
+inline constexpr std::array<ModelFamily, 6> kImageFamilies{
+    ModelFamily::SDXL, ModelFamily::SD15, ModelFamily::ZImage,
+    ModelFamily::Flux2, ModelFamily::Anima, ModelFamily::Moss};
+
 inline bool family_is_image(ModelFamily f) {
-    return f == ModelFamily::SDXL || f == ModelFamily::SD15
-        || f == ModelFamily::ZImage || f == ModelFamily::Flux2
-        || f == ModelFamily::Anima || f == ModelFamily::Moss;
+    for (ModelFamily v : kImageFamilies)
+        if (v == f) return true;
+    return false;
+}
+
+// Which image family a card that runs one image family at a time
+// (max_parallel image_families) goes to first when jobs of several wait
+// (owner, 2026-11-27): MOSS-Image ahead of the other image families. Video is
+// ahead of every image family by its own drain (Gpu::video_demanded).
+inline int image_family_priority(ModelFamily f) {
+    return f == ModelFamily::Moss ? 1 : 0;
 }
 
 // The cap key a family shares with its group, or empty when it is capped only

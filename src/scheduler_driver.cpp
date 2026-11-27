@@ -371,6 +371,7 @@ void SchedulerDriver::loop() {
         const auto decompose_ms = pass_phase();
         reconcile_train_demand(wq);
         reconcile_video_demand(wq);
+        reconcile_image_family_demand();
         reconcile_embed_exclusive(wq);
         // (after the training reconcile, which is what stops a tagger being
         // withheld, and before placement: the tagger has its memory back
@@ -770,6 +771,45 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     });
     for (auto* card : gpus.all())
         card->set_video_demanded(assigned[card->cuda_index()] > 0 || held_cards.count(card->cuda_index()) > 0);
+}
+
+// A card that runs one image family at a time keeps the family it is on for as
+// long as jobs of it keep arriving, and a job of another family would wait for
+// it to fall idle by chance. When the bot says jobs of an image family wait
+// with no opening anywhere this burrow could give them (the `demand` frame),
+// a card that runs that family, and refuses it only because another image
+// family holds the card, starts no new job of a lower-priority image family:
+// the ones it has finish, the opening for the waiting family appears, and the
+// bot sends the job. The drain ends by itself once the card is free of the
+// other family, or the bot stops saying the jobs wait (~5 s without news).
+void SchedulerDriver::reconcile_image_family_demand() {
+    auto* dispatcher = dispatcher_for_generate();
+    for (auto* card : Gpus::instance().all()) {
+        ModelFamily wanted = ModelFamily::Unknown;
+        if (dispatcher) {
+            for (const ModelFamily family : kImageFamilies) {
+                if (image_family_priority(family) <= image_family_priority(wanted)) continue;
+                const auto* traits = FamilyRegistry::instance().find(family);
+                if (!traits || !traits->defining_stage) continue;
+                const auto name = std::string(family_to_string(family));
+                if (card->max_parallel_for(name) == 0) continue;
+                bool runs = false;
+                for (const int lane : card->lane_indices())
+                    runs = runs || gpu_op_allowed(lane, traits->defining_stage);
+                if (!runs || !card->image_family_excluded(family)) continue;
+                if (dispatcher->demand_for(name) <= 0) continue;
+                wanted = family;
+            }
+        }
+        const auto was = card->image_family_demanded();
+        if (was == wanted) continue;
+        card->set_image_family_demanded(wanted);
+        if (wanted != ModelFamily::Unknown)
+            spdlog::info("[family-drain] cuda:{} starts no new image job below {}: jobs of it wait at the bot",
+                         card->cuda_index(), family_to_string(wanted));
+        else
+            spdlog::info("[family-drain] cuda:{} no longer drains for {}", card->cuda_index(), family_to_string(was));
+    }
 }
 
 // Designates one card to every live training job and withdraws the designation

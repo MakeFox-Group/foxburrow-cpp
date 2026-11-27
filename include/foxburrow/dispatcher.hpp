@@ -644,12 +644,14 @@ public:
     // per frame both doubled that cost and could disagree within one frame.
     static std::vector<SlotGroup> aggregate_slot_groups(const std::map<int, Opening>& openings);
 
-    // Bot demand hints (wire v2 `demand`): per-family queued-work depths and
-    // the top queued model labels. Drives the drain rule in slot_groups() and
-    // the learner's additive recovery. Entries older than ~5 s are ignored.
+    // Bot demand (wire v2 `demand`): per family, the jobs that wait at the bot
+    // with no opening anywhere and that this burrow could run, and the top
+    // queued model labels. Read by the image-family drain
+    // (SchedulerDriver::reconcile_image_family_demand). Entries older than
+    // ~5 s are ignored.
     void set_demand(const std::map<std::string, int>& depths,
                     const std::vector<std::string>& models);
-    // Fresh queued depth for a family (0 if none / stale). Thread-safe.
+    // Fresh waiting depth for a family (0 if none / stale). Thread-safe.
     int demand_for(const std::string& family) const;
     // The top queued model labels the bot last reported (for drain prefetch).
     std::vector<std::string> demand_models() const;

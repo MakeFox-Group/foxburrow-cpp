@@ -464,6 +464,21 @@ public:
     [[nodiscard]] bool video_demanded() const {
         return video_demanded_.load(std::memory_order_acquire);
     }
+    // Draining for an image family (SchedulerDriver::reconcile_image_family_demand):
+    // jobs of that family wait at the bot with no opening anywhere, this card
+    // runs it, and only the one-image-family-at-a-time rule keeps it out. Jobs
+    // already reserved here finish; no new job of an image family of lower
+    // priority (image_family_priority) starts. Unknown: not draining.
+    void set_image_family_demanded(ModelFamily family) {
+        image_family_demanded_.store(family, std::memory_order_release);
+    }
+    [[nodiscard]] ModelFamily image_family_demanded() const {
+        return image_family_demanded_.load(std::memory_order_acquire);
+    }
+    // Whether a job of this image family is refused here now by the
+    // image_families limit alone: the image families of the jobs reserved here,
+    // with this one, are more than the card may run at once.
+    [[nodiscard]] bool image_family_excluded(ModelFamily family) const;
     // Held for EMBED (owner, 2026-10-16; LLM_DESIGN §4.3): a raw image at the
     // LLM endpoint needs an encoding. Jobs already reserved here finish; no
     // other job starts until no EMBED is pending for the card.
@@ -909,6 +924,7 @@ private:
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<bool> video_demanded_{false};
+    std::atomic<ModelFamily> image_family_demanded_{ModelFamily::Unknown};
     std::atomic<bool> embed_exclusive_{false};
     mutable std::mutex stage_claim_mu_;
     std::string training_owner_;                    // guarded by stage_claim_mu_

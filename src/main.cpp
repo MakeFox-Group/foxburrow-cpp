@@ -1236,6 +1236,7 @@ int main(int argc, char** argv) {
             moss.edit_adapter = ini.moss.edit_adapter;
             moss.edit_layout = ini.moss.edit_layout;
             moss.uncond_skip_layers = ini.moss.uncond_skip_layers;
+            moss.edit_uncond_skip_layers = ini.moss.edit_uncond_skip_layers;
             moss.cfg_interval_low = ini.moss.cfg_interval_low;
             moss.cfg_interval_high = ini.moss.cfg_interval_high;
             moss.sage = ini.moss.sage;

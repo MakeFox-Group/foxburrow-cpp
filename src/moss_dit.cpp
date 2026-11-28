@@ -447,7 +447,8 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
     cache.blocks.resize(layers->size());
     for (const int layer : skip)
         if (layer < 0 || static_cast<std::size_t>(layer) >= layers->size())
-            throw std::runtime_error("MOSS config: [moss] uncond_skip_layers block " + std::to_string(layer) +
+            throw std::runtime_error("MOSS config: [moss] uncond_skip_layers / edit_uncond_skip_layers block " +
+                                     std::to_string(layer) +
                                      " is not one of the DiT's " + std::to_string(layers->size()));
     // A forward that skips blocks skips them for the references too (theirs is
     // the same stack), so past the first skipped block their keys are its own.
@@ -518,7 +519,8 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     }
     for (const int layer : skip)
         if (layer < 0 || layer >= static_cast<int>(layers->size()))
-            throw std::runtime_error("MOSS config: [moss] uncond_skip_layers block " + std::to_string(layer) +
+            throw std::runtime_error("MOSS config: [moss] uncond_skip_layers / edit_uncond_skip_layers block " +
+                                     std::to_string(layer) +
                                      " is outside the DiT's " + std::to_string(layers->size()) + " blocks");
     const std::unordered_set<int> skipped(skip.begin(), skip.end());
 

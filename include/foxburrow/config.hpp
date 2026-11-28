@@ -1034,6 +1034,10 @@ struct MossConfig {
     // or "image_frame" (ai-toolkit's edit training).
     std::string edit_layout = "text_start";
     std::vector<int> uncond_skip_layers{22};
+    // The same for a request with reference pictures (an edit). Empty: the
+    // block skip sharpens texture, and on an edit it paints mottle into the
+    // flat areas the picture should keep (measured 2026-11-28).
+    std::vector<int> edit_uncond_skip_layers;
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     bool sage = true;
     // [moss] fbcache* -- First-Block-Cache step skipping (fbcache.hpp), the

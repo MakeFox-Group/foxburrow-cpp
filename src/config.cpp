@@ -1236,18 +1236,26 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             if (s->values.count(removed))
                 throw std::runtime_error(std::string("config: [moss] ") + removed + " is removed. The merged-LoRA "
                     "disk cache is [caches] moss_bake_disk_cache_gib (a size in GiB, in [dirs] cache). Remove this key.");
-        if (auto it = s->values.find("uncond_skip_layers"); it != s->values.end()) {
-            c.moss.uncond_skip_layers.clear();
+        const auto skip_layers = [&](const char* name, std::vector<int>& layers) {
+            const auto it = s->values.find(name);
+            if (it == s->values.end()) return;
+            layers.clear();
             std::stringstream list(it->second);
             for (std::string item; std::getline(list, item, ',');) {
                 item.erase(0, item.find_first_not_of(" \t"));
                 item.erase(item.find_last_not_of(" \t") + 1);
                 if (item.empty()) continue;
-                const int layer = std::stoi(item);
-                if (layer < 0) throw std::runtime_error("config: [moss] uncond_skip_layers must be block indices >= 0");
-                c.moss.uncond_skip_layers.push_back(layer);
+                std::size_t read = 0;
+                int layer = -1;
+                try { layer = std::stoi(item, &read); } catch (const std::exception&) { read = 0; }
+                if (read != item.size() || layer < 0)
+                    throw std::runtime_error(std::string("config: [moss] ") + name + " must be block indices >= 0, got '" +
+                                             item + "'");
+                layers.push_back(layer);
             }
-        }
+        };
+        skip_layers("uncond_skip_layers", c.moss.uncond_skip_layers);
+        skip_layers("edit_uncond_skip_layers", c.moss.edit_uncond_skip_layers);
         // The disk store of LoRA-merged DiTs (a relative path is the INI's neighbour).
         c.moss.sage              = get_or<bool>(*s, "sage", c.moss.sage);
         c.moss.cfg_interval_low  = get_or<double>(*s, "cfg_interval_low",  c.moss.cfg_interval_low);

@@ -280,6 +280,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         key << ":moss-sage=" << settings.sage << ":moss-cfg=" << settings.cfg_interval_low << ','
             << settings.cfg_interval_high << ":moss-skip=";
         for (const int layer : settings.uncond_skip_layers) key << layer << ',';
+        key << ":moss-edit-skip=";
+        for (const int layer : settings.edit_uncond_skip_layers) key << layer << ',';
         key << ":moss-distill=" << (prepared->bundle.moss_distill_time ? prepared->bundle.moss_distill_time.content_tag()
                                                                        : std::string{});
         if (prepared->moss_text) {

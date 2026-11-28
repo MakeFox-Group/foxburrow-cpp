@@ -1763,10 +1763,12 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     auto* reference_planning = meta ? MetaOperatorPlanningScope::current() : nullptr;
     const double operations_before = reference_planning ? reference_planning->plan().compute_operations : 0.0;
     const auto invocations_before = reference_planning ? reference_planning->plan().operator_invocations : 0;
-    const bool negative_skips = any_guided_step && !settings.uncond_skip_layers.empty();
+    // (an edit has its own list: [moss] edit_uncond_skip_layers)
+    const auto& uncond_skip = references.empty() ? settings.uncond_skip_layers : settings.edit_uncond_skip_layers;
+    const bool negative_skips = any_guided_step && !uncond_skip.empty();
     MossReferenceCache negative_reference_cache;
     const auto reference_cache = dit->prepare_references(references, settings.edit_layout == "image_frame",
-        negative_skips ? settings.uncond_skip_layers : std::vector<int>{},
+        negative_skips ? uncond_skip : std::vector<int>{},
         negative_skips ? &negative_reference_cache : nullptr);
     if (reference_planning) {
         impl_->reference_operations = reference_planning->plan().compute_operations - operations_before;
@@ -1792,8 +1794,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     const bool scheduled = !schedule.positive.empty() || !schedule.negative.empty();
     // The decision is read from block 0. A branch that skips it shows no change
     // there and would skip the stack on every step it is allowed to.
-    const bool skips_first_block = std::find(settings.uncond_skip_layers.begin(), settings.uncond_skip_layers.end(), 0)
-        != settings.uncond_skip_layers.end();
+    const bool skips_first_block = std::find(uncond_skip.begin(), uncond_skip.end(), 0) != uncond_skip.end();
     fbc.active = fbcache_wanted && single_evaluation && !prepared.composable && !scheduled && !skips_first_block;
     fbc.threshold = static_cast<float>(settings.fbcache_threshold);
     fbc.warmup_steps = settings.fbcache_warmup;
@@ -1803,7 +1804,8 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     if (fbcache_wanted && !fbc.active && !meta)
         spdlog::info("[moss] fbcache not used: sampler '{}'{}{}{}", sampler_name,
                      prepared.composable ? ", composed prompts" : "", scheduled ? ", scheduled prompts" : "",
-                     skips_first_block ? ", [moss] uncond_skip_layers holds block 0" : "");
+                     !skips_first_block ? "" : references.empty() ? ", [moss] uncond_skip_layers holds block 0"
+                                                                    : ", [moss] edit_uncond_skip_layers holds block 0");
     if (meta) {
         // Every step allocates alike. With the cache, the replay walks far
         // enough to hold what a run holds at its peak (each branch's whole
@@ -1850,7 +1852,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         if (apply_cfg) {
             fbc.branch = 1; fbc.step = index; ++forwards;
             auto uncond = dit->forward(input, timestep, conditioning(pick(schedule.negative, prepared.negative, index)),
-                                       settings.uncond_skip_layers, nullptr, negative_refs);
+                                       uncond_skip, nullptr, negative_refs);
             v = uncond + cfg * (v - uncond);
         }
         auto denoised = input - static_cast<float>(sigma) * v;
@@ -2095,10 +2097,13 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     if (denoise) {
         dit_config = dit_config_of(prepared.bundle.primary);
         // A daemon config fault, refused before any GPU work (not a request error).
-        for (const int layer : moss_settings().uncond_skip_layers)
-            if (layer >= static_cast<int>(dit_config.layers))
-                throw std::runtime_error("MOSS config: [moss] uncond_skip_layers block " + std::to_string(layer) +
-                                         " is outside the DiT's " + std::to_string(dit_config.layers) + " blocks");
+        const auto skip_settings = moss_settings();
+        for (const auto* layers : {&skip_settings.uncond_skip_layers, &skip_settings.edit_uncond_skip_layers})
+            for (const int layer : *layers)
+                if (layer >= static_cast<int>(dit_config.layers))
+                    throw std::runtime_error("MOSS config: [moss] uncond_skip_layers / edit_uncond_skip_layers block " +
+                                             std::to_string(layer) + " is outside the DiT's " +
+                                             std::to_string(dit_config.layers) + " blocks");
         MetaAllocationTraceScope weights(512);
         auto shape = shape_dit(dit_config);
         const auto loaded = restore_module_from_host(*shape, dit_master->weights, torch::kMeta, dtype);

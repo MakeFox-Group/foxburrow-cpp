@@ -76,6 +76,9 @@ struct MossSettings {
     std::string edit_layout = "text_start";
     // The release's negative-branch block skip (zero-based; empty disables).
     std::vector<int> uncond_skip_layers{22};
+    // The same for a request with reference pictures (an edit): none. The skip
+    // sharpens texture, which on an edit is mottle in the flat areas it keeps.
+    std::vector<int> edit_uncond_skip_layers;
     // Guidance interval (NVIDIA arXiv 2404.07724): CFG only on this fraction of
     // the steps; [0, 1] = every step (the release). Off by default: MOSS was
     // released with CFG on every step and no measured interval.

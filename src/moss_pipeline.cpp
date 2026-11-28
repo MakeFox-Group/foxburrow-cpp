@@ -1698,21 +1698,8 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         return fallback;
     };
 
-    // The reference pictures: every block's keys and values for them, once
-    // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).
     if (!references.empty() && distilled_request(req))
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
-    auto* reference_planning = meta ? MetaOperatorPlanningScope::current() : nullptr;
-    const double operations_before = reference_planning ? reference_planning->plan().compute_operations : 0.0;
-    const auto invocations_before = reference_planning ? reference_planning->plan().operator_invocations : 0;
-    const auto reference_cache = dit->prepare_references(references, moss_settings().edit_layout == "image_frame");
-    if (reference_planning) {
-        impl_->reference_operations = reference_planning->plan().compute_operations - operations_before;
-        impl_->reference_invocations = reference_planning->plan().operator_invocations - invocations_before;
-    }
-    const auto* refs = reference_cache.defined() ? &reference_cache : nullptr;
-    if (refs && !meta)
-        spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward", references.size(), refs->tokens);
 
     // ---- the distilled 8-step data-space sampler ----
     if (distilled_request(req)) {
@@ -1768,6 +1755,27 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         const double fraction = static_cast<double>(i) / static_cast<double>(sig.size() - 1);
         if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) any_guided_step = true;
     }
+
+    // The reference pictures: every block's keys and values for them, once
+    // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).
+    // The negative branch skips blocks, and its references skip them with it:
+    // it reads its own cache (one settings copy names the blocks for both).
+    auto* reference_planning = meta ? MetaOperatorPlanningScope::current() : nullptr;
+    const double operations_before = reference_planning ? reference_planning->plan().compute_operations : 0.0;
+    const auto invocations_before = reference_planning ? reference_planning->plan().operator_invocations : 0;
+    const bool negative_skips = any_guided_step && !settings.uncond_skip_layers.empty();
+    MossReferenceCache negative_reference_cache;
+    const auto reference_cache = dit->prepare_references(references, settings.edit_layout == "image_frame",
+        negative_skips ? settings.uncond_skip_layers : std::vector<int>{},
+        negative_skips ? &negative_reference_cache : nullptr);
+    if (reference_planning) {
+        impl_->reference_operations = reference_planning->plan().compute_operations - operations_before;
+        impl_->reference_invocations = reference_planning->plan().operator_invocations - invocations_before;
+    }
+    const auto* refs = reference_cache.defined() ? &reference_cache : nullptr;
+    const auto* negative_refs = negative_reference_cache.defined() ? &negative_reference_cache : refs;
+    if (refs && !meta)
+        spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward", references.size(), refs->tokens);
     const auto sampler_name = moss_sampler(req);
     if (!sampler_supported("moss", sampler_name))
         throw std::runtime_error("invalid sampler '" + sampler_name + "' for MOSS-Image models");
@@ -1842,7 +1850,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         if (apply_cfg) {
             fbc.branch = 1; fbc.step = index; ++forwards;
             auto uncond = dit->forward(input, timestep, conditioning(pick(schedule.negative, prepared.negative, index)),
-                                       settings.uncond_skip_layers, nullptr, refs);
+                                       settings.uncond_skip_layers, nullptr, negative_refs);
             v = uncond + cfg * (v - uncond);
         }
         auto denoised = input - static_cast<float>(sigma) * v;

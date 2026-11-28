@@ -417,7 +417,8 @@ void MossDiTImpl::run_block(std::size_t index, torch::Tensor& residual, const to
     residual.addcmul_(run_linear(proj->ffn_down, activated), modulation[5]);
 }
 
-MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tensor>& latents, bool at_image_frame) {
+MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tensor>& latents, bool at_image_frame,
+                                                   const std::vector<int>& skip, MossReferenceCache* skipping) {
     torch::NoGradGuard no_grad;
     if (latents.empty()) return {};
     if (stream_host_ && !streamed_blocks_)
@@ -444,13 +445,41 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
     auto modulation = modulation_at(0.0, device, nullptr).first;
     auto [cosine, sine] = moss_reference_rope_tables(shapes, config.head_width(), config.rope_base, device);
     cache.blocks.resize(layers->size());
+    for (const int layer : skip)
+        if (layer < 0 || static_cast<std::size_t>(layer) >= layers->size())
+            throw std::runtime_error("MOSS config: [moss] uncond_skip_layers block " + std::to_string(layer) +
+                                     " is not one of the DiT's " + std::to_string(layers->size()));
+    // A forward that skips blocks skips them for the references too (theirs is
+    // the same stack), so past the first skipped block their keys are its own.
+    // Before it the two stacks are one: the skipping cache shares those blocks.
+    const bool branches = skipping && !skip.empty();
+    const std::size_t branch_at = branches
+        ? static_cast<std::size_t>(*std::min_element(skip.begin(), skip.end())) : layers->size();
+    torch::Tensor branch;
     bool first_block = true;
     const auto block_forward = [&](std::size_t index) {
+        if (index == branch_at) branch = residual.clone();
         run_block(index, residual, modulation, cosine, sine, std::nullopt, first_block, nullptr, &cache.blocks[index]);
         first_block = false;
     };
     if (streamed_blocks_) streamed_blocks_->run(0, layers->size(), block_forward);
     else for (std::size_t index = 0; index < layers->size(); ++index) block_forward(index);
+    if (!branches) return cache;
+
+    skipping->at_image_frame = at_image_frame;
+    skipping->tokens = cache.tokens;
+    skipping->blocks.assign(layers->size(), {});
+    for (std::size_t index = 0; index < branch_at; ++index) skipping->blocks[index] = cache.blocks[index];
+    const std::unordered_set<int> skipped(skip.begin(), skip.end());
+    bool first_skipping = branch_at == 0;
+    const auto skipping_forward = [&](std::size_t index) {
+        if (skipped.count(static_cast<int>(index))) return;
+        run_block(index, branch, modulation, cosine, sine, std::nullopt, first_skipping, nullptr,
+                  &skipping->blocks[index]);
+        first_skipping = false;
+    };
+    if (streamed_blocks_) streamed_blocks_->run(branch_at, layers->size(), skipping_forward);
+    else for (std::size_t index = branch_at; index < layers->size(); ++index) skipping_forward(index);
     return cache;
 }
 

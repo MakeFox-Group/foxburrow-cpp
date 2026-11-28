@@ -186,7 +186,10 @@ struct MossDiTImpl : torch::nn::Module {
     // each, as the VAE encodes them; up to four, each its own size). Reference i
     // sits at rotary coordinates (i + 1, 0, row, column), rows and columns
     // centred as the picture's are: the axis the released model leaves at 0.
-    MossReferenceCache prepare_references(const std::vector<torch::Tensor>& latents, bool at_image_frame = false);
+    // `skipping` (with a non-empty `skip`): also filled, for the forwards that
+    // skip exactly the blocks of `skip`; it shares the blocks before the first.
+    MossReferenceCache prepare_references(const std::vector<torch::Tensor>& latents, bool at_image_frame = false,
+                                          const std::vector<int>& skip = {}, MossReferenceCache* skipping = nullptr);
 
     // Block streaming: blocks come from the prepared master one at a time.
     void set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,

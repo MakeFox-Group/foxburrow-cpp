@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -104,6 +105,20 @@ struct MossTimeOverride {
     bool defined() const { return first_weight.defined(); }
 };
 
+// The reference pictures of one denoise (an edit LoRA's; the released model
+// takes none), as every block's keys and values for them. The layout is
+// Moss-Image-Edit's (chinoll): a reference is clean, so its tokens are
+// modulated at time 0, and it attends only to the references, so nothing of it
+// depends on the step, the prompt or the picture being made: computed once
+// (MossDiTImpl::prepare_references) and read by every forward, whose image and
+// text tokens attend to their own keys and these.
+struct MossReferenceCache {
+    struct Block { torch::Tensor keys, values; };   // [1, heads, R, head_width], model dtype
+    std::vector<Block> blocks;                       // one per DiT block
+    int64_t tokens = 0;                              // R: every reference's tokens together
+    bool defined() const { return !blocks.empty(); }
+};
+
 // At-output adapter records for one denoise, by linear. Installed for the
 // forwards of a stage on the executing thread only: the resident DiT stays
 // shared and immutable, so lanes with different LoRA stacks run it at once.
@@ -155,8 +170,16 @@ struct MossDiTImpl : torch::nn::Module {
     // DMD step code for the distilled sampler). `skip` lists block indices the
     // forward leaves out (the release's negative-branch skip of block 22).
     // Returns fp32 [1, 128, h, w].
+    // `references`: the denoise's reference pictures (prepare_references), or none.
     torch::Tensor forward(const torch::Tensor& x, double timestep, const MossTextTokens& text,
-                          const std::vector<int>& skip = {}, const MossTimeOverride* time_override = nullptr);
+                          const std::vector<int>& skip = {}, const MossTimeOverride* time_override = nullptr,
+                          const MossReferenceCache* references = nullptr);
+
+    // Every block's keys and values for the reference latents ([1, 128, h, w]
+    // each, as the VAE encodes them; up to four, each its own size). Reference i
+    // sits at rotary coordinates (i + 1, 0, row, column), rows and columns
+    // centred as the picture's are: the axis the released model leaves at 0.
+    MossReferenceCache prepare_references(const std::vector<torch::Tensor>& latents);
 
     // Block streaming: blocks come from the prepared master one at a time.
     void set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,
@@ -182,6 +205,17 @@ struct MossDiTImpl : torch::nn::Module {
     bool sage = false;
 
 private:
+    // The time MLP and the two modulations of one time value: [6, dim] for the
+    // blocks and [2, dim] for the head, fp32.
+    std::pair<torch::Tensor, torch::Tensor> modulation_at(double timestep, torch::Device device,
+                                                          const MossTimeOverride* time_override);
+    // One block over `residual` ([N, dim] fp32), in place. `extra`: keys and
+    // values the block's queries attend to beside its own (the references');
+    // `capture`: where this block's own keys and values are kept.
+    void run_block(std::size_t index, torch::Tensor& residual, const torch::Tensor& modulation,
+                   const torch::Tensor& cosine, const torch::Tensor& sine, const std::optional<torch::Tensor>& mask,
+                   bool round_first_norm, const MossReferenceCache::Block* extra, MossReferenceCache::Block* capture);
+
     std::shared_ptr<const Weights> stream_host_;
     torch::Device stream_device_{torch::kCPU};
     c10::ScalarType stream_dtype_ = c10::kBFloat16;
@@ -194,6 +228,10 @@ TORCH_MODULE(MossDiT);
 // image tokens (h, w grid, centred) first, then `text_length` text tokens.
 std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
                                                          int64_t head_width, double base, torch::Device device);
+// The same for reference pictures alone, each `shapes` entry one's (height,
+// width) in tokens: reference i at (i + 1, 0, row, column), centred.
+std::pair<torch::Tensor, torch::Tensor> moss_reference_rope_tables(
+    const std::vector<std::pair<int64_t, int64_t>>& shapes, int64_t head_width, double base, torch::Device device);
 
 // The rotary tables of one denoise, built once per (grid, text length) instead
 // of once per forward: a stage walks the same two or three sequences a hundred

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -210,17 +211,18 @@ std::vector<std::pair<std::string, nn::LinearImpl*>> MossDiTImpl::named_linears(
     return out;
 }
 
-std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
-                                                         int64_t head_width, double base, torch::Device device) {
+namespace {
+// The rotary tables of tokens at the given (r, f, h, w) coordinates, fp32
+// [N, head_width/2] each. The reference builds the bands in fp32 on the CPU
+// (1 / base**(i/n)) and the phases in fp32: same order of operations here.
+std::pair<torch::Tensor, torch::Tensor> rope_of_coordinates(int64_t tokens, int64_t head_width, double base,
+    torch::Device device, const std::function<void(const std::function<void(int64_t, const float[4])>&)>& each) {
     const int64_t bands = head_width / 8;           // per axis; four axes, sin and cos halves
     const int64_t half = head_width / 2;
-    const int64_t tokens = height * width + text_length;
     if (device.is_meta()) {
         const auto options = torch::TensorOptions().device(device).dtype(torch::kFloat32);
         return {torch::empty({tokens, half}, options), torch::empty({tokens, half}, options)};
     }
-    // The reference builds the bands in fp32 on the CPU (1 / base**(i/n)) and
-    // the phases in fp32: same order of operations here.
     std::vector<float> band(static_cast<std::size_t>(bands));
     for (int64_t i = 0; i < bands; ++i)
         band[static_cast<std::size_t>(i)] = 1.0f / std::pow(static_cast<float>(base),
@@ -229,26 +231,53 @@ std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t
     auto sine = torch::empty({tokens, half}, torch::TensorOptions().dtype(torch::kFloat32));
     float* c = cosine.data_ptr<float>();
     float* s = sine.data_ptr<float>();
-    const auto fill = [&](int64_t token, const float coords[4]) {
+    each([&](int64_t token, const float coords[4]) {
         for (int axis = 0; axis < 4; ++axis)
             for (int64_t i = 0; i < bands; ++i) {
                 const float phase = coords[axis] * band[static_cast<std::size_t>(i)];
                 c[token * half + axis * bands + i] = std::cos(phase);
                 s[token * half + axis * bands + i] = std::sin(phase);
             }
-    };
-    for (int64_t y = 0; y < height; ++y)
-        for (int64_t x = 0; x < width; ++x) {
-            const float coords[4] = {0.f, static_cast<float>(text_length),
-                                     static_cast<float>(y) - static_cast<float>(height - 1) / 2.f,
-                                     static_cast<float>(x) - static_cast<float>(width - 1) / 2.f};
-            fill(y * width + x, coords);
-        }
-    for (int64_t t = 0; t < text_length; ++t) {
-        const float coords[4] = {0.f, static_cast<float>(t), 0.f, 0.f};
-        fill(height * width + t, coords);
-    }
+    });
     return {transfer_prepared_tensor(cosine, device), transfer_prepared_tensor(sine, device)};
+}
+}  // namespace
+
+std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
+                                                         int64_t head_width, double base, torch::Device device) {
+    return rope_of_coordinates(height * width + text_length, head_width, base, device, [&](const auto& fill) {
+        for (int64_t y = 0; y < height; ++y)
+            for (int64_t x = 0; x < width; ++x) {
+                const float coords[4] = {0.f, static_cast<float>(text_length),
+                                         static_cast<float>(y) - static_cast<float>(height - 1) / 2.f,
+                                         static_cast<float>(x) - static_cast<float>(width - 1) / 2.f};
+                fill(y * width + x, coords);
+            }
+        for (int64_t t = 0; t < text_length; ++t) {
+            const float coords[4] = {0.f, static_cast<float>(t), 0.f, 0.f};
+            fill(height * width + t, coords);
+        }
+    });
+}
+
+std::pair<torch::Tensor, torch::Tensor> moss_reference_rope_tables(
+    const std::vector<std::pair<int64_t, int64_t>>& shapes, int64_t head_width, double base, torch::Device device) {
+    int64_t tokens = 0;
+    for (const auto& [height, width] : shapes) tokens += height * width;
+    return rope_of_coordinates(tokens, head_width, base, device, [&](const auto& fill) {
+        int64_t offset = 0;
+        for (std::size_t index = 0; index < shapes.size(); ++index) {
+            const auto [height, width] = shapes[index];
+            for (int64_t y = 0; y < height; ++y)
+                for (int64_t x = 0; x < width; ++x) {
+                    const float coords[4] = {static_cast<float>(index + 1), 0.f,
+                                             static_cast<float>(y) - static_cast<float>(height - 1) / 2.f,
+                                             static_cast<float>(x) - static_cast<float>(width - 1) / 2.f};
+                    fill(offset + y * width + x, coords);
+                }
+            offset += height * width;
+        }
+    });
 }
 
 MossRopeScope::MossRopeScope() : previous_(g_rope) { g_rope = this; }
@@ -296,18 +325,9 @@ MossTextTokens MossDiTImpl::embed_text(const torch::Tensor& context, const torch
     return out;
 }
 
-torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, const MossTextTokens& text,
-                                   const std::vector<int>& skip, const MossTimeOverride* time_override) {
-    torch::NoGradGuard no_grad;
-    if (stream_host_ && !streamed_blocks_)
-        throw std::logic_error("streamed MOSS forward has no execution session");
-    const auto device = x.device();
-    if (device.is_meta()) ++metadata_forward_count;
-    const auto dtype = video_embedder->weight.scalar_type();
-    const int64_t height = x.size(2), width = x.size(3), grid = height * width;
-    const int64_t length = text.tokens.size(0), tokens = grid + length;
-    const int64_t dim = config.dim, heads = config.heads;
-
+std::pair<torch::Tensor, torch::Tensor> MossDiTImpl::modulation_at(double timestep, torch::Device device,
+                                                                   const MossTimeOverride* time_override) {
+    const int64_t dim = config.dim;
     // Timestep: the sinusoid in float64, the MLP fed float32, as trained.
     torch::Tensor embedding;
     {
@@ -342,6 +362,111 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         head = run_linear(video_head_modulation,
             time.to(video_head_modulation->weight.scalar_type())).to(torch::kFloat32).view({2, dim});
     }
+    return {modulation, head};
+}
+
+void MossDiTImpl::run_block(std::size_t index, torch::Tensor& residual, const torch::Tensor& modulation,
+                            const torch::Tensor& cosine, const torch::Tensor& sine,
+                            const std::optional<torch::Tensor>& mask, bool round_first_norm,
+                            const MossReferenceCache::Block* extra, MossReferenceCache::Block* capture) {
+    const auto device = residual.device();
+    const auto dtype = video_embedder->weight.scalar_type();
+    const int64_t dim = config.dim, heads = config.heads;
+    auto block = layers->ptr<MossBlockImpl>(index);
+    auto& proj = block->proj;
+    // Until the first gated update the release's residual is still in the
+    // model dtype, so its first norm is a bf16 norm (the residual's values
+    // already are bf16). MOSS always runs bf16; another dtype keeps fp32.
+    auto y = moss::rms_norm_modulate(residual, block->norm1->weight, modulation[1], modulation[0], kNormEps,
+                                     dtype, round_first_norm && dtype == torch::kBFloat16);
+    auto qkv = run_linear(proj->qkv, y);
+    y = torch::Tensor{};
+    auto q = moss::qk_norm_rope(qkv, 0, heads, block->q_norm->weight, cosine, sine, kNormEps);
+    auto k = moss::qk_norm_rope(qkv, dim, heads, block->k_norm->weight, cosine, sine, kNormEps);
+    auto v = value_heads(qkv, dim, heads);
+    if (capture) {
+        // (kept past this block: the values as their own storage, not a view
+        // of the fused projection)
+        capture->keys = k;
+        capture->values = v.contiguous();
+        v = capture->values;
+    }
+    if (extra) {
+        k = at::cat({k, extra->keys}, 2);
+        v = at::cat({v, extra->values}, 2);
+    }
+    torch::Tensor attended;
+    if (sage && !mask && sage_fp8_supported(device)) {
+        // (the kernel resets the handles it is given once each is quantised;
+        // captured keys and values stay the cache's)
+        auto owned = v.contiguous();
+        v = qkv = torch::Tensor{};
+        attended = sage_attn_fp8_owned(q, k, owned);
+    } else {
+        attended = managed_attention(q, k, v, mask);
+    }
+    q = k = v = qkv = torch::Tensor{};
+    residual.addcmul_(run_linear(proj->o, merge_heads(attended)), modulation[2]);
+    attended = torch::Tensor{};
+    y = moss::rms_norm_modulate(residual, block->norm2->weight, modulation[4], modulation[3], kNormEps, dtype);
+    auto activated = moss::situ(run_linear(proj->ffn_up_gate, y));
+    y = torch::Tensor{};
+    residual.addcmul_(run_linear(proj->ffn_down, activated), modulation[5]);
+}
+
+MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tensor>& latents) {
+    torch::NoGradGuard no_grad;
+    if (latents.empty()) return {};
+    if (stream_host_ && !streamed_blocks_)
+        throw std::logic_error("streamed MOSS reference pass has no execution session");
+    const auto device = latents.front().device();
+    const auto dtype = video_embedder->weight.scalar_type();
+    std::vector<std::pair<int64_t, int64_t>> shapes;
+    std::vector<torch::Tensor> rows;
+    for (const auto& latent : latents) {
+        if (latent.dim() != 4 || latent.size(0) != 1 || latent.size(1) != config.latent)
+            throw std::logic_error("MOSS reference latent is not [1, " + std::to_string(config.latent) + ", h, w]");
+        shapes.emplace_back(latent.size(2), latent.size(3));
+        rows.push_back(latent.flatten(2).transpose(1, 2).squeeze(0).to(dtype));
+    }
+    MossReferenceCache cache;
+    auto video = (rows.size() == 1 ? rows.front() : at::cat(rows, 0)).contiguous();
+    rows.clear();
+    cache.tokens = video.size(0);
+    // (fp32, as the picture's residual is: the gates carry it in fp32)
+    auto residual = run_linear(video_embedder, video).to(torch::kFloat32);
+    video = torch::Tensor{};
+    // A reference is clean: time 0, whatever the step.
+    auto modulation = modulation_at(0.0, device, nullptr).first;
+    auto [cosine, sine] = moss_reference_rope_tables(shapes, config.head_width(), config.rope_base, device);
+    cache.blocks.resize(layers->size());
+    bool first_block = true;
+    const auto block_forward = [&](std::size_t index) {
+        run_block(index, residual, modulation, cosine, sine, std::nullopt, first_block, nullptr, &cache.blocks[index]);
+        first_block = false;
+    };
+    if (streamed_blocks_) streamed_blocks_->run(0, layers->size(), block_forward);
+    else for (std::size_t index = 0; index < layers->size(); ++index) block_forward(index);
+    return cache;
+}
+
+torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, const MossTextTokens& text,
+                                   const std::vector<int>& skip, const MossTimeOverride* time_override,
+                                   const MossReferenceCache* references) {
+    torch::NoGradGuard no_grad;
+    if (stream_host_ && !streamed_blocks_)
+        throw std::logic_error("streamed MOSS forward has no execution session");
+    if (references && !references->defined()) references = nullptr;
+    if (references && references->blocks.size() != layers->size())
+        throw std::logic_error("MOSS reference cache is not this DiT's");
+    const auto device = x.device();
+    if (device.is_meta()) ++metadata_forward_count;
+    const auto dtype = video_embedder->weight.scalar_type();
+    const int64_t height = x.size(2), width = x.size(3), grid = height * width;
+    const int64_t length = text.tokens.size(0), tokens = grid + length;
+    const int64_t dim = config.dim;
+
+    auto [modulation, head] = modulation_at(timestep, device, time_override);
 
     // [image | text] in fp32: the reference's fp32 gates carry the residual in fp32.
     auto video = x.flatten(2).transpose(1, 2).squeeze(0).to(dtype).contiguous();
@@ -351,7 +476,8 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     auto [cosine, sine] = rope_tables(height, width, length, config.head_width(), config.rope_base, device);
     std::optional<torch::Tensor> mask;
     if (text.bias.defined()) {
-        auto bias = torch::zeros({1, 1, 1, tokens}, residual.options());
+        // (the references' keys, after the text's, are not biased)
+        auto bias = torch::zeros({1, 1, 1, tokens + (references ? references->tokens : 0)}, residual.options());
         bias.narrow(3, grid, length).copy_(text.bias.reshape({1, 1, 1, length}));
         mask = bias;
     }
@@ -364,33 +490,9 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     bool first_block = true;
     const auto block_forward = [&](std::size_t index) {
         if (skipped.count(static_cast<int>(index))) return;
-        auto block = layers->ptr<MossBlockImpl>(index);
-        auto& proj = block->proj;
-        // Until the first gated update the release's residual is still in the
-        // model dtype, so its first norm is a bf16 norm (the residual's values
-        // already are bf16). MOSS always runs bf16; another dtype keeps fp32.
-        auto y = moss::rms_norm_modulate(residual, block->norm1->weight, modulation[1], modulation[0], kNormEps,
-                                         dtype, /*round_normed_bf16=*/first_block && dtype == torch::kBFloat16);
+        run_block(index, residual, modulation, cosine, sine, mask, first_block,
+                  references ? &references->blocks[index] : nullptr, nullptr);
         first_block = false;
-        auto qkv = run_linear(proj->qkv, y);
-        y = torch::Tensor{};
-        auto q = moss::qk_norm_rope(qkv, 0, heads, block->q_norm->weight, cosine, sine, kNormEps);
-        auto k = moss::qk_norm_rope(qkv, dim, heads, block->k_norm->weight, cosine, sine, kNormEps);
-        torch::Tensor attended;
-        if (sage && !mask && sage_fp8_supported(device)) {
-            auto v = value_heads(qkv, dim, heads).contiguous();
-            qkv = torch::Tensor{};
-            attended = sage_attn_fp8_owned(q, k, v);
-        } else {
-            attended = managed_attention(q, k, value_heads(qkv, dim, heads), mask);
-        }
-        q = k = qkv = torch::Tensor{};
-        residual.addcmul_(run_linear(proj->o, merge_heads(attended)), modulation[2]);
-        attended = torch::Tensor{};
-        y = moss::rms_norm_modulate(residual, block->norm2->weight, modulation[4], modulation[3], kNormEps, dtype);
-        auto activated = moss::situ(run_linear(proj->ffn_up_gate, y));
-        y = torch::Tensor{};
-        residual.addcmul_(run_linear(proj->ffn_down, activated), modulation[5]);
     };
     const auto run_blocks = [&](std::size_t begin, std::size_t end) {
         if (streamed_blocks_) streamed_blocks_->run(begin, end, block_forward);

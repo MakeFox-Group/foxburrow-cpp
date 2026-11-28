@@ -296,6 +296,20 @@ public:
                     }};
             }
         }
+        if (const int reference = moss ? MossPipeline::reference_index(target->op_tag()) : -1; reference >= 0) {
+            // A MOSS reference picture: decoded and resized here, at the size its
+            // own dimensions give (MossPipeline::reference_size), for its encode stage.
+            const auto& req = job->params();
+            const auto& source = req.ref_images.at(static_cast<std::size_t>(reference));
+            const auto header = plan_image_decode(source.data(), source.size());
+            const auto [width, height] = MossPipeline::reference_size(header.width, header.height);
+            anima_image_plan = plan_anima_image(req, width, height, reference);
+            image_step = HostPreparationStep{
+                {anima_image_plan->key,anima_image_plan->destination_bytes,anima_image_plan->peak_bytes},
+                [&](PreparedHostStorage& result) {
+                    result.anima_image = prepare_anima_image(req,*anima_image_plan);
+                }};
+        }
         auto storage = dispatcher->prepare_generate_stage_host(*prepared, components,
             ltx_text_plan ? &*ltx_text_plan : nullptr, image_step ? &*image_step : nullptr);
         if (prepared_image)
@@ -3199,6 +3213,7 @@ constexpr int kSlotMossClean  = 1;   // inpaint clean latent
 constexpr int kSlotMossKeep   = 2;   // inpaint keep mask
 constexpr int kSlotMossLatent = 0;   // dit_sample output
 constexpr int kSlotMossImage  = 0;   // vae_decode / pixel outputs [1, 3, H, W]
+constexpr int kSlotMossRef    = 0;   // ref_encode output: one reference's clean latent [1, 128, h, w]
 
 foxburrow::MossPipeline* ensure_moss_pipeline_for(Lane& lane, foxburrow::GenerateParams& req) {
     auto* disp = dispatcher_for_generate();
@@ -3474,6 +3489,19 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     text->output(kSlotMossText, text_consumers);
     const int te = push(text);
 
+    // The reference pictures (an edit LoRA's): each encoded by its own stage,
+    // at its own size, and read by every denoise of the job.
+    const int denoises = hires && !enhance ? 2 : 1;
+    std::vector<int> reference_stages;
+    for (std::size_t index = 0; index < params.ref_images.size(); ++index) {
+        auto encode = stage(MossPipeline::reference_op(index).c_str(), S::MossVae, StageRole::Head, 0, 0, true,
+            [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+                s.publish(bus, kSlotMossRef, p.stage_ref_encode(r), d);
+            });
+        encode->output(kSlotMossRef, denoises);
+        reference_stages.push_back(push(encode));
+    }
+
     const auto init_latent = [&]() {
         auto il = stage("moss_init_latent", params.init_image.empty() ? S::Unknown : S::MossVae, StageRole::Head, w, h, true,
             [inpaint](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
@@ -3492,17 +3520,23 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
                              int inpaint_stage, bool hires_pass) {
         const bool with_inpaint = inpaint_stage >= 0;
         auto dit = stage(op, S::MossDit, StageRole::Denoise, width, height, true,
-            [with_inpaint, hires_pass](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
+            [with_inpaint, hires_pass, reference_count = reference_stages.size()](
+                    MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 auto text_states = s.take(bus, 0, d);
                 auto x = s.take(bus, 1, d);
                 MossPipeline::InpaintConditioning conditioning;
                 if (with_inpaint) conditioning = {s.take(bus, 2, d), s.take(bus, 3, d)};
-                s.publish(bus, kSlotMossLatent, hires_pass ? p.stage_dit_sample_hires(r, text_states, x, conditioning)
-                                                           : p.stage_dit_sample(r, text_states, x, conditioning), d);
+                std::vector<torch::Tensor> references;
+                for (std::size_t index = 0; index < reference_count; ++index)
+                    references.push_back(s.take(bus, static_cast<int>((with_inpaint ? 4 : 2) + index), d));
+                s.publish(bus, kSlotMossLatent,
+                    hires_pass ? p.stage_dit_sample_hires(r, text_states, x, conditioning, references)
+                               : p.stage_dit_sample(r, text_states, x, conditioning, references), d);
             });
         dit->input({te, kSlotMossText});
         dit->input({init_stage, init_slot});
         if (with_inpaint) { dit->input({inpaint_stage, kSlotMossClean}); dit->input({inpaint_stage, kSlotMossKeep}); }
+        for (const int reference : reference_stages) dit->input({reference, kSlotMossRef});
         dit->output(kSlotMossLatent, 1);
         return push(dit);
     };

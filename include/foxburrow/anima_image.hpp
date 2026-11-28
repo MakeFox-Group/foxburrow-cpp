@@ -12,6 +12,9 @@ struct AnimaImagePreparationPlan {
     std::optional<ImageDecodePlan> mask;
     AnimaImageBox box;
     int width = 0, height = 0;
+    // Which picture of the request: its source image (-1), or reference
+    // `reference` of GenerateParams::ref_images (no mask, no crop box).
+    int reference = -1;
     std::size_t peak_bytes = 0, destination_bytes = 0;
 };
 struct PreparedAnimaImage {
@@ -20,7 +23,7 @@ struct PreparedAnimaImage {
     torch::Tensor original, cropped, mask_original, mask_cropped;
     std::vector<std::shared_ptr<HostWeightSlab>> storage;
 };
-AnimaImagePreparationPlan plan_anima_image(const GenerateParams& request, int width, int height);
+AnimaImagePreparationPlan plan_anima_image(const GenerateParams& request, int width, int height, int reference = -1);
 std::shared_ptr<const PreparedAnimaImage> prepare_anima_image(
     const GenerateParams& request, const AnimaImagePreparationPlan& plan);
 }

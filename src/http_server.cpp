@@ -4484,13 +4484,19 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
 // Keyed on FamilyTraits rather than a list here, so a family that gains img2img
 // flips one registration field instead of needing someone to remember this site.
 void validate_init_image_support(const GenerateParams& p, ModelFamily family) {
-    // Reference pictures are MiniMax-H3's ref2va input and nothing else's, and
-    // a request is either that or a keyframe (fl2va) one.
-    if (!p.ref_images.empty()) {
+    // Reference pictures are MiniMax-H3's ref2va input and a MOSS-Image edit
+    // LoRA's (MossPipeline::kMaxReferences of them, beside a source image or
+    // none), and nothing else's. An H3 request is either that or a keyframe
+    // (fl2va) one.
+    if (!p.ref_images.empty() && family == ModelFamily::Moss) {
+        if (p.ref_images.size() > MossPipeline::kMaxReferences)
+            throw BadParamError("ref_images_b64", "a MOSS-Image request takes at most " +
+                std::to_string(MossPipeline::kMaxReferences) + " reference pictures", 0);
+    } else if (!p.ref_images.empty()) {
         if (family != ModelFamily::MinimaxH3)
             throw BadParamError("ref_images_b64",
                 std::string(family_to_string(family)) + " takes no reference pictures: "
-                "they are the input of a MiniMax-H3 ref2va model", 0);
+                "they are the input of a MiniMax-H3 ref2va model or a MOSS-Image edit LoRA", 0);
         if (!p.init_image.empty() || !p.end_image.empty())
             throw BadParamError("ref_images_b64",
                 "reference pictures cannot be combined with a first or last frame", 0);

@@ -1552,6 +1552,30 @@ torch::Tensor MossPipeline::encode_pixels(const torch::Tensor& pixels) {
     return (z - mean) / std;
 }
 
+std::pair<int, int> MossPipeline::reference_size(int width, int height) {
+    constexpr int limit = 1024;
+    const double scale = std::min(1.0, static_cast<double>(limit) / std::max(1, std::max(width, height)));
+    const auto aligned = [&](int value) {
+        return std::min(limit, std::max(kLatentStride,
+            static_cast<int>(std::floor(value * scale / kLatentStride + 0.5)) * kLatentStride));
+    };
+    return {aligned(width), aligned(height)};
+}
+
+std::string MossPipeline::reference_op(std::size_t index) { return "moss_ref_encode" + std::to_string(index); }
+
+int MossPipeline::reference_index(const std::string& op) {
+    constexpr std::string_view stem = "moss_ref_encode";
+    if (!op.starts_with(stem) || op.size() != stem.size() + 1) return -1;
+    const char digit = op.back();
+    return digit >= '0' && digit < static_cast<char>('0' + kMaxReferences) ? digit - '0' : -1;
+}
+
+torch::Tensor MossPipeline::stage_ref_encode(const GenerateParams& req) {
+    torch::NoGradGuard no_grad;
+    return encode_pixels(transfer_prepared_tensor(image_inputs(req).original, impl_->device));
+}
+
 MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GenerateParams& req) {
     torch::NoGradGuard no_grad;
     const int h = latent_extent(req.height), w = latent_extent(req.width);
@@ -1599,7 +1623,8 @@ MossPipeline::InpaintConditioning MossPipeline::stage_inpaint_encode(const Gener
 }
 
 torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::Tensor& text,
-                                        const torch::Tensor& x_init, const InpaintConditioning& inpaint, bool hires) {
+                                        const torch::Tensor& x_init, const InpaintConditioning& inpaint, bool hires,
+                                        const std::vector<torch::Tensor>& references) {
     torch::NoGradGuard no_grad;
     if (!req.prepared_host || !req.prepared_host->moss_text)
         throw std::logic_error("MOSS denoise requires prepared text conditioning");
@@ -1658,6 +1683,15 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         for (const auto& [end, index] : entries) if (step + 1 <= end) return index;
         return fallback;
     };
+
+    // The reference pictures: every block's keys and values for them, once
+    // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).
+    if (!references.empty() && distilled_request(req))
+        throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
+    const auto reference_cache = dit->prepare_references(references);
+    const auto* refs = reference_cache.defined() ? &reference_cache : nullptr;
+    if (refs && !meta)
+        spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward", references.size(), refs->tokens);
 
     // ---- the distilled 8-step data-space sampler ----
     if (distilled_request(req)) {
@@ -1774,19 +1808,20 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         torch::Tensor v;
         if (prepared.composable) {
             for (const auto& [weight, idx] : prepared.composable_prompts) {
-                auto part = dit->forward(input, timestep, conditioning(idx));
+                auto part = dit->forward(input, timestep, conditioning(idx), {}, nullptr, refs);
                 v = v.defined() ? v + weight * part : weight * part;
             }
         } else {
             fbc.branch = 0; fbc.step = index; ++forwards;
-            v = dit->forward(input, timestep, conditioning(pick(schedule.positive, prepared.positive, index)));
+            v = dit->forward(input, timestep, conditioning(pick(schedule.positive, prepared.positive, index)),
+                             {}, nullptr, refs);
         }
         const bool apply_cfg = meta ? any_guided_step
             : guided && fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high;
         if (apply_cfg) {
             fbc.branch = 1; fbc.step = index; ++forwards;
             auto uncond = dit->forward(input, timestep, conditioning(pick(schedule.negative, prepared.negative, index)),
-                                       settings.uncond_skip_layers);
+                                       settings.uncond_skip_layers, nullptr, refs);
             v = uncond + cfg * (v - uncond);
         }
         auto denoised = input - static_cast<float>(sigma) * v;
@@ -1818,13 +1853,15 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
 }
 
 torch::Tensor MossPipeline::stage_dit_sample(const GenerateParams& req, const torch::Tensor& text,
-                                             const torch::Tensor& x_init, const InpaintConditioning& inpaint) {
-    return run_sampler(req, text, x_init, inpaint, false);
+                                             const torch::Tensor& x_init, const InpaintConditioning& inpaint,
+                                             const std::vector<torch::Tensor>& references) {
+    return run_sampler(req, text, x_init, inpaint, false, references);
 }
 
 torch::Tensor MossPipeline::stage_dit_sample_hires(const GenerateParams& req, const torch::Tensor& text,
-                                                   const torch::Tensor& x_init, const InpaintConditioning& inpaint) {
-    return run_sampler(req, text, x_init, inpaint, true);
+                                                   const torch::Tensor& x_init, const InpaintConditioning& inpaint,
+                                                   const std::vector<torch::Tensor>& references) {
+    return run_sampler(req, text, x_init, inpaint, true, references);
 }
 
 torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const torch::Tensor& latent) {
@@ -1961,8 +1998,15 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     const bool text = op == "moss_text_encode";
     const bool denoise = op.find("dit_sample") != std::string::npos;
     const bool decode = op.find("vae_decode") != std::string::npos;
+    const bool is_reference = reference_index(op) >= 0;
     const bool encode = op == "moss_hires_encode" || op == "moss_enhance_encode" || op == "moss_inpaint_encode" ||
-                        (op == "moss_init_latent" && !request.init_image.empty());
+                        is_reference || (op == "moss_init_latent" && !request.init_image.empty());
+    // A reference is encoded at its own size (the CPU stage's prepared picture), not the request's.
+    if (is_reference) {
+        if (!request.prepared_anima_image) throw std::logic_error("MOSS reference planning has no prepared picture");
+        width = request.prepared_anima_image->width;
+        height = request.prepared_anima_image->height;
+    }
     const bool vae = decode || encode;
     std::vector<torch::Tensor> metadata;
     for (const auto& value : inputs)
@@ -2135,17 +2179,20 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         auto meta_request = request;
         if (denoise) {
             const bool has_inpaint = !request.init_image.empty() && !request.init_mask.empty();
-            if (metadata.size() != (has_inpaint ? std::size_t{4} : std::size_t{2}))
+            const std::size_t fixed = has_inpaint ? 4 : 2;
+            if (metadata.size() != fixed + request.ref_images.size())
                 throw std::logic_error("MOSS denoise retained-input declaration is incomplete");
             InpaintConditioning inpaint;
             if (has_inpaint) inpaint = {metadata[2], metadata[3]};
+            const std::vector<torch::Tensor> references(metadata.begin() + static_cast<std::ptrdiff_t>(fixed), metadata.end());
             output = op.find("hires") != std::string::npos
-                ? pipeline.stage_dit_sample_hires(meta_request, metadata[0], metadata[1], inpaint)
-                : pipeline.stage_dit_sample(meta_request, metadata[0], metadata[1], inpaint);
+                ? pipeline.stage_dit_sample_hires(meta_request, metadata[0], metadata[1], inpaint, references)
+                : pipeline.stage_dit_sample(meta_request, metadata[0], metadata[1], inpaint, references);
         } else if (text) output = pipeline.stage_text_encode(meta_request);
         else if (decode) output = pipeline.stage_vae_decode(meta_request, metadata.at(0));
         else if (op == "moss_hires_encode") output = pipeline.stage_hires_encode(meta_request, metadata.at(0));
         else if (op == "moss_enhance_encode") output = pipeline.stage_encode_init_only(meta_request);
+        else if (is_reference) output = pipeline.stage_ref_encode(meta_request);
         else if (op == "moss_init_latent") {
             auto initial = pipeline.stage_init_latent(meta_request);
             output = std::move(initial.noise);

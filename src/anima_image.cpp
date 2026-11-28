@@ -11,8 +11,24 @@
 #include <algorithm>
 namespace foxburrow {
 namespace {
-ContentKey image_key(const GenerateParams& req, int width, int height, bool box_only) {
+// The encoded picture a plan prepares: the request's source image, or one of its references.
+const EncodedImageBytes& source_of(const GenerateParams& req, int reference) {
+    if (reference < 0) return req.init_image;
+    if (static_cast<std::size_t>(reference) >= req.ref_images.size())
+        throw std::logic_error("image preparation names a reference picture the request does not carry");
+    return req.ref_images[static_cast<std::size_t>(reference)];
+}
+ContentKey image_key(const GenerateParams& req, int width, int height, bool box_only, int reference = -1) {
     ContentDigest digest;
+    if (reference >= 0) {
+        // A reference is its own bytes at a size: nothing of the request's mask or crop.
+        const auto& source = source_of(req,reference);
+        digest.field("image-reference-input-v1");
+        digest.field(std::string_view(reinterpret_cast<const char*>(source.data()),source.size()));
+        digest.integer(width); digest.integer(height);
+        return {ModelRef{ModelFamily::Anima, ModelSubkind::AnimaVae, "Reference image inputs"},
+            payload_hash_of(digest.finish())};
+    }
     digest.field(box_only ? "anima-image-box-v1" : "anima-image-input-v1");
     if (!box_only) digest.field(std::string_view(reinterpret_cast<const char*>(req.init_image.data()),req.init_image.size()));
     digest.field(std::string_view(reinterpret_cast<const char*>(req.init_mask.data()),req.init_mask.size()));
@@ -85,10 +101,11 @@ AnimaImageBox prepare_box(const GenerateParams& req, const ImageDecodePlan& deco
 PreparedAnimaImage transform(const GenerateParams& req, const AnimaImagePreparationPlan& plan,
     ImagePreparationGraph& graph) {
     PreparedAnimaImage output; output.width = plan.width; output.height = plan.height; output.box = plan.box;
-    auto image = to_rgb_hwc(graph.decode(req.init_image,plan.image));
+    auto image = to_rgb_hwc(graph.decode(source_of(req,plan.reference),plan.image));
     if (image.size(0) != plan.height || image.size(1) != plan.width)
         image = graph.resize(image,plan.height,plan.width);
     output.original = normalized_image(image,true);
+    if (plan.reference >= 0) { output.cropped = output.original; return output; }
     if (plan.box.full_res) {
         auto cropped = image.slice(0,plan.box.y1,plan.box.y2).slice(1,plan.box.x1,plan.box.x2).contiguous();
         output.cropped = normalized_image(graph.resize(cropped,plan.height,plan.width),true);
@@ -119,16 +136,18 @@ public:
     std::shared_ptr<const PreparedAnimaImage> image;
 };
 }
-AnimaImagePreparationPlan plan_anima_image(const GenerateParams& req, int width, int height) {
+AnimaImagePreparationPlan plan_anima_image(const GenerateParams& req, int width, int height, int reference) {
     if (fb::ExecutionScope::current()) throw std::logic_error("Anima image preparation requires a CPU stage");
     torch::NoGradGuard no_grad;
     CpuPreparationThreadScope threads;
     AnimaImagePreparationPlan plan;
-    plan.image = plan_image_decode(req.init_image.data(),req.init_image.size());
+    const auto& source = source_of(req,reference);
+    plan.reference = reference;
+    plan.image = plan_image_decode(source.data(),source.size());
     plan.width = width > 0 ? width : plan.image.width;
     plan.height = height > 0 ? height : plan.image.height;
-    plan.key = image_key(req,plan.width,plan.height,false);
-    if (!req.init_mask.empty()) {
+    plan.key = image_key(req,plan.width,plan.height,false,reference);
+    if (reference < 0 && !req.init_mask.empty()) {
         plan.mask = plan_image_decode(req.init_mask.data(),req.init_mask.size());
         // This phase returns only coordinates. No decoded mask or partial
         // source master can survive into a deferred image/source transaction.
@@ -144,7 +163,7 @@ AnimaImagePreparationPlan plan_anima_image(const GenerateParams& req, int width,
 std::shared_ptr<const PreparedAnimaImage> prepare_anima_image(
     const GenerateParams& req, const AnimaImagePreparationPlan& plan) {
     if (fb::ExecutionScope::current()) throw std::logic_error("Anima image preparation requires a CPU stage");
-    if (image_key(req,plan.width,plan.height,false) != plan.key) throw std::logic_error("Anima image changed after planning");
+    if (image_key(req,plan.width,plan.height,false,plan.reference) != plan.key) throw std::logic_error("Anima image changed after planning");
     torch::NoGradGuard no_grad;
     CpuPreparationThreadScope threads;
     auto& pool = ModelCache::system().pool_for(plan.key.type());

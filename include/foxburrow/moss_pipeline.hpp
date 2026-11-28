@@ -259,10 +259,24 @@ public:
     torch::Tensor stage_text_encode(const GenerateParams& req);
     InitLatentOutput stage_init_latent(const GenerateParams& req);
     InpaintConditioning stage_inpaint_encode(const GenerateParams& req, int width, int height);
+    // `references`: the request's reference pictures as latents (stage_ref_encode), in order.
     torch::Tensor stage_dit_sample(const GenerateParams& req, const torch::Tensor& text,
-                                   const torch::Tensor& x_init, const InpaintConditioning& inpaint);
+                                   const torch::Tensor& x_init, const InpaintConditioning& inpaint,
+                                   const std::vector<torch::Tensor>& references = {});
     torch::Tensor stage_dit_sample_hires(const GenerateParams& req, const torch::Tensor& text,
-                                         const torch::Tensor& x_init, const InpaintConditioning& inpaint);
+                                         const torch::Tensor& x_init, const InpaintConditioning& inpaint,
+                                         const std::vector<torch::Tensor>& references = {});
+    // One reference picture (the stage's CPU-prepared one) as a clean latent [1, 128, h, w].
+    torch::Tensor stage_ref_encode(const GenerateParams& req);
+    // The most reference pictures a request carries (the edit LoRAs are trained with up to four).
+    static constexpr std::size_t kMaxReferences = 4;
+    // The size a reference picture of the given size is encoded at: its longer
+    // edge at most 1024, each edge the nearest multiple of 16 (Moss-Image-Edit's
+    // resize_image: no crop, no border, never enlarged).
+    static std::pair<int, int> reference_size(int width, int height);
+    // The operation of the stage that encodes reference `index`, and the index of such an operation (-1: not one).
+    static std::string reference_op(std::size_t index);
+    static int reference_index(const std::string& op);
     torch::Tensor stage_vae_decode(const GenerateParams& req, const torch::Tensor& latent);
     GeneratedImage stage_pack_image(const GenerateParams& req, const torch::Tensor& image);
     torch::Tensor stage_decode_init_pixels(const GenerateParams& req);
@@ -282,7 +296,8 @@ private:
     void release_dit();
     void release_vae();
     torch::Tensor run_sampler(const GenerateParams& req, const torch::Tensor& text, const torch::Tensor& x_init,
-                              const InpaintConditioning& inpaint, bool hires);
+                              const InpaintConditioning& inpaint, bool hires,
+                              const std::vector<torch::Tensor>& references);
     torch::Tensor encode_pixels(const torch::Tensor& pixels);
 
     struct Impl;

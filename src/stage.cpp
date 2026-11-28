@@ -759,6 +759,8 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
         op == "enhance_encode" ||
         // (an inpaint's source and mask into latents: MOSS and Anima)
         op == "inpaint_encode" ||
+        // (a MOSS reference picture into its clean latent: ref_encode0..3)
+        op.starts_with("ref_encode") ||
         // Wan I2V: the reference image → the clean conditioning latent frame.
         op == "image_encode")            return StageKind::VAE_ENCODE;
     // Wan's NVENC stage IS its finalize (it publishes the job result), and

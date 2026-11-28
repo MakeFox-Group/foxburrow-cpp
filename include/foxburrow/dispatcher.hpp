@@ -775,6 +775,7 @@ public:
         struct JobKinds {
             bool generate        = false;
             bool generate_hires  = false;
+            bool edit            = false;   // a MOSS picture from reference pictures (the edit adapter)
             bool tag             = false;
             bool upscale         = false;
             bool bgremove        = false;

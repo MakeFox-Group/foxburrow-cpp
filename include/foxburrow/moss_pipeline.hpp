@@ -64,6 +64,11 @@ struct MossSettings {
     // Each DiT is also offered as <stem><distill_suffix> when the files exist.
     std::string distill_dir = "dmd";
     std::string distill_suffix = "8step";
+    // The edit adapter: the LoRA a request's reference pictures are read
+    // through (the released DiT reads none). Moss-Image-Edit's layout (chinoll):
+    // MossDiTImpl::prepare_references. A file inside `dir`, or an absolute
+    // path; empty: reference pictures are refused.
+    std::string edit_adapter;
     // The release's negative-branch block skip (zero-based; empty disables).
     std::vector<int> uncond_skip_layers{22};
     // Guidance interval (NVIDIA arXiv 2404.07724): CFG only on this fraction of
@@ -88,6 +93,12 @@ inline constexpr int kMossDistillSteps = 8;
 // The distilled variant's base DiT stem, or empty when `name` is no distilled name.
 std::string moss_distilled_base(const std::string& name);
 bool moss_distill_available();
+// Whether this burrow reads MOSS reference pictures: its edit adapter is
+// configured and the file is there. The adapter rides the LoRA stack of every
+// request that carries references, as the distillation adapter rides a
+// distilled variant's.
+bool moss_edit_available();
+std::filesystem::path moss_edit_adapter();
 // A DiT file with a distillation baked in (tools/moss_bake_lora.py) names its
 // step count in its __metadata__ (foxburrow_moss_steps); 0 for any other file.
 // It then runs that many steps at CFG 1 with Euler in every pass (base,

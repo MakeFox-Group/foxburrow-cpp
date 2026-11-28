@@ -3354,11 +3354,15 @@ public:
         return keys;
     }
     std::size_t footprint_pixels() const override {
-        return role_ == StageRole::Denoise ? static_cast<std::size_t>(std::max(0, width_)) * std::max(0, height_) : 0;
+        return role_ == StageRole::Denoise
+            ? static_cast<std::size_t>(std::max(0, width_)) * std::max(0, height_) + reference_pixels_ : 0;
     }
     std::size_t footprint_edge() const override {
         return role_ == StageRole::Denoise ? static_cast<std::size_t>(std::max({0, width_, height_})) : 0;
     }
+    // The pixels of the reference pictures a denoise reads beside the picture
+    // it makes: its forwards attend to their tokens too.
+    void reference_pixels(std::size_t pixels) { reference_pixels_ = pixels; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         if (role_ == StageRole::Denoise)
@@ -3385,6 +3389,7 @@ private:
     StageRole role_;
     std::vector<ModelSubkind> components_;
     int width_, height_;
+    std::size_t reference_pixels_ = 0;
     bool retriable_;
     Body body_;
 };
@@ -3493,7 +3498,12 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // at its own size, and read by every denoise of the job.
     const int denoises = hires && !enhance ? 2 : 1;
     std::vector<int> reference_stages;
+    std::size_t reference_pixels = 0;
     for (std::size_t index = 0; index < params.ref_images.size(); ++index) {
+        // (the size it will be encoded at, from its header: the denoise's footprint counts it)
+        const auto header = plan_image_decode(params.ref_images[index].data(), params.ref_images[index].size());
+        const auto [reference_width, reference_height] = MossPipeline::reference_size(header.width, header.height);
+        reference_pixels += static_cast<std::size_t>(reference_width) * static_cast<std::size_t>(reference_height);
         auto encode = stage(MossPipeline::reference_op(index).c_str(), S::MossVae, StageRole::Head, 0, 0, true,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
                 s.publish(bus, kSlotMossRef, p.stage_ref_encode(r), d);
@@ -3537,6 +3547,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         dit->input({init_stage, init_slot});
         if (with_inpaint) { dit->input({inpaint_stage, kSlotMossClean}); dit->input({inpaint_stage, kSlotMossKeep}); }
         for (const int reference : reference_stages) dit->input({reference, kSlotMossRef});
+        dit->reference_pixels(reference_pixels);
         dit->output(kSlotMossLatent, 1);
         return push(dit);
     };

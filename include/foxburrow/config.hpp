@@ -1026,6 +1026,10 @@ struct MossConfig {
     // set. Distilled models ship baked instead (tools/moss_bake_lora.py).
     std::string distill_dir;
     std::string distill_suffix = "8step";
+    // The edit adapter (a LoRA that teaches the DiT to read reference pictures):
+    // a file inside [dirs] moss, or an absolute path. Empty: this burrow takes
+    // no MOSS reference pictures.
+    std::string edit_adapter;
     std::vector<int> uncond_skip_layers{22};
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     bool sage = true;

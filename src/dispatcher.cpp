@@ -1791,12 +1791,25 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         }
         // (a distilled name resolves to its base file under another name)
         if (!moss_distilled_base(entry->name).empty() && entry->path.stem().string() != entry->name) {
+            // (here, in the job's host preparation: before a reference is decoded or encoded)
+            if (!req.ref_images.empty())
+                throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
             const auto dir = moss_path(moss_settings().distill_dir);
             bundle.moss_distill_time = ModelSource(dir / "time_embedding.safetensors");
             // The distillation adapter rides the stack, after the request's own
             // LoRAs, at its trained strength.
             req.resolved_loras.emplace_back(
                 lora_master(dir / "lora.safetensors", "moss", entry->name + "#dmd"), 1.0f);
+        }
+        // Reference pictures are read through the edit adapter: it rides the
+        // stack of every request that carries them, after the request's own
+        // LoRAs, at its trained strength. (Refused at the claim where the
+        // burrow has none: validate_init_image_support.)
+        if (!req.ref_images.empty()) {
+            if (!moss_edit_available())
+                throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
+                                            "and takes no reference pictures");
+            req.resolved_loras.emplace_back(lora_master(moss_edit_adapter(), "moss", entry->name + "#edit"), 1.0f);
         }
     } else if (family == ModelFamily::ZImage) {
         bundle.primary = ModelSource(entry->path);
@@ -3703,6 +3716,13 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     ad.job_kinds.embed =
         have_op("embed")
         && !ad.models_available["embedders"].empty();
+    // A picture made from reference pictures (a MOSS edit): the generate ops
+    // plus the VAE encode of each reference, a MOSS DiT, and the edit adapter.
+    ad.job_kinds.edit =
+        ad.job_kinds.generate
+        && have_op("vae_encode")
+        && !ad.models_available["moss_checkpoints"].empty()
+        && moss_edit_available();
     // Text vectors: the same op, its own models, its own kind.
     ad.job_kinds.text_embed =
         have_op("embed")

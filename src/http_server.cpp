@@ -3775,6 +3775,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         nlohmann::json jk;
         jk["generate"]        = ad.job_kinds.generate;
         jk["generate_hires"]  = ad.job_kinds.generate_hires;
+        jk["edit"]            = ad.job_kinds.edit;
         jk["tag"]             = ad.job_kinds.tag;
         jk["upscale"]         = ad.job_kinds.upscale;
         jk["bgremove"]        = ad.job_kinds.bgremove;
@@ -4489,9 +4490,21 @@ void validate_init_image_support(const GenerateParams& p, ModelFamily family) {
     // none), and nothing else's. An H3 request is either that or a keyframe
     // (fl2va) one.
     if (!p.ref_images.empty() && family == ModelFamily::Moss) {
+        if (!moss_edit_available())
+            throw BadParamError("ref_images_b64", "this burrow has no MOSS-Image edit adapter and takes no "
+                                "reference pictures", 0);
         if (p.ref_images.size() > MossPipeline::kMaxReferences)
             throw BadParamError("ref_images_b64", "a MOSS-Image request takes at most " +
                 std::to_string(MossPipeline::kMaxReferences) + " reference pictures", 0);
+        // (its header only: a picture that is not one is refused here, not after admission)
+        for (std::size_t index = 0; index < p.ref_images.size(); ++index) {
+            try {
+                (void)plan_image_decode(p.ref_images[index].data(), p.ref_images[index].size());
+            } catch (const std::exception& error) {
+                throw BadParamError("ref_images_b64", "reference picture " + std::to_string(index + 1) +
+                                    " is not a readable image: " + error.what(), 0);
+            }
+        }
     } else if (!p.ref_images.empty()) {
         if (family != ModelFamily::MinimaxH3)
             throw BadParamError("ref_images_b64",
@@ -4824,7 +4837,7 @@ GenerateParams parse_generate_query(
         auto it = q.find("mask_b64");
         if (it != q.end() && !it->second.empty()) g.init_mask = decode_b64(it->second);
     }
-    // ---- MiniMax-H3 ref2va reference pictures ----
+    // ---- reference pictures (MiniMax-H3 ref2va, MOSS-Image edit) ----
     // `ref_images_b64`: the encoded pictures (PNG/JPEG/WebP), base64, separated
     // by commas, in the order the prompt names them (<Picture 1>, ...).
     {
@@ -6388,6 +6401,7 @@ void handle_one_request(
                             nlohmann::json jk;
                             jk["generate"]       = ad.job_kinds.generate;
                             jk["generate_hires"] = ad.job_kinds.generate_hires;
+                            jk["edit"]           = ad.job_kinds.edit;
                             jk["tag"]            = ad.job_kinds.tag;
                             jk["upscale"]        = ad.job_kinds.upscale;
                             jk["bgremove"]       = ad.job_kinds.bgremove;

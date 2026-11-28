@@ -105,6 +105,14 @@ bool moss_distill_available() {
            std::filesystem::exists(dir / "dataspace.safetensors");
 }
 
+std::filesystem::path moss_edit_adapter() { return moss_path(moss_settings().edit_adapter); }
+
+bool moss_edit_available() {
+    const auto& settings = moss_settings();
+    if (settings.dir.empty() || settings.edit_adapter.empty()) return false;
+    return std::filesystem::exists(settings.dir / settings.edit_adapter);
+}
+
 int moss_baked_steps(const ModelSource& dit) {
     const auto& meta = dit.metadata();
     const auto it = meta.find("foxburrow_moss_steps");
@@ -1236,6 +1244,11 @@ Weights vae_master(const ModelSource& source) {
 struct MossPipeline::Impl {
     torch::Device device;
     c10::ScalarType dtype;
+    // A planning replay's count of the reference pass (prepare_references):
+    // it runs once a stage, so the plan scales the forwards around it and adds
+    // it once (resource_plans).
+    double reference_operations = 0.0;
+    std::uint64_t reference_invocations = 0;
     Bundle bundle;
     Qwen35TextEncoder text{nullptr};
     MossDiT dit{nullptr};
@@ -1688,7 +1701,14 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).
     if (!references.empty() && distilled_request(req))
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant takes no reference pictures");
+    auto* reference_planning = meta ? MetaOperatorPlanningScope::current() : nullptr;
+    const double operations_before = reference_planning ? reference_planning->plan().compute_operations : 0.0;
+    const auto invocations_before = reference_planning ? reference_planning->plan().operator_invocations : 0;
     const auto reference_cache = dit->prepare_references(references);
+    if (reference_planning) {
+        impl_->reference_operations = reference_planning->plan().compute_operations - operations_before;
+        impl_->reference_invocations = reference_planning->plan().operator_invocations - invocations_before;
+    }
     const auto* refs = reference_cache.defined() ? &reference_cache : nullptr;
     if (refs && !meta)
         spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward", references.size(), refs->tokens);
@@ -2235,9 +2255,13 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             plan->forward_count = steps * branches + guided_steps;
             const auto replayed = pipeline.impl_->dit->metadata_forward_count;
             if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
-            plan->compute_operations *= static_cast<double>(plan->forward_count) / static_cast<double>(replayed);
+            // (the reference pass is not a forward: once a stage, whatever the step count)
+            const double once = pipeline.impl_->reference_operations;
+            const auto once_calls = pipeline.impl_->reference_invocations;
+            plan->compute_operations = (plan->compute_operations - once)
+                * static_cast<double>(plan->forward_count) / static_cast<double>(replayed) + once;
             plan->operator_invocations = static_cast<std::uint64_t>(
-                static_cast<double>(plan->operator_invocations) * plan->forward_count / replayed);
+                static_cast<double>(plan->operator_invocations - once_calls) * plan->forward_count / replayed) + once_calls;
         }
         if (text) plan->forward_count = request.prepared_host->moss_text->prompts.size();
         if (denoise && factors)
@@ -2265,6 +2289,9 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
                 streamed.streaming_layouts = block_layouts;
                 streamed.resident_weights_bytes -= std::min(streamed.resident_weights_bytes, dit_blocks);
                 streamed.initial_h2d_bytes -= std::min(streamed.initial_h2d_bytes, dit_block_upload);
+                // (the reference pass walks the blocks once before the first forward)
+                if (!request.ref_images.empty())
+                    streamed.initial_h2d_bytes = checked_resource_add(streamed.initial_h2d_bytes, dit_block_upload);
                 streamed.h2d_bytes_per_forward = dit_block_upload;
                 streamed.streaming_ring_bytes = 0;
                 for (const auto& layout : block_layouts)

@@ -219,10 +219,12 @@ struct GenerateParams {
     // on every other family and on first-frame-only fl2va, which is the common
     // case — the model treats a lone first frame as a complete conditioning.
     EncodedImageBytes end_image;
-    // Reference pictures of MiniMax-H3's ref2va task, in the order the prompt
-    // names them (<Picture 1>, <Picture 2>, ...). At most kMaxRefImages; empty
-    // on every other family and task. They are not keyframes: each keeps its
-    // own shape and conditions the whole video rather than one frame of it.
+    // Reference pictures, in the order the prompt names them (<Picture 1>,
+    // <Picture 2>, ...): of MiniMax-H3's ref2va task (at most kMaxRefImages),
+    // and of a MOSS-Image request read through the edit adapter (at most
+    // MossPipeline::kMaxReferences). Empty on every other family and task.
+    // They are not keyframes or a source image: each keeps its own shape and
+    // conditions the whole result.
     static constexpr std::size_t kMaxRefImages = 9;
     std::vector<EncodedImageBytes> ref_images;
     float                     denoising_strength = 0.75f;

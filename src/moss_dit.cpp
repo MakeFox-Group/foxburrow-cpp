@@ -244,17 +244,18 @@ std::pair<torch::Tensor, torch::Tensor> rope_of_coordinates(int64_t tokens, int6
 }  // namespace
 
 std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
-                                                         int64_t head_width, double base, torch::Device device) {
+                                                         int64_t head_width, double base, torch::Device device,
+                                                         int64_t f_offset) {
     return rope_of_coordinates(height * width + text_length, head_width, base, device, [&](const auto& fill) {
         for (int64_t y = 0; y < height; ++y)
             for (int64_t x = 0; x < width; ++x) {
-                const float coords[4] = {0.f, static_cast<float>(text_length),
+                const float coords[4] = {0.f, static_cast<float>(text_length + f_offset),
                                          static_cast<float>(y) - static_cast<float>(height - 1) / 2.f,
                                          static_cast<float>(x) - static_cast<float>(width - 1) / 2.f};
                 fill(y * width + x, coords);
             }
         for (int64_t t = 0; t < text_length; ++t) {
-            const float coords[4] = {0.f, static_cast<float>(t), 0.f, 0.f};
+            const float coords[4] = {0.f, static_cast<float>(t + f_offset), 0.f, 0.f};
             fill(height * width + t, coords);
         }
     });
@@ -286,14 +287,16 @@ MossRopeScope::~MossRopeScope() { g_rope = previous_; }
 namespace {
 // The stage's tables for this sequence, built on first use (MossRopeScope).
 std::pair<torch::Tensor, torch::Tensor> rope_tables(int64_t height, int64_t width, int64_t text_length,
-                                                    int64_t head_width, double base, torch::Device device) {
+                                                    int64_t head_width, double base, torch::Device device,
+                                                    int64_t f_offset = 0) {
     auto* scope = g_rope;
-    if (!scope) return moss_rope_tables(height, width, text_length, head_width, base, device);
+    if (!scope) return moss_rope_tables(height, width, text_length, head_width, base, device, f_offset);
     for (const auto& e : scope->entries)
-        if (e.height == height && e.width == width && e.text_length == text_length && e.cosine.device() == device)
+        if (e.height == height && e.width == width && e.text_length == text_length && e.f_offset == f_offset
+            && e.cosine.device() == device)
             return {e.cosine, e.sine};
-    auto built = moss_rope_tables(height, width, text_length, head_width, base, device);
-    scope->entries.push_back({height, width, text_length, built.first, built.second});
+    auto built = moss_rope_tables(height, width, text_length, head_width, base, device, f_offset);
+    scope->entries.push_back({height, width, text_length, f_offset, built.first, built.second});
     return built;
 }
 }  // namespace
@@ -414,7 +417,7 @@ void MossDiTImpl::run_block(std::size_t index, torch::Tensor& residual, const to
     residual.addcmul_(run_linear(proj->ffn_down, activated), modulation[5]);
 }
 
-MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tensor>& latents) {
+MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tensor>& latents, bool at_image_frame) {
     torch::NoGradGuard no_grad;
     if (latents.empty()) return {};
     if (stream_host_ && !streamed_blocks_)
@@ -430,6 +433,7 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
         rows.push_back(latent.flatten(2).transpose(1, 2).squeeze(0).to(dtype));
     }
     MossReferenceCache cache;
+    cache.at_image_frame = at_image_frame;
     auto video = (rows.size() == 1 ? rows.front() : at::cat(rows, 0)).contiguous();
     rows.clear();
     cache.tokens = video.size(0);
@@ -473,7 +477,9 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     auto residual = torch::empty({tokens, dim}, video.options().dtype(torch::kFloat32));
     residual.narrow(0, 0, grid).copy_(run_linear(video_embedder, video));
     residual.narrow(0, grid, length).copy_(text.tokens);
-    auto [cosine, sine] = rope_tables(height, width, length, config.head_width(), config.rope_base, device);
+    // (references read at the picture's f: the picture and its text move to meet them, where they were keyed)
+    auto [cosine, sine] = rope_tables(height, width, length, config.head_width(), config.rope_base, device,
+                                      references && references->at_image_frame ? -length : 0);
     std::optional<torch::Tensor> mask;
     if (text.bias.defined()) {
         // (the references' keys, after the text's, are not biased)

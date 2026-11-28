@@ -116,6 +116,13 @@ struct MossReferenceCache {
     struct Block { torch::Tensor keys, values; };   // [1, heads, R, head_width], model dtype
     std::vector<Block> blocks;                       // one per DiT block
     int64_t tokens = 0;                              // R: every reference's tokens together
+    // Where the references sit on the rotary f axis against the picture and
+    // its text. false: at the text's start (Moss-Image-Edit: the picture at
+    // f = text length, text token t at f = t, references at f = 0). true: at
+    // the picture's own f (ai-toolkit's edit training: the same, the picture
+    // and its text moved by -text length, so the references' keys still do not
+    // depend on the prompt).
+    bool at_image_frame = false;
     bool defined() const { return !blocks.empty(); }
 };
 
@@ -179,7 +186,7 @@ struct MossDiTImpl : torch::nn::Module {
     // each, as the VAE encodes them; up to four, each its own size). Reference i
     // sits at rotary coordinates (i + 1, 0, row, column), rows and columns
     // centred as the picture's are: the axis the released model leaves at 0.
-    MossReferenceCache prepare_references(const std::vector<torch::Tensor>& latents);
+    MossReferenceCache prepare_references(const std::vector<torch::Tensor>& latents, bool at_image_frame = false);
 
     // Block streaming: blocks come from the prepared master one at a time.
     void set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,
@@ -226,8 +233,10 @@ TORCH_MODULE(MossDiT);
 
 // The four rotary axes' phases for one sequence, fp32 [N, head_width/2] each:
 // image tokens (h, w grid, centred) first, then `text_length` text tokens.
+// (`f_offset`: added to every token's f coordinate, MossReferenceCache::at_image_frame)
 std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
-                                                         int64_t head_width, double base, torch::Device device);
+                                                         int64_t head_width, double base, torch::Device device,
+                                                         int64_t f_offset = 0);
 // The same for reference pictures alone, each `shapes` entry one's (height,
 // width) in tokens: reference i at (i + 1, 0, row, column), centred.
 std::pair<torch::Tensor, torch::Tensor> moss_reference_rope_tables(
@@ -244,7 +253,7 @@ public:
     ~MossRopeScope();
     MossRopeScope(const MossRopeScope&) = delete;
     MossRopeScope& operator=(const MossRopeScope&) = delete;
-    struct Entry { int64_t height, width, text_length; torch::Tensor cosine, sine; };
+    struct Entry { int64_t height, width, text_length, f_offset; torch::Tensor cosine, sine; };
     std::vector<Entry> entries;
 private:
     MossRopeScope* previous_;

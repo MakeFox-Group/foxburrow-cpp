@@ -69,6 +69,11 @@ struct MossSettings {
     // MossDiTImpl::prepare_references. A file inside `dir`, or an absolute
     // path; empty: reference pictures are refused.
     std::string edit_adapter;
+    // The layout the edit adapter was trained with: where its references sit
+    // against the picture (MossReferenceCache::at_image_frame). "text_start":
+    // Moss-Image-Edit (chinoll). "image_frame": ai-toolkit's MOSS-Image edit
+    // training (e.g. MOSS-Image-Edit-HQ).
+    std::string edit_layout = "text_start";
     // The release's negative-branch block skip (zero-based; empty disables).
     std::vector<int> uncond_skip_layers{22};
     // Guidance interval (NVIDIA arXiv 2404.07724): CFG only on this fraction of

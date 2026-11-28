@@ -1705,7 +1705,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     auto* reference_planning = meta ? MetaOperatorPlanningScope::current() : nullptr;
     const double operations_before = reference_planning ? reference_planning->plan().compute_operations : 0.0;
     const auto invocations_before = reference_planning ? reference_planning->plan().operator_invocations : 0;
-    const auto reference_cache = dit->prepare_references(references);
+    const auto reference_cache = dit->prepare_references(references, moss_settings().edit_layout == "image_frame");
     if (reference_planning) {
         impl_->reference_operations = reference_planning->plan().compute_operations - operations_before;
         impl_->reference_invocations = reference_planning->plan().operator_invocations - invocations_before;

@@ -1030,6 +1030,9 @@ struct MossConfig {
     // a file inside [dirs] moss, or an absolute path. Empty: this burrow takes
     // no MOSS reference pictures.
     std::string edit_adapter;
+    // The layout that adapter was trained with: "text_start" (Moss-Image-Edit)
+    // or "image_frame" (ai-toolkit's edit training).
+    std::string edit_layout = "text_start";
     std::vector<int> uncond_skip_layers{22};
     double cfg_interval_low = 0.0, cfg_interval_high = 1.0;
     bool sage = true;

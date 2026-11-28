@@ -227,6 +227,13 @@ struct GenerateParams {
     // conditions the whole result.
     static constexpr std::size_t kMaxRefImages = 9;
     std::vector<EncodedImageBytes> ref_images;
+    // MOSS-Image: the longer edge a reference picture is read at, at most
+    // (`ref_max_edge`; 0 = 1024, the size the edit adapter was trained with).
+    // An edit that keeps its picture's shape sends its own longer edge: the
+    // model lines the result up with the reference position for position, and
+    // a canvas larger than the reference comes out as the picture at the
+    // reference's size inside a blank border (measured 2026-11-28).
+    int ref_max_edge = 0;
     float                     denoising_strength = 0.75f;
 
     // ---- Inpainting (SDXL only, requires init_image too) ----

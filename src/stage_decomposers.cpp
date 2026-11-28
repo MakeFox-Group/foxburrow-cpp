@@ -302,7 +302,7 @@ public:
             const auto& req = job->params();
             const auto& source = req.ref_images.at(static_cast<std::size_t>(reference));
             const auto header = plan_image_decode(source.data(), source.size());
-            const auto [width, height] = MossPipeline::reference_size(header.width, header.height);
+            const auto [width, height] = MossPipeline::reference_size(header.width, header.height, req.ref_max_edge);
             anima_image_plan = plan_anima_image(req, width, height, reference);
             image_step = HostPreparationStep{
                 {anima_image_plan->key,anima_image_plan->destination_bytes,anima_image_plan->peak_bytes},
@@ -3502,7 +3502,8 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     for (std::size_t index = 0; index < params.ref_images.size(); ++index) {
         // (the size it will be encoded at, from its header: the denoise's footprint counts it)
         const auto header = plan_image_decode(params.ref_images[index].data(), params.ref_images[index].size());
-        const auto [reference_width, reference_height] = MossPipeline::reference_size(header.width, header.height);
+        const auto [reference_width, reference_height] =
+            MossPipeline::reference_size(header.width, header.height, params.ref_max_edge);
         reference_pixels += static_cast<std::size_t>(reference_width) * static_cast<std::size_t>(reference_height);
         auto encode = stage(MossPipeline::reference_op(index).c_str(), S::MossVae, StageRole::Head, 0, 0, true,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {

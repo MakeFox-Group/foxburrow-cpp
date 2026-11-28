@@ -282,9 +282,13 @@ public:
     // The most reference pictures a request carries (the edit LoRAs are trained with up to four).
     static constexpr std::size_t kMaxReferences = 4;
     // The size a reference picture of the given size is encoded at: its longer
-    // edge at most 1024, each edge the nearest multiple of 16 (Moss-Image-Edit's
-    // resize_image: no crop, no border, never enlarged).
-    static std::pair<int, int> reference_size(int width, int height);
+    // edge at most `limit` (0: kReferenceEdge), each edge the nearest multiple
+    // of 16 (Moss-Image-Edit's resize_image: no crop, no border, never enlarged).
+    static std::pair<int, int> reference_size(int width, int height, int limit = 0);
+    // The longer edge the edit adapter's references were trained at, and the
+    // longest a request may ask for (GenerateParams::ref_max_edge).
+    static constexpr int kReferenceEdge = 1024;
+    static constexpr int kMaxReferenceEdge = 2048;
     // The operation of the stage that encodes reference `index`, and the index of such an operation (-1: not one).
     static std::string reference_op(std::size_t index);
     static int reference_index(const std::string& op);

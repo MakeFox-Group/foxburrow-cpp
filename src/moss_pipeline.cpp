@@ -1565,8 +1565,9 @@ torch::Tensor MossPipeline::encode_pixels(const torch::Tensor& pixels) {
     return (z - mean) / std;
 }
 
-std::pair<int, int> MossPipeline::reference_size(int width, int height) {
-    constexpr int limit = 1024;
+std::pair<int, int> MossPipeline::reference_size(int width, int height, int limit) {
+    if (limit <= 0) limit = kReferenceEdge;
+    limit = limit / kLatentStride * kLatentStride;
     const double scale = std::min(1.0, static_cast<double>(limit) / std::max(1, std::max(width, height)));
     const auto aligned = [&](int value) {
         return std::min(limit, std::max(kLatentStride,

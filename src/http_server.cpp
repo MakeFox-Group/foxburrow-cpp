@@ -4493,6 +4493,9 @@ void validate_init_image_support(const GenerateParams& p, ModelFamily family) {
         if (!moss_edit_available())
             throw BadParamError("ref_images_b64", "this burrow has no MOSS-Image edit adapter and takes no "
                                 "reference pictures", 0);
+        if (p.ref_max_edge != 0 && (p.ref_max_edge < 256 || p.ref_max_edge > MossPipeline::kMaxReferenceEdge))
+            throw BadParamError("ref_max_edge", "a reference picture is read at a longer edge of 256 to " +
+                std::to_string(MossPipeline::kMaxReferenceEdge) + " pixels", p.ref_max_edge);
         if (p.ref_images.size() > MossPipeline::kMaxReferences)
             throw BadParamError("ref_images_b64", "a MOSS-Image request takes at most " +
                 std::to_string(MossPipeline::kMaxReferences) + " reference pictures", 0);
@@ -4840,6 +4843,7 @@ GenerateParams parse_generate_query(
     // ---- reference pictures (MiniMax-H3 ref2va, MOSS-Image edit) ----
     // `ref_images_b64`: the encoded pictures (PNG/JPEG/WebP), base64, separated
     // by commas, in the order the prompt names them (<Picture 1>, ...).
+    g.ref_max_edge = std::max(0, get_or<int>(q, "ref_max_edge", 0));
     {
         auto it = q.find("ref_images_b64");
         if (it != q.end() && !it->second.empty()) {

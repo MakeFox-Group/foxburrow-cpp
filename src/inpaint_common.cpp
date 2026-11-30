@@ -39,6 +39,19 @@ torch::Tensor cpu_mask_bilinear(const torch::Tensor& input, int64_t height, int6
 }
 }
 
+namespace {
+// The feather's coarse grid: the mask area-averaged down by a whole factor.
+// Area interpolation has no Meta kernel (it threw in the planning replay for
+// every mask_blur over 16: MOSS and Anima inpaint failed there), so a replay's
+// mask takes the pool of the same output shape, which has one.
+torch::Tensor area_downsample(const torch::Tensor& mask, int64_t factor) {
+    if (mask.is_meta()) return at::avg_pool2d(mask, {factor, factor});
+    namespace F = torch::nn::functional;
+    return F::interpolate(mask, F::InterpolateFuncOptions()
+        .size(std::vector<int64_t>{mask.size(2) / factor, mask.size(3) / factor}).mode(torch::kArea));
+}
+}  // namespace
+
 torch::Tensor mask_feather_cpu(const torch::Tensor& m, double sigma) {
     TORCH_CHECK(m.device().is_cpu() || m.is_meta(), "CPU mask feather received a device tensor");
     if (sigma <= 0.0) return m;
@@ -50,9 +63,7 @@ torch::Tensor mask_feather_cpu(const torch::Tensor& m, double sigma) {
         downsample *= 2; local_sigma /= 2.0;
     }
     auto source = m.to(torch::kFloat32);
-    if (downsample > 1)
-        source = F::interpolate(source, F::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{height / downsample, width / downsample}).mode(torch::kArea));
+    if (downsample > 1) source = area_downsample(source, downsample);
     const auto h = source.size(2), w = source.size(3);
     const auto radius = std::min<int64_t>(static_cast<int64_t>(2.5 * local_sigma + 0.5), std::min(h,w) - 1);
     if (radius < 1)
@@ -86,11 +97,7 @@ torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
     double s = sigma;
     while (s > 16.0 && (H / (ds * 2)) >= 8 && (W / (ds * 2)) >= 8) { ds *= 2; s /= 2.0; }
     auto mf = m.to(torch::kFloat32);
-    if (ds > 1) {
-        mf = F::interpolate(mf, F::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{H / ds, W / ds})
-                 .mode(torch::kArea));
-    }
+    if (ds > 1) mf = area_downsample(mf, ds);
     // reflect-pad requires r < dim; clamp the radius to the (downsampled) extent
     // so a large radius on a small/narrow tensor can't crash reflection_pad2d
     // (was: HTTP 500 on a 640-wide fill=0 inpaint).

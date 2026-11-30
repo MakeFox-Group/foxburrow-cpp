@@ -391,13 +391,38 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not support img2img, enhance or inpaint");
     if (distilled && req.hires_upscale > 1.001f)
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant has no hires pass");
-    result->positive = add(req.positive_prompt);
+    const auto subprompts = parse_composable(req.positive_prompt);
+    result->composable = subprompts.size() > 1;
+    // (the positive prompt as one text: what a prompt that is not composed runs
+    // on. A composed one runs on its parts, and this is not tokenised for it.)
+    if (!result->composable) result->positive = add(req.positive_prompt);
     result->negative = add(req.negative_prompt);
+    // Whether a prompt's schedule is anything but the prompt as written: more
+    // than one prompt over the steps, or one that is not the text itself (an
+    // edit whose change falls outside the steps, [a:b:40] in 30, is one prompt,
+    // "a", and its brackets are still not text for the tokenizer).
+    const auto edited = [](const std::vector<ScheduledPrompt>& scheduled, const std::string& written) {
+        return scheduled.size() > 1 || (scheduled.size() == 1 && scheduled.front().text != written);
+    };
     const auto schedule = [&](int steps, PreparedMossSchedule& target) {
         target.steps = steps;
-        const auto positive = parse_prompt_schedule(req.positive_prompt, steps);
         const auto negative = parse_prompt_schedule(req.negative_prompt, steps);
-        if (positive.size() > 1 || negative.size() > 1) {
+        if (result->composable) {
+            // Each part of a composed prompt has its own schedule ([a:b:0.5] AND c):
+            // the brackets are prompt editing in a part as they are in a whole prompt,
+            // never text for the tokenizer.
+            for (const auto& part : subprompts) {
+                auto& entries = target.composed.emplace_back();
+                const auto scheduled = parse_prompt_schedule(part.text, steps);
+                if (edited(scheduled, part.text))
+                    for (const auto& entry : scheduled) entries.emplace_back(entry.end_at_step, add(entry.text));
+            }
+            if (edited(negative, req.negative_prompt))
+                for (const auto& entry : negative) target.negative.emplace_back(entry.end_at_step, add(entry.text));
+            return;
+        }
+        const auto positive = parse_prompt_schedule(req.positive_prompt, steps);
+        if (edited(positive, req.positive_prompt) || edited(negative, req.negative_prompt)) {
             for (const auto& entry : positive) target.positive.emplace_back(entry.end_at_step, add(entry.text));
             for (const auto& entry : negative) target.negative.emplace_back(entry.end_at_step, add(entry.text));
         }
@@ -411,14 +436,18 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
     schedule(base_steps, result->base);
     if (req.hires_upscale > 1.001f)
         schedule(std::max(1, static_cast<int>(moss_schedule(req, true).size()) - 1), result->hires);
-    const auto subprompts = parse_composable(req.positive_prompt);
-    result->composable = subprompts.size() > 1;
     if (result->composable) {
         float sum = 0;
         for (const auto& prompt : subprompts) sum += prompt.weight;
         if (sum <= 0) sum = 1;
-        for (const auto& prompt : subprompts)
-            result->composable_prompts.emplace_back(prompt.weight / sum, add(prompt.text));
+        for (std::size_t part = 0; part < subprompts.size(); ++part) {
+            // (a part with a schedule is never run as its unparsed text: where no
+            // schedule entry covers a step, it is the part's last prompt)
+            const auto& entries = result->base.composed.at(part);
+            result->composable_prompts.emplace_back(subprompts[part].weight / sum,
+                entries.empty() ? add(subprompts[part].text) : entries.back().second);
+        }
+        result->positive = result->composable_prompts.front().second;
     }
     return result;
 }
@@ -1682,9 +1711,11 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         // (each embedding lives for the whole stage) is embedded up front so
         // the trace prices them all.
         const bool uses_negative = !distilled_request(req) && std::abs(moss_cfg(req) - 1.0f) > 1e-3f;
-        if (prepared.composable)
+        if (prepared.composable) {
             for (const auto& entry : prepared.composable_prompts) (void)conditioning(entry.second);
-        else {
+            for (const auto& part : schedule.composed)
+                for (const auto& entry : part) (void)conditioning(entry.second);
+        } else {
             (void)conditioning(prepared.positive);
             for (const auto& entry : schedule.positive) (void)conditioning(entry.second);
         }
@@ -1693,9 +1724,41 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             for (const auto& entry : schedule.negative) (void)conditioning(entry.second);
         }
     }
+    // (a schedule's prompt at a step; past its last entry, its last prompt: never
+    // the prompt as written, whose brackets are not text. `fallback` is the
+    // prompt of a branch that has no schedule.)
     const auto pick = [&](const std::vector<std::pair<int, std::size_t>>& entries, std::size_t fallback, int step) {
         for (const auto& [end, index] : entries) if (step + 1 <= end) return index;
-        return fallback;
+        return entries.empty() ? fallback : entries.back().second;
+    };
+    // A composed prompt's part at a step: its schedule's prompt, or its one prompt.
+    const auto composed_at = [&](std::size_t part, int step) {
+        const std::size_t fixed = prepared.composable_prompts.at(part).second;
+        return part < schedule.composed.size() ? pick(schedule.composed[part], fixed, step) : fixed;
+    };
+    // The prompts of a composed part that a walk of `walked` steps does not reach.
+    static const std::vector<std::pair<int, std::size_t>> kNoSchedule;
+    const auto composed_schedule = [&](std::size_t part) -> const std::vector<std::pair<int, std::size_t>>& {
+        return part < schedule.composed.size() ? schedule.composed[part] : kNoSchedule;
+    };
+    // The replay walks its first steps only, and a scheduled prompt changes the
+    // prompt part-way: another embedding, usually of another length, and so
+    // another attention geometry, which a stage may run only if its plan
+    // declared it. On the replay's first step every prompt the walk does not
+    // reach is run through the model once as well, its output dropped: the plan
+    // then holds each one's geometry and the largest one's working memory.
+    // (A request failed at its change of prompt for want of this, job 34958022.)
+    const auto unreached = [&](const std::vector<std::pair<int, std::size_t>>& entries, std::size_t fallback,
+                               int walked) {
+        std::vector<std::size_t> reached, rest;
+        for (int step = 0; step < walked; ++step) reached.push_back(pick(entries, fallback, step));
+        const auto add = [&](std::size_t index) {
+            if (std::find(reached.begin(), reached.end(), index) == reached.end()
+                && std::find(rest.begin(), rest.end(), index) == rest.end())
+                rest.push_back(index);
+        };
+        for (const auto& entry : entries) add(entry.second);
+        return rest;
     };
 
     if (!references.empty() && distilled_request(req))
@@ -1729,13 +1792,25 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             auto x = z + torch::einsum("oc,bchw->bohw", {mix, x0});
             torch::Tensor v;
             if (prepared.composable) {
-                for (const auto& [weight, index] : prepared.composable_prompts) {
-                    auto part = dit->forward(x, space.step_codes[static_cast<std::size_t>(r)], conditioning(index), {}, &time);
+                for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k) {
+                    auto part = dit->forward(x, space.step_codes[static_cast<std::size_t>(r)],
+                                             conditioning(composed_at(k, r)), {}, &time);
+                    const float weight = prepared.composable_prompts[k].first;
                     v = v.defined() ? v + weight * part : weight * part;
                 }
             } else {
                 v = dit->forward(x, space.step_codes[static_cast<std::size_t>(r)],
                                  conditioning(pick(schedule.positive, prepared.positive, r)), {}, &time);
+            }
+            // (after this step's own forwards, with what they hold still held: as a step of the run)
+            if (meta && r == 0) {
+                if (!prepared.composable)
+                    for (const std::size_t index : unreached(schedule.positive, prepared.positive, replayed))
+                        (void)dit->forward(x, space.step_codes[0], conditioning(index), {}, &time);
+                else
+                    for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
+                        for (const std::size_t index : unreached(composed_schedule(k), prepared.composable_prompts[k].second, replayed))
+                            (void)dit->forward(x, space.step_codes[0], conditioning(index), {}, &time);
             }
             x0 = z - v;
         }
@@ -1823,6 +1898,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         throw std::logic_error("MOSS inpaint denoise requires staged clean latent and keep mask");
     auto inpaint_generator = make_job_generator(impl_->device,
         static_cast<std::uint64_t>((req.seed == -1 ? 0x51A7 : req.seed) ^ 0x1717));
+    bool scheduled_replayed = false;   // (the replay's one pass over the prompts it does not reach)
     DenoiseFn denoise = [&](const torch::Tensor& x, double sigma) -> torch::Tensor {
         int index = 0; double best = 1e300;
         for (int i = 0; i < count; ++i)
@@ -1838,8 +1914,9 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         const double timestep = static_cast<double>(static_cast<float>(sigma) * 1000.0f);
         torch::Tensor v;
         if (prepared.composable) {
-            for (const auto& [weight, idx] : prepared.composable_prompts) {
-                auto part = dit->forward(input, timestep, conditioning(idx), {}, nullptr, refs);
+            for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k) {
+                auto part = dit->forward(input, timestep, conditioning(composed_at(k, index)), {}, nullptr, refs);
+                const float weight = prepared.composable_prompts[k].first;
                 v = v.defined() ? v + weight * part : weight * part;
             }
         } else {
@@ -1849,6 +1926,20 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         }
         const bool apply_cfg = meta ? any_guided_step
             : guided && fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high;
+        if (meta && index == 0 && !scheduled_replayed) {
+            // (see `unreached`: the prompts a schedule changes to after the steps the replay walks)
+            scheduled_replayed = true;
+            if (!prepared.composable)
+                for (const std::size_t other : unreached(schedule.positive, prepared.positive, count - 1))
+                    (void)dit->forward(input, timestep, conditioning(other), {}, nullptr, refs);
+            else
+                for (std::size_t k = 0; k < prepared.composable_prompts.size(); ++k)
+                    for (const std::size_t other : unreached(composed_schedule(k), prepared.composable_prompts[k].second, count - 1))
+                        (void)dit->forward(input, timestep, conditioning(other), {}, nullptr, refs);
+            if (apply_cfg)
+                for (const std::size_t other : unreached(schedule.negative, prepared.negative, count - 1))
+                    (void)dit->forward(input, timestep, conditioning(other), uncond_skip, nullptr, negative_refs);
+        }
         if (apply_cfg) {
             fbc.branch = 1; fbc.step = index; ++forwards;
             auto uncond = dit->forward(input, timestep, conditioning(pick(schedule.negative, prepared.negative, index)),

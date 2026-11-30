@@ -291,6 +291,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 key << '|' << schedule->steps;
                 for (const auto& [end, index] : schedule->positive) key << ",p" << end << '/' << index;
                 for (const auto& [end, index] : schedule->negative) key << ",n" << end << '/' << index;
+                for (std::size_t part = 0; part < schedule->composed.size(); ++part)
+                    for (const auto& [end, index] : schedule->composed[part])
+                        key << ",a" << part << ':' << end << '/' << index;
             }
             for (const auto& [weight, index] : text.composable_prompts) key << ",c" << weight << '/' << index;
             for (const auto& prompt : text.prompts) key << ",t" << prompt.ids.size() << (prompt.bias.empty() ? "" : "b");

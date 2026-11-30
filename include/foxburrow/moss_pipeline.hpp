@@ -133,6 +133,9 @@ struct PreparedMossPrompt {
 struct PreparedMossSchedule {
     int steps = 0;
     std::vector<std::pair<int, std::size_t>> positive, negative;   // (end step, prompt)
+    // A composed prompt (a AND b): each part's own schedule, in the parts' order;
+    // empty for a part that is one prompt throughout.
+    std::vector<std::vector<std::pair<int, std::size_t>>> composed;
 };
 struct PreparedMossText {
     std::vector<PreparedMossPrompt> prompts;

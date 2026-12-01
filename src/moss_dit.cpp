@@ -388,10 +388,20 @@ void MossDiTImpl::run_block(std::size_t index, torch::Tensor& residual, const to
     auto k = moss::qk_norm_rope(qkv, dim, heads, block->k_norm->weight, cosine, sine, kNormEps);
     auto v = value_heads(qkv, dim, heads);
     if (capture) {
-        // (kept past this block: the values as their own storage, not a view
-        // of the fused projection)
-        capture->keys = k;
-        capture->values = v.contiguous();
+        if (capture->keys.defined()) {
+            // Kept past this block, in the storage the caller laid out for every
+            // block before the first ran (prepare_references says why).
+            // (a copy, never a conversion: what later forwards read is what this block made)
+            TORCH_CHECK(k.scalar_type() == capture->keys.scalar_type() && v.scalar_type() == capture->values.scalar_type(),
+                        "MOSS reference keys are not in the dtype their storage was laid out in");
+            capture->keys.copy_(k);
+            capture->values.copy_(v);
+            k = capture->keys;
+        } else {
+            // (the values as their own storage, not a view of the fused projection)
+            capture->keys = k;
+            capture->values = v.contiguous();
+        }
         v = capture->values;
     }
     if (extra) {
@@ -450,6 +460,29 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
             throw std::runtime_error("MOSS config: [moss] uncond_skip_layers / edit_uncond_skip_layers block " +
                                      std::to_string(layer) +
                                      " is not one of the DiT's " + std::to_string(layers->size()));
+    // Every block's keys and values are kept for the whole stage, and they are
+    // laid out here, in one piece each, before any block runs. Kept one block at
+    // a time, each pair was allocated among that block's working tensors and
+    // took two of the slots those are reused from, block after block: the
+    // working set then grew by the slots it had lost, a second copy of the
+    // largest ones for every block (4.4 GB at one megapixel of references,
+    // measured 2026-12-01, against 2 GB of keys and values).
+    const auto lay_out = [&](std::vector<MossReferenceCache::Block>& blocks, const std::vector<std::size_t>& indices) {
+        if (indices.empty()) return;
+        const std::vector<int64_t> shape{static_cast<int64_t>(indices.size()), 1, config.heads, cache.tokens,
+                                         config.head_width()};
+        const auto options = torch::TensorOptions().dtype(dtype).device(device);
+        auto keys = torch::empty(shape, options), values = torch::empty(shape, options);
+        for (std::size_t slot = 0; slot < indices.size(); ++slot) {
+            blocks[indices[slot]].keys = keys.select(0, static_cast<int64_t>(slot));
+            blocks[indices[slot]].values = values.select(0, static_cast<int64_t>(slot));
+        }
+    };
+    {
+        std::vector<std::size_t> every(layers->size());
+        for (std::size_t index = 0; index < every.size(); ++index) every[index] = index;
+        lay_out(cache.blocks, every);
+    }
     // A forward that skips blocks skips them for the references too (theirs is
     // the same stack), so past the first skipped block their keys are its own.
     // Before it the two stacks are one: the skipping cache shares those blocks.
@@ -472,6 +505,13 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
     skipping->blocks.assign(layers->size(), {});
     for (std::size_t index = 0; index < branch_at; ++index) skipping->blocks[index] = cache.blocks[index];
     const std::unordered_set<int> skipped(skip.begin(), skip.end());
+    {
+        // (its own blocks, laid out as the other's are)
+        std::vector<std::size_t> own;
+        for (std::size_t index = branch_at; index < layers->size(); ++index)
+            if (!skipped.count(static_cast<int>(index))) own.push_back(index);
+        lay_out(skipping->blocks, own);
+    }
     bool first_skipping = branch_at == 0;
     const auto skipping_forward = [&](std::size_t index) {
         if (skipped.count(static_cast<int>(index))) return;

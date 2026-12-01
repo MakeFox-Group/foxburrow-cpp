@@ -1851,8 +1851,24 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     }
     const auto* refs = reference_cache.defined() ? &reference_cache : nullptr;
     const auto* negative_refs = negative_reference_cache.defined() ? &negative_reference_cache : refs;
-    if (refs && !meta)
-        spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward", references.size(), refs->tokens);
+    if (refs && !meta) {
+        // What the references' keys and values hold on the card for the whole stage.
+        std::size_t bytes = 0, negative_bytes = 0;
+        for (const auto& block : reference_cache.blocks)
+            bytes += (block.keys.defined() ? block.keys.nbytes() : 0) + (block.values.defined() ? block.values.nbytes() : 0);
+        for (std::size_t i = 0; i < negative_reference_cache.blocks.size(); ++i) {
+            const auto& block = negative_reference_cache.blocks[i];
+            // (the blocks before the first skipped one are the other cache's own)
+            if (block.keys.defined() && i < reference_cache.blocks.size()
+                && block.keys.unsafeGetTensorImpl() == reference_cache.blocks[i].keys.unsafeGetTensorImpl()) continue;
+            negative_bytes += (block.keys.defined() ? block.keys.nbytes() : 0) + (block.values.defined() ? block.values.nbytes() : 0);
+        }
+        spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward: {} MiB of keys and values ({}){}",
+                     references.size(), refs->tokens, bytes >> 20,
+                     reference_cache.blocks.empty() || !reference_cache.blocks.front().keys.defined()
+                         ? "-" : c10::toString(reference_cache.blocks.front().keys.scalar_type()),
+                     negative_bytes ? ", and " + std::to_string(negative_bytes >> 20) + " MiB for the negative branch" : "");
+    }
     const auto sampler_name = moss_sampler(req);
     if (!sampler_supported("moss", sampler_name))
         throw std::runtime_error("invalid sampler '" + sampler_name + "' for MOSS-Image models");

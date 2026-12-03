@@ -1047,6 +1047,14 @@ struct MossConfig {
     int    fbcache_warmup           = 4;
     int    fbcache_max_consec_skips = 2;
     int    fbcache_taylor_order     = 1;
+    // [moss-full-precision]: each INT8 DiT file's full-precision source, the
+    // weights a LoRA stack is merged into before the result is quantised once
+    // (MossFullPrecision). Keyed by the DiT's file name in [dirs] moss.
+    struct FullPrecision {
+        std::string weights;                                // the bf16 file
+        std::vector<std::pair<std::string, float>> loras;   // merged into it first (an 8-step file's DMD)
+    };
+    std::map<std::string, FullPrecision> full_precision;
 };
 
 struct LtxConfig {

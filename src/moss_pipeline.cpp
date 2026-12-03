@@ -7,6 +7,9 @@
 // plans that are an exact Meta replay of those methods.
 
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/content_digest.hpp"
+#include "foxburrow/fp_cache.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/component_id.hpp"
@@ -54,6 +57,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <cctype>
 #include <chrono>
@@ -106,6 +110,142 @@ bool moss_distill_available() {
 }
 
 std::filesystem::path moss_edit_adapter() { return moss_path(moss_settings().edit_adapter); }
+
+std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::filesystem::path& dit) {
+    const auto settings = moss_settings();
+    const auto found = settings.full_precision.find(dit.filename().string());
+    if (found == settings.full_precision.end()) return nullptr;
+    const auto resolve = [&](const std::string& file) {
+        const std::filesystem::path path(file);
+        if (path.is_absolute()) return path;
+        if (settings.dir.empty())
+            throw std::runtime_error("MOSS: [moss-full-precision] " + file + " is relative and [dirs] moss is not set");
+        return settings.dir / path;
+    };
+    auto full = std::make_shared<MossFullPrecision>();
+    // Only the blocks: a stack merges into nothing else at full precision.
+    full->weights = ModelSource(resolve(found->second.weights)).selected({"layers."});
+    for (const auto& [file, strength] : found->second.loras)
+        full->loras.emplace_back(ModelSource(resolve(file)), strength);
+    return full;
+}
+
+std::shared_ptr<const MossFullPrecisionFiles> read_moss_full_precision(const PreparedGenerateHost& prepared) {
+    if (!prepared.moss_full_precision) throw std::logic_error("MOSS job has no full-precision source to read");
+    auto full = std::make_shared<MossFullPrecisionFiles>();
+    full->sources = prepared.moss_full_precision;
+    full->weights = prepared.moss_full_precision->weights.read();
+    for (const auto& [lora, strength] : prepared.moss_full_precision->loras) full->loras.push_back(lora.read());
+    return full;
+}
+
+namespace {
+// A full-precision source's content identity, kept across starts in an
+// .fpcache beside it (the registry's rows, schema 3: a digest is reused only at
+// the exact file version it was computed for), so a start hashes a file once.
+// Adopts the digest stored for this exact version of `file`; false when there is none.
+bool adopt_full_precision_identity(const std::filesystem::path& file) {
+    const auto version = FileVersion::read(file);
+    if (!version) throw std::runtime_error("cannot read " + file.string());
+    const auto stamp = [](const std::string& token) {   // (the device is not compared: see the registry)
+        const auto colon = token.find(':');
+        return colon == std::string::npos ? token : token.substr(colon + 1);
+    };
+    FpCache cache(file.parent_path());
+    cache.load();
+    const auto row = cache.get(file.filename().string());
+    if (!row || row->sha256.empty()) return false;
+    const auto v = row->extras.find("v");
+    const auto stored = row->extras.find("file_version");
+    if (v == row->extras.end() || v->second != "3" || stored == row->extras.end() ||
+        stamp(stored->second) != stamp(version->token()))
+        return false;
+    remember_file_content_identity(file, *version, row->sha256);
+    return true;
+}
+
+// Hashes `file` and stores the digest beside it.
+void hash_full_precision_identity(const std::filesystem::path& file, spdlog::logger& log) {
+    const auto name = file.filename().string();
+    const auto begin = std::chrono::steady_clock::now();
+    const auto identity = file_content_identity(file);
+    FpRow row;
+    row.file = name;
+    row.size = static_cast<std::uintmax_t>(identity.version.size);
+    row.mtime_ns = static_cast<std::int64_t>(identity.version.modified.tv_sec) * 1000000000LL +
+                   identity.version.modified.tv_nsec;
+    row.sha256 = identity.sha256;
+    row.extras = {{"v", "3"}, {"file_version", identity.version.token()}};
+    FpCache cache(file.parent_path());
+    cache.load();
+    cache.put(row);
+    log.info("[moss-bake] full-precision source {} hashed in {:.1f}s", file.string(),
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+}
+}  // namespace
+
+void check_moss_full_precision() {
+    const auto settings = moss_settings();
+    if (settings.dir.empty()) return;
+    std::error_code error;
+    if (!std::filesystem::is_directory(settings.dir, error)) return;   // (no MOSS files on this burrow)
+    // The MOSS DiTs the registry serves: INT8 block weights by their header (a
+    // full-precision source, a LoRA or an adapter kept beside them is none).
+    std::vector<std::filesystem::path> files;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             settings.dir, std::filesystem::directory_options::skip_permission_denied, error);
+         !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error) || it->path().extension() != ".safetensors") continue;
+        bool dit = false;
+        try {
+            const auto entry = ModelSource(it->path()).get("layers.0.proj.qkv.weight");
+            dit = entry && entry->dtype == "I8";
+        } catch (const std::exception&) {
+            continue;   // (not a readable safetensors file: the registry reports it)
+        }
+        if (!dit) continue;
+        const auto full = moss_full_precision_of(it->path());
+        if (!full)
+            throw std::runtime_error("[moss-full-precision] has no entry for the MOSS DiT " +
+                it->path().filename().string() + " (the full-precision weights a LoRA or an edit is merged into)");
+        files.push_back(full->weights.path());
+        for (const auto& [lora, strength] : full->loras) files.push_back(lora.path());
+    }
+    if (error) throw std::runtime_error("cannot list [dirs] moss " + settings.dir.string() + ": " + error.message());
+    for (const auto& file : files)
+        if (!std::filesystem::is_regular_file(file, error))
+            throw std::runtime_error("[moss-full-precision] names " + file.string() + ", which is not there");
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    // Known digests are taken at once; a file not hashed before is hashed in
+    // the background (the first merge would otherwise wait on it). The thread
+    // holds its own logger: spdlog's registry may be shut down before it ends.
+    std::vector<std::filesystem::path> unknown;
+    auto log = spdlog::default_logger();
+    for (const auto& file : files)
+        if (!adopt_full_precision_identity(file)) unknown.push_back(file);
+    if (unknown.empty()) return;
+    std::thread([unknown, log] {
+        for (const auto& file : unknown) {
+            try {
+                hash_full_precision_identity(file, *log);
+            } catch (const std::exception& e) {
+                log->error("[moss-bake] full-precision source {} cannot be hashed: {}", file.string(), e.what());
+            }
+        }
+    }).detach();
+}
+
+std::string moss_full_precision_identity(const MossFullPrecision& full) {
+    std::string identity = full.weights.content_tag();
+    for (const auto& [source, strength] : full.loras) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &strength, sizeof bits);
+        identity += "+" + source.content_tag() + "@" + std::to_string(bits);
+    }
+    return identity;
+}
 
 bool moss_edit_available() {
     const auto& settings = moss_settings();
@@ -628,6 +768,15 @@ namespace {
 constexpr std::size_t kBakePlacement = 256;   // HostWeightSlab's placement alignment
 std::size_t placed_bytes(std::size_t bytes) { return (bytes + kBakePlacement - 1) / kBakePlacement * kBakePlacement; }
 
+// The quantiser's scale floor (quantize_convrot.py: clamp(min=1e-30)): an
+// all-zero row quantises to the scale the file holds.
+constexpr float kScaleFloor = 1e-30f;
+// Rows merged at a time: 8 Mi cells (32 MiB at fp32) of one linear, at least one row.
+constexpr std::int64_t kMergeChunkCells = std::int64_t{8} << 20;
+std::int64_t merge_chunk_rows(std::int64_t out, std::int64_t in) {
+    return std::min<std::int64_t>(out, std::max<std::int64_t>(1, kMergeChunkCells / std::max<std::int64_t>(1, in)));
+}
+
 struct MossBakeModule {
     std::string name;
     std::int64_t out = 0, in = 0;     // N, K of the linear
@@ -677,12 +826,21 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
             bias_bytes = b->nbytes();
         }
         m.destination = placed_bytes(weight_bytes) + placed_bytes(scale_bytes) + placed_bytes(bias_bytes);
-        // On the card, beside the resident DiT: the fp32 rows, the fp32 |rows|
-        // the scale is reduced from, the int8 rows, every factor as uploaded
-        // (at most fp32) and at fp32 rotated, the scale and bias at fp32.
-        const auto cells = static_cast<std::size_t>(m.out) * static_cast<std::size_t>(m.in);
-        m.device = cells * sizeof(float) * 2 + cells + listed.factor_fp32_bytes * 3
-                 + scale_bytes * 2 + bias_bytes * 3 + static_cast<std::size_t>(m.out) * sizeof(float) * 2;
+        if (m.int8) {
+            // On the card, beside the resident DiT, per chunk of rows (merge_module):
+            // the bf16 source rows, their fp32 copy and its rotation, the check's
+            // |rows|, quotient and stored values, a full delta's rows as uploaded
+            // and rotated, the int8 result; every factor as uploaded and rotated;
+            // the scale and bias at fp32.
+            const auto chunk = static_cast<std::size_t>(merge_chunk_rows(m.out, m.in)) * static_cast<std::size_t>(m.in);
+            m.device = chunk * 32 + listed.factor_fp32_bytes * 3
+                     + scale_bytes * 2 + bias_bytes * 3 + static_cast<std::size_t>(m.out) * sizeof(float) * 4;
+        } else {
+            // The fp32 rows, the factors as uploaded and at fp32, scale and bias.
+            const auto cells = static_cast<std::size_t>(m.out) * static_cast<std::size_t>(m.in);
+            m.device = cells * sizeof(float) * 2 + cells + listed.factor_fp32_bytes * 3
+                     + scale_bytes * 2 + bias_bytes * 3 + static_cast<std::size_t>(m.out) * sizeof(float) * 2;
+        }
         modules.push_back(std::move(m));
     }
     return modules;
@@ -697,39 +855,119 @@ torch::Tensor rotate_rows(const torch::Tensor& x, std::int64_t in) {
 
 struct BakedModule { torch::Tensor weight, scale, bias; };
 
-// One module of the resident DiT, merged in place on its card: the stack's
-// factors for it are uploaded for the merge only, and nothing is copied back.
+// One part of a block linear as tools/moss_bake_lora.py names a LoRA on it:
+// layers.N.proj.qkv holds q, k and v in thirds; every other linear is one part.
+struct SourcePart { std::string stem; std::int64_t row0 = 0, rows = 0; };
+std::vector<SourcePart> source_parts(const std::string& module, std::int64_t out) {
+    constexpr std::string_view fused = "qkv";
+    if (module.ends_with(".proj.qkv")) {
+        const auto base = "diffusion_model." + module.substr(0, module.size() - fused.size());
+        const auto width = out / 3;
+        return {{base + "q", 0, width}, {base + "k", width, width}, {base + "v", 2 * width, width}};
+    }
+    return {{"diffusion_model." + module, 0, out}};
+}
+
+// Rows [r0, r0 + n) of `module` at full precision, fp32 on `device`, unrotated:
+// the bf16 source's rows with the source's own LoRAs merged exactly as
+// tools/moss_bake_lora.py merged them before quantising the file (fp32,
+// strength * alpha / rank). A planning replay (meta device) allocates the same
+// tensors from the headers.
+torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std::string& module, std::int64_t out,
+                                  std::int64_t in, std::int64_t r0, std::int64_t n, torch::Device device) {
+    const bool meta = device.is_meta();
+    const auto& sources = *full.sources;
+    const auto key = module + ".weight";
+    const auto entry = sources.weights.get(key);
+    if (!entry || entry->shape != std::vector<std::int64_t>{out, in})
+        throw std::runtime_error("MOSS full-precision source " + sources.weights.path().string() + " has no [" +
+                                 std::to_string(out) + ", " + std::to_string(in) + "] " + key);
+    const auto stored_dtype = safetensors_dtype_to_torch(entry->dtype);
+    torch::Tensor rows;
+    if (meta) {
+        rows = torch::empty({n, in}, torch::TensorOptions().device(device).dtype(stored_dtype)).to(torch::kFloat32);
+    } else {
+        if (!full.weights) throw std::logic_error("MOSS LoRA bake: the full-precision source was not read");
+        const auto& stored = full.weights->materialize_ready(key, stored_dtype);
+        rows = transfer_prepared_tensor(stored.narrow(0, r0, n), device).to(torch::kFloat32);
+    }
+    for (std::size_t index = 0; index < sources.loras.size(); ++index) {
+        const auto& [source, strength] = sources.loras[index];
+        for (const auto& part : source_parts(module, out)) {
+            const auto lo = std::max(r0, part.row0), hi = std::min(r0 + n, part.row0 + part.rows);
+            if (lo >= hi) continue;
+            const auto down_entry = source.get(part.stem + ".lora_down.weight");
+            const auto up_entry = source.get(part.stem + ".lora_up.weight");
+            if (!down_entry && !up_entry) continue;   // (this LoRA leaves the part alone)
+            if (!down_entry || !up_entry || down_entry->shape.size() != 2 || up_entry->shape.size() != 2 ||
+                down_entry->shape[1] != in || up_entry->shape[0] != part.rows || up_entry->shape[1] != down_entry->shape[0])
+                throw std::runtime_error("MOSS full-precision LoRA " + source.path().string() + " does not fit " + part.stem);
+            const auto rank = down_entry->shape[0];
+            float alpha = static_cast<float>(rank);
+            torch::Tensor down, up;
+            if (meta) {
+                const auto options = torch::TensorOptions().device(device).dtype(torch::kFloat32);
+                down = torch::empty({rank, in}, options);
+                up = torch::empty({hi - lo, rank}, options);
+            } else {
+                auto& file = *full.loras.at(index);
+                const auto down_key = part.stem + ".lora_down.weight", up_key = part.stem + ".lora_up.weight";
+                down = transfer_prepared_tensor(file.materialize_ready(down_key, safetensors_dtype_to_torch(down_entry->dtype)),
+                                                device).to(torch::kFloat32);
+                up = transfer_prepared_tensor(file.materialize_ready(up_key, safetensors_dtype_to_torch(up_entry->dtype))
+                                                  .narrow(0, lo - part.row0, hi - lo), device).to(torch::kFloat32);
+                if (const auto alpha_entry = source.get(part.stem + ".alpha"))
+                    alpha = file.materialize_ready(part.stem + ".alpha", safetensors_dtype_to_torch(alpha_entry->dtype))
+                                .to(torch::kFloat32).item<float>();
+            }
+            rows.narrow(0, lo - r0, hi - lo).addmm_(up, down, 1.0, strength * alpha / static_cast<float>(rank));
+        }
+    }
+    return rows;
+}
+
+// The card bytes a chunk's source LoRAs add (full_precision_rows): each part's
+// down factor as stored and at fp32, and its chunk of the up factor likewise.
+std::size_t full_precision_lora_device_bytes(const MossFullPrecision& full, const MossBakeModule& m) {
+    std::size_t bytes = 0;
+    const auto rows = static_cast<std::size_t>(merge_chunk_rows(m.out, m.in));
+    for (const auto& [source, strength] : full.loras)
+        for (const auto& part : source_parts(m.name, m.out))
+            if (const auto down = source.get(part.stem + ".lora_down.weight"); down && !down->shape.empty()) {
+                const auto rank = static_cast<std::size_t>(down->shape[0]);
+                bytes = checked_resource_add(bytes, rank * (static_cast<std::size_t>(m.in) + rows) * sizeof(float) * 2);
+            }
+    return bytes;
+}
+
+// How far the full-precision source, quantised unmerged, is from the resident
+// INT8 weights: it must be what they were quantised from.
+struct MergeCheck {
+    std::int64_t values = 0, unequal = 0;
+    float worst = 0.0f;     // largest difference, in steps
+    double scale = 0.0;     // largest relative difference of a row's scale
+};
+
+// One module of the resident DiT, merged in place on its card. An INT8 linear
+// is rebuilt from its full-precision source a chunk of rows at a time (its
+// scales are per row, so a chunk quantises exactly as the whole would): the
+// source rows are uploaded, rotated, checked against the resident values, the
+// stack added in the rotated basis, and the rows quantised once, as the file
+// was. Only the source rows and the stack's factors cross.
 void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
-                  const std::vector<const PreparedLoraFactor*>& records, torch::Device device) {
+                  const std::vector<const PreparedLoraFactor*>& records, const MossFullPrecisionFiles* full,
+                  MergeCheck& check, torch::Device device) {
     const auto up = [&](const torch::Tensor& t) {
         return device.is_meta() ? t.to(device) : transfer_prepared_tensor(t, device);
     };
-    torch::Tensor rows;   // [N, K] fp32, in the stored basis
-    if (m.int8) {
-        if (linear.weight_int8.dim() != 2 || linear.weight_int8.size(0) != m.out ||
-            linear.weight_int8.size(1) != m.in || linear.weight_int8_scale.numel() != m.out)
-            throw std::logic_error("MOSS LoRA bake: resident " + m.name + " is not its [N, K] INT8 weight");
-        rows = linear.weight_int8.to(torch::kFloat32).contiguous();
-        rows.mul_(linear.weight_int8_scale.reshape({m.out, 1}).to(torch::kFloat32));
-    } else {
-        rows = linear.weight.to(torch::kFloat32).contiguous().clone();
-    }
     torch::Tensor bias;
     if (m.bias) {
         if (!linear.bias.defined()) throw std::logic_error("MOSS LoRA bake: resident " + m.name + " has no bias");
         bias = linear.bias.to(torch::kFloat32).clone();
     }
     for (const auto* f : records) {
-        auto target = f->row_size > 0 ? rows.narrow(0, f->row_offset, f->row_size) : rows;
-        if (f->A.defined() && f->B.defined() && !f->D.defined()) {
-            const auto a = m.int8 ? rotate_rows(up(f->A), m.in) : up(f->A).to(torch::kFloat32);
-            target.addmm_(up(f->B).to(torch::kFloat32), a, 1.0, f->scale);
-        } else if (f->D.defined()) {
-            const auto d = m.int8 ? rotate_rows(up(f->D), m.in) : up(f->D).to(torch::kFloat32);
-            target.add_(d, f->scale);
-        } else if (!f->bias_delta.defined()) {
+        if (!f->bias_delta.defined() && !f->D.defined() && !(f->A.defined() && f->B.defined()))
             throw std::logic_error("MOSS LoRA bake: a factor of " + m.name + " carries no delta");
-        }
         if (f->bias_delta.defined()) {
             if (!bias.defined()) throw std::logic_error("MOSS LoRA bake: unplanned bias delta on " + m.name);
             auto part = f->row_size > 0 ? bias.narrow(0, f->row_offset, f->row_size) : bias;
@@ -737,11 +975,63 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
         }
     }
     if (m.int8) {
-        auto scale = rows.abs().amax(1).div_(127.0f).clamp_min_(std::numeric_limits<float>::min());
-        rows.div_(scale.unsqueeze(1)).round_().clamp_(-127.0, 127.0);
-        linear.weight_int8.copy_(rows.to(torch::kInt8));
-        linear.weight_int8_scale.copy_(scale.reshape(linear.weight_int8_scale.sizes()));
+        if (linear.weight_int8.dim() != 2 || linear.weight_int8.size(0) != m.out ||
+            linear.weight_int8.size(1) != m.in || linear.weight_int8_scale.numel() != m.out)
+            throw std::logic_error("MOSS LoRA bake: resident " + m.name + " is not its [N, K] INT8 weight");
+        if (!full) throw std::logic_error("MOSS LoRA bake: " + m.name + " has no full-precision source to merge into");
+        const auto scales = linear.weight_int8_scale.view({m.out});
+        // Each low-rank record's A, rotated once (r x K).
+        std::vector<torch::Tensor> rotated(records.size());
+        for (std::size_t i = 0; i < records.size(); ++i)
+            if (records[i]->A.defined() && records[i]->B.defined() && !records[i]->D.defined())
+                rotated[i] = rotate_rows(up(records[i]->A), m.in);
+        const auto step = merge_chunk_rows(m.out, m.in);
+        for (std::int64_t r0 = 0; r0 < m.out; r0 += step) {
+            const auto n = std::min(step, m.out - r0);
+            auto rows = rotate_rows(full_precision_rows(*full, m.name, m.out, m.in, r0, n, device), m.in);
+            auto stored = linear.weight_int8.narrow(0, r0, n);
+            auto stored_scale = scales.narrow(0, r0, n);
+            {
+                auto scale = rows.abs().amax(1).div_(127.0f).clamp_min_(kScaleFloor);
+                auto diff = rows.div(scale.unsqueeze(1)).round_().clamp_(-127.0, 127.0)
+                                .sub_(stored.to(torch::kFloat32)).abs_();
+                if (!device.is_meta()) {
+                    const auto stored_f = stored_scale.to(torch::kFloat32);
+                    check.values += diff.numel();
+                    check.unequal += diff.count_nonzero().item<std::int64_t>();
+                    check.worst = std::max(check.worst, diff.max().item<float>());
+                    const auto scale_error = (scale - stored_f).abs().div_(stored_f).max().item<double>();
+                    // (a NaN fails the check: std::max would drop it)
+                    check.scale = std::isfinite(scale_error) ? std::max(check.scale, scale_error)
+                                                             : std::numeric_limits<double>::infinity();
+                }
+            }
+            for (std::size_t i = 0; i < records.size(); ++i) {
+                const auto* f = records[i];
+                const auto first = f->row_size > 0 ? static_cast<std::int64_t>(f->row_offset) : 0;
+                const auto count = f->row_size > 0 ? static_cast<std::int64_t>(f->row_size) : m.out;
+                const auto lo = std::max(r0, first), hi = std::min(r0 + n, first + count);
+                if (lo >= hi) continue;
+                auto target = rows.narrow(0, lo - r0, hi - lo);
+                if (rotated[i].defined())
+                    target.addmm_(up(f->B.narrow(0, lo - first, hi - lo)).to(torch::kFloat32), rotated[i], 1.0, f->scale);
+                else if (f->D.defined())
+                    target.add_(rotate_rows(up(f->D.narrow(0, lo - first, hi - lo)), m.in), f->scale);
+            }
+            auto scale = rows.abs().amax(1).div_(127.0f).clamp_min_(kScaleFloor);
+            rows.div_(scale.unsqueeze(1)).round_().clamp_(-127.0, 127.0);
+            stored.copy_(rows.to(torch::kInt8));
+            stored_scale.copy_(scale.to(stored_scale.scalar_type()));
+        }
     } else {
+        auto rows = linear.weight.to(torch::kFloat32).contiguous().clone();
+        for (const auto* f : records) {
+            auto target = f->row_size > 0 ? rows.narrow(0, f->row_offset, f->row_size) : rows;
+            if (f->A.defined() && f->B.defined() && !f->D.defined())
+                target.addmm_(up(f->B).to(torch::kFloat32), up(f->A).to(torch::kFloat32), 1.0, f->scale);
+            else if (f->D.defined())
+                target.add_(up(f->D).to(torch::kFloat32), f->scale);
+        }
         linear.weight.copy_(rows.to(linear.weight.scalar_type()));
     }
     if (bias.defined()) linear.bias.copy_(bias.to(linear.bias.scalar_type()));
@@ -840,8 +1130,10 @@ WeightDiskCache& moss_bake_cache() {
     // Never destroyed: a background save may still be running when static
     // teardown starts (drain() is what shutdown waits on). Durable: an entry is
     // trusted for good once its identity matches.
-    // (version 2: the merged INT8 weights are [N, K]; version 1 stored the retired [Kp, Np])
-    static auto* cache = new WeightDiskCache("mossbake", "foxburrow-moss-bake", "2", /*durable=*/true);
+    // (version 3: merged at full precision and quantised once; version 2 merged
+    // into the INT8 weights and lost most of every LoRA; version 1 stored the
+    // retired [Kp, Np])
+    static auto* cache = new WeightDiskCache("mossbake", "foxburrow-moss-bake", "3", /*durable=*/true);
     return *cache;
 }
 
@@ -877,6 +1169,7 @@ struct MossMergeSource {
     std::weak_ptr<PreparedMossWeights> clean;
     std::weak_ptr<const PreparedLoraFactors> factors;
     std::vector<MossBakeModule> modules;
+    std::shared_ptr<const MossFullPrecisionFiles> full;
 };
 std::mutex& merge_sources_mutex() { static std::mutex m; return m; }
 std::unordered_map<std::string, std::vector<MossMergeSource>>& merge_sources() {
@@ -901,26 +1194,51 @@ void unregister_merge_source(const std::string& key, std::uint64_t owner) {
 
 // The stack's merge, in place on a restored clean DiT.
 void merge_dit(MossDiTImpl& model, const PreparedLoraFactors& factors, const std::vector<MossBakeModule>& modules,
-               torch::Device device) {
+               const MossFullPrecisionFiles* full, torch::Device device) {
     torch::NoGradGuard no_grad;
     const auto begin = std::chrono::steady_clock::now();
     std::unordered_map<std::string, std::vector<const PreparedLoraFactor*>> by_module;
     for (const auto& record : factors.records) by_module[record.module_name].push_back(&record);
     std::unordered_map<std::string, nn::LinearImpl*> linears;
     for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
+    MergeCheck check;
     for (const auto& m : modules) {
         const auto records = by_module.find(m.name);
         const auto linear = linears.find(m.name);
         if (records == by_module.end() || linear == linears.end())
             throw std::logic_error("MOSS LoRA bake: planned module " + m.name + " has no factors or linear");
-        merge_module(*linear->second, m, records->second, device);
+        MergeCheck module_check;
+        merge_module(*linear->second, m, records->second, full, module_check, device);
         by_module.erase(records);
+        if (!module_check.values) continue;
+        // Quantised unmerged, the source gives the resident INT8 weights: a
+        // value a step off where a rounding sat exactly on a half (the file was
+        // rotated on the CPU, this on the card), nothing else. Measured on the
+        // 5080, 2026-12-02: mossImage_sft 0 of 4.76e9 values differ; kromoss
+        // 384 of 4.76e9, the 8-step files (DMD merged here in fp32) 476 of
+        // 4.76e9 and 378 of 3.93e9, all by one step, scales within 8e-7. The
+        // limits: a share of values 1000x the measured one (per module, which
+        // holds fewer ties than the totals), a one-step flip (none larger can
+        // come from rounding order), scales ~12x the measured difference.
+        if (module_check.worst > 1.0f || module_check.unequal * 10000 > module_check.values || module_check.scale > 1e-5)
+            throw std::runtime_error("MOSS LoRA bake: the full-precision source " +
+                full->sources->weights.path().string() + " is not what this INT8 DiT was quantised from: in " + m.name +
+                ", " + std::to_string(module_check.unequal) + " of " + std::to_string(module_check.values) +
+                " values differ (by up to " + std::to_string(module_check.worst) + " steps), scales by up to " +
+                std::to_string(module_check.scale));
+        check.values += module_check.values;
+        check.unequal += module_check.unequal;
+        check.worst = std::max(check.worst, module_check.worst);
+        check.scale = std::max(check.scale, module_check.scale);
     }
     if (!by_module.empty())
         throw std::logic_error("MOSS LoRA bake: factors for " + by_module.begin()->first + " were not planned");
     if (!device.is_meta())
-        spdlog::info("[moss-bake] {} DiT modules merged on {} in {:.1f}s", modules.size(), device.str(),
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+        spdlog::info("[moss-bake] {} DiT modules merged from full precision on {} in {:.1f}s; the source quantised "
+                     "unmerged matches the resident INT8: {} of {} values differ (by at most {:.0f} step), scales within {:.1e}",
+                     modules.size(), device.str(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(),
+                     check.unequal, check.values, check.worst, check.scale);
 }
 
 // The card's merge is done: the merged modules are pulled back ONCE from the
@@ -994,12 +1312,18 @@ MossHostPlan plan_moss_dit_weights(const PreparedGenerateHost& prepared) {
     plan.destination_bytes = plan.peak_bytes = 0;   // the master aliases the file
     if (!moss_bakes_dit_loras(prepared)) return plan;
     plan.bake = plan_moss_dit_lora(prepared);
-    const auto hash = payload_hash_of(plan.key.hash.digest.hex() + ":lora-bake-v2:" + plan.bake->key.hash.digest.hex());
+    if (!prepared.moss_full_precision)
+        throw std::logic_error("MOSS LoRA bake planned without its full-precision source");
+    // v3: merged into the full-precision weights and quantised once (v2 merged
+    // into the INT8 weights and lost most of every LoRA).
+    const auto hash = payload_hash_of(plan.key.hash.digest.hex() + ":lora-bake-v3:" + plan.bake->key.hash.digest.hex() +
+                                      ":" + moss_full_precision_identity(*prepared.moss_full_precision));
     plan.key = {ModelRef{ModelFamily::Moss, ModelSubkind::MossDit,
                          prepared.label + "#bake=" + hash.digest.hex().substr(0, 16)}, hash};
     for (const auto& m : moss_bake_modules(*shape, *plan.bake)) {
         plan.destination_bytes = checked_resource_add(plan.destination_bytes, m.destination);
-        plan.device_bytes = std::max(plan.device_bytes, m.device);
+        plan.device_bytes = std::max(plan.device_bytes,
+            checked_resource_add(m.device, full_precision_lora_device_bytes(*prepared.moss_full_precision, m)));
     }
     if (plan.destination_bytes) plan.destination_bytes = checked_resource_add(plan.destination_bytes, kBakePlacement);
     plan.peak_bytes = plan.destination_bytes;
@@ -1172,14 +1496,21 @@ std::vector<LoraPreparationTarget> dit_lora_targets(const PreparedGenerateHost& 
     // transposed layout is refused at planning, require_published_layout)
     if (in_retired_layout(source.metadata()))
         throw std::runtime_error(retired_layout_refusal("DiT", source.path()));
-    clean = [resident, metadata_only, &source](const std::string& module, torch::Device device,
-                                               c10::ScalarType dtype) -> torch::Tensor {
+    // With a stack to merge, the INT8 weights' full-precision source is their true weight.
+    std::shared_ptr<const MossFullPrecisionFiles> full;
+    if (!metadata_only && prepared.moss_full_precision) full = read_moss_full_precision(prepared);
+    clean = [resident, metadata_only, &source, full](const std::string& module, torch::Device device,
+                                                     c10::ScalarType dtype) -> torch::Tensor {
         const auto key = module + ".weight";
         const auto entry = source.get(key);
         if (!entry) throw std::runtime_error("MOSS LoRA target has no weight: " + key);
         const bool int8 = entry->dtype == "I8";
         if (metadata_only)
             return torch::empty(entry->shape, torch::TensorOptions().device(torch::kMeta).dtype(dtype));
+        if (int8 && full) {
+            const auto out = entry->shape.at(0), in = entry->shape.at(1);
+            return full_precision_rows(*full, module, out, in, 0, out, device).to(dtype);
+        }
         if (int8) {
             auto weight = resident->materialize(key).to(device);
             auto scale = resident->materialize(module + ".weight_scale").to(device);
@@ -1203,7 +1534,10 @@ c10::ScalarType factor_dtype(const PreparedGenerateHost& prepared) {
 }  // namespace
 
 LoraFactorPlan plan_moss_dit_lora(const PreparedGenerateHost& prepared) {
-    return plan_lora_factors(payload_hash_of(prepared.bundle.primary.content_tag() + ":moss-dit-lora"),
+    // (base-dependent adapters are built from the full-precision source: it is part of the key)
+    const auto source = prepared.moss_full_precision
+        ? ":fp=" + moss_full_precision_identity(*prepared.moss_full_precision) : std::string();
+    return plan_lora_factors(payload_hash_of(prepared.bundle.primary.content_tag() + ":moss-dit-lora" + source),
         dit_lora_targets(prepared, true), prepared.loras, factor_dtype(prepared),
         ModelRef{ModelFamily::Moss, ModelSubkind::Lora, prepared.label + ":dit"});
 }
@@ -1415,7 +1749,8 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     if (merge) merge_modules = list_merge_modules();
     std::uint64_t merge_owner = 0;
     if (merge)
-        merge_owner = register_merge_source(baked_key->hash.digest.hex(), {0, master, merge_factors, merge_modules});
+        merge_owner = register_merge_source(baked_key->hash.digest.hex(),
+                                            {0, master, merge_factors, merge_modules, pending->full});
     const auto registration = c10::make_scope_exit([&] {
         if (merge_owner) unregister_merge_source(baked_key->hash.digest.hex(), merge_owner);
     });
@@ -1439,6 +1774,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                 std::shared_ptr<PreparedMossWeights> baked, clean;
                 std::shared_ptr<const PreparedLoraFactors> factors;
                 std::vector<MossBakeModule> modules;
+                std::shared_ptr<const MossFullPrecisionFiles> full;
                 if (baked_key) {
                     baked = std::dynamic_pointer_cast<PreparedMossWeights>(
                         ModelCache::system().pool_for(ModelType::of(baked_key->ref)).get(*baked_key));
@@ -1451,6 +1787,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                                 factors = source.factors.lock();
                                 if (clean && factors) {
                                     modules = source.modules;
+                                    full = source.full;
                                     break;
                                 }
                             }
@@ -1466,7 +1803,10 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
                 if (clean) {
                     // The merge's scratch is the stage's, not the component's weights.
                     fb::LifetimeScope scratch(fb::Lifetime::Transient);
-                    merge_dit(*model, *factors, modules, device);
+                    if (!full && !device.is_meta())
+                        throw std::logic_error("MOSS LoRA bake of " + baked_key->ref.label +
+                                               " has no full-precision source to merge into");
+                    merge_dit(*model, *factors, modules, full.get(), device);
                 }
                 return;
             }

@@ -27,6 +27,7 @@ struct PreparedGenerateHost;
 struct PreparedAnimaText;
 struct PreparedH3Inputs;
 struct PreparedMossText;
+struct MossFullPrecision;
 class PreparedMossPublication;
 
 // ---------- Common request/response types (family-agnostic) ----------
@@ -523,6 +524,8 @@ struct PreparedGenerateHost {
     std::uint64_t attempt_id = 0;
     Pipeline::Bundle bundle;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras;
+    // MOSS with a LoRA stack: the full-precision weights the stack is merged into.
+    std::shared_ptr<const MossFullPrecision> moss_full_precision;
     // Diffusion text tokens are immutable CPU preparation, shared by planning
     // and execution. GPU placement never repeats BPE or prompt formatting.
     std::vector<std::int64_t> text_tokens;

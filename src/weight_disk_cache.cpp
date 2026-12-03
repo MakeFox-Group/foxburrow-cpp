@@ -251,7 +251,7 @@ std::shared_ptr<const Weights> WeightDiskCache::load(const Id& id, const std::st
         gate.reset();
 
         const auto keys = f->keys();
-        if (keys.empty()) return nullptr;
+        if (keys.empty()) throw std::runtime_error("holds no tensors");
 
         auto w = std::make_shared<Weights>(label, prefix, dtype, /*home_node=*/-1);
         w->retain_storage(f->storage());

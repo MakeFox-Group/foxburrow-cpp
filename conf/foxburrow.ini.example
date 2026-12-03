@@ -367,6 +367,18 @@ fp8_dynamic_act = false
 fp8_per_channel = false
 fp8_protect_ffn_down = true
 
+# [moss-full-precision] -- REQUIRED for every INT8 MOSS DiT in [dirs] moss (the
+# daemon refuses to start without it): the full-precision weights each was
+# quantised from. A LoRA stack (an edit's adapter included) is merged into these
+# on the card, a chunk of rows at a time, checked against the INT8 weights, and
+# quantised once; merged into the INT8 weights it lost about half of every LoRA.
+# <DiT file> = <bf16 file> [+ <LoRA file>[@<strength>]]... -- parts separated by
+# " + "; a LoRA is merged into the bf16 weights first, as tools/moss_bake_lora.py
+# made the 8-step files. Paths inside [dirs] moss or absolute.
+#[moss-full-precision]
+#mossImage_sft.safetensors      = /models/moss-ref/moss_image_sft_bf16.safetensors
+#mossImage_sft8step.safetensors = /models/moss-ref/moss_image_sft_bf16.safetensors + /models/moss-ref/kromoss_8-steps-dmd2-lora.safetensors@1
+
 [anima]
 # Anima (NVIDIA Cosmos-Predict2-2B DiT) family tunables. All training-free speedups are
 # default-ON; every one stacks. (These were formerly ANIMA_* environment variables.)

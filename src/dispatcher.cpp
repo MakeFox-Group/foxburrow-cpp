@@ -1945,6 +1945,16 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
         result.moss_text_weights = std::make_shared<PreparedMossPublication>();
         result.dit_lora_factors = std::make_shared<PreparedLoraPublication>();
         result.moss_bake = std::make_shared<MossBakeSlot>();
+        // A stack is merged into the DiT's full-precision weights and quantised
+        // once; this burrow must have them (never into the INT8 weights: that
+        // rounds most of a LoRA away).
+        if (moss_bakes_dit_loras(result)) {
+            result.moss_full_precision = moss_full_precision_of(result.bundle.primary.path());
+            if (!result.moss_full_precision)
+                throw std::runtime_error("MOSS: this burrow has no full-precision source for " +
+                    result.bundle.primary.path().filename().string() + " ([moss-full-precision]), which a LoRA is "
+                    "merged into; it cannot run LoRAs on this model");
+        }
     }
     if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) {
         if (!qwen_tok_) throw std::runtime_error("diffusion text preparation has no Qwen3 tokenizer");
@@ -2061,6 +2071,8 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
     std::optional<LoraFactorPlan> text_plan;
     std::optional<AnimaDitHostPlan> dit_plan;
     std::optional<MossHostPlan> moss_dit_plan, moss_text_plan;
+    // Sources needed only when the host pool does not hold the given master.
+    std::unordered_map<const ModelSource*, ContentKey> satisfied_by_master;
     std::optional<LoraFactorPlan> moss_lora_plan;
     std::vector<ModelSource::PreparationOutput> outputs;
     if (prepared.family == ModelFamily::Anima) {
@@ -2092,6 +2104,20 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                 throw std::logic_error("MOSS preparation has no DiT publication");
             moss_dit_plan = plan_moss_dit_weights(prepared);
             if (moss_dit_plan->bake) {
+                // The full-precision weights, needed unless the host pool holds the
+                // merged master: the preparation's snapshot reads them only then
+                // (satisfied_by), and holds a warm master through its callback, so
+                // it cannot go between the two. A master only in the disk cache
+                // still reads them: its file can be refused as it is read, and the
+                // stack is then merged rather than the attempt failed.
+                if (!prepared.moss_full_precision)
+                    throw std::logic_error("MOSS LoRA bake has no full-precision source");
+                add(prepared.moss_full_precision->weights);
+                satisfied_by_master.emplace(&prepared.moss_full_precision->weights, moss_dit_plan->key);
+                for (const auto& [lora, strength] : prepared.moss_full_precision->loras) {
+                    add(lora);
+                    satisfied_by_master.emplace(&lora, moss_dit_plan->key);
+                }
                 // A stack: its baked master from the host pool (quoted as nothing,
                 // held), else read from the disk store, else merged by the DiT
                 // stage on its card -- for which the clean master and the factors
@@ -2188,8 +2214,11 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                     key == "per_channel_statistics.mean-of-means" ||
                     key == "per_channel_statistics.std-of-means" ? torch::kFloat32 : torch::kBFloat16);
         }
-        source_requests.push_back({*source, std::move(conversions),
-            dit_plan && source == &prepared.bundle.primary ? std::optional<ContentKey>{dit_plan->key} : std::nullopt});
+        std::optional<ContentKey> satisfied_by;
+        if (dit_plan && source == &prepared.bundle.primary) satisfied_by = dit_plan->key;
+        if (const auto found = satisfied_by_master.find(source); found != satisfied_by_master.end())
+            satisfied_by = found->second;
+        source_requests.push_back({*source, std::move(conversions), std::move(satisfied_by)});
     }
     auto source_owners = ModelSource::prepare_batch(source_requests,
         ModelRef{prepared.family, ModelSubkind::Unknown, prepared.label}, &storage->can_admit_additional,
@@ -2225,6 +2254,7 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                     storage->prepared_inputs.push_back(factors);
                     auto pending = std::make_shared<MossPendingBake>();
                     pending->plan = *moss_dit_plan;
+                    pending->full = read_moss_full_precision(prepared);
                     auto& pool = ModelCache::system().pool_for(ModelType::of(moss_dit_plan->key.ref));
                     pending->fund = std::make_shared<ModelPool::HostReservation>(
                         pool.reserve_host(moss_dit_plan->destination_bytes, &moss_dit_plan->key));

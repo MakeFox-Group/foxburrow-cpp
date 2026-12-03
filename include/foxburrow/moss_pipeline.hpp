@@ -35,6 +35,7 @@
 #include <torch/torch.h>
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <functional>
 #include <memory>
@@ -92,9 +93,44 @@ struct MossSettings {
     int    fbcache_warmup           = 4;
     int    fbcache_max_consec_skips = 2;
     int    fbcache_taylor_order     = 1;
+    // [moss-full-precision]: each INT8 DiT file's full-precision source (by file
+    // name), which a LoRA stack is merged into before quantising once.
+    struct FullPrecision {
+        std::string weights;
+        std::vector<std::pair<std::string, float>> loras;
+    };
+    std::map<std::string, FullPrecision> full_precision;
 };
 void set_moss_settings(MossSettings settings);
 MossSettings moss_settings();
+
+// The weights a LoRA stack is merged into ([moss-full-precision]): the bf16 file
+// an INT8 DiT was quantised from, with the LoRAs that file merged in before it
+// was quantised (an 8-step file's DMD), as tools/moss_bake_lora.py merged them.
+// A stack merged into the INT8 weights themselves loses most of itself: every
+// INT8 weight sits exactly on its grid, and a LoRA's change to it is mostly
+// under half a step, so requantising rounds it straight back (measured
+// 2026-12-02 on a user's style LoRAs: 51-56% of the change kept, 80-87% error).
+struct MossFullPrecision {
+    ModelSource weights;                                  // its block linears ("layers.")
+    std::vector<std::pair<ModelSource, float>> loras;
+};
+// This DiT file's full-precision source, or nullptr when the config names none.
+std::shared_ptr<const MossFullPrecision> moss_full_precision_of(const std::filesystem::path& dit);
+// The content of every part: what a merge from it is keyed by.
+std::string moss_full_precision_identity(const MossFullPrecision& full);
+// The source's files, read into host RAM by the job's host preparation.
+struct MossFullPrecisionFiles {
+    std::shared_ptr<const MossFullPrecision> sources;
+    std::shared_ptr<SafetensorsFile> weights;
+    std::vector<std::shared_ptr<SafetensorsFile>> loras;
+};
+// The job's full-precision source as its host preparation read it.
+std::shared_ptr<const MossFullPrecisionFiles> read_moss_full_precision(const PreparedGenerateHost& prepared);
+// Every MOSS DiT in [dirs] moss has a full-precision source whose files are
+// there (throws naming what is missing), and their content is hashed in the
+// background so the first LoRA job after a start does not wait on it.
+void check_moss_full_precision();
 std::filesystem::path moss_path(const std::string& relative);
 // The distilled variant's own step count (its data space has one code per step).
 inline constexpr int kMossDistillSteps = 8;
@@ -219,6 +255,8 @@ std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateH
 struct MossPendingBake {
     MossHostPlan plan;
     std::shared_ptr<ModelPool::HostReservation> fund;
+    // The full-precision weights the stack is merged into (read by the host preparation).
+    std::shared_ptr<const MossFullPrecisionFiles> full;
 };
 class MossBakeSlot {
 public:

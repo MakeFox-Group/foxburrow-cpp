@@ -1245,7 +1245,15 @@ int main(int argc, char** argv) {
             moss.fbcache_warmup = ini.moss.fbcache_warmup;
             moss.fbcache_max_consec_skips = ini.moss.fbcache_max_consec_skips;
             moss.fbcache_taylor_order = ini.moss.fbcache_taylor_order;
+            for (const auto& [dit, source] : ini.moss.full_precision)
+                moss.full_precision.emplace(dit, foxburrow::MossSettings::FullPrecision{source.weights, source.loras});
             foxburrow::set_moss_settings(std::move(moss));
+            try {
+                foxburrow::check_moss_full_precision();
+            } catch (const std::exception& e) {
+                spdlog::error("config: {}", e.what());
+                return 2;
+            }
         }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());

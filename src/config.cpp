@@ -1270,6 +1270,59 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             throw std::runtime_error("config: [moss] cfg_interval_low/high must satisfy 0 <= low <= high <= 1");
     }
 
+    // [moss-full-precision] — <DiT file> = <bf16 file> [+ <LoRA file>[@<strength>]]...
+    // The source each INT8 DiT was quantised from: a LoRA stack is merged into it
+    // and the result quantised once (a merge into the INT8 weights themselves
+    // rounds most of a LoRA away). Paths are inside [dirs] moss or absolute.
+    if (auto* s = find_section(ini, "moss-full-precision")) {
+        const auto trim = [](std::string text) {
+            text.erase(0, text.find_first_not_of(" \t"));
+            text.erase(text.find_last_not_of(" \t") + 1);
+            return text;
+        };
+        for (const auto& [dit, value] : s->values) {
+            const auto refuse = [&](const std::string& why) {
+                return std::runtime_error("config: [moss-full-precision] " + dit + " = " + value + ": " + why);
+            };
+            // Parts are separated by " + " (a '+' with space on both sides, so a
+            // file name may hold a '+'); a LoRA part may end in "@<strength>".
+            std::vector<std::string> parts;
+            std::size_t from = 0;
+            for (;;) {
+                std::size_t at = from;
+                for (;;) {
+                    at = value.find('+', at);
+                    if (at == std::string::npos) break;
+                    if (at > 0 && at + 1 < value.size() && std::isspace(static_cast<unsigned char>(value[at - 1])) &&
+                        std::isspace(static_cast<unsigned char>(value[at + 1])))
+                        break;
+                    ++at;
+                }
+                parts.push_back(trim(value.substr(from, at == std::string::npos ? std::string::npos : at - from)));
+                if (at == std::string::npos) break;
+                from = at + 1;
+            }
+            MossConfig::FullPrecision entry;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                auto part = parts[i];
+                if (part.empty()) throw refuse("an empty part");
+                if (i == 0) { entry.weights = part; continue; }
+                float strength = 1.0f;
+                if (const auto at = part.rfind('@'); at != std::string::npos) {
+                    std::size_t read = 0;
+                    const auto text = trim(part.substr(at + 1));
+                    try { strength = std::stof(text, &read); } catch (const std::exception&) { read = 0; }
+                    if (read == 0 || read != text.size() || !std::isfinite(strength))
+                        throw refuse("bad strength in '" + part + "'");
+                    part = trim(part.substr(0, at));
+                    if (part.empty()) throw refuse("a strength with no file");
+                }
+                entry.loras.emplace_back(part, strength);
+            }
+            c.moss.full_precision.emplace(dit, std::move(entry));
+        }
+    }
+
     // [anima] — Cosmos DiT family tunables (all formerly env vars).
     if (auto* s = find_section(ini, "anima")) {
         c.anima.sage                   = get_or<bool>(*s, "sage",                   c.anima.sage);

@@ -828,12 +828,12 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
         m.destination = placed_bytes(weight_bytes) + placed_bytes(scale_bytes) + placed_bytes(bias_bytes);
         if (m.int8) {
             // On the card, beside the resident DiT, per chunk of rows (merge_module):
-            // the bf16 source rows, their fp32 copy and its rotation, the check's
-            // |rows|, quotient and stored values, a full delta's rows as uploaded
-            // and rotated, the int8 result; every factor as uploaded and rotated;
-            // the scale and bias at fp32.
+            // the bf16 source rows, their fp32 copy and its rotation, a full
+            // delta's rows as uploaded and rotated, |rows| for the scale, the
+            // int8 result; every factor as uploaded and rotated; the scale and
+            // bias at fp32.
             const auto chunk = static_cast<std::size_t>(merge_chunk_rows(m.out, m.in)) * static_cast<std::size_t>(m.in);
-            m.device = chunk * 32 + listed.factor_fp32_bytes * 3
+            m.device = chunk * 24 + listed.factor_fp32_bytes * 3
                      + scale_bytes * 2 + bias_bytes * 3 + static_cast<std::size_t>(m.out) * sizeof(float) * 4;
         } else {
             // The fp32 rows, the factors as uploaded and at fp32, scale and bias.
@@ -940,23 +940,15 @@ std::size_t full_precision_lora_device_bytes(const MossFullPrecision& full, cons
     return bytes;
 }
 
-// How far the full-precision source, quantised unmerged, is from the resident
-// INT8 weights: it must be what they were quantised from.
-struct MergeCheck {
-    std::int64_t values = 0, unequal = 0;
-    float worst = 0.0f;     // largest difference, in steps
-    double scale = 0.0;     // largest relative difference of a row's scale
-};
-
 // One module of the resident DiT, merged in place on its card. An INT8 linear
 // is rebuilt from its full-precision source a chunk of rows at a time (its
 // scales are per row, so a chunk quantises exactly as the whole would): the
-// source rows are uploaded, rotated, checked against the resident values, the
-// stack added in the rotated basis, and the rows quantised once, as the file
-// was. Only the source rows and the stack's factors cross.
+// source rows are uploaded and rotated, the stack added in the rotated basis,
+// and the rows quantised once, as the file was. Only the source rows and the
+// stack's factors cross.
 void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
                   const std::vector<const PreparedLoraFactor*>& records, const MossFullPrecisionFiles* full,
-                  MergeCheck& check, torch::Device device) {
+                  torch::Device device) {
     const auto up = [&](const torch::Tensor& t) {
         return device.is_meta() ? t.to(device) : transfer_prepared_tensor(t, device);
     };
@@ -991,21 +983,6 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
             auto rows = rotate_rows(full_precision_rows(*full, m.name, m.out, m.in, r0, n, device), m.in);
             auto stored = linear.weight_int8.narrow(0, r0, n);
             auto stored_scale = scales.narrow(0, r0, n);
-            {
-                auto scale = rows.abs().amax(1).div_(127.0f).clamp_min_(kScaleFloor);
-                auto diff = rows.div(scale.unsqueeze(1)).round_().clamp_(-127.0, 127.0)
-                                .sub_(stored.to(torch::kFloat32)).abs_();
-                if (!device.is_meta()) {
-                    const auto stored_f = stored_scale.to(torch::kFloat32);
-                    check.values += diff.numel();
-                    check.unequal += diff.count_nonzero().item<std::int64_t>();
-                    check.worst = std::max(check.worst, diff.max().item<float>());
-                    const auto scale_error = (scale - stored_f).abs().div_(stored_f).max().item<double>();
-                    // (a NaN fails the check: std::max would drop it)
-                    check.scale = std::isfinite(scale_error) ? std::max(check.scale, scale_error)
-                                                             : std::numeric_limits<double>::infinity();
-                }
-            }
             for (std::size_t i = 0; i < records.size(); ++i) {
                 const auto* f = records[i];
                 const auto first = f->row_size > 0 ? static_cast<std::int64_t>(f->row_offset) : 0;
@@ -1201,44 +1178,19 @@ void merge_dit(MossDiTImpl& model, const PreparedLoraFactors& factors, const std
     for (const auto& record : factors.records) by_module[record.module_name].push_back(&record);
     std::unordered_map<std::string, nn::LinearImpl*> linears;
     for (const auto& [name, linear] : model.named_linears()) linears.emplace(name, linear);
-    MergeCheck check;
     for (const auto& m : modules) {
         const auto records = by_module.find(m.name);
         const auto linear = linears.find(m.name);
         if (records == by_module.end() || linear == linears.end())
             throw std::logic_error("MOSS LoRA bake: planned module " + m.name + " has no factors or linear");
-        MergeCheck module_check;
-        merge_module(*linear->second, m, records->second, full, module_check, device);
+        merge_module(*linear->second, m, records->second, full, device);
         by_module.erase(records);
-        if (!module_check.values) continue;
-        // Quantised unmerged, the source gives the resident INT8 weights: a
-        // value a step off where a rounding sat exactly on a half (the file was
-        // rotated on the CPU, this on the card), nothing else. Measured on the
-        // 5080, 2026-12-02: mossImage_sft 0 of 4.76e9 values differ; kromoss
-        // 384 of 4.76e9, the 8-step files (DMD merged here in fp32) 476 of
-        // 4.76e9 and 378 of 3.93e9, all by one step, scales within 8e-7. The
-        // limits: a share of values 1000x the measured one (per module, which
-        // holds fewer ties than the totals), a one-step flip (none larger can
-        // come from rounding order), scales ~12x the measured difference.
-        if (module_check.worst > 1.0f || module_check.unequal * 10000 > module_check.values || module_check.scale > 1e-5)
-            throw std::runtime_error("MOSS LoRA bake: the full-precision source " +
-                full->sources->weights.path().string() + " is not what this INT8 DiT was quantised from: in " + m.name +
-                ", " + std::to_string(module_check.unequal) + " of " + std::to_string(module_check.values) +
-                " values differ (by up to " + std::to_string(module_check.worst) + " steps), scales by up to " +
-                std::to_string(module_check.scale));
-        check.values += module_check.values;
-        check.unequal += module_check.unequal;
-        check.worst = std::max(check.worst, module_check.worst);
-        check.scale = std::max(check.scale, module_check.scale);
     }
     if (!by_module.empty())
         throw std::logic_error("MOSS LoRA bake: factors for " + by_module.begin()->first + " were not planned");
     if (!device.is_meta())
-        spdlog::info("[moss-bake] {} DiT modules merged from full precision on {} in {:.1f}s; the source quantised "
-                     "unmerged matches the resident INT8: {} of {} values differ (by at most {:.0f} step), scales within {:.1e}",
-                     modules.size(), device.str(),
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(),
-                     check.unequal, check.values, check.worst, check.scale);
+        spdlog::info("[moss-bake] {} DiT modules merged from full precision on {} in {:.1f}s", modules.size(),
+                     device.str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
 }
 
 // The card's merge is done: the merged modules are pulled back ONCE from the

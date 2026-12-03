@@ -370,8 +370,8 @@ fp8_protect_ffn_down = true
 # [moss-full-precision] -- REQUIRED for every INT8 MOSS DiT in [dirs] moss (the
 # daemon refuses to start without it): the full-precision weights each was
 # quantised from. A LoRA stack (an edit's adapter included) is merged into these
-# on the card, a chunk of rows at a time, checked against the INT8 weights, and
-# quantised once; merged into the INT8 weights it lost about half of every LoRA.
+# on the card, a chunk of rows at a time, and quantised once; merged into the
+# INT8 weights it lost about half of every LoRA.
 # <DiT file> = <bf16 file> [+ <LoRA file>[@<strength>]]... -- parts separated by
 # " + "; a LoRA is merged into the bf16 weights first, as tools/moss_bake_lora.py
 # made the 8-step files. Paths inside [dirs] moss or absolute.

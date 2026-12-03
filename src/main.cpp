@@ -2691,6 +2691,11 @@ int main(int argc, char** argv) {
     driver.seat_taggers();
     driver.start();
     foxburrow::set_scheduler_driver_instance(&driver);   // §S.6.2 expose pool demand to credit builder
+    // (and none once this scope ends, before the driver is destroyed: the server's stop() has
+    // already cleared it on the normal path; this covers the paths that never reach it)
+    struct ForgetDriver {
+        ~ForgetDriver() { foxburrow::set_scheduler_driver_instance(nullptr); }
+    } forget_driver;
     spdlog::info("WorkQueue + SchedulerDriver wired");
     // Escalation ladder (verifiable at startup): force budgets (stage evicts to run locally) + the stall
     // watchdog (absolute force-fail ceiling). Logged so the applied INI values are confirmable at a glance.

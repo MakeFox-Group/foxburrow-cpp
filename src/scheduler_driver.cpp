@@ -772,6 +772,21 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     });
     for (auto* card : gpus.all())
         card->set_video_demanded(assigned[card->cuda_index()] > 0 || held_cards.count(card->cuda_index()) > 0);
+    {
+        std::unordered_map<std::string, VideoCards> published;
+        for (const auto& [key, card] : video_drain_card_) published[key].drain = card;
+        // (a lapsed hold is kept as -1 - card, for its log line only)
+        for (const auto& [key, card] : video_hold_card_)
+            if (card >= 0) published[key].held = card;
+        std::lock_guard lock(video_drain_published_mu_);
+        video_cards_published_ = std::move(published);
+    }
+}
+
+SchedulerDriver::VideoCards SchedulerDriver::video_cards(const std::string& key) const {
+    std::lock_guard lock(video_drain_published_mu_);
+    const auto found = video_cards_published_.find(key);
+    return found == video_cards_published_.end() ? VideoCards{} : found->second;
 }
 
 // A card that runs one image family at a time keeps the family it is on for as

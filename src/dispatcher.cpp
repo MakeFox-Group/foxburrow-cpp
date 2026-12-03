@@ -3060,7 +3060,9 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         for (auto member : kVideoFamilies) {
             const auto name = std::string(family_to_string(member));
             auto& served = out[device].video_caps;
+            const char* defining = family_defining_stage(name);
             if (worker->gpu.capabilities_derived.count(name)
+                && (!defining || gpu_allows_op(worker->gpu, defining))
                 && std::find(served.begin(), served.end(), name) == served.end())
                 served.push_back(name);
         }
@@ -3187,28 +3189,80 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
                 continue;
             pinned_device = Gpus::instance().lane(*pinned_lane).card().cuda_index();
         }
+        // A video job drains its WHOLE card once it is placed (its whole-job
+        // reservation): no lane of the card serves anything else until it
+        // ends. Accepted and not placed yet, it takes its card from the advert
+        // all the same, lanes and training opening alike, or the bot hands the
+        // card's other lanes to image jobs that then wait out the video
+        // (sucrose 2026-12-03: a MOSS job claimed 9 ms after an H3 job waited
+        // 67 s of its 81 s). Its card is the one the scheduler drains for this
+        // attempt (SchedulerDriver::video_cards) once it has one, else the
+        // card that runs the kind with the fewest video kinds -- matched by
+        // what the card may run (video_caps), since a card with an image job
+        // on it lists no video in its open caps. A card held beside the drain
+        // card is kept out too. (Before the scheduler's first tick for the
+        // attempt, some milliseconds, the fallback may name another card than
+        // the one it will drain: that window stays.)
+        const bool video = family_is_video(job->primary_model().family);
+        const auto serves = [&](const Opening& opening) {
+            const auto& listed = video ? opening.video_caps : opening.caps;
+            for (const auto& cap : job_caps)
+                if (std::find(listed.begin(), listed.end(), cap) != listed.end()) return true;
+            return false;
+        };
         int best = -1;
         std::size_t best_generality = std::numeric_limits<std::size_t>::max();
+        // (the card the scheduler drains for THIS attempt is its card, even
+        // with every lane busy: then it has nothing to take, and no other card
+        // is taken in its place)
+        bool drained = false;
+        if (video) {
+            if (auto* driver = scheduler_driver_instance()) {
+                const auto kept = driver->video_cards(job->id() + "@" + std::to_string(job->attempt_id()));
+                // (a card kept for the video starts nothing new: neither the
+                // drain card, busy or not, nor the one held beside it)
+                for (const auto& card : {kept.drain, kept.held}) {
+                    if (!card) continue;
+                    const auto found = out.find(*card);
+                    if (found == out.end()) continue;
+                    found->second.train_caps.clear();
+                    found->second.train_lane = -1;
+                    if (card == kept.held && card != kept.drain) {
+                        found->second.lanes_free = 0;
+                        found->second.caps.clear();
+                    }
+                }
+                if (kept.drain) {
+                    const auto found = out.find(*kept.drain);
+                    drained = true;
+                    best = found != out.end() && found->second.lanes_free
+                        && (!pinned_device || *pinned_device == *kept.drain) ? *kept.drain : -1;
+                }
+            }
+        }
         for (const auto& [device, opening] : out) {
+            if (drained) break;
             if (!opening.lanes_free) continue;
             if (pinned_device && *pinned_device != device) continue;
-            bool cap_match = false;
-            for (const auto& cap : job_caps)
-                cap_match = cap_match || std::find(opening.caps.begin(), opening.caps.end(), cap)
-                                             != opening.caps.end();
-            if (!cap_match) continue;
+            if (!serves(opening)) continue;
             bool model_match = false;
             for (const int lane : Gpus::instance().card(device).lane_indices())
                 model_match = model_match || gpu_model_allowed(lane, job->primary_model().label);
             if (!model_match) continue;
-            if (opening.caps.size() < best_generality) {
+            const auto generality = video ? opening.video_caps.size() : opening.caps.size();
+            if (generality < best_generality) {
                 best = device;
-                best_generality = opening.caps.size();
+                best_generality = generality;
             }
         }
         if (best >= 0) {
             auto& opening = out[best];
             --opening.lanes_free;
+            if (video) {
+                opening.lanes_free = 0;
+                opening.train_caps.clear();
+                opening.train_lane = -1;
+            }
             if (!opening.lanes_free) opening.caps.clear();
         }
     }

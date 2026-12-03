@@ -45,6 +45,17 @@ class HostBlockExecutor;
 
 class SchedulerDriver {
 public:
+    // The cards this driver keeps for a queued video attempt (key
+    // "<job>@<attempt>") as of its last tick: the card it drains for it, and a
+    // card it also holds while the drain card runs the DiT only by a stream
+    // that has no verdict yet (the video may go there instead). Neither starts
+    // new work while kept. Empty where it keeps none. Any thread may ask: the
+    // slot advert keeps both out for an accepted, unplaced video.
+    struct VideoCards {
+        std::optional<int> drain;
+        std::optional<int> held;
+    };
+    VideoCards video_cards(const std::string& key) const;
     std::shared_ptr<HostBlockExecutor> host_block_executor() const { return host_block_executor_; }
 
     // Constructs a runner per Gpu. `bus` is the shared StageBus used
@@ -299,6 +310,10 @@ private:
     // this map prevents image admission from reopening during decomposition,
     // CPU preparation, or a transient placement refusal before that claim.
     std::unordered_map<std::string, int> video_drain_card_;
+    // video_drain_card_ and the live holds of video_hold_card_ as the last
+    // tick left them, for other threads (video_cards).
+    mutable std::mutex video_drain_published_mu_;
+    std::unordered_map<std::string, VideoCards> video_cards_published_;
     // Video attempt -> the last card held for it while its drain card (one
     // that only streams the DiT) had no verdict yet. For the log only: the
     // hold itself is recomputed every tick.

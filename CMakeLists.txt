@@ -815,6 +815,15 @@ target_link_libraries(train_dropout_check PRIVATE
     Threads::Threads
 )
 
+# train_graph_cycle_check — a graph of recorded operators is freed when it is
+# dropped without its backward (a step that failed in its forward). Host-only.
+add_executable(train_graph_cycle_check EXCLUDE_FROM_ALL tools/train_graph_cycle_check.cpp)
+target_link_libraries(train_graph_cycle_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # train_adapter_check — the recorded adapter operators (LoRA, LoHa, LoKr, DoRA,
 # LoCon) against autograd over the expressions they replace. Host-only.
 add_executable(train_adapter_check EXCLUDE_FROM_ALL tools/train_adapter_check.cpp)

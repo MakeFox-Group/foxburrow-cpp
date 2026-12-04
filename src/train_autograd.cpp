@@ -123,10 +123,26 @@ std::vector<at::Tensor> differentiable(const char* name,
     node->input_count = inputs.size();
     node->set_next_edges(torch::autograd::collect_next_edges(inputs));
     node->backward = make_backward(outputs);
-    for (const auto& output : outputs) {
+    for (auto& output : outputs) {
         if (output.defined() && !torch::autograd::isDifferentiableType(output.scalar_type())) {
             node->add_input_metadata(torch::autograd::Node::undefined_input());
             continue;
+        }
+        // The history goes on a new tensor of the same storage, never on the
+        // one the forward made (nor on the ones make_backward was handed
+        // above): a backward that saved its own output (flash attention keeps
+        // `out`) held that tensor, the tensor's history held this node and
+        // the node held the backward, a cycle only running the backward
+        // broke. A step that failed in its forward never ran it, and every
+        // activation its graph had saved stayed on the card for the life of
+        // the process (2026-12-03/04: 8.5 GB of the 5080 after an Anima step
+        // outgrew its plan, no training admitted there for 22 hours). (Made
+        // below the view-tracking key, the alias has a version counter of its
+        // own; nothing the backwards save is version-checked, and the forward
+        // wrote below that key anyway.)
+        if (output.defined()) {
+            at::AutoDispatchBelowADInplaceOrView below;
+            output = at::alias(output);
         }
         torch::autograd::set_history(output, node);
     }

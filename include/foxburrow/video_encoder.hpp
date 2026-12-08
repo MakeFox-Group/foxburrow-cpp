@@ -36,6 +36,10 @@ std::size_t video_encoder_session_capacity(int device);
 // Closes the card's idle sessions, giving their memory back to its arena
 // (the scheduler: the card has turned to other work). Returns how many.
 std::size_t close_idle_video_encoders(int device) noexcept;
+// Closes the card's idle sessions too small for a width x height video, which
+// would be replaced at its encode anyway: their memory goes back now, for the
+// video's own stages before it (the scheduler: a video is to run here).
+std::size_t close_idle_video_encoders_smaller_than(int device, int width, int height) noexcept;
 // Call after all stage owners and deferred returns have retired. False means
 // native resources remain quarantined and library exit handlers cannot run.
 bool shutdown_video_encoder_pool() noexcept;

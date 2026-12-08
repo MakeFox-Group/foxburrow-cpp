@@ -3003,12 +3003,14 @@ std::size_t VmmSpace::charge_native(std::size_t bytes) {
     if (!bytes || !initialised() || abandoned()) return 0;
     if (bytes > SIZE_MAX - (gran_ - 1)) throw std::overflow_error("native charge size overflow");
     const auto charge = align_up_(bytes, gran_);
+    std::size_t taken = 0;
     {
         std::lock_guard lock(mu_);
         if (!boot_budget_sealed_) throw std::logic_error("native code charged before the boot budget was sealed");
         const auto ceiling = budget();
-        budget_.store(ceiling > charge ? ceiling - charge : 0, std::memory_order_relaxed);
-        native_charged_ += ceiling > charge ? charge : ceiling;
+        taken = std::min(charge, ceiling);
+        budget_.store(ceiling - taken, std::memory_order_relaxed);
+        native_charged_ += taken;
     }
     // What the arena held beyond the lowered budget goes back the way an
     // external claim's would (idle pool, then evicting residents). A deficit
@@ -3018,7 +3020,7 @@ std::size_t VmmSpace::charge_native(std::size_t bytes) {
     } catch (const std::exception& error) {
         spdlog::warn("[native-code] cuda:{} reclaim after a native charge failed: {}", device_, error.what());
     }
-    return charge;
+    return taken;
 }
 
 void VmmSpace::release_external(std::uint64_t id) noexcept {

@@ -474,6 +474,9 @@ public:
     // One more job the card is kept for, at once, between two ticks: a
     // stream verdict that has just said "wait for this card" (gate_streamed_plans).
     void keep_for_video(const std::string& key);
+    // The runner is about to execute this claimed stage (native code accounting
+    // counts only stages that ran: account_native_code at release).
+    void mark_stage_started(const std::string& stage);
     [[nodiscard]] bool video_awaited() const;
     // Draining for an image family (SchedulerDriver::reconcile_image_family_demand):
     // jobs of that family wait at the bot with no opening anywhere, this card
@@ -954,6 +957,9 @@ private:
     struct StageClaim {
         std::string stage, job, family, model;
         std::string op;   // the stage's op tag (account_native_code at release)
+        // Execution began (mark_stage_started), and no other claim was made on
+        // the card since: what the driver took meanwhile is this stage's alone.
+        bool started = false, alone = false;
         std::uint64_t attempt = 0;
         std::vector<StageExecutionMember> members;
         fb::VmmSpace::ExecutionBudget budget{};

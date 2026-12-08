@@ -2,6 +2,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/torch.hpp"
 #include "foxburrow/torch_ledger.hpp"
@@ -592,9 +593,7 @@ void log_vram_inventory(int device, const char* why) {
         // may never have touched CUDA, and CUDAGuard queries the current
         // runtime device before selecting this one. Establish a primary
         // context first when the driver reports that the thread has none.
-        CUcontext context = nullptr;
-        if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && !context)
-            C10_CUDA_CHECK(cudaSetDevice(device));
+        attach_cuda_thread(device);
         c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(device));
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             free_b = total_b = 0;
@@ -1286,6 +1285,9 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             inserted_reservations.push_back(key);
     }
     const auto execution = claim.execution;
+    // (another stage now shares the card: what the driver takes from here on
+    // is no longer any one stage's own)
+    for (auto& [id, other] : stage_claims_) other.alone = false;
     stage_claims_.emplace(stage.id(), std::move(claim));
     // Provisional metadata closes duplicate dispatch and parallelism races.
     // Physical admission may evict idle residents and must not hold this lock.
@@ -1549,6 +1551,13 @@ void Gpu::release_stage_claim(const std::string& stage) {
             const auto execution = tag.mapped().execution;
             const auto reserved = tagger_budget_.bytes[1];
             lk.unlock();
+            // The tagger's kernels are charged too (it shares the card, so its
+            // growth is never recorded as a first run's).
+            try {
+                account_native_code(cuda_index_, "tag", false);
+            } catch (const std::exception& error) {
+                spdlog::warn("[native-code] cuda:{} accounting after a tag stage failed: {}", cuda_index_, error.what());
+            }
             if (auto* space = arena(); space && execution
                 && space->execution_usage(*execution).bytes[1] > reserved)
                 space->retire_execution_pool(*execution);
@@ -1581,7 +1590,9 @@ void Gpu::release_stage_claim(const std::string& stage) {
     // claim's room (which held it free) is let go (native_kernel_residency.hpp).
     if (!retired.empty() && arena()) {
         try {
-            account_native_code(cuda_index_, retired.mapped().op);
+            // (a claim rolled back, or retired before it ran, loaded nothing)
+            if (retired.mapped().started)
+                account_native_code(cuda_index_, retired.mapped().op, retired.mapped().alone);
         } catch (const std::exception& error) {
             spdlog::warn("[native-code] cuda:{} accounting after {} failed: {}", cuda_index_,
                          retired.mapped().op, error.what());
@@ -1708,7 +1719,7 @@ std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
             // build here for every card.)
             const auto can_run = [&](const Gpu& card) {
                 if (card.power_status() != Power::Online || stage.oom_devices().count(card.cuda_index())) return false;
-                return stage_allowed_on(stage, card);
+                return stage_allowed_on(stage, card, job);
             };
             // The job's family, not the stage's: a VAE or upscale stage of an
             // image job carries its job's caps and image/video exclusion.
@@ -2273,6 +2284,7 @@ bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& 
         claim.execution = tagger_execution_;
         reserved = tagger_budget_;
         const auto budget = claim.budget;
+        for (auto& [id, other] : stage_claims_) other.alone = false;
         tag_claims_.emplace(stage.id(), std::move(claim));
         // A tag job that asks for more than the seat was sized for is not
         // refused: the allocator funds the excess when the card has it
@@ -2328,6 +2340,14 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
     return true;
 }
 
+void Gpu::mark_stage_started(const std::string& stage) {
+    std::lock_guard lk(stage_claim_mu_);
+    const auto found = stage_claims_.find(stage);
+    if (found == stage_claims_.end()) return;
+    found->second.started = true;
+    found->second.alone = stage_claims_.size() == 1 && tag_claims_.empty();
+}
+
 void Gpu::keep_for_video(const std::string& key) {
     {
         std::lock_guard lk(stage_claim_mu_);
@@ -2335,7 +2355,9 @@ void Gpu::keep_for_video(const std::string& key) {
         if (at != video_awaited_by_.end() && *at == key) return;
         video_awaited_by_.insert(at, key);
     }
-    spdlog::info("[video-drain] cuda:{} kept for the next stage of {}", cuda_index_, key);
+    // (debug: a hold until a stream verdict comes and goes between a job's
+    // stages; [video-drain] job=… holds … and [stream-decision] say it at info)
+    spdlog::debug("[video-drain] cuda:{} kept for the next stage of {}", cuda_index_, key);
 }
 
 bool Gpu::video_awaited() const {
@@ -2355,8 +2377,8 @@ void Gpu::set_video_awaited_by(std::vector<std::string> keys) {
         video_awaited_by_ = std::move(keys);
     }
     if (!changed) return;
-    if (list.empty()) spdlog::info("[video-drain] cuda:{} no longer kept for a video's next stage", cuda_index_);
-    else spdlog::info("[video-drain] cuda:{} kept for the next stage of [{}]", cuda_index_, list);
+    if (list.empty()) spdlog::debug("[video-drain] cuda:{} no longer kept for a video's next stage", cuda_index_);
+    else spdlog::debug("[video-drain] cuda:{} kept for the next stage of [{}]", cuda_index_, list);
 }
 
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,

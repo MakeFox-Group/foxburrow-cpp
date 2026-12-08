@@ -42,7 +42,9 @@ void report_native_module_inventory() noexcept;
 void configure_native_code_table(const std::filesystem::path& file);
 void seal_native_code_baseline(int device);
 std::size_t native_code_forecast(int device, const std::string& op_tag);
-void account_native_code(int device, const std::string& op_tag);
+// `record_first_run`: the stage had the card to itself, so what it added is its
+// own and may be recorded as its op's first run (stages that ran only).
+void account_native_code(int device, const std::string& op_tag, bool record_first_run);
 // What the driver holds on `device` that the arena neither allocated nor
 // charged (nullopt: no steady reading). An NVENC session is measured by it.
 std::optional<std::size_t> native_untracked_bytes(int device);

@@ -143,7 +143,9 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
 // Whether the stage may run on the card by policy: a working arena, a lane that
 // allows it (its pin's, if pinned), and -- for the DiT itself -- a DiT not known
 // never to fit. Shared by the claim's steering (Gpu) and stage_could_run_on.
-bool stage_allowed_on(const Stage& stage, const Gpu& card);
+// `job`: the job to judge it for, when the caller has it (a grouped claim's
+// member); else the stage's own.
+bool stage_allowed_on(const Stage& stage, const Gpu& card, std::shared_ptr<const Job> job = nullptr);
 // Whether placement could ever put `stage` on `card` as things stand:
 // stage_allowed_on, online, not defragging or a training job's, its output
 // edge, and a plan replay there not given up.

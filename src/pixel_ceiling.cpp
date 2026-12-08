@@ -1,4 +1,5 @@
 #include "foxburrow/pixel_ceiling.hpp"
+#include "foxburrow/cuda_thread.hpp"
 
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpus.hpp"
@@ -160,7 +161,9 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
     // This thread has no CUDA context of its own until it is given one, and
     // the first library call that asks which device is current says so in
     // the driver's error log ("No CUDA context is current to the calling
-    // thread"). The card whose plans are about to be built is made current.
+    // thread") -- c10::cuda::set_device among them, which asks first. The
+    // card whose plans are about to be built is attached, then made current.
+    attach_cuda_thread(card.cuda_index());
     c10::cuda::set_device(static_cast<c10::DeviceIndex>(card.cuda_index()));
     const auto begin = std::chrono::steady_clock::now();
     const int max_edge = card.max_output_edge() > 0 ? card.max_output_edge() : 4096;

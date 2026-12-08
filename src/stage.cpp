@@ -2,6 +2,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/stage.hpp"
+#include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/tensor_transfer.hpp"
 
@@ -923,13 +924,9 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         // device, which is invalid until such a thread owns a primary context.
         // Attach the first device this transfer will touch; existing CUDA
         // threads keep normal guard restoration semantics.
-        CUcontext context = nullptr;
-        if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && !context) {
-            const int device = source.defined() && source.is_cuda()
-                ? source.device().index()
-                : (want_device.is_cuda() ? want_device.index() : -1);
-            if (device >= 0) C10_CUDA_CHECK(cudaSetDevice(device));
-        }
+        attach_cuda_thread(source.defined() && source.is_cuda()
+            ? source.device().index()
+            : (want_device.is_cuda() ? want_device.index() : -1));
         if (ready && source.defined()) {
             auto& event = *static_cast<c10::cuda::CUDAEvent*>(ready.get());
             if (!source.is_cuda()) {

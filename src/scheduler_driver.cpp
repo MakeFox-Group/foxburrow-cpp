@@ -510,6 +510,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     // Cards held for a video until its stream verdict comes, by card, by job
     // id (Gpu::set_video_awaited_by; publish_video_keeps adds the verdicts').
     std::unordered_map<int, std::vector<std::string>> awaited;
+    std::unordered_map<int, std::pair<int, int>> video_needs;   // largest video by drain card
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -746,6 +747,13 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             continue;
         }
         video_drain_card_[key] = drain->cuda_index();
+        {
+            // (the largest video to run on the card: its idle encoder sessions
+            // too small for it are closed below, the memory back before its stages)
+            auto& need = video_needs[drain->cuda_index()];
+            need.first = std::max(need.first, job->params().width);
+            need.second = std::max(need.second, job->params().height);
+        }
         ++assigned[drain->cuda_index()];
         // A drain on a card that runs the DiT only by a gated stream, before
         // its verdict, also holds the best card that runs it resident: if the
@@ -801,6 +809,11 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     for (auto* card : gpus.all())
         if (!card->video_demanded() && !card->video_stages_active() && card->active_stage_count() > 0)
             (void)close_idle_video_encoders(card->cuda_index());
+    // A video to run on a card closes its idle sessions too small for it now:
+    // they would be replaced at its encode, and their memory is the video's
+    // own stages' meanwhile. One that holds it is kept, to be reused.
+    for (const auto& [cuda, need] : video_needs)
+        (void)close_idle_video_encoders_smaller_than(cuda, need.first, need.second);
     {
         std::unordered_map<std::string, VideoCards> published;
         for (const auto& [key, card] : video_drain_card_) published[key].drain = card;

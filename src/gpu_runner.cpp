@@ -722,6 +722,8 @@ void GpuRunner::loop() {
                 // Refuse to start work already cancelled between claim and here.
                 foxburrow::throw_if_cancelled();
 
+                // (native code accounting counts only stages that ran)
+                lane_.card().mark_stage_started(stage.id());
                 // Announce the stage to the profiler BEFORE the trace bracket
                 // opens: Tracer::stage_end closes the bracket with the measured
                 // numbers, and the journal row marries them to this metadata.

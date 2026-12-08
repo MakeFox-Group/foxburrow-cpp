@@ -64,9 +64,9 @@ bool gpu_stage_allowed(int lane, const Stage& stage) {
     return model.label.empty() || gpu_model_allowed(lane, model.label);
 }
 
-bool stage_allowed_on(const Stage& stage, const Gpu& card) {
+bool stage_allowed_on(const Stage& stage, const Gpu& card, std::shared_ptr<const Job> job) {
     if (!card.arena() || card.arena()->failed_completion()) return false;
-    const auto owner = WorkQueue::instance().get_job(stage.job_id());
+    const auto owner = job ? std::move(job) : std::shared_ptr<const Job>(WorkQueue::instance().get_job(stage.job_id()));
     const auto pin = owner ? owner->pinned_gpu() : std::nullopt;
     // (placement's own per-lane rule: the op, the stage's models and LoRAs, on one lane)
     if (std::ranges::none_of(card.lane_indices(), [&](int lane) {

@@ -1,6 +1,7 @@
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/kernel_tuning.hpp"
 
 #include <cuda_runtime_api.h>
@@ -692,18 +693,24 @@ void finish_native_kernel_profile() noexcept {
 namespace {
 
 struct NativeCodeCard {
+    // (native_code_mu)
     bool sealed = false;
     std::size_t baseline = 0;          // driver bytes outside the arena at the seal
-    std::unordered_set<std::string> run;   // ops a stage of has ended on this card
-    // A reading under the charge: kept until three agree (see the header).
+    std::unordered_set<std::string> run;   // ops a stage of has run on this card
+    // One card's readings and charges in turn, apart from every other card's
+    // and from planning's forecasts (a charge may reclaim, evicting residents).
+    std::mutex account_mu;
+    // (account_mu) A reading under the charge: kept until three agree.
     int low_readings = 0;
     std::size_t low_highest = 0;
 };
 std::mutex native_code_mu;
-std::map<int, NativeCodeCard> native_code_cards;
+std::map<int, NativeCodeCard> native_code_cards;   // (nodes never move or go)
 std::filesystem::path native_code_file;
-// First-run growth by card model, then op: the largest seen.
+// First-run growth by card model, then op: the largest seen (rows "native").
 std::map<std::string, std::map<std::string, std::size_t>> native_code_table;
+// Other figures by card model, then name (rows "measure"): never an op's.
+std::map<std::string, std::map<std::string, std::size_t>> native_measures;
 
 // The CUDA runtime and driver the table's bytes were measured with: the same
 // op loads different code under another.
@@ -719,9 +726,15 @@ std::string native_code_version() {
 std::optional<std::size_t> untracked_bytes(int device) {
     auto* arena = fb::FbCudaAllocator::instance().arena(device);
     if (!arena) return std::nullopt;
+    attach_cuda_thread(device);
     int previous = -1;
     checked(cudaGetDevice(&previous), "current device query");
     if (previous != device) checked(cudaSetDevice(device), "device selection");
+    // (the thread's device is given back however this leaves)
+    struct Restore {
+        int previous, device;
+        ~Restore() { if (previous != device) (void)cudaSetDevice(previous); }
+    } restore{previous, device};
     std::optional<std::size_t> result;
     for (int attempt = 0; attempt < 8 && !result; ++attempt) {
         const auto before = arena->driver_held_bytes();
@@ -732,7 +745,6 @@ std::optional<std::size_t> untracked_bytes(int device) {
         const auto used = total_bytes > free_bytes ? total_bytes - free_bytes : 0;
         result = used > after ? used - after : 0;
     }
-    if (previous != device) checked(cudaSetDevice(previous), "device restore");
     return result;
 }
 
@@ -751,10 +763,11 @@ void configure_native_code_table(const std::filesystem::path& file) {
         std::string field;
         std::istringstream split(line);
         while (std::getline(split, field, '\t')) fields.push_back(field);
-        if (fields.size() != 5 || fields[0] != "native") continue;
+        if (fields.size() != 5 || (fields[0] != "native" && fields[0] != "measure")) continue;
         if (fields[1] != version) { ++other; continue; }
         try {
-            auto& bytes = native_code_table[fields[2]][fields[3]];
+            auto& table = fields[0] == "native" ? native_code_table : native_measures;
+            auto& bytes = table[fields[2]][fields[3]];
             bytes = std::max<std::size_t>(bytes, std::stoull(fields[4]));
             ++loaded;
         } catch (const std::exception&) {}
@@ -786,22 +799,37 @@ std::size_t native_code_forecast(int device, const std::string& op_tag) {
     std::lock_guard lock(native_code_mu);
     const auto card = native_code_cards.find(device);
     if (card == native_code_cards.end() || !card->second.sealed || card->second.run.count(op_tag)) return 0;
-    const auto measured = native_code_table.find(model);
-    if (measured == native_code_table.end()) return 0;
-    if (const auto op = measured->second.find(op_tag); op != measured->second.end()) return op->second;
+    // This op's first run measured on this card model; else the largest first
+    // run of any op on it; else, a model never measured, the largest measured
+    // on any model. (Only an empty table leaves a first run to the driver fence.)
+    const auto largest_in = [](const std::map<std::string, std::size_t>& ops) {
+        std::size_t largest = 0;
+        for (const auto& [op, bytes] : ops) largest = std::max(largest, bytes);
+        return largest;
+    };
+    if (const auto measured = native_code_table.find(model); measured != native_code_table.end()) {
+        if (const auto op = measured->second.find(op_tag); op != measured->second.end()) return op->second;
+        return largest_in(measured->second);
+    }
     std::size_t largest = 0;
-    for (const auto& [op, bytes] : measured->second) largest = std::max(largest, bytes);
+    for (const auto& [other_model, ops] : native_code_table) largest = std::max(largest, largest_in(ops));
     return largest;
 }
 
-void account_native_code(int device, const std::string& op_tag) {
+void account_native_code(int device, const std::string& op_tag, bool record_first_run) {
     auto* arena = fb::FbCudaAllocator::instance().arena(device);
     if (!arena) return;
     std::string model;
     try { model = kernel_tuning::card_model(device); } catch (...) {}
-    std::lock_guard lock(native_code_mu);
-    auto& card = native_code_cards[device];
-    if (!card.sealed) return;
+    NativeCodeCard* card = nullptr;
+    std::size_t baseline = 0;
+    {
+        std::lock_guard lock(native_code_mu);
+        card = &native_code_cards[device];
+        if (!card->sealed) return;
+        baseline = card->baseline;
+    }
+    std::lock_guard card_lock(card->account_mu);
     std::optional<std::size_t> untracked;
     try {
         untracked = untracked_bytes(device);
@@ -810,34 +838,40 @@ void account_native_code(int device, const std::string& op_tag) {
         return;
     }
     if (!untracked) return;
-    const auto grown = *untracked > card.baseline ? *untracked - card.baseline : 0;
+    const auto grown = *untracked > baseline ? *untracked - baseline : 0;
     const auto charged = arena->native_charged();
-    const bool first = card.run.insert(op_tag).second;
+    bool first;
+    {
+        std::lock_guard lock(native_code_mu);
+        first = card->run.insert(op_tag).second;
+    }
     if (grown > charged) {
         const auto added = arena->charge_native(grown - charged);
-        card.low_readings = 0;
+        card->low_readings = 0;
         spdlog::info("[native-code] cuda:{} +{:.1f} MiB of driver memory after {}{}; {:.1f} MiB charged to the arena",
                      device, added / 1048576.0, op_tag, first ? " (its first run here)" : "",
                      arena->native_charged() / 1048576.0);
     } else if (grown + (std::size_t{2} << 20) < charged) {
         // (a reading short of the charge by more than a granule's rounding)
-        card.low_highest = card.low_readings ? std::max(card.low_highest, grown) : grown;
-        if (++card.low_readings >= 3) {
-            const auto given = arena->refund_native(charged - card.low_highest);
-            card.low_readings = 0;
+        card->low_highest = card->low_readings ? std::max(card->low_highest, grown) : grown;
+        if (++card->low_readings >= 3) {
+            const auto given = arena->refund_native(charged - card->low_highest);
+            card->low_readings = 0;
             if (given)
                 spdlog::info("[native-code] cuda:{} -{:.1f} MiB: the driver holds less outside the arena; "
                              "{:.1f} MiB charged", device, given / 1048576.0, arena->native_charged() / 1048576.0);
         }
     } else {
-        card.low_readings = 0;
+        card->low_readings = 0;
     }
-    // The table: what a first run here added, for the next first run of this op
-    // on a card of this model (native_code_forecast).
-    // (a first run that loaded nothing is recorded too: that op is then
-    // planned with nothing, not with the model's largest)
-    if (first && !model.empty()) {
+    // The table: what a first run added, for the next first run of this op on
+    // a card of this model (native_code_forecast) -- only a run that had the
+    // card to itself, so another stage's loads are never counted as its own.
+    // (A first run that loaded nothing is recorded too: that op is then
+    // planned with nothing, not with the model's largest.)
+    if (first && record_first_run && !model.empty()) {
         const auto added = grown > charged ? grown - charged : 0;
+        std::lock_guard lock(native_code_mu);
         auto [known, fresh] = native_code_table[model].try_emplace(op_tag, added);
         if (fresh || added > known->second) {
             known->second = std::max(known->second, added);
@@ -851,19 +885,18 @@ void account_native_code(int device, const std::string& op_tag) {
     }
 }
 
-
 std::optional<std::size_t> native_untracked_bytes(int device) { return untracked_bytes(device); }
 
 void record_native_measure(int device, const std::string& key, std::size_t value) {
     std::string model;
     try { model = kernel_tuning::card_model(device); } catch (...) { return; }
     std::lock_guard lock(native_code_mu);
-    auto [known, fresh] = native_code_table[model].try_emplace(key, value);
+    auto [known, fresh] = native_measures[model].try_emplace(key, value);
     if (!fresh && value <= known->second) return;
     known->second = std::max(known->second, value);
     if (native_code_file.empty()) return;
     std::ofstream out(native_code_file, std::ios::app);
-    if (out) out << "native\t" << native_code_version() << '\t' << model << '\t' << key << '\t' << value << '\n';
+    if (out) out << "measure\t" << native_code_version() << '\t' << model << '\t' << key << '\t' << value << '\n';
     else spdlog::warn("[native-code] cannot append to {}", native_code_file.string());
 }
 
@@ -871,11 +904,17 @@ std::optional<std::size_t> native_measure(int device, const std::string& key) {
     std::string model;
     try { model = kernel_tuning::card_model(device); } catch (...) { return std::nullopt; }
     std::lock_guard lock(native_code_mu);
-    const auto measured = native_code_table.find(model);
-    if (measured == native_code_table.end()) return std::nullopt;
-    const auto found = measured->second.find(key);
-    if (found == measured->second.end()) return std::nullopt;
-    return found->second;
+    // (this card model's figure; else, a model never measured, the largest any had)
+    if (const auto measured = native_measures.find(model); measured != native_measures.end()) {
+        const auto found = measured->second.find(key);
+        if (found == measured->second.end()) return std::nullopt;
+        return found->second;
+    }
+    std::optional<std::size_t> largest;
+    for (const auto& [other_model, figures] : native_measures)
+        if (const auto found = figures.find(key); found != figures.end())
+            largest = std::max(largest.value_or(0), found->second);
+    return largest;
 }
 
 } // namespace foxburrow

@@ -1,5 +1,6 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
+#include "foxburrow/cuda_thread.hpp"
 
 #include "foxburrow/broker.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -122,13 +123,9 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     TORCH_CHECK(arena, "stage resource planning requires a managed physical device");
     auto device_claim = arena->device_claim();
     TORCH_CHECK(device_claim, "stage resource planning device is unavailable");
-    // A fresh planning thread has no current context. Query that state through
-    // the driver (which permits null) before CUDAGuard's runtime device query.
+    // A fresh planning thread has no current context (attach_cuda_thread).
     // Preserve the normal guard's restoration when a context already exists.
-    CUcontext context = nullptr;
-    TORCH_CHECK(cuCtxGetCurrent(&context) == CUDA_SUCCESS,
-                "could not query stage planning CUDA context");
-    if (!context) C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
+    attach_cuda_thread(card.cuda_index());
     const c10::cuda::CUDAGuard device(card.device());
     C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
     auto plans = resource_plans(card, inputs);

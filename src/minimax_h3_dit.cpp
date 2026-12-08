@@ -1132,8 +1132,11 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
 
     // ---- embedders. video/audio patch projections and the output heads are
     // the checkpoint's fp32 island; they decode straight to/from latents.
-    put_lin(video_patch_proj, "video_patch_proj");
-    put_lin(audio_patch_proj, "audio_patch_proj");
+    // (forced: the forward runs them in fp32 whatever the file holds. Comfy-Org's releases store them F32;
+    // a merge such as 10Eros-Max stores them BF16, which as stored met an fp32 input: "mat1 and mat2 must
+    // have the same dtype". BF16 -> F32 is exact.)
+    put_lin(video_patch_proj, "video_patch_proj", torch::kFloat32);
+    put_lin(audio_patch_proj, "audio_patch_proj", torch::kFloat32);
     put_lin(condition_proj,   "condition_proj");
     put(adaln_t_table, "adaln_t_table", torch::kFloat32);
     put(rope_inv_freq, "rope.inv_freq", torch::kFloat32);
@@ -1181,8 +1184,8 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     // ---- final layer
     put(final_norm_w, "final_layer.norm.weight", dtype);
     put_lin(final_adaln->linear, "final_layer.adaln_proj.linear", torch::kFloat32);
-    put_lin(video_out, "final_layer.video_out");
-    put_lin(audio_out, "final_layer.audio_out");
+    put_lin(video_out, "final_layer.video_out", torch::kFloat32);   // (the fp32 island, as the patch projections)
+    put_lin(audio_out, "final_layer.audio_out", torch::kFloat32);
 
     spdlog::info("[minimax-h3] loaded {} tensors ({} quantized layers, {} missing) "
                  "onto {} — {} blocks, hidden {}, ffn {} | ordinary H2D {:.1f} MiB "

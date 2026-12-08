@@ -640,7 +640,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 H3VedaScope veda_scope(&veda);
                 veda_planned = veda_planned || veda.enabled;
                 auto output = h3_integrate_latents(video, refining ? kept_audio : audio, stage_inputs.sigmas,
-                    req.sampler, refining ? 1.0 : 4.0,
+                    req.sampler, refining ? 1.0 : 4.0, req.seed + (refining ? 4 : 3),
                     [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {
                         cache.step = step;
                         profile.step = step;

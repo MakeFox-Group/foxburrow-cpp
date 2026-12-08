@@ -83,4 +83,20 @@ private:
     CancelHook      prev_cancel_;
 };
 
+// RAII: while alive, report_step forwards to the progress hook only the calls
+// made against `total` steps; every call still polls for cancellation. For a
+// pipeline that counts its own steps across passes and also drives a shared
+// sampler that counts the pass it is in: H3 reports step k of the whole job,
+// and er_sde and lcm report step i of the pass -- on the second pass of a
+// two-pass render that sent the bar from 9/16 back to 1/8.
+class ProgressTotalFilter {
+public:
+    explicit ProgressTotalFilter(int total);
+    ~ProgressTotalFilter();
+    ProgressTotalFilter(const ProgressTotalFilter&)            = delete;
+    ProgressTotalFilter& operator=(const ProgressTotalFilter&) = delete;
+private:
+    int prev_total_;
+};
+
 }  // namespace foxburrow

@@ -22,6 +22,8 @@
 #include "foxburrow/h3_latent_upscaler.hpp"   // the two-pass path's 2x latent upscaler
 #include "foxburrow/sage_attention.hpp"   // sage_fp8_supported: the sparse kernel's card requirement
 #include "foxburrow/sampler.hpp"
+#include "foxburrow/noise_blend.hpp"   // make_job_generator: the seeded noise between sampler steps
+#include <optional>
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
 
@@ -823,7 +825,8 @@ ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
 
 std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     torch::Tensor x_v, torch::Tensor x_a, const std::vector<double>& sig,
-    const std::string& sampler, double audio_scale, const H3VelocityFn& velocity) {
+    const std::string& sampler, double audio_scale, std::int64_t noise_seed,
+    const H3VelocityFn& velocity) {
     const auto key = normalize_sampler_key(sampler);
     const bool euler = key == "euler";
     if (key == "ersde" || key == "lcm") {
@@ -844,8 +847,13 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
         // H3 keeps its established first-sigma offset; ComfyUI would use its
         // model's percent_to_sigma(1e-4) here (the Anima path does).
         // (LCM: the sampler step-distilled H3 models are made for, e.g. 10Eros-Max's 8-step turbo)
-        auto out = key == "lcm" ? sample_lcm_rf(packed, schedule, denoise, nullptr)
-                                : sample_er_sde_rf(packed, schedule, denoise, nullptr, 1.0, 3, 1.0 - 1e-4);
+        // (the noise between steps from the job's own generator, seeded: from the card's shared default
+        // one a seed did not reproduce a clip. Not on the planner's meta trace, which has no numbers.)
+        std::optional<at::Generator> gen;
+        if (packed.is_cuda()) gen = make_job_generator(packed.device(), static_cast<std::uint64_t>(noise_seed));
+        at::Generator* g = gen ? &*gen : nullptr;
+        auto out = key == "lcm" ? sample_lcm_rf(packed, schedule, denoise, g)
+                                : sample_er_sde_rf(packed, schedule, denoise, g, 1.0, 3, 1.0 - 1e-4);
         x_v = out.narrow(1, 0, vn).reshape(vshape);
         x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
     } else {
@@ -1424,8 +1432,12 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     const int steps_before = refining ? static_cast<int>(first_inputs.sigmas.size()) - 1 : 0;
     const int steps_total = static_cast<int>(first_inputs.sigmas.size()) - 1
                           + (refine_inputs ? static_cast<int>(refine_inputs->sigmas.size()) - 1 : 0);
+    // (the bar counts the job's steps, as the velocity below reports them; the
+    // shared samplers er_sde and lcm report the pass's own: ProgressTotalFilter)
+    ProgressTotalFilter only_job_steps(steps_total);
+    // (seed + 3 and + 4: the job's other noise is seed, + 1 and + 2, h3_prepare_inputs)
     auto sampled = h3_integrate_latents(x_v, refining ? kept_audio : x_a, sig, req.sampler,
-        refining ? 1.0 : shift_v / shift_a,
+        refining ? 1.0 : shift_v / shift_a, req.seed + (refining ? 4 : 3),
         [&](const torch::Tensor& video, const torch::Tensor& audio, double sigma, int step) {
             fb.step = step; apf.step = step;
             auto out = dit->forward(video, refining ? kept_audio : audio, cond, text, pack, rope,

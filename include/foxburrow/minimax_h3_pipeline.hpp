@@ -111,9 +111,13 @@ Weights h3_prepared_host_weights(const ModelSource& source, ModelSubkind compone
                                 c10::ScalarType inference);
 using H3VelocityFn = std::function<std::pair<torch::Tensor, torch::Tensor>(
     const torch::Tensor&, const torch::Tensor&, double, int)>;
+// noise_seed seeds the noise a stochastic sampler (er_sde, lcm) adds between
+// steps, so a seed reproduces the clip on any card and is not drawn from the
+// card's shared default generator.
 std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     torch::Tensor video, torch::Tensor audio, const std::vector<double>& sigmas,
-    const std::string& sampler, double audio_scale, const H3VelocityFn& velocity);
+    const std::string& sampler, double audio_scale, std::int64_t noise_seed,
+    const H3VelocityFn& velocity);
 ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
     ModelSubkind component, bool streamed = false, int depth = 0);
 

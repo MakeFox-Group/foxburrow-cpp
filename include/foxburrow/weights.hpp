@@ -22,13 +22,18 @@
 
 namespace foxburrow {
 
-// H3 keeps multiplicative conditioning and rotary metadata in fp32. Packed
-// payloads never enter a numeric cast even when a newer export reuses a name.
+// H3 keeps multiplicative conditioning and rotary metadata in fp32, and its
+// patch projections and output heads, which run in fp32 whatever the file holds
+// (Comfy-Org's releases store them F32; a merge such as 10Eros-Max stores them
+// BF16, and the loader asks for F32: MinimaxH3DiTImpl::load). Packed payloads
+// never enter a numeric cast even when a newer export reuses a name.
 inline bool h3_host_fp32_weight(std::string_view key, c10::ScalarType dtype) {
     return at::isFloatingType(dtype) && dtype != at::kFloat8_e4m3fn &&
         dtype != at::kFloat8_e5m2 && dtype != at::kFloat8_e4m3fnuz && dtype != at::kFloat8_e5m2fnuz &&
         (key.find("adaln_proj.linear.") != std::string_view::npos ||
-         key == "adaln_t_table" || key == "rope.inv_freq");
+         key == "adaln_t_table" || key == "rope.inv_freq" ||
+         key.rfind("video_patch_proj.", 0) == 0 || key.rfind("audio_patch_proj.", 0) == 0 ||
+         key.rfind("final_layer.video_out.", 0) == 0 || key.rfind("final_layer.audio_out.", 0) == 0);
 }
 
 // Copy a prepared CPU tensor through the boot-owned staging ring. Dense inputs

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <optional>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <variant>
 #include <vector>
@@ -132,8 +133,14 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 // other online card that runs `op_tag` is busy for longer than `streamed_ms`
 // times kStreamWhenBestMargin. `why` says which way and why.
 inline constexpr double kStreamWhenBestMargin = 1.25;
+// `wait_for`: on a "wait" because another card is free sooner, that card; else -1.
 bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
-                         double streamed_ms, std::string& why);
+                         double streamed_ms, std::string& why, int* wait_for = nullptr);
+// The card a stage's latest stream verdict waits for (gate_streamed_plans); the
+// scheduler tick keeps it for the stage's job (Gpu::set_video_awaited_by) while
+// the stage is still waiting, and forgets every other stage's (retain).
+std::optional<int> stream_wait_card(const std::string& stage_id);
+void retain_stream_waits(const std::unordered_set<std::string>& stage_ids);
 // Drops `card`'s gated streamed plans from `plans` unless streaming is clearly
 // best now (priced as the card would select among them), logging
 // [stream-decision] when the verdict for the stage changes. Placement, the

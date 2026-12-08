@@ -464,13 +464,17 @@ public:
     [[nodiscard]] bool video_demanded() const {
         return video_demanded_.load(std::memory_order_acquire);
     }
-    // The video attempts ("job@attempt") whose next stage waits for THIS card
+    // The video jobs (by job id) whose next stage waits for THIS card
     // while their reservation is on another (SchedulerDriver tick): an LTX DiT
     // that only streams where its text encode ran, waiting for the 5090. No
     // other video starts here meanwhile -- it would take the card from the
     // stage that was waiting for it first (glucose 2026-12-08, H3 job 35243856
     // and LTX job 35243844). Replaced whole on every tick.
     void set_video_awaited_by(std::vector<std::string> keys);
+    // One more job the card is kept for, at once, between two ticks: a
+    // stream verdict that has just said "wait for this card" (gate_streamed_plans).
+    void keep_for_video(const std::string& key);
+    [[nodiscard]] bool video_awaited() const;
     // Draining for an image family (SchedulerDriver::reconcile_image_family_demand):
     // jobs of that family wait at the bot with no opening anywhere, this card
     // runs it, and only the one-image-family-at-a-time rule keeps it out. Jobs

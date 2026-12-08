@@ -3148,40 +3148,21 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     // accepts_job_family above. Filtering this snapshot by fleet demand hid
     // ready cards from the bot and could prevent the requested job arriving.
 
-    // A placed video whose next stage waits for ANOTHER card takes that card
-    // from the advert as well. Its reservation is on the card that ran its last
-    // stage, and the scheduler drains the one the next stage will run on
-    // (SchedulerDriver::video_cards): an LTX DiT that only streams on the 5080
-    // where the text encode ran, waiting for the 5090. Left in the advert, that
-    // card was given to the next video, which then sat behind the DiT on the
-    // burrow while its status said it was being made (glucose 2026-12-08, H3
-    // job 35243856 waited 50 s behind LTX job 35243844's DiT). A pass of its
-    // own, before the unplaced jobs below take their openings: an unplaced job
-    // counted against a card withheld only later would leave its own lane
-    // advertised on the card it could actually use.
-    if (auto* driver = scheduler_driver_instance()) {
-        for (const auto& job : WorkQueue::instance().list_jobs()) {
-            if (!job || !family_is_video(job->primary_model().family)) continue;
-            const auto state = job->state();
-            if (state == JobState::Done || state == JobState::Failed
-                || state == JobState::Cancelled) continue;
-            bool placed = false;
-            for (auto* card : Gpus::instance().all())
-                placed = placed || card->has_job_reservation(job->id(), job->attempt_id());
-            if (!placed) continue;
-            const auto kept = driver->video_cards(job->id() + "@" + std::to_string(job->attempt_id()));
-            for (const auto& card : {kept.drain, kept.held}) {
-                if (!card || Gpus::instance().card(*card).has_job_reservation(job->id(), job->attempt_id()))
-                    continue;
-                const auto found = out.find(*card);
-                if (found == out.end()) continue;
-                found->second.lanes_free = 0;
-                found->second.caps.clear();
-                found->second.cap_free.clear();
-                found->second.train_caps.clear();
-                found->second.train_lane = -1;
-            }
-        }
+    // A card kept for a video's next stage (Gpu::set_video_awaited_by: a stream
+    // verdict waiting for it, or a hold until the verdict) offers nothing: the
+    // bot is shown exactly what the burrow's own admission keeps. Left in the
+    // advert, the card was given to the next video, which then sat behind the
+    // waiting stage on the burrow while its status said it was being made
+    // (glucose 2026-12-08, H3 job 35243856 waited 50 s behind LTX job
+    // 35243844's DiT). Before the unplaced jobs below take their openings, so
+    // job order cannot leave a lane advertised on the wrong card.
+    for (auto& [device, opening] : out) {
+        if (!Gpus::instance().card(device).video_awaited()) continue;
+        opening.lanes_free = 0;
+        opening.caps.clear();
+        opening.cap_free.clear();
+        opening.train_caps.clear();
+        opening.train_lane = -1;
     }
 
     // Reserve openings for accepted jobs that have not reached their first GPU

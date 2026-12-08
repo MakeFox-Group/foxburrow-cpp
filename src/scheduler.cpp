@@ -63,7 +63,8 @@ bool gpu_stage_allowed(int lane, const Stage& stage) {
 }
 
 bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
-                         double streamed_ms, std::string& why) {
+                         double streamed_ms, std::string& why, int* wait_for) {
+    if (wait_for) *wait_for = -1;
     if (!Gpus::initialised()) { why = "no cards"; return false; }
     auto& gpus = Gpus::instance();
     auto& wq = WorkQueue::instance();
@@ -147,7 +148,27 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
     std::snprintf(text, sizeof text, "streamed %.0f ms x %.2f %s cuda:%d free in %.0f ms",
                   streamed_ms, kStreamWhenBestMargin, stream ? "<" : ">=", soonest, soonest_free_ms);
     why = text;
+    if (!stream && wait_for) *wait_for = soonest;
     return stream;
+}
+
+namespace {
+// The card each stage's latest "wait" verdict waits for (gate_streamed_plans),
+// by stage id: what keeps that card for the stage (stream_wait_card).
+std::mutex stream_wait_mu;
+std::unordered_map<std::string, int> stream_waits;
+}
+
+std::optional<int> stream_wait_card(const std::string& stage_id) {
+    std::lock_guard lock(stream_wait_mu);
+    const auto found = stream_waits.find(stage_id);
+    if (found == stream_waits.end()) return std::nullopt;
+    return found->second;
+}
+
+void retain_stream_waits(const std::unordered_set<std::string>& stage_ids) {
+    std::lock_guard lock(stream_wait_mu);
+    std::erase_if(stream_waits, [&](const auto& item) { return !stage_ids.count(item.first); });
 }
 
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
@@ -164,8 +185,20 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
                                                           upcoming))
         streamed_ms = selection->plan.compute_ms + selection->transfer_cost_ms + selection->eviction_cost_ms;
     std::string why;
-    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why);
+    int wait_for = -1;
+    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why, &wait_for);
     if (!stream) std::erase_if(plans, gated);
+    // A "wait" for another card keeps that card for this stage, from now: no
+    // other video starts there first (glucose 2026-12-08, H3 job 35243856 took
+    // the 5090 that LTX job 35243844's DiT was waiting for). The scheduler tick
+    // drops it once the stage is no longer waiting (retain_stream_waits).
+    {
+        std::lock_guard lock(stream_wait_mu);
+        if (wait_for >= 0) stream_waits[stage_id] = wait_for;
+        else stream_waits.erase(stage_id);
+    }
+    // (by job id: nothing is looked up here, where a caller may hold the queue)
+    if (wait_for >= 0 && Gpus::initialised()) Gpus::instance().card(wait_for).keep_for_video(job_id);
     // Said when the verdict for this stage on this card changes, not every tick.
     static std::mutex said_mutex;
     static std::unordered_map<std::string, bool> said;

@@ -14,10 +14,13 @@ namespace foxburrow {
 // on. The driver's own query permits "none": when it says so, `device`'s
 // primary context is made current with cudaSetDevice, which asks nothing
 // first. A thread already in CUDA is left as it is.
-inline void attach_cuda_thread(int device) {
+// Returns false when the driver's query itself failed (nothing was attached).
+inline bool attach_cuda_thread(int device) {
+    if (device < 0) return true;
     CUcontext context = nullptr;
-    if (device >= 0 && cuCtxGetCurrent(&context) == CUDA_SUCCESS && !context)
-        C10_CUDA_CHECK(cudaSetDevice(device));
+    if (cuCtxGetCurrent(&context) != CUDA_SUCCESS) return false;
+    if (!context) C10_CUDA_CHECK(cudaSetDevice(device));
+    return true;
 }
 
 }  // namespace foxburrow

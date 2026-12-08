@@ -417,7 +417,9 @@ public:
     // from already-MAPPED space succeeds; one that would need a driver
     // commit fails with commit_oom immediately (no cuMem call is legal
     // during global-mode capture, on any thread).
-    AllocResult alloc(std::size_t bytes, Band band, const std::string& resource = {}) noexcept;
+    // `quiet`: a refusal is not logged here -- an attempt the caller's reclaim
+    // ladder will retry; the ladder's final refusal is the one reported.
+    AllocResult alloc(std::size_t bytes, Band band, const std::string& resource = {}, bool quiet = false) noexcept;
 
     // Return a span's bytes to the VA free list and drop each overlapped
     // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-

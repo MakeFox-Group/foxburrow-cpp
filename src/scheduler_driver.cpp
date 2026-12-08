@@ -510,7 +510,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     // Cards held for a video until its stream verdict comes, by card, by job
     // id (Gpu::set_video_awaited_by; publish_video_keeps adds the verdicts').
     std::unordered_map<int, std::vector<std::string>> awaited;
-    std::unordered_map<int, std::pair<int, int>> video_needs;   // largest video by drain card
+    std::unordered_map<int, std::vector<std::pair<int, int>>> video_needs;   // videos by drain card
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -565,14 +565,14 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     const auto capacity = card.placeable_vram();
                     const bool structurally_fits = std::ranges::any_of(
                         alternatives, [&](const StageResourcePlan& plan) {
-                            return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
+                            return plan.complete && (capacity == 0 || plan.structural_bytes() <= capacity);
                         });
                     if (!structurally_fits) {
                         if (shape && stage->op_tag() == shape->op_tag && capacity != 0) {
                             std::size_t smallest = 0;
                             for (const auto& plan : alternatives)
-                                if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest))
-                                    smallest = plan.total_bytes();
+                                if (plan.complete && (smallest == 0 || plan.structural_bytes() < smallest))
+                                    smallest = plan.structural_bytes();
                             note_dit_never_fits(card.cuda_index(), *shape, smallest);
                         }
                         return false;
@@ -747,13 +747,10 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             continue;
         }
         video_drain_card_[key] = drain->cuda_index();
-        {
-            // (the largest video to run on the card: its idle encoder sessions
-            // too small for it are closed below, the memory back before its stages)
-            auto& need = video_needs[drain->cuda_index()];
-            need.first = std::max(need.first, job->params().width);
-            need.second = std::max(need.second, job->params().height);
-        }
+        // (each video to run on the card, at the size it is encoded at -- its
+        // request, to even pixels, never larger: idle encoder sessions that fit
+        // none of them are closed below, their memory back before its stages)
+        video_needs[drain->cuda_index()].emplace_back(job->params().width / 2 * 2, job->params().height / 2 * 2);
         ++assigned[drain->cuda_index()];
         // A drain on a card that runs the DiT only by a gated stream, before
         // its verdict, also holds the best card that runs it resident: if the
@@ -809,11 +806,11 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     for (auto* card : gpus.all())
         if (!card->video_demanded() && !card->video_stages_active() && card->active_stage_count() > 0)
             (void)close_idle_video_encoders(card->cuda_index());
-    // A video to run on a card closes its idle sessions too small for it now:
-    // they would be replaced at its encode, and their memory is the video's
-    // own stages' meanwhile. One that holds it is kept, to be reused.
-    for (const auto& [cuda, need] : video_needs)
-        (void)close_idle_video_encoders_smaller_than(cuda, need.first, need.second);
+    // Videos to run on a card close its idle sessions that fit none of them
+    // now: each would be replaced at an encode, and its memory is the videos'
+    // own stages' meanwhile. One that fits any of them is kept, to be reused.
+    for (const auto& [cuda, videos] : video_needs)
+        (void)close_idle_video_encoders_fitting_none(cuda, videos);
     {
         std::unordered_map<std::string, VideoCards> published;
         for (const auto& [key, card] : video_drain_card_) published[key].drain = card;

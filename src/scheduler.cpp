@@ -942,7 +942,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         for (const auto& plan : plans_of(idx)) {
             if (!plan.complete) continue;
             any_complete = true;
-            if (plan.total_bytes() <= capacity) return true;
+            if (plan.structural_bytes() <= capacity) return true;
         }
         return !any_complete;
     };
@@ -1210,8 +1210,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 if (sch.dit_shape && sch.op_tag == sch.dit_shape->op_tag && sch.plans_for) {
                     std::size_t smallest = 0;
                     for (const auto& plan : plans_of(static_cast<int>(i)))
-                        if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest))
-                            smallest = plan.total_bytes();
+                        if (plan.complete && (smallest == 0 || plan.structural_bytes() < smallest))
+                            smallest = plan.structural_bytes();
                     note_dit_never_fits(g.cuda_index(), *sch.dit_shape, smallest);
                 }
             }

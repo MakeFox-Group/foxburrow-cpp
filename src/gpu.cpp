@@ -1554,7 +1554,8 @@ void Gpu::release_stage_claim(const std::string& stage) {
             // The tagger's kernels are charged too (it shares the card, so its
             // growth is never recorded as a first run's).
             try {
-                account_native_code(cuda_index_, "tag", false);
+                // (a tag claim the tagger never ran loaded nothing)
+                if (tag.mapped().started) account_native_code(cuda_index_, "tag", false);
             } catch (const std::exception& error) {
                 spdlog::warn("[native-code] cuda:{} accounting after a tag stage failed: {}", cuda_index_, error.what());
             }
@@ -2342,10 +2343,20 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
 
 void Gpu::mark_stage_started(const std::string& stage) {
     std::lock_guard lk(stage_claim_mu_);
+    // (a tag stage runs on the tagger, in tag_claims_: started all the same)
+    if (const auto tag = tag_claims_.find(stage); tag != tag_claims_.end()) {
+        tag->second.started = true;
+        return;
+    }
     const auto found = stage_claims_.find(stage);
     if (found == stage_claims_.end()) return;
     found->second.started = true;
     found->second.alone = stage_claims_.size() == 1 && tag_claims_.empty();
+}
+
+void Gpu::note_foreign_activity() {
+    std::lock_guard lk(stage_claim_mu_);
+    for (auto& [id, claim] : stage_claims_) claim.alone = false;
 }
 
 void Gpu::keep_for_video(const std::string& key) {

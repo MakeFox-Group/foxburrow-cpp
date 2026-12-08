@@ -1065,8 +1065,9 @@ struct VideoEncoderPool {
     static void initialize(int device, int width, int height, int count);
     static bool supports(int device, int width, int height);
     static bool has_idle(int device, int width, int height);
-    // Closes the card's idle sessions that cannot hold a width x height video.
-    static std::size_t close_idle(int device, int width, int height) noexcept;
+    // Closes the card's idle sessions that hold none of `videos` (width, height);
+    // an empty list closes them all.
+    static std::size_t close_idle(int device, const std::vector<std::pair<int, int>>& videos) noexcept;
     static bool shutdown() noexcept;
 private:
     static Impl* open(const VideoEncodeParams& params, int device);
@@ -1477,14 +1478,16 @@ bool VideoEncoderPool::has_idle(int device, int width, int height) {
             && session->max_width >= width && session->max_height >= height) return true;
     return false;
 }
-std::size_t VideoEncoderPool::close_idle(int device, int width, int height) noexcept {
+std::size_t VideoEncoderPool::close_idle(int device, const std::vector<std::pair<int, int>>& videos) noexcept {
     auto& pool = instance();
     std::vector<Impl*> idle;
     {
         std::lock_guard lock(pool.mutex);
         for (auto* session : pool.sessions)
             if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
-                && (session->max_width < width || session->max_height < height))
+                && std::none_of(videos.begin(), videos.end(), [&](const auto& video) {
+                       return session->max_width >= video.first && session->max_height >= video.second;
+                   }))
                 idle.push_back(session);
         for (auto* session : idle) std::erase(pool.sessions, session);
     }
@@ -1543,10 +1546,11 @@ std::size_t video_encoder_session_capacity(int device) {
     return limit == pool.limits.end() ? 0 : static_cast<std::size_t>(limit->second.count);
 }
 std::size_t close_idle_video_encoders(int device) noexcept {
-    return VideoEncoderPool::close_idle(device, INT_MAX, INT_MAX);
+    return VideoEncoderPool::close_idle(device, {});
 }
-std::size_t close_idle_video_encoders_smaller_than(int device, int width, int height) noexcept {
-    return VideoEncoderPool::close_idle(device, width, height);
+std::size_t close_idle_video_encoders_fitting_none(int device,
+                                                   const std::vector<std::pair<int, int>>& videos) noexcept {
+    return VideoEncoderPool::close_idle(device, videos);
 }
 bool shutdown_video_encoder_pool() noexcept {
     return VideoEncoderPool::shutdown();

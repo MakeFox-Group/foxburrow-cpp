@@ -766,7 +766,10 @@ void configure_native_code_table(const std::filesystem::path& file) {
         if (fields.size() != 5 || (fields[0] != "native" && fields[0] != "measure")) continue;
         if (fields[1] != version) { ++other; continue; }
         try {
-            auto& table = fields[0] == "native" ? native_code_table : native_measures;
+            // (an NVENC figure written as a "native" row by the first build of
+            // this table is a measure, never an op's)
+            const bool measure = fields[0] == "measure" || fields[3] == "nvenc_session_bytes_per_mpx";
+            auto& table = measure ? native_measures : native_code_table;
             auto& bytes = table[fields[2]][fields[3]];
             bytes = std::max<std::size_t>(bytes, std::stoull(fields[4]));
             ++loaded;
@@ -904,12 +907,9 @@ std::optional<std::size_t> native_measure(int device, const std::string& key) {
     std::string model;
     try { model = kernel_tuning::card_model(device); } catch (...) { return std::nullopt; }
     std::lock_guard lock(native_code_mu);
-    // (this card model's figure; else, a model never measured, the largest any had)
-    if (const auto measured = native_measures.find(model); measured != native_measures.end()) {
-        const auto found = measured->second.find(key);
-        if (found == measured->second.end()) return std::nullopt;
-        return found->second;
-    }
+    // (this card model's figure; else, not measured on it, the largest any had)
+    if (const auto measured = native_measures.find(model); measured != native_measures.end())
+        if (const auto found = measured->second.find(key); found != measured->second.end()) return found->second;
     std::optional<std::size_t> largest;
     for (const auto& [other_model, figures] : native_measures)
         if (const auto found = figures.find(key); found != figures.end())

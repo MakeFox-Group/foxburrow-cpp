@@ -165,6 +165,8 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
     // card whose plans are about to be built is attached, then made current.
     attach_cuda_thread(card.cuda_index());
     c10::cuda::set_device(static_cast<c10::DeviceIndex>(card.cuda_index()));
+    // (kernels this planning loads are no running stage's first run)
+    card.note_foreign_activity();
     const auto begin = std::chrono::steady_clock::now();
     const int max_edge = card.max_output_edge() > 0 ? card.max_output_edge() : 4096;
     // Square, tall and wide: the most pixels any of them fits is the ceiling.

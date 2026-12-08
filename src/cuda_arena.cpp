@@ -1075,7 +1075,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // is LRU fodder — but each span is exclusively its taker's.
         auto got = VmmSpace::AllocResult{};
         lk.unlock();
-        got = space_.alloc(want, VmmSpace::Band::durable, tenant);
+        got = space_.alloc(want, VmmSpace::Band::durable, tenant, /*quiet=*/true);
         lk.lock();
         if (abandoned_.load(std::memory_order_relaxed)) return std::nullopt;
         if (got.fail != VmmSpace::Fail::ok) {
@@ -1085,7 +1085,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // stays for zero-call reclaim.
             if (reap_free_slots_locked_() > 0) {
                 lk.unlock();
-                got = space_.alloc(want, VmmSpace::Band::durable, tenant);
+                got = space_.alloc(want, VmmSpace::Band::durable, tenant, /*quiet=*/true);
                 lk.lock();
             }
         }
@@ -1094,7 +1094,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // them (hard reap = the pre-vacancy release).
             if (reap_free_slots_locked_(/*hard=*/true) > 0) {
                 lk.unlock();
-                got = space_.alloc(want, VmmSpace::Band::durable, tenant);
+                got = space_.alloc(want, VmmSpace::Band::durable, tenant, /*quiet=*/true);
                 lk.lock();
             }
         }
@@ -3221,7 +3221,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     const auto serve = [&]() -> VmmSpace::AllocResult {
         // Driver calls possible inside: never under mu_.
         lk.unlock();
-        auto r = space_.alloc(bytes, band, lt == Lifetime::Weights ? WeightTenantScope::current() : std::string{});
+        // (quiet: the reclaim ladder below retries a refusal; a final one is
+        // reported where the allocation is given up, with the card's state)
+        auto r = space_.alloc(bytes, band, lt == Lifetime::Weights ? WeightTenantScope::current() : std::string{},
+                              /*quiet=*/true);
         lk.lock();
         return r;
     };

@@ -477,6 +477,9 @@ public:
     // The runner is about to execute this claimed stage (native code accounting
     // counts only stages that ran: account_native_code at release).
     void mark_stage_started(const std::string& stage);
+    // CUDA work on this card outside any claim (planning a card's pixel
+    // ceiling): what the driver takes now is no running stage's own.
+    void note_foreign_activity();
     [[nodiscard]] bool video_awaited() const;
     // Draining for an image family (SchedulerDriver::reconcile_image_family_demand):
     // jobs of that family wait at the bot with no opening anywhere, this card

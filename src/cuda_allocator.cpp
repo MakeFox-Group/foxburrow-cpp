@@ -473,10 +473,17 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // callers used to increment before calling, so a dead-card refusal
     // ticked arena_oom ("any nonzero is a bug report") for a card that was
     // never short of memory (round-9 audit).
-    if (reason == VmmSpace::Reason::execution_plan)
+    if (reason == VmmSpace::Reason::execution_plan) {
+        // (the attempts before were quiet: this is the refusal that stands)
+        const auto st = a->space_stats();
+        spdlog::error("[execution-plan] dev={} lane={} lifetime={} ask={} MiB REFUSED after reclaim -- the stage's "
+                      "allocation passes its plan and the card cannot fund it: budget={} MiB committed={} MiB "
+                      "(idle {} MiB) external={} MiB", dev, current_lane(), lifetime_name(lt), n >> 20,
+                      st.budget >> 20, st.committed >> 20, st.committed_idle >> 20, st.external >> 20);
         TORCH_CHECK(false, "stage allocation exceeds its committed resource plan on device ",
                     dev, " (requested ", n, " bytes) and the card cannot fund the overdraft "
                     "after reclaim; execution must be replanned");
+    }
     oom_counter.fetch_add(1, std::memory_order_relaxed);
     std::size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }

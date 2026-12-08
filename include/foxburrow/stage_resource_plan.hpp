@@ -127,6 +127,10 @@ struct StageResourcePlan {
     std::size_t library_workspace_bytes = 0;
     std::size_t transient_load_bytes = 0;
     std::size_t external_bytes = 0;
+    // The part of external_bytes kept for the code this op's first run on the
+    // card will load (native_code_forecast). A first run's room only: never a
+    // reason to call a card unable to hold the stage (structural_bytes).
+    std::size_t first_run_code_bytes = 0;
 
     bool streamed = false;
     // A streamed plan of a stage the card lists in stream_when_best: it counts
@@ -176,6 +180,12 @@ struct StageResourcePlan {
     [[nodiscard]] std::size_t total_bytes() const {
         return checked_resource_add(checked_resource_add(durable_bytes(), workspace_bytes()),
             checked_resource_add(retained_input_bytes, external_bytes));
+    }
+    // What the stage needs of a card once its code is there: the test of
+    // whether a card can ever hold it (structural fit, never-fits records).
+    [[nodiscard]] std::size_t structural_bytes() const {
+        const auto total = total_bytes();
+        return total > first_run_code_bytes ? total - first_run_code_bytes : 0;
     }
     [[nodiscard]] std::size_t h2d_bytes() const {
         if (forward_count > std::numeric_limits<std::size_t>::max())

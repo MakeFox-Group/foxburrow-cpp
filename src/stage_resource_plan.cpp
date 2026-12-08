@@ -125,7 +125,7 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     TORCH_CHECK(device_claim, "stage resource planning device is unavailable");
     // A fresh planning thread has no current context (attach_cuda_thread).
     // Preserve the normal guard's restoration when a context already exists.
-    attach_cuda_thread(card.cuda_index());
+    TORCH_CHECK(attach_cuda_thread(card.cuda_index()), "could not query stage planning CUDA context");
     const c10::cuda::CUDAGuard device(card.device());
     C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
     auto plans = resource_plans(card, inputs);
@@ -151,6 +151,7 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     const auto native_code = native_code_forecast(card.cuda_index(), op_tag());
     for (auto& plan : plans) {
         plan.external_bytes = checked_resource_add(plan.external_bytes, native_code);
+        plan.first_run_code_bytes = native_code;
         if (!demands.empty()) {
             // A complete single-component declaration can turn its minimum
             // future forward bound into the actual committed branch count.

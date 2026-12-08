@@ -717,7 +717,7 @@ long VmmSpace::gindex_(std::uintptr_t p) const noexcept {
 // allocation
 // ---------------------------------------------------------------------------
 
-VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::string& resource) noexcept {
+VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::string& resource, bool quiet) noexcept {
     AllocResult res;
     if (!initialised() || bytes == 0 ||
         bytes > std::numeric_limits<std::size_t>::max() - (kAlignVmm - 1)) {
@@ -747,7 +747,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
             return res;
         }
         if (!execution_fits_locked_(ExecutionScope::current(),
-                band == Band::durable ? ExecutionKind::durable : ExecutionKind::workspace, bytes)) {
+                band == Band::durable ? ExecutionKind::durable : ExecutionKind::workspace, bytes, quiet)) {
             res.fail = Fail::refused; res.reason = Reason::execution_plan;
             return res;
         }
@@ -760,7 +760,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
         // VA borrowing reserves whole granules, but the execution plan funds
         // requested tensor bytes; physical edge granules are charged separately.
         if (!fund_span_locked_(Span{span.base, bytes}, resource,
-                band == Band::durable ? ExecutionKind::durable : ExecutionKind::workspace)) {
+                band == Band::durable ? ExecutionKind::durable : ExecutionKind::workspace, quiet)) {
             live_spans_.erase(span.base);
             va_live_bytes_ -= span.bytes;
             va_give_clean_locked_(span.base, span.bytes);

@@ -16,10 +16,18 @@ bool int_field(const nlohmann::json& j, const char* key, int64_t& out, const std
     if (j.contains(key)) v = &j[key];
     else if (j.contains("params") && j["params"].is_object() && j["params"].contains(key)) v = &j["params"][key];
     if (!v) return false;
-    if (!v->is_number_integer())
-        throw std::runtime_error(who + ".comfy_quant: \"" + key + "\" is not an integer: " + v->dump());
-    out = v->get<int64_t>();
-    return true;
+    // (as ComfyUI's int(...): an integer, a whole-valued float, or a string holding an integer)
+    if (v->is_number_integer()) { out = v->get<int64_t>(); return true; }
+    if (v->is_number_float()) {
+        const double d = v->get<double>();
+        if (d == static_cast<double>(static_cast<int64_t>(d))) { out = static_cast<int64_t>(d); return true; }
+    } else if (v->is_string()) {
+        const auto t = v->get<std::string>();
+        std::size_t used = 0;
+        try { out = std::stoll(t, &used); } catch (const std::exception&) { used = 0; }
+        if (!t.empty() && used == t.size()) return true;
+    }
+    throw std::runtime_error(who + ".comfy_quant: \"" + key + "\" is not an integer: " + v->dump().substr(0, 200));
 }
 
 }  // namespace
@@ -28,7 +36,7 @@ ComfyQuant parse_comfy_quant(const char* data, std::size_t len, const std::strin
     const std::string text(data, len);
     const auto j = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
     if (j.is_discarded() || !j.is_object())
-        throw std::runtime_error(who + ".comfy_quant is not a JSON object: " + text);
+        throw std::runtime_error(who + ".comfy_quant is not a JSON object: " + text.substr(0, 200));
     ComfyQuant q;
     if (j.contains("format")) {
         if (!j["format"].is_string())

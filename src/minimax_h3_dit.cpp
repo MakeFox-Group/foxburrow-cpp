@@ -169,11 +169,11 @@ GroupedInt8Spec grouped_int8_spec_of(const WeightSource& f, const std::string& b
                                       + "', which this engine does not run (asym_w4a8_int8, w6a8_int8)");
         s.group = q.group_size;
         s.convrot = q.convrot_group;
-        if (s.group <= 0 || s.group % 2 != 0)
-            throw std::runtime_error("minimax-h3: " + base + ": group_size " + std::to_string(s.group) + " is not even");
         if (s.bits == 6 && f.get(base + ".weight_codebook"))
             throw std::runtime_error("minimax-h3: " + base + " is w6a8_int8 but carries a codebook");
     }
+    if (s.group <= 0 || s.group % 2 != 0)   // (both paths: the decode pairs two columns per byte)
+        throw std::runtime_error("minimax-h3: " + base + ": group_size " + std::to_string(s.group) + " is not even");
     const int64_t k = srel_cols * s.group;
     if (packed_cols * 8 != k * s.bits)
         throw std::runtime_error("minimax-h3: " + base + ": packed width " + std::to_string(packed_cols)

@@ -25,11 +25,17 @@ namespace foxburrow {
 
 struct VideoEncoderPool;
 
-// Initializes and primes retained codec/input/output resources before boot
-// capacity is sealed. Runtime sessions borrow these entries without reopening.
+// Sets a card's NVENC limits: at most `count` sessions, none larger than
+// max_width x max_height. Nothing is opened: a session is opened at a video's
+// own size when one is needed, reused by a video as large or smaller, and
+// closed when the card goes to other work (close_idle_video_encoders). Its
+// driver memory is charged to the card's arena while it is open.
 void initialize_video_encoder_pool(int device, int max_width, int max_height, int count);
-// Boot-retained native sessions; quarantine does not create replacement capacity.
+// The card's session count limit.
 std::size_t video_encoder_session_capacity(int device);
+// Closes the card's idle sessions, giving their memory back to its arena
+// (the scheduler: the card has turned to other work). Returns how many.
+std::size_t close_idle_video_encoders(int device) noexcept;
 // Call after all stage owners and deferred returns have retired. False means
 // native resources remain quarantined and library exit handlers cannot run.
 bool shutdown_video_encoder_pool() noexcept;

@@ -2923,33 +2923,102 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,
     // Publishing the debit FIRST prevents a parallel VMM commit from taking
     // back the capacity we are about to return to the driver. Existing uses
     // stay protected. No driver-free snapshot sets or changes this charge.
-    auto deficit = [&]() {
-        std::lock_guard lock(mu_);
-        const auto ceiling = budget();
-        const auto held = committed_bytes_ + pool_.size() * gran_ + in_flight_bytes_
-            + harvest_inflight_.load(std::memory_order_relaxed)
-            + external_bytes_.load(std::memory_order_relaxed) + failed_release_bytes_;
-        return held > ceiling ? held - ceiling : 0;
-    };
     try {
-        auto need = deficit();
-        if (need) (void)release_idle(need);
-        need = deficit();
-        if (need && g_reclaim_hook && !t_in_reclaim && !capture_gate_up()) {
-            t_in_reclaim = true;
-            try { (void)g_reclaim_hook(device_, need); }
-            catch (...) { t_in_reclaim = false; throw; }
-            t_in_reclaim = false;
-            need = deficit();
-            if (need) (void)release_idle(need);
-        }
-        if (!abandoned() && deficit() == 0) return id;
+        if (!abandoned() && settle_deficit_() == 0) return id;
     } catch (...) {
         release_external(id);
         throw;
     }
     release_external(id);
     return 0;
+}
+
+std::size_t VmmSpace::deficit_() const {
+    std::lock_guard lock(mu_);
+    const auto ceiling = budget();
+    const auto held = committed_bytes_ + pool_.size() * gran_ + in_flight_bytes_
+        + harvest_inflight_.load(std::memory_order_relaxed)
+        + external_bytes_.load(std::memory_order_relaxed) + failed_release_bytes_;
+    return held > ceiling ? held - ceiling : 0;
+}
+
+std::size_t VmmSpace::settle_deficit_() {
+    auto need = deficit_();
+    if (need) (void)release_idle(need);
+    need = deficit_();
+    if (need && g_reclaim_hook && !t_in_reclaim && !capture_gate_up()) {
+        t_in_reclaim = true;
+        try { (void)g_reclaim_hook(device_, need); }
+        catch (...) { t_in_reclaim = false; throw; }
+        t_in_reclaim = false;
+        need = deficit_();
+        if (need) (void)release_idle(need);
+    }
+    return deficit_();
+}
+
+std::uint64_t VmmSpace::charge_standing(std::size_t bytes, std::string owner) {
+    if (!bytes || !initialised() || abandoned()) return 0;
+    if (bytes > SIZE_MAX - (gran_ - 1)) throw std::overflow_error("standing charge size overflow");
+    const auto charge = align_up_(bytes, gran_);
+    std::uint64_t id = 0;
+    {
+        std::lock_guard lock(mu_);
+        if (!boot_budget_sealed_) throw std::logic_error("standing charge before the boot budget was sealed");
+        const auto ceiling = budget();
+        const auto taken = std::min(charge, ceiling);
+        budget_.store(ceiling - taken, std::memory_order_relaxed);
+        id = ++next_standing_id_;
+        standing_charges_.emplace(id, StandingCharge{taken, std::move(owner)});
+        standing_bytes_.fetch_add(taken, std::memory_order_acq_rel);
+    }
+    try {
+        (void)settle_deficit_();
+    } catch (const std::exception& error) {
+        spdlog::warn("[vmm] dev={} reclaim after a standing charge failed: {}", device_, error.what());
+    }
+    return id;
+}
+
+void VmmSpace::release_standing(std::uint64_t id) noexcept {
+    std::lock_guard lock(mu_);
+    const auto found = standing_charges_.find(id);
+    if (found == standing_charges_.end()) return;
+    budget_.store(budget() + found->second.bytes, std::memory_order_relaxed);
+    standing_bytes_.fetch_sub(found->second.bytes, std::memory_order_acq_rel);
+    standing_charges_.erase(found);
+}
+
+std::size_t VmmSpace::refund_native(std::size_t bytes) {
+    if (!bytes || !initialised()) return 0;
+    std::lock_guard lock(mu_);
+    // (never more than was charged: the sealed boot budget is the ceiling)
+    const auto refund = std::min(bytes & ~(gran_ - 1), native_charged_);
+    native_charged_ -= refund;
+    budget_.store(budget() + refund, std::memory_order_relaxed);
+    return refund;
+}
+
+std::size_t VmmSpace::charge_native(std::size_t bytes) {
+    if (!bytes || !initialised() || abandoned()) return 0;
+    if (bytes > SIZE_MAX - (gran_ - 1)) throw std::overflow_error("native charge size overflow");
+    const auto charge = align_up_(bytes, gran_);
+    {
+        std::lock_guard lock(mu_);
+        if (!boot_budget_sealed_) throw std::logic_error("native code charged before the boot budget was sealed");
+        const auto ceiling = budget();
+        budget_.store(ceiling > charge ? ceiling - charge : 0, std::memory_order_relaxed);
+        native_charged_ += ceiling > charge ? charge : ceiling;
+    }
+    // What the arena held beyond the lowered budget goes back the way an
+    // external claim's would (idle pool, then evicting residents). A deficit
+    // still left belongs to work running now: admission waits for it to end.
+    try {
+        (void)settle_deficit_();
+    } catch (const std::exception& error) {
+        spdlog::warn("[native-code] cuda:{} reclaim after a native charge failed: {}", device_, error.what());
+    }
+    return charge;
 }
 
 void VmmSpace::release_external(std::uint64_t id) noexcept {

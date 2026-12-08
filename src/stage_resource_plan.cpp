@@ -1,4 +1,5 @@
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/native_kernel_residency.hpp"
 
 #include "foxburrow/broker.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -147,7 +148,12 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
         }
     }
     const auto demands = component_transfer_demand();
+    // The code this op's first run on the card will make the driver load, kept
+    // free by admission as external bytes (lazy native code:
+    // native_kernel_residency.hpp). Nothing once the op has run here.
+    const auto native_code = native_code_forecast(card.cuda_index(), op_tag());
     for (auto& plan : plans) {
+        plan.external_bytes = checked_resource_add(plan.external_bytes, native_code);
         if (!demands.empty()) {
             // A complete single-component declaration can turn its minimum
             // future forward bound into the actual committed branch count.

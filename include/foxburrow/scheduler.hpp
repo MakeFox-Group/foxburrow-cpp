@@ -136,12 +136,17 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 inline constexpr double kStreamWhenBestMargin = 1.25;
 // `wait_for`: on a "wait" because another card is free sooner, that card; else -1.
 // `stage`: the stage asked about, so only cards it could run on are waited for.
+// `wait_ms`: on a "wait", how long it is worth (the card due free, plus the stream).
 bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
                          double streamed_ms, std::string& why, int* wait_for = nullptr,
-                         const Stage* stage = nullptr);
-// Whether placement could ever put `stage` on `card` as things stand: online,
-// not defragging or a training job's, a lane that allows the stage (its pin's,
-// if pinned), its output edge, and a DiT that is not known never to fit.
+                         const Stage* stage = nullptr, double* wait_ms = nullptr);
+// Whether the stage may run on the card by policy: a working arena, a lane that
+// allows it (its pin's, if pinned), and -- for the DiT itself -- a DiT not known
+// never to fit. Shared by the claim's steering (Gpu) and stage_could_run_on.
+bool stage_allowed_on(const Stage& stage, const Gpu& card);
+// Whether placement could ever put `stage` on `card` as things stand:
+// stage_allowed_on, online, not defragging or a training job's, its output
+// edge, and a plan replay there not given up.
 bool stage_could_run_on(const Stage& stage, const Gpu& card);
 // The scheduler tick's publication of every card's kept-for list: `keeps`
 // (cards held until a verdict comes) plus the cards that stages still Ready
@@ -159,7 +164,7 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
                          const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
                          std::vector<StageResourcePlan>& plans,
                          const UpcomingComponentUses* upcoming = nullptr,
-                         bool record = true);
+                         bool record = true, const Stage* stage = nullptr);
 
 void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn);
 bool gpu_model_allowed(int lane, const std::string& model);

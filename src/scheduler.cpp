@@ -9,6 +9,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/scheduler_driver.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <spdlog/spdlog.h>
@@ -63,26 +64,38 @@ bool gpu_stage_allowed(int lane, const Stage& stage) {
     return model.label.empty() || gpu_model_allowed(lane, model.label);
 }
 
-bool stage_could_run_on(const Stage& stage, const Gpu& card) {
-    if (card.power_status() != Gpu::Power::Online || card.defragging() || !card.training_owner().empty())
-        return false;
+bool stage_allowed_on(const Stage& stage, const Gpu& card) {
+    if (!card.arena() || card.arena()->failed_completion()) return false;
     const auto owner = WorkQueue::instance().get_job(stage.job_id());
     const auto pin = owner ? owner->pinned_gpu() : std::nullopt;
     // (placement's own per-lane rule: the op, the stage's models and LoRAs, on one lane)
     if (std::ranges::none_of(card.lane_indices(), [&](int lane) {
             return (!pin || *pin == lane) && gpu_stage_allowed(lane, stage);
         })) return false;
-    const int edge = card.max_output_edge();
-    if (edge > 0 && stage.footprint_edge() > static_cast<std::size_t>(edge)) return false;
+    // (a DiT recorded as never fitting rules the card out for the DiT itself;
+    // for the job's other stages placement only steers away from it)
     if (const auto* generate = dynamic_cast<const GenerateJob*>(owner.get())) {
         const auto shape = dit_shape_for(generate->params(), generate->family());
-        if (shape && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
+        if (shape && stage.op_tag() == shape->op_tag
+            && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
     }
     return true;
 }
 
+bool stage_could_run_on(const Stage& stage, const Gpu& card) {
+    if (card.power_status() != Gpu::Power::Online || card.defragging() || !card.training_owner().empty())
+        return false;
+    const int edge = card.max_output_edge();
+    if (edge > 0 && stage.footprint_edge() > static_cast<std::size_t>(edge)) return false;
+    // (a card whose plan replay for the stage was given up is never offered it)
+    if (auto* driver = scheduler_driver_instance(); driver && driver->stage_plan_given_up(stage.id(), card.cuda_index()))
+        return false;
+    return stage_allowed_on(stage, card);
+}
+
 bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
-                         double streamed_ms, std::string& why, int* wait_for, const Stage* asked) {
+                         double streamed_ms, std::string& why, int* wait_for, const Stage* asked,
+                         double* wait_ms) {
     if (wait_for) *wait_for = -1;
     if (!Gpus::initialised()) { why = "no cards"; return false; }
     auto& gpus = Gpus::instance();
@@ -173,6 +186,9 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
                   streamed_ms, kStreamWhenBestMargin, stream ? "<" : ">=", soonest, soonest_free_ms);
     why = text;
     if (!stream && wait_for) *wait_for = soonest;
+    // (how long the wait is worth: until the card is due free, plus the stream's
+    // own time -- past that, waiting has already cost what streaming would have)
+    if (!stream && wait_ms) *wait_ms = soonest_free_ms + streamed_ms * kStreamWhenBestMargin;
     return stream;
 }
 
@@ -183,8 +199,9 @@ namespace {
 // evaluated card, because several cards' verdicts are reached in parallel and
 // each stands on its own.
 struct StreamWait {
+    struct Target { int card = -1; std::chrono::steady_clock::time_point until{}; };
     std::string job_id;
-    std::map<int, int> awaited;
+    std::map<int, Target> awaited;   // by evaluated card
 };
 std::mutex stream_wait_mu;
 std::unordered_map<std::string, StreamWait> stream_waits;
@@ -207,10 +224,20 @@ void publish_video_keeps(std::unordered_map<int, std::vector<std::string>> keeps
             it = stream_waits.erase(it);
             continue;
         }
-        for (const auto& [evaluated, awaited] : it->second.awaited)
+        // (a wait the verdict's own figures say is over, and that no newer
+        // verdict has renewed, keeps nothing)
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(it->second.awaited, [&](const auto& item) { return item.second.until < now; });
+        if (it->second.awaited.empty()) {
+            it = stream_waits.erase(it);
+            continue;
+        }
+        std::set<int> targets;
+        for (const auto& [evaluated, target] : it->second.awaited) targets.insert(target.card);
+        for (const int target : targets)
             for (auto* card : gpus.all())
-                if (card->cuda_index() == awaited && stage_could_run_on(*stage, *card))
-                    keeps[awaited].push_back(it->second.job_id);
+                if (card->cuda_index() == target && stage_could_run_on(*stage, *card))
+                    keeps[target].push_back(it->second.job_id);
         ++it;
     }
     for (auto* card : gpus.all()) {
@@ -222,7 +249,7 @@ void publish_video_keeps(std::unordered_map<int, std::vector<std::string>> keeps
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
                          const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
                          std::vector<StageResourcePlan>& plans, const UpcomingComponentUses* upcoming,
-                         bool record) {
+                         bool record, const Stage* asked) {
     const auto gated = [](const StageResourcePlan& plan) { return plan.streamed && plan.stream_when_best; };
     if (std::none_of(plans.begin(), plans.end(), gated)) return;
     // The stream's price: the gated plans alone, as the card would select one.
@@ -235,10 +262,16 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
         streamed_ms = selection->plan.compute_ms + selection->transfer_cost_ms + selection->eviction_cost_ms;
     std::string why;
     int wait_for = -1;
-    std::shared_ptr<Stage> stage;
-    for (const auto& candidate : WorkQueue::instance().stages_of(job_id))
-        if (candidate && candidate->id() == stage_id) stage = candidate;
-    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why, &wait_for, stage.get());
+    double wait_ms = 0.0;
+    // (the caller's stage when it has one: a scheduler-owned composite is not
+    // in the queue to be found)
+    std::shared_ptr<Stage> found_stage;
+    if (!asked) {
+        for (const auto& candidate : WorkQueue::instance().stages_of(job_id))
+            if (candidate && candidate->id() == stage_id) found_stage = candidate;
+        asked = found_stage.get();
+    }
+    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why, &wait_for, asked, &wait_ms);
     if (!stream) std::erase_if(plans, gated);
     // (a probe that only asks -- the video drain's -- records, keeps and says nothing)
     if (!record) return;
@@ -254,7 +287,8 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
         if (wait_for >= 0) {
             auto& entry = stream_waits[stage_id];
             entry.job_id = job_id;
-            entry.awaited[card.cuda_index()] = wait_for;
+            entry.awaited[card.cuda_index()] = {wait_for, std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(static_cast<std::int64_t>(std::min(wait_ms, 3.6e6)))};
         } else if (stream) {
             if (const auto found = stream_waits.find(stage_id); found != stream_waits.end()) {
                 found->second.awaited.erase(card.cuda_index());
@@ -866,7 +900,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 // dropped unless it is; structural fit still counts it)
                 auto plans = plans_of(lane);
                 gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
-                                    sch.component_demand.get(), plans, upcoming_for_evict(card));
+                                    sch.component_demand.get(), plans, upcoming_for_evict(card), true, sch.stage);
                 selected = select_stage_resource_plan(card, plans,
                                                       gpus.lane(lane).split_slot(), {}, false,
                                                       sch.component_demand.get(), sch.stage_id,
@@ -1014,7 +1048,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     offered[index] = sch.plans_for(card);
                     auto plans = offered[index];
                     gate_streamed_plans(card, sch.job_id, sch.stage_id, sch.op_tag, gpus.lane(lane).split_slot(),
-                                        sch.component_demand.get(), plans, upcoming_for_evict(card));
+                                        sch.component_demand.get(), plans, upcoming_for_evict(card), true, sch.stage);
                     results[index] = select_stage_resource_plan(card, plans, gpus.lane(lane).split_slot(), {}, false,
                         sch.component_demand.get(), sch.stage_id, upcoming_for_evict(card));
                 } catch (...) { failures[index] = std::current_exception(); }

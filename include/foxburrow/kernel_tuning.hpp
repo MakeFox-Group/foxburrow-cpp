@@ -46,6 +46,11 @@ namespace foxburrow::kernel_tuning {
 // unseen shape during its job and appending it to `file`; convolutions are
 // tuned only then.
 //
+// The card MODEL a device is ("<name> sm<major><minor> x<SMs>"): every card of
+// one model shares the measurements made on any of them (here, and the native
+// code a stage loads: native_kernel_residency.hpp).
+std::string card_model(int device);
+
 // Once at startup, before any GPU work.
 void configure(bool enabled, bool measure, const std::filesystem::path& table, std::filesystem::path file);
 

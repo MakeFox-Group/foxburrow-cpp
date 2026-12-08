@@ -37,6 +37,7 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/native_kernel_residency.hpp"
 
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -55,6 +56,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -949,6 +951,10 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     int max_width = 0, max_height = 0;
     bool pooled = false, leased = false;
     std::atomic<bool> healthy{true};
+    // The arena's standing charge for what the driver allocated for this
+    // session beyond its input surfaces (VmmSpace::charge_standing), given back
+    // when the session is closed.
+    std::uint64_t standing = 0;
     NV_ENC_CONFIG configuration{};
     NV_ENC_INITIALIZE_PARAMS initialization{};
     unsigned duration_90k = 0;
@@ -1035,10 +1041,22 @@ private:
     bool teardown() noexcept;
 };
 
+// SESSIONS SIZED BY THE VIDEO (owner, 2026-11-23 / 12-08: "create it sized on
+// the job. If the next job is the same size or smaller, reuse it. Bigger,
+// destroy it and recreate it." -- and it stays open "until such time the
+// scheduler decides it's going to work on jobs of a different type"). Nothing
+// is opened at boot. A video borrows an idle session of its card that is at
+// least its size, else one is opened at exactly its size (an idle smaller one
+// closed first when the card is at its session count). What a session's driver
+// allocations take beyond its input surfaces is charged to the arena while it
+// lives (VmmSpace::charge_standing) and given back when it is closed:
+// close_idle_video_encoders, when the card goes to other work.
 struct VideoEncoderPool {
     using Impl = VideoEncoderSession::Impl;
+    struct Limits { int max_width = 0, max_height = 0, count = 0, opening = 0; };
     std::mutex mutex;
     std::vector<Impl*> sessions;
+    std::map<int, Limits> limits;   // by device
     bool stopping = false;
     static VideoEncoderPool& instance() { static auto* pool = new VideoEncoderPool; return *pool; }
     static Impl* acquire(const VideoEncodeParams& params, int device);
@@ -1046,7 +1064,12 @@ struct VideoEncoderPool {
     static void return_completed(Impl* session) noexcept;
     static void initialize(int device, int width, int height, int count);
     static bool supports(int device, int width, int height);
+    static bool has_idle(int device, int width, int height);
+    static std::size_t close_idle(int device) noexcept;
     static bool shutdown() noexcept;
+private:
+    static Impl* open(const VideoEncodeParams& params, int device);
+    static bool close(Impl* session) noexcept;
 };
 
 VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
@@ -1298,49 +1321,121 @@ bool VideoEncoderSession::Impl::retire_job() noexcept {
 }
 
 void VideoEncoderPool::initialize(int device, int width, int height, int count) {
-    TORCH_CHECK(count > 0, "NVENC pool count must be positive");
-    auto* arena = fb::FbCudaAllocator::instance().arena(device);
-    TORCH_CHECK(arena, "NVENC pool requires an initialized arena");
-    auto claim = arena->driver_claim();
-    TORCH_CHECK(claim, "NVENC pool device is unavailable");
-    auto owner = std::make_shared<const std::string>("nvenc:boot:" + std::to_string(device));
-    const auto bytes = checked_resource_mul(video_encoder_surface_bytes(width, height, device), count);
-    TORCH_CHECK(arena->claim_execution(owner, fb::VmmSpace::ExecutionBudget{{0, 2 * aligned_device_tensor_bytes(12 * sizeof(float)), bytes}}, {}),
-                "NVENC boot surfaces exceed managed physical capacity");
-    struct Release { fb::Arena* arena; std::shared_ptr<const std::string> owner;
-        ~Release() { arena->release_execution(*owner); } } release{arena, owner};
-    fb::ExecutionScope execution(owner);
-    VideoEncodeParams params; params.width = width; params.height = height;
+    TORCH_CHECK(count > 0, "NVENC session count must be positive");
+    TORCH_CHECK(width > 0 && height > 0, "NVENC geometry cap must be positive");
     auto& pool = instance();
-    for (int index = 0; index < count; ++index) {
-        std::unique_ptr<Impl> session(new Impl(params, device));
-        session->prime();
-        session->begin_job(params);
-        session->prime();
-        std::lock_guard lock(pool.mutex);
-        pool.sessions.push_back(session.get());
-        session->pooled = true;
-        (void)session.release();
-    }
-    spdlog::info("NVENC retained pool cuda:{} sessions={} envelope={}x{}", device, count, width, height);
+    std::lock_guard lock(pool.mutex);
+    pool.limits[device] = Limits{width, height, count, 0};
+    spdlog::info("NVENC cuda:{}: up to {} session(s), each opened at its video's size (at most {}x{})",
+                 device, count, width, height);
+}
+
+VideoEncoderPool::Impl* VideoEncoderPool::open(const VideoEncodeParams& params, int device) {
+    auto* arena = fb::FbCudaAllocator::instance().arena(device);
+    TORCH_CHECK(arena, "NVENC session requires the physical arena");
+    // What the session's driver allocations take beyond its surfaces (which
+    // charge themselves as external), read around the opening and the warm-up
+    // encode that makes the codec allocate its internals.
+    const auto before = native_untracked_bytes(device);
+    std::unique_ptr<Impl> session(new Impl(params, device));
+    session->prime();
+    const auto after = native_untracked_bytes(device);
+    std::size_t bytes = 0;
+    if (before && after && *after > *before) bytes = *after - *before;
+    else if (const auto per_mpx = native_measure(device, "nvenc_session_bytes_per_mpx"))
+        bytes = static_cast<std::size_t>(*per_mpx * (static_cast<double>(params.width) * params.height / 1e6));
+    if (bytes) session->standing = arena->charge_standing(bytes, "nvenc:" + std::to_string(params.width) + "x" +
+                                                                       std::to_string(params.height));
+    if (before && after && *after > *before)
+        record_native_measure(device, "nvenc_session_bytes_per_mpx",
+            static_cast<std::size_t>(static_cast<double>(bytes) * 1e6 / (static_cast<double>(params.width) * params.height)));
+    spdlog::info("NVENC cuda:{} session opened at {}x{}: {:.1f} MiB beyond its input surfaces", device,
+                 params.width, params.height, bytes / 1048576.0);
+    session->pooled = true;
+    return session.release();
+}
+
+bool VideoEncoderPool::close(Impl* session) noexcept {
+    auto* arena = session->retirement_arena;
+    auto claim = arena->driver_claim();
+    if (!claim) return false;
+    session->pooled = false;
+    const auto width = session->max_width, height = session->max_height, device = session->device_index;
+    const auto standing = session->standing;
+    if (!session->teardown()) return false;   // (quarantined: its memory stays charged)
+    delete session;
+    arena->release_standing(standing);
+    try { spdlog::info("NVENC cuda:{} session {}x{} closed", device, width, height); } catch (...) {}
+    return true;
 }
 
 VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& params, int device) {
     auto& pool = instance();
     Impl* selected = nullptr;
+    Impl* replaced = nullptr;
     {
         std::lock_guard lock(pool.mutex);
         TORCH_CHECK(!pool.stopping, "NVENC pool is shutting down");
+        const auto limit = pool.limits.find(device);
+        TORCH_CHECK(limit != pool.limits.end(), "NVENC is not configured on cuda:", device);
+        TORCH_CHECK(params.width <= limit->second.max_width && params.height <= limit->second.max_height,
+                    "video geometry exceeds the NVENC cap on cuda:", device);
+        // The smallest idle session that holds the video.
         for (auto* session : pool.sessions)
-            if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased &&
-                session->max_width >= params.width && session->max_height >= params.height) {
-                session->leased = true; selected = session; break;
+            if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
+                && session->max_width >= params.width && session->max_height >= params.height
+                && (!selected || static_cast<long long>(session->max_width) * session->max_height
+                                 < static_cast<long long>(selected->max_width) * selected->max_height))
+                selected = session;
+        if (selected) {
+            selected->leased = true;
+        } else {
+            const auto open_now = std::count_if(pool.sessions.begin(), pool.sessions.end(),
+                [device](const Impl* session) { return session->device_index == device; });
+            if (open_now + limit->second.opening >= limit->second.count) {
+                // At the card's count: an idle session too small for this video
+                // is closed and one of its size opened in its place.
+                for (auto* session : pool.sessions)
+                    if (session->device_index == device && session->healthy.load(std::memory_order_acquire)
+                        && !session->leased) { replaced = session; break; }
+                TORCH_CHECK(replaced, "NVENC has no free session on cuda:", device);
+                std::erase(pool.sessions, replaced);
             }
+            ++limit->second.opening;
+        }
     }
-    TORCH_CHECK(selected, "NVENC has no free initialized session for this geometry on cuda:", device);
-    try { selected->begin_job(params); }
-    catch (...) { release(selected); throw; }
-    return selected;
+    if (selected) {
+        try { selected->begin_job(params); }
+        catch (...) { release(selected); throw; }
+        return selected;
+    }
+    const auto opened = [&] {
+        std::lock_guard lock(pool.mutex);
+        --pool.limits[device].opening;
+    };
+    if (replaced && !close(replaced)) {
+        // (still open: back to the pool, unless it was quarantined)
+        if (replaced->pooled && replaced->healthy.load(std::memory_order_acquire)) {
+            std::lock_guard lock(pool.mutex);
+            pool.sessions.push_back(replaced);
+        }
+        opened();
+        TORCH_CHECK(false, "NVENC could not close a smaller idle session on cuda:", device);
+    }
+    Impl* session = nullptr;
+    try {
+        session = open(params, device);
+        session->leased = true;
+        session->begin_job(params);
+    } catch (...) {
+        if (session) { session->leased = false; (void)close(session); }
+        opened();
+        throw;
+    }
+    std::lock_guard lock(pool.mutex);
+    --pool.limits[device].opening;
+    pool.sessions.push_back(session);
+    return session;
 }
 void VideoEncoderPool::release(Impl* session) noexcept {
     if (!session) return;
@@ -1358,10 +1453,38 @@ bool VideoEncoderPool::supports(int device, int width, int height) {
     auto& pool = instance();
     std::lock_guard lock(pool.mutex);
     if (pool.stopping) return false;
+    const auto limit = pool.limits.find(device);
+    return limit != pool.limits.end() && width <= limit->second.max_width && height <= limit->second.max_height;
+}
+bool VideoEncoderPool::has_idle(int device, int width, int height) {
+    auto& pool = instance();
+    std::lock_guard lock(pool.mutex);
     for (const auto* session : pool.sessions)
-        if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && session->max_width >= width && session->max_height >= height)
-            return true;
+        if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
+            && session->max_width >= width && session->max_height >= height) return true;
     return false;
+}
+std::size_t VideoEncoderPool::close_idle(int device) noexcept {
+    auto& pool = instance();
+    std::vector<Impl*> idle;
+    {
+        std::lock_guard lock(pool.mutex);
+        for (auto* session : pool.sessions)
+            if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased)
+                idle.push_back(session);
+        for (auto* session : idle) std::erase(pool.sessions, session);
+    }
+    std::size_t closed = 0;
+    for (auto* session : idle) {
+        if (close(session)) { ++closed; continue; }
+        // (not closed now -- a capture in progress -- or quarantined: a
+        // quarantined one is not reused; one merely not closed goes back)
+        if (session->healthy.load(std::memory_order_acquire) && session->pooled) {
+            std::lock_guard lock(pool.mutex);
+            pool.sessions.push_back(session);
+        }
+    }
+    return closed;
 }
 bool VideoEncoderPool::shutdown() noexcept {
     auto& pool = instance();
@@ -1386,8 +1509,12 @@ bool VideoEncoderPool::shutdown() noexcept {
             continue;
         }
         session->pooled = false;
-        released = session->teardown() && released;
+        const auto standing = session->standing;
+        auto* arena = session->retirement_arena;
+        const bool closed = session->teardown();
+        released = closed && released;
         delete session;
+        if (closed) arena->release_standing(standing);
     }
     return released;
 }
@@ -1398,8 +1525,11 @@ std::size_t video_encoder_session_capacity(int device) {
     auto& pool = VideoEncoderPool::instance();
     std::lock_guard lock(pool.mutex);
     if (pool.stopping) return 0;
-    return static_cast<std::size_t>(std::count_if(pool.sessions.begin(), pool.sessions.end(),
-        [device](const auto* session) { return session->device_index == device; }));
+    const auto limit = pool.limits.find(device);
+    return limit == pool.limits.end() ? 0 : static_cast<std::size_t>(limit->second.count);
+}
+std::size_t close_idle_video_encoders(int device) noexcept {
+    return VideoEncoderPool::close_idle(device);
 }
 bool shutdown_video_encoder_pool() noexcept {
     return VideoEncoderPool::shutdown();
@@ -1414,7 +1544,7 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
     const auto width = frames.size(3) == 3 ? frames.size(2) : frames.size(3);
     TORCH_CHECK(width > 0 && height > 0 && width <= INT_MAX && height <= INT_MAX && !(width & 1) && !(height & 1),
                 "video encoder requires positive even geometry in the native dimension range");
-    TORCH_CHECK(VideoEncoderPool::supports(device, width, height), "video geometry exceeds the initialized NVENC envelope");
+    TORCH_CHECK(VideoEncoderPool::supports(device, width, height), "video geometry exceeds the NVENC cap");
     StageResourcePlan plan; plan.representation = "nvenc-h264";
     for (const auto& input : inputs)
         if (input.defined()) plan.retained_input_bytes = checked_resource_add(plan.retained_input_bytes,
@@ -1429,12 +1559,18 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
         if (inputs[index].defined() && inputs[index].is_cuda())
             plan.activation_bytes = checked_resource_add(plan.activation_bytes,
                 aligned_device_tensor_bytes(inputs[index].nbytes()));
-    // The pooled session owns its NVENC surfaces persistently, but encoding can
-    // create a replacement surface ring for this exact geometry. Declare the
-    // driver allocation against the stage instead of discovering it after the
-    // 2 MiB VMM granule has already been committed.
+    // A session opened for this video allocates its surface ring at this exact
+    // geometry. Declare the driver allocation against the stage instead of
+    // discovering it after the 2 MiB VMM granule has already been committed.
     plan.external_bytes = video_encoder_surface_bytes(static_cast<int>(width),
                                                        static_cast<int>(height), device);
+    // No idle session holds this video: one is opened at its size, and the
+    // codec's own allocations come with it (measured per million pixels on
+    // this card model when a session was opened before: native_measure).
+    if (!VideoEncoderPool::has_idle(device, static_cast<int>(width), static_cast<int>(height)))
+        if (const auto per_mpx = native_measure(device, "nvenc_session_bytes_per_mpx"))
+            plan.external_bytes = checked_resource_add(plan.external_bytes, static_cast<std::size_t>(
+                *per_mpx * (static_cast<double>(width) * static_cast<double>(height) / 1e6)));
     plan.operator_invocations = frames.size(0);
     plan.compute_operations = static_cast<double>(frames.numel());
     plan.complete = true;

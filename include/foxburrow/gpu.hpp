@@ -953,6 +953,7 @@ private:
     mutable std::set<std::string> training_misfits_;   // guarded by stage_claim_mu_
     struct StageClaim {
         std::string stage, job, family, model;
+        std::string op;   // the stage's op tag (account_native_code at release)
         std::uint64_t attempt = 0;
         std::vector<StageExecutionMember> members;
         fb::VmmSpace::ExecutionBudget budget{};

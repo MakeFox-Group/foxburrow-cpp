@@ -1,4 +1,7 @@
 #include "foxburrow/native_kernel_residency.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/kernel_tuning.hpp"
 
 #include <cuda_runtime_api.h>
 #include <cuda.h>
@@ -16,7 +19,10 @@
 #include <cstdlib>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <filesystem>
 #include <fstream>
+#include <optional>
+#include <sstream>
 #include <cstring>
 #include <mutex>
 #include <map>
@@ -30,58 +36,6 @@
 #include <vector>
 
 namespace {
-
-struct RegisteredKernel {
-    void** module;
-    const void* host;
-    const char* name;
-};
-
-// One boot preload probe's driver log lines (foxburrow::native_preload_capture),
-// held until the probe's own result says what they were: a probe that found no
-// code for this card (expected of a function built for other architectures
-// only) writes them at debug; any other result, or none, at their own level.
-struct ProbeLine {
-    bool error;
-    std::string text;
-};
-thread_local std::vector<ProbeLine>* probe_lines = nullptr;
-class PreloadProbe {
-public:
-    PreloadProbe() noexcept : outer_(probe_lines) { probe_lines = &lines_; }
-    ~PreloadProbe() { release(); }
-    PreloadProbe(const PreloadProbe&) = delete;
-    PreloadProbe& operator=(const PreloadProbe&) = delete;
-    // The probe's result: `missing_image` when its call reported no code for
-    // this card. Its lines go at debug only if the driver said so itself too
-    // (its CUDA_ERROR_NO_BINARY_FOR_GPU among them, or no lines at all): a JIT
-    // failure answered with a like runtime code keeps its account visible.
-    void finish(bool missing_image) noexcept {
-        missing_image_ = missing_image &&
-            (lines_.empty() || std::any_of(lines_.begin(), lines_.end(), [](const ProbeLine& line) {
-                 return line.text.find("CUDA_ERROR_NO_BINARY_FOR_GPU") != std::string::npos;
-             }));
-        release();
-    }
-private:
-    void release() noexcept {
-        // (an inner probe still open: released, with this verdict, when the
-        // destructor runs after it)
-        if (probe_lines != &lines_) return;
-        probe_lines = outer_;
-        try {
-            // (the process's default logger: the one the driver log callback
-            // writes through)
-            for (const auto& line : lines_)
-                spdlog::log(missing_image_ ? spdlog::level::debug : line.error ? spdlog::level::err : spdlog::level::warn,
-                            "[cuda-driver] {}", line.text);
-        } catch (...) {}
-        lines_.clear();
-    }
-    std::vector<ProbeLine>* outer_;
-    std::vector<ProbeLine> lines_;
-    bool missing_image_ = false;
-};
 
 constexpr std::size_t kAllocationRecords = 8192;
 constexpr std::size_t kAllocationFrames = 32;
@@ -102,7 +56,6 @@ struct NativeAllocationRecord {
 struct Registry {
     struct NativeModule { CUcontext context; CUlibrary library; std::uint64_t serial; };
     std::mutex mutex;
-    std::vector<RegisteredKernel> kernels;
     std::map<CUmodule, NativeModule> modules;
     std::map<CUlibrary, std::uint64_t> libraries;
     std::map<CUcontext, int> context_devices;
@@ -226,32 +179,10 @@ void CUPTIAPI complete_kernel_buffer(std::uint8_t* buffer, std::size_t,
         state.busy[offset / kProfileBufferBytes] = false;
 }
 
-template<class Function>
-Function runtime_symbol(const char* name) noexcept {
-    auto* address = ::dlsym(RTLD_NEXT, name);
-    if (!address) {
-        std::fprintf(stderr, "native CUDA registration: cannot resolve %s\n", name);
-        std::abort();
-    }
-    return reinterpret_cast<Function>(address);
-}
-
-using RegisterFunction = void (CUDARTAPI *)(void**, const char*, char*, const char*,
-                                           int, uint3*, uint3*, dim3*, dim3*, int*);
-using UnregisterModule = void (CUDARTAPI *)(void**);
-
 void checked(cudaError_t result, const char* operation) {
     if (result != cudaSuccess)
-        throw std::runtime_error(std::string("native CUDA preload ") + operation + ": " +
+        throw std::runtime_error(std::string("native CUDA code ") + operation + ": " +
                                  cudaGetErrorString(result));
-}
-
-void checked(CUresult result, const char* operation) {
-    if (result == CUDA_SUCCESS) return;
-    const char* message = nullptr;
-    (void)cuGetErrorString(result, &message);
-    throw std::runtime_error(std::string("native CUDA preload ") + operation + ": " +
-                             (message ? message : "unknown driver error"));
 }
 
 void checked(CUptiResult result, const char* operation) {
@@ -570,122 +501,7 @@ void CUPTIAPI module_event(void* userdata, CUpti_CallbackDomain domain,
     }
 }
 
-void preload_driver_modules(int device) {
-    auto& state = registry();
-    CUcontext context = nullptr;
-    checked(cuCtxGetCurrent(&context), "current context query");
-    if (!context) throw std::runtime_error("native CUDA preload requires a current context");
-    {
-        std::lock_guard lock(state.mutex);
-        state.context_devices[context] = device;
-    }
-    std::unordered_set<std::uint64_t> libraries_seen, modules_seen;
-    std::unordered_set<CUfunction> functions_seen;
-    std::size_t unavailable = 0;
-    std::string unavailable_names;   // (the first few)
-    std::size_t named = 0;
-    auto reported = std::chrono::steady_clock::now();
-    const auto load_module = [&](CUmodule module) {
-        unsigned count = 0;
-        checked(cuModuleGetFunctionCount(&count, module), "module function count");
-        std::vector<CUfunction> functions(count);
-        if (count) checked(cuModuleEnumerateFunctions(functions.data(), count, module), "module function enumeration");
-        for (const auto function : functions) {
-            if (!functions_seen.insert(function).second) continue;
-            CUresult result;
-            {
-                PreloadProbe probe;
-                result = cuFuncLoad(function);
-                probe.finish(result == CUDA_ERROR_NO_BINARY_FOR_GPU);
-            }
-            if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) {
-                ++unavailable;
-                const char* name = nullptr;
-                if (named < 4 && cuFuncGetName(&name, function) == CUDA_SUCCESS && name) {
-                    unavailable_names += (named++ ? "; " : "") + std::string(name);
-                }
-            } else {
-                checked(result, "driver function load");
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now - reported >= std::chrono::seconds(5)) {
-                spdlog::info("[native-code] cuda:{} driver-functions={} libraries={} modules={} loading",
-                             device, functions_seen.size(), libraries_seen.size(), modules_seen.size());
-                reported = now;
-            }
-        }
-    };
-    for (;;) {
-        std::vector<CUlibrary> libraries;
-        std::vector<CUmodule> modules;
-        {
-            std::lock_guard lock(state.mutex);
-            if (!state.subscriber || state.incomplete.load(std::memory_order_relaxed))
-                throw std::runtime_error("native CUDA module inventory is unavailable or incomplete");
-            for (const auto& [library, serial] : state.libraries)
-                if (libraries_seen.insert(serial).second) libraries.push_back(library);
-            for (const auto& [module, info] : state.modules)
-                if (info.context == context && modules_seen.insert(info.serial).second) modules.push_back(module);
-        }
-        if (libraries.empty() && modules.empty()) break;
-        // Boot initialization is quiescent here and the native owning handles
-        // remain alive. The registry lock is never held across driver calls.
-        for (const auto library : libraries) {
-            CUmodule module = nullptr;
-            CUresult result;
-            {
-                PreloadProbe probe;
-                result = cuLibraryGetModule(&module, library);
-                probe.finish(result == CUDA_ERROR_NO_BINARY_FOR_GPU);
-            }
-            if (result == CUDA_ERROR_NO_BINARY_FOR_GPU) { ++unavailable; continue; }
-            checked(result, "library module loading");
-            load_module(module);
-        }
-        for (const auto module : modules) load_module(module);
-        // Resolving a library can reveal additional modules. Reach a fixed
-        // point before the caller measures and publishes physical capacity.
-    }
-    spdlog::info("[native-code] cuda:{} driver-functions={} libraries={} context-modules={} "
-                 "unavailable-on-card={} unavailable-names=[{}] prepared before budget seal",
-                 device, functions_seen.size(), libraries_seen.size(), modules_seen.size(), unavailable,
-                 unavailable_names);
-}
-
 } // namespace
-
-// CUDA's generated host registration ABI is declared in crt/host_runtime.h.
-// Forward every argument unchanged; only record the runtime's public host stub
-// for the subsequent supported cudaFuncGetAttributes preload operation.
-extern "C" __attribute__((visibility("default"), used))
-void CUDARTAPI __cudaRegisterFunction(void** module, const char* host, char* device_function,
-    const char* name, int thread_limit, uint3* tid, uint3* bid, dim3* block,
-    dim3* grid, int* warp_size) {
-    static const auto forward = runtime_symbol<RegisterFunction>("__cudaRegisterFunction");
-    forward(module, host, device_function, name, thread_limit, tid, bid, block, grid, warp_size);
-    auto& state = registry();
-    try {
-        std::lock_guard lock(state.mutex);
-        state.kernels.push_back({module, host, name});
-    } catch (...) {
-        // Registration remains faithful even if recording fails. Startup then
-        // refuses an incomplete inventory before its budget can be published.
-        state.incomplete.store(true, std::memory_order_relaxed);
-    }
-}
-
-extern "C" __attribute__((visibility("default"), used))
-void CUDARTAPI __cudaUnregisterFatBinary(void** module) {
-    static const auto forward = runtime_symbol<UnregisterModule>("__cudaUnregisterFatBinary");
-    auto& state = registry();
-    {
-        std::lock_guard lock(state.mutex);
-        std::erase_if(state.kernels, [module](const RegisteredKernel& kernel) {
-            return kernel.module == module;
-        });
-    }
-    forward(module);
-}
 
 namespace foxburrow {
 
@@ -871,80 +687,195 @@ void finish_native_kernel_profile() noexcept {
     }
 }
 
-void preload_registered_cuda_kernels(int device) {
-    checked(cudaSetDevice(device), "device selection");
-    initialize_planning_blaslt(device);
-    auto& state = registry();
-    std::unordered_set<const void*> visited;
-    std::size_t loaded = 0, unsupported = 0;
-    std::vector<std::string> unsupported_names;   // (the first few, for the summary)
-    const auto started = std::chrono::steady_clock::now();
-    auto reported = started;
-    spdlog::info("[native-code] cuda:{} loading registered CUDA functions before budget seal", device);
-    for (;;) {
-        std::vector<RegisteredKernel> pending;
-        {
-            std::lock_guard lock(state.mutex);
-            if (state.incomplete.load(std::memory_order_relaxed))
-                throw std::runtime_error("native CUDA registration inventory is incomplete");
-            pending.reserve(state.kernels.size() - std::min(state.kernels.size(), visited.size()));
-            for (const auto& kernel : state.kernels)
-                if (visited.insert(kernel.host).second) pending.push_back(kernel);
-        }
-        if (pending.empty()) break;
-        for (const auto& kernel : pending) {
-            cudaFuncAttributes attributes{};
-            cudaError_t result;
-            {
-                PreloadProbe probe;
-                result = cudaFuncGetAttributes(&attributes, kernel.host);
-                probe.finish(result == cudaErrorInvalidDeviceFunction || result == cudaErrorNoKernelImageForDevice);
-            }
-            if (result == cudaSuccess) {
-                ++loaded;
-            } else if (result == cudaErrorInvalidDeviceFunction || result == cudaErrorNoKernelImageForDevice) {
-                // A linked library can register kernels for other supported
-                // architectures. Such kernels cannot execute on this card.
-                ++unsupported;
-                if (unsupported_names.size() < 4 && kernel.name) unsupported_names.emplace_back(kernel.name);
-                (void)cudaGetLastError();
-            } else {
-                throw std::runtime_error("native CUDA preload failed on cuda:" + std::to_string(device) +
-                    " for " + (kernel.name ? kernel.name : "unnamed kernel") + ": " +
-                    cudaGetErrorString(result));
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now - reported >= std::chrono::seconds(5)) {
-                spdlog::info("[native-code] cuda:{} loaded={} unavailable-on-card={} discovered={}",
-                             device, loaded, unsupported, visited.size());
-                reported = now;
-            }
-        }
-        // Library initialization may register more native functions while
-        // resolving the first batch. Drain those before measuring capacity.
-    }
-    if (!loaded)
-        throw std::runtime_error("native CUDA preload found no usable registered functions; registration interception failed");
-    preload_driver_modules(device);
-    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    // (unavailable: functions built for other architectures only, e.g. the
-    // compute_120a SageAttention3 kernels on a 4070; never launched here)
-    std::string names;
-    for (const auto& name : unsupported_names) names += (names.empty() ? "" : "; ") + name;
-    spdlog::info("[native-code] cuda:{} resident-functions={} unavailable-on-card={} unavailable-names=[{}] "
-                 "elapsed={:.3f}s; "
-                 "physical code storage included in following boot measurement",
-                 device, loaded, unsupported, names, elapsed);
+
+
+namespace {
+
+struct NativeCodeCard {
+    bool sealed = false;
+    std::size_t baseline = 0;          // driver bytes outside the arena at the seal
+    std::unordered_set<std::string> run;   // ops a stage of has ended on this card
+    // A reading under the charge: kept until three agree (see the header).
+    int low_readings = 0;
+    std::size_t low_highest = 0;
+};
+std::mutex native_code_mu;
+std::map<int, NativeCodeCard> native_code_cards;
+std::filesystem::path native_code_file;
+// First-run growth by card model, then op: the largest seen.
+std::map<std::string, std::map<std::string, std::size_t>> native_code_table;
+
+// The CUDA runtime and driver the table's bytes were measured with: the same
+// op loads different code under another.
+std::string native_code_version() {
+    int runtime = 0, driver = 0;
+    (void)cudaRuntimeGetVersion(&runtime);
+    (void)cudaDriverGetVersion(&driver);
+    return "rt" + std::to_string(runtime) + " drv" + std::to_string(driver);
 }
 
-bool native_preload_capture(bool error, std::string_view text) noexcept {
-    if (!probe_lines) return false;
-    try {
-        probe_lines->push_back({error, std::string(text)});
-        return true;
-    } catch (...) {
-        return false;
+// What the driver holds on `device` that the arena did not allocate, read
+// with nothing of the arena's changing in between (or nullopt).
+std::optional<std::size_t> untracked_bytes(int device) {
+    auto* arena = fb::FbCudaAllocator::instance().arena(device);
+    if (!arena) return std::nullopt;
+    int previous = -1;
+    checked(cudaGetDevice(&previous), "current device query");
+    if (previous != device) checked(cudaSetDevice(device), "device selection");
+    std::optional<std::size_t> result;
+    for (int attempt = 0; attempt < 8 && !result; ++attempt) {
+        const auto before = arena->driver_held_bytes();
+        std::size_t free_bytes = 0, total_bytes = 0;
+        checked(cudaMemGetInfo(&free_bytes, &total_bytes), "memory query");
+        const auto after = arena->driver_held_bytes();
+        if (before != after) continue;
+        const auto used = total_bytes > free_bytes ? total_bytes - free_bytes : 0;
+        result = used > after ? used - after : 0;
     }
+    if (previous != device) checked(cudaSetDevice(previous), "device restore");
+    return result;
+}
+
+}  // namespace
+
+void configure_native_code_table(const std::filesystem::path& file) {
+    std::lock_guard lock(native_code_mu);
+    native_code_file = file;
+    if (file.empty()) return;
+    std::ifstream in(file);
+    const auto version = native_code_version();
+    std::size_t loaded = 0, other = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> fields;
+        std::string field;
+        std::istringstream split(line);
+        while (std::getline(split, field, '\t')) fields.push_back(field);
+        if (fields.size() != 5 || fields[0] != "native") continue;
+        if (fields[1] != version) { ++other; continue; }
+        try {
+            auto& bytes = native_code_table[fields[2]][fields[3]];
+            bytes = std::max<std::size_t>(bytes, std::stoull(fields[4]));
+            ++loaded;
+        } catch (const std::exception&) {}
+    }
+    spdlog::info("[native-code] table {}: {} first-run measurements{}", file.string(), loaded,
+                 other ? ", " + std::to_string(other) + " for another CUDA ignored" : std::string{});
+}
+
+void seal_native_code_baseline(int device) {
+    const auto untracked = untracked_bytes(device);
+    if (!untracked) throw std::runtime_error("native code baseline: the arena moved through every reading");
+    CUcontext context = nullptr;
+    if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && context) {
+        auto& state = registry();
+        std::lock_guard lock(state.mutex);
+        state.context_devices[context] = device;
+    }
+    std::lock_guard lock(native_code_mu);
+    auto& card = native_code_cards[device];
+    card.sealed = true;
+    card.baseline = *untracked;
+    spdlog::info("[native-code] cuda:{} baseline {} MiB outside the arena; kernels load when first launched",
+                 device, *untracked >> 20);
+}
+
+std::size_t native_code_forecast(int device, const std::string& op_tag) {
+    std::string model;
+    try { model = kernel_tuning::card_model(device); } catch (...) { return 0; }
+    std::lock_guard lock(native_code_mu);
+    const auto card = native_code_cards.find(device);
+    if (card == native_code_cards.end() || !card->second.sealed || card->second.run.count(op_tag)) return 0;
+    const auto measured = native_code_table.find(model);
+    if (measured == native_code_table.end()) return 0;
+    if (const auto op = measured->second.find(op_tag); op != measured->second.end()) return op->second;
+    std::size_t largest = 0;
+    for (const auto& [op, bytes] : measured->second) largest = std::max(largest, bytes);
+    return largest;
+}
+
+void account_native_code(int device, const std::string& op_tag) {
+    auto* arena = fb::FbCudaAllocator::instance().arena(device);
+    if (!arena) return;
+    std::string model;
+    try { model = kernel_tuning::card_model(device); } catch (...) {}
+    std::lock_guard lock(native_code_mu);
+    auto& card = native_code_cards[device];
+    if (!card.sealed) return;
+    std::optional<std::size_t> untracked;
+    try {
+        untracked = untracked_bytes(device);
+    } catch (const std::exception& error) {
+        spdlog::warn("[native-code] cuda:{} after {}: {}", device, op_tag, error.what());
+        return;
+    }
+    if (!untracked) return;
+    const auto grown = *untracked > card.baseline ? *untracked - card.baseline : 0;
+    const auto charged = arena->native_charged();
+    const bool first = card.run.insert(op_tag).second;
+    if (grown > charged) {
+        const auto added = arena->charge_native(grown - charged);
+        card.low_readings = 0;
+        spdlog::info("[native-code] cuda:{} +{:.1f} MiB of driver memory after {}{}; {:.1f} MiB charged to the arena",
+                     device, added / 1048576.0, op_tag, first ? " (its first run here)" : "",
+                     arena->native_charged() / 1048576.0);
+    } else if (grown + (std::size_t{2} << 20) < charged) {
+        // (a reading short of the charge by more than a granule's rounding)
+        card.low_highest = card.low_readings ? std::max(card.low_highest, grown) : grown;
+        if (++card.low_readings >= 3) {
+            const auto given = arena->refund_native(charged - card.low_highest);
+            card.low_readings = 0;
+            if (given)
+                spdlog::info("[native-code] cuda:{} -{:.1f} MiB: the driver holds less outside the arena; "
+                             "{:.1f} MiB charged", device, given / 1048576.0, arena->native_charged() / 1048576.0);
+        }
+    } else {
+        card.low_readings = 0;
+    }
+    // The table: what a first run here added, for the next first run of this op
+    // on a card of this model (native_code_forecast).
+    // (a first run that loaded nothing is recorded too: that op is then
+    // planned with nothing, not with the model's largest)
+    if (first && !model.empty()) {
+        const auto added = grown > charged ? grown - charged : 0;
+        auto [known, fresh] = native_code_table[model].try_emplace(op_tag, added);
+        if (fresh || added > known->second) {
+            known->second = std::max(known->second, added);
+            if (!native_code_file.empty()) {
+                std::ofstream out(native_code_file, std::ios::app);
+                if (out) out << "native\t" << native_code_version() << '\t' << model << '\t' << op_tag << '\t'
+                             << added << '\n';
+                else spdlog::warn("[native-code] cannot append to {}", native_code_file.string());
+            }
+        }
+    }
+}
+
+
+std::optional<std::size_t> native_untracked_bytes(int device) { return untracked_bytes(device); }
+
+void record_native_measure(int device, const std::string& key, std::size_t value) {
+    std::string model;
+    try { model = kernel_tuning::card_model(device); } catch (...) { return; }
+    std::lock_guard lock(native_code_mu);
+    auto [known, fresh] = native_code_table[model].try_emplace(key, value);
+    if (!fresh && value <= known->second) return;
+    known->second = std::max(known->second, value);
+    if (native_code_file.empty()) return;
+    std::ofstream out(native_code_file, std::ios::app);
+    if (out) out << "native\t" << native_code_version() << '\t' << model << '\t' << key << '\t' << value << '\n';
+    else spdlog::warn("[native-code] cannot append to {}", native_code_file.string());
+}
+
+std::optional<std::size_t> native_measure(int device, const std::string& key) {
+    std::string model;
+    try { model = kernel_tuning::card_model(device); } catch (...) { return std::nullopt; }
+    std::lock_guard lock(native_code_mu);
+    const auto measured = native_code_table.find(model);
+    if (measured == native_code_table.end()) return std::nullopt;
+    const auto found = measured->second.find(key);
+    if (found == measured->second.end()) return std::nullopt;
+    return found->second;
 }
 
 } // namespace foxburrow

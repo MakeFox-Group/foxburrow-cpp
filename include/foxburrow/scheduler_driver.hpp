@@ -56,6 +56,9 @@ public:
         std::optional<int> held;
     };
     VideoCards video_cards(const std::string& key) const;
+    // Whether the plan replay for `stage` on card `cuda_index` was given up, so
+    // placement never offers it that card (stage_could_run_on). Any thread.
+    bool stage_plan_given_up(const StageId& stage, int cuda_index) { return plan_given_up(stage, cuda_index); }
     std::shared_ptr<HostBlockExecutor> host_block_executor() const { return host_block_executor_; }
 
     // Constructs a runner per Gpu. `bus` is the shared StageBus used

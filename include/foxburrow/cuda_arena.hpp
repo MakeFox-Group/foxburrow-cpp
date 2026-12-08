@@ -1229,6 +1229,14 @@ public:
     void seal_boot_budget(std::size_t measured_capacity) {
         space_.seal_boot_budget(measured_capacity);
     }
+    std::size_t charge_native(std::size_t bytes) { return space_.charge_native(bytes); }
+    std::size_t refund_native(std::size_t bytes) { return space_.refund_native(bytes); }
+    std::uint64_t charge_standing(std::size_t bytes, std::string owner) {
+        return space_.charge_standing(bytes, std::move(owner));
+    }
+    void release_standing(std::uint64_t id) noexcept { space_.release_standing(id); }
+    [[nodiscard]] std::size_t native_charged() const { return space_.native_charged(); }
+    [[nodiscard]] std::size_t driver_held_bytes() const noexcept { return space_.driver_held_bytes(); }
     [[nodiscard]] VmmSpace::Stats space_stats() const noexcept {
         return space_.stats();
     }

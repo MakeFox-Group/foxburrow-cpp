@@ -2,6 +2,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/torch.hpp"
 #include "foxburrow/torch_ledger.hpp"
 #include "foxburrow/video_preemption.hpp"
@@ -1125,7 +1126,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // selection below may run several times).
     const auto upcoming = WorkQueue::instance().upcoming_component_uses(*this, stage.id());
     gate_streamed_plans(*this, stage.job_id(), stage.id(), stage.op_tag(), copy_lane,
-                        transfer_demand.get(), alternatives, &upcoming);
+                        transfer_demand.get(), alternatives, &upcoming, true, &stage);
     if (alternatives.empty()) { reason = "streaming here is not clearly best now"; return false; }
     StageClaim claim;
     claim.stage = stage.id();
@@ -1139,6 +1140,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     const auto claim_members = claim.members;
     claim.family = family;
+    claim.op = stage.op_tag();
     claim.model = stage.model_ref().label;
     // Keep the same input owners used by placement until execution completion.
     // Cancellation may remove their bus entries while dispatch is committing.
@@ -1212,7 +1214,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                return !job_reservations_.count(member.job + "@" + std::to_string(member.attempt))
                    && !std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), member.job);
            })) {
-        reason = "card is kept for the next stage of another video";
+        reason = "card is kept for the next stage of video job " + video_awaited_by_.front();
         return false;
     }
     // Held for EMBED: the work already reserved here finishes, nothing else starts.
@@ -1575,7 +1577,17 @@ void Gpu::release_stage_claim(const std::string& stage) {
             }
         }
     }
-    if (!retired.empty() && arena()) arena()->release_execution(stage);
+    // Code the driver loaded for this stage's kernels is charged before the
+    // claim's room (which held it free) is let go (native_kernel_residency.hpp).
+    if (!retired.empty() && arena()) {
+        try {
+            account_native_code(cuda_index_, retired.mapped().op);
+        } catch (const std::exception& error) {
+            spdlog::warn("[native-code] cuda:{} accounting after {} failed: {}", cuda_index_,
+                         retired.mapped().op, error.what());
+        }
+        arena()->release_execution(stage);
+    }
     for (const auto& released_reservation : released_reservations)
         spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason={}",
                      released_reservation.job, released_reservation.attempt,
@@ -1689,21 +1701,14 @@ std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
         // (lanes_admit_locked_); while another card would admit it, it goes there.
         if (entry.takes_lane && member.attempt && job) {
             const auto* generate_job = dynamic_cast<const GenerateJob*>(job.get());
-            std::optional<DitShape> shape;
-            if (generate_job) shape = dit_shape_for(generate_job->params(), generate_job->family());
-            // Whether `card` can run this stage at all: online with a working
-            // arena, policy allows it, the job is not pinned elsewhere, it has not
-            // run out of memory there, and its DiT is not recorded as never
-            // fitting there. (Whether a complete plan fits right now is the
-            // claim's to find: too costly to build here for every card.)
-            const auto pin = job->pinned_gpu();
+            // Whether `card` can run this stage at all: online, it has not run
+            // out of memory there, and stage_allowed_on (a working arena, policy
+            // under the job's pin, a DiT not known never to fit). (Whether a
+            // complete plan fits right now is the claim's to find: too costly to
+            // build here for every card.)
             const auto can_run = [&](const Gpu& card) {
                 if (card.power_status() != Power::Online || stage.oom_devices().count(card.cuda_index())) return false;
-                if (!card.arena() || card.arena()->failed_completion()) return false;
-                if (shape && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
-                for (const int lane : card.lane_indices())
-                    if ((!pin || *pin == lane) && gpu_stage_allowed(lane, stage)) return true;
-                return false;
+                return stage_allowed_on(stage, card);
             };
             // The job's family, not the stage's: a VAE or upscale stage of an
             // image job carries its job's caps and image/video exclusion.

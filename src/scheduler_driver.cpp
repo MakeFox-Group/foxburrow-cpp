@@ -2,6 +2,7 @@
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler_driver.hpp"
+#include "foxburrow/video_encoder.hpp"
 
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/events.hpp"
@@ -585,7 +586,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     // records, keeps and logs nothing.)
                     auto usable = alternatives;
                     gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable,
-                                        nullptr, /*record=*/false);
+                                        nullptr, /*record=*/false, stage.get());
                     const bool usable_fits = std::ranges::any_of(usable, [&](const StageResourcePlan& plan) {
                         return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
                     });
@@ -793,6 +794,13 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                                 || !kept.empty());
         card.set_video_awaited_by(std::move(kept));
     });
+    // An idle NVENC session stays open until the card turns to other work
+    // (owner, 2026-12-08: loaded "until such time the scheduler decides it's
+    // going to work on jobs of a different type"): the card runs stages, none of
+    // them video, and no video wants it. Its memory goes back to the arena.
+    for (auto* card : gpus.all())
+        if (!card->video_demanded() && !card->video_stages_active() && card->active_stage_count() > 0)
+            (void)close_idle_video_encoders(card->cuda_index());
     {
         std::unordered_map<std::string, VideoCards> published;
         for (const auto& [key, card] : video_drain_card_) published[key].drain = card;

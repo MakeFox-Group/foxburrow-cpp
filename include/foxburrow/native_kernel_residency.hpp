@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
+#include <filesystem>
+#include <optional>
 #include <string>
-#include <string_view>
 
 namespace foxburrow {
 
@@ -19,19 +21,35 @@ void finish_native_kernel_profile() noexcept;
 // queries driver memory or affects stage admission.
 void report_native_module_inventory() noexcept;
 
-// Boot only, before the physical budget is sealed and work is accepted. Loads
-// every kernel registered with the linked CUDA runtime and every observed
-// driver module on this physical card, without executing kernels or allocating
-// model tensors. Future JIT libraries still require explicit preparation.
-void preload_registered_cuda_kernels(int device);
-
-// A driver log line (`error`: at the driver's error level), taken by that
-// preload when this thread is inside one of its probes: held until the probe's
-// result, then written at debug if the probe found no code for this card (a
-// function built for other architectures only, e.g. SageAttention3's
-// compute_120a kernels: expected, counted and named by the preload), else at
-// its own level. False when no probe is open: log it as usual.
-bool native_preload_capture(bool error, std::string_view text) noexcept;
+// LAZY NATIVE CODE (owner, 2026-12-08: "It should only load kernels it needs,
+// when it needs them"). The driver loads a kernel's code on its first launch on
+// a card, outside the arena, and keeps it until the process ends. Booting with
+// every registered kernel loaded cost each card ~822 MiB (2026-09-14 to 12-08),
+// almost all of it for kernels that card never ran. Now:
+//  - seal_native_code_baseline: at the boot seal, what the driver holds on the
+//    card outside the arena is the baseline.
+//  - native_code_forecast: a stage of an op this card has not yet run in this
+//    process is planned with the code that op's first run loaded on this card
+//    model before (the table), as external bytes, so admission keeps that room
+//    free for the load. An op never measured is planned with the largest first
+//    run measured on the model.
+//  - account_native_code: when a stage's claim ends, what the driver holds
+//    beyond the baseline and the charge so far is charged to the arena for good
+//    (VmmSpace::charge_native), before the claim's room is let go. A first run's
+//    growth is recorded in the table. A charge is given back only once three
+//    readings in a row agree the memory is gone (a reading can catch a
+//    physical page between its creation and its count).
+void configure_native_code_table(const std::filesystem::path& file);
+void seal_native_code_baseline(int device);
+std::size_t native_code_forecast(int device, const std::string& op_tag);
+void account_native_code(int device, const std::string& op_tag);
+// What the driver holds on `device` that the arena neither allocated nor
+// charged (nullopt: no steady reading). An NVENC session is measured by it.
+std::optional<std::size_t> native_untracked_bytes(int device);
+// Another figure measured per card model, in the same table: `key` names it
+// (e.g. an NVENC session's bytes per million pixels). The largest seen is kept.
+void record_native_measure(int device, const std::string& key, std::size_t value);
+std::optional<std::size_t> native_measure(int device, const std::string& key);
 
 // Boot-owned native handle used only for immutable algorithm metadata queries.
 // Its storage is measured with the rest of the card's native boot resources.

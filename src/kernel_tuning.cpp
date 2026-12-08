@@ -499,6 +499,8 @@ Loaded load(const std::filesystem::path& path) {
 
 }  // namespace
 
+std::string card_model(int device) { return card_identity(device); }
+
 void configure(bool enabled, bool measure, const std::filesystem::path& table, std::filesystem::path file) {
     g_file = measure ? std::move(file) : std::filesystem::path{};
     const auto from_table = load(table);

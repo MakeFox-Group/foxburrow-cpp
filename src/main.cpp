@@ -913,15 +913,8 @@ int main(int argc, char** argv) {
                     auto& logger = *static_cast<std::shared_ptr<spdlog::logger>*>(data);
                     while (length && (message[length - 1] == '\0' || message[length - 1] == '\n')) --length;
                     const std::string_view text(message, length);
-                    // Inside a boot preload probe the line waits for the probe's
-                    // result (native_preload_capture). (The driver calls this
-                    // on the thread whose call it reports; were it ever called
-                    // from another, no probe is open there and the line is
-                    // written now, at its own level. Either way the trace
-                    // below still runs.)
-                    if (!foxburrow::native_preload_capture(level == CU_LOG_LEVEL_ERROR, text))
-                        logger->log(level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
-                                    "[cuda-driver] {}", text);
+                    logger->log(level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
+                                "[cuda-driver] {}", text);
                     // The driver reports context probes made inside libraries,
                     // too. Preserve the caller stack before deciding whether a
                     // failed probe is an initialization fallback or a real bug.
@@ -1144,6 +1137,9 @@ int main(int argc, char** argv) {
                 // made once per host and kept across restarts.
                 foxburrow::kernel_tuning::configure(ini.kernel_tuning.enabled, ini.kernel_tuning.measure,
                     ini.kernel_tuning.table, cdir.empty() ? std::filesystem::path{} : cdir / "kernel_tuning.tsv");
+                // The code each op's first run loaded, per card model (lazy
+                // native code: native_kernel_residency.hpp).
+                foxburrow::configure_native_code_table(cdir.empty() ? std::filesystem::path{} : cdir / "native_code.tsv");
             }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;
@@ -2539,11 +2535,11 @@ int main(int argc, char** argv) {
         std::chrono::seconds(ini.scheduler.job_stall_deadline_seconds),
         ini.scheduler.cpu_bake_slots,
         ini.scheduler.cpu_load_slots);
-    // Keep native encoder contexts and their registered resources alive before
-    // sealing the physical budget. Whole-job video reservations survive the
-    // synchronous encode and session retirement, so retained session demand is
-    // capped by physical-card video concurrency, not the number of image lanes.
-    // Encoding never creates an unaccounted runtime session.
+    // NVENC limits per card: sessions are opened at each video's size when
+    // needed, not here (video_encoder.hpp), and charged to the card's arena
+    // while open. Whole-job video reservations survive the synchronous encode
+    // and session retirement, so the session count is capped by physical-card
+    // video concurrency, not the number of image lanes.
     if (foxburrow::nvenc_available()) {
         std::vector<std::pair<int, int>> encoder_cards;
         std::size_t encoder_lanes = 0;
@@ -2585,7 +2581,9 @@ int main(int argc, char** argv) {
         initialize_cudnn(cudnnCnnVersionCheck(), "cnn");
         initialize_cudnn(cudnnOpsVersionCheck(), "ops");
         initialize_cudnn(cudnnGraphVersionCheck(), "graph");
-        foxburrow::preload_registered_cuda_kernels(dev);
+        // Kernels load when a stage first launches them (lazy native code:
+        // native_kernel_residency.hpp); only the planning handle is made here.
+        foxburrow::initialize_planning_blaslt(dev);
         if (!ini.server.kernel_profile_path.empty()) {
             // Force the profiler's preallocated context buffers to materialize
             // before the seal even when ordinary model/library prewarming is off.
@@ -2624,6 +2622,7 @@ int main(int argc, char** argv) {
             ? std::min(total_bytes, measured - driver_fence)
             : std::size_t{0};
         arena->seal_boot_budget(capacity);
+        foxburrow::seal_native_code_baseline(dev);
         card->raise_ctx_overhead(total_bytes - capacity);
         spdlog::info("[boot-memory] cuda:{} owned={} MiB total-excluded={} MiB driver-fence={} MiB budget={} MiB",
                      dev, owned >> 20, (total_bytes - capacity) >> 20, driver_fence >> 20,

@@ -329,6 +329,34 @@ public:
     std::uint64_t claim_external(std::size_t bytes, std::string owner,
                                  std::string execution);
     void release_external(std::uint64_t id) noexcept;
+    // Driver memory the arena did not allocate and will not get back: native
+    // code the driver loaded lazily for a kernel's first launch on this card
+    // (native_kernel_residency.cpp). Lowers the sealed budget for good and
+    // reclaims what the arena held beyond it, as an external claim does.
+    // Returns the granule-aligned bytes charged.
+    std::size_t charge_native(std::size_t bytes);
+    // Driver memory a native resource holds while it lives and gives back when
+    // closed (an NVENC session: video_encoder.cpp). Lowers the budget by the
+    // bytes until release_standing, reclaiming what the arena held beyond it.
+    // The bytes count as the space's own (driver_held_bytes), so native code
+    // accounting does not charge them a second time.
+    std::uint64_t charge_standing(std::size_t bytes, std::string owner);
+    void release_standing(std::uint64_t id) noexcept;
+    // Gives back up to `bytes` (granule-aligned down) of what charge_native
+    // took, when the driver has been seen to hold it no longer. Returns it.
+    std::size_t refund_native(std::size_t bytes);
+    // What the driver holds for this space right now, by the space's own
+    // count (physical handles plus external claims): two atomic reads, for
+    // a caller comparing it with the driver's free memory (the boot seal's
+    // `owned`, and native_kernel_residency's untracked bytes).
+    [[nodiscard]] std::size_t driver_held_bytes() const noexcept {
+        return physical_bytes_.load(std::memory_order_acquire) + external_bytes_.load(std::memory_order_acquire)
+             + standing_bytes_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t native_charged() const {
+        std::lock_guard lock(mu_);
+        return native_charged_;
+    }
     [[nodiscard]] std::vector<ExternalAllocation> external_allocations() const;
     [[nodiscard]] std::size_t failed_release_bytes() const noexcept {
         return failed_release_bytes_.load(std::memory_order_relaxed);
@@ -806,6 +834,10 @@ public:
     [[nodiscard]] std::vector<std::string> layout_lines() const;
 
 private:
+    // Bytes the arena holds beyond its budget, and the reclaim that gives
+    // them back (idle pool, then the eviction hook); returns what is left.
+    std::size_t deficit_() const;
+    std::size_t settle_deficit_();
     struct Chunk {                 // one VA reservation
         std::uintptr_t base  = 0;
         std::size_t    bytes = 0;
@@ -1014,6 +1046,11 @@ private:
 
     std::atomic<DeferredRelease*> deferred_releases_{nullptr};
     std::atomic<std::size_t> external_bytes_{0};
+    std::size_t native_charged_ = 0;   // (mu_) charge_native's total
+    struct StandingCharge { std::size_t bytes = 0; std::string owner; };
+    std::map<std::uint64_t, StandingCharge> standing_charges_;   // (mu_)
+    std::uint64_t next_standing_id_ = 0;                         // (mu_)
+    std::atomic<std::size_t> standing_bytes_{0};
     std::uint64_t next_external_id_ = 0;
     std::atomic<bool> inited_{false};
     std::atomic<bool> abandoned_{false};

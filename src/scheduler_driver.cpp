@@ -553,8 +553,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             // is a structural test only: current occupants are precisely what
             // the drain is intended to stop replenishing.
             if (state == StageState::Ready) {
-                // The plans come from the plan workers (start_plan_builds),
-                // never from this thread. Until this card's replay has
+                // The replays are made by the plan workers (start_plan_builds),
+                // never first on this thread: once a card's is built, the test
+                // below reads its cached plans. Until this card's replay has
                 // finished there is nothing to test, which rules no card out;
                 // one given up there never places the stage there.
                 if (plan_given_up(stage->id(), card.cuda_index())) return false;

@@ -2569,7 +2569,10 @@ const char* VmmSpace::last_refusal_cause() noexcept { return t_last_refusal; }
 bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
                                       ExecutionKind kind, std::size_t bytes, bool quiet) const noexcept {
     const auto held = execution_held_locked_();
-    if (abandoned()) return false;
+    if (abandoned()) {
+        t_last_refusal = "the card's memory is abandoned";
+        return false;
+    }
     if (held > budget()) {
         // The card is committed past its budget already: nothing more is
         // funded, inside a plan or not.

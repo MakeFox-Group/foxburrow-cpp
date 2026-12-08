@@ -464,6 +464,13 @@ public:
     [[nodiscard]] bool video_demanded() const {
         return video_demanded_.load(std::memory_order_acquire);
     }
+    // The video attempts ("job@attempt") whose next stage waits for THIS card
+    // while their reservation is on another (SchedulerDriver tick): an LTX DiT
+    // that only streams where its text encode ran, waiting for the 5090. No
+    // other video starts here meanwhile -- it would take the card from the
+    // stage that was waiting for it first (glucose 2026-12-08, H3 job 35243856
+    // and LTX job 35243844). Replaced whole on every tick.
+    void set_video_awaited_by(std::vector<std::string> keys);
     // Draining for an image family (SchedulerDriver::reconcile_image_family_demand):
     // jobs of that family wait at the bot with no opening anywhere, this card
     // runs it, and only the one-image-family-at-a-time rule keeps it out. Jobs
@@ -930,6 +937,7 @@ private:
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<bool> video_demanded_{false};
+    std::vector<std::string> video_awaited_by_;   // (stage_claim_mu_; sorted)
     std::atomic<ModelFamily> image_family_demanded_{ModelFamily::Unknown};
     std::atomic<bool> embed_exclusive_{false};
     mutable std::mutex stage_claim_mu_;

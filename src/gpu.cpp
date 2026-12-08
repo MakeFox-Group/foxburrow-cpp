@@ -1204,6 +1204,15 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "card is draining for queued video work";
         return false;
     }
+    // Kept for a video's next stage (set_video_awaited_by): no other video
+    // starts here before it.
+    if (incoming_video && !all_reserved && !video_awaited_by_.empty()
+        && std::none_of(reservation_keys.begin(), reservation_keys.end(), [&](const std::string& key) {
+               return std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), key);
+           })) {
+        reason = "card is kept for the next stage of video " + video_awaited_by_.front();
+        return false;
+    }
     // Held for EMBED: the work already reserved here finishes, nothing else starts.
     if (embed_exclusive() && family != "embed" && !all_reserved) {
         reason = "card is held for image embedding";
@@ -2312,6 +2321,18 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
     return true;
 }
 
+void Gpu::set_video_awaited_by(std::vector<std::string> keys) {
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    std::lock_guard lk(stage_claim_mu_);
+    if (keys != video_awaited_by_) {
+        std::string list;
+        for (const auto& key : keys) list += (list.empty() ? "" : ", ") + key;
+        spdlog::info("[video-drain] cuda:{} kept for the next stage of [{}]", cuda_index_, list);
+    }
+    video_awaited_by_ = std::move(keys);
+}
+
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
                              std::uint64_t attempt, std::optional<bool> embed, const Stage* stage) const {
     const auto own = job.empty() ? std::string{} : job + "@" + std::to_string(attempt);
@@ -2355,6 +2376,12 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     if (video_demanded() && !family_is_video(family)
         && !(embed_exclusive() && !not_embed)
         && (own.empty() || !job_reservations_.count(own))) return false;
+    // Kept for a video's next stage (set_video_awaited_by): no other video
+    // starts here before it.
+    if (family_is_video(family) && !video_awaited_by_.empty()
+        && (own.empty() || (!job_reservations_.count(own)
+                            && !std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), own))))
+        return false;
     // One job per lane (lanes_admit_locked_): a job new to this card needs a
     // lane no other job holds. Not asked of a job that holds no lane (a text
     // embed).

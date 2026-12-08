@@ -506,6 +506,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     std::unordered_set<std::string> live;
     std::unordered_map<int, std::size_t> assigned;
     std::unordered_set<int> held_cards;   // held for a stream verdict (see below)
+    // Cards a placed video's next stage waits for, by card: the attempt holds
+    // its reservation on another (Gpu::set_video_awaited_by).
+    std::unordered_map<int, std::vector<std::string>> awaited;
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -588,7 +591,10 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     // a stale card choice after exact planning has rejected it.
                     spdlog::debug("[video-drain] exact fit probe deferred job={} stage={} cuda={}: {}",
                                   job.id(), stage->id(), card.cuda_index(), error.what());
-                    return false;
+                    // (the card the job already holds stays its drain: a probe
+                    // that could not answer is no reason to drain, and withhold,
+                    // a card it may never use)
+                    return card.has_job_reservation(job.id(), job.attempt_id());
                 }
             }
             return true;
@@ -734,6 +740,11 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             continue;
         }
         video_drain_card_[key] = drain->cuda_index();
+        if (!drain->has_job_reservation(job->id(), job->attempt_id())
+            && std::ranges::any_of(gpus.all(), [&](const Gpu* card) {
+                   return card->has_job_reservation(job->id(), job->attempt_id());
+               }))
+            awaited[drain->cuda_index()].push_back(key);
         ++assigned[drain->cuda_index()];
         // A drain on a card that runs the DiT only by a gated stream, before
         // its verdict, also holds the best card that runs it resident: if the
@@ -770,8 +781,11 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     std::erase_if(video_hold_card_, [&](const auto& item) {
         return !live.count(item.first);
     });
-    for (auto* card : gpus.all())
+    for (auto* card : gpus.all()) {
         card->set_video_demanded(assigned[card->cuda_index()] > 0 || held_cards.count(card->cuda_index()) > 0);
+        const auto found = awaited.find(card->cuda_index());
+        card->set_video_awaited_by(found == awaited.end() ? std::vector<std::string>{} : std::move(found->second));
+    }
     {
         std::unordered_map<std::string, VideoCards> published;
         for (const auto& [key, card] : video_drain_card_) published[key].drain = card;

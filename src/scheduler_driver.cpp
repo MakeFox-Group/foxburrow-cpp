@@ -579,8 +579,18 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     // best (stream_when_best): no drain target unless it is now,
                     // or the card's own work (training, say) would be held off
                     // for a video that will wait for another card anyway.
+                    // Priced as the claim prices it (Gpu::try_claim_stage): the
+                    // same copy lane, transfer demand and upcoming uses. Priced
+                    // with less, the two could disagree, and a drain left on this
+                    // card while the claim refused it kept nothing for the card
+                    // the stage then waited for.
                     auto usable = alternatives;
-                    gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable);
+                    const auto transfer_demand = capture_component_demand(*stage);
+                    const auto upcoming = WorkQueue::instance().upcoming_component_uses(card, stage->id());
+                    const int copy_lane = card.lane_indices().empty()
+                        ? 0 : gpus.lane(card.lane_indices().front()).split_slot();
+                    gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), copy_lane,
+                                        transfer_demand.get(), usable, &upcoming);
                     const bool usable_fits = std::ranges::any_of(usable, [&](const StageResourcePlan& plan) {
                         return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
                     });
@@ -740,9 +750,17 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             continue;
         }
         video_drain_card_[key] = drain->cuda_index();
+        // Kept for this video's next stage only when the card it holds is
+        // ruled out for that stage itself (it does not fit, or may only stream
+        // and streaming is not clearly best). A card that is merely away for a
+        // moment (defragging, not online, its training job's) moves the drain
+        // as before, but keeps no other card from other videos: the job will
+        // most likely go on where it is.
         if (!drain->has_job_reservation(job->id(), job->attempt_id())
-            && std::ranges::any_of(gpus.all(), [&](const Gpu* card) {
-                   return card->has_job_reservation(job->id(), job->attempt_id());
+            && std::ranges::any_of(gpus.all(), [&](Gpu* card) {
+                   return card->has_job_reservation(job->id(), job->attempt_id())
+                       && card->power_status() == Gpu::Power::Online && !card->defragging()
+                       && card->training_owner().empty();
                }))
             awaited[drain->cuda_index()].push_back(key);
         ++assigned[drain->cuda_index()];

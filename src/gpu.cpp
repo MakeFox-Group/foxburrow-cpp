@@ -1206,9 +1206,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     // Kept for a video's next stage (set_video_awaited_by): no other video
     // starts here before it.
+    // (every member new to the card must be one it is kept for)
     if (incoming_video && !all_reserved && !video_awaited_by_.empty()
-        && std::none_of(reservation_keys.begin(), reservation_keys.end(), [&](const std::string& key) {
-               return std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), key);
+        && std::any_of(reservation_keys.begin(), reservation_keys.end(), [&](const std::string& key) {
+               return !job_reservations_.count(key)
+                   && !std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), key);
            })) {
         reason = "card is kept for the next stage of video " + video_awaited_by_.front();
         return false;
@@ -2324,13 +2326,17 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
 void Gpu::set_video_awaited_by(std::vector<std::string> keys) {
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-    std::lock_guard lk(stage_claim_mu_);
-    if (keys != video_awaited_by_) {
-        std::string list;
-        for (const auto& key : keys) list += (list.empty() ? "" : ", ") + key;
-        spdlog::info("[video-drain] cuda:{} kept for the next stage of [{}]", cuda_index_, list);
+    std::string list;
+    for (const auto& key : keys) list += (list.empty() ? "" : ", ") + key;
+    bool changed;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        changed = keys != video_awaited_by_;
+        video_awaited_by_ = std::move(keys);
     }
-    video_awaited_by_ = std::move(keys);
+    if (!changed) return;
+    if (list.empty()) spdlog::info("[video-drain] cuda:{} no longer kept for a video's next stage", cuda_index_);
+    else spdlog::info("[video-drain] cuda:{} kept for the next stage of [{}]", cuda_index_, list);
 }
 
 bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,

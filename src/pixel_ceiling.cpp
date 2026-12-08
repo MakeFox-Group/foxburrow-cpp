@@ -163,8 +163,9 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
     // the driver's error log ("No CUDA context is current to the calling
     // thread") -- c10::cuda::set_device among them, which asks first. The
     // card whose plans are about to be built is attached, then made current.
-    if (!attach_cuda_thread(card.cuda_index()))
-        throw std::runtime_error("could not query the planning thread's CUDA context");
+    // (a thread the driver cannot answer for plans nothing here: the card is
+    // left out of this asking, which is taken up again later)
+    if (!attach_cuda_thread(card.cuda_index())) return Outcome::LeftOut;
     c10::cuda::set_device(static_cast<c10::DeviceIndex>(card.cuda_index()));
     // (kernels this planning loads are no running stage's first run, for as
     // long as it plans)

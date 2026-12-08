@@ -957,12 +957,15 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
             // device. raw_alloc callers handle a null return (cuDNN treats
             // it as plan-too-big), so refuse with nullptr rather than throw.
             if (out.reason == VmmSpace::Reason::execution_plan) {
-                // (the arena's attempts were quiet: this is the refusal that stands)
+                // (the arena's attempts were quiet: this refusal stands, and
+                // says why. A warning, as before: a library asking through
+                // this door -- cuDNN sizing a workspace -- takes "no" for an
+                // answer and tries a smaller plan.)
                 const auto st = a->space_stats();
-                spdlog::error("[execution-plan] dev={} raw_alloc {} MiB REFUSED after reclaim ({}): budget={} MiB "
-                              "committed={} MiB (idle {} MiB) external={} MiB", dev, nbytes >> 20,
-                              VmmSpace::last_refusal_cause(), st.budget >> 20, st.committed >> 20,
-                              st.committed_idle >> 20, st.external >> 20);
+                spdlog::warn("[execution-plan] dev={} raw_alloc {} MiB refused after reclaim ({}): budget={} MiB "
+                             "committed={} MiB (idle {} MiB) external={} MiB", dev, nbytes >> 20,
+                             VmmSpace::last_refusal_cause(), st.budget >> 20, st.committed >> 20,
+                             st.committed_idle >> 20, st.external >> 20);
             } else {
                 spdlog::warn("[fb-alloc] dev={} raw_alloc {} MiB refused ({})",
                              dev, nbytes >> 20, static_cast<int>(out.fail));

@@ -589,7 +589,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable,
                                         nullptr, /*record=*/false, stage.get());
                     const bool usable_fits = std::ranges::any_of(usable, [&](const StageResourcePlan& plan) {
-                        return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
+                        return plan.complete && (capacity == 0 || plan.structural_bytes() <= capacity);
                     });
                     if (!usable_fits) return false;
                 } catch (const std::exception& error) {

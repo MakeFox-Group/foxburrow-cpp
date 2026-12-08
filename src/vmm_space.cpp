@@ -2622,6 +2622,8 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
 
 bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
                                  std::optional<ExecutionKind> requested_kind, bool quiet) noexcept {
+    // (whatever refuses below, the cause reported is this call's own)
+    t_last_refusal = "the span could not be recorded";
     if (next_span_id_ == UINT64_MAX) return false;
     const auto kind = requested_kind.value_or(band_of_locked_(span.base) == Band::durable
         ? ExecutionKind::durable : ExecutionKind::workspace);
@@ -3021,14 +3023,11 @@ std::size_t VmmSpace::charge_native(std::size_t bytes) {
         budget_.store(ceiling - taken, std::memory_order_relaxed);
         native_charged_ += taken;
     }
-    // What the arena held beyond the lowered budget goes back the way an
-    // external claim's would (idle pool, then evicting residents). A deficit
-    // still left belongs to work running now: admission waits for it to end.
-    try {
-        (void)settle_deficit_();
-    } catch (const std::exception& error) {
-        spdlog::warn("[native-code] cuda:{} reclaim after a native charge failed: {}", device_, error.what());
-    }
+    // Idle backing the arena held beyond the lowered budget goes back to the
+    // driver now. Nothing is evicted from here (the caller holds its card's
+    // accounting lock, and an eviction takes the residency's): a deficit still
+    // left is met by the next admission, which reclaims for what it admits.
+    if (const auto need = deficit_()) (void)release_idle(need);
     return taken;
 }
 

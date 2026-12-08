@@ -332,7 +332,7 @@ public:
     // Driver memory the arena did not allocate and will not get back: native
     // code the driver loaded lazily for a kernel's first launch on this card
     // (native_kernel_residency.cpp). Lowers the sealed budget for good and
-    // reclaims what the arena held beyond it, as an external claim does.
+    // gives the driver back idle backing held beyond it; evicts nothing.
     // Returns the granule-aligned bytes charged.
     std::size_t charge_native(std::size_t bytes);
     // Driver memory a native resource holds while it lives and gives back when

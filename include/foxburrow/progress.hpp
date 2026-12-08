@@ -83,20 +83,24 @@ private:
     CancelHook      prev_cancel_;
 };
 
-// RAII: while alive, report_step forwards to the progress hook only the calls
-// made against `total` steps; every call still polls for cancellation. For a
-// pipeline that counts its own steps across passes and also drives a shared
-// sampler that counts the pass it is in: H3 reports step k of the whole job,
-// and er_sde and lcm report step i of the pass -- on the second pass of a
-// two-pass render that sent the bar from 9/16 back to 1/8.
-class ProgressTotalFilter {
+// A shared sampler's per-step report (sampler.cpp): step i of the N it runs,
+// forwarded like report_step unless a SamplerProgressQuiet is alive on this
+// thread; it polls for cancellation either way.
+void report_sampler_step(int step, int total);
+
+// RAII: while alive, the shared samplers' own step reports are not passed on;
+// they still poll for cancellation. For a pipeline that counts its steps itself
+// across passes: H3 reports step k of the whole job, the sampler step i of the
+// pass -- on a two-pass render the bar went from 9/16 back to 1/8, and on one
+// pass every step was reported twice.
+class SamplerProgressQuiet {
 public:
-    explicit ProgressTotalFilter(int total);
-    ~ProgressTotalFilter();
-    ProgressTotalFilter(const ProgressTotalFilter&)            = delete;
-    ProgressTotalFilter& operator=(const ProgressTotalFilter&) = delete;
+    SamplerProgressQuiet();
+    ~SamplerProgressQuiet();
+    SamplerProgressQuiet(const SamplerProgressQuiet&)            = delete;
+    SamplerProgressQuiet& operator=(const SamplerProgressQuiet&) = delete;
 private:
-    int prev_total_;
+    bool prev_;
 };
 
 }  // namespace foxburrow

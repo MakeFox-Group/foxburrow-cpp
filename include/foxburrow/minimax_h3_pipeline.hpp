@@ -112,12 +112,19 @@ Weights h3_prepared_host_weights(const ModelSource& source, ModelSubkind compone
 using H3VelocityFn = std::function<std::pair<torch::Tensor, torch::Tensor>(
     const torch::Tensor&, const torch::Tensor&, double, int)>;
 // noise_seed seeds the noise a stochastic sampler (er_sde, lcm) adds between
-// steps, so a seed reproduces the clip on any card and is not drawn from the
-// card's shared default generator.
+// steps, drawn on the CPU as the job's other noise is, so a seed reproduces the
+// clip on any card. audio_kept: the audio is a kept sound (the second pass),
+// handed to the velocity as it is and returned unchanged.
 std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     torch::Tensor video, torch::Tensor audio, const std::vector<double>& sigmas,
-    const std::string& sampler, double audio_scale, std::int64_t noise_seed,
+    const std::string& sampler, double audio_scale, std::int64_t noise_seed, bool audio_kept,
     const H3VelocityFn& velocity);
+
+// A seed offset by k for one of a job's noise streams, wrapping rather than
+// overflowing (seed + k on a signed seed near its maximum is undefined).
+inline std::int64_t h3_seed_plus(std::int64_t seed, std::uint64_t k) {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(seed) + k);
+}
 ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
     ModelSubkind component, bool streamed = false, int depth = 0);
 

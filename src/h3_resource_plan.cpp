@@ -537,11 +537,16 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             if (runtime_tuning().h3_vdn)
                 load_h3_vdn(*model, prepared->bundle.h3_vdn_branch, prepared->bundle.h3_vdn_adapter, meta, dtype);
             torch::Tensor grid;
-            if (!prepared->loras.empty() && prepared->bundle.h3_adaln_curve_grid) {
-                const auto file = prepared->bundle.h3_adaln_curve_grid.read();
-                const auto keys = file->keys();
-                if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
-                grid = file->materialize_ready(keys.front(), torch::kFloat32).to(meta);
+            // (as the pipeline: the checkpoint's own curve when it carries one, else the grid file)
+            if (!prepared->loras.empty()) {
+                if (auto own = minimax_h3_curve_grid_from_dit(weights); own.defined()) {
+                    grid = own.to(meta);
+                } else if (prepared->bundle.h3_adaln_curve_grid) {
+                    const auto file = prepared->bundle.h3_adaln_curve_grid.read();
+                    const auto keys = file->keys();
+                    if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
+                    grid = file->materialize_ready(keys.front(), torch::kFloat32).to(meta);
+                }
             }
             {
                 // The kept LoRA records are counted below with the module;
@@ -640,7 +645,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 H3VedaScope veda_scope(&veda);
                 veda_planned = veda_planned || veda.enabled;
                 auto output = h3_integrate_latents(video, refining ? kept_audio : audio, stage_inputs.sigmas,
-                    req.sampler, refining ? 1.0 : 4.0, req.seed + (refining ? 4 : 3),
+                    req.sampler, refining ? 1.0 : 4.0, h3_seed_plus(req.seed, refining ? 4 : 3), refining,
                     [&](const torch::Tensor& v, const torch::Tensor& a, double sigma, int step) {
                         cache.step = step;
                         profile.step = step;

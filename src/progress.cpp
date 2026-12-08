@@ -6,7 +6,7 @@ namespace {
 thread_local ProgressHook    t_progress_hook;
 thread_local ActiveStageHook t_active_stage_hook;
 thread_local CancelHook      t_cancel_hook;
-thread_local int             t_progress_only_total = 0;   // 0: every report (ProgressTotalFilter)
+thread_local bool            t_sampler_quiet = false;     // SamplerProgressQuiet
 }  // namespace
 
 void set_thread_progress_hook(ProgressHook hook) {
@@ -38,13 +38,14 @@ ThreadStageHooks::ThreadStageHooks(ProgressHook p, ActiveStageHook a, CancelHook
     t_cancel_hook       = std::move(c);
 }
 
-ProgressTotalFilter::ProgressTotalFilter(int total) : prev_total_(t_progress_only_total) {
-    t_progress_only_total = total;
+void report_sampler_step(int step, int total) {
+    if (!t_sampler_quiet && t_progress_hook) t_progress_hook(step, total);
+    throw_if_cancelled();
 }
 
-ProgressTotalFilter::~ProgressTotalFilter() {
-    t_progress_only_total = prev_total_;
-}
+SamplerProgressQuiet::SamplerProgressQuiet() : prev_(t_sampler_quiet) { t_sampler_quiet = true; }
+
+SamplerProgressQuiet::~SamplerProgressQuiet() { t_sampler_quiet = prev_; }
 
 ThreadStageHooks::~ThreadStageHooks() {
     // RESTORE, don't clear. The worker thread runs stage after stage; clearing
@@ -56,8 +57,7 @@ ThreadStageHooks::~ThreadStageHooks() {
 }
 
 void report_step(int step, int total) {
-    if (t_progress_hook && (t_progress_only_total == 0 || total == t_progress_only_total))
-        t_progress_hook(step, total);
+    if (t_progress_hook) t_progress_hook(step, total);
     // A STEP BOUNDARY IS EXACTLY THE RIGHT PLACE TO STOP: the sampler has just
     // finished an iteration, so every tensor is consistent and nothing is
     // half-written. Folding the check in here means an engine gets cancellation

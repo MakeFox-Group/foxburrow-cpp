@@ -1,6 +1,6 @@
 #include "foxburrow/sampler.hpp"
 
-#include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
+#include "foxburrow/progress.hpp"   // report_sampler_step: per-step progress + cancel poll
 
 #include <spdlog/spdlog.h>
 
@@ -406,8 +406,13 @@ get_ancestral_step(double sigma, double sigma_next, double eta) {
 
 inline torch::Tensor randn_like_gen(const torch::Tensor& x, at::Generator* gen) {
     if (x.is_meta()) return torch::empty_like(x);
-    return gen ? torch::randn(x.sizes(), *gen, x.options())
-               : torch::randn_like(x);
+    if (!gen) return torch::randn_like(x);
+    // A CPU generator for a tensor on a card: drawn on the CPU and copied over, so a
+    // seed gives the same numbers on every card (a CUDA generator's numbers depend on
+    // the card's SM count -- H3's step noise, h3_integrate_latents).
+    if (gen->device().is_cpu() && !x.device().is_cpu())
+        return torch::randn(x.sizes(), *gen, x.options().device(torch::kCPU)).to(x.device());
+    return torch::randn(x.sizes(), *gen, x.options());
 }
 
 // expm1(x) = e^x - 1. Used by all the DPM++ family.
@@ -446,7 +451,7 @@ torch::Tensor sample_euler(
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         // Karras churn (k-diff line 123): γ = min(s_churn/(N-1), √2-1) in the
@@ -484,7 +489,7 @@ torch::Tensor sample_euler_ancestral(
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
@@ -518,7 +523,7 @@ torch::Tensor sample_euler_ancestral_rf(
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
@@ -575,7 +580,7 @@ torch::Tensor sample_er_sde_rf(
 
     torch::Tensor old_denoised, old_denoised_d;
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
         auto denoised = denoise(x, s[i]);
         const int stage_used = std::min<int>(max_stage, static_cast<int>(i) + 1);
         if (s[i + 1] == 0.0) { x = denoised; old_denoised = denoised; continue; }
@@ -631,7 +636,7 @@ torch::Tensor sample_lcm_rf(
     const int64_t N = sigmas.size(0) - 1;
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
         const double s = sig_cpu[i].item<double>(), s_next = sig_cpu[i + 1].item<double>();
         x = denoise(x, s);
         if (s_next > 0.0) {
@@ -663,7 +668,7 @@ torch::Tensor sample_heun(
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         double sigma_hat = sigma;
@@ -719,7 +724,7 @@ torch::Tensor sample_dpmpp_2m(
     double sigma_prev = 0.0;  // valid once i >= 1
 
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
@@ -777,7 +782,7 @@ torch::Tensor sample_dpmpp_2m_sde(
     double h_last = 0.0;
 
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
@@ -856,7 +861,7 @@ torch::Tensor sample_dpmpp_sde(
     constexpr double fac = 1.0 / (2.0 * r);   // = 1.0; included for clarity
 
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
@@ -926,7 +931,7 @@ torch::Tensor sample_dpmpp_2s_ancestral(
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
@@ -1212,7 +1217,7 @@ torch::Tensor sample_ddim(
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
-        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));
+        if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma_t  = sig_cpu[i].item<double>();
         const double sigma_p  = sig_cpu[i + 1].item<double>();
         // VE → VP alphas: a = 1 / (1 + sigma_ve^2) (same identity as vp_of).

@@ -567,6 +567,13 @@ torch::Tensor minimax_h3_pack_audio(const torch::Tensor& latent);
 torch::Tensor minimax_h3_unpack_audio(const torch::Tensor& rows);
 
 // Rope tables from position ids, matching model.rope_freqs: [S,3] -> [S,96].
+// The adaLN curve an adaLN LoRA is evaluated on (silu of the time embedding at the
+// adaln_t_table grid), rebuilt from the checkpoint's own compression when it
+// carries one (adaln_mean + adaln_t_table x adaln_basis: 10Eros-Max does, and its
+// curve is not the stock model's); undefined when it does not, and the stock
+// grid file is used.
+torch::Tensor minimax_h3_curve_grid_from_dit(const WeightSource& f);
+
 std::vector<torch::Tensor> minimax_h3_rope(const torch::Tensor& position_ids,
                                            const torch::Tensor& inv_freq,
                                            torch::Device dev, c10::ScalarType dt);

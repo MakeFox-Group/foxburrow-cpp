@@ -1140,6 +1140,27 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     put_lin(condition_proj,   "condition_proj");
     put(adaln_t_table, "adaln_t_table", torch::kFloat32);
     put(rope_inv_freq, "rope.inv_freq", torch::kFloat32);
+    // ROPE AT FULL PRECISION. The frequencies are 10000^(-k/n); Comfy-Org's releases store them F32
+    // (equal to 7e-8), a merge such as 10Eros-Max stores their BF16 rounding (up to 0.37% off), and
+    // an error in a rotary frequency grows with the position it multiplies. A stored table within
+    // BF16 precision of the formula is taken as the formula; anything further off is the model's
+    // own and kept, said once.
+    if (!device.is_meta() && rope_inv_freq.numel() > 0) {
+        const int64_t n = rope_inv_freq.size(0);
+        auto exact = torch::pow(torch::full({n}, 10000.0, torch::kFloat64),
+                                -torch::arange(n, torch::kFloat64) / static_cast<double>(n));
+        auto stored = rope_inv_freq.to(torch::kCPU, torch::kFloat64);
+        const double worst = ((stored - exact).abs() / exact).max().item<double>();
+        if (worst <= 1.0 / 256.0) {
+            if (worst > 1e-6)
+                spdlog::info("[minimax-h3] rope.inv_freq is a rounded 10000^(-k/{}) (worst {:.2e} relative): "
+                             "the exact values are used", n, worst);
+            bind_inference_tensor(rope_inv_freq, transfer_prepared_tensor(exact.to(torch::kFloat32), device));
+        } else {
+            spdlog::warn("[minimax-h3] rope.inv_freq is not 10000^(-k/{}) (worst {:.2e} relative): "
+                         "the checkpoint's own values are used", n, worst);
+        }
+    }
 
     // ---- token refiner (BF16 throughout; not part of the quantised 200)
     for (int i = 0; i < cfg_.refiner_layers; ++i) {
@@ -1702,6 +1723,17 @@ std::optional<std::string> h3_find_up(const WeightSource& f, const std::string& 
 }
 
 }  // namespace
+
+torch::Tensor minimax_h3_curve_grid_from_dit(const WeightSource& f) {
+    if (!f.get("adaln_basis") || !f.get("adaln_mean") || !f.get("adaln_t_table")) return {};
+    auto table = f.materialize("adaln_t_table").to(torch::kFloat32);   // [grid, 8]
+    auto basis = f.materialize("adaln_basis").to(torch::kFloat32);     // [8, 2688]
+    auto mean  = f.materialize("adaln_mean").to(torch::kFloat32);      // [2688]
+    if (table.dim() != 2 || basis.dim() != 2 || mean.dim() != 1 || table.size(1) != basis.size(0)
+        || basis.size(1) != mean.size(0))
+        throw std::runtime_error("minimax-h3: adaln_basis/adaln_mean/adaln_t_table do not fit together");
+    return mean.unsqueeze(0) + table.matmul(basis);
+}
 
 MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;
 

@@ -23,11 +23,11 @@
 #include "foxburrow/sage_attention.hpp"   // sage_fp8_supported: the sparse kernel's card requirement
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/noise_blend.hpp"   // make_job_generator: the seeded noise between sampler steps
-#include <optional>
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <optional>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -572,11 +572,17 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                     load_h3_vdn(*model, sources.h3_vdn_branch,
                         sources.h3_vdn_adapter, device, dtype);
                 torch::Tensor grid;
-                if (!loras.empty() && sources.h3_adaln_curve_grid) {
-                    const auto file = sources.h3_adaln_curve_grid.read();
-                    const auto keys = file->keys();
-                    if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
-                    grid = transfer_prepared_tensor(file->materialize_ready(keys.front(), torch::kFloat32), device);
+                // (the checkpoint's own curve when it carries one, else the stock model's grid file)
+                if (!loras.empty()) {
+                    if (auto own = minimax_h3_curve_grid_from_dit(source); own.defined()) {
+                        spdlog::info("[minimax-h3] adaLN LoRA curve rebuilt from the checkpoint's own basis");
+                        grid = transfer_prepared_tensor(own, device);
+                    } else if (sources.h3_adaln_curve_grid) {
+                        const auto file = sources.h3_adaln_curve_grid.read();
+                        const auto keys = file->keys();
+                        if (keys.size() != 1) throw std::logic_error("H3 adaLN grid must contain one tensor");
+                        grid = transfer_prepared_tensor(file->materialize_ready(keys.front(), torch::kFloat32), device);
+                    }
                 }
                 for (const auto& [weights, scale] : loras)
                     model->apply_lora(WeightSource(*weights), scale, device, dtype, grid);
@@ -825,20 +831,26 @@ ComponentPayloadHash h3_component_payload(const PreparedGenerateHost& prepared,
 
 std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     torch::Tensor x_v, torch::Tensor x_a, const std::vector<double>& sig,
-    const std::string& sampler, double audio_scale, std::int64_t noise_seed,
+    const std::string& sampler, double audio_scale, std::int64_t noise_seed, bool audio_kept,
     const H3VelocityFn& velocity) {
     const auto key = normalize_sampler_key(sampler);
     const bool euler = key == "euler";
     if (key == "ersde" || key == "lcm") {
         // The two samplers that take a denoiser (the model's clean-sample prediction) rather than the
-        // velocity: video and audio packed into one row, so one call carries both.
+        // velocity: video and audio packed into one row, so one call carries both. A kept sound (the
+        // second pass) is not in the row: it is handed over as it is and comes back unchanged.
         const auto vshape = x_v.sizes().vec(), ashape = x_a.sizes().vec();
         const auto vn = x_v.numel();
-        auto packed = torch::cat({x_v.reshape({1, -1}), x_a.reshape({1, -1})}, 1);
+        auto packed = audio_kept ? x_v.reshape({1, -1})
+                                 : torch::cat({x_v.reshape({1, -1}), x_a.reshape({1, -1})}, 1);
         auto schedule = torch::tensor(sig, torch::TensorOptions().dtype(torch::kFloat32));
         int step = 0;
         DenoiseFn denoise = [&](const torch::Tensor& input, double sigma) {
             auto video = input.narrow(1, 0, vn).reshape(vshape);
+            if (audio_kept) {
+                auto vv = velocity(video, x_a, sigma, step++).first;
+                return (video - vv * sigma).reshape({1, -1});
+            }
             auto audio = input.narrow(1, vn, input.size(1) - vn).reshape(ashape);
             auto [vv, va] = velocity(video, audio, sigma, step++);
             return torch::cat({(video - vv * sigma).reshape({1, -1}),
@@ -847,15 +859,18 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
         // H3 keeps its established first-sigma offset; ComfyUI would use its
         // model's percent_to_sigma(1e-4) here (the Anima path does).
         // (LCM: the sampler step-distilled H3 models are made for, e.g. 10Eros-Max's 8-step turbo)
-        // (the noise between steps from the job's own generator, seeded: from the card's shared default
-        // one a seed did not reproduce a clip. Not on the planner's meta trace, which has no numbers.)
+        // (the noise between steps from the job's own generator, seeded, on the CPU like the job's other
+        // noise, so a seed gives the same clip on any card: from the card's shared default generator a
+        // seed did not reproduce one. Not on the planner's meta trace, which has no numbers.)
         std::optional<at::Generator> gen;
-        if (packed.is_cuda()) gen = make_job_generator(packed.device(), static_cast<std::uint64_t>(noise_seed));
+        if (!packed.is_meta()) gen = make_job_generator(torch::kCPU, static_cast<std::uint64_t>(noise_seed));
         at::Generator* g = gen ? &*gen : nullptr;
+        // (the step counted is the job's, which the velocity reports: SamplerProgressQuiet)
+        SamplerProgressQuiet quiet;
         auto out = key == "lcm" ? sample_lcm_rf(packed, schedule, denoise, g)
                                 : sample_er_sde_rf(packed, schedule, denoise, g, 1.0, 3, 1.0 - 1e-4);
         x_v = out.narrow(1, 0, vn).reshape(vshape);
-        x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
+        if (!audio_kept) x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
     } else {
         torch::Tensor old_den_v, old_den_a;
         double old_sigma_down = 0.0;
@@ -981,7 +996,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
         MinimaxH3TextEncoderImpl::config_from_file(bundle.text_encoder.header()), *h3_tokenizer());
     build_pack(*result, geo, sized);
     result->video_noise = h3_randn({1, config.latents_dim, geo.lat_t, geo.lat_h, geo.lat_w}, req.seed, torch::kCPU);
-    result->audio_noise = h3_randn({1, config.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t}, req.seed + 1, torch::kCPU);
+    result->audio_noise = h3_randn({1, config.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t}, h3_seed_plus(req.seed, 1), torch::kCPU);
     auto scheduler = req.scheduler;
     std::transform(scheduler.begin(), scheduler.end(), scheduler.begin(), [](unsigned char c) { return std::tolower(c); });
     const double shift = req.flow_shift > 0 ? req.flow_shift : MinimaxH3Geom::kSigmaShiftVideo;
@@ -991,7 +1006,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
         build_pack(*refine, full, refine_sized);
         // Fresh noise on the full grid (the upscaler's notes: copying the
         // first pass's noise up is out of distribution for this model).
-        refine->video_noise = h3_randn({1, config.latents_dim, full.lat_t, full.lat_h, full.lat_w}, req.seed + 2, torch::kCPU);
+        refine->video_noise = h3_randn({1, config.latents_dim, full.lat_t, full.lat_h, full.lat_w}, h3_seed_plus(req.seed, 2), torch::kCPU);
         refine->sigmas = h3_refine_sigmas(
             req.refine_steps > 0 ? req.refine_steps : runtime_tuning().h3_refine_steps,
             req.refine_sigma > 0.0f ? static_cast<double>(req.refine_sigma) : runtime_tuning().h3_refine_sigma, shift);
@@ -1432,12 +1447,9 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     const int steps_before = refining ? static_cast<int>(first_inputs.sigmas.size()) - 1 : 0;
     const int steps_total = static_cast<int>(first_inputs.sigmas.size()) - 1
                           + (refine_inputs ? static_cast<int>(refine_inputs->sigmas.size()) - 1 : 0);
-    // (the bar counts the job's steps, as the velocity below reports them; the
-    // shared samplers er_sde and lcm report the pass's own: ProgressTotalFilter)
-    ProgressTotalFilter only_job_steps(steps_total);
     // (seed + 3 and + 4: the job's other noise is seed, + 1 and + 2, h3_prepare_inputs)
     auto sampled = h3_integrate_latents(x_v, refining ? kept_audio : x_a, sig, req.sampler,
-        refining ? 1.0 : shift_v / shift_a, req.seed + (refining ? 4 : 3),
+        refining ? 1.0 : shift_v / shift_a, h3_seed_plus(req.seed, refining ? 4 : 3), refining,
         [&](const torch::Tensor& video, const torch::Tensor& audio, double sigma, int step) {
             fb.step = step; apf.step = step;
             auto out = dit->forward(video, refining ? kept_audio : audio, cond, text, pack, rope,

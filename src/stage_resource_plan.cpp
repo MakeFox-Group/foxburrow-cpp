@@ -150,7 +150,8 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     // native_kernel_residency.hpp). Nothing once the op has run here.
     // (not a tag stage: it runs in the tagger's seat, which is its whole
     // reservation and is sized without it; its code is charged after it runs)
-    const auto native_code = op_tag() == "tag" ? std::size_t{0} : native_code_forecast(card.cuda_index(), op_tag());
+    const auto native_code = sched_class() == SchedulingClass::Tag
+        ? std::size_t{0} : native_code_forecast(card.cuda_index(), op_tag());
     const auto placeable = card.placeable_vram();
     for (auto& plan : plans) {
         if (!demands.empty()) {

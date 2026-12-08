@@ -420,6 +420,8 @@ public:
     // `quiet`: a refusal is not logged here -- an attempt the caller's reclaim
     // ladder will retry; the ladder's final refusal is the one reported.
     AllocResult alloc(std::size_t bytes, Band band, const std::string& resource = {}, bool quiet = false) noexcept;
+    // Why this thread's latest execution-plan refusal was refused ("" if none).
+    static const char* last_refusal_cause() noexcept;
 
     // Return a span's bytes to the VA free list and drop each overlapped
     // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-

@@ -478,8 +478,10 @@ public:
     // counts only stages that ran: account_native_code at release).
     void mark_stage_started(const std::string& stage);
     // CUDA work on this card outside any claim (planning a card's pixel
-    // ceiling): what the driver takes now is no running stage's own.
-    void note_foreign_activity();
+    // ceiling), from begin to end: what the driver takes meanwhile is no
+    // running stage's own, nor that of one starting meanwhile.
+    void begin_foreign_activity();
+    void end_foreign_activity();
     [[nodiscard]] bool video_awaited() const;
     // Draining for an image family (SchedulerDriver::reconcile_image_family_demand):
     // jobs of that family wait at the bot with no opening anywhere, this card
@@ -948,6 +950,7 @@ private:
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<bool> video_demanded_{false};
     std::vector<std::string> video_awaited_by_;   // (stage_claim_mu_; sorted)
+    int foreign_activity_ = 0;                    // (stage_claim_mu_) begin_foreign_activity
     std::atomic<ModelFamily> image_family_demanded_{ModelFamily::Unknown};
     std::atomic<bool> embed_exclusive_{false};
     mutable std::mutex stage_claim_mu_;

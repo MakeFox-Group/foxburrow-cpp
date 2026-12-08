@@ -476,9 +476,9 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     if (reason == VmmSpace::Reason::execution_plan) {
         // (the attempts before were quiet: this is the refusal that stands)
         const auto st = a->space_stats();
-        spdlog::error("[execution-plan] dev={} lane={} lifetime={} ask={} MiB REFUSED after reclaim -- the stage's "
-                      "allocation passes its plan and the card cannot fund it: budget={} MiB committed={} MiB "
-                      "(idle {} MiB) external={} MiB", dev, current_lane(), lifetime_name(lt), n >> 20,
+        spdlog::error("[execution-plan] dev={} lane={} lifetime={} ask={} MiB REFUSED after reclaim ({}): "
+                      "budget={} MiB committed={} MiB (idle {} MiB) external={} MiB", dev, current_lane(),
+                      lifetime_name(lt), n >> 20, VmmSpace::last_refusal_cause(),
                       st.budget >> 20, st.committed >> 20, st.committed_idle >> 20, st.external >> 20);
         TORCH_CHECK(false, "stage allocation exceeds its committed resource plan on device ",
                     dev, " (requested ", n, " bytes) and the card cannot fund the overdraft "
@@ -956,8 +956,17 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
             // Same contract as allocate(): no stock fall-through on a carved
             // device. raw_alloc callers handle a null return (cuDNN treats
             // it as plan-too-big), so refuse with nullptr rather than throw.
-            spdlog::warn("[fb-alloc] dev={} raw_alloc {} MiB refused ({})",
-                         dev, nbytes >> 20, static_cast<int>(out.fail));
+            if (out.reason == VmmSpace::Reason::execution_plan) {
+                // (the arena's attempts were quiet: this is the refusal that stands)
+                const auto st = a->space_stats();
+                spdlog::error("[execution-plan] dev={} raw_alloc {} MiB REFUSED after reclaim ({}): budget={} MiB "
+                              "committed={} MiB (idle {} MiB) external={} MiB", dev, nbytes >> 20,
+                              VmmSpace::last_refusal_cause(), st.budget >> 20, st.committed >> 20,
+                              st.committed_idle >> 20, st.external >> 20);
+            } else {
+                spdlog::warn("[fb-alloc] dev={} raw_alloc {} MiB refused ({})",
+                             dev, nbytes >> 20, static_cast<int>(out.fail));
+            }
             return nullptr;
         }
     }

@@ -150,8 +150,14 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     // native_kernel_residency.hpp). Nothing once the op has run here.
     const auto native_code = native_code_forecast(card.cuda_index(), op_tag());
     for (auto& plan : plans) {
-        plan.external_bytes = checked_resource_add(plan.external_bytes, native_code);
-        plan.first_run_code_bytes = native_code;
+        // (never more than the card has beside the stage itself: placement
+        // calls a card able to hold a stage by its own bytes, structural_bytes,
+        // and what it calls able an idle card must admit)
+        const auto placeable = card.placeable_vram();
+        const auto own = plan.total_bytes();
+        const auto code = placeable == 0 || own >= placeable ? native_code : std::min(native_code, placeable - own);
+        plan.external_bytes = checked_resource_add(plan.external_bytes, code);
+        plan.first_run_code_bytes = code;
         if (!demands.empty()) {
             // A complete single-component declaration can turn its minimum
             // future forward bound into the actual committed branch count.

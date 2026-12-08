@@ -2351,12 +2351,18 @@ void Gpu::mark_stage_started(const std::string& stage) {
     const auto found = stage_claims_.find(stage);
     if (found == stage_claims_.end()) return;
     found->second.started = true;
-    found->second.alone = stage_claims_.size() == 1 && tag_claims_.empty();
+    found->second.alone = stage_claims_.size() == 1 && tag_claims_.empty() && foreign_activity_ == 0;
 }
 
-void Gpu::note_foreign_activity() {
+void Gpu::begin_foreign_activity() {
     std::lock_guard lk(stage_claim_mu_);
+    ++foreign_activity_;
     for (auto& [id, claim] : stage_claims_) claim.alone = false;
+}
+
+void Gpu::end_foreign_activity() {
+    std::lock_guard lk(stage_claim_mu_);
+    if (foreign_activity_ > 0) --foreign_activity_;
 }
 
 void Gpu::keep_for_video(const std::string& key) {

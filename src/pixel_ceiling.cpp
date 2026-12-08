@@ -163,10 +163,16 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
     // the driver's error log ("No CUDA context is current to the calling
     // thread") -- c10::cuda::set_device among them, which asks first. The
     // card whose plans are about to be built is attached, then made current.
-    attach_cuda_thread(card.cuda_index());
+    if (!attach_cuda_thread(card.cuda_index()))
+        throw std::runtime_error("could not query the planning thread's CUDA context");
     c10::cuda::set_device(static_cast<c10::DeviceIndex>(card.cuda_index()));
-    // (kernels this planning loads are no running stage's first run)
-    card.note_foreign_activity();
+    // (kernels this planning loads are no running stage's first run, for as
+    // long as it plans)
+    struct Foreign {
+        Gpu& card;
+        explicit Foreign(Gpu& c) : card(c) { card.begin_foreign_activity(); }
+        ~Foreign() { card.end_foreign_activity(); }
+    } foreign{card};
     const auto begin = std::chrono::steady_clock::now();
     const int max_edge = card.max_output_edge() > 0 ? card.max_output_edge() : 4096;
     // Square, tall and wide: the most pixels any of them fits is the ceiling.

@@ -611,11 +611,13 @@ std::vector<StageResourcePlan> leave_tagger_room(const TrainJob& job, const Gpu&
     if (!room) return plans;
     // (the one figure every fit test of this card uses: Gpu::whole_vram)
     const std::size_t budget = card.whole_vram();
+    // (by the stage's own bytes: a first run's code room is a one-off, never a
+    // reason to withhold the tagger for the whole training job)
     const auto whole = [&](const StageResourcePlan& plan) {
-        return plan.complete && plan.total_bytes() <= budget;
+        return plan.complete && plan.structural_bytes() <= budget;
     };
     const auto beside = [&](const StageResourcePlan& plan) {
-        return plan.complete && checked_resource_add(plan.total_bytes(), room) <= budget;
+        return plan.complete && checked_resource_add(plan.structural_bytes(), room) <= budget;
     };
     if (std::ranges::none_of(plans, beside)) {
         // (a replay made ahead of the stage's turn decides nothing that

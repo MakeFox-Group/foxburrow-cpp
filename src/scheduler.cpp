@@ -952,8 +952,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (!sch.plans_for) return {};
         std::size_t smallest = 0;
         for (const auto& plan : plans_of(idx))
-            if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest))
-                smallest = plan.total_bytes();
+            if (plan.complete && (smallest == 0 || plan.structural_bytes() < smallest))
+                smallest = plan.structural_bytes();
         if (smallest == 0) return " (no complete plan yet)";
         return " (smallest plan " + std::to_string(smallest >> 20) + " MiB, card places "
              + std::to_string(gpus.lane(idx).card().placeable_vram() >> 20) + " MiB)";

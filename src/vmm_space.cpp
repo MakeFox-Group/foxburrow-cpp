@@ -52,6 +52,9 @@ void set_reclaim_hook(std::size_t (*fn)(int, std::size_t)) noexcept {
     g_reclaim_hook = fn;
 }
 static thread_local bool t_in_reclaim = false;
+// The reason of this thread's latest execution-plan refusal, quiet or not
+// (VmmSpace::last_refusal_cause): the ladder's final report names it.
+static thread_local const char* t_last_refusal = "";
 
 // Round-6 fence-sweep hook (see the header): lifts the vacate fences whose
 // events have fired so the rung terminals' fence census is current BEFORE
@@ -2561,6 +2564,8 @@ void VmmSpace::log_execution_refusal_locked_(const char* why, const std::shared_
     } catch (...) {}
 }
 
+const char* VmmSpace::last_refusal_cause() noexcept { return t_last_refusal; }
+
 bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
                                       ExecutionKind kind, std::size_t bytes, bool quiet) const noexcept {
     const auto held = execution_held_locked_();
@@ -2568,6 +2573,7 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     if (held > budget()) {
         // The card is committed past its budget already: nothing more is
         // funded, inside a plan or not.
+        t_last_refusal = "card already committed past its budget";
         if (!quiet)
             log_execution_refusal_locked_("card already committed past its budget", owner,
                                           static_cast<std::size_t>(kind), bytes, held);
@@ -2576,6 +2582,7 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     if (!owner) return true; // The selected span is checked before its mapping can begin.
     const auto found = execution_claims_.find(*owner);
     if (found == execution_claims_.end() || found->second.owner != owner) {
+        t_last_refusal = "owner holds no execution claim on this card";
         if (!quiet)
             log_execution_refusal_locked_("owner holds no execution claim on this card", owner,
                                           static_cast<std::size_t>(kind), bytes, held);
@@ -2601,6 +2608,7 @@ bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& 
     // failed allocation (the first form grew the budget here and leaked it
     // into admission whenever the caller failed afterwards).
     if (bytes - remaining.bytes[index] <= budget() - held) return true;
+    t_last_refusal = "the allocation passes its plan and the card cannot fund the overdraft";
     if (quiet) return false;
     try {
         const auto usage = execution_usage_.find(*owner);
@@ -2646,6 +2654,7 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
         if (const auto held = execution_held_locked_(); held > budget()) {
             // Refused after the charge: this span's edge granules, or another
             // population's granule floor, took held past the budget.
+            t_last_refusal = "funding the span and its edge granules passes the budget";
             if (!quiet)
                 log_execution_refusal_locked_("funding the span and its edge granules passes the budget", owner,
                                               index, span.bytes, held);

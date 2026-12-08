@@ -218,6 +218,18 @@ torch::Tensor sample_er_sde_rf(
     at::Generator* generator,
     double s_noise, int max_stage, double first_sigma);
 
+// LCM for RECTIFIED-FLOW models (ComfyUI sample_lcm): each step takes the
+// model's prediction of the clean sample and noises it afresh to the next sigma
+// (x = sigma_next * noise + (1 - sigma_next) * denoised, the CONST model's
+// noise_scaling); the last step returns the prediction itself. One model call a
+// step. What step-distilled ("turbo") flow models are sampled with: the
+// distillation trains the model to land on x0 from any sigma, which this takes
+// at face value. Flow-match only.
+torch::Tensor sample_lcm_rf(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator);
+
 // Heun's method (Karras et al. 2022, Algorithm 2). Same churn parameters as
 // sample_euler; no-op at A1111's defaults.
 torch::Tensor sample_heun(

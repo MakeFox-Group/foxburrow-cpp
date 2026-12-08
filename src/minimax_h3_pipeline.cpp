@@ -826,7 +826,9 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     const std::string& sampler, double audio_scale, const H3VelocityFn& velocity) {
     const auto key = normalize_sampler_key(sampler);
     const bool euler = key == "euler";
-    if (key == "ersde") {
+    if (key == "ersde" || key == "lcm") {
+        // The two samplers that take a denoiser (the model's clean-sample prediction) rather than the
+        // velocity: video and audio packed into one row, so one call carries both.
         const auto vshape = x_v.sizes().vec(), ashape = x_a.sizes().vec();
         const auto vn = x_v.numel();
         auto packed = torch::cat({x_v.reshape({1, -1}), x_a.reshape({1, -1})}, 1);
@@ -841,7 +843,9 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
         };
         // H3 keeps its established first-sigma offset; ComfyUI would use its
         // model's percent_to_sigma(1e-4) here (the Anima path does).
-        auto out = sample_er_sde_rf(packed, schedule, denoise, nullptr, 1.0, 3, 1.0 - 1e-4);
+        // (LCM: the sampler step-distilled H3 models are made for, e.g. 10Eros-Max's 8-step turbo)
+        auto out = key == "lcm" ? sample_lcm_rf(packed, schedule, denoise, nullptr)
+                                : sample_er_sde_rf(packed, schedule, denoise, nullptr, 1.0, 3, 1.0 - 1e-4);
         x_v = out.narrow(1, 0, vn).reshape(vshape);
         x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
     } else {
@@ -1263,10 +1267,11 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     }();
     const auto& sig = refining ? refine_inputs->sigmas : first_inputs.sigmas;
 
-    // INTEGRATOR. Three are implemented: res_multistep (the default; what
+    // INTEGRATOR. Four are implemented: res_multistep (the default; what
     // ComfyUI's official templates and the NVFP4 release specify), euler (what
-    // the turbo LoRA's author ships and validates), and er_sde. All are ONE
-    // model eval per step, so the choice does not affect timing.
+    // the turbo LoRA's author ships and validates), er_sde, and lcm (what the
+    // step-distilled merges such as 10Eros-Max recommend). All are ONE model eval
+    // per step, so the choice does not affect timing.
     //
     // Resolved HERE, before the ladder log, so the log names the integrator
     // that actually runs. Previously an unrecognised name ("euler_a", "dpm++")
@@ -1275,13 +1280,14 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     const std::string samp_key = normalize_sampler_key(req.sampler);
     const bool use_euler  = samp_key == "euler";
     const bool use_ersde  = samp_key == "ersde";
-    const bool samp_known = samp_key.empty() || use_euler || use_ersde
+    const bool use_lcm    = samp_key == "lcm";
+    const bool samp_known = samp_key.empty() || use_euler || use_ersde || use_lcm
                          || samp_key == "resmultistep";
     if (!samp_known)
         spdlog::warn("[minimax-h3] sampler '{}' is not implemented for this family "
-                     "(euler | res_multistep | er_sde) -- running res_multistep",
+                     "(euler | res_multistep | er_sde | lcm) -- running res_multistep",
                      req.sampler);
-    const char* samp_name = use_euler ? "euler" : use_ersde ? "er_sde" : "res_multistep";
+    const char* samp_name = use_euler ? "euler" : use_ersde ? "er_sde" : use_lcm ? "lcm" : "res_multistep";
     {
         std::string lad;
         for (double s : sig) {

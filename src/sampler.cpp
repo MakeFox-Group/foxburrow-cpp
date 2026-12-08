@@ -350,10 +350,16 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // packed latent if audio is carried onto the video schedule. larryvrh's
         // turbo sampler steps each stream on its own clock instead, so there is
         // no single tensor for er_sde to integrate.
+        // LCM is what step-distilled merges (10Eros-Max's 8-step turbo) are sampled
+        // with. It drives the packed latent, which is exact here: the carried audio
+        // is an ordinary flow latent on the video schedule (sigma*noise +
+        // (1-sigma)*scale*x0, minimax_h3_dit.cpp), so re-noising it with unit noise
+        // at the next video sigma is what LCM's CONST noise scaling does.
         m["h3"]     = { {"euler",         "",     "Euler",                false},
                         {"euler",         "beta", "Euler (Beta)",         false},
                         {"res_multistep", "",     "RES Multistep",        false},
-                        {"res_multistep", "beta", "RES Multistep (Beta)", false} };
+                        {"res_multistep", "beta", "RES Multistep (Beta)", false},
+                        {"lcm",           "",     "LCM",                  false} };
         return m;
     }();
     return kMenu;
@@ -609,6 +615,29 @@ torch::Tensor sample_er_sde_rf(
             x = x + (alpha_t * s_noise_eff * noise_term) * noise;
         }
         old_denoised = denoised;
+    }
+    return x;
+}
+
+// ComfyUI sample_lcm with CONST (flow) model sampling: noise_scaling(sigma, noise,
+// latent) = sigma * noise + (1 - sigma) * latent.
+torch::Tensor sample_lcm_rf(
+    const torch::Tensor& x_init,
+    const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator)
+{
+    auto x = x_init.clone();
+    const int64_t N = sigmas.size(0) - 1;
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
+    for (int64_t i = 0; i < N; ++i) {
+        if (!x_init.is_meta()) report_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
+        const double s = sig_cpu[i].item<double>(), s_next = sig_cpu[i + 1].item<double>();
+        x = denoise(x, s);
+        if (s_next > 0.0) {
+            auto noise = randn_like_gen(x, generator);
+            x = noise * s_next + x * (1.0 - s_next);
+        }
     }
     return x;
 }

@@ -539,8 +539,13 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             torch::Tensor grid;
             // (as the pipeline: the checkpoint's own curve when it carries one, else the grid file)
             if (!prepared->loras.empty()) {
-                const auto table = weights.get("adaln_t_table"), mean = weights.get("adaln_mean");
-                if (table && mean && weights.get("adaln_basis") && !table->shape.empty() && !mean->shape.empty()) {
+                const auto table = weights.get("adaln_t_table"), mean = weights.get("adaln_mean"),
+                           basis = weights.get("adaln_basis");
+                if (table && mean && basis) {
+                    // (the same fit the loader demands, so a checkpoint that cannot load is refused here)
+                    if (table->shape.size() != 2 || basis->shape.size() != 2 || mean->shape.size() != 1
+                        || table->shape[1] != basis->shape[0] || basis->shape[1] != mean->shape[0])
+                        throw std::runtime_error("minimax-h3: adaln_basis/adaln_mean/adaln_t_table do not fit together");
                     // (its shape only: the planner traces, and minimax_h3_curve_grid_from_dit's product is
                     // [table rows, mean width])
                     grid = torch::empty({table->shape.front(), mean->shape.front()},

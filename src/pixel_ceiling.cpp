@@ -169,11 +169,7 @@ Outcome work_out_card(State& s, const PixelCeilingRequest& request, const std::s
     c10::cuda::set_device(static_cast<c10::DeviceIndex>(card.cuda_index()));
     // (kernels this planning loads are no running stage's first run, for as
     // long as it plans)
-    struct Foreign {
-        Gpu& card;
-        explicit Foreign(Gpu& c) : card(c) { card.begin_foreign_activity(); }
-        ~Foreign() { card.end_foreign_activity(); }
-    } foreign{card};
+    const Gpu::ForeignActivity foreign(card);
     const auto begin = std::chrono::steady_clock::now();
     const int max_edge = card.max_output_edge() > 0 ? card.max_output_edge() : 4096;
     // Square, tall and wide: the most pixels any of them fits is the ceiling.

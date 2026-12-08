@@ -482,6 +482,16 @@ public:
     // running stage's own, nor that of one starting meanwhile.
     void begin_foreign_activity();
     void end_foreign_activity();
+    // For as long as it lives.
+    class ForeignActivity {
+    public:
+        explicit ForeignActivity(Gpu& card) : card_(card) { card_.begin_foreign_activity(); }
+        ~ForeignActivity() { card_.end_foreign_activity(); }
+        ForeignActivity(const ForeignActivity&) = delete;
+        ForeignActivity& operator=(const ForeignActivity&) = delete;
+    private:
+        Gpu& card_;
+    };
     [[nodiscard]] bool video_awaited() const;
     // Draining for an image family (SchedulerDriver::reconcile_image_family_demand):
     // jobs of that family wait at the bot with no opening anywhere, this card

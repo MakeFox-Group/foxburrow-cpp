@@ -861,12 +861,21 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     // as its durable part, the forward's tensors as its working memory.
     // (the kernels this load's forward makes the driver load are the tagger's:
     // no stage running on the card meanwhile counts as alone, and they are
-    // charged below, not left for the next stage's accounting to pick up)
-    struct Foreign {
-        Gpu& card;
-        explicit Foreign(Gpu& c) : card(c) { card.begin_foreign_activity(); }
-        ~Foreign() { card.end_foreign_activity(); }
-    } foreign{card};
+    // charged as it ends, not left for the next stage's accounting to pick up)
+    const Gpu::ForeignActivity foreign(card);
+    // (charged however the load leaves: a forward that threw may have loaded
+    // them all the same)
+    struct Account {
+        int cuda;
+        ~Account() {
+            try {
+                account_native_code(cuda, "tag", false);
+            } catch (const std::exception& error) {
+                try { spdlog::warn("[native-code] cuda:{} accounting after the tagger's load failed: {}", cuda, error.what()); }
+                catch (...) {}
+            } catch (...) {}
+        }
+    } account{card.cuda_index()};
     fb::ExecutionScope execution_scope(execution);
     const auto tagger = prepared->copy_on(card).ptr_as<Tagger>();
     if (!tagger) throw std::runtime_error("the tagger's device copy could not be made");
@@ -895,11 +904,6 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     stream.synchronize();
     if (!scores.defined() || !torch::isfinite(scores).all().item<bool>())
         throw std::runtime_error("the tagger's first forward on this card returned non-finite scores");
-    try {
-        account_native_code(card.cuda_index(), "tag", false);
-    } catch (const std::exception& error) {
-        spdlog::warn("[native-code] cuda:{} accounting after the tagger's load failed: {}", card.cuda_index(), error.what());
-    }
 }
 
 namespace {

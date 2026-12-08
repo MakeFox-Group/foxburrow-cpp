@@ -63,8 +63,26 @@ bool gpu_stage_allowed(int lane, const Stage& stage) {
     return model.label.empty() || gpu_model_allowed(lane, model.label);
 }
 
+bool stage_could_run_on(const Stage& stage, const Gpu& card) {
+    if (card.power_status() != Gpu::Power::Online || card.defragging() || !card.training_owner().empty())
+        return false;
+    const auto owner = WorkQueue::instance().get_job(stage.job_id());
+    const auto pin = owner ? owner->pinned_gpu() : std::nullopt;
+    // (placement's own per-lane rule: the op, the stage's models and LoRAs, on one lane)
+    if (std::ranges::none_of(card.lane_indices(), [&](int lane) {
+            return (!pin || *pin == lane) && gpu_stage_allowed(lane, stage);
+        })) return false;
+    const int edge = card.max_output_edge();
+    if (edge > 0 && stage.footprint_edge() > static_cast<std::size_t>(edge)) return false;
+    if (const auto* generate = dynamic_cast<const GenerateJob*>(owner.get())) {
+        const auto shape = dit_shape_for(generate->params(), generate->family());
+        if (shape && dit_never_fits(card.cuda_index(), *shape, card.placeable_vram())) return false;
+    }
+    return true;
+}
+
 bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
-                         double streamed_ms, std::string& why, int* wait_for) {
+                         double streamed_ms, std::string& why, int* wait_for, const Stage* asked) {
     if (wait_for) *wait_for = -1;
     if (!Gpus::initialised()) { why = "no cards"; return false; }
     auto& gpus = Gpus::instance();
@@ -130,28 +148,16 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
     //    running stages: a lower bound (a card between a job's stages, or idle,
     //    counts as free now), so a "stream" verdict is never a guess in its
     //    favour. With no other card for the op, streaming here is the only way.
-    //    Only a card this job's stage could actually be placed on counts: a
-    //    "wait" for one it can never use (its pin elsewhere, a model the card
-    //    denies, a DiT that never fits it, a training job's, defragging) would
-    //    wait forever, and keep that card from every other video meanwhile.
+    //    Only a card the stage could actually be placed on counts
+    //    (stage_could_run_on): a "wait" for one it can never use would wait
+    //    forever, and keep that card from every other video meanwhile.
     double soonest_free_ms = std::numeric_limits<double>::infinity();
     int soonest = -1;
-    const auto owner = wq.get_job(job_id);
-    const auto* generate = dynamic_cast<const GenerateJob*>(owner.get());
-    const auto could_take = [&](const Gpu& other) {
-        if (other.defragging() || !other.training_owner().empty()) return false;
-        if (!generate) return true;
-        if (const auto pin = generate->pinned_gpu();
-            pin && (*pin < 0 || *pin >= static_cast<int>(gpus.lane_count())
-                    || gpus.lane(*pin).card().cuda_index() != other.cuda_index())) return false;
-        if (!on_card(other, [&](int lane) { return gpu_model_allowed(lane, generate->params().model); })) return false;
-        const auto shape = dit_shape_for(generate->params(), generate->family());
-        return !shape || !dit_never_fits(other.cuda_index(), *shape, other.placeable_vram());
-    };
     for (const auto* other : gpus.all()) {
         if (other->cuda_index() == card.cuda_index() || other->power_status() != Gpu::Power::Online) continue;
         if (!on_card(*other, [&](int lane) { return gpu_op_allowed(lane, op_tag); })) continue;
-        if (!could_take(*other)) continue;
+        if (asked ? !stage_could_run_on(*asked, *other) : (other->defragging() || !other->training_owner().empty()))
+            continue;
         double busy_ms = 0.0;
         for (const auto& quote : other->stage_completion_quotes()) busy_ms = std::max(busy_ms, quote.remaining_ms);
         if (busy_ms < soonest_free_ms) { soonest_free_ms = busy_ms; soonest = other->cuda_index(); }
@@ -172,24 +178,45 @@ bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::
 
 namespace {
 // The card each stage's latest "wait" verdict on each card waits for
-// (gate_streamed_plans): stage id -> evaluated card -> awaited card. What keeps
-// those cards for the stage (stream_wait_cards). Per evaluated card, because
-// several cards' verdicts are reached in parallel and each stands on its own.
+// (gate_streamed_plans): stage id -> its job and evaluated card -> awaited
+// card. What keeps those cards for the stage (publish_video_keeps). Per
+// evaluated card, because several cards' verdicts are reached in parallel and
+// each stands on its own.
+struct StreamWait {
+    std::string job_id;
+    std::map<int, int> awaited;
+};
 std::mutex stream_wait_mu;
-std::unordered_map<std::string, std::map<int, int>> stream_waits;
+std::unordered_map<std::string, StreamWait> stream_waits;
 }
 
-std::vector<int> stream_wait_cards(const std::string& stage_id) {
+void publish_video_keeps(std::unordered_map<int, std::vector<std::string>> keeps,
+                         const std::function<void(Gpu&, std::vector<std::string>)>& apply) {
+    if (!Gpus::initialised()) return;
+    auto& gpus = Gpus::instance();
+    // Under the records' lock from reading to publishing: a verdict a claim
+    // reaches meanwhile is recorded before or after this, never lost between.
+    // (Lock order: stream_wait_mu, then the queue's and the cards' own.)
     std::lock_guard lock(stream_wait_mu);
-    std::vector<int> cards;
-    if (const auto found = stream_waits.find(stage_id); found != stream_waits.end())
-        for (const auto& [evaluated, awaited] : found->second) cards.push_back(awaited);
-    return cards;
-}
-
-void retain_stream_waits(const std::unordered_set<std::string>& stage_ids) {
-    std::lock_guard lock(stream_wait_mu);
-    std::erase_if(stream_waits, [&](const auto& item) { return !stage_ids.count(item.first); });
+    for (auto it = stream_waits.begin(); it != stream_waits.end();) {
+        std::shared_ptr<Stage> stage;
+        for (const auto& candidate : WorkQueue::instance().stages_of(it->second.job_id))
+            if (candidate && candidate->id() == it->first) stage = candidate;
+        // (only a stage still waiting to be placed keeps anything)
+        if (!stage || stage->state() != StageState::Ready) {
+            it = stream_waits.erase(it);
+            continue;
+        }
+        for (const auto& [evaluated, awaited] : it->second.awaited)
+            for (auto* card : gpus.all())
+                if (card->cuda_index() == awaited && stage_could_run_on(*stage, *card))
+                    keeps[awaited].push_back(it->second.job_id);
+        ++it;
+    }
+    for (auto* card : gpus.all()) {
+        const auto found = keeps.find(card->cuda_index());
+        apply(*card, found == keeps.end() ? std::vector<std::string>{} : std::move(found->second));
+    }
 }
 
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
@@ -208,23 +235,33 @@ void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::
         streamed_ms = selection->plan.compute_ms + selection->transfer_cost_ms + selection->eviction_cost_ms;
     std::string why;
     int wait_for = -1;
-    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why, &wait_for);
+    std::shared_ptr<Stage> stage;
+    for (const auto& candidate : WorkQueue::instance().stages_of(job_id))
+        if (candidate && candidate->id() == stage_id) stage = candidate;
+    const bool stream = stream_clearly_best(card, job_id, op_tag, streamed_ms, why, &wait_for, stage.get());
     if (!stream) std::erase_if(plans, gated);
     // (a probe that only asks -- the video drain's -- records, keeps and says nothing)
     if (!record) return;
     // A "wait" for another card keeps that card for this stage, from now: no
     // other video starts there first (glucose 2026-12-08, H3 job 35243856 took
-    // the 5090 that LTX job 35243844's DiT was waiting for). The scheduler tick
-    // drops it once the stage is no longer waiting (retain_stream_waits).
+    // the 5090 that LTX job 35243844's DiT was waiting for). Only a definite
+    // verdict changes the record: "stream" ends this card's wait, "wait for X"
+    // sets it; a verdict that could not be reached (unpriced, or work that only
+    // this card can do) leaves it as it was. The scheduler tick forgets it once
+    // the stage is no longer waiting (publish_video_keeps).
     {
         std::lock_guard lock(stream_wait_mu);
-        if (wait_for >= 0) stream_waits[stage_id][card.cuda_index()] = wait_for;
-        else if (const auto found = stream_waits.find(stage_id); found != stream_waits.end()) {
-            found->second.erase(card.cuda_index());
-            if (found->second.empty()) stream_waits.erase(found);
+        if (wait_for >= 0) {
+            auto& entry = stream_waits[stage_id];
+            entry.job_id = job_id;
+            entry.awaited[card.cuda_index()] = wait_for;
+        } else if (stream) {
+            if (const auto found = stream_waits.find(stage_id); found != stream_waits.end()) {
+                found->second.awaited.erase(card.cuda_index());
+                if (found->second.awaited.empty()) stream_waits.erase(found);
+            }
         }
     }
-    // (by job id: nothing is looked up here, where a caller may hold the queue)
     if (wait_for >= 0 && Gpus::initialised()) Gpus::instance().card(wait_for).keep_for_video(job_id);
     // Said when the verdict for this stage on this card changes, not every tick.
     static std::mutex said_mutex;

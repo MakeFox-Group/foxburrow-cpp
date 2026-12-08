@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <string>
 #include <variant>
@@ -134,13 +135,20 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 // times kStreamWhenBestMargin. `why` says which way and why.
 inline constexpr double kStreamWhenBestMargin = 1.25;
 // `wait_for`: on a "wait" because another card is free sooner, that card; else -1.
+// `stage`: the stage asked about, so only cards it could run on are waited for.
 bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
-                         double streamed_ms, std::string& why, int* wait_for = nullptr);
-// The cards a stage's latest stream verdicts wait for (gate_streamed_plans); the
-// scheduler tick keeps it for the stage's job (Gpu::set_video_awaited_by) while
-// the stage is still waiting, and forgets every other stage's (retain).
-std::vector<int> stream_wait_cards(const std::string& stage_id);
-void retain_stream_waits(const std::unordered_set<std::string>& stage_ids);
+                         double streamed_ms, std::string& why, int* wait_for = nullptr,
+                         const Stage* stage = nullptr);
+// Whether placement could ever put `stage` on `card` as things stand: online,
+// not defragging or a training job's, a lane that allows the stage (its pin's,
+// if pinned), its output edge, and a DiT that is not known never to fit.
+bool stage_could_run_on(const Stage& stage, const Gpu& card);
+// The scheduler tick's publication of every card's kept-for list: `keeps`
+// (cards held until a verdict comes) plus the cards that stages still Ready
+// wait for by their stream verdicts (records of other stages forgotten); each
+// card handed to `apply` with its list, all under the records' lock.
+void publish_video_keeps(std::unordered_map<int, std::vector<std::string>> keeps,
+                         const std::function<void(Gpu&, std::vector<std::string>)>& apply);
 // Drops `card`'s gated streamed plans from `plans` unless streaming is clearly
 // best now (priced as the card would select among them), logging
 // [stream-decision] when the verdict for the stage changes. Placement, the

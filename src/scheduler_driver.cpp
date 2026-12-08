@@ -506,12 +506,9 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     std::unordered_set<std::string> live;
     std::unordered_map<int, std::size_t> assigned;
     std::unordered_set<int> held_cards;   // held for a stream verdict (see below)
-    // Cards a video's next stage waits for, by card, by job id
-    // (Gpu::set_video_awaited_by): a stream verdict's "wait for that card", or
-    // a card held until the verdict comes.
+    // Cards held for a video until its stream verdict comes, by card, by job
+    // id (Gpu::set_video_awaited_by; publish_video_keeps adds the verdicts').
     std::unordered_map<int, std::vector<std::string>> awaited;
-    std::unordered_set<std::string> waiting_stages;   // Ready stages of live videos
-    std::vector<std::pair<std::string, std::string>> ready_stages;   // (job id, stage id)
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -584,7 +581,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     // for a video that will wait for another card anyway.
                     // (what keeps a card for the stage is the verdict the stage
                     // actually got, recorded by gate_streamed_plans: see
-                    // stream_wait_cards. This probe only moves the drain, and
+                    // publish_video_keeps. This probe only moves the drain, and
                     // records, keeps and logs nothing.)
                     auto usable = alternatives;
                     gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable,
@@ -623,11 +620,6 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         if (!job || !family_is_video(job->family())) continue;
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
         live.insert(key);
-        for (const auto& stage : wq.stages_of(job->id())) {
-            if (!stage || stage->state() != StageState::Ready) continue;
-            waiting_stages.insert(stage->id());
-            ready_stages.emplace_back(job->id(), stage->id());
-        }
         // Once execution has established a durable reservation, it is the
         // authority. Follow migrations instead of leaving the old drain card
         // blocked while the job actually owns another card.
@@ -793,23 +785,14 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     std::erase_if(video_hold_card_, [&](const auto& item) {
         return !live.count(item.first);
     });
-    // A stage whose stream verdict said "wait for that card" keeps that card
-    // while it is still waiting (gate_streamed_plans records the verdicts the
-    // stage actually got: stream_wait_cards). Read after the drain work above,
-    // so a verdict reached during it is kept too, not wiped until next tick.
-    for (const auto& [job_id, stage_id] : ready_stages)
-        for (const int card : stream_wait_cards(stage_id))
-            if (std::ranges::any_of(gpus.all(), [&](const Gpu* gpu) {
-                    return gpu->cuda_index() == card && gpu->power_status() == Gpu::Power::Online;
-                }))
-                awaited[card].push_back(job_id);
-    retain_stream_waits(waiting_stages);
-    for (auto* card : gpus.all()) {
-        const auto found = awaited.find(card->cuda_index());
-        const bool kept = found != awaited.end();
-        card->set_video_demanded(assigned[card->cuda_index()] > 0 || held_cards.count(card->cuda_index()) > 0 || kept);
-        card->set_video_awaited_by(kept ? std::move(found->second) : std::vector<std::string>{});
-    }
+    // Each card's kept-for list: the holds above, plus the cards stages still
+    // Ready wait for by the stream verdicts they actually got (gate_streamed_plans),
+    // read after the drain work above so a verdict reached during it is kept.
+    publish_video_keeps(std::move(awaited), [&](Gpu& card, std::vector<std::string> kept) {
+        card.set_video_demanded(assigned[card.cuda_index()] > 0 || held_cards.count(card.cuda_index()) > 0
+                                || !kept.empty());
+        card.set_video_awaited_by(std::move(kept));
+    });
     {
         std::unordered_map<std::string, VideoCards> published;
         for (const auto& [key, card] : video_drain_card_) published[key].drain = card;

@@ -136,20 +136,22 @@ inline constexpr double kStreamWhenBestMargin = 1.25;
 // `wait_for`: on a "wait" because another card is free sooner, that card; else -1.
 bool stream_clearly_best(const Gpu& card, const std::string& job_id, const std::string& op_tag,
                          double streamed_ms, std::string& why, int* wait_for = nullptr);
-// The card a stage's latest stream verdict waits for (gate_streamed_plans); the
+// The cards a stage's latest stream verdicts wait for (gate_streamed_plans); the
 // scheduler tick keeps it for the stage's job (Gpu::set_video_awaited_by) while
 // the stage is still waiting, and forgets every other stage's (retain).
-std::optional<int> stream_wait_card(const std::string& stage_id);
+std::vector<int> stream_wait_cards(const std::string& stage_id);
 void retain_stream_waits(const std::unordered_set<std::string>& stage_ids);
 // Drops `card`'s gated streamed plans from `plans` unless streaming is clearly
 // best now (priced as the card would select among them), logging
 // [stream-decision] when the verdict for the stage changes. Placement, the
 // claim and the video drain all filter through this.
 // `upcoming`: the card's queued component uses, when the caller already worked them out.
+// `record` false: a probe that only asks (records no wait, keeps no card, logs nothing).
 void gate_streamed_plans(const Gpu& card, const std::string& job_id, const std::string& stage_id,
                          const std::string& op_tag, int copy_lane, const ComponentDemandSnapshot* demand,
                          std::vector<StageResourcePlan>& plans,
-                         const UpcomingComponentUses* upcoming = nullptr);
+                         const UpcomingComponentUses* upcoming = nullptr,
+                         bool record = true);
 
 void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn);
 bool gpu_model_allowed(int lane, const std::string& model);

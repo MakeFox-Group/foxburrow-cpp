@@ -511,6 +511,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     // a card held until the verdict comes.
     std::unordered_map<int, std::vector<std::string>> awaited;
     std::unordered_set<std::string> waiting_stages;   // Ready stages of live videos
+    std::vector<std::pair<std::string, std::string>> ready_stages;   // (job id, stage id)
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -583,9 +584,11 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                     // for a video that will wait for another card anyway.
                     // (what keeps a card for the stage is the verdict the stage
                     // actually got, recorded by gate_streamed_plans: see
-                    // stream_wait_card. This probe only moves the drain.)
+                    // stream_wait_cards. This probe only moves the drain, and
+                    // records, keeps and logs nothing.)
                     auto usable = alternatives;
-                    gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable);
+                    gate_streamed_plans(card, job.id(), stage->id(), stage->op_tag(), 0, nullptr, usable,
+                                        nullptr, /*record=*/false);
                     const bool usable_fits = std::ranges::any_of(usable, [&](const StageResourcePlan& plan) {
                         return plan.complete && (capacity == 0 || plan.total_bytes() <= capacity);
                     });
@@ -620,13 +623,10 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
         if (!job || !family_is_video(job->family())) continue;
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
         live.insert(key);
-        // A stage whose stream verdict said "wait for that card" keeps that
-        // card while it is still waiting (gate_streamed_plans records the
-        // verdict the stage actually got; stream_wait_card).
         for (const auto& stage : wq.stages_of(job->id())) {
             if (!stage || stage->state() != StageState::Ready) continue;
             waiting_stages.insert(stage->id());
-            if (const auto card = stream_wait_card(stage->id())) awaited[*card].push_back(job->id());
+            ready_stages.emplace_back(job->id(), stage->id());
         }
         // Once execution has established a durable reservation, it is the
         // authority. Follow migrations instead of leaving the old drain card
@@ -793,6 +793,16 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     std::erase_if(video_hold_card_, [&](const auto& item) {
         return !live.count(item.first);
     });
+    // A stage whose stream verdict said "wait for that card" keeps that card
+    // while it is still waiting (gate_streamed_plans records the verdicts the
+    // stage actually got: stream_wait_cards). Read after the drain work above,
+    // so a verdict reached during it is kept too, not wiped until next tick.
+    for (const auto& [job_id, stage_id] : ready_stages)
+        for (const int card : stream_wait_cards(stage_id))
+            if (std::ranges::any_of(gpus.all(), [&](const Gpu* gpu) {
+                    return gpu->cuda_index() == card && gpu->power_status() == Gpu::Power::Online;
+                }))
+                awaited[card].push_back(job_id);
     retain_stream_waits(waiting_stages);
     for (auto* card : gpus.all()) {
         const auto found = awaited.find(card->cuda_index());

@@ -507,6 +507,7 @@ add_library(foxburrow_core STATIC
     src/fp8_native.cpp
     src/meta_operator_plan.cpp
     src/sampler.cpp
+    src/comfy_quant.cpp
     src/brownian_tree.cpp
     src/image_io.cpp
     src/image_preparation.cpp

@@ -115,9 +115,8 @@ torch::Tensor video_grid(int64_t vt, const torch::Tensor& frame, double cursor) 
 // tensor holding JSON, e.g.
 //   {"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}
 //
-// Parsed with a scan rather than a JSON library because that is the entire
-// grammar we accept, and because a malformed blob must fall back to the default
-// loudly rather than throw during a model load.
+// Read by the shared comfy_quant reader (int8cr::convrot_group_from_json), which
+// falls back to the default LOUDLY on a blob that is not JSON or names no group.
 //
 // Defaulting silently would be the dangerous failure: the group size decides
 // WHICH 256 channels get mixed together, so a wrong one produces a model that
@@ -146,8 +145,13 @@ int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
 // noise. A blob naming any other grouped format is refused. Kijai's experimental W4A8 exports
 // carry no blob: 4-bit, the group from the shapes, ConvRot at its default.
 struct GroupedInt8Spec { int bits = 4; int64_t group = 16; int64_t convrot = foxburrow::int8cr::kGroupSize; };
+// Everything is checked before a byte is uploaded: the format, the packed width against K and
+// the bits, K against the layer's own input width (in_features, as ComfyUI checks _orig_shape),
+// no codebook on a 6-bit layer, and a ConvRot group of 256, the only one the activation-side
+// rotation runs (a different one used to load and fail at the first step).
+// (in_features < 0: not checked -- the config reader, which is working out the width itself)
 GroupedInt8Spec grouped_int8_spec_of(const WeightSource& f, const std::string& base,
-                                     int64_t packed_cols, int64_t srel_cols) {
+                                     int64_t packed_cols, int64_t srel_cols, int64_t in_features = -1) {
     GroupedInt8Spec s;
     if (srel_cols <= 0) throw std::runtime_error("minimax-h3: " + base + ".weight_s_rel has no groups");
     if (!f.get(base + ".comfy_quant")) {
@@ -155,26 +159,32 @@ GroupedInt8Spec grouped_int8_spec_of(const WeightSource& f, const std::string& b
             throw std::runtime_error("minimax-h3: " + base + ": packed width " + std::to_string(packed_cols)
                                      + " is not a whole number of 4-bit groups over " + std::to_string(srel_cols));
         s.group = (packed_cols * 2) / srel_cols;
-        return s;
+    } else {
+        auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
+        const auto q = foxburrow::int8cr::parse_comfy_quant(
+            reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()), static_cast<std::size_t>(blob.numel()), base);
+        if (q.format == "asym_w4a8_int8")   s.bits = 4;
+        else if (q.format == "w6a8_int8")   s.bits = 6;
+        else throw std::runtime_error("minimax-h3: " + base + " is grouped-int8 format '" + q.format
+                                      + "', which this engine does not run (asym_w4a8_int8, w6a8_int8)");
+        s.group = q.group_size;
+        s.convrot = q.convrot_group;
+        if (s.group <= 0 || s.group % 2 != 0)
+            throw std::runtime_error("minimax-h3: " + base + ": group_size " + std::to_string(s.group) + " is not even");
+        if (s.bits == 6 && f.get(base + ".weight_codebook"))
+            throw std::runtime_error("minimax-h3: " + base + " is w6a8_int8 but carries a codebook");
     }
-    auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
-    const std::string text(reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
-                           static_cast<std::size_t>(blob.numel()));
-    const auto j = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
-    if (j.is_discarded() || !j.is_object())
-        throw std::runtime_error("minimax-h3: " + base + ".comfy_quant is not JSON: " + text);
-    const auto format = j.value("format", std::string{});
-    if (format == "asym_w4a8_int8")   s.bits = 4;
-    else if (format == "w6a8_int8")   s.bits = 6;
-    else throw std::runtime_error("minimax-h3: " + base + " is grouped-int8 format '" + format
-                                  + "', which this engine does not run (asym_w4a8_int8, w6a8_int8)");
-    s.group = j.value("group_size", int64_t{16});
-    s.convrot = j.value("convrot_groupsize", foxburrow::int8cr::kGroupSize);
     const int64_t k = srel_cols * s.group;
-    if (s.group <= 0 || s.convrot <= 0 || packed_cols * 8 != k * s.bits)
-        throw std::runtime_error("minimax-h3: " + base + " (" + format + "): packed width "
-                                 + std::to_string(packed_cols) + " does not hold K=" + std::to_string(k)
-                                 + " at " + std::to_string(s.bits) + " bits (group " + std::to_string(s.group) + ")");
+    if (packed_cols * 8 != k * s.bits)
+        throw std::runtime_error("minimax-h3: " + base + ": packed width " + std::to_string(packed_cols)
+                                 + " does not hold K=" + std::to_string(k) + " at " + std::to_string(s.bits)
+                                 + " bits (group " + std::to_string(s.group) + ")");
+    if (in_features >= 0 && k != in_features)
+        throw std::runtime_error("minimax-h3: " + base + ": K=" + std::to_string(k)
+                                 + " from its scales, the layer takes " + std::to_string(in_features));
+    if (s.convrot != foxburrow::int8cr::kGroupSize)
+        throw std::runtime_error("minimax-h3: " + base + ": ConvRot group " + std::to_string(s.convrot)
+                                 + ", the activation-side rotation runs " + std::to_string(foxburrow::int8cr::kGroupSize));
     return s;
 }
 
@@ -936,13 +946,18 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {
     const auto fc2 = f.get("blocks.0.mlp.fc2.weight");
     if (!fc2) throw std::runtime_error("minimax-h3: checkpoint missing "
                                        "'blocks.0.mlp.fc2.weight'");
-    // U8 = NVFP4 nibbles. I8 WITH a weight_s_rel sibling = W4A8 nibbles (the
-    // asym_w4a8_int8 export carries no dtype distinction from plain int8 --
-    // the grouped-scale tensor is its signature). Plain I8/BF16 stay unpacked.
-    const bool packed_in = (fc2->dtype == "U8")
-        || (fc2->dtype == "I8"
-            && f.get("blocks.0.mlp.fc2.weight_s_rel").has_value());
-    c.ffn            = dim("blocks.0.mlp.fc2.weight", 1) * (packed_in ? 2 : 1);
+    // fc2's ROWS are the model width and its input is ffn; its stored column
+    // count is ffn only when unpacked. U8 = NVFP4 nibbles (ffn/2). I8 with a
+    // weight_s_rel sibling = grouped int8, 4-bit (ffn/2) or 6-bit (3*ffn/4): its
+    // input width is the scale grid, groups x group_size, so it is read from
+    // there rather than from a bit depth assumed from the width. Plain I8/BF16
+    // stay unpacked.
+    if (auto srel = f.get("blocks.0.mlp.fc2.weight_s_rel"); fc2->dtype == "I8" && srel) {
+        const auto spec = grouped_int8_spec_of(f, "blocks.0.mlp.fc2", fc2->shape.at(1), srel->shape.at(1));
+        c.ffn = srel->shape.at(1) * spec.group;
+    } else {
+        c.ffn = dim("blocks.0.mlp.fc2.weight", 1) * (fc2->dtype == "U8" ? 2 : 1);
+    }
     c.time_embed_dim = dim("adaln_t_table", 1);
     c.adaln_grid     = dim("adaln_t_table", 0);
     c.rope_inv_len   = dim("rope.inv_freq", 0);
@@ -1063,15 +1078,13 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         if (we && srl && foxburrow::int8cr::has_int8_tensorcores(device)) {
             // GROUPED INT8: W4A8 (asym_w4a8_int8) or W6A8 (w6a8_int8), by the
             // layer's comfy_quant and its packed width (grouped_int8_spec_of).
-            const auto spec = grouped_int8_spec_of(f, base, we->shape.at(1), srl->shape.at(1));
+            const auto spec = grouped_int8_spec_of(f, base, we->shape.at(1), srl->shape.at(1), l->in_features_);
             auto qd   = transfer_prepared_tensor(f.materialize(wk), device);                       // I8 [N, K*bits/8]
             auto srel = transfer_prepared_tensor(f.materialize(base + ".weight_s_rel"), device);   // fp8 e4m3
             auto sch  = transfer_prepared_tensor(f.materialize(base + ".weight_s_channel").to(torch::kFloat32), device);
             torch::Tensor cb;
             if (f.get(base + ".weight_codebook"))
                 cb = transfer_prepared_tensor(f.materialize(base + ".weight_codebook").to(torch::kFloat32), device);
-            if (spec.bits == 6 && cb.defined())
-                throw std::runtime_error("minimax-h3: " + base + " is w6a8_int8 but carries a codebook");
             l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
                         std::move(cb), spec.group, spec.convrot);
             bind_inference_tensor(l->weight, at::empty({0},
@@ -1821,15 +1834,13 @@ void MinimaxH3DiTImpl::load_block(int i) {
             // GROUPED INT8 -- MUST mirror put_lin's branch (same reasoning as the
             // FP8 mirror below: this dispatch is separate and a block streamed
             // through it must land on the same arithmetic).
-            const auto spec = grouped_int8_spec_of(f, base, we->shape.at(1), srl->shape.at(1));
+            const auto spec = grouped_int8_spec_of(f, base, we->shape.at(1), srl->shape.at(1), l->in_features_);
             auto qd   = transfer_prepared_tensor(f.materialize(base + ".weight"), device_);
             auto srel = transfer_prepared_tensor(f.materialize(base + ".weight_s_rel"), device_);
             auto sch  = transfer_prepared_tensor(f.materialize(base + ".weight_s_channel").to(torch::kFloat32), device_);
             torch::Tensor cb;
             if (f.get(base + ".weight_codebook"))
                 cb = transfer_prepared_tensor(f.materialize(base + ".weight_codebook").to(torch::kFloat32), device_);
-            if (spec.bits == 6 && cb.defined())
-                throw std::runtime_error("minimax-h3: " + base + " is w6a8_int8 but carries a codebook");
             l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
                         std::move(cb), spec.group, spec.convrot);
         } else if (we && se && se2 && we->dtype == "U8"

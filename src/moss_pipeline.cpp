@@ -611,11 +611,32 @@ std::string dtype_of(const ModelSource& source, const std::string& key) {
     return entry ? entry->dtype : std::string{};
 }
 
+// MOSS's grouped-int8 layers are the 4-bit form with one scale per 16 columns (the
+// released files; the module shells are built that way: qwen35_encoder.cpp,
+// moss_dit.cpp). A row of any other width -- 6-bit (w6a8_int8) is 3K/4, another
+// group another K -- would be sized wrong by those shells, so it is refused here,
+// from the shapes, before anything is planned or loaded.
+void require_moss_w4_rows(const ModelSource& source) {
+    static constexpr std::string_view kSrel = ".weight_s_rel";
+    for (const auto& key : source.keys()) {
+        if (key.size() <= kSrel.size() || !key.ends_with(kSrel)) continue;
+        const auto base = key.substr(0, key.size() - kSrel.size());
+        const auto srel = source.get(key);
+        const auto weight = source.get(base + ".weight");
+        if (!srel || !weight || srel->shape.size() != 2 || weight->shape.size() != 2
+            || weight->shape[1] * 2 != srel->shape[1] * 16)
+            throw std::runtime_error("MOSS: " + base + " is not a 4-bit grouped-int8 layer with 16-column groups"
+                                     " (MOSS runs W4A8 g16 only; a 6-bit w6a8_int8 row is 3K/4 wide)");
+    }
+}
+
 MossDitConfig dit_config_of(const ModelSource& source) {
+    require_moss_w4_rows(source);
     return MossDitConfig::from_names(source.keys(), dtype_of(source, "layers.0.proj.qkv.weight"));
 }
 
 Qwen35Config text_config_of(const ModelSource& source) {
+    require_moss_w4_rows(source);
     return Qwen35Config::from_names(source.keys(), [&](const std::string& key) { return dtype_of(source, key); });
 }
 

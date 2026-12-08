@@ -56,37 +56,27 @@ inline constexpr int64_t kGroupSize = 256;
 // True iff `device` can run the int8 tensor-core GEMM this path needs.
 bool has_int8_tensorcores(torch::Device device);
 
-// ConvRot group size out of a layer's `comfy_quant` blob, which is JSON:
+// A layer's `comfy_quant` blob: a U8 tensor holding JSON, e.g.
 //   {"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}
-//
-// Scanned rather than parsed with a JSON library because that one integer is the
-// entire grammar we care about, and because a malformed blob must fall back
-// loudly rather than throw partway through a model load.
-//
-// The group size decides WHICH channels get mixed together, so a wrong value
-// does not fail — it loads, runs, and emits noise. Hence the warning on every
-// fallback rather than a silent default.
-inline int64_t convrot_group_from_json(const char* data, std::size_t len,
-                                       const std::string& who) {
-    const std::string js(data, len);
-    const auto key = js.find("convrot_groupsize");
-    if (key != std::string::npos) {
-        const auto colon = js.find(':', key);
-        if (colon != std::string::npos) {
-            std::size_t i = colon + 1;
-            while (i < js.size() && (js[i] == ' ' || js[i] == '"')) ++i;
-            int64_t v = 0;
-            bool any = false;
-            while (i < js.size() && js[i] >= '0' && js[i] <= '9') {
-                v = v * 10 + (js[i] - '0'); ++i; any = true;
-            }
-            if (any && v > 0) return v;
-        }
-    }
-    spdlog::warn("[int8-convrot] {}: no usable convrot_groupsize in comfy_quant; "
-                 "assuming {}", who, kGroupSize);
-    return kGroupSize;
-}
+//   {"format": "w6a8_int8", "group_size": 16, "convrot": true, "convrot_groupsize": 256}
+// Each value is read at the top level, then from a "params" object, as ComfyUI's
+// loader does (comfy/ops.py). The one reader of the blob for every loader.
+struct ComfyQuant {
+    std::string format;                 // "" when the blob names none
+    int64_t convrot_group = kGroupSize; // the ConvRot rotation group
+    bool    convrot_given = false;      // false: the blob names none, the default above
+    int64_t group_size    = 16;         // the grouped formats' scale group
+    bool    group_given   = false;
+};
+// Throws std::runtime_error naming `who` on JSON that is not an object or a value
+// of the wrong type (a group given as "16" or 16.0).
+ComfyQuant parse_comfy_quant(const char* data, std::size_t len, const std::string& who);
+
+// The ConvRot group alone, for the plain int8 loaders: a blob that is not JSON or
+// names no group falls back to kGroupSize LOUDLY (a warning naming the layer),
+// because the group decides WHICH channels get mixed together -- a wrong value
+// does not fail, it loads, runs and emits noise.
+int64_t convrot_group_from_json(const char* data, std::size_t len, const std::string& who);
 
 // FUSED online rotation + per-row int8 quantisation, one kernel, one pass.
 //

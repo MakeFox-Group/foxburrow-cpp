@@ -815,6 +815,19 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
 }
 
 namespace {
+// A slot's tensor is about to be freed on the calling thread, which may never
+// have entered CUDA: a cancel arrives on a websocket thread, and freeing a
+// card's tensor there made the driver log "No CUDA context is current to the
+// calling thread" at error level (glucose 2026-12-08 15:05, a job cancelled
+// mid-sample). The thread joins the tensor's card first (attach_cuda_thread).
+void attach_releasing_thread(const torch::Tensor& tensor) noexcept {
+    try {
+        if (tensor.defined() && tensor.is_cuda()) attach_cuda_thread(tensor.device().index());
+    } catch (...) {
+        // (the release goes on as it did before)
+    }
+}
+
 // EVERY ready_event DROP GOES THROUGH HERE (round-6 audit). Slot::ready_event
 // is a shared_ptr<void> whose deleter runs ~c10::cuda::CUDAEvent, which is
 // noexcept and opens a CUDAGuard (a C10_CUDA_CHECKed cudaSetDevice) before
@@ -1012,7 +1025,10 @@ void StageBus::clear() {
         std::unique_lock lock(mu_);
         slots_.swap(retired);
     }
-    for (auto& [key, slot] : retired) drop_event(slot.ready_event);
+    for (auto& [key, slot] : retired) {
+        attach_releasing_thread(slot.tensor);
+        drop_event(slot.ready_event);
+    }
 }
 
 void StageBus::clear_stages(const std::vector<std::string>& stage_ids) {
@@ -1029,7 +1045,10 @@ void StageBus::clear_stages(const std::vector<std::string>& stage_ids) {
             else ++it;
         }
     }
-    for (auto& node : retired) drop_event(node.mapped().ready_event);
+    for (auto& node : retired) {
+        attach_releasing_thread(node.mapped().tensor);
+        drop_event(node.mapped().ready_event);
+    }
 }
 
 }  // namespace foxburrow

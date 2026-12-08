@@ -1775,7 +1775,11 @@ bool VmmSpace::recarve_vacant_spans(const std::vector<Span>& sources, std::size_
         const auto& granule = granules_[static_cast<std::size_t>(index)];
         if (granule.state != GState::mapped || granule.quarantined) return false;
     }
-    if (!execution_fits_locked_(ExecutionScope::current(), ExecutionKind::durable, bytes)) return false;
+    // (Quiet, here and at the funding below: the caller tries its next run of
+    // vacant slots and then a fresh span, and the reclaim ladder reports the
+    // refusal that stands. Logged here, a load served 27 ms later read as an
+    // error: glucose 2026-12-08 14:03, a 160 MiB VAE on the 5080.)
+    if (!execution_fits_locked_(ExecutionScope::current(), ExecutionKind::durable, bytes, /*quiet=*/true)) return false;
     // Preallocate map nodes before funding or changing any existing extent.
     std::map<std::uintptr_t, std::size_t> tail_span;
     std::set<std::uintptr_t> tail_vacancy;
@@ -1785,7 +1789,7 @@ bool VmmSpace::recarve_vacant_spans(const std::vector<Span>& sources, std::size_
             tail_vacancy.emplace(prefix_end);
         }
     } catch (...) { return false; }
-    if (!fund_span_locked_(Span{base, bytes}, {})) return false;
+    if (!fund_span_locked_(Span{base, bytes}, {}, std::nullopt, /*quiet=*/true)) return false;
     for (const auto& source : sources) {
         if (source.base != base) live_spans_.erase(source.base);
         vacant_spans_.erase(source.base);

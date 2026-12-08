@@ -1,6 +1,7 @@
 #include "foxburrow/sampler.hpp"
 
 #include "foxburrow/progress.hpp"   // report_sampler_step: per-step progress + cancel poll
+#include "foxburrow/weights.hpp"    // transfer_prepared_tensor: CPU-drawn noise onto the card
 
 #include <spdlog/spdlog.h>
 
@@ -411,7 +412,8 @@ inline torch::Tensor randn_like_gen(const torch::Tensor& x, at::Generator* gen) 
     // seed gives the same numbers on every card (a CUDA generator's numbers depend on
     // the card's SM count -- H3's step noise, h3_integrate_latents).
     if (gen->device().is_cpu() && !x.device().is_cpu())
-        return torch::randn(x.sizes(), *gen, x.options().device(torch::kCPU)).to(x.device());
+        return transfer_prepared_tensor(torch::randn(x.sizes(), *gen, x.options().device(torch::kCPU)),
+                                        x.device());
     return torch::randn(x.sizes(), *gen, x.options());
 }
 

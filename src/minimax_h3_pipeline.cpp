@@ -878,10 +878,11 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
             auto [v_v, v_a] = velocity(x_v, x_a, sig[i], static_cast<int>(i));
             const double s_i = sig[i], s_dn = sig[i + 1];
             torch::Tensor den_v, den_a;
-            if (!euler) { den_v = x_v - v_v * s_i; den_a = x_a - v_a * s_i; }
+            // (a kept sound is handed over as it is and returned unchanged, as on the denoiser path)
+            if (!euler) { den_v = x_v - v_v * s_i; if (!audio_kept) den_a = x_a - v_a * s_i; }
             if (euler || s_dn == 0.0 || !old_den_v.defined()) {
                 x_v = x_v + v_v * (s_dn - s_i);
-                x_a = x_a + v_a * (s_dn - s_i);
+                if (!audio_kept) x_a = x_a + v_a * (s_dn - s_i);
             } else {
                 const double t = -std::log(s_i), t_old = -std::log(old_sigma_down);
                 const double h = -std::log(s_dn) - t;
@@ -889,7 +890,7 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
                 const double phi1 = std::expm1(-h) / (-h), phi2 = (phi1 - 1.0) / (-h);
                 const double b1 = phi1 - phi2 / c2, b2 = phi2 / c2, eh = std::exp(-h);
                 x_v = eh * x_v + h * (b1 * den_v + b2 * old_den_v);
-                x_a = eh * x_a + h * (b1 * den_a + b2 * old_den_a);
+                if (!audio_kept) x_a = eh * x_a + h * (b1 * den_a + b2 * old_den_a);
             }
             old_den_v = den_v; old_den_a = den_a; old_sigma_down = s_dn;
         }

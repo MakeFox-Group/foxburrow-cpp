@@ -1139,26 +1139,35 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     put_lin(audio_patch_proj, "audio_patch_proj", torch::kFloat32);
     put_lin(condition_proj,   "condition_proj");
     put(adaln_t_table, "adaln_t_table", torch::kFloat32);
-    put(rope_inv_freq, "rope.inv_freq", torch::kFloat32);
     // ROPE AT FULL PRECISION. The frequencies are 10000^(-k/n); Comfy-Org's releases store them F32
     // (equal to 7e-8), a merge such as 10Eros-Max stores their BF16 rounding (up to 0.37% off), and
     // an error in a rotary frequency grows with the position it multiplies. A stored table within
-    // BF16 precision of the formula is taken as the formula; anything further off is the model's
-    // own and kept, said once.
-    if (!device.is_meta() && rope_inv_freq.numel() > 0) {
-        const int64_t n = rope_inv_freq.size(0);
-        auto exact = torch::pow(torch::full({n}, 10000.0, torch::kFloat64),
-                                -torch::arange(n, torch::kFloat64) / static_cast<double>(n));
-        auto stored = rope_inv_freq.to(torch::kCPU, torch::kFloat64);
-        const double worst = ((stored - exact).abs() / exact).max().item<double>();
-        if (worst <= 1.0 / 256.0) {
-            if (worst > 1e-6)
+    // BF16 precision of the formula (but not already equal to it) is taken as the formula; one
+    // further off is the model's own and kept, said once. Decided on the host from the stored
+    // values, so the table is uploaded once, as any other.
+    {
+        std::optional<torch::Tensor> exact_f32;
+        if (!device.is_meta() && f.get("rope.inv_freq")) {
+            auto stored = f.materialize("rope.inv_freq").to(torch::kFloat64);
+            const int64_t n = stored.numel();
+            auto exact = torch::pow(torch::full({n}, 10000.0, torch::kFloat64),
+                                    -torch::arange(n, torch::kFloat64) / static_cast<double>(n));
+            const double worst = n ? ((stored.reshape({-1}) - exact).abs() / exact).max().item<double>() : 0.0;
+            if (worst > 1e-6 && worst <= 1.0 / 256.0) {
                 spdlog::info("[minimax-h3] rope.inv_freq is a rounded 10000^(-k/{}) (worst {:.2e} relative): "
                              "the exact values are used", n, worst);
-            bind_inference_tensor(rope_inv_freq, transfer_prepared_tensor(exact.to(torch::kFloat32), device));
+                exact_f32 = exact.to(torch::kFloat32).reshape(stored.sizes());
+            } else if (worst > 1.0 / 256.0) {
+                spdlog::warn("[minimax-h3] rope.inv_freq is not 10000^(-k/{}) (worst {:.2e} relative): "
+                             "the checkpoint's own values are used", n, worst);
+            }
+        }
+        if (exact_f32) {
+            h2d_bytes += static_cast<std::size_t>(exact_f32->nbytes());
+            bind_inference_tensor(rope_inv_freq, transfer_prepared_tensor(*exact_f32, device));
+            ++loaded;
         } else {
-            spdlog::warn("[minimax-h3] rope.inv_freq is not 10000^(-k/{}) (worst {:.2e} relative): "
-                         "the checkpoint's own values are used", n, worst);
+            put(rope_inv_freq, "rope.inv_freq", torch::kFloat32);
         }
     }
 

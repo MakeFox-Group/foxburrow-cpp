@@ -539,8 +539,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             torch::Tensor grid;
             // (as the pipeline: the checkpoint's own curve when it carries one, else the grid file)
             if (!prepared->loras.empty()) {
-                if (auto own = minimax_h3_curve_grid_from_dit(weights); own.defined()) {
-                    grid = own.to(meta);
+                const auto table = weights.get("adaln_t_table"), mean = weights.get("adaln_mean");
+                if (table && mean && weights.get("adaln_basis") && !table->shape.empty() && !mean->shape.empty()) {
+                    // (its shape only: the planner traces, and minimax_h3_curve_grid_from_dit's product is
+                    // [table rows, mean width])
+                    grid = torch::empty({table->shape.front(), mean->shape.front()},
+                                        torch::TensorOptions().dtype(torch::kFloat32).device(meta));
                 } else if (prepared->bundle.h3_adaln_curve_grid) {
                     const auto file = prepared->bundle.h3_adaln_curve_grid.read();
                     const auto keys = file->keys();

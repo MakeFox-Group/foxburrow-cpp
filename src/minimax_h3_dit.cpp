@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -134,6 +135,47 @@ int64_t convrot_group_of(const WeightSource& f, const std::string& base) {
 }
 int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
     return convrot_group_of(WeightSource(f), base);
+}
+
+// GROUPED INT8 WEIGHTS (comfy_kitchen's AsymW4A8Int8Layout): codes packed into int8 rows, an
+// fp8 relative scale per group of `group` weights and an fp32 scale per row, decoded to int8 for
+// the W8A8 ConvRot GEMM. The bit depth is the format's: "asym_w4a8_int8" 4 (16 levels, an
+// optional learned codebook), "w6a8_int8" 6 (uniform, no codebook). Read from the layer's
+// comfy_quant blob, and the packed width must agree with it -- the width, not the presence of
+// weight_s_rel, is what separates the two, and a 6-bit layer read as 4-bit loads and renders
+// noise. A blob naming any other grouped format is refused. Kijai's experimental W4A8 exports
+// carry no blob: 4-bit, the group from the shapes, ConvRot at its default.
+struct GroupedInt8Spec { int bits = 4; int64_t group = 16; int64_t convrot = foxburrow::int8cr::kGroupSize; };
+GroupedInt8Spec grouped_int8_spec_of(const WeightSource& f, const std::string& base,
+                                     int64_t packed_cols, int64_t srel_cols) {
+    GroupedInt8Spec s;
+    if (srel_cols <= 0) throw std::runtime_error("minimax-h3: " + base + ".weight_s_rel has no groups");
+    if (!f.get(base + ".comfy_quant")) {
+        if ((packed_cols * 2) % srel_cols != 0)
+            throw std::runtime_error("minimax-h3: " + base + ": packed width " + std::to_string(packed_cols)
+                                     + " is not a whole number of 4-bit groups over " + std::to_string(srel_cols));
+        s.group = (packed_cols * 2) / srel_cols;
+        return s;
+    }
+    auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
+    const std::string text(reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
+                           static_cast<std::size_t>(blob.numel()));
+    const auto j = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+    if (j.is_discarded() || !j.is_object())
+        throw std::runtime_error("minimax-h3: " + base + ".comfy_quant is not JSON: " + text);
+    const auto format = j.value("format", std::string{});
+    if (format == "asym_w4a8_int8")   s.bits = 4;
+    else if (format == "w6a8_int8")   s.bits = 6;
+    else throw std::runtime_error("minimax-h3: " + base + " is grouped-int8 format '" + format
+                                  + "', which this engine does not run (asym_w4a8_int8, w6a8_int8)");
+    s.group = j.value("group_size", int64_t{16});
+    s.convrot = j.value("convrot_groupsize", foxburrow::int8cr::kGroupSize);
+    const int64_t k = srel_cols * s.group;
+    if (s.group <= 0 || s.convrot <= 0 || packed_cols * 8 != k * s.bits)
+        throw std::runtime_error("minimax-h3: " + base + " (" + format + "): packed width "
+                                 + std::to_string(packed_cols) + " does not hold K=" + std::to_string(k)
+                                 + " at " + std::to_string(s.bits) + " bits (group " + std::to_string(s.group) + ")");
+    return s;
 }
 
 torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double eps) {
@@ -1019,20 +1061,19 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         auto se2 = f.get(base + ".weight_scale_2");
         auto srl = f.get(base + ".weight_s_rel");
         if (we && srl && foxburrow::int8cr::has_int8_tensorcores(device)) {
-            // W4A8 (asym_w4a8_int8). Distinguished by weight_s_rel -- this
-            // format carries NO comfy_quant blob at all (Kijai's experimental
-            // exports), so detection is by sibling keys and the group size is
-            // recovered from the shapes: K / s_rel_groups. ConvRot group stays
-            // the format default (256); there is no metadata to say otherwise.
-            auto qd   = transfer_prepared_tensor(f.materialize(wk), device);                       // I8 [N, K/2]
+            // GROUPED INT8: W4A8 (asym_w4a8_int8) or W6A8 (w6a8_int8), by the
+            // layer's comfy_quant and its packed width (grouped_int8_spec_of).
+            const auto spec = grouped_int8_spec_of(f, base, we->shape.at(1), srl->shape.at(1));
+            auto qd   = transfer_prepared_tensor(f.materialize(wk), device);                       // I8 [N, K*bits/8]
             auto srel = transfer_prepared_tensor(f.materialize(base + ".weight_s_rel"), device);   // fp8 e4m3
             auto sch  = transfer_prepared_tensor(f.materialize(base + ".weight_s_channel").to(torch::kFloat32), device);
             torch::Tensor cb;
             if (f.get(base + ".weight_codebook"))
                 cb = transfer_prepared_tensor(f.materialize(base + ".weight_codebook").to(torch::kFloat32), device);
-            const int64_t gs = (qd.size(1) * 2) / srel.size(1);
+            if (spec.bits == 6 && cb.defined())
+                throw std::runtime_error("minimax-h3: " + base + " is w6a8_int8 but carries a codebook");
             l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
-                        std::move(cb), gs, foxburrow::int8cr::kGroupSize);
+                        std::move(cb), spec.group, spec.convrot);
             bind_inference_tensor(l->weight, at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
@@ -1777,18 +1818,20 @@ void MinimaxH3DiTImpl::load_block(int i) {
         auto se2 = f.get(base + ".weight_scale_2");
         auto srl = f.get(base + ".weight_s_rel");
         if (we && srl && foxburrow::int8cr::has_int8_tensorcores(device_)) {
-            // W4A8 -- MUST mirror put_lin's branch (same reasoning as the FP8
-            // mirror below: this dispatch is separate and a block streamed
+            // GROUPED INT8 -- MUST mirror put_lin's branch (same reasoning as the
+            // FP8 mirror below: this dispatch is separate and a block streamed
             // through it must land on the same arithmetic).
+            const auto spec = grouped_int8_spec_of(f, base, we->shape.at(1), srl->shape.at(1));
             auto qd   = transfer_prepared_tensor(f.materialize(base + ".weight"), device_);
             auto srel = transfer_prepared_tensor(f.materialize(base + ".weight_s_rel"), device_);
             auto sch  = transfer_prepared_tensor(f.materialize(base + ".weight_s_channel").to(torch::kFloat32), device_);
             torch::Tensor cb;
             if (f.get(base + ".weight_codebook"))
                 cb = transfer_prepared_tensor(f.materialize(base + ".weight_codebook").to(torch::kFloat32), device_);
-            const int64_t gs = (qd.size(1) * 2) / srel.size(1);
+            if (spec.bits == 6 && cb.defined())
+                throw std::runtime_error("minimax-h3: " + base + " is w6a8_int8 but carries a codebook");
             l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
-                        std::move(cb), gs, foxburrow::int8cr::kGroupSize);
+                        std::move(cb), spec.group, spec.convrot);
         } else if (we && se && se2 && we->dtype == "U8"
             && foxburrow::nvfp4::has_nvfp4_tensorcores(device_)) {
             l->use_nvfp4(transfer_prepared_tensor(f.materialize(base + ".weight"), device_),

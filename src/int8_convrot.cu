@@ -691,41 +691,90 @@ __global__ void w4_dequant_kernel(const std::uint8_t* __restrict__ q,
     }
 }
 
+// W6A8 dequant (comfy_kitchen's 6-bit storage): a row is the K/2-byte nibble
+// plane of each code's low 4 bits (even column = low nibble), then a K/4-byte
+// plane of its top 2 bits (column c in byte c/4 at bit 2*(c%4)). Codes are
+// uniform, value = code - 32, times the group's fp8 scale, rounded half-to-even
+// and clamped to [-127, 127] -- _dequant_int4_grouped_to_int8 in
+// comfy_kitchen/backends/eager/w4a8_int8.py. Two columns per thread, as above.
+__global__ void w6_dequant_kernel(const std::uint8_t* __restrict__ q,
+                                  const __nv_fp8_e4m3* __restrict__ srel,
+                                  std::int8_t* __restrict__ out,
+                                  long long n, long long k,
+                                  long long groups_per_row, long long group_size)
+{
+    const long long k_half = k / 2, row_bytes = (3 * k) / 4;
+    const long long total = n * k_half;
+    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    for (long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += stride) {
+        const long long row = idx / k_half;
+        const long long j = idx - row * k_half;            // nibble byte: columns 2j, 2j+1
+        const std::uint8_t* r = q + row * row_bytes;
+        const std::uint8_t low = r[j];
+        const long long c0 = 2 * j, c1 = c0 + 1;
+        const std::uint8_t top = r[k_half + (c0 >> 2)];    // c0 and c1 share the byte
+        const int code0 = (low & 0xF) | (((top >> (2 * (c0 & 3))) & 3) << 4);
+        const int code1 = ((low >> 4) & 0xF) | (((top >> (2 * (c1 & 3))) & 3) << 4);
+        const float s = static_cast<float>(srel[row * groups_per_row + c0 / group_size]);
+        const float v0 = static_cast<float>(code0 - 32) * s;
+        const float v1 = static_cast<float>(code1 - 32) * s;
+        const long long o = row * k + c0;
+        out[o]     = static_cast<std::int8_t>(fminf(fmaxf(rintf(v0), -127.f), 127.f));
+        out[o + 1] = static_cast<std::int8_t>(fminf(fmaxf(rintf(v1), -127.f), 127.f));
+    }
+}
+
 }  // namespace
 
-torch::Tensor dequant_w4_grouped_to_int8(const torch::Tensor& qdata,
-                                         const torch::Tensor& s_rel,
-                                         const torch::Tensor& codebook,
-                                         int64_t group_size)
+torch::Tensor dequant_grouped_to_int8(const torch::Tensor& qdata,
+                                      const torch::Tensor& s_rel,
+                                      const torch::Tensor& codebook,
+                                      int64_t group_size)
 {
     TORCH_CHECK((qdata.is_cuda() || qdata.is_meta()) && qdata.dim() == 2 && qdata.dtype() == torch::kInt8,
-                "w4a8: qdata must be CUDA int8 [N, K/2]");
+                "grouped int8: qdata must be CUDA int8 [N, K*bits/8]");
     TORCH_CHECK((s_rel.is_cuda() || s_rel.is_meta()) && s_rel.dim() == 2
                 && s_rel.scalar_type() == at::kFloat8_e4m3fn,
-                "w4a8: s_rel must be CUDA float8_e4m3fn [N, K/group]");
+                "grouped int8: s_rel must be CUDA float8_e4m3fn [N, K/group]");
     TORCH_CHECK(group_size > 0 && (group_size % 2) == 0,
-                "w4a8: group_size must be even (nibbles of one byte share a group)");
-    const auto n = qdata.size(0), k_half = qdata.size(1);
-    TORCH_CHECK(s_rel.size(0) == n && s_rel.size(1) == (2 * k_half) / group_size,
-                "w4a8: s_rel shape mismatch");
+                "grouped int8: group_size must be even (two columns of one byte share a group)");
+    const auto n = qdata.size(0), cols = qdata.size(1);
+    TORCH_CHECK(s_rel.size(0) == n, "grouped int8: s_rel rows mismatch");
+    // K from the scale grid, the bit depth from the packed width (comfy_kitchen's _w4a8_geometry).
+    const auto k = s_rel.size(1) * group_size;
+    const int bits = (cols * 2 == k) ? 4 : (cols * 4 == 3 * k) ? 6 : 0;
+    TORCH_CHECK(bits != 0, "grouped int8: packed width ", cols, " holds K=", k,
+                " at neither 4 nor 6 bits");
+    TORCH_CHECK(bits == 4 || k % 4 == 0, "grouped int8: 6-bit K=", k, " is not a multiple of 4");
     const bool has_cb = codebook.defined() && codebook.numel() == 16;
+    TORCH_CHECK(bits == 4 || !codebook.defined() || codebook.numel() == 0,
+                "grouped int8: 6-bit storage is uniform and takes no codebook");
     auto qc = qdata.contiguous();
     auto sc = s_rel.contiguous();
-    auto cb = has_cb ? codebook.to(torch::kFloat32).contiguous() : torch::Tensor();
-    auto out = at::empty({n, 2 * k_half}, qdata.options());
+    auto out = at::empty({n, k}, qdata.options());
     if (qdata.is_meta()) return out;
     c10::cuda::CUDAGuard guard(qdata.device());
-    const long long total = static_cast<long long>(n) * k_half;
+    const long long total = static_cast<long long>(n) * (k / 2);
     const int blocks = static_cast<int>(std::min<long long>(
         (total + kThreads - 1) / kThreads, 65535));
     auto stream = at::cuda::getCurrentCUDAStream(qdata.device().index());
-    w4_dequant_kernel<<<blocks, kThreads, 0, stream.stream()>>>(
-        reinterpret_cast<const std::uint8_t*>(qc.data_ptr<std::int8_t>()),
-        reinterpret_cast<const __nv_fp8_e4m3*>(sc.data_ptr()),
-        has_cb ? cb.data_ptr<float>() : nullptr,
-        has_cb,
-        out.data_ptr<std::int8_t>(),
-        n, k_half, s_rel.size(1), group_size);
+    if (bits == 4) {
+        auto cb = has_cb ? codebook.to(torch::kFloat32).contiguous() : torch::Tensor();
+        w4_dequant_kernel<<<blocks, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const std::uint8_t*>(qc.data_ptr<std::int8_t>()),
+            reinterpret_cast<const __nv_fp8_e4m3*>(sc.data_ptr()),
+            has_cb ? cb.data_ptr<float>() : nullptr,
+            has_cb,
+            out.data_ptr<std::int8_t>(),
+            n, cols, s_rel.size(1), group_size);
+    } else {
+        w6_dequant_kernel<<<blocks, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const std::uint8_t*>(qc.data_ptr<std::int8_t>()),
+            reinterpret_cast<const __nv_fp8_e4m3*>(sc.data_ptr()),
+            out.data_ptr<std::int8_t>(),
+            n, k, s_rel.size(1), group_size);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }

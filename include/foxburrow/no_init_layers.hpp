@@ -287,19 +287,20 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             : input_raw;
         torch::Tensor out;
         if (w4a8_ && weight_w4.defined() && weight_w4.numel() > 0) {
-            TORCH_CHECK(input.size(-1) == weight_w4.size(1) * 2,
-                "w4a8 linear wiring: input K=", input.size(-1),
+            // (K from the scale grid: 4- and 6-bit rows differ in packed width, not in K)
+            TORCH_CHECK(input.size(-1) == weight_w4_srel.size(1) * w4a8_group_,
+                "grouped int8 linear wiring: input K=", input.size(-1),
                 " vs qdata [", weight_w4.size(0), ",", weight_w4.size(1),
-                "] (expects K=", weight_w4.size(1) * 2,
+                "] (expects K=", weight_w4_srel.size(1) * w4a8_group_,
                 "), s_rel [", weight_w4_srel.size(0), ",", weight_w4_srel.size(1),
                 "], group=", w4a8_group_);
-            // Expand 4-bit -> int8 (transient), then the standard ConvRot W8A8
+            // Expand the 4- or 6-bit codes -> int8 (transient), then the standard ConvRot W8A8
             // linear. The file's rotation convention matches int8_tensorwise, so
             // the activation-side Hadamard is identical.
             // (a W4Hold, below, has both steps done once for several forwards)
             const bool held = w4_expanded_.defined();
             auto w8 = held ? w4_expanded_
-                : foxburrow::int8cr::dequant_w4_grouped_to_int8(
+                : foxburrow::int8cr::dequant_grouped_to_int8(
                       weight_w4, weight_w4_srel, weight_w4_codebook, w4a8_group_);
             out = foxburrow::int8cr::int8_convrot_linear(
                 input, w8, weight_w4_schannel, bias, int8_convrot_group_, /*weight_transposed=*/held);
@@ -1937,12 +1938,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (!w4a8_ || !weight_w4.defined() || weight_w4.numel() == 0 || w4_expanded_.defined())
             return W4Hold{};
         w4_expanded_ = foxburrow::int8cr::int8_convrot_transposed(
-            foxburrow::int8cr::dequant_w4_grouped_to_int8(
+            foxburrow::int8cr::dequant_grouped_to_int8(
                 weight_w4, weight_w4_srel, weight_w4_codebook, w4a8_group_));
         return W4Hold{this};
     }
 
-    torch::Tensor weight_w4;               // [N, K/2] int8 storage, packed nibbles
+    torch::Tensor weight_w4;               // [N, K/2] (4-bit) or [N, 3K/4] (6-bit) int8 storage, packed codes
     torch::Tensor weight_w4_srel;          // [N, K/group] fp8 e4m3 group scales
     torch::Tensor weight_w4_schannel;      // [N] fp32 per-output-channel
     torch::Tensor weight_w4_codebook;      // [16] fp32 or undefined

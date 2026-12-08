@@ -147,27 +147,35 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
 // `weight_transposed` takes (padded as the GEMM needs it).
 torch::Tensor int8_convrot_transposed(const torch::Tensor& weight);
 
-// W4A8 (ComfyUI `asym_w4a8_int8`, symmetric-codebook variant): expand a packed
-// 4-bit weight into the int8 [N, K] form int8_convrot_linear consumes.
+// GROUPED INT8 (comfy_kitchen's AsymW4A8Int8Layout): expand a packed 4- or
+// 6-bit weight into the int8 [N, K] form int8_convrot_linear consumes. K comes
+// from the scale grid (s_rel columns x group_size), the bit depth from the packed
+// width, as comfy_kitchen reads them.
 //
+//   W4A8 (`asym_w4a8_int8`):
 //   qdata     I8  [N, K/2]   two nibbles per byte: low = column 2j, high = 2j+1
+//   codebook  F32 [16]       Lloyd-Max levels; undefined -> uniform (q - 8)
+//   W6A8 (`w6a8_int8`):
+//   qdata     I8  [N, 3K/4]  the nibble plane of the low 4 bits, then a K/4-byte
+//                            plane of the top 2 (column c: byte c/4, bit 2*(c%4))
+//   codebook  none           uniform, level = code - 32
+//   both:
 //   s_rel     F8_E4M3 [N, K/group_size]  per-row per-group scale (stays fp8
 //                                        resident; the kernel decodes it)
-//   codebook  F32 [16]       Lloyd-Max levels; undefined -> uniform (q - 8)
 //
-//   int8[n,k] = clamp(rint(level(nibble) * s_rel[n, k/group_size]), -127, 127)
+//   int8[n,k] = clamp(rint(level(code) * s_rel[n, k/group_size]), -127, 127)
 //
 // This is bit-identical to comfy_kitchen's fused Triton/CUDA dequant (rint =
 // round-half-to-even there and here). The result feeds int8_convrot_linear with
 // the file's F32 per-channel scale -- the weight was ConvRot-rotated offline by
 // the SAME regular-Hadamard convention as int8_tensorwise, so the activation
 // path needs nothing new. Cost is one bandwidth-bound pass per call; the packed
-// weight stays resident at 0.5 B/elem, which is the point -- a resident-int8
-// copy of the whole DiT would double its footprint.
-torch::Tensor dequant_w4_grouped_to_int8(const torch::Tensor& qdata,
-                                         const torch::Tensor& s_rel,
-                                         const torch::Tensor& codebook,
-                                         int64_t group_size);
+// weight stays resident at 0.5 or 0.75 B/elem, which is the point -- a
+// resident-int8 copy of the whole DiT would double its footprint.
+torch::Tensor dequant_grouped_to_int8(const torch::Tensor& qdata,
+                                      const torch::Tensor& s_rel,
+                                      const torch::Tensor& codebook,
+                                      int64_t group_size);
 
 // The dense [group_size, group_size] rotation, cached per (size, device, dtype).
 // Only needed to un-rotate a stored weight back into its original basis — the

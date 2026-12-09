@@ -1463,12 +1463,16 @@ public:
     // residency is protected at the forward by esrgan_common's keep-set. See
     // the note at sdxl_keep_keys() on extending content keys per family.
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    // (hires_width, hires_height): the size the upscaled picture is resized
+    // to, which the plan's resize/round/byte tensors are sized by -- not the
+    // base size (passing the base size planned them 4x too small: maltose
+    // 2026-12-08, small-tile plans ran 4-6 MiB over).
     SdxlEsrganStage(JobId jid, SchedulingClass sc, ModelRef m,
                     OutputRef base_ref, int consumers,
-                    int width, int height)
+                    int hires_width, int hires_height)
         : Stage(jid, "sdxl_esrgan",
                 sc, std::move(m)),
-          width_(width), height_(height)
+          width_(hires_width), height_(hires_height)
     {
         declare_input(base_ref);
         declare_output({kSlotImageBytes, consumers});
@@ -1917,7 +1921,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
                      g.params().hires_upscaler},
             OutputRef{src, kSlotImageBytes},
-            /*consumers=*/1, w, h));
+            /*consumers=*/1, hw, hh));
         // vae_encode_hires reads ctx->encoded too, and here te is an
         // independent root: the control `after` edge orders the read behind
         // the write (round-6).
@@ -1981,7 +1985,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
                      g.params().hires_upscaler},
             OutputRef{vd, kSlotSdxlImage},
-            /*consumers=*/1, w, h));
+            /*consumers=*/1, hw, hh));
         veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
             OutputRef{esrgan, kSlotImageBytes},

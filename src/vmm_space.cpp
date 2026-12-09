@@ -2975,6 +2975,17 @@ std::size_t VmmSpace::settle_deficit_() {
     return deficit_();
 }
 
+std::size_t VmmSpace::reclaim_for(std::size_t need) {
+    if (!need || !initialised() || abandoned()) return 0;
+    if (!g_reclaim_hook || t_in_reclaim || capture_gate_up()) return 0;
+    t_in_reclaim = true;
+    std::size_t freed = 0;
+    try { freed = g_reclaim_hook(device_, need); }
+    catch (...) { t_in_reclaim = false; throw; }
+    t_in_reclaim = false;
+    return freed;
+}
+
 std::uint64_t VmmSpace::charge_standing(std::size_t bytes, std::string owner) {
     if (!bytes || !initialised() || abandoned()) return 0;
     if (bytes > SIZE_MAX - (gran_ - 1)) throw std::overflow_error("standing charge size overflow");

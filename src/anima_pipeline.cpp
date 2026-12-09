@@ -318,6 +318,8 @@ struct AnimaPipeline::Impl {
     Bundle               bundle;
 
     Qwen3Model    qwen{nullptr};  bool qwen_loaded = false;
+    // How the held text encoder was built (load_qwen): streamed, and how deep.
+    bool qwen_streamed = false;   int qwen_depth = 0;
     AnimaDiT      dit{nullptr};   bool dit_loaded  = false;
     QwenImageVAE  vae{nullptr};   bool vae_loaded  = false;
     // Registry tokens for the three tracked components (kInvalidToken when unloaded).
@@ -390,6 +392,19 @@ void AnimaPipeline::invalidate_loaded() {
 // ─────────────────────────── component loaders ──────────────────────────────
 
 Qwen3Model& AnimaPipeline::load_qwen() {
+    // THE HELD ENCODER MUST BE THE ONE THIS STAGE'S PLAN IS FOR. A streamed and
+    // a resident encoder are different components (diffusion_qwen3_payload),
+    // and this holder outlives a stage. After a streamed text encode failed,
+    // the next jobs on the card were planned resident and ran the streamed
+    // encoder still held here: "callback streaming requires a committed
+    // resource plan", four jobs in a row (maltose 2026-12-08 18:59). A held
+    // encoder of another representation is let go and the plan's is loaded.
+    const auto plan = StageResourcePlanScope::current();
+    const bool streamed = plan && plan->streamed;
+    const int depth = streamed ? plan->prefetch_depth : 0;
+    if (impl_->qwen_loaded && plan && plan->complete
+        && (impl_->qwen_streamed != streamed || impl_->qwen_depth != depth))
+        unload_qwen();
     if (!impl_->qwen_loaded) {
         auto loaded = load_diffusion_qwen3(impl_->bundle.text_encoder, ModelFamily::Anima,
             impl_->device, impl_->dtype, stage_model_or("Anima-Qwen3"), lane_slot());
@@ -397,6 +412,8 @@ Qwen3Model& AnimaPipeline::load_qwen() {
         impl_->qwen_token = loaded.token;
         impl_->qwen_mu = loaded.mu;
         impl_->qwen_loaded = true;
+        impl_->qwen_streamed = streamed;
+        impl_->qwen_depth = depth;
     }
     return impl_->qwen;
 }

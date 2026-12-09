@@ -1376,6 +1376,36 @@ bool Arena::ensure_ring(RingOwner owner, LayoutKey key, std::uint32_t depth,
     if (got.fail == VmmSpace::Fail::va_exhausted &&
         reap_free_slots_locked_(/*hard=*/true) > 0)
         got = allocate();
+    // A CARD PACKED TO ITS BUDGET. The plan committed the ring's bytes, and
+    // the card can still be a few MiB short of funding the span: the plan
+    // counts bytes, the card funds whole granules, and residents filled the
+    // rest (maltose 2026-12-08 18:53, a 4070 Super: a 90 MiB text-encoder ring
+    // refused by 4 MiB with 11.6 GiB of residents on an 11.1 GiB budget; the
+    // job failed, and so did the next four on that card). Nothing here
+    // evicted: only free slots were reaped. Accepted work outranks a warm
+    // tenant, so the ring evicts for itself, once, and what that frees is
+    // waited for below like any other parked storage.
+    if (got.fail != VmmSpace::Fail::ok && got.fail != VmmSpace::Fail::poisoned
+        && got.fail != VmmSpace::Fail::va_exhausted) {
+        lk.unlock();
+        std::size_t freed = 0;
+        try { freed = space_.reclaim_for(want + 2 * space_.granule()); }
+        catch (const std::exception& error) {
+            spdlog::warn("[fb-ring] dev={} reclaim for a {} MiB ring failed: {}", device_, want >> 20, error.what());
+        }
+        lk.lock();
+        if (abandoned_.load(std::memory_order_relaxed)) return false;
+        if (auto* ring = existing()) return compatible(*ring);
+        if (freed) {
+            (void)drain_pending_locked_(/*block=*/false);
+            if (!slot_fences_.empty()) sweep_slot_fences_locked_();
+            (void)reap_free_slots_locked_();
+            got = allocate();
+            spdlog::info("[fb-ring] dev={} evicted {} MiB for a {} MiB ring the card could not fund: {}",
+                         device_, freed >> 20, want >> 20,
+                         got.fail == VmmSpace::Fail::ok ? "served" : "still refused, waiting for what is parked");
+        }
+    }
     // The ring belongs to a committed plan, so its bytes are on the card;
     // they can still be parked: an evicted tenant's or a finished stage's
     // storage waits behind stream events and vacate fences, and another

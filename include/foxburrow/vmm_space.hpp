@@ -601,6 +601,15 @@ public:
     // floor supplies policy. Active uses and incomplete fences remain owned.
     TrimReport release_idle(std::size_t bytes) noexcept;
 
+    // Evicts for `need` bytes beyond what the card has free now, through the
+    // reclaim hook (the daemon's eviction: unpinned tenants, the executing
+    // stage's keep set honoured). For an owned span the plan committed that
+    // the card still cannot fund: the bytes are there by the plan's count,
+    // and granule rounding or a card packed to its budget leaves the span a
+    // few MiB short. Returns the bytes the hook freed; 0 with no hook, inside
+    // a reclaim already, or while a graph capture stops mapping.
+    std::size_t reclaim_for(std::size_t need);
+
     // emptyCache contract (WORKING_PLAN 2.9.f): release every POOLED handle
     // and decommit every ref==0 unpinned granule, honouring the exclusion
     // set and quarantine. Never touches live granules; never throws.

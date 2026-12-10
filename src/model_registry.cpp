@@ -197,7 +197,11 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        (any case) at or below the scan root; SDXL rows elsewhere keep
 //        their cached kind (a kohya MOSS LoRA outside a moss directory is a
 //        known gap).
-static constexpr const char* kClassifierVersion = "10";
+//   "11" An H3 LoRA saved by PEFT with its adapter name in the key
+//        (blocks.N.attn.out_proj.lora_A.default.weight) is an H3 LoRA; "10"
+//        filed it as Unknown although the H3 loader reads that spelling
+//        (LoRA #40101). "11" re-reads Unknown rows only.
+static constexpr const char* kClassifierVersion = "11";
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
     {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
@@ -623,6 +627,8 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
              k.rfind("final_layer.adaln_proj.", 0) == 0) &&
             (k.find(".lora_A.weight")    != std::string::npos ||
              k.find(".lora_B.weight")    != std::string::npos ||
+             k.find(".lora_A.default.weight") != std::string::npos ||
+             k.find(".lora_B.default.weight") != std::string::npos ||
              k.find(".lora_down.weight") != std::string::npos ||
              k.find(".lora_up.weight")   != std::string::npos) &&
             (k.find(".attn.qkv_proj") != std::string::npos ||
@@ -1941,8 +1947,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const bool untouched_by_10 = cvit != row->extras.end() && !cached_unknown &&
                     !cached_zimage_lora && !cached_moss_dit && !under_moss_dir &&
                     (cvit->second == "9" || untouched_by_9);
+                const bool untouched_by_11 = cvit != row->extras.end() && !cached_unknown &&
+                    (cvit->second == "10" || untouched_by_10);
                 const bool classifier_current = cvit != row->extras.end() &&
-                    (cvit->second == kClassifierVersion || untouched_by_10);
+                    (cvit->second == kClassifierVersion || untouched_by_11);
 
                 // A v3 row is complete by construction: the new writer stores
                 // every flag explicitly, so a missing one means a damaged row.

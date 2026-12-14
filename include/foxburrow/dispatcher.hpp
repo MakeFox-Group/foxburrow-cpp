@@ -304,7 +304,7 @@ public:
     // cache or from a configured directory, so model_groups_for() (which takes
     // only a registry) cannot build them. Public because /status's capability
     // advertisement wants the same roster the gates were expanded against.
-    std::map<std::string, std::set<std::string>> non_registry_model_groups() const;
+    ModelGroups non_registry_model_groups() const;
 
     torch::Device worker_device(int worker_index) const;
     // Read-only view of the [defaults] section. Used by per-call routes
@@ -349,7 +349,7 @@ public:
     // i.e. the model genuinely doesn't fit anywhere in the fleet.
     std::optional<torch::Device> find_placement_for(
         std::size_t predicted_bytes,
-        const std::string& required_capability,
+        std::optional<Capability> required_capability,
         std::function<bool(torch::Device)> is_resident,
         std::optional<torch::Device> preferred_local = std::nullopt) const;
 
@@ -580,7 +580,7 @@ public:
     // max_concurrent_for_capability but ignoring busy/queued state).
     // Default is the GROSS ceiling (every wire consumer subtracts in-flight
     // itself); pass true only for the accept gate's remaining-slots question.
-    std::size_t total_for_capability(const std::string& cap,
+    std::size_t total_for_capability(Capability cap,
                                      bool subtract_running = false) const;
     // Whether every card that could run this work is designated to a training
     // job: of the cards that can run `cap` (as total_for_capability counts
@@ -590,7 +590,7 @@ public:
     // (Gpu::set_training_owner), so such work cannot be placed here for as
     // long as the training runs: it is refused at the door instead of being
     // accepted and left in the pool.
-    bool held_by_training(const std::string& cap, const std::string& model, std::optional<int> pin) const;
+    bool held_by_training(Capability cap, const std::string& model, std::optional<int> pin) const;
 
     // ── Honest Slots (wire v2) ──────────────────────────────────────────
     // One physical admission promise the burrow can back RIGHT NOW. Each
@@ -602,8 +602,8 @@ public:
     // post-bounce hold-down. Identical cap-sets across cards aggregate into
     // one group (maltose idle → "{count:8, caps:[sdxl,anima]}").
     struct SlotGroup {
-        std::size_t              count = 0;
-        std::vector<std::string> caps;   // sorted, for stable aggregation
+        std::size_t             count = 0;
+        std::vector<Capability> caps;   // sorted (by word), for stable aggregation
     };
     std::vector<SlotGroup> slot_groups() const;
 
@@ -615,8 +615,8 @@ public:
     // the model, and the caps say whether that lane may run the job's family.
     // Cards with no opening are absent. Keyed by CUDA ordinal.
     struct Opening {
-        std::map<std::string, std::size_t> cap_free; // remaining per-family/group seats
-        std::vector<std::string> caps;        // empty = card full for every family (or drained)
+        std::map<Capability, std::size_t> cap_free; // remaining per-family/group seats
+        std::vector<Capability>  caps;        // empty = card full for every family (or drained)
         std::size_t              headroom_bytes = 0;
         std::size_t              lanes = 0;
         std::size_t              lanes_free = 0;
@@ -628,17 +628,17 @@ public:
         // neither runs nor holds video. Image jobs on it do not count: the
         // card stops starting new ones the moment it is given to the run, and
         // the ones there finish. Empty: no run can start here now.
-        std::vector<std::string> train_caps;
+        std::vector<Capability>  train_caps;
         int                      train_lane = -1;
         // The video families this card may run at all, whatever it is doing
         // now. The bot holds a training run back from a card while a video
         // that was queued before it waits for a card of that kind, and only
         // then: a video this card does not serve is not ahead of the run here.
-        std::vector<std::string> video_caps;
+        std::vector<Capability>  video_caps;
         // The image families this card would be drained for if the bot said
         // jobs of them wait (Gpu::drains_for_image_family). The bot names a
         // burrow for a waiting job only where a card lists the job's family.
-        std::vector<std::string> drain_caps;
+        std::vector<ModelFamily> drain_caps;
     };
     std::map<int, Opening> slot_openings() const;
     // slot_groups() == aggregate_slot_groups(slot_openings()). Exposed so one
@@ -652,11 +652,11 @@ public:
     // with no opening anywhere and that the bot names this burrow for. Read by
     // the image-family drain (SchedulerDriver::reconcile_image_family_demand).
     // Entries older than ~5 s are ignored.
-    void set_demand(const std::map<std::string, int>& depths);
+    void set_demand(const std::map<ModelFamily, int>& depths);
     // Fresh waiting depth for a family (0 if none / stale). Thread-safe. (A
     // readiness hint is not counted: the bot hints several burrows for one
     // job, and each would clear a card for it.)
-    int demand_for(const std::string& family) const;
+    int demand_for(ModelFamily family) const;
 
     // Count of authoritative slot_openings that can accept this capability
     // now. Lets the
@@ -665,10 +665,10 @@ public:
     // parallel still serializes on the one capable card. With this
     // value the bot can stop dispatching the second hires until the
     // first one frees the sdxl_hires-capable worker.
-    std::size_t max_concurrent_for_capability(const std::string& cap) const;
+    std::size_t max_concurrent_for_capability(Capability cap) const;
     // Same projection over an openings evaluation the caller already holds
     // (a status frame that also emits slots_v2 from it).
-    std::size_t max_concurrent_for_capability(const std::string& cap,
+    std::size_t max_concurrent_for_capability(Capability cap,
                                               const std::map<int, Opening>& openings) const;
 
     // Is this capability enabled on ANY card of this burrow, ignoring whether
@@ -680,7 +680,7 @@ public:
     // capability at all: a burrow that publishes no h3 lane while its only H3
     // card is busy would read to the bot as a burrow that cannot run H3, and
     // every queued H3 job would be re-classified as structurally unplaceable.
-    [[nodiscard]] bool capability_enabled_anywhere(const std::string& cap) const;
+    [[nodiscard]] bool capability_enabled_anywhere(Capability cap) const;
 
     // (unet_resident_anywhere was removed with the push-model admission gate that
     // was its only caller — see the note in dispatcher.cpp.)
@@ -691,7 +691,7 @@ public:
     // 1) so a parallel-root DAG can never over-provision past half the
     // fleet. The snapshot's advertised ovp_* call this so advertised ==
     // applied.
-    std::size_t lane_overprovision_budget(const std::string& cap,
+    std::size_t lane_overprovision_budget(Capability cap,
                                           bool resident) const;
 
     // Per-lane queued depth for capability `cap`: sum of Gpu::pending_work()
@@ -702,13 +702,13 @@ public:
     // shared lock). This is the over-provision backlog the Y admission gate
     // compares against the lane's overprovision budget: a lane with no idle GPU
     // may still admit iff its queued depth is below the ovp budget.
-    std::size_t lane_queued(const std::string& cap) const;
+    std::size_t lane_queued(Capability cap) const;
 
     // Union of all enabled workers' capability sets. Used on `welcome`
     // and in `status_update` so the bot can immediately filter out
     // burrows that simply can't do a given kind (e.g. routing a
     // bgremove request to a burrow without the `bgremove` capability).
-    std::set<std::string> capabilities_union() const;
+    CapabilitySet capabilities_union() const;
 
 private:
     Config config_;
@@ -742,7 +742,7 @@ private:
 
     // Bot demand hints (wire v2). Guarded; staleness-expired on read.
     mutable std::mutex demand_mu_;
-    std::map<std::string, int> demand_depths_;
+    std::map<ModelFamily, int> demand_depths_;
     std::chrono::steady_clock::time_point demand_at_{};
 
     // The bot's cache map / readiness hints (host_warmer.hpp). Process-lifetime,
@@ -761,31 +761,19 @@ public:
         // Operator tags that AT LEAST ONE GPU in this burrow allows.
         std::set<std::string> ops_available;
         // Models that AT LEAST ONE GPU has discovered locally AND
-        // permits via its allow_models/deny_models gates. Keyed by
-        // group name ("sdxl_checkpoints", "upscalers", "taggers",
-        // "bgremovers", "standalone_vaes", "loras",
-        // "sd15_checkpoints", "zimage_components", "flux2_components",
-        // "anima_components", "wan_components"). Each value is a
-        // sorted set of model labels available on this burrow.
-        std::map<std::string, std::set<std::string>> models_available;
-        // Convenience derived flags — saves the bot from reimplementing
-        // the op-set → job-kind mapping. True iff every op required to
-        // run that job kind is in ops_available AND a matching model
-        // family is in models_available.
-        struct JobKinds {
-            bool generate        = false;
-            bool generate_hires  = false;
-            bool edit            = false;   // a MOSS picture from reference pictures (the edit adapter)
-            bool tag             = false;
-            bool upscale         = false;
-            bool bgremove        = false;
-            bool embed           = false;   // image encodings for the LLM (EMBED)
-            bool text_embed      = false;   // text vectors (an EMBED of text: text_embedder.hpp)
-            // Wan 2.2 text/image-to-video. Its own kind: the ops (NVENC) and the
-            // result (MP4) both differ from `generate`.
-            bool video           = false;
-        };
-        JobKinds job_kinds;
+        // permits via its allow_models/deny_models gates, by the group they
+        // are listed under (a family's checkpoints or components, the
+        // upscalers, the taggers, ...). Each value is a sorted set of model
+        // labels available on this burrow.
+        ModelGroups models_available;
+        // The kinds of work the burrow runs, derived here so that the bot does
+        // not reimplement the op-set → job-kind mapping: a kind is in the set
+        // iff every op it needs is in ops_available AND a model it can run on
+        // is in models_available. (Edit: a MOSS picture from reference pictures,
+        // which needs the edit adapter. Embed: image encodings for the LLM.
+        // TextEmbed: text vectors, text_embedder.hpp. Video: its own kind,
+        // because the ops (NVENC) and the result (MP4) differ from generate.)
+        std::set<AdvertisedJobKind> job_kinds;
     };
     OpsAdvertisement build_ops_advertisement() const;
 
@@ -829,12 +817,12 @@ public:
     // worker_generate_pixels but with the family's own coefficient and
     // reserve, raised to the fleet-measured feasible geometry. Empty on
     // out-of-range / warming workers.
-    std::vector<std::pair<std::string, std::size_t>>
+    std::vector<std::pair<Capability, std::size_t>>
     worker_family_pixels(int worker_index) const;
     // The same per capability for the burrow: the most any of its cards
     // takes. What the bot routes a family's jobs by (pixel_limits.by_capability);
     // the two plain figures of pixel_limits() are SDXL's alone.
-    std::vector<std::pair<std::string, std::size_t>> capability_pixel_limits() const;
+    std::vector<std::pair<Capability, std::size_t>> capability_pixel_limits() const;
 
     // ----- Model residency tracker (phase 4 of the operator-level
     // scheduler rewrite). The placement engine (phase 5) calls

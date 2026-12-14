@@ -19,6 +19,7 @@
 // fact, and this struct is meant to be trusted. It lands with the LoRA
 // migration, modelled from the code rather than guessed.
 
+#include "foxburrow/wire_words.hpp"
 #include "foxburrow/model.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_type.hpp"
@@ -39,9 +40,9 @@ struct FamilyTraits {
     // one over-advertises video capacity.
     const char* defining_stage = nullptr;
 
-    // The capability strings the bot routes by, which map onto this family.
-    // Both the plain and _hires spellings, because they share a defining stage.
-    std::vector<std::string> capabilities;
+    // The capabilities the bot routes by, which map onto this family: its own
+    // and its hires pass's, because they share a defining stage.
+    std::vector<Capability> capabilities;
 
     // Components the family loads. Used for keep-set construction and for
     // reporting; NOT for costing (that stays per-stage).
@@ -93,7 +94,7 @@ public:
 
     // Reverse lookups the dispatcher needs.
     [[nodiscard]] const FamilyTraits* find_by_defining_stage(std::string_view) const noexcept;
-    [[nodiscard]] const FamilyTraits* find_by_capability(std::string_view) const noexcept;
+    [[nodiscard]] const FamilyTraits* find_by_capability(Capability) const noexcept;
 
     [[nodiscard]] std::vector<ModelFamily> families() const;
 

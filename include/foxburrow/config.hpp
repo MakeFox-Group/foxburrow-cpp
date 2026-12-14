@@ -24,6 +24,7 @@
 // `true` for the daemon to start at all (safety switch).
 
 #include "foxburrow/model_type.hpp"
+#include "foxburrow/wire_words.hpp"
 
 #include <cstddef>
 #include <filesystem>
@@ -62,7 +63,7 @@ bool retired_config_name(const std::string& token, const std::string& where);
 // expansions. The runtime path uses these to flatten groups against the
 // actual model corpus at config-finalize time, after registry::start().
 class ModelRegistry;
-std::map<std::string, std::set<std::string>>
+ModelGroups
 model_groups_for(const ModelRegistry& registry);
 
 struct ServerConfig {
@@ -1315,18 +1316,16 @@ struct GpuConfig {
     // and Z-Image share the same op-set as SDXL ("clip_l_encode",
     // "unet_sample", "vae_decode"), so the only way to keep SDXL on a
     // card while denying Flux2 is via this set.
-    std::set<std::string> deny_capabilities;
+    CapabilitySet deny_capabilities;
     // Opt-in capabilities: ones a card has ONLY when listed here, never by
     // derivation from its ops. Training is the case (sdxl_train, anima_train):
     // not every card trains, and not every card trains every model family.
-    std::set<std::string> allow_capabilities;
-    // Derived from allow_ops/deny_ops after parsing — a legacy capability
-    // set ("sdxl", "sdxl_hires", "upscale", "tag", "bgremove",
-    // ...) for back-compat with code that hasn't migrated to the
-    // operator-level gates yet. Computed in compute_derived_caps()
-    // immediately after expand_op_gates(). Will go away when every
-    // call site has moved to gpu_allows_op() directly.
-    std::set<std::string> capabilities_derived;
+    CapabilitySet allow_capabilities;
+    // Derived from allow_ops/deny_ops after parsing: what the card may do, as
+    // capabilities (SDXL, SDXL's hires pass, upscale, tag, bgremove, ...).
+    // Computed in compute_derived_caps() immediately after expand_op_gates().
+    // Ordered by the capabilities' words, as it is written to the wire.
+    CapabilitySet capabilities_derived;
 
     // The OP-DERIVED capability set, captured before finalize_gpu_model_gates
     // starts subtracting model-availability from it.
@@ -1340,7 +1339,7 @@ struct GpuConfig {
     // burrow silently advertises no lanes at all.
     //
     // Same shape, and same reason, as models_raw_captured above.
-    std::set<std::string> capabilities_op_derived;
+    CapabilitySet capabilities_op_derived;
     bool                  caps_raw_captured = false;
 
     // Per-card overrides — std::nullopt = inherit from [defaults]
@@ -1485,12 +1484,12 @@ void compute_derived_caps(GpuConfig& g);
 // Compat-only query: does the card declare the legacy capability?
 // Returns g.capabilities_derived.count(cap) > 0. Migrate call sites
 // to gpu_allows_op() when feasible.
-bool gpu_has_capability(const GpuConfig& g, const std::string& cap);
+bool gpu_has_capability(const GpuConfig& g, Capability cap);
 
 // Legacy alias used by code that still wants the union of registered
 // capability strings (HTTP /capacity, layout planner). Returns a
 // pointer to a static set populated lazily on first call.
-const std::set<std::string>& known_capabilities();
+const CapabilitySet& known_capabilities();
 
 // The capabilities whose LANE totals/caps are published in status and the WS
 // handshake. A SUBSET of known_capabilities(): it deliberately omits "tag" /
@@ -1502,12 +1501,12 @@ const std::set<std::string>& known_capabilities();
 // sites in http_server.cpp, and a family missing from any one of them publishes
 // no lane there — which the bot reads as "this burrow cannot run it" and routes
 // around, with no error anywhere.
-const std::set<std::string>& slot_capabilities();
+const CapabilitySet& slot_capabilities();
 
 // Subset of slot_capabilities() that must NOT be published unless some card
 // really has it enabled (which, for h3, also means its weights are installed —
 // finalize_gpu_model_gates erases the capability otherwise). See the definition.
-const std::set<std::string>& conditional_capabilities();
+const CapabilitySet& conditional_capabilities();
 
 // ── main-lane membership — the SINGLE SOURCE for every capacity/ceiling gate ──
 // A generate family that occupies the main GPU lane. Every capacity predicate MUST
@@ -1515,18 +1514,18 @@ const std::set<std::string>& conditional_capabilities();
 // so its jobs sit in `queued` forever with no error (this is exactly how `anima`
 // wedged on a card that denied the other families). Base families only — a
 // "<fam>_hires" capability is meaningless without its base.
-const std::set<std::string>& main_lane_generate_families();
+const std::vector<ModelFamily>& main_lane_generate_families();
 
 // The non-generate ops that also occupy the main GPU lane.
-const std::set<std::string>& main_lane_other_capabilities();
+const CapabilitySet& main_lane_other_capabilities();
 
 // True iff `caps` can run a generate/img2img job at all (any main-lane family).
-bool has_main_lane_generate_family(const std::set<std::string>& caps);
+bool has_main_lane_generate_family(const CapabilitySet& caps);
 
 // True iff `caps` lets a card contribute to the SYNTHETIC "main_lane" — there is no
 // literal "main_lane" capability, so a card counts iff it has any main-lane generate
 // family OR any main-lane op (upscale/bgremove).
-bool has_main_lane_capability(const std::set<std::string>& caps);
+bool has_main_lane_capability(const CapabilitySet& caps);
 
 // Resolve model groups against the discovered registry. Call AFTER
 // the registry has populated. Throws on unknown model group name; an
@@ -1551,7 +1550,7 @@ bool has_main_lane_capability(const std::set<std::string>& caps);
 // legitimate token is reported as a typo.
 void finalize_gpu_model_gates(
     GpuConfig& g, const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& extra_groups = {},
+    const ModelGroups& extra_groups = {},
     bool warn = true);
 
 // The two halves of finalize_gpu_model_gates, for callers that gate many cards
@@ -1559,12 +1558,12 @@ void finalize_gpu_model_gates(
 // of thousands of LoRAs that is the expensive part -- so build it ONCE, outside
 // any lane lock, then apply it to each card. Building it per card under each
 // lane's exclusive gpu_mu froze placement for seconds on every registry settle.
-std::map<std::string, std::set<std::string>> model_gate_groups(
+ModelGroups model_gate_groups(
     const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& extra_groups);
+    const ModelGroups& extra_groups);
 void apply_gpu_model_gates(
     GpuConfig& g, const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& groups, bool warn);
+    const ModelGroups& groups, bool warn);
 
 // Helper: resolve effective per-card value (override > defaults).
 inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {

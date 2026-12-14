@@ -10,6 +10,7 @@
 #include "foxburrow/events.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/wire_words.hpp"
 
 #include <chrono>
 #include <memory>
@@ -256,8 +257,8 @@ public:
     std::unordered_map<JobKind, KindOccupancy> live_kind_counts() const;
 
     // LIVE LANE OCCUPANCY — how many cards each advertised lane is actually
-    // using right now. Keyed by capability ("sdxl", "anima", "ltx", ...) plus
-    // "main_lane". This is the `busy` term in the slot table the bot mirrors.
+    // using right now. Keyed by capability (SDXL, Anima, LTX, ...) plus the
+    // main lane. This is the `busy` term in the slot table the bot mirrors.
     //
     // Derived from the authoritative stage map for the SAME reason as
     // live_kind_counts above, and it replaces a counter that had rotted the
@@ -297,7 +298,7 @@ public:
     // slot nor drop one. A per-card or per-running-stage count would have to
     // be re-derived on every move.
     struct LaneOccupancy { std::size_t busy = 0, queued = 0; };
-    std::unordered_map<std::string, LaneOccupancy> live_lane_counts() const;
+    std::map<Capability, LaneOccupancy> live_lane_counts() const;
 
 private:
     WorkQueue() = default;

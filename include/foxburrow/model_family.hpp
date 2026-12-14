@@ -25,7 +25,7 @@ enum class ModelFamily {
     Moss,         // MOSS-Image 5B single-stream DiT + Qwen3.5-9B text encoder + FLUX.2 VAE
 };
 
-inline std::string_view family_to_string(ModelFamily f) {
+constexpr std::string_view family_to_string(ModelFamily f) {
     switch (f) {
         case ModelFamily::SDXL:   return "sdxl";
         case ModelFamily::SD15:   return "sd15";
@@ -89,7 +89,7 @@ inline std::string_view family_group_key(ModelFamily f) {
     return family_is_video(f) ? std::string_view{"video"} : std::string_view{};
 }
 
-inline ModelFamily family_from_string(std::string_view s) {
+constexpr ModelFamily family_from_string(std::string_view s) {
     if (s == "sdxl")   return ModelFamily::SDXL;
     if (s == "sd15")   return ModelFamily::SD15;
     if (s == "zimage") return ModelFamily::ZImage;

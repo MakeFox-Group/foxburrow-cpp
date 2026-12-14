@@ -30,6 +30,7 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/sampler.hpp"   // sampler_menu() — per-family sampler advertisement
+#include "foxburrow/wire_words_json.hpp"   // the typed words, written as their words
 #include "foxburrow/tagger.hpp"
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/traffic_stats.hpp"
@@ -143,23 +144,6 @@ bool terminal_job_state(JobState state) noexcept {
     return state == JobState::Done || state == JobState::Failed
         || state == JobState::Cancelled;
 }
-
-// ===========================================================================
-// Lane admission occupancy (slot accounting).
-//
-// A job consumes a lane slot the instant it is ADMITTED (after the capacity
-// check passes at either submit path) and releases it at its terminal. The
-// SAME key set used to admit is stored here keyed by job id so release can't
-// drift even if the job's derived caps would change. Keys are:
-//   - ["tag"]                         for tag jobs (own lane, tagger thread)
-//   - ["main_lane", "<cap>"]          for everything else, where <cap> is the
-//     family/kind capability ("sdxl", "zimage", "flux2", "sd15", "upscale",
-//     "bgremove") plus its "_hires" variant when the job is hires.
-//
-// busy = lane_occupancy(key); the WS slot snapshot reports total − busy.
-// Tag (WS) runs off the EventBus entirely, so it admits/releases inline; every
-// other path releases from the JobDone/JobFailed/JobCancelled handlers.
-
 
 // Serialize admission/routing with delayed delivery for the same reusable ID.
 // Bounded stripes avoid retaining a mutex per historical job. No inference or
@@ -450,7 +434,7 @@ nlohmann::json build_samplers_available_json() {
             e["nn_seed"]   = o.nn_seed;
             arr.push_back(std::move(e));
         }
-        out[family] = std::move(arr);
+        out[std::string(foxburrow::family_to_string(family))] = std::move(arr);
     }
     return out;
 }
@@ -460,36 +444,34 @@ nlohmann::json build_samplers_available_json() {
 // state between them (the testset's "grouped seats exceed scalar idle" frames).
 nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
                                 const std::map<int, foxburrow::Dispatcher::Opening>& openings) {
-    // `busy` comes from the WORKQUEUE's live stage map, not from
-    // TrafficStats::lane_occupancy. That counter is fed by lane_admit(), whose
-    // bookkeeping was deleted when the queue moved push -> pull; the only
-    // surviving call site is lane_admit({"tag"}), so every family lane read
-    // busy=0 forever. Since free = min(total - busy, idle), that collapsed free
+    // `busy` comes from the WORKQUEUE's live job map. (It once came from a
+    // counter that an admit call fed; when the queue moved push -> pull nothing
+    // called it any more, and every family lane read busy=0 forever.) Since
+    // free = min(total - busy, idle), that collapsed free
     // to min(total, idle) -- and idle reads IDLE between a running job's
     // stages, so a polling bot saw capacity mid-job and kept assigning
     // (measured: ~3 concurrent anima against a lane advertising total=1, with
     // overprovision_slots=0). See WorkQueue::live_lane_counts.
     const auto lane_busy = foxburrow::WorkQueue::instance().live_lane_counts();
-    auto occupancy = [&lane_busy](const std::string& key) -> std::size_t {
+    auto occupancy = [&lane_busy](foxburrow::Capability key) -> std::size_t {
         auto it = lane_busy.find(key);
         return it == lane_busy.end() ? std::size_t{0} : it->second.busy;
     };
     const bool accepting = foxburrow::WorkQueue::instance().accepting();
-    auto& stats = foxburrow::global_traffic_stats();
     // `idle` is the gate's real admission term (idle GPUs that can take work
     // now); `free` is redefined to min(total-busy, idle) so the bot's mirror
     // tracks REAL admittability, not occupancy. ovp_resident/ovp_cold are the
     // already-capped per-lane overprovision budgets the admission gate adds on
     // top of idle (resident = the job's EXPENSIVE component is loaded).
-    auto entry = [&](const std::string& key, std::size_t total,
+    auto entry = [&](foxburrow::Capability key, std::size_t total,
                      std::size_t idle, std::size_t ovp_resident,
                      std::size_t ovp_cold, std::size_t queued) {
-        // "tag" is the ONE lane still on the admit path: it runs off the tagger
-        // pool, never enters the WorkQueue, and admits/releases itself inline
-        // (see the lane_admit({"tag"}) site). So it keeps reading TrafficStats;
-        // everything else reads live stage truth.
-        const std::size_t busy = (key == "tag") ? stats.lane_occupancy(key)
-                                                : occupancy(key);
+        // The tag lane's `busy` is 0: a tag job runs off the tagger pool and
+        // never enters the WorkQueue, and nothing counts one against a lane
+        // (the taggers' own load is in the frame's `taggers`). Every other
+        // lane reads the queue's live truth.
+        const std::size_t busy = (key == foxburrow::kCapTag) ? std::size_t{0}
+                                                             : occupancy(key);
         // QUEUED OCCUPIES THE LANE TOO. `busy` counts jobs that reached
         // placement; a job the burrow just ACCEPTED sits in JobState::Queued
         // until it places, and live_lane_counts deliberately books that as
@@ -503,7 +485,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         // `free`, so `free` is supposed to be the honest already-committed-aware
         // number. The accept gate enforces the same sum as a hard cap; this just
         // stops the bot spending a round trip to be told no.
-        if (key != "tag" && !accepting) {
+        if (key != foxburrow::kCapTag && !accepting) {
             idle = 0;
             ovp_resident = 0;
             ovp_cold = 0;
@@ -525,11 +507,12 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         return e;
     };
     nlohmann::json slots;
-    slots["main_lane"] = entry("main_lane", dispatcher.total_main_lane(),
+    using foxburrow::wire_key;
+    slots[wire_key(foxburrow::kLaneMain)] = entry(foxburrow::kLaneMain, dispatcher.total_main_lane(),
                                dispatcher.max_concurrent_main_lane(),
-                               dispatcher.lane_overprovision_budget("main_lane", true),
-                               dispatcher.lane_overprovision_budget("main_lane", false),
-                               dispatcher.lane_queued("main_lane"));
+                               dispatcher.lane_overprovision_budget(foxburrow::kLaneMain, true),
+                               dispatcher.lane_overprovision_budget(foxburrow::kLaneMain, false),
+                               dispatcher.lane_queued(foxburrow::kLaneMain));
     // Same cap set as max_concurrent_caps/total_caps in status_snapshot_json.
     for (const auto& cap : foxburrow::slot_capabilities()) {
         if (foxburrow::conditional_capabilities().count(cap)
@@ -545,7 +528,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         // needs more VRAM than is free waits at its OWN reserve, which is right,
         // and predicting that here only stopped jobs whose cheap head stages
         // would have run immediately.
-        slots[cap] = std::move(e);
+        slots[wire_key(cap)] = std::move(e);
     }
     // Tag is its own lane: the burrow's taggers (one per tagging card, each
     // on a thread of its own beside the card's scheduler slots). An older bot
@@ -556,7 +539,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
     // still counts: tag jobs queue on it, so idle=total and ovp_*=0.
     {
         const std::size_t tag_total = dispatcher.total_for_kind("tag");
-        slots["tag"] = entry("tag", tag_total, tag_total, 0, 0, 0);
+        slots[wire_key(foxburrow::kCapTag)] = entry(foxburrow::kCapTag, tag_total, tag_total, 0, 0, 0);
     }
     // Text embeds hold no slot (Job::counts_toward_main_lane: never refused at
     // a cap, fused into shared forwards), so their lane only reports: `total`
@@ -584,7 +567,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
                     text_cards.insert(card.cuda_index());
             }
         }
-        const auto text_lane = lane_busy.find("text_embed");
+        const auto text_lane = lane_busy.find(foxburrow::kCapTextEmbed);
         nlohmann::json e;
         e["total"]        = text_cards.size();
         e["busy"]         = text_lane == lane_busy.end() ? std::size_t{0} : text_lane->second.busy;
@@ -593,13 +576,13 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         e["ovp_resident"] = 0;
         e["ovp_cold"]     = 0;
         e["queued"]       = text_lane == lane_busy.end() ? std::size_t{0} : text_lane->second.queued;
-        slots["text_embed"] = std::move(e);
+        slots[wire_key(foxburrow::kCapTextEmbed)] = std::move(e);
     }
     // cpu_bake is the bounded off-GPU CPU LoRA-bake lane — a daemon-global resource, NOT a per-card
     // capability (so it's NEVER in capabilities_union / the per-cap loop / required_capability routing).
-    // Its busy count is the live bake-in-flight from the SchedulerDriver, NOT TrafficStats.lane_occupancy
-    // (which releases at JOB terminal — wrong granularity; the CPU permit frees the instant the bake
-    // finishes, mid-job). The bot reads slots["cpu_bake"].free to gate SDXL-LoRA claim-ahead; absent (an
+    // Its busy count is the live bake-in-flight from the SchedulerDriver, not a per-job count
+    // (a job is the wrong granularity: the CPU permit frees the instant the bake finishes,
+    // mid-job). The bot reads slots["cpu_bake"].free to gate SDXL-LoRA claim-ahead; absent (an
     // old daemon) → the bot leaves LoRA jobs ungated.
     if (auto* drv = foxburrow::scheduler_driver_instance()) {
         const std::size_t lim  = drv->bake_limit();
@@ -612,7 +595,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         e["ovp_resident"] = 0;
         e["ovp_cold"]     = 0;
         e["queued"]       = 0;
-        slots["cpu_bake"] = e;
+        slots[wire_key(foxburrow::kLaneCpuBake)] = e;
 
         // cpu_load — symmetric bounded off-GPU CPU clean-checkpoint disk-load lane. Same daemon-global
         // semantics as cpu_bake; the bot reads slots["cpu_load"].free to gate COLD-checkpoint generate
@@ -630,7 +613,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
         le["ovp_resident"] = 0;
         le["ovp_cold"]     = 0;
         le["queued"]       = 0;
-        slots["cpu_load"]  = le;
+        slots[wire_key(foxburrow::kLaneCpuLoad)] = le;
     }
     return slots;
 }
@@ -1986,7 +1969,7 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // is the number of main-lane-capable workers, not the sum of
     // per-kind values. Clients gate non-tag dispatch on this single
     // number; per-kind values stay for telemetry.
-    mc["main_lane"] = dispatcher.max_concurrent_main_lane();
+    mc[foxburrow::wire_key(foxburrow::kLaneMain)] = dispatcher.max_concurrent_main_lane();
     // Per-capability counts: how many workers can host this specific
     // capability. The bot uses these as ADDITIONAL gates on top of
     // main_lane — e.g. sdxl_hires=1 means at most one hires job can
@@ -1996,7 +1979,7 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     {
         if (foxburrow::conditional_capabilities().count(cap)
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
-        mc[cap] = dispatcher.max_concurrent_for_capability(cap);
+        mc[foxburrow::wire_key(cap)] = dispatcher.max_concurrent_for_capability(cap);
     }
     head["max_concurrent"] = std::move(mc);
 
@@ -2032,7 +2015,7 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
 
     // Pull the LoRA list up-front; we'll chunk it. Identity-only: the slim
     // serializer below reads nothing else.
-    const auto all_loras = reg.list_lora_identities_of_arch("");
+    const auto all_loras = reg.list_lora_identities_of_arch(std::nullopt);
     head["loras_total"] = all_loras.size();
 
     // Slim items are ~10× smaller than the old full form, so a larger page
@@ -2274,28 +2257,30 @@ static asio::thread_pool& ws_handler_pool() {
 std::string refused_for_training(const Dispatcher& dispatcher, const foxburrow::Job& job) {
     if (job.kind() == foxburrow::JobKind::Train || job.sched_class() == foxburrow::SchedulingClass::Tag)
         return {};
-    std::string capability, model;
+    std::optional<foxburrow::Capability> capability;
+    std::string model;
     if (const auto* generate = dynamic_cast<const foxburrow::GenerateJob*>(&job)) {
-        capability = std::string(foxburrow::family_to_string(generate->family()));
+        capability = foxburrow::Capability::of(generate->family());
         model = generate->params().model;
         if (generate->params().hires_upscale > 1.0f) {
-            const auto hires = capability + "_hires";
+            const auto hires = foxburrow::Capability::hires_of(generate->family());
             const auto* traits = foxburrow::FamilyRegistry::instance().find(generate->family());
             if (traits && std::find(traits->capabilities.begin(), traits->capabilities.end(), hires)
                     != traits->capabilities.end()) capability = hires;
         }
     } else if (job.kind() == foxburrow::JobKind::Upscale) {
-        capability = "upscale";
+        capability = foxburrow::kCapUpscale;
         model = job.primary_model().label;
     } else if (job.kind() == foxburrow::JobKind::Bgremove) {
-        capability = "bgremove";
+        capability = foxburrow::kCapBgRemove;
         model = job.primary_model().label;
     } else if (job.kind() == foxburrow::JobKind::Embed) {
-        capability = "embed";
+        capability = foxburrow::kCapEmbed;
         model = job.primary_model().label;
     }
-    if (!dispatcher.held_by_training(capability, model, job.pinned_gpu())) return {};
-    return "every card of this burrow that can run '" + capability + "' is training a LoRA";
+    // (work of no capability, a kind none of the above, is held by no training)
+    if (!capability || !dispatcher.held_by_training(*capability, model, job.pinned_gpu())) return {};
+    return "every card of this burrow that can run '" + foxburrow::wire_key(*capability) + "' is training a LoRA";
 }
 
 // Centralised submit path. Builds a Job from (kind, params, image_bytes),
@@ -3024,11 +3009,14 @@ void ws_handle_claim(WSSession& session,
             if (family_of(entry->kind) != train.family)
                 return err("bad_params", "checkpoint '" + train.model
                     + "' does not belong to the requested training family");
-            const std::string capability =
-                std::string(foxburrow::family_to_string(train.family)) + "_train";
+            const auto capability = foxburrow::Capability::train_of(train.family);
             const auto trainers = dispatcher.total_for_capability(capability, /*subtract_running=*/false);
             if (trainers == 0)
-                return err("wont_fit_forever", "no card on this burrow is allowed '" + capability + "'");
+                // (named by the family's word and "_train", as the configuration
+                // file's allow_capabilities would have it, whether or not the
+                // family is one that can be trained on)
+                return err("wont_fit_forever", "no card on this burrow is allowed '"
+                    + std::string(foxburrow::family_to_string(train.family)) + "_train'");
             std::size_t training = 0;
             for (const auto& other : foxburrow::WorkQueue::instance().list_jobs()) {
                 const auto state = other->state();
@@ -3290,7 +3278,7 @@ void ws_handle_claim(WSSession& session,
                         // the Planner prices ETAs from profiles.
                         const bool video = foxburrow::family_is_video(gj->family());
                         return err("wont_fit",
-                            "burrow at capacity for '" + fcap + "' ("
+                            "burrow at capacity for '" + foxburrow::wire_key(fcap) + "' ("
                             + std::to_string(fam_inflight) + " in flight, cap "
                             + std::to_string(fam_cap) + " — "
                             + std::to_string(fam_total) + " card(s) can run it)",
@@ -3535,7 +3523,7 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
             const bool no_tagger = wi < 0 || static_cast<std::size_t>(wi) >= foxburrow::Gpus::instance().lane_count()
                 || !foxburrow::Gpus::instance().lane(wi).card().tagger_ready();
             for (const auto& c : dispatcher.gpu_config(wi).capabilities_derived)
-                if (!(no_tagger && (c == "tag" || c == "tags"))) gcaps.push_back(c);
+                if (!(no_tagger && (c == foxburrow::kCapTag || c == foxburrow::kCapTags))) gcaps.push_back(c);
         } catch (const std::exception&) { /* index race during shutdown */ }
         g["caps"]       = std::move(gcaps);
         g["max_pixels"] = dispatcher.worker_generate_pixels(wi);
@@ -3547,7 +3535,7 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         {
             nlohmann::json fam_px = nlohmann::json::object();
             for (const auto& [cap, px] : dispatcher.worker_family_pixels(wi))
-                fam_px[cap] = px;
+                fam_px[foxburrow::wire_key(cap)] = px;
             g["family_max_pixels"] = std::move(fam_px);
         }
         // Active-model signal: the label the GPU's current unit of work is on
@@ -3601,7 +3589,7 @@ nlohmann::json build_readiness_json(
         e["train_caps"] = op.train_caps;
         e["train_lane"] = op.train_lane;
         e["video_caps"] = op.video_caps;
-        e["drain_caps"] = op.drain_caps;
+        e["drain_caps"] = foxburrow::wire_array(op.drain_caps);
         nlohmann::json res = nlohmann::json::array();
         if (dev >= 0 && dev < static_cast<int>(foxburrow::Gpus::instance().card_count())) {
             auto& card = foxburrow::Gpus::instance().card(dev);
@@ -3666,8 +3654,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     for (const auto& cap : foxburrow::slot_capabilities()) {
         if (foxburrow::conditional_capabilities().count(cap)
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
-        cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
-        cap_totals[cap] = dispatcher.total_for_capability(cap, /*subtract_running=*/false);   // static ceiling: the bot subtracts in-flight
+        cap_caps[foxburrow::wire_key(cap)]   = dispatcher.max_concurrent_for_capability(cap);
+        cap_totals[foxburrow::wire_key(cap)] = dispatcher.total_for_capability(cap, /*subtract_running=*/false);   // static ceiling: the bot subtracts in-flight
     }
     out["max_concurrent_caps"] = std::move(cap_caps);
     out["total_caps"]          = std::move(cap_totals);
@@ -3766,20 +3754,13 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         for (const auto& [group, set] : ad.models_available) {
             nlohmann::json arr = nlohmann::json::array();
             for (const auto& m : set) arr.push_back(m);
-            models[group] = std::move(arr);
+            models[foxburrow::to_wire(group)] = std::move(arr);
         }
         out["models_available"] = std::move(models);
 
         nlohmann::json jk;
-        jk["generate"]        = ad.job_kinds.generate;
-        jk["generate_hires"]  = ad.job_kinds.generate_hires;
-        jk["edit"]            = ad.job_kinds.edit;
-        jk["tag"]             = ad.job_kinds.tag;
-        jk["upscale"]         = ad.job_kinds.upscale;
-        jk["bgremove"]        = ad.job_kinds.bgremove;
-        jk["embed"]           = ad.job_kinds.embed;
-        jk["text_embed"]      = ad.job_kinds.text_embed;
-        jk["video"]           = ad.job_kinds.video;
+        for (const auto kind : foxburrow::kAdvertisedJobKinds)
+            jk[std::string(foxburrow::to_wire(kind))] = ad.job_kinds.count(kind) > 0;
         out["job_kinds"] = std::move(jk);
 
         // Pixel-area limits — used by the bot to gate assignment
@@ -3794,7 +3775,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         {
             nlohmann::json by_capability = nlohmann::json::object();
             for (const auto& [capability, pixels] : dispatcher.capability_pixel_limits())
-                by_capability[capability] = pixels;
+                by_capability[foxburrow::wire_key(capability)] = pixels;
             pl["by_capability"] = std::move(by_capability);
         }
         out["pixel_limits"] = std::move(pl);
@@ -4242,16 +4223,20 @@ bool get_or(const RequestParams& q, const std::string& k, bool def) {
 }
 
 // Serialize one ModelEntry to JSON for the /models /loras endpoints.
-const char* model_kind_wire(ModelKind k) {
+// An inventory entry's `kind`: the family's word for the file a job of the
+// family is given by name (its checkpoint, or its DiT), "lora" for a LoRA, and
+// "unknown" for everything else (a family's other component files included).
+std::string model_kind_wire(ModelKind k) {
     switch (k) {
-        case ModelKind::SDXLCheckpoint: return "sdxl";
-        case ModelKind::SD15Checkpoint: return "sd15";
-        case ModelKind::ZImageDiT:      return "zimage";
-        case ModelKind::Flux2DiT:       return "flux2";
-        case ModelKind::AnimaDiT:       return "anima";
-        case ModelKind::LtxDiT:         return "ltx";
-        case ModelKind::H3DiT:          return "h3";
-        case ModelKind::MossDiT:        return "moss";
+        case ModelKind::SDXLCheckpoint:
+        case ModelKind::SD15Checkpoint:
+        case ModelKind::ZImageDiT:
+        case ModelKind::Flux2DiT:
+        case ModelKind::AnimaDiT:
+        case ModelKind::LtxDiT:
+        case ModelKind::H3DiT:
+        case ModelKind::MossDiT:
+            return std::string(foxburrow::family_to_string(family_of(k)));
         case ModelKind::LoRA:           return "lora";
         default:                        return "unknown";
     }
@@ -4274,7 +4259,9 @@ void entry_fill_identity(nlohmann::json& j, const E& e) {
         if (e.sdxl_v_pred) j["v_pred"] = true;
         if (e.sdxl_ztsnr)  j["ztsnr"]  = true;
     }
-    if (e.kind == ModelKind::LoRA && !e.lora_arch.empty()) j["arch"] = e.lora_arch;
+    // (a LoRA with no architecture set says none)
+    if (e.kind == ModelKind::LoRA && e.lora_arch)
+        j["arch"] = std::string(foxburrow::family_to_string(*e.lora_arch));
     // A distilled MOSS DiT (a baked file, or the virtual variant) runs its own
     // step count, CFG 1 and Euler whatever is asked: the bot records those on
     // the queue row.
@@ -5620,13 +5607,16 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // image-family drain (SchedulerDriver::reconcile_image_family_demand).
         // Staleness-expired in the dispatcher (~5 s) so a disconnected bot
         // can't pin a drain.
-        std::map<std::string, int> depths;
+        std::map<foxburrow::ModelFamily, int> depths;
         if (auto it = j.find("families"); it != j.end() && it->is_object()) {
             for (auto& [fam, d] : it->items()) {
+                // (a word that names no family is no demand for one)
+                const auto family = foxburrow::family_from_string(fam);
+                if (family == foxburrow::ModelFamily::Unknown) continue;
                 if (d.is_number()) {
                     int v = d.get<int>();
                     if (v < 0) v = 0;
-                    depths[fam] = v;
+                    depths[family] = v;
                 }
             }
         }
@@ -6217,13 +6207,13 @@ void handle_one_request(
                             mc[kind]  = dispatcher.max_concurrent(kind);
                             tot[kind] = dispatcher.total_for_kind(kind);
                         }
-                        mc["main_lane"]  = dispatcher.max_concurrent_main_lane();
-                        tot["main_lane"] = dispatcher.total_main_lane();
+                        mc[foxburrow::wire_key(foxburrow::kLaneMain)]  = dispatcher.max_concurrent_main_lane();
+                        tot[foxburrow::wire_key(foxburrow::kLaneMain)] = dispatcher.total_main_lane();
                         for (const auto& cap : foxburrow::slot_capabilities()) {
         if (foxburrow::conditional_capabilities().count(cap)
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
-                            mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
-                            tot[cap] = dispatcher.total_for_capability(cap, /*subtract_running=*/false);
+                            mc[foxburrow::wire_key(cap)]  = dispatcher.max_concurrent_for_capability(cap);
+                            tot[foxburrow::wire_key(cap)] = dispatcher.total_for_capability(cap, /*subtract_running=*/false);
                         }
                         // SIZE CEILINGS ON THE WIRE, so the bot can ROUTE by
                         // size instead of discovering the limit by failing.
@@ -6398,20 +6388,13 @@ void handle_one_request(
                             for (const auto& [group, set] : ad.models_available) {
                                 nlohmann::json arr = nlohmann::json::array();
                                 for (const auto& m : set) arr.push_back(m);
-                                models[group] = std::move(arr);
+                                models[foxburrow::to_wire(group)] = std::move(arr);
                             }
                             welcome["models_available"] = std::move(models);
 
                             nlohmann::json jk;
-                            jk["generate"]       = ad.job_kinds.generate;
-                            jk["generate_hires"] = ad.job_kinds.generate_hires;
-                            jk["edit"]           = ad.job_kinds.edit;
-                            jk["tag"]            = ad.job_kinds.tag;
-                            jk["upscale"]        = ad.job_kinds.upscale;
-                            jk["bgremove"]       = ad.job_kinds.bgremove;
-                            jk["embed"]          = ad.job_kinds.embed;
-                            jk["text_embed"]     = ad.job_kinds.text_embed;
-                            jk["video"]          = ad.job_kinds.video;
+                            for (const auto kind : foxburrow::kAdvertisedJobKinds)
+                                jk[std::string(foxburrow::to_wire(kind))] = ad.job_kinds.count(kind) > 0;
                             welcome["job_kinds"] = std::move(jk);
 
                             auto lim = dispatcher.pixel_limits();
@@ -6421,7 +6404,7 @@ void handle_one_request(
                             {
                                 nlohmann::json by_capability = nlohmann::json::object();
                                 for (const auto& [capability, pixels] : dispatcher.capability_pixel_limits())
-                                    by_capability[capability] = pixels;
+                                    by_capability[foxburrow::wire_key(capability)] = pixels;
                                 pl["by_capability"] = std::move(by_capability);
                             }
                             welcome["pixel_limits"] = std::move(pl);
@@ -6519,12 +6502,12 @@ void handle_one_request(
                     for (auto& e : reg.list_all()) if (e.kind == k) out.push_back(e);
                     return out;
                 };
-                auto loras_of = [&](std::string_view arch) -> std::vector<ModelEntry> {
+                auto loras_of = [&](std::optional<foxburrow::ModelFamily> arch) -> std::vector<ModelEntry> {
                     if (!want_unhashed) return reg.list_loras_of_arch(arch);
                     std::vector<ModelEntry> out;
                     for (auto& e : reg.list_all())
                         if (e.kind == ModelKind::LoRA
-                            && (arch.empty() || e.lora_arch == arch))
+                            && (!arch || e.lora_arch == arch))
                             out.push_back(e);
                     return out;
                 };
@@ -6532,7 +6515,7 @@ void handle_one_request(
                 // i.e. !want_full — which subsumes !want_unhashed) reads
                 // nothing beyond the identity fields, so snapshot identities. Only the
                 // explicit ?full=1 / ?include_unhashed views pay for entries.
-                auto loras_json = [&](std::string_view arch) -> nlohmann::json {
+                auto loras_json = [&](std::optional<foxburrow::ModelFamily> arch) -> nlohmann::json {
                     if (want_full) return ser(loras_of(arch));
                     nlohmann::json arr = nlohmann::json::array();
                     for (const auto& e : reg.list_lora_identities_of_arch(arch))
@@ -6598,7 +6581,7 @@ void handle_one_request(
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : moss_offered_checkpoints(dispatcher.registry()))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
-                    body["loras"] = loras_json("");
+                    body["loras"] = loras_json(std::nullopt);
                     if (!write_json(body)) break;
                     if (!req.keep_alive()) break;
                     continue;
@@ -6662,17 +6645,17 @@ void handle_one_request(
                     continue;
                 }
                 if (path_only == "/loras") {
-                    if (!write_json(loras_json(""))) break;
+                    if (!write_json(loras_json(std::nullopt))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }
                 if (path_only == "/loras/sdxl") {
-                    if (!write_json(loras_json("sdxl"))) break;
+                    if (!write_json(loras_json(foxburrow::ModelFamily::SDXL))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }
                 if (path_only == "/loras/sd15") {
-                    if (!write_json(loras_json("sd15"))) break;
+                    if (!write_json(loras_json(foxburrow::ModelFamily::SD15))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }
@@ -7562,8 +7545,9 @@ void handle_one_request(
             if (path_only == "/capacity") {
                 const auto& ekeys = foxburrow::kTrafficKindWords;
                 // The capability whose cards serve each kind, in the same order.
-                static constexpr auto caps =
-                    std::to_array<const char*>({"sdxl", "upscale", "tags", "bgremove", "embed"});
+                static constexpr auto caps = std::to_array<foxburrow::Capability>({
+                    foxburrow::Capability::of(foxburrow::ModelFamily::SDXL), foxburrow::kCapUpscale,
+                    foxburrow::kCapTags, foxburrow::kCapBgRemove, foxburrow::kCapEmbed});
                 static_assert(caps.size() == foxburrow::kTrafficKindCount);
                 auto snap = global_traffic_stats().snapshot();
                 auto wstats = dispatcher.worker_statuses();

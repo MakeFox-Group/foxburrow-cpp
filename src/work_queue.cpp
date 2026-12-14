@@ -1574,10 +1574,10 @@ WorkQueue::live_kind_counts() const {
     return out;
 }
 
-std::unordered_map<std::string, WorkQueue::LaneOccupancy>
+std::map<Capability, WorkQueue::LaneOccupancy>
 WorkQueue::live_lane_counts() const {
     std::lock_guard lk(mu_);
-    std::unordered_map<std::string, LaneOccupancy> out;
+    std::map<Capability, LaneOccupancy> out;
 
     // Counted per live JOB, not per running stage.
     //
@@ -1604,7 +1604,7 @@ WorkQueue::live_lane_counts() const {
         // Queued = admitted but not yet placed. That IS the overcommit holding
         // area, so it is reported as backlog rather than as an occupied slot.
         const bool held = (st == JobState::Queued);
-        auto bump = [&](const std::string& lane) {
+        auto bump = [&](Capability lane) {
             if (held) ++out[lane].queued;
             else      ++out[lane].busy;
         };
@@ -1612,16 +1612,16 @@ WorkQueue::live_lane_counts() const {
         // (Job::counts_toward_main_lane): its own lane, so a client can still
         // see how busy the burrow's text embedders are.
         if (!job->counts_toward_main_lane()) {
-            bump("text_embed");
+            bump(kCapTextEmbed);
             continue;
         }
 
-        bump("main_lane");
+        bump(kLaneMain);
 
         switch (job->kind()) {
-            case JobKind::Upscale:  bump("upscale");  break;
-            case JobKind::Bgremove: bump("bgremove"); break;
-            case JobKind::Embed:    bump("embed");    break;
+            case JobKind::Upscale:  bump(kCapUpscale);  break;
+            case JobKind::Bgremove: bump(kCapBgRemove); break;
+            case JobKind::Embed:    bump(kCapEmbed);    break;
             case JobKind::Generate: {
                 const auto* gj = dynamic_cast<const GenerateJob*>(job.get());
                 if (!gj) break;

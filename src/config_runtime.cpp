@@ -13,98 +13,98 @@
 
 namespace foxburrow {
 
-std::map<std::string, std::set<std::string>>
+ModelGroups
 model_groups_for(const ModelRegistry& registry) {
-    std::map<std::string, std::set<std::string>> out;
+    ModelGroups out;
     // Walk discovered checkpoints by kind.
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SDXLCheckpoint)) {
-        out["sdxl_checkpoints"].insert(e.name);
+        out[ModelGroup::checkpoints_of(ModelFamily::SDXL)].insert(e.name);
         // Sub-component aliases. Listing the checkpoint label covers all
         // sub-components implicitly (see gpu_allows_model below), so
         // sdxl_checkpoints expansion only needs the bare label.
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SD15Checkpoint)) {
-        out["sd15_checkpoints"].insert(e.name);
+        out[ModelGroup::checkpoints_of(ModelFamily::SD15)].insert(e.name);
     }
     // Z-Image components (one entry per ModelKind: DiT, VAE, TextEncoder).
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
-        out["zimage_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::ZImage)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageVAE)) {
-        out["zimage_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::ZImage)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageTextEncoder)) {
-        out["zimage_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::ZImage)].insert(e.name);
     }
     // Flux2 components (klein-9b-kv: DiT + BFL AE + Qwen3-8B).
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
-        out["flux2_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::Flux2)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2VAE)) {
-        out["flux2_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::Flux2)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2TextEncoder)) {
-        out["flux2_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::Flux2)].insert(e.name);
     }
     // Anima components (Cosmos-Predict2-2B: DiT + Qwen-Image VAE + Qwen3-0.6B).
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
-        out["anima_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::Anima)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaVAE)) {
-        out["anima_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::Anima)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaTextEncoder)) {
-        out["anima_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::Anima)].insert(e.name);
     }
     // LTX-2.3 components (DiT + Gemma 3 12B + text projection + TAE). The DiT
     // goes in FIRST because the bot picks FirstOrDefault() from this set as the
     // checkpoint name to request.
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxDiT)) {
-        out["ltx_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::LTX)].insert(e.name);
         // ...and again under a DiT-only key. The bot names ONE checkpoint per
         // video job and takes the first element of the set it is given; these
         // sets are sorted, so a mixed bag would hand it "gemma_3_12B_it_..."
         // (which sorts before "ltx-2.3-...") as the checkpoint to generate with.
-        out["ltx_checkpoints"].insert(e.name);
+        out[ModelGroup::checkpoints_of(ModelFamily::LTX)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextEncoder)) {
-        out["ltx_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::LTX)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextProjection)) {
-        out["ltx_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::LTX)].insert(e.name);
     }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTAE)) {
-        out["ltx_components"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::LTX)].insert(e.name);
     }
     // MiniMax-H3 components. Same DiT-first rule as LTX: the bot takes the first
     // element of a sorted set as the checkpoint to request, so the DiT gets its
     // own key or a text-encoder name would win the sort.
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::H3DiT)) {
-        out["h3_components"].insert(e.name);
-        out["h3_checkpoints"].insert(e.name);
+        out[ModelGroup::components_of(ModelFamily::MinimaxH3)].insert(e.name);
+        out[ModelGroup::checkpoints_of(ModelFamily::MinimaxH3)].insert(e.name);
     }
     for (auto k : {ModelKind::H3TextEncoder, ModelKind::H3VideoVAE, ModelKind::H3AudioVAE}) {
         for (const auto& e : registry.list_checkpoints_of_kind(k))
-            out["h3_components"].insert(e.name);
+            out[ModelGroup::components_of(ModelFamily::MinimaxH3)].insert(e.name);
     }
     // LoRAs come from list_loras_of_arch, NOT list_checkpoints_of_kind: the
     // latter walks ckpt_by_lname_, and a LoRA is never in that map (scan_directory
     // routes kind==LoRA to lora_by_lname_, and process_entry erases the checkpoint
     // entry when it reclassifies). Asking for ModelKind::LoRA there always returned
-    // nothing, so `out["loras"]` was never created — expand_into then kept the
+    // nothing, so `out[kGroupLoras]` was never created — expand_into then kept the
     // literal token and warned "not a known model or group", which made
     // `deny_models = loras` deny nothing and `allow_models = loras` deny EVERYTHING.
     // conf/foxburrow.ini.example ships both spellings.
     // Identities, not entries: a full ModelEntry carries the file's metadata
     // JSON, and copying that for 37k LoRAs to read one name each cost seconds.
-    for (const auto& e : registry.list_lora_identities_of_arch("")) {
-        out["loras"].insert(e.name);
+    for (const auto& e : registry.list_lora_identities_of_arch(std::nullopt)) {
+        out[kGroupLoras].insert(e.name);
     }
     // Private LoRAs are in no listing, but a card's gate covers them like any
     // other LoRA: `allow_models = loras` must not refuse one, nor
     // `deny_models = loras` let one through.
     for (auto& name : registry.private_loras().names) {
-        out["loras"].insert(std::move(name));
+        out[kGroupLoras].insert(std::move(name));
     }
     // Cache-discovered models (upscalers/taggers/bgremovers/
     // standalone_vaes) live in their own caches and directories, not in the
@@ -118,9 +118,9 @@ model_groups_for(const ModelRegistry& registry) {
 }
 
 
-std::map<std::string, std::set<std::string>> model_gate_groups(
+ModelGroups model_gate_groups(
     const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& extra_groups)
+    const ModelGroups& extra_groups)
 {
     auto groups = model_groups_for(registry);
     // Fold in the non-registry rosters (upscalers/taggers/bgremovers/
@@ -134,7 +134,7 @@ std::map<std::string, std::set<std::string>> model_gate_groups(
 
 void finalize_gpu_model_gates(
     GpuConfig& g, const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& extra_groups,
+    const ModelGroups& extra_groups,
     bool warn)
 {
     apply_gpu_model_gates(g, registry, model_gate_groups(registry, extra_groups), warn);
@@ -142,7 +142,7 @@ void finalize_gpu_model_gates(
 
 void apply_gpu_model_gates(
     GpuConfig& g, const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& groups, bool warn)
+    const ModelGroups& groups, bool warn)
 {
 
     // DO NOT ADVERTISE AN ENGINE WHOSE WEIGHTS ARE NOT INSTALLED.
@@ -185,10 +185,10 @@ void apply_gpu_model_gates(
     // reads capabilities from welcome, so the verdict outlived the scan. Until
     // the walk is whole the op-derived set stands; the settle that follows
     // the walk re-runs this with a registry that knows.
-    if (g.capabilities_derived.count("h3")
+    if (g.capabilities_derived.count(Capability::of(ModelFamily::MinimaxH3))
         && registry.discovery_complete()
         && registry.list_checkpoints_of_kind(ModelKind::H3DiT).empty()) {
-        g.capabilities_derived.erase("h3");
+        g.capabilities_derived.erase(Capability::of(ModelFamily::MinimaxH3));
         if (warn) {
             spdlog::info("gpu '{}': not advertising 'h3' — the op-set allows it but "
                          "no MiniMax-H3 DiT is installed ([dirs] h3)", g.name);
@@ -200,15 +200,16 @@ void apply_gpu_model_gates(
     // every time, and nothing would stop the bot routing the next one to it.
     // Not advertised there, and gpu_allows_op refuses its stages (the raw deny
     // list, as an operator's own `deny_capabilities = moss` would).
-    if (g.capabilities_derived.count("moss") || g.capabilities_derived.count("moss_hires")) {
+    if (g.capabilities_derived.count(Capability::of(ModelFamily::Moss))
+        || g.capabilities_derived.count(Capability::hires_of(ModelFamily::Moss))) {
         const auto cards = Gpus::initialised() ? Gpus::instance().all() : std::vector<Gpu*>{};
         for (const auto* card : cards) {
             if (!card || card->uuid() != g.uuid) continue;
             const auto cls = GpuClass::of(*card);
             if (cls.cc() >= 89) break;
-            g.capabilities_derived.erase("moss");
-            g.capabilities_derived.erase("moss_hires");
-            g.deny_capabilities.insert("moss");
+            g.capabilities_derived.erase(Capability::of(ModelFamily::Moss));
+            g.capabilities_derived.erase(Capability::hires_of(ModelFamily::Moss));
+            g.deny_capabilities.insert(Capability::of(ModelFamily::Moss));
             if (warn)
                 spdlog::info("gpu '{}': not advertising 'moss' — its INT8 GEMM needs sm_89 and this card is sm_{}",
                              g.name, cls.cc());
@@ -219,13 +220,13 @@ void apply_gpu_model_gates(
     // nothing to encode. The roster is a directory listing, complete when this
     // runs. (Which of the two a burrow has is the bot's to read: job kinds
     // embed and text_embed, groups "embedders" and "text_embedders".)
-    if (g.capabilities_derived.count("embed")) {
-        const auto towers = groups.find("embedders");
-        const auto texts = groups.find("text_embedders");
+    if (g.capabilities_derived.count(kCapEmbed)) {
+        const auto towers = groups.find(kGroupEmbedders);
+        const auto texts = groups.find(kGroupTextEmbedders);
         const bool any_tower = towers != groups.end() && !towers->second.empty();
         const bool any_text = texts != groups.end() && !texts->second.empty();
         if (!any_tower && !any_text) {
-            g.capabilities_derived.erase("embed");
+            g.capabilities_derived.erase(kCapEmbed);
             if (warn) {
                 spdlog::info("gpu '{}': not advertising 'embed' — no vision tower or text embedder is "
                              "installed ([dirs] embedders)", g.name);
@@ -248,8 +249,14 @@ void apply_gpu_model_gates(
                            const std::set<std::string>& raw,
                            const char* which) {
         std::set<std::string> expanded;
+        // (a token is a group's word, or a model's own name; the words are the
+        // file's, exact as they always were)
+        auto group_of = [&](const std::string& token) {
+            const auto group = model_group_from_wire(token);
+            return group ? groups.find(*group) : groups.end();
+        };
         for (const auto& tok : raw) {
-            auto git = groups.find(tok);
+            auto git = group_of(tok);
             if (git != groups.end()) {
                 for (const auto& m : git->second) expanded.insert(m);
                 continue;
@@ -278,7 +285,7 @@ void apply_gpu_model_gates(
         // flagged every upscaler/tagger member as unknown to the registry.
         if (!warn) return;
         for (const auto& m : raw) {
-            if (groups.count(m) > 0) continue;
+            if (group_of(m) != groups.end()) continue;
             // Kept in the expansion as a literal that matches nothing: an
             // allow list of only `vlms` must still allow nothing.
             if (retired_config_name(m, "[GPU-" + g.uuid + "] " + which)) continue;

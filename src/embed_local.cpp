@@ -14,7 +14,7 @@ namespace foxburrow {
 
 std::shared_ptr<EmbedJob> submit_local_embed(EncodedImageBytes image) {
     auto* dispatcher = dispatcher_for_generate();
-    if (!dispatcher || !dispatcher->capability_enabled_anywhere("embed"))
+    if (!dispatcher || !dispatcher->capability_enabled_anywhere(kCapEmbed))
         throw NoEncoder("this burrow has no card that can encode images");
     const auto towers = global_embedder_cache().available_names();
     if (towers.empty()) throw NoEncoder("this burrow has no vision encoder installed");

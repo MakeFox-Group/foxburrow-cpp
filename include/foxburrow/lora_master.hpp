@@ -85,19 +85,18 @@ struct ResolvedLora {
 };
 using LoraStack = std::vector<ResolvedLora>;
 
-// Fetch (or read once and cache) the LoRA at `path` for family `family_str`
-// ("sdxl", "ltx", "h3", "zimage", "anima", ...). Reads the whole file into an
+// Fetch (or read once and cache) the LoRA at `path` for `family`. Reads the whole file into an
 // owned Weights bag under the model loader gate, publishes it into the family's
 // LoRA pool, and returns the shared bag. Subsequent calls for the same content
 // hit the pool. The SafetensorsFile is transient inside this call.
 std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
-                                           const std::string& family_str,
+                                           ModelFamily family,
                                            const std::string& name);
 
 // Preserve the pool owner through a job's preparation. cached_only never hashes,
 // reads tensor bytes or waits for an in-flight producer; a miss returns null.
 std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path& path,
-    const std::string& family_str, const std::string& name, bool cached_only = false,
+    ModelFamily family, const std::string& name, bool cached_only = false,
     std::optional<FileContentIdentity> verified_source = std::nullopt);
 
 }  // namespace foxburrow

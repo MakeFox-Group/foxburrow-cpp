@@ -202,6 +202,18 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        filed it as Unknown although the H3 loader reads that spelling
 //        (LoRA #40101). "11" re-reads Unknown rows only.
 static constexpr const char* kClassifierVersion = "11";
+
+// A LoRA's architecture as the classification cache holds it: the family's
+// word, and the empty string for one that is unset (as it always was).
+std::string arch_to_cache(const std::optional<ModelFamily>& arch) {
+    return arch ? std::string(family_to_string(*arch)) : std::string();
+}
+
+std::optional<ModelFamily> arch_from_cache(std::string_view word) {
+    if (word.empty()) return std::nullopt;
+    const ModelFamily family = family_from_string(word);
+    return family == ModelFamily::Unknown ? std::nullopt : std::optional<ModelFamily>{family};
+}
 static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
     {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
     {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
@@ -243,7 +255,7 @@ FpRow fingerprint_row(const ModelEntry& e) {
     row.sha256 = e.sha256;
     row.extras = {{"v", "3"}, {"cv", kClassifierVersion},
                   {"sha256_data", e.sha256_data}, {"v_pred", e.sdxl_v_pred ? "1" : "0"},
-                  {"ztsnr", e.sdxl_ztsnr ? "1" : "0"}, {"lora_arch", e.lora_arch}};
+                  {"ztsnr", e.sdxl_ztsnr ? "1" : "0"}, {"lora_arch", arch_to_cache(e.lora_arch)}};
     for (const auto& [kind, name] : kKindTokens)
         if (kind == e.kind) { row.extras["kind"] = std::string(name); break; }
     if (e.file_version) row.extras["file_version"] = e.file_version->token();
@@ -719,14 +731,14 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     if (moss_te_deltanet) { out.kind = ModelKind::MossTextEncoder; return; }
     if (moss_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
-        out.lora_arch = "moss";
+        out.lora_arch = ModelFamily::Moss;
         return;
     }
 
     // ---- Z-Image LoRA classification (before generic LoRA) ----
     if (zi_lora_keys && !has_unet_keys && !has_lora_keys) {
         out.kind = ModelKind::LoRA;
-        out.lora_arch = "zimage";
+        out.lora_arch = ModelFamily::ZImage;
         return;
     }
 
@@ -822,7 +834,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // test that reads the module names (no Cosmos LoRA has them).
     if (h3_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
-        out.lora_arch = "h3";
+        out.lora_arch = ModelFamily::MinimaxH3;
         return;
     }
 
@@ -832,7 +844,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // the dispatcher's arch gate would reject it on an Anima model. ----
     if (anima_lora_keys && has_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
-        out.lora_arch = "anima";
+        out.lora_arch = ModelFamily::Anima;
         return;
     }
 
@@ -842,7 +854,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // ModelKind::Unknown and vanished. MUST precede the generic has_lora_keys → SDXL fallback.
     if (anima_peft_lora && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
-        out.lora_arch = "anima";
+        out.lora_arch = ModelFamily::Anima;
         return;
     }
 
@@ -852,7 +864,7 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // be stamped "sdxl" and then rejected by the dispatcher's arch gate.
     if (ltx_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
-        out.lora_arch = "ltx";
+        out.lora_arch = ModelFamily::LTX;
         return;
     }
 
@@ -870,10 +882,10 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         out.kind = ModelKind::LoRA;
         // te2 (CLIP-G) is definitive SDXL and wins outright. Otherwise fall back to the cross-attn
         // context dim (now the MAX over all attn2 layers): 2048 -> SDXL, 768 -> SD1.5, unknown -> SDXL.
-        if (has_lora_te2)                            out.lora_arch = "sdxl";
-        else if (lora_cross_attn_context_dim == 2048) out.lora_arch = "sdxl";
-        else if (lora_cross_attn_context_dim == 768)  out.lora_arch = "sd15";
-        else out.lora_arch = "sdxl";
+        if (has_lora_te2)                            out.lora_arch = ModelFamily::SDXL;
+        else if (lora_cross_attn_context_dim == 2048) out.lora_arch = ModelFamily::SDXL;
+        else if (lora_cross_attn_context_dim == 768)  out.lora_arch = ModelFamily::SD15;
+        else out.lora_arch = ModelFamily::SDXL;
     } else if (has_unet_keys && (has_sdxl_clip_g || has_sdxl_label_emb)) {
         out.kind = ModelKind::SDXLCheckpoint;
     } else if (has_unet_keys && has_sd15_cond_stage) {
@@ -1921,7 +1933,8 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const auto cached_arch = row->extras.find("lora_arch");
                 const bool untouched_by_9 = cvit != row->extras.end() && cvit->second == "8" &&
                     !(parsed_kind && *parsed_kind == ModelKind::LoRA &&
-                      cached_arch != row->extras.end() && cached_arch->second == "anima");
+                      cached_arch != row->extras.end()
+                      && cached_arch->second == family_to_string(ModelFamily::Anima));
                 // Version "10": MOSS checkpoints and LoRAs are recognised. A
                 // pre-MOSS daemon called a MOSS file Unknown, or (an ai-toolkit
                 // MOSS LoRA) a Z-Image LoRA -- both seen on maltose, 2026-11-25,
@@ -1938,7 +1951,8 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // unread (the library host's ~37,000 LoRAs).
                 const bool cached_unknown = parsed_kind && *parsed_kind == ModelKind::Unknown;
                 const bool cached_zimage_lora = parsed_kind && *parsed_kind == ModelKind::LoRA &&
-                    cached_arch != row->extras.end() && cached_arch->second == "zimage";
+                    cached_arch != row->extras.end()
+                    && cached_arch->second == family_to_string(ModelFamily::ZImage);
                 const bool cached_moss_dit = parsed_kind && *parsed_kind == ModelKind::MossDiT;
                 bool under_moss_dir = root_is_moss;
                 if (!under_moss_dir)
@@ -1979,7 +1993,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     e->kind = *parsed_kind;
                     e->sdxl_v_pred = flag("v_pred");
                     e->sdxl_ztsnr = flag("ztsnr");
-                    e->lora_arch = row->extras.at("lora_arch");
+                    e->lora_arch = arch_from_cache(row->extras.at("lora_arch"));
                     e->status = HashStatus::Ready;
                     cached_ready = true;
                     // Same silent drop as a fresh Unknown, replayed from cache on
@@ -2359,7 +2373,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         work.kind = ModelKind::Unknown;
         work.sdxl_v_pred = false;
         work.sdxl_ztsnr = false;
-        work.lora_arch.clear();
+        work.lora_arch.reset();
         std::string unknown_reason;
         classify(header, work, unknown_reason);
         // An Unknown file is withdrawn from the catalog without an error, so
@@ -2883,13 +2897,13 @@ std::vector<ModelEntry> ModelRegistry::list_checkpoints_of_kind(ModelKind kind) 
     return out;
 }
 
-std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::string_view arch) const {
+std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::optional<ModelFamily> arch) const {
     std::vector<ModelEntry> out;
     std::shared_lock lock(mu_);
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
         if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
-        if (arch.empty() || e->lora_arch == arch) out.push_back(*e);
+        if (!arch || e->lora_arch == arch) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
@@ -2897,14 +2911,14 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::string_view arch)
 }
 
 std::vector<ModelIdentity> ModelRegistry::list_lora_identities_of_arch(
-    std::string_view arch) const
+    std::optional<ModelFamily> arch) const
 {
     std::vector<ModelIdentity> out;
     std::shared_lock lock(mu_);
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
         if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
-        if (!arch.empty() && e->lora_arch != arch) continue;
+        if (arch && e->lora_arch != arch) continue;
         out.push_back(ModelIdentity{e->name, e->sha256, e->lora_arch,
                                     e->kind, e->sdxl_v_pred, e->sdxl_ztsnr});
     }

@@ -2191,7 +2191,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
                      negative_bytes ? ", and " + std::to_string(negative_bytes >> 20) + " MiB for the negative branch" : "");
     }
     const auto sampler_name = moss_sampler(req);
-    if (!sampler_supported("moss", sampler_name))
+    if (!sampler_supported(ModelFamily::Moss, sampler_name))
         throw std::runtime_error("invalid sampler '" + sampler_name + "' for MOSS-Image models");
     const auto key = normalize_sampler_key(sampler_name);
     // First-Block-Cache ([moss] fbcache*, or the request's own "fbcache"): the

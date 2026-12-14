@@ -915,7 +915,7 @@ void SchedulerDriver::reconcile_image_family_demand(WorkQueue& wq) {
                 })) continue;
             take(job);
         }
-        for (int named = dispatcher->demand_for(name) - accepted; named > 0; --named) take(nullptr);
+        for (int named = dispatcher->demand_for(family) - accepted; named > 0; --named) take(nullptr);
     }
     for (auto* card : cards) {
         const auto found = wanted.find(card->cuda_index());

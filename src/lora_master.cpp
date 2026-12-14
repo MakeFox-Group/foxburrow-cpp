@@ -14,7 +14,7 @@
 namespace foxburrow {
 
 std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path& path,
-    const std::string& family_str, const std::string& name, bool cached_only,
+    ModelFamily family, const std::string& name, bool cached_only,
     std::optional<FileContentIdentity> verified_source) {
     // The full digest is cached by file version; the same verified bytes
     // share a master regardless of path or display name.
@@ -24,7 +24,7 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
     if (!known) return nullptr;
     const auto& identity = *known;
     ContentKey key;
-    key.ref  = ModelRef{family_from_string(family_str.c_str()), ModelSubkind::Lora,
+    key.ref  = ModelRef{family, ModelSubkind::Lora,
                         path.filename().string()};
     key.hash = payload_hash_of(identity.sha256 + ":lora");
 
@@ -54,7 +54,7 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
         // the file under (the same function decides both). SD-family pools
         // only: those roots mean nothing to any other family, and a future
         // caller must not have its keys rewritten by accident.
-        if (family_str == "sdxl" || family_str == "sd15")
+        if (family == ModelFamily::SDXL || family == ModelFamily::SD15)
             bag.rename_keys([](const std::string& key) { return comfy_lora_key_to_kohya(key); });
         // A later cached-only scheduler lookup must never start this RAM walk.
         (void)bag.content_payload();
@@ -73,8 +73,8 @@ std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path&
 }
 
 std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
-    const std::string& family_str, const std::string& name) {
-    return lora_master_handle(path, family_str, name)->bag();
+    ModelFamily family, const std::string& name) {
+    return lora_master_handle(path, family, name)->bag();
 }
 
 }  // namespace foxburrow

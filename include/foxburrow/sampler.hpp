@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/model_family.hpp"
 #include "foxburrow/brownian_tree.hpp"
 #include "foxburrow/unet.hpp"
 
@@ -68,15 +69,15 @@ struct SamplerOption {
     bool        nn_seed = false;
 };
 
-// family kind ("sdxl","sd15","zimage","anima","flux2") → offered combos.
-const std::map<std::string, std::vector<SamplerOption>>& sampler_menu();
+// family → offered combos.
+const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu();
 
 // True iff `family` offers a sampler whose name matches `sampler` (normalized
 // case/underscore-insensitively, scheduler-agnostic). Each family's pipeline
 // calls this to REJECT an incompatible sampler (e.g. DDIM/UniPC on a flow-match
 // Anima model) with a clean error instead of silently running something else.
 // Unknown family → true (no gate; legacy-safe).
-bool sampler_supported(const std::string& family, const std::string& sampler);
+bool sampler_supported(ModelFamily family, const std::string& sampler);
 
 // Canonical form of a sampler name: lowercased, with spaces/dashes/underscores
 // dropped and '+' folded to 'p'. Compare against this rather than the raw string

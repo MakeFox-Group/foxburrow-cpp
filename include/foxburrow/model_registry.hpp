@@ -224,8 +224,11 @@ struct ModelEntry {
     bool sdxl_v_pred = false;
     bool sdxl_ztsnr  = false;
 
-    // LoRA architecture string (e.g. "sdxl", "sd15") inferred from key prefixes.
-    std::string lora_arch;
+    // The family a LoRA is for, inferred from its tensors' names and shapes.
+    // Unset for a file that is no LoRA, and for a LoRA nothing was inferred
+    // of: unset is written to the classification cache as the empty string and
+    // left out of the wire, and means "every architecture" to nothing.
+    std::optional<ModelFamily> lora_arch;
 
     // A MOSS DiT distilled to a fixed step count (a baked file's
     // foxburrow_moss_steps, or the virtual distilled variant): advertised as
@@ -244,7 +247,7 @@ struct ModelEntry {
 struct ModelIdentity {
     std::string name;
     std::string sha256;
-    std::string lora_arch;
+    std::optional<ModelFamily> lora_arch;
     ModelKind kind = ModelKind::Unknown;
     bool sdxl_v_pred = false;
     bool sdxl_ztsnr  = false;
@@ -434,7 +437,8 @@ public:
 
     // Filtered listings (alphabetical) for the typed endpoints.
     std::vector<ModelEntry> list_checkpoints_of_kind(ModelKind kind) const;
-    std::vector<ModelEntry> list_loras_of_arch(std::string_view arch) const;
+    // (no architecture given: the LoRAs of every one)
+    std::vector<ModelEntry> list_loras_of_arch(std::optional<ModelFamily> arch) const;
 
     // Identity-only listing, sorted by name. Same Ready-filter and ordering as
     // list_loras_of_arch, but copies a handful of short strings per entry
@@ -443,7 +447,7 @@ public:
     // the snapshot is still taken under the lock, so it stays race-free
     // against in-place entry mutation (rename re-keys AND mutates name/path).
     std::vector<ModelIdentity> list_lora_identities_of_arch(
-        std::string_view arch) const;
+        std::optional<ModelFamily> arch) const;
     std::vector<ModelEntry> list_all() const;
 
     // Z-Image components (multi-file family). The "name" is the DiT short name;

@@ -274,9 +274,9 @@ std::optional<Sampler> parse_sampler(const std::string& s) {
     return std::nullopt;
 }
 
-const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
-    static const std::map<std::string, std::vector<SamplerOption>> kMenu = [] {
-        std::map<std::string, std::vector<SamplerOption>> m;
+const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
+    static const std::map<ModelFamily, std::vector<SamplerOption>> kMenu = [] {
+        std::map<ModelFamily, std::vector<SamplerOption>> m;
         // SDXL / SD1.5 — the k-diffusion menu. Canonical names round-trip
         // through parse_sampler / parse_scheduler; nn_seed marks the SDE combos
         // whose Brownian tree needs a non-negative seed.
@@ -292,8 +292,8 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
             {"unipc",        "",       "UniPC",               false},
             {"ddim",         "",       "DDIM",                false},
         };
-        m["sdxl"] = sdxl;
-        m["sd15"] = sdxl;
+        m[ModelFamily::SDXL] = sdxl;
+        m[ModelFamily::SD15] = sdxl;
         // Anima (flow-match DiT). Euler a and ER SDE use the rectified-flow
         // ancestral/SDE noise scaling (alpha = 1 - sigma) in the pipeline. Each
         // sampler is offered with three sigma schedules over the flow range: the
@@ -319,11 +319,11 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
             // image. The multistep samplers above are all one-eval-per-step, so they're FBCache-safe.
             // {"heun",  "", "Heun", false},
         };
-        m["anima"] = anima;
+        m[ModelFamily::Anima] = anima;
         // MOSS-Image: the release's Euler on its own schedule (shift 5 snapped to
         // the training grid) is the default; the other one-eval flow samplers run
         // on the same schedule. Euler a and ER SDE use the rectified-flow noise.
-        m["moss"] = { {"euler",    "", "Euler",    false},
+        m[ModelFamily::Moss] = { {"euler",    "", "Euler",    false},
                       {"euler_a",  "", "Euler a",  false},
                       {"dpmpp_2m", "", "DPM++ 2M", false},
                       {"er_sde",   "", "ER SDE",   false} };
@@ -331,13 +331,8 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         const std::vector<SamplerOption> flow = {
             {"euler", "", "Euler", false},
         };
-        m["zimage"] = flow;
-        m["flux2"]  = flow;
-        // Wan 2.2 (video) is flow-match with a FIXED ComfyUI schedule
-        // (sigma = shift·t / (1 + (shift-1)·t), shift exposed as flow_shift) and
-        // a plain velocity Euler step — no ancestral / SDE variant is validated
-        // against the turbo LoRA, so only Euler is offered.
-        m["wan"]    = flow;
+        m[ModelFamily::ZImage] = flow;
+        m[ModelFamily::Flux2]  = flow;
         // MiniMax-H3. ComfyUI's official H3 templates and the NVFP4 release both
         // specify res_multistep, and the pipeline implements exactly that
         // integrator — but Euler is offered alongside it so the integrator can be
@@ -356,7 +351,7 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // is an ordinary flow latent on the video schedule (sigma*noise +
         // (1-sigma)*scale*x0, minimax_h3_dit.cpp), so re-noising it with unit noise
         // at the next video sigma is what LCM's CONST noise scaling does.
-        m["h3"]     = { {"euler",         "",     "Euler",                false},
+        m[ModelFamily::MinimaxH3]     = { {"euler",         "",     "Euler",                false},
                         {"euler",         "beta", "Euler (Beta)",         false},
                         {"res_multistep", "",     "RES Multistep",        false},
                         {"res_multistep", "beta", "RES Multistep (Beta)", false},
@@ -366,7 +361,7 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
     return kMenu;
 }
 
-bool sampler_supported(const std::string& family, const std::string& sampler) {
+bool sampler_supported(ModelFamily family, const std::string& sampler) {
     const auto& menu = sampler_menu();
     auto it = menu.find(family);
     if (it == menu.end()) return true;   // family not sampler-gated (legacy) → allow

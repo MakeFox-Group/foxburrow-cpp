@@ -256,8 +256,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         spdlog::info("dispatcher: registering worker[{}] on {} ({}); caps={{{}}}",
                      idx, dev.str(),
                      gcfg.name.empty() ? "<unnamed>" : gcfg.name,
-                     [&]{ std::string s; for (auto& c : gcfg.capabilities_derived)
-                          { if (!s.empty()) s += ","; s += c; } return s; }());
+                     to_wire_list(gcfg.capabilities_derived));
         // No residency handle to hand over: the arena is per physical
         // cuda_index, and every split lane of that card reaches the same one
         // through residency_of(). The "make sure all lanes get the SAME
@@ -483,7 +482,7 @@ std::size_t evictable_bytes_on(const Gpu& card,
 
 std::optional<torch::Device> Dispatcher::find_placement_for(
     std::size_t predicted_bytes,
-    const std::string& required_capability,
+    std::optional<Capability> required_capability,
     std::function<bool(torch::Device)> is_resident,
     std::optional<torch::Device> preferred_local) const
 {
@@ -551,11 +550,11 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         // from the GPU runner thread mid-generate (VAE handoff / hires
         // upscaler aux finders), was missed (round-6). Scoped to the test
         // only: never held across free_on()/arena reads (lock order).
-        if (!required_capability.empty()) {
+        if (required_capability) {
             bool ok;
             {
                 std::shared_lock lk(w->gpu_mu);
-                ok = gpu_has_capability(w->gpu, required_capability);
+                ok = gpu_has_capability(w->gpu, *required_capability);
             }
             if (!ok) continue;
         }
@@ -698,7 +697,7 @@ std::optional<torch::Device> Dispatcher::find_vae_aux_device(
     // handoff hook. Returns nullopt to keep VAE decode local.
     auto pick = find_placement_for(
         predicted_bytes,
-        /*capability=*/"sdxl",   // any SDXL-capable card can decode the VAE
+        /*capability=*/Capability::of(ModelFamily::SDXL),   // any SDXL-capable card can decode the VAE
         [vae_identity, vae_qualifier](torch::Device d) {
             return !vae_identity.empty() && global_vae_cache().has_entry(
                 vae_identity, vae_qualifier, d);
@@ -1157,7 +1156,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 lora = registry_->await_ready(lora->path, std::chrono::minutes(2));
             }
             if (!lora || lora->status != HashStatus::Ready ||
-                (!lora->lora_arch.empty() && lora->lora_arch != "sdxl")) {
+                (lora->lora_arch && *lora->lora_arch != ModelFamily::SDXL)) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
                 throw std::runtime_error("SDXL lora is not ready or compatible: " + request.name);
             }
@@ -1224,7 +1223,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (cached_only || resolved_loras.size() < 2) {
                 for (std::size_t i = 0; i < resolved_loras.size(); ++i) {
                     const auto& lora = resolved_loras[i];
-                    masters[i] = lora_master_handle(lora.source.path, "sdxl", lora.name, cached_only,
+                    masters[i] = lora_master_handle(lora.source.path, ModelFamily::SDXL, lora.name, cached_only,
                         cached_only ? std::nullopt : std::optional<FileContentIdentity>{lora.source});
                 }
             } else {
@@ -1247,7 +1246,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                                     load_context.attempt_id);
                             CpuMeter::Scope cpu(stage_load_stage_id());
                             const auto& lora = resolved_loras[i];
-                            masters[i] = lora_master_handle(lora.source.path, "sdxl", lora.name, false,
+                            masters[i] = lora_master_handle(lora.source.path, ModelFamily::SDXL, lora.name, false,
                                 std::optional<FileContentIdentity>{lora.source});
                         } catch (...) { failures[i] = std::current_exception(); }
                         if (load_context.active) {
@@ -1676,14 +1675,13 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
     // cache key + bake loader can use the resolved files. Sets req.resolved_loras
     // (consumed at-output by the pipeline for the non-baked path + fp8 families;
     // CLEARED below for the SDXL baked path since the deltas are pre-merged).
-    const std::string want_arch =
-        (family == ModelFamily::ZImage) ? "zimage"
-      : (family == ModelFamily::Flux2)  ? "flux2"
-      : (family == ModelFamily::Anima)  ? "anima"
-      : (family == ModelFamily::LTX)    ? "ltx"
-      : (family == ModelFamily::MinimaxH3) ? "h3"
-      : (family == ModelFamily::Moss)   ? "moss"
-      : "sdxl";
+    // (the family a LoRA of this job must be for: the job's own, and SDXL's for
+    // any family that has no LoRAs of its own)
+    const ModelFamily want_arch =
+        (family == ModelFamily::ZImage || family == ModelFamily::Flux2
+         || family == ModelFamily::Anima || family == ModelFamily::LTX
+         || family == ModelFamily::MinimaxH3 || family == ModelFamily::Moss)
+            ? family : ModelFamily::SDXL;
     if (prepared) {
         req.resolved_loras = prepared->stack;
     } else {
@@ -1714,9 +1712,10 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             if (le->status == HashStatus::Failed) {
                 throw std::runtime_error("lora failed: " + lreq.name);
             }
-            if (!le->lora_arch.empty() && le->lora_arch != want_arch) {
+            if (le->lora_arch && *le->lora_arch != want_arch) {
                 throw std::runtime_error("lora '" + lreq.name +
-                    "' arch=" + le->lora_arch + " doesn't match " + want_arch);
+                    "' arch=" + std::string(family_to_string(*le->lora_arch)) + " doesn't match "
+                    + std::string(family_to_string(want_arch)));
             }
             // RAM-RESIDENT LoRA MASTER. lora_master() reads the file ONCE into
             // an owned Weights bag in the family's LoRA pool and returns the
@@ -1799,7 +1798,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             // The distillation adapter rides the stack, after the request's own
             // LoRAs, at its trained strength.
             req.resolved_loras.emplace_back(
-                lora_master(dir / "lora.safetensors", "moss", entry->name + "#dmd"), 1.0f);
+                lora_master(dir / "lora.safetensors", ModelFamily::Moss, entry->name + "#dmd"), 1.0f);
         }
         // Reference pictures are read through the edit adapter: it rides the
         // stack of every request that carries them, after the request's own
@@ -1809,7 +1808,7 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             if (!moss_edit_available())
                 throw std::invalid_argument("invalid request: this burrow has no MOSS edit adapter ([moss] edit_adapter) "
                                             "and takes no reference pictures");
-            req.resolved_loras.emplace_back(lora_master(moss_edit_adapter(), "moss", entry->name + "#edit"), 1.0f);
+            req.resolved_loras.emplace_back(lora_master(moss_edit_adapter(), ModelFamily::Moss, entry->name + "#edit"), 1.0f);
         }
     } else if (family == ModelFamily::ZImage) {
         bundle.primary = ModelSource(entry->path);
@@ -2342,18 +2341,18 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
 // The four model groups the ModelRegistry does not index. Each is discovered
 // from its own cache or directory, which is why model_groups_for() cannot
 // build them and why they expanded to nothing until this existed.
-std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_groups() const {
-    std::map<std::string, std::set<std::string>> out;
-    auto fill = [&](const char* group, const std::vector<std::string>& names) {
+ModelGroups Dispatcher::non_registry_model_groups() const {
+    ModelGroups out;
+    auto fill = [&](ModelGroup group, const std::vector<std::string>& names) {
         for (const auto& n : names) out[group].insert(n);
     };
-    fill("upscalers",  global_upscaler_cache().available_names());
-    fill("taggers",    global_tagger_cache().available_names());
-    fill("bgremovers", global_bgremover_cache().available_names());
-    fill("embedders",  global_embedder_cache().available_names());
+    fill(kGroupUpscalers,  global_upscaler_cache().available_names());
+    fill(kGroupTaggers,    global_tagger_cache().available_names());
+    fill(kGroupBgRemovers, global_bgremover_cache().available_names());
+    fill(kGroupEmbedders,  global_embedder_cache().available_names());
     // (apart from the vision towers: "embedders" means one, to the bot and to
     // the embed capability's gating, and an image is never sent to a text model)
-    fill("text_embedders", global_text_embedder_cache().available_names());
+    fill(kGroupTextEmbedders, global_text_embedder_cache().available_names());
     // MOSS-Image, under the names it is offered by: a card's `allow_models` or
     // `deny_models = moss_checkpoints` named a group that did not exist (the
     // advertisement listed it; this function did not), so it expanded to
@@ -2361,7 +2360,7 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
     // name comes from the [moss] settings, which that function does not read.
     if (registry_) {
         for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT))
-            fill("moss_checkpoints", moss_offered_names(e.name, e.path));
+            fill(ModelGroup::checkpoints_of(ModelFamily::Moss), moss_offered_names(e.name, e.path));
     }
 
     std::error_code ec;
@@ -2372,7 +2371,7 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
         for (const auto& de : std::filesystem::directory_iterator(config_.vaes_dir, ec)) {
             if (!de.is_regular_file(ec) && !de.is_symlink(ec)) continue;
             if (de.path().extension() != ".safetensors") continue;
-            out["standalone_vaes"].insert(de.path().stem().string());
+            out[kGroupStandaloneVaes].insert(de.path().stem().string());
         }
     }
     return out;
@@ -2609,11 +2608,11 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
         if (kind == "generate" || kind == "img2img") {
             if (has_main_lane_generate_family(caps)) ++n;
         } else if (kind == "upscale") {
-            if (caps.count("upscale")) ++n;
+            if (caps.count(kCapUpscale)) ++n;
         } else if (kind == "bgremove") {
-            if (caps.count("bgremove")) ++n;
+            if (caps.count(kCapBgRemove)) ++n;
         } else if (kind == "embed") {
-            if (caps.count("embed")) ++n;
+            if (caps.count(kCapEmbed)) ++n;
         }
     }
     return n;
@@ -2640,15 +2639,14 @@ namespace {
 // WS welcome correctly said ltx=1.
 // The capability -> defining-stage map now lives in FamilyRegistry, beside the
 // rest of that family's facts, so adding a family cannot silently miss it here.
-const char* family_defining_stage(const std::string& cap) {
+const char* family_defining_stage(Capability cap) {
     const auto* t = FamilyRegistry::instance().find_by_capability(cap);
     return t ? t->defining_stage : nullptr;
 }
 }  // namespace
 
-bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
-    if (cap == "tag" || cap == "tags") return tagging_available();
-    if (cap.empty()) return false;
+bool Dispatcher::capability_enabled_anywhere(Capability cap) const {
+    if (cap == kCapTag || cap == kCapTags) return tagging_available();
     for (const auto& w : workers_) {
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
@@ -2660,7 +2658,7 @@ bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
     // explaining why. Say it once per cap so the next occurrence is diagnosable
     // from the daemon log instead of by inspection.
     static std::mutex mu;
-    static std::set<std::string> said;
+    static CapabilitySet said;
     {
         std::lock_guard<std::mutex> lk(mu);
         if (!said.insert(cap).second) return false;
@@ -2671,29 +2669,21 @@ bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
         detail += "\n    worker[" + std::to_string(w->index) + "] health="
                 + (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined
                      ? "QUARANTINED" : "ok")
-                + " caps={";
-        bool first = true;
-        for (const auto& c : w->gpu.capabilities_derived) {
-            if (!first) detail += ",";
-            detail += c; first = false;
-        }
-        detail += "}";
+                + " caps={" + to_wire_list(w->gpu.capabilities_derived) + "}";
     }
     spdlog::warn("capability '{}' is enabled on NO worker ({} worker(s)):{}",
-                 cap, workers_.size(), detail);
+                 to_wire(cap), workers_.size(), detail);
     return false;
 }
 
-std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) const {
-    if (cap == "tag" || cap == "tags") return max_concurrent("tag");
-    if (cap.empty()) return 0;
+std::size_t Dispatcher::max_concurrent_for_capability(Capability cap) const {
+    if (cap == kCapTag || cap == kCapTags) return max_concurrent("tag");
     return max_concurrent_for_capability(cap, slot_openings());
 }
 
 std::size_t Dispatcher::max_concurrent_for_capability(
-    const std::string& cap, const std::map<int, Opening>& openings) const {
-    if (cap == "tag" || cap == "tags") return max_concurrent("tag");
-    if (cap.empty()) return 0;
+    Capability cap, const std::map<int, Opening>& openings) const {
+    if (cap == kCapTag || cap == kCapTags) return max_concurrent("tag");
 
     // Project the authoritative per-card admission promises. This keeps the
     // legacy scalar field aligned with slots_v2 when durable reservations,
@@ -2718,9 +2708,8 @@ std::size_t Dispatcher::max_concurrent_for_capability(
 // was discarded. lane_overprovision_budget below is unaffected — the /capacity JSON
 // passes its `resident` flag as a literal to report ovp_resident/ovp_cold.)
 
-std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
+std::size_t Dispatcher::lane_overprovision_budget(Capability cap,
                                                   bool resident) const {
-    if (cap.empty()) return 0;
     // main_lane is the ONE honest single-GPU-pool lane the bot's dispatch ceiling gates on (every
     // (family_defining_stage is defined just above this function.)
     // per-capability lane is backed by the SAME physical cards, so summing per-card budgets across them
@@ -2728,7 +2717,7 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
     // ([scheduler] overprovision_slots, default 2) — NOT the per-card sum below. Resident jobs may burst
     // up to this buffer to hide the dispatch RTT; cold jobs get 0 so a cold checkpoint is never queued
     // behind a multi-second PCIe reload (the no-thrash eviction contract).
-    if (cap == "main_lane") {
+    if (cap == kLaneMain) {
         if (!resident) return 0;
         const int v = config_.overprovision_slots;
         return v > 0 ? static_cast<std::size_t>(v) : std::size_t{0};
@@ -2749,7 +2738,7 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
         // / max_concurrent_main_lane). Without this the binding main_lane budget
         // is 0 and the overprovision never applies (the gate rejects on main_lane
         // before the cap lane's budget is even consulted).
-        const bool capable = (cap == "main_lane")
+        const bool capable = (cap == kLaneMain)
             ? has_main_lane_capability(caps)
             : (caps.count(cap) > 0
                && (!family_defining_stage(cap)
@@ -2766,7 +2755,7 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
     return std::min(budget, cap_half);
 }
 
-std::size_t Dispatcher::lane_queued(const std::string& cap) const {
+std::size_t Dispatcher::lane_queued(Capability cap) const {
     // The admitted-but-not-yet-placed backlog for this lane -- the overcommit
     // HOLDING AREA the Y gate compares against the lane's overprovision budget.
     // Over-provisioned jobs wait in the WorkQueue pre-placement, NOT in the
@@ -2778,7 +2767,6 @@ std::size_t Dispatcher::lane_queued(const std::string& cap) const {
     // call site. So the backlog term the overprovision gate reads was a constant
     // zero for every family lane. Counted from the WorkQueue's live job map
     // instead, which cannot drift and needs no hook anyone can forget to call.
-    if (cap.empty()) return 0;
     const auto lanes = WorkQueue::instance().live_lane_counts();
     auto it = lanes.find(cap);
     return it == lanes.end() ? 0 : it->second.queued;
@@ -2827,19 +2815,18 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
         if (kind == "generate" || kind == "img2img") {
             if (has_main_lane_generate_family(caps)) ++n;
         } else if (kind == "upscale") {
-            if (caps.count("upscale")) ++n;
+            if (caps.count(kCapUpscale)) ++n;
         } else if (kind == "bgremove") {
-            if (caps.count("bgremove")) ++n;
+            if (caps.count(kCapBgRemove)) ++n;
         } else if (kind == "embed") {
-            if (caps.count("embed")) ++n;
+            if (caps.count(kCapEmbed)) ++n;
         }
     }
     return n;
 }
 
-bool Dispatcher::held_by_training(const std::string& cap, const std::string& model,
+bool Dispatcher::held_by_training(Capability cap, const std::string& model,
                                   std::optional<int> pin) const {
-    if (cap.empty()) return false;
     const char* defining = family_defining_stage(cap);
     bool training = false;
     for (const auto& w : workers_) {
@@ -2863,11 +2850,10 @@ bool Dispatcher::held_by_training(const std::string& cap, const std::string& mod
     return training;
 }
 
-std::size_t Dispatcher::total_for_capability(const std::string& cap,
+std::size_t Dispatcher::total_for_capability(Capability cap,
                                              bool subtract_running) const {
-    if (cap == "tag" || cap == "tags")
+    if (cap == kCapTag || cap == kCapTags)
         return subtract_running ? max_concurrent("tag") : total_for_kind("tag");
-    if (cap.empty()) return 0;
     const char* defining = family_defining_stage(cap);
     // COUNT PER CARD, then apply that card's per-type cap.
     //
@@ -2903,7 +2889,7 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
     if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
         fam_key = std::string(family_to_string(ft->family));
     else
-        fam_key = cap;   // standalone kinds (upscale/bgremove/tag) ARE the key
+        fam_key = std::string(to_wire(cap));   // standalone kinds (upscale/bgremove/tag): their word IS the key
 
     std::size_t n = 0;
     for (const auto& [dev, lanes] : per_card) {
@@ -2986,13 +2972,13 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
     return n;
 }
 
-void Dispatcher::set_demand(const std::map<std::string, int>& depths) {
+void Dispatcher::set_demand(const std::map<ModelFamily, int>& depths) {
     std::lock_guard<std::mutex> lk(demand_mu_);
     demand_depths_ = depths;
     demand_at_ = std::chrono::steady_clock::now();
 }
 
-int Dispatcher::demand_for(const std::string& family) const {
+int Dispatcher::demand_for(ModelFamily family) const {
     int depth = 0;
     {
         std::lock_guard<std::mutex> lk(demand_mu_);
@@ -3014,13 +3000,15 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
     // The per-card openings, aggregated by identical cap-set. Cards whose
     // opening honours nothing (full for every family, or drained) are absent
     // from the groups but present in slot_openings() for the readiness advert.
-    std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
+    // (a vector of capabilities compares by their words, in order: the groups
+    // come out in the order the vectors of strings they replace did)
+    std::map<std::vector<Capability>, std::size_t> agg;   // caps-set → count
     for (const auto& [dev, op] : openings) {
         if (op.caps.empty() || op.lanes_free == 0) continue;
         // Cap families share physical openings; they are not additive pools.
         // Put single-seat alternatives (including H3/LTX) on the same seat.
         for (std::size_t seat = 0; seat < op.lanes_free; ++seat) {
-            std::vector<std::string> caps;
+            std::vector<Capability> caps;
             for (const auto& cap : op.caps) {
                 const auto limit = op.cap_free.find(cap);
                 if (limit != op.cap_free.end() && seat < limit->second)
@@ -3038,7 +3026,7 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
 
 std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     std::map<int, Opening> out;
-    std::map<int, std::set<std::string>> capabilities;
+    std::map<int, CapabilitySet> capabilities;
     // A training job that has been accepted and has no card yet will take one
     // on the scheduler's next pass: until it has, no card says it is open for
     // another.
@@ -3067,27 +3055,29 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             video = video || card.family_active_jobs(std::string(family_to_string(member))) > 0;
         // (which video this card serves at all, busy or not: see Opening::video_caps)
         for (auto member : kVideoFamilies) {
-            const auto name = std::string(family_to_string(member));
+            const auto capability = Capability::of(member);
             auto& served = out[device].video_caps;
-            const char* defining = family_defining_stage(name);
-            if (worker->gpu.capabilities_derived.count(name)
+            const char* defining = family_defining_stage(capability);
+            if (worker->gpu.capabilities_derived.count(capability)
                 && (!defining || gpu_allows_op(worker->gpu, defining))
-                && std::find(served.begin(), served.end(), name) == served.end())
-                served.push_back(name);
+                && std::find(served.begin(), served.end(), capability) == served.end())
+                served.push_back(capability);
         }
         // (once per card: at its first lane)
         if (out[device].lanes == 1) {
             for (const ModelFamily member : kImageFamilies)
                 if (card.drains_for_image_family(member))
-                    out[device].drain_caps.emplace_back(family_to_string(member));
+                    out[device].drain_caps.push_back(member);
         }
         if (!training_unseated && !video && card.training_owner().empty()) {
             auto& opening = out[device];
-            for (const char* capability : {"sdxl_train", "anima_train"}) {
+            // (in this order, which is the order they are written in)
+            for (const Capability capability : {Capability::train_of(ModelFamily::SDXL),
+                                                Capability::train_of(ModelFamily::Anima)}) {
                 if (!worker->gpu.capabilities_derived.count(capability)) continue;
                 if (std::find(opening.train_caps.begin(), opening.train_caps.end(), capability)
                         != opening.train_caps.end()) continue;
-                opening.train_caps.emplace_back(capability);
+                opening.train_caps.push_back(capability);
                 if (opening.train_lane < 0) opening.train_lane = worker->index;
             }
         }
@@ -3098,7 +3088,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             // read as unavailable whenever every slot of the card was busy,
             // which is the very thing that is not true of it. The taggers are
             // advertised on their own (tag_slots, slots["tag"], taggers).
-            if (capability == "tag" || capability == "tags") continue;
+            if (capability == kCapTag || capability == kCapTags) continue;
             const char* defining = family_defining_stage(capability);
             if (!defining || gpu_allows_op(worker->gpu, defining))
                 capabilities[device].insert(capability);
@@ -3117,15 +3107,17 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         for (const auto& capability : capabilities[device]) {
             if (conditional_capabilities().count(capability)
                 && !const_cast<Dispatcher*>(this)->capability_enabled_anywhere(capability)) continue;
-            std::string family = capability;
-            if (const auto* traits = FamilyRegistry::instance().find_by_capability(capability))
-                family = std::string(family_to_string(traits->family));
-            const auto family_kind = family_from_string(family);
+            // (the key the card counts this work under: the family's word, or the
+            // capability's own for work of no family)
+            const auto* traits = FamilyRegistry::instance().find_by_capability(capability);
+            const auto family_kind = traits ? traits->family : ModelFamily::Unknown;
+            const std::string family = traits
+                ? std::string(family_to_string(traits->family)) : std::string(to_wire(capability));
             if (family_kind != ModelFamily::Unknown
                 && !card.accepts_job_family(family_kind)) continue;
             const auto limit = card.max_parallel_for(family);
             if (limit >= 0 && card.family_active_jobs(family) >= static_cast<std::size_t>(limit)) continue;
-            if (family_is_video(family_from_string(family))) {
+            if (family_is_video(family_kind)) {
                 const auto group_limit = card.max_parallel_for("video");
                 std::size_t active = 0;
                 for (auto member : kVideoFamilies)
@@ -3194,16 +3186,16 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         }
         if (placed) continue;
 
-        std::vector<std::string> job_caps;
+        std::vector<Capability> job_caps;
         switch (job->kind()) {
             case JobKind::Generate:
                 if (const auto* traits = FamilyRegistry::instance().find(
                         job->primary_model().family))
                     job_caps = traits->capabilities;
                 break;
-            case JobKind::Upscale:  job_caps = {"upscale"}; break;
-            case JobKind::Bgremove: job_caps = {"bgremove"}; break;
-            case JobKind::Embed:    job_caps = {"embed"}; break;
+            case JobKind::Upscale:  job_caps = {kCapUpscale}; break;
+            case JobKind::Bgremove: job_caps = {kCapBgRemove}; break;
+            case JobKind::Embed:    job_caps = {kCapEmbed}; break;
             default: break;
         }
         if (job_caps.empty()) continue;
@@ -3307,15 +3299,15 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
     // family/group caps, drain demand and accepted-unplaced backpressure.
     std::size_t n = 0;
     for (const auto& group : slot_groups()) {
-        const std::set<std::string> caps(group.caps.begin(), group.caps.end());
+        const CapabilitySet caps(group.caps.begin(), group.caps.end());
         if (has_main_lane_capability(caps)) n += group.count;
     }
     return n;
 }
 
-std::set<std::string> Dispatcher::capabilities_union() const {
+CapabilitySet Dispatcher::capabilities_union() const {
     const bool tags_available = tagging_available();
-    std::set<std::string> out;
+    CapabilitySet out;
     for (const auto& w : workers_) {
         // Quarantined workers must not contribute to the cap union —
         // see [foxburrow Worker::Health] and parallel exclusion in
@@ -3323,13 +3315,13 @@ std::set<std::string> Dispatcher::capabilities_union() const {
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
         for (const auto& c : w->gpu.capabilities_derived)
-            if (c != "tag" && c != "tags") out.insert(c);
+            if (c != kCapTag && c != kCapTags) out.insert(c);
     }
     // (tagging is the burrow's when one of its taggers is loaded, never
     // because a GPU section merely permits the op)
     if (tags_available) {
-        out.insert("tag");
-        out.insert("tags");
+        out.insert(kCapTag);
+        out.insert(kCapTags);
     }
     return out;
 }
@@ -3510,9 +3502,9 @@ std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
     return ceiling;
 }
 
-std::vector<std::pair<std::string, std::size_t>>
+std::vector<std::pair<Capability, std::size_t>>
 Dispatcher::worker_family_pixels(int worker_index) const {
-    std::vector<std::pair<std::string, std::size_t>> out;
+    std::vector<std::pair<Capability, std::size_t>> out;
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size()))
         return out;
     const auto& w = workers_[worker_index];
@@ -3527,15 +3519,15 @@ Dispatcher::worker_family_pixels(int worker_index) const {
         for (const auto& cap : t.capabilities) {
             if (w->gpu.capabilities_derived.count(cap) == 0) continue;
             const std::size_t px =
-                worker_family_pixel_ceiling_locked(*w, t, t.defining_stage, cap.ends_with("_hires"));
+                worker_family_pixel_ceiling_locked(*w, t, t.defining_stage, cap.use == CapabilityUse::Hires);
             if (px > 0) out.emplace_back(cap, px);
         }
     }
     return out;
 }
 
-std::vector<std::pair<std::string, std::size_t>> Dispatcher::capability_pixel_limits() const {
-    std::map<std::string, std::size_t> most;
+std::vector<std::pair<Capability, std::size_t>> Dispatcher::capability_pixel_limits() const {
+    std::map<Capability, std::size_t> most;
     for (int index = 0; index < static_cast<int>(workers_.size()); ++index)
         for (const auto& [capability, pixels] : worker_family_pixels(index)) {
             auto& best = most[capability];
@@ -3637,7 +3629,7 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         gate_probes[i].allow_models = w->gpu.allow_models;
         gate_probes[i].deny_models  = w->gpu.deny_models;
     }
-    auto add_if_allowed = [&](const std::string& group_name,
+    auto add_if_allowed = [&](ModelGroup group_name,
                                const std::string& model_id) {
         for (std::size_t i = 0; i < workers_.size(); ++i) {
             if (!is_alive(workers_[i])) continue;
@@ -3654,27 +3646,27 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         // that it can accept work for an unhashed model.
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::SDXLCheckpoint)) {
-            add_if_allowed("sdxl_checkpoints", e.name);
+            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::SDXL), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::SD15Checkpoint)) {
-            add_if_allowed("sd15_checkpoints", e.name);
+            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::SD15), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::ZImageDiT)) {
-            add_if_allowed("zimage_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::ZImage), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::ZImageVAE)) {
-            add_if_allowed("zimage_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::ZImage), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::ZImageTextEncoder)) {
-            add_if_allowed("zimage_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::ZImage), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::Flux2DiT)) {
-            add_if_allowed("flux2_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
         }
         // The MOSS VAE lives in a moss dir; it is MOSS's, not a FLUX.2 component.
         std::vector<std::filesystem::path> moss_dirs;
@@ -3689,23 +3681,23 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
             const auto parent = std::filesystem::weakly_canonical(e.path.parent_path(), ec);
             const bool moss_file = !ec && !parent.empty() &&
                 std::find(moss_dirs.begin(), moss_dirs.end(), parent) != moss_dirs.end();
-            if (!moss_file) add_if_allowed("flux2_components", e.name);
+            if (!moss_file) add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::Flux2TextEncoder)) {
-            add_if_allowed("flux2_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::Flux2), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::AnimaDiT)) {
-            add_if_allowed("anima_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::Anima), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::AnimaVAE)) {
-            add_if_allowed("anima_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::Anima), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::AnimaTextEncoder)) {
-            add_if_allowed("anima_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::Anima), e.name);
         }
         // MOSS-Image: its DiTs, and each one's 8-step distilled variant when
         // the distillation files are present. (Its FLUX.2 VAE classifies as a
@@ -3714,7 +3706,7 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         // file is not offered, and a baked file has no run-time variant.
         for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT)) {
             for (const auto& name : moss_offered_names(e.name, e.path))
-                add_if_allowed("moss_checkpoints", name);
+                add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::Moss), name);
         }
         // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names
         // its video model with FirstOrDefault() over a sorted set: a mixed bag
@@ -3726,60 +3718,60 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         // would present as "no video model" rather than as the wrong engine.
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LtxDiT)) {
-            add_if_allowed("ltx_checkpoints", e.name);
-            add_if_allowed("ltx_components",  e.name);
+            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::LTX), e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX),  e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LtxTextEncoder)) {
-            add_if_allowed("ltx_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LtxTextProjection)) {
-            add_if_allowed("ltx_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LtxTAE)) {
-            add_if_allowed("ltx_components", e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::LTX), e.name);
         }
         // MiniMax-H3. Same DiT-only rule as LTX: the bot names ONE video model
         // per job with FirstOrDefault() over a SORTED set, so a mixed bag would
         // hand it the audio VAE.
         for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::H3DiT)) {
-            add_if_allowed("h3_checkpoints", e.name);
-            add_if_allowed("h3_components",  e.name);
+            add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::MinimaxH3), e.name);
+            add_if_allowed(ModelGroup::components_of(ModelFamily::MinimaxH3),  e.name);
         }
         for (auto k : {ModelKind::H3TextEncoder, ModelKind::H3VideoVAE,
                        ModelKind::H3AudioVAE}) {
             for (const auto& e : registry_->list_checkpoints_of_kind(k))
-                add_if_allowed("h3_components", e.name);
+                add_if_allowed(ModelGroup::components_of(ModelFamily::MinimaxH3), e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LoRA)) {
-            add_if_allowed("loras", e.name);
+            add_if_allowed(kGroupLoras, e.name);
         }
     }
     // Cache-discovered models — walk each global cache.
     try {
         for (const auto& n : global_upscaler_cache().available_names())
-            add_if_allowed("upscalers", n);
+            add_if_allowed(kGroupUpscalers, n);
     } catch (...) {}
     try {
         // (per model, through the same availability the submit gate uses: a
         // tagger whose every card is withheld for training is not offered)
         for (const auto& n : global_tagger_cache().available_names())
-            if (tagger_model_available(n)) add_if_allowed("taggers", n);
+            if (tagger_model_available(n)) add_if_allowed(kGroupTaggers, n);
     } catch (...) {}
     try {
         for (const auto& n : global_bgremover_cache().available_names())
-            add_if_allowed("bgremovers", n);
+            add_if_allowed(kGroupBgRemovers, n);
     } catch (...) {}
     try {
         for (const auto& n : global_embedder_cache().available_names())
-            add_if_allowed("embedders", n);
+            add_if_allowed(kGroupEmbedders, n);
     } catch (...) {}
     try {
         for (const auto& n : global_text_embedder_cache().available_names())
-            add_if_allowed("text_embedders", n);
+            add_if_allowed(kGroupTextEmbedders, n);
     } catch (...) {}
     // VLMs and standalone VAEs don't have an enumerable cache today;
     // they're config-resolved per request. Leave those groups empty
@@ -3790,68 +3782,69 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     const auto have_op = [&](const char* o) {
         return ad.ops_available.count(o) > 0;
     };
+    // Whether the burrow lists any model under a group. (It also puts the group
+    // in the advertisement, empty when it has none: the groups asked here are
+    // the ones every burrow's models_available names, as it always did.)
+    const auto any_of = [&](ModelGroup group) {
+        return !ad.models_available[group].empty();
+    };
+    const auto set_kind = [&](AdvertisedJobKind kind, bool runs) {
+        if (runs) ad.job_kinds.insert(kind);
+    };
+    // (EVERY test below asks in the order, and under the conditions, it always
+    // did: a group that is asked is listed in the advertisement, and one that
+    // is not reached is not.)
+    //
     // EVERY still-image generate family must appear here. A family missing from
-    // this union contributes nothing to job_kinds.generate, so the bot never
+    // this union contributes nothing to the generate kind, so the bot never
     // routes a job of that family to this burrow and it sits in `queued` with no
-    // error — which is exactly how `anima` (absent until now) wedged.
-    const bool sdxl_or_sd15 =
-        !ad.models_available["sdxl_checkpoints"].empty()
-        || !ad.models_available["sd15_checkpoints"].empty()
-        || !ad.models_available["zimage_components"].empty()
-        || !ad.models_available["flux2_components"].empty()
-        || !ad.models_available["anima_components"].empty()
-        || !ad.models_available["moss_checkpoints"].empty();
-    ad.job_kinds.generate =
+    // error — which is exactly how `anima` (absent until then) wedged.
+    const bool any_image_model =
+        any_of(ModelGroup::checkpoints_of(ModelFamily::SDXL))
+        || any_of(ModelGroup::checkpoints_of(ModelFamily::SD15))
+        || any_of(ModelGroup::components_of(ModelFamily::ZImage))
+        || any_of(ModelGroup::components_of(ModelFamily::Flux2))
+        || any_of(ModelGroup::components_of(ModelFamily::Anima))
+        || any_of(ModelGroup::checkpoints_of(ModelFamily::Moss));
+    const bool generate =
         have_op("clip_l_encode")
         && have_op("unet_sample")
         && have_op("vae_decode")
-        && sdxl_or_sd15;
-    ad.job_kinds.generate_hires =
-        ad.job_kinds.generate
+        && any_image_model;
+    set_kind(AdvertisedJobKind::Generate, generate);
+    set_kind(AdvertisedJobKind::GenerateHires,
+        generate
         && have_op("vae_encode")
         && have_op("esrgan")
         && have_op("bicubic")
-        && !ad.models_available["upscalers"].empty();
-    ad.job_kinds.tag =
-        have_op("tag")
-        && !ad.models_available["taggers"].empty();
-    ad.job_kinds.upscale =
-        have_op("esrgan")
-        && !ad.models_available["upscalers"].empty();
-    ad.job_kinds.bgremove =
-        have_op("bgremove")
-        && !ad.models_available["bgremovers"].empty();
-    ad.job_kinds.embed =
-        have_op("embed")
-        && !ad.models_available["embedders"].empty();
+        && any_of(kGroupUpscalers));
+    set_kind(AdvertisedJobKind::Tag, have_op("tag") && any_of(kGroupTaggers));
+    set_kind(AdvertisedJobKind::Upscale, have_op("esrgan") && any_of(kGroupUpscalers));
+    set_kind(AdvertisedJobKind::BgRemove, have_op("bgremove") && any_of(kGroupBgRemovers));
+    set_kind(AdvertisedJobKind::Embed, have_op("embed") && any_of(kGroupEmbedders));
     // A picture made from reference pictures (a MOSS edit): the generate ops
     // plus the VAE encode of each reference, a MOSS DiT, and the edit adapter.
-    ad.job_kinds.edit =
-        ad.job_kinds.generate
+    set_kind(AdvertisedJobKind::Edit,
+        generate
         && have_op("vae_encode")
-        && !ad.models_available["moss_checkpoints"].empty()
-        && moss_edit_available();
+        && any_of(ModelGroup::checkpoints_of(ModelFamily::Moss))
+        && moss_edit_available());
     // Text vectors: the same op, its own models, its own kind.
-    ad.job_kinds.text_embed =
-        have_op("embed")
-        && !ad.models_available["text_embedders"].empty();
-    // Video (Wan) is its OWN job kind, not a flavour of generate: it needs the
-    // NVENC leaf on top of the diffusion ops, and it produces an MP4. Deriving it
-    // from job_kinds.generate would advertise video on cards that can denoise but
-    // cannot encode, and every such job would wedge at the last stage.
-    ad.job_kinds.video =
+    set_kind(AdvertisedJobKind::TextEmbed, have_op("embed") && any_of(kGroupTextEmbedders));
+    // Video is its OWN job kind, not a flavour of generate: it needs the NVENC
+    // leaf on top of the diffusion ops, and it produces an MP4. Deriving it
+    // from generate would advertise video on cards that can denoise but cannot
+    // encode, and every such job would wedge at the last stage.
+    // ANY video family satisfies it: a burrow with only one of them must still
+    // advertise the kind, or the bot will not dispatch to it.
+    set_kind(AdvertisedJobKind::Video,
         have_op("clip_l_encode")
         && have_op("unet_sample")
         && have_op("vae_encode")
         && have_op("vae_decode")
         && have_op("video_encode")
-        // Either video family satisfies this: a burrow with LTX but no Wan must
-        // still advertise job_kind=video, or the bot will not dispatch to it.
-        // ANY video family satisfies this: a burrow with only one of them must
-        // still advertise job_kind=video, or the bot will not dispatch to it.
-        && (!ad.models_available["ltx_checkpoints"].empty()
-            || !ad.models_available["wan_components"].empty()
-            || !ad.models_available["h3_checkpoints"].empty());
+        && (any_of(ModelGroup::checkpoints_of(ModelFamily::LTX))
+            || any_of(ModelGroup::checkpoints_of(ModelFamily::MinimaxH3))));
     return ad;
 }
 

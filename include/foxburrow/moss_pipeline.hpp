@@ -153,6 +153,11 @@ int moss_baked_steps(const ModelSource& dit);
 // (0: a plain DiT), or nullopt when its header cannot be read, and then it is
 // not offered at all.
 std::optional<int> moss_offered_steps(const std::filesystem::path& dit);
+// The names a MOSS DiT file is offered under: its own and, when its 8-step
+// run-time variant is offered, that variant's; none for a file whose header
+// cannot be read. One definition for the advertisement (models_available) and
+// the configuration's `moss_checkpoints` group.
+std::vector<std::string> moss_offered_names(const std::string& name, const std::filesystem::path& dit);
 // Whether "<stem><distill_suffix>" (the run-time 8-step variant) is offered
 // for this file: the distillation files are present and the file is a plain,
 // readable DiT (a baked file is already distilled).

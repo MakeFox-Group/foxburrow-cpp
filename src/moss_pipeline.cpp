@@ -315,6 +315,15 @@ std::optional<int> moss_offered_steps(const std::filesystem::path& dit) {
     }
 }
 
+std::vector<std::string> moss_offered_names(const std::string& name, const std::filesystem::path& dit) {
+    const auto steps = moss_offered_steps(dit);
+    if (!steps) return {};
+    std::vector<std::string> names{name};
+    // A baked file is already distilled: no run-time variant of it.
+    if (*steps == 0 && moss_distill_available()) names.push_back(name + moss_settings().distill_suffix);
+    return names;
+}
+
 bool moss_variant_offered(const std::filesystem::path& dit) {
     if (!moss_distill_available()) return false;
     const auto steps = moss_offered_steps(dit);

@@ -57,6 +57,14 @@ enum class TrafficKind : int {
 };
 inline constexpr std::size_t kTrafficKindCount = 5;
 
+// Each TrafficKind's word, by its index: the keys of `endpoints` in /status,
+// status_update and /capacity. One list, so that a kind added above cannot be
+// left out of one of them (/capacity had four words for five kinds and read a
+// null pointer for the fifth).
+inline constexpr auto kTrafficKindWords =
+    std::to_array<const char*>({"generate", "upscale", "tag", "bgremove", "embed"});
+static_assert(kTrafficKindWords.size() == kTrafficKindCount);
+
 // Install the LIVE occupancy source for snapshot()'s in_flight/queued columns:
 // returns {queued, in_flight} per TrafficKind index. main() wires this to
 // WorkQueue::live_kind_counts().

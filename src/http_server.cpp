@@ -3629,9 +3629,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json out;
     auto& stats = global_traffic_stats();
     auto snap = stats.snapshot();
-    static const std::array<const char*, kTrafficKindCount> kKinds = {
-        "generate", "upscale", "tag", "bgremove", "embed",
-    };
+    const auto& kKinds = kTrafficKindWords;
     nlohmann::json endpoints;
     for (std::size_t i = 0; i < kKinds.size(); ++i) {
         nlohmann::json e;
@@ -7562,10 +7560,11 @@ void handle_one_request(
             // front of multiple Foxburrow instances reads this to decide
             // where to route the next request.
             if (path_only == "/capacity") {
-                static const std::array<const char*, foxburrow::kTrafficKindCount> ekeys =
-                    {"generate", "upscale", "tag", "bgremove"};
-                static const std::array<const char*, foxburrow::kTrafficKindCount> caps  =
-                    {"sdxl",     "upscale", "tags", "bgremove"};
+                const auto& ekeys = foxburrow::kTrafficKindWords;
+                // The capability whose cards serve each kind, in the same order.
+                static constexpr auto caps =
+                    std::to_array<const char*>({"sdxl", "upscale", "tags", "bgremove", "embed"});
+                static_assert(caps.size() == foxburrow::kTrafficKindCount);
                 auto snap = global_traffic_stats().snapshot();
                 auto wstats = dispatcher.worker_statuses();
 

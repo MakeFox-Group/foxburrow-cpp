@@ -2354,6 +2354,15 @@ std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_grou
     // (apart from the vision towers: "embedders" means one, to the bot and to
     // the embed capability's gating, and an image is never sent to a text model)
     fill("text_embedders", global_text_embedder_cache().available_names());
+    // MOSS-Image, under the names it is offered by: a card's `allow_models` or
+    // `deny_models = moss_checkpoints` named a group that did not exist (the
+    // advertisement listed it; this function did not), so it expanded to
+    // nothing. Here and not in model_groups_for because the 8-step variant's
+    // name comes from the [moss] settings, which that function does not read.
+    if (registry_) {
+        for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT))
+            fill("moss_checkpoints", moss_offered_names(e.name, e.path));
+    }
 
     std::error_code ec;
     // Standalone override VAEs: .safetensors stems under [dirs] vaes, which is
@@ -3704,11 +3713,8 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         // The same decision as the inventory (moss_offered_steps): an unreadable
         // file is not offered, and a baked file has no run-time variant.
         for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::MossDiT)) {
-            const auto steps = moss_offered_steps(e.path);
-            if (!steps) continue;
-            add_if_allowed("moss_checkpoints", e.name);
-            if (*steps == 0 && moss_distill_available())
-                add_if_allowed("moss_checkpoints", e.name + moss_settings().distill_suffix);
+            for (const auto& name : moss_offered_names(e.name, e.path))
+                add_if_allowed("moss_checkpoints", name);
         }
         // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names
         // its video model with FirstOrDefault() over a sorted set: a mixed bag

@@ -1,6 +1,6 @@
 // flux2_vae_stream_check — the streamed FLUX.2 VAE (MOSS) against the plain one.
 //
-//   flux2_vae_stream_check VAE.safetensors IMAGE OUT_PREFIX [TILE]
+//   flux2_vae_stream_check VAE.safetensors IMAGE OUT_PREFIX [TILE] [cpu|cuda]
 //
 // Encodes IMAGE (cropped to a multiple of 16) and decodes the latent four ways:
 // plain (the whole network at once), streamed (forward_streamed), and tiled at
@@ -9,7 +9,8 @@
 // against plain and its metadata-replay peak (what the scheduler is told it
 // needs), and writes OUT_PREFIX_{plain,streamed,tiled}.png. The encoder is
 // compared the same way (plain vs streamed latent). Run on a card with room
-// for the plain decode of IMAGE.
+// for the plain decode of IMAGE, or on the CPU (`cpu`: slow, but it needs no
+// card, e.g. on a burrow whose cards the daemon holds).
 
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/image_io.hpp"
@@ -57,25 +58,30 @@ void save(const torch::Tensor& image, const std::string& path) {
 // replay's peak, then for real inside that plan.
 torch::Tensor run(const char* name, Flux2VAE& real, Flux2VAE& meta, const torch::Tensor& input,
                   const std::function<torch::Tensor(Flux2VAE&, const torch::Tensor&)>& f) {
+    const bool cuda = input.is_cuda();
     auto plan = std::make_shared<StageResourcePlan>();
     std::size_t peak = 0;
     {
-        MetaOperatorPlanningScope operators(0, *plan, std::size_t{64} << 30);
+        MetaOperatorPlanningScope operators(cuda ? 0 : -1, *plan, std::size_t{64} << 30);
         MetaAllocationTraceScope trace(512, true);
         (void)f(meta, torch::empty(input.sizes(), input.options().device(torch::kMeta)));
         peak = trace.peak_bytes();
     }
     StageResourcePlanScope scope(plan);
-    c10::cuda::CUDACachingAllocator::resetPeakStats(0);
-    const auto before = c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].current;
-    torch::cuda::synchronize();
+    std::int64_t before = 0;
+    if (cuda) {
+        c10::cuda::CUDACachingAllocator::resetPeakStats(0);
+        before = c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].current;
+        torch::cuda::synchronize();
+    }
     const auto start = std::chrono::steady_clock::now();
     auto out = f(real, input);
-    torch::cuda::synchronize();
+    if (cuda) torch::cuda::synchronize();
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    const auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(0);
+    const double measured = cuda
+        ? (c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].peak - before) / 1048576.0 : 0.0;
     std::printf("%-22s replay peak %8.1f MiB  measured peak %8.1f MiB  %8.1f ms\n", name, peak / 1048576.0,
-                (stats.allocated_bytes[0].peak - before) / 1048576.0, ms);
+                measured, ms);
     return out;
 }
 
@@ -88,14 +94,15 @@ int main(int argc, char** argv) {
     }
     torch::NoGradGuard no_grad;
     const int tile = argc > 4 ? std::stoi(argv[4]) : 32;
+    const auto device = argc > 5 && std::string(argv[5]) == "cpu" ? torch::Device(torch::kCPU) : torch::Device(torch::kCUDA);
 
     auto file = SafetensorsFile::open(argv[1]);
     Flux2VAE vae;
     for (auto& item : vae->named_parameters(true))
-        item.value().set_data(file->materialize(item.key()).to(torch::kCUDA, torch::kFloat32));
+        item.value().set_data(file->materialize(item.key()).to(device, torch::kFloat32));
     for (auto& item : vae->named_buffers(true))
         if (file->get(item.key()))
-            item.value().set_data(file->materialize(item.key()).to(torch::kCUDA, torch::kFloat32));
+            item.value().set_data(file->materialize(item.key()).to(device, torch::kFloat32));
     Flux2VAE meta{nullptr};
     {
         ShapeModuleConstructionScope shape;
@@ -108,7 +115,7 @@ int main(int argc, char** argv) {
     auto hwc = to_rgb_hwc(decode_image_bytes(bytes));
     const auto H = hwc.size(0) / 16 * 16, W = hwc.size(1) / 16 * 16;
     auto image = hwc.narrow(0, 0, H).narrow(1, 0, W).permute({2, 0, 1}).unsqueeze(0)
-                     .to(torch::kCUDA, torch::kFloat32).div(127.5).sub(1).contiguous();
+                     .to(device, torch::kFloat32).div(127.5).sub(1).contiguous();
     std::printf("image %lldx%lld, tile %d (/8 latent units)\n", static_cast<long long>(W),
                 static_cast<long long>(H), tile);
 

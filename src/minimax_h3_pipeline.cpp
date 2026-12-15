@@ -229,8 +229,7 @@ std::vector<double> h3_sigmas_beta(int steps, double shift,
     // time_snr_shift(shift, (i+1)/1000).
     constexpr int kTable = 1000;
     auto table = [&](int i) {
-        const double t = static_cast<double>(i + 1) / kTable;
-        return shift * t / (1.0 + (shift - 1.0) * t);
+        return flow_time_shift(shift, static_cast<double>(i + 1) / kTable);
     };
     std::vector<double> out;
     const int total = kTable - 1;
@@ -252,7 +251,7 @@ std::vector<double> h3_sigmas(int steps, double shift) {
     out.reserve(static_cast<std::size_t>(steps) + 1);
     for (int i = 0; i <= steps; ++i) {
         const double t = 1.0 - static_cast<double>(i) / static_cast<double>(steps);
-        out.push_back(shift * t / (1.0 + (shift - 1.0) * t));
+        out.push_back(flow_time_shift(shift, t));
     }
     return out;
 }
@@ -906,7 +905,7 @@ std::vector<double> h3_refine_sigmas(int steps, double start, double shift) {
     out.reserve(static_cast<std::size_t>(steps) + 1);
     for (int i = 0; i <= steps; ++i) {
         const double t = t0 * (1.0 - static_cast<double>(i) / static_cast<double>(steps));
-        out.push_back(shift * t / (1.0 + (shift - 1.0) * t));
+        out.push_back(flow_time_shift(shift, t));
     }
     return out;
 }

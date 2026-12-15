@@ -450,9 +450,27 @@ float moss_cfg(const GenerateParams& req) { return fixed_steps_of(req) > 0 ? 1.0
 std::string moss_sampler(const GenerateParams& req) { return fixed_steps_of(req) > 0 ? "euler" : req.sampler; }
 }  // namespace
 
+// The schedule a full MOSS request names: the release's (none, "normal" or its
+// aliases) or "sgm_uniform"; any other name is refused, not run on another. A baked
+// distilled DiT always walks the release grid it was distilled on.
+static bool moss_sgm_uniform(const GenerateParams& req) {
+    if (fixed_steps_of(req) > 0) return false;
+    std::string name = req.scheduler_requested ? req.scheduler : "";
+    for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (name == "sgm_uniform" || name == "sgm uniform") return true;
+    if (name.empty() || name == "normal" || name == "default" || name == "linear" || name == "linspace") return false;
+    throw std::invalid_argument("invalid request: MOSS runs the scheduler 'normal' or 'sgm_uniform', not '" + req.scheduler + "'");
+}
+
 std::vector<double> moss_schedule(const GenerateParams& req, bool hires) {
-    const auto floats = release_sigmas(std::max(1, requested_steps(req, hires)));
-    std::vector<double> sig(floats.begin(), floats.end());
+    const int steps = std::max(1, requested_steps(req, hires));
+    std::vector<double> sig;
+    if (moss_sgm_uniform(req)) {
+        sig = flow_sgm_uniform_sigmas(steps, 5.0);   // ComfyUI's sgm_uniform at MOSS's shift 5
+    } else {
+        const auto floats = release_sigmas(steps);
+        sig.assign(floats.begin(), floats.end());
+    }
     if (hires) return truncate_schedule(std::move(sig), req.hires_denoise);
     if (!req.init_image.empty()) return truncate_schedule(std::move(sig), req.denoising_strength);
     return sig;

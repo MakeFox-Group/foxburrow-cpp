@@ -9,7 +9,8 @@
 //   moss_init_latent   seeded noise (variation seeds), or the img2img / inpaint
 //                      source encoded and mixed at the schedule's first sigma
 //   moss_dit_sample    the sampler: the release schedule (shift 5 snapped to the
-//                      training grid) with CFG and the negative branch's block-22
+//                      training grid), or ComfyUI's sgm_uniform when the request
+//                      names it (scheduler "sgm_uniform"), with CFG and the negative branch's block-22
 //                      skip, any flow sampler of the menu, prompt scheduling,
 //                      composable AND, LoRA, emphasis; or the 8-step data-space DMD
 //                      sampler of a distilled model (no CFG)

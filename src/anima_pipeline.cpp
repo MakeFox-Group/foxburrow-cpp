@@ -96,25 +96,10 @@ const std::vector<float> kLatStd = {
      2.8184f,  1.4541f,  2.3275f,  2.6558f,  1.2196f,  1.7708f,  2.6052f,  2.0743f,
      3.2687f,  2.1526f,  2.8652f,  1.5579f,  1.6382f,  1.1253f,  2.8251f,  1.9160f};
 
-double time_snr_shift(double a, double t) { return a * t / (1.0 + (a - 1.0) * t); }
-
-// Rectified-flow SGM-uniform schedule for ModelSamplingDiscreteFlow(shift=3.0,
-// multiplier=1.0): timesteps = linspace(1.0, sigma_min, steps+1)[:-1], sigmas =
-// time_snr_shift(3, t) for each, then a trailing 0.0. multiplier=1.0 => the DiT
-// is fed t == sigma directly.
-std::vector<double> make_sigmas(int steps) {
-    const double shift   = 3.0;
-    const double t_start = 1.0;
-    const double t_end   = time_snr_shift(shift, 0.001);
-    std::vector<double> sig;
-    sig.reserve(steps + 1);
-    for (int i = 0; i < steps; ++i) {
-        const double t = t_start + (t_end - t_start) * static_cast<double>(i) / steps;
-        sig.push_back(time_snr_shift(shift, t));
-    }
-    sig.push_back(0.0);
-    return sig;
-}
+// Anima's default schedule: SGM-uniform on ModelSamplingDiscreteFlow(shift=3.0,
+// multiplier=1.0) (flow_sgm_uniform_sigmas). multiplier=1.0 => the DiT is fed
+// t == sigma directly.
+std::vector<double> make_sigmas(int steps) { return flow_sgm_uniform_sigmas(steps, 3.0); }
 
 // Regularized incomplete beta I_x(a,b) — Numerical Recipes continued fraction.
 double betacf(double a, double b, double x) {
@@ -164,7 +149,7 @@ std::vector<double> make_beta57_sigmas(int steps) {
     for (int i = 0; i < steps; ++i) {
         const double u = 1.0 - static_cast<double>(i) / steps;   // 1 - linspace(0,1,steps,endpoint=False)
         const double frac = betaincinv(0.5, 0.7, u);             // inverse beta CDF → schedule fraction
-        sig.push_back(time_snr_shift(3.0, frac));                // flow sigma at that fraction
+        sig.push_back(flow_time_shift(3.0, frac));                // flow sigma at that fraction
     }
     sig.push_back(0.0);
     return sig;
@@ -177,7 +162,7 @@ std::vector<double> make_beta57_sigmas(int steps) {
 std::vector<double> make_karras_sigmas(int steps) {
     const double rho = 7.0;
     const double sigma_max = 1.0;
-    const double sigma_min = time_snr_shift(3.0, 1.0 / 1000.0);
+    const double sigma_min = flow_time_shift(3.0, 1.0 / 1000.0);
     const double max_inv = std::pow(sigma_max, 1.0 / rho);
     const double min_inv = std::pow(sigma_min, 1.0 / rho);
     std::vector<double> sig;
@@ -1326,7 +1311,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     const Sampler sampler_choice = parse_sampler(req.sampler).value_or(Sampler::Euler);
 
     // The trailing 0.0 is the terminal step the k-diffusion samplers expect; for a full
-    // (txt2img) schedule sig[0] == time_snr_shift(3,1) == 1.0, matching the unit-scale
+    // (txt2img) schedule sig[0] == flow_time_shift(3,1) == 1.0, matching the unit-scale
     // init noise; a truncated (img2img/hires) schedule starts at the mix's sigma_start.
     const std::vector<float> sigf(sig.begin(), sig.end());
     auto sigmas = torch::tensor(sigf, torch::TensorOptions()
@@ -1481,7 +1466,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     if (is_er_sde)
         // First-sigma offset = ModelSamplingDiscreteFlow(shift 3).percent_to_sigma(1e-4).
         x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen, refine_s_noise, /*max_stage=*/3,
-                                   time_snr_shift(3.0, 1.0 - 1e-4));
+                                   flow_time_shift(3.0, 1.0 - 1e-4));
     else if (sampler_choice == Sampler::EulerA)
         x_final = sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen, refine_eta, refine_s_noise);
     else

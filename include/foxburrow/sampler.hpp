@@ -206,6 +206,16 @@ torch::Tensor sample_euler_ancestral_rf(
     at::Generator* generator = nullptr,
     double eta = 1.0, double s_noise = 1.0);
 
+// ComfyUI's time_snr_shift: a rectified-flow model's sigma at fraction t of its
+// schedule under `shift` (ModelSamplingDiscreteFlow.sigma).
+double flow_time_shift(double shift, double t);
+
+// ComfyUI's sgm_uniform on ModelSamplingDiscreteFlow(shift): fractions evenly
+// spaced from 1 down to flow_time_shift(shift, 1/1000) (sigma_min, the low end
+// ComfyUI's timestep(sigma) gives), the last left out, each shifted, then a
+// trailing 0. Anima's default schedule (shift 3), MOSS's sgm_uniform (shift 5).
+std::vector<double> flow_sgm_uniform_sigmas(int steps, double shift);
+
 // Extended Reverse-time SDE solver for RECTIFIED-FLOW models (ComfyUI
 // sample_er_sde). Flow-match-native (half-logSNR via logit; alpha = 1 - sigma).
 // max_stage 1/2/3 = Euler / 2nd / 3rd order. Flow-match only.

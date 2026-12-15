@@ -69,6 +69,19 @@ torch::Tensor rescale_zero_terminal_snr_sigmas(const torch::Tensor& sigmas) {
 // Scheduler enum / parsing / sigma builders
 // ---------------------------------------------------------------------------
 
+double flow_time_shift(double shift, double t) { return shift * t / (1.0 + (shift - 1.0) * t); }
+
+std::vector<double> flow_sgm_uniform_sigmas(int steps, double shift) {
+    const double t_start = 1.0;
+    const double t_end   = flow_time_shift(shift, 0.001);
+    std::vector<double> sig;
+    sig.reserve(static_cast<std::size_t>(std::max(steps, 0)) + 1);
+    for (int i = 0; i < steps; ++i)
+        sig.push_back(flow_time_shift(shift, t_start + (t_end - t_start) * static_cast<double>(i) / steps));
+    sig.push_back(0.0);
+    return sig;
+}
+
 const char* to_string(SigmaScheduler s) {
     switch (s) {
         case SigmaScheduler::Normal: return "normal";

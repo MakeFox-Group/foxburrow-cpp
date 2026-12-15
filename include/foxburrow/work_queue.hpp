@@ -260,22 +260,10 @@ public:
     // using right now. Keyed by capability (SDXL, Anima, LTX, ...) plus the
     // main lane. This is the `busy` term in the slot table the bot mirrors.
     //
-    // Derived from the authoritative stage map for the SAME reason as
-    // live_kind_counts above, and it replaces a counter that had rotted the
-    // whole way to zero: TrafficStats::lane_occupancy is fed by lane_admit(),
-    // and when the WorkQueue moved from PUSH to PULL that bookkeeping was
-    // deliberately deleted (see lane_release_job: "Push lane-bookkeeping
-    // DELETED"). What survived was ONE call site, `lane_admit({"tag"})`, plus a
-    // try_lane_admit() with no callers at all -- so every family lane reported
-    // busy=0 forever while build_slots_json's comment still called it "the live
-    // admission occupancy".
-    //
-    // That was not cosmetic. free is min(total - busy, idle), so a permanently
-    // zero busy collapses it to min(total, idle) -- and `idle` reads IDLE in the
-    // gaps between a running job's stages. A bot polling mid-job saw
-    // anima free=1 while an anima job was between its text-encode / DiT / VAE
-    // stages and assigned another, repeatedly: measured ~3 concurrent against a
-    // lane advertising total=1, on a burrow with overprovision_slots=0.
+    // Derived from the authoritative stage map, for the SAME reason as
+    // live_kind_counts above: free is min(total - busy, idle), and `idle` reads
+    // IDLE in the gaps between a running job's stages, so a busy that is not
+    // counted from the stages lets a bot assign a second job to a lane of one.
     //
     // A capability lane counts a card only when that card is running the
     // family's DEFINING stage (FamilyRegistry), which is the same rule
@@ -284,13 +272,9 @@ public:
     // advertised ltx=2 where the WS welcome correctly said 1. `main_lane`
     // counts a card running ANY stage, because a card busy on a peripheral
     // stage is still busy.
-    // `queued` is the OVERCOMMIT HOLDING AREA, and it had rotted the same way.
-    // Dispatcher::lane_queued computed `lane_occupancy(cap) - total`, so with
-    // occupancy stuck at 0 it returned 0 for every lane, always -- the Y gate
-    // that compares this backlog against the lane's overprovision budget was
-    // reading a constant zero. The MECHANISM was never lost: over-provisioned
-    // jobs wait in the WorkQueue pre-placement (JobState::Queued), exactly as
-    // lane_queued's own comment says. Only the reporting was dead.
+    // `queued` is the OVERCOMMIT HOLDING AREA: over-provisioned jobs wait in
+    // the WorkQueue pre-placement (JobState::Queued), and the Y gate compares
+    // this backlog against the lane's overprovision budget.
     //
     // Counting per JOB also makes this immune to all-stage mobility: a job
     // holds one slot from placement to terminal no matter how many times its

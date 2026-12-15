@@ -4,6 +4,7 @@
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/wire_words.hpp"
 
 #include <unistd.h>
 
@@ -336,9 +337,11 @@ void TrainRequestKeys::refuse_unread(std::initializer_list<const char*> read_els
 TrainParams parse_train_params(const nlohmann::json& p) {
     TrainParams out;
     const auto family = field<std::string>(p, "family", "sdxl");
-    if (family == "sdxl") out.family = ModelFamily::SDXL;
-    else if (family == "anima") out.family = ModelFamily::Anima;
-    else throw std::runtime_error("invalid training family '" + family + "'");
+    // (a family is trainable when it has a training capability: the one table
+    // of the capabilities there are, wire_words.hpp)
+    out.family = family_from_string(family);
+    if (to_wire(Capability::train_of(out.family)).empty())
+        throw std::runtime_error("invalid training family '" + family + "'");
     out.model = field<std::string>(p, "model", "");
     if (out.model.empty()) throw std::runtime_error("invalid training request: model is required");
     out.model_sha256 = field<std::string>(p, "model_sha256", "");

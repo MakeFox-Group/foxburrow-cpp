@@ -6,6 +6,8 @@
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/versioned_file_cache.hpp"
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -175,12 +177,6 @@ inline ModelFamily family_of(ModelKind k) {
     }
 }
 
-// Architecture string for LoRAs and (eventually) other adapters. We use it to
-// route requests: an SDXL request must reject SD1.5 LoRAs and vice-versa.
-//   "sdxl"  → SDXL base (UNet context_dim=2048, label_emb present)
-//   "sd15"  → SD1.5 base (UNet context_dim=768, no label_emb)
-//   ""      → unknown / could not classify
-
 enum class HashStatus {
     Pending,    // discovered, not yet queued or in flight
     Hashing,    // worker thread is computing sha256
@@ -197,10 +193,47 @@ enum class RenameResult {
     DiskError,      // std::filesystem::rename failed (e.g. EXDEV cross-device)
 };
 
+// THE revision of the classifier: raised with every change to what classify()
+// makes of a file. One constant: the classification cache writes it with each
+// row (`cv`, as text) and reads a row of another revision as stale; a welcome
+// sends it (`classifier_revision`) and a bot asks the burrow with the highest
+// one about a header. Compared as a number.
+// (The history of the earlier revisions is with classify(), model_registry.cpp.)
+//   12 a LoRA is reported as the architecture a test FINDS in it, by module
+//      names and widths, including architectures with no pipeline here (Flux.1,
+//      Flux.2, Qwen, Wan, SD 2, SD 3, Hunyuan, HiDream, ...); there is no SDXL
+//      default any more; a kohya-spelled Z-Image LoRA is a Z-Image one.
+//   13 the same. (12 was written into glucose's cache on 2026-12-14 by a build
+//      that was never committed and meant something else by it: files
+//      "declined" as Unknown, an arch_found mark. A row of 12 is read again
+//      like any older row.)
+//   14 Hunyuan Video in diffusers' spelling is told from Flux.1 by its block
+//      counts (it was Flux.1, and its joint blocks alone Qwen).
+inline constexpr int kClassifierRevision = 14;
+
+// What the classifier makes of a safetensors header: the kind of file, a
+// checkpoint's prediction markers, and a LoRA's architecture. ONE set of
+// fields: a ModelEntry is one of these (it derives from it), classify() writes
+// it, and the answer to a classify call is it.
+struct Classification {
+    ModelKind kind = ModelKind::Unknown;
+
+    // SDXL checkpoint markers (forge style):
+    bool sdxl_v_pred = false;
+    bool sdxl_ztsnr  = false;
+
+    // The architecture a LoRA is for, found in its tensors' names and widths
+    // by a test of the classifier's. Unset for a file that is no LoRA, and for
+    // a LoRA no test knows: there is NO default. Unset is written to the
+    // classification cache as the empty string and left out of the wire, and
+    // means "every architecture" to nothing.
+    std::optional<ModelFamily> lora_arch;
+};
+
 // One file in the model registry. Lookup by `name` (file basename without
 // .safetensors extension) or by `path`. Status transitions: Pending → Hashing
 // → Ready (or Failed). State is mutable behind the registry mutex.
-struct ModelEntry {
+struct ModelEntry : Classification {
     std::filesystem::path path;
     std::string name;                       // basename without .safetensors
     std::uintmax_t size_bytes = 0;
@@ -208,8 +241,24 @@ struct ModelEntry {
     std::optional<FileVersion> file_version;  // invalidates cached full hashes
     std::uint64_t hash_attempt = 0;           // worker ownership, guarded by registry mutex
 
-    ModelKind kind = ModelKind::Unknown;
     HashStatus status = HashStatus::Pending;
+    // Ready, advertised, and classified by an OLDER classifier (restored from
+    // its cache row): its header waits on the hash queue to be read again by
+    // the current one (ModelRegistry::process_entry). Until then its lora_arch
+    // is the old classifier's, which may be that classifier's DEFAULT: it is
+    // used by nothing that decides and is NOT sent (wire_lora_arch). A job that
+    // names the file has it read first (prioritize + await_ready). In memory only.
+    bool classification_stale = false;
+    // The classifier revision the classification above was made under (the
+    // classification cache's `cv`): this build's, or an older one's for an
+    // entry that is classification_stale.
+    int classification_revision = kClassifierRevision;
+
+    // A LoRA's architecture as a client is told it: the current classifier's
+    // finding, and nothing while that is not known.
+    std::optional<ModelFamily> wire_lora_arch() const {
+        return classification_stale ? std::nullopt : lora_arch;
+    }
 
     // A1111/Forge-compatible fingerprints. Both empty until Ready.
     //   sha256       full-file SHA-256 (A1111 `cache.json` "sha256" / UI hash;
@@ -219,16 +268,6 @@ struct ModelEntry {
     //                Only populated for safetensors files.
     std::string sha256;
     std::string sha256_data;
-
-    // SDXL checkpoint markers (forge style):
-    bool sdxl_v_pred = false;
-    bool sdxl_ztsnr  = false;
-
-    // The family a LoRA is for, inferred from its tensors' names and shapes.
-    // Unset for a file that is no LoRA, and for a LoRA nothing was inferred
-    // of: unset is written to the classification cache as the empty string and
-    // left out of the wire, and means "every architecture" to nothing.
-    std::optional<ModelFamily> lora_arch;
 
     // A MOSS DiT distilled to a fixed step count (a baked file's
     // foxburrow_moss_steps, or the virtual distilled variant): advertised as
@@ -247,11 +286,47 @@ struct ModelEntry {
 struct ModelIdentity {
     std::string name;
     std::string sha256;
-    std::optional<ModelFamily> lora_arch;
+    std::optional<ModelFamily> lora_arch;   // already what a client is told (ModelEntry::wire_lora_arch)
+    std::optional<ModelFamily> wire_lora_arch() const { return lora_arch; }
     ModelKind kind = ModelKind::Unknown;
     bool sdxl_v_pred = false;
     bool sdxl_ztsnr  = false;
 };
+
+// The kinds that are a family's checkpoint: the file a job of the family is
+// given by name. THE list (model_kind_word below and the registry's name
+// lists both read it).
+inline bool checkpoint_kind(ModelKind kind) {
+    return kind == ModelKind::SDXLCheckpoint || kind == ModelKind::SD15Checkpoint ||
+           kind == ModelKind::ZImageDiT || kind == ModelKind::Flux2DiT ||
+           kind == ModelKind::AnimaDiT || kind == ModelKind::LtxDiT ||
+           kind == ModelKind::H3DiT || kind == ModelKind::MossDiT;
+}
+
+// A file's `kind` as it is said to a client (an inventory entry, the answer to
+// a classify call): the family's word for a family's checkpoint, "lora" for a
+// LoRA, and "unknown" for everything else (a family's other component files
+// included).
+inline std::string model_kind_word(ModelKind k) {
+    if (checkpoint_kind(k)) return std::string(family_to_string(family_of(k)));
+    return k == ModelKind::LoRA ? "lora" : "unknown";
+}
+
+// The registry's own classifier, for a header that is not a file here (the
+// classify call, and the lora_classify tool). It reads the header and nothing
+// else, so its answer is what the registry makes of the file once it is
+// installed. It is NOT the registry's whole acceptance of a file: the tensors'
+// offsets against the file's size cannot be checked from a header alone.
+// `unknown_reason` is set for a file of the Unknown kind.
+Classification classify_safetensors_header(const nlohmann::json& header, std::string& unknown_reason);
+// The same for the header's JSON text, parsed and checked under the limits a
+// file's header is (parse_safetensors_metadata). Throws std::runtime_error for
+// text that is not a safetensors header within those limits.
+Classification classify_safetensors_header_text(std::string_view header_json, std::string& unknown_reason);
+// The same for a file on disk, read by the registry's own header reader. Throws
+// std::runtime_error for a file that cannot be read as a safetensors file.
+Classification classify_safetensors_file(const std::filesystem::path& path, std::string& unknown_reason);
+
 
 class ModelRegistry {
 public:
@@ -490,6 +565,12 @@ private:
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
 
+    // Put an entry on the hash queue (q_mu_ held). A file that is not advertised
+    // yet (no hash, or a new version) goes AHEAD of every header that only waits
+    // to be read again by the current classifier: those are advertised already
+    // and sit together at the tail.
+    void enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool stale);
+
     // Requires exclusive mu_ and a live by_path_ owner. Classification drops
     // only this entry's obsolete name row. A different incumbent keeps the
     // name; the conflicting entry remains available by path and content hash.
@@ -570,7 +651,17 @@ private:
     // Hash queue. Workers pull from front; new entries pushed to back.
     std::mutex q_mu_;
     std::condition_variable q_cv_;
-    std::deque<std::shared_ptr<ModelEntry>> queue_;
+    struct Queued {
+        std::shared_ptr<ModelEntry> entry;
+        bool stale;     // advertised already; only its header is read again
+        bool at_tail;   // one of the stale run at the queue's end (not one a job moved to the front)
+    };
+    std::deque<Queued> queue_;
+    std::size_t stale_tail_ = 0;   // how many entries that run has (under q_mu_)
+    // Files queued or in a hasher that are NOT advertised yet (to be hashed):
+    // when the last of them is done while headers still wait to be read again,
+    // the inventory is settled at once (hasher_loop).
+    std::atomic<std::uint64_t> fresh_pending_{0};
 
     // Wake any awaiters when an entry transitions to Ready/Failed.
     std::condition_variable_any ready_cv_;

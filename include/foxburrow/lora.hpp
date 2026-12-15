@@ -21,7 +21,7 @@ void initialize_lora_preparation_planner();
 
 // Every module stem a LoRA file carries, from its tensor names with the known
 // adapter suffixes (LoRA/LoCon, LoHa, LoKr, GLoRA, OFT/BOFT, IA3, full/diff,
-// DoRA, norm) stripped. A name with no known suffix is its own stem.
+// DoRA, norm) stripped; of a name with none of them, a trailing ".weight" is.
 std::vector<std::string> lora_module_stems(const WeightSource& lora);
 // Whether `stem`'s adapter type computes its delta from the module's base
 // weight (DoRA, GLoRA, OFT/BOFT, IA3, full replacement).

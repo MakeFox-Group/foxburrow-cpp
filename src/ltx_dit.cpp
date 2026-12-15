@@ -1,4 +1,5 @@
 #include "foxburrow/weights.hpp"
+#include "foxburrow/lora_keys.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -1364,43 +1365,9 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
 }
 
 // ---------------------------------------------------------------------------
-namespace {
-
-// Collapse a module path to letters and digits so the two LoRA naming
-// conventions compare equal:
-//   diffusion_model.transformer_blocks.0.attn1.to_q   (PEFT / diffusers)
-//   lora_unet_transformer_blocks_0_attn1_to_q         (kohya)
-// both reduce to "transformerblocks0attn1toq". Splitting on '_' cannot work
-// here — "transformer_blocks" and "to_q" use the same separator as the path.
-std::string canon(std::string s) {
-    for (const char* p : {"model.diffusion_model.", "diffusion_model.",
-                          "lora_unet_", "lora_te_", "transformer."}) {
-        const std::string pre(p);
-        if (s.rfind(pre, 0) == 0) { s = s.substr(pre.size()); break; }
-    }
-    std::string o;
-    o.reserve(s.size());
-    for (char c : s)
-        if (std::isalnum(static_cast<unsigned char>(c))) o += static_cast<char>(std::tolower(c));
-    return o;
-}
-
-// Strip whichever low-rank suffix this file uses; returns "" if `k` is not a
-// down/A tensor.
-std::string lora_base(const std::string& k) {
-    for (const char* suf : {".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight"})
-        if (k.size() > std::strlen(suf) && k.compare(k.size() - std::strlen(suf), std::strlen(suf), suf) == 0)
-            return k.substr(0, k.size() - std::strlen(suf));
-    return {};
-}
-
-std::optional<std::string> find_up(const WeightSource& f, const std::string& base) {
-    for (const char* suf : {".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight"})
-        if (f.get(base + suf)) return base + suf;
-    return std::nullopt;
-}
-
-}  // namespace
+// A module is found by its name in ONE spelling (lora_canon_module), and a
+// low-rank pair by lora_down_stem / lora_up_key: lora_keys.hpp, shared with
+// the other loaders and the registry's classifier.
 
 torch::Tensor LtxDiTImpl::block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
                                          const torch::Tensor& ts, const torch::Tensor& pts,
@@ -1906,7 +1873,7 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
 
     // Canonical name -> the linear it addresses.
     std::unordered_map<std::string, nn::Linear*> map;
-    auto add = [&](const std::string& name, nn::Linear& l) { map[canon(name)] = &l; };
+    auto add = [&](const std::string& name, nn::Linear& l) { map[lora_canon_module(name)] = &l; };
     add("patchify_proj", patchify_proj);
     add("proj_out",      proj_out);
     for (int i = 0; i < cfg_.num_layers; ++i) {
@@ -1948,16 +1915,16 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
     int applied = 0, unmatched = 0;
     std::unordered_set<std::string> plain_stems;
     for (const auto& key : f.keys()) {
-        const std::string base = lora_base(key);
+        const std::string base = lora_down_stem(key);
         if (base.empty()) continue;
-        auto up = find_up(f, base);
+        auto up = lora_up_key([&f](const std::string& k) { return static_cast<bool>(f.get(k)); }, base);
         if (!up) continue;
         // A DoRA magnitude makes the delta depend on W, and a Tucker mid
         // factor is a third term: the full-delta pass below applies both,
         // never this low-rank attach.
         if (lora_stem_needs_base(f, base) || f.get(base + ".lora_mid.weight")) continue;
 
-        auto it = map.find(canon(base));
+        auto it = map.find(lora_canon_module(base));
         if (it == map.end()) { plain_stems.insert(base); ++unmatched; continue; }
 
         auto A = transfer_prepared_tensor(f.materialize(key), device).to(dtype);        // [r, in]
@@ -1987,7 +1954,7 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
     // DoRA, and LoCon/Tucker) attaches as a full-delta record.
     const int lyco = apply_full_delta_loras(f, scale, device, dtype, plain_stems,
         [&](const std::string& stem) -> nn::Linear* {
-            auto it = map.find(canon(stem));
+            auto it = map.find(lora_canon_module(stem));
             return it == map.end() ? nullptr : it->second;
         }, "ltx-dit", unmatched);
     applied += lyco;

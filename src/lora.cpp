@@ -1,5 +1,6 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/lora_keys.hpp"
 #include "foxburrow/host_parallel.hpp"
 #include "foxburrow/lora_linear_attach.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
@@ -605,8 +606,15 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
     // Finalize a reconstructed full delta `Dm` (pre-alpha, pre-strength). With a
     // DoRA magnitude (applied on top of every type, as ComfyUI does) route
     // through weight_decompose; else additive with scale*aor.
+    // (LyCORIS' `.scalar` on a stem is known as part of the stem, lora_keys.hpp,
+    // and NOT applied, here or on any path: ComfyUI, whose reading this follows,
+    // does not read it.)
     auto finalize = [&](torch::Tensor Dm, float aor) -> bool {
         if (Dm.numel() != target.numel()) return false;
+        // A matrix for a matrix must BE that shape: as many elements in another
+        // shape (a transposed delta, two modules' files mixed up) would be
+        // reshaped into the weight without a word.
+        if (Dm.dim() == 2 && target.dim() == 2 && Dm.sizes() != target.sizes()) return false;
         if (!dora_key.empty()) {
             auto Wf = base_weight().to(torch::kFloat32);
             rec.D = dora_delta(Wf, Dm.reshape(target.sizes()) * aor, mat(dora_key)).to(run_dtype);
@@ -874,7 +882,9 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         rec.scale = scale;   // no alpha for diff (Forge)
         if (has(stem + ".diff")) {
             auto D = mat(stem + ".diff");
-            if (D.numel() == target.numel()) {
+            // (a matrix for a matrix must be that shape, as in finalize)
+            if (D.numel() == target.numel() &&
+                !(D.dim() == 2 && target.dim() == 2 && D.sizes() != target.sizes())) {
                 rec.D = D.reshape(target.sizes()).to(run_dtype);
                 lora_bytes += rec.D.numel()*rec.D.element_size();
                 applied = true;
@@ -1002,31 +1012,12 @@ torch::Tensor lora_preparation_view(const torch::Tensor& source,
     return lora_preparation_view_impl(source, device, dtype);
 }
 
-namespace {
-// Adapter tensor suffixes, longest first so ".a1.weight" is never read as
-// ".weight". A key ending in one of these names a module stem.
-constexpr const char* kAdapterSuffixes[] = {
-    ".lora_linear_layer.up.weight", ".lora_linear_layer.down.weight",
-    ".lora_A.default.weight", ".lora_B.default.weight",
-    ".lora_magnitude_vector.weight", ".lora_magnitude_vector",
-    ".lora_up.weight", ".lora_down.weight", ".lora_mid.weight",
-    ".lora.up.weight", ".lora.down.weight", "_lora.up.weight", "_lora.down.weight",
-    ".lora_B.weight", ".lora_A.weight",
-    ".hada_w1_a", ".hada_w1_b", ".hada_w2_a", ".hada_w2_b", ".hada_t1", ".hada_t2",
-    ".lokr_w1_a", ".lokr_w1_b", ".lokr_w2_a", ".lokr_w2_b", ".lokr_w1", ".lokr_w2", ".lokr_t1", ".lokr_t2",
-    ".a1.weight", ".a2.weight", ".b1.weight", ".b2.weight",
-    ".oft_blocks", ".oft_diag", ".rescale", ".dora_scale",
-    ".diff_b", ".diff", ".on_input", ".w_norm", ".b_norm", ".alpha", ".weight",
-};
-}  // namespace
-
 std::vector<std::string> lora_module_stems(const WeightSource& lora) {
     std::vector<std::string> stems;
     std::unordered_set<std::string> seen;
     for (const auto& key : lora.keys()) {
-        std::string stem = key;
-        for (const char* suffix : kAdapterSuffixes)
-            if (suffix_eq(key, suffix)) { stem = key.substr(0, key.size() - std::strlen(suffix)); break; }
+        // (lora_keys.hpp: the one suffix list, and the one module-stem reading)
+        std::string stem(lora_module_stem(key));
         if (seen.insert(stem).second) stems.push_back(std::move(stem));
     }
     return stems;
@@ -1048,9 +1039,12 @@ bool reconstruct_lora_delta(const WeightSource& lora, const std::string& stem,
     if (lora_stem_needs_base(lora, stem) && !base_fp32.defined()) return false;
     // The target carries shape, dtype and device; its VALUES are read only
     // through base_weight(), which the base-dependent types use.
+    // (with no base to read, the target only carries a shape and a dtype: a
+    // meta tensor, which has no storage at all, as the planning pass of
+    // reconstruct_host_factors gives the same reader)
     const auto target = base_fp32.defined()
         ? base_fp32.to(device, dtype)
-        : torch::empty(shape, torch::TensorOptions().dtype(dtype).device(device));
+        : torch::empty(shape, torch::TensorOptions().dtype(dtype).device(torch::kMeta));
     if (target.sizes() != at::IntArrayRef(shape)) return false;
     nn::LinearImpl::LoraRec rec;
     std::size_t ignored = 0;
@@ -2160,10 +2154,8 @@ void report_unapplied_lora_modules(
     static std::mutex mutex;
     static std::unordered_set<std::string> checked;
     const auto stem_of = [](const std::string& key, bool& scalar) {
-        scalar = suffix_eq(key, ".alpha") || suffix_eq(key, ".on_input");
-        for (const char* suffix : kAdapterSuffixes)
-            if (suffix_eq(key, suffix)) return key.substr(0, key.size() - std::strlen(suffix));
-        return key;
+        scalar = suffix_eq(key, ".alpha") || suffix_eq(key, ".on_input") || suffix_eq(key, ".scalar");
+        return std::string(lora_module_stem(key));
     };
     for (const auto& [bag, scale] : stack) {
         (void)scale;
@@ -2180,6 +2172,14 @@ void report_unapplied_lora_modules(
             key += checkpoint;
             if (!checked.insert(std::move(key)).second) continue;
         }
+        // LyCORIS' `.scalar` is not applied (ComfyUI does not read it): said once
+        // per LoRA and checkpoint, so that a strength that differs from the
+        // trainer's has a line to be found by.
+        const auto all_keys = bag->keys();
+        if (const auto scalars = std::count_if(all_keys.begin(), all_keys.end(),
+                [](const std::string& key) { return suffix_eq(key, ".scalar"); }); scalars > 0)
+            spdlog::warn("lora '{}': {} LyCORIS `.scalar` tensor(s) are not applied (as in ComfyUI)",
+                         bag->label(), scalars);
         std::unordered_set<std::string> used;
         bool scalar = false;
         if (const auto found = read.find(bag.get()); found != read.end())

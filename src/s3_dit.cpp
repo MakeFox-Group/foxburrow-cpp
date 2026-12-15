@@ -1,3 +1,5 @@
+#include "foxburrow/lora.hpp"
+#include "foxburrow/lora_keys.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/s3_dit.hpp"
 #include "foxburrow/weight_source.hpp"
@@ -48,7 +50,7 @@ struct LoraTargetMap {
 // Layout of LoRA targets for a Z-Image S3-DiT main block. `dim` = hidden = 3840.
 // to_q/to_k/to_v all map into the fused attention.qkv.weight rows. Order
 // matches ZAttention::forward's `qkv_out.chunk(3, dim=-1)` (Q, K, V).
-std::array<LoraTargetMap, 8> zimage_block_lora_targets(int dim) {
+std::array<LoraTargetMap, 10> zimage_block_lora_targets(int dim) {
     return {{
         {"adaLN_modulation.0", "adaln.weight",           0,      0    },
         {"feed_forward.w1",    "feed_forward.w1.weight", 0,      0    },
@@ -58,37 +60,43 @@ std::array<LoraTargetMap, 8> zimage_block_lora_targets(int dim) {
         {"attention.to_q",     "attention.qkv.weight",   0,      dim  },
         {"attention.to_k",     "attention.qkv.weight",   dim,    dim  },
         {"attention.to_v",     "attention.qkv.weight",   2 * dim, dim },
+        // The model's own names, as musubi's networks.lora_zimage writes them
+        // (lora_unet_layers_N_attention_qkv / _attention_out): the fused
+        // projection whole, and the output projection.
+        {"attention.qkv",      "attention.qkv.weight",   0,      0    },
+        {"attention.out",      "attention.out.weight",   0,      0    },
     }};
 }
 
-// Read a tensor entry from the LoRA file to a CPU tensor in fp32.
-// Returns an undefined tensor if the key is missing.
-torch::Tensor lora_get_f32(const WeightSource& f, const std::string& key) {
-    auto entry = f.get(key);
-    if (!entry) return {};
-    auto t = f.materialize(key);
-    return t.to(torch::kFloat32);
-}
-
-// Apply one LoRA to one block. Skips silently if the LoRA doesn't target
-// this prefix (e.g. refiner blocks for a layers-only LoRA). Since
-// MXFP8 was removed, only the bf16 baked path runs in practice — the
-// fp8 install no longer fires from stream_load_block, so weight_fp8
-// stays empty and `fp8_active` evaluates false below. The at-output
-// branch is kept as scaffolding in case a future fp8 install path
-// returns; it's a no-op on the current hot path.
+// Apply one LoRA to one block: every target the file has an adapter for
+// (`targets`, resolved when the LoRA was installed) is baked into the block's
+// bf16 weight, one at a time. What an adapter IS (its type, its factors, alpha,
+// scale) is read by the shared reader, reconstruct_lora_delta (lora.hpp), on
+// the target's rows: the whole weight, or its third of the fused q/k/v, as the
+// CLIP-G in_proj is handled in lora.cpp. What is this function's own is WHEN a
+// weight may be touched.
+//
+// It runs inside a streamed forward and NEVER throws: a throw there leaves the
+// prefetcher with loads outstanding and blocks resident, and once took the
+// daemon into a crash loop through the bot's resubmit. A target that cannot be
+// applied is recorded in `failure` (the first one; the job is failed by the
+// pipeline when the forward has returned) and the rest of this LoRA's work on
+// the block is dropped.
 void apply_one_zimage_lora_to_block(torch::nn::Module& block,
-                                    const std::string& lora_block_prefix,
+                                    const std::vector<foxburrow::ZImageLoraTarget>& targets,
                                     const WeightSource& lora_file,
                                     float user_scale,
                                     torch::Device device,
                                     int dim,
-                                    const std::string& lora_name)
+                                    const std::string& lora_name,
+                                    const std::string& block_name,
+                                    std::string& failure)
 {
     torch::NoGradGuard ng;
-    // Accrue the time spent applying this LoRA to this block (validate + materialize + bake) into the
-    // stage's at-output LoRA total — flushed as one APPLY_LORA row by stage_dit_sample. Covers every
-    // return path (skips included), so the row reflects all LoRA work the DiT forward did.
+    // (a LoRA that has already failed on a block is not worked on again: its job is over)
+    if (!failure.empty() || targets.empty()) return;
+    // Accrue the time spent applying this LoRA to this block into the stage's
+    // LoRA total — flushed as one APPLY_LORA row by stage_dit_sample.
     struct LoraApplyTimer {
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~LoraApplyTimer() {
@@ -96,249 +104,166 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
                 std::chrono::steady_clock::now() - t0).count());
         }
     } _lora_timer;
-    // Build a name -> tensor lookup on the block once.
-    // named_parameters() returns a TEMPORARY OrderedDict; pointers into it
-    // dangle the moment the range-for's temporary dies (use-after-free on
-    // every Z-Image LoRA apply). Hold the dict for the function's life.
-    auto block_param_dict = block.named_parameters(/*recurse=*/true);
-    std::unordered_map<std::string, torch::Tensor*> block_params;
-    for (auto& kv : block_param_dict) {
-        if (kv.value().defined() && kv.value().numel() > 0) {
-            block_params.emplace(kv.key(), &kv.value());
-        }
-    }
-    // ALSO build a module-path → LinearImpl* map so the fp8 at-output
-    // path can find the right submodule. The param key
-    // "attention.qkv.weight" maps to module path "attention.qkv".
-    std::unordered_map<std::string, foxburrow::nn::LinearImpl*> linears;
-    for (auto& mk : block.named_modules()) {
-        if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
-            linears.emplace(mk.key(), lin);
-        }
-    }
-
-    auto fmt_sizes = [](c10::IntArrayRef s) {
+    const auto fail = [&](const std::string& why) {
+        failure = "lora '" + lora_name + "', block " + block_name + ": " + why;
+        spdlog::warn("zimage {}; the job fails when this forward has returned", failure);
+    };
+    auto fmt_sizes = [](c10::IntArrayRef sizes) {
         std::string r = "[";
-        for (auto i = 0u; i < s.size(); ++i) {
+        for (auto i = 0u; i < sizes.size(); ++i) {
             if (i) r += ',';
-            r += std::to_string(s[i]);
+            r += std::to_string(sizes[i]);
         }
         return r + "]";
     };
-
-    // ALL-OR-NOTHING (two-phase). A partially-applied LoRA — some of the 8
-    // targets bound, some skipped — leaves the block in an inconsistent state
-    // that produced exploding activations (attn_out std ~1e4-1e5) and crashed
-    // the daemon. The classic trigger is a streamed block whose param was not
-    // yet materialized at apply time → dst is empty ([]) → the per-target
-    // `continue` silently dropped just that target. So: VALIDATE every target
-    // first, mutate NOTHING; only if all that the LoRA defines for this block
-    // bind cleanly do we apply. If any defined target fails to bind, skip the
-    // WHOLE block's LoRA and run clean base (numerically stable, valid image).
-    struct PendingTarget {
-        const LoraTargetMap* tgt;
-        torch::Tensor A, B;            // CPU fp32
-        float scale;
-        torch::Tensor dst;            // bf16-baked path — held BY VALUE (a
-                                      // reference to the weight's storage) so a
-                                      // concurrent set_data/free of the module
-                                      // slot can't pull the storage out from
-                                      // under the apply (no UAF → no 0-dim
-                                      // slice throw, no SIGSEGV).
-        foxburrow::nn::LinearImpl* lin;  // fp8 at-output path (or null)
-        bool fp8;
-    };
-    std::vector<PendingTarget> pending;
-    pending.reserve(8);
-    bool ok = true;
-    std::string fail_reason;
-
-    for (const auto& tgt : zimage_block_lora_targets(dim)) {
-        const std::string base_key = lora_block_prefix + tgt.lora_suffix;
-        auto A = lora_get_f32(lora_file, base_key + ".lora_A.weight");
-        auto B = lora_get_f32(lora_file, base_key + ".lora_B.weight");
-        // If neither factor is present, this LoRA simply doesn't target this
-        // slot — that's fine (not every LoRA touches every projection); skip
-        // WITHOUT failing the block. But if exactly one is present, the file is
-        // malformed for this target → fail the block.
-        if (!A.defined() && !B.defined()) continue;
-        if (!A.defined() || !B.defined()) {
-            ok = false;
-            fail_reason = base_key + " (only one of lora_A/lora_B present)";
-            break;
-        }
-
-        const int64_t rank = A.size(0);  // [rank, in]
-        float alpha = static_cast<float>(rank);
-        if (auto alpha_e = lora_file.get(base_key + ".alpha")) {
-            auto a = lora_file.materialize(base_key + ".alpha").to(torch::kFloat32);
-            alpha = a.item<float>();
-        }
-        const float scale = (alpha / static_cast<float>(rank)) * user_scale;
-
-        auto it = block_params.find(tgt.block_param);
-        // Capture the weight BY VALUE — `dst` is now an independent reference
-        // to the param's storage, so even if the streaming loader re-seats the
-        // module slot (set_data) or the allocator frees the old block between
-        // here and the phase-B mutate, OUR handle keeps that storage alive and
-        // valid. This is what makes the apply race-immune (the prior pointer
-        // captured the slot, not the storage, and could dangle).
-        torch::Tensor dst = (it != block_params.end()) ? *it->second : torch::Tensor{};
-        // The empty/not-yet-materialized trap: require a real 2-D resident dst.
-        if (!dst.defined() || dst.dim() != 2
-            || dst.numel() == 0 || dst.device() != device) {
-            ok = false;
-            fail_reason = std::string(tgt.block_param) + " dst="
-                + (dst.defined() ? fmt_sizes(dst.sizes()) : std::string("<missing>"))
-                + " not a resident 2-D weight on " + device.str();
-            break;
-        }
-
-        // Look up the parent LinearImpl. block_param is e.g.
-        // "attention.qkv.weight" → strip ".weight" → "attention.qkv".
-        foxburrow::nn::LinearImpl* lin = nullptr;
-        {
-            std::string parent = tgt.block_param;
-            constexpr const char* kSuf = ".weight";
-            const size_t suf_len = std::char_traits<char>::length(kSuf);
-            if (parent.size() > suf_len
-                && parent.compare(parent.size() - suf_len, suf_len, kSuf) == 0)
-            {
-                parent.resize(parent.size() - suf_len);
-            }
-            auto lit = linears.find(parent);
-            if (lit != linears.end()) lin = lit->second;
-        }
-        const bool fp8_active = (lin != nullptr)
-            && lin->weight_fp8.defined() && lin->weight_fp8.numel() > 0;
-
-        // Shape contract check (no mutation): the baked delta is B@A =
-        // [B.size(0), A.size(1)]. For a sliced target it must be
-        // [row_size, dst.cols]; for full it must equal dst exactly.
-        const int64_t d0 = B.size(0), d1 = A.size(1);
-        bool shape_ok;
-        if (tgt.row_size > 0) {
-            shape_ok = (d0 == tgt.row_size && d1 == dst.size(1)
-                        && tgt.row_offset + tgt.row_size <= dst.size(0));
-        } else {
-            shape_ok = (d0 == dst.size(0) && d1 == dst.size(1));
-        }
-        if (!shape_ok) {
-            ok = false;
-            fail_reason = base_key + " delta=[" + std::to_string(d0) + ","
-                + std::to_string(d1) + "] vs dst=" + fmt_sizes(dst.sizes())
-                + (tgt.row_size > 0 ? " (sliced rows "
-                    + std::to_string(tgt.row_offset) + ":"
-                    + std::to_string(tgt.row_offset + tgt.row_size) + ")" : "");
-            break;
-        }
-
-        pending.push_back({&tgt, std::move(A), std::move(B), scale, std::move(dst), lin, fp8_active});
-    }
-
-    if (!ok) {
-        spdlog::warn("zimage LoRA '{}' block '{}': target failed to bind ({}); "
-                     "skipping this LoRA for the block (running clean base) to "
-                     "avoid a partial-LoRA explosion",
-                     lora_name, lora_block_prefix, fail_reason);
-        return;
-    }
-
-    // Phase B: every defined target validated — apply them all.
-    //
-    // CRASH-PROOFING (prime directive: the daemon NEVER crashes). Phase A
-    // validated each dst as a resident 2-D weight, but the param tensors live
-    // inside the ZBlock module and the streaming prefetcher / stream_unload run
-    // on other threads. In the window between validate and mutate, a concurrent
-    // reload/unload of this block can re-seat dst (set_data) to a 0-dim/CPU
-    // placeholder — which made dst.slice() throw "slice() cannot be applied to
-    // a 0-dim tensor" and, because the throw propagated out of the runner, the
-    // bot's auto-resubmit turned a single failure into a service-wide crash
-    // loop (addr2line confirmed the fault was this slice). So: re-check
-    // writability immediately before each mutate AND wrap the whole apply in
-    // try/catch. On ANY failure, abandon this block's LoRA and run clean base —
-    // a valid un-LoRA'd block beats a dead daemon, and streamed blocks reload
-    // fresh next step so any residual is transient.
-    int applied = 0;
     try {
-        for (auto& p : pending) {
-            const auto& tgt = *p.tgt;
-            auto& A = p.A;
-            auto& B = p.B;
-            const float scale = p.scale;
+        // named_parameters() returns a TEMPORARY OrderedDict; pointers into it
+        // dangle the moment the range-for's temporary dies. Hold the dict for
+        // the function's life.
+        auto block_param_dict = block.named_parameters(/*recurse=*/true);
+        std::unordered_map<std::string, torch::Tensor*> block_params;
+        for (auto& kv : block_param_dict)
+            if (kv.value().defined() && kv.value().numel() > 0) block_params.emplace(kv.key(), &kv.value());
+        // (a block whose weights are held in fp8 for the GEMM does not read the
+        // bf16 weight this bakes into. No load path installs fp8 Z-Image blocks
+        // today; if one ever does, the LoRA is refused, not run without effect.)
+        std::unordered_map<std::string, foxburrow::nn::LinearImpl*> linears;
+        for (auto& mk : block.named_modules())
+            if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) linears.emplace(mk.key(), lin);
 
-            if (p.fp8) {
-                // AT-OUTPUT MODE (fp8 GEMM live). Store bf16 low-rank factors;
-                // forward() folds them into the GEMM output.
-                const auto run_dtype = p.lin->weight.scalar_type();
-                foxburrow::nn::LinearImpl::LoraRec rec;
-                rec.A = A.to(device).to(run_dtype);  // (r, in)
-                rec.B = B.to(device).to(run_dtype);  // (out_full or row_size, r)
-                rec.scale = scale;
-                rec.row_offset = tgt.row_offset;
-                rec.row_size   = tgt.row_size;
-                p.lin->loras.push_back(std::move(rec));
-                ++applied;
-                continue;
-            }
+        const auto table = zimage_block_lora_targets(dim);
 
-            // BF16 BAKED MODE. delta = scale * B @ A, cast to dst dtype, add in.
-            // dst is held BY VALUE (a reference to the weight's storage), so
-            // the storage stays alive for this whole apply even if the module
-            // slot is re-seated concurrently — no UAF, no 0-dim slice.
-            torch::Tensor& dst = p.dst;
-            // Re-validate at the last possible moment (closes the race window
-            // against a concurrent stream reload/unload of this block).
-            if (!dst.defined() || dst.dim() != 2 || dst.numel() == 0
-                || dst.device() != device) {
-                throw std::runtime_error(
-                    std::string(tgt.block_param) + " became non-resident ("
-                    + (dst.defined() ? fmt_sizes(dst.sizes()) : std::string("<undef>"))
-                    + ") between validate and apply");
-            }
-            auto A_gpu = A.to(device);
-            auto B_gpu = B.to(device);
-            auto delta = torch::matmul(B_gpu, A_gpu).mul_(scale).to(dst.scalar_type());
-            if (tgt.row_size > 0) {
-                dst.slice(0, tgt.row_offset, tgt.row_offset + tgt.row_size).add_(delta);
-            } else {
-                dst.add_(delta);
-            }
-            ++applied;
+        // FIRST every target's weight is looked at, and nothing is changed: a
+        // streamed block whose param was not materialized yet (dst empty) used
+        // to drop just that one target, and a block with some of a LoRA's
+        // targets baked and others not gave exploding activations.
+        struct Bound { const LoraTargetMap* tgt; const foxburrow::ZImageLoraTarget* file; torch::Tensor dst; };
+        std::vector<Bound> bound;
+        bound.reserve(targets.size());
+        for (const auto& target : targets) {
+            const LoraTargetMap& tgt = table[static_cast<std::size_t>(target.target)];
+            auto it = block_params.find(tgt.block_param);
+            // The weight BY VALUE: an independent reference to the param's
+            // storage, so that the streaming loader re-seating the module slot
+            // (set_data) between here and the add cannot pull it away.
+            torch::Tensor dst = it != block_params.end() ? *it->second : torch::Tensor{};
+            if (!dst.defined() || dst.dim() != 2 || dst.numel() == 0 || dst.device() != device)
+                return fail(std::string(tgt.block_param) + " is not a resident 2-D weight on " + device.str()
+                            + " (" + (dst.defined() ? fmt_sizes(dst.sizes()) : std::string("missing")) + ")");
+            std::string parent = tgt.block_param;
+            constexpr std::string_view kSuf = ".weight";
+            if (parent.size() > kSuf.size() && parent.compare(parent.size() - kSuf.size(), kSuf.size(), kSuf) == 0)
+                parent.resize(parent.size() - kSuf.size());
+            if (const auto lit = linears.find(parent); lit != linears.end() &&
+                lit->second->weight_fp8.defined() && lit->second->weight_fp8.numel() > 0)
+                return fail(parent + " runs from an fp8 weight; a LoRA is baked into the bf16 one only");
+            if (tgt.row_size > 0 && tgt.row_offset + tgt.row_size > dst.size(0))
+                return fail(target.stem + " rows " + std::to_string(tgt.row_offset) + ":"
+                            + std::to_string(tgt.row_offset + tgt.row_size) + " lie outside " + fmt_sizes(dst.sizes()));
+            bound.push_back({&tgt, &target, std::move(dst)});
+        }
+
+        // THEN one target at a time: its delta is built, added and gone before
+        // the next one's exists (a block's six would be some 700 MB of fp32 held
+        // at once).
+        for (auto& b : bound) {
+            const LoraTargetMap& tgt = *b.tgt;
+            torch::Tensor& dst = b.dst;
+            // (again, at the last moment: the window against a concurrent stream
+            // reload / unload of this block)
+            if (!dst.defined() || dst.dim() != 2 || dst.numel() == 0 || dst.device() != device)
+                return fail(std::string(tgt.block_param) + " stopped being resident between the check and the bake");
+            torch::Tensor rows = tgt.row_size > 0
+                ? dst.slice(0, tgt.row_offset, tgt.row_offset + tgt.row_size) : dst;
+            const std::vector<int64_t> shape(rows.sizes().begin(), rows.sizes().end());
+            // (the adapter types that compute their delta from the weight itself,
+            // DoRA among them, are given the rows' true values)
+            const torch::Tensor base = b.file->needs_base ? rows.to(torch::kFloat32) : torch::Tensor{};
+            torch::Tensor delta, bias_delta;
+            float delta_scale = 1.0f;
+            if (!foxburrow::reconstruct_lora_delta(lora_file, b.file->stem, shape, torch::kFloat32, device, user_scale,
+                                                   base, delta, bias_delta, delta_scale) ||
+                !delta.defined() || delta.sizes() != rows.sizes())
+                return fail(b.file->stem + " carries no adapter that fits " + std::string(tgt.block_param)
+                            + " rows " + fmt_sizes(rows.sizes()));
+            // (these targets are weights; a bias delta beside one has nowhere to go here)
+            if (bias_delta.defined())
+                return fail(b.file->stem + " carries a bias delta, which nothing here applies");
+            rows.add_((delta * delta_scale).to(dst.scalar_type()));
         }
     } catch (const std::exception& e) {
-        // Drop any fp8 at-output recs we pushed so the block doesn't run a
-        // partially-applied LoRA. (bf16 bakes already added in-place can't be
-        // reverted, but a partial bake only degrades the image — it does NOT
-        // crash.) Either way the daemon survives.
-        for (auto& mk : block.named_modules()) {
-            if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
-                lin->loras.clear();
-            }
-        }
-        spdlog::error("zimage LoRA '{}' block '{}': apply aborted after {}/{} "
-                      "targets ({}); running clean base — daemon protected",
-                      lora_name, lora_block_prefix, applied, pending.size(),
-                      e.what());
+        // (a bake already added stays: the block is run once more as it is, and
+        // the job is failed after this forward)
+        if (failure.empty()) fail(std::string("could not be applied (") + e.what() + ")");
         return;
     }
 
-    // One-time per-block per-LoRA log: how many of the (up to 8) targets bound.
-    // All-or-nothing means this is either the full count this LoRA defines for
-    // the block, or we returned early above — so a low number here that isn't 0
-    // would be surprising and worth seeing at info level once.
+    // Once per LoRA and block: how many targets were baked.
     static thread_local std::unordered_set<std::string> logged;
-    auto key = lora_name + "|" + lora_block_prefix;
+    auto key = lora_name + "|" + block_name;
     if (logged.find(key) == logged.end()) {
-        // Bound the dedup set: lora_name is request-controlled, so over a
-        // long daemon lifetime distinct names would grow it without limit.
-        // Clearing on overflow just re-logs once after a reset — harmless.
+        // Bound the dedup set: lora_name is request-controlled, so over a long
+        // daemon lifetime distinct names would grow it without limit.
         if (logged.size() >= 4096) logged.clear();
-        spdlog::info("zimage LoRA '{}' bound {} target(s) to block '{}'",
-                     lora_name, applied, lora_block_prefix);
+        spdlog::info("zimage LoRA '{}' baked {} target(s) into block '{}'", lora_name, targets.size(), block_name);
         logged.insert(std::move(key));
     }
 }
+
+}  // namespace
+
+// What a LoRA file has for the applier, found ONCE (when the LoRA is installed
+// for a job) by one pass over the file's stems: each stem that names a main
+// block's target, in any spelling the registry's classifier reads (dotted under
+// any root, kohya's underscores), goes into `lora.layers[block]`. A stem that
+// names nothing the applier takes (a refiner block, a norm) is counted, so that
+// the pipeline can say so: nothing is dropped without a word.
+foxburrow::ZImageLoraResolution zimage_resolve_lora(foxburrow::ZImageLora& lora) {
+    foxburrow::ZImageLoraResolution out;
+    lora.layers.clear();
+    if (!lora.bag) return out;
+    const WeightSource file(*lora.bag);
+    const auto table = zimage_block_lora_targets(1);
+    std::unordered_set<std::string> seen;
+    for (const auto& key : file.keys()) {
+        const std::string_view suffix = foxburrow::lora_adapter_suffix(key);
+        // (a factor of an adapter: a scale beside one, ".alpha", names no adapter by itself)
+        if (suffix.empty() || suffix == ".alpha" || suffix == ".scalar" || suffix == ".rescale" ||
+            suffix == ".on_input" || suffix == ".w_norm" || suffix == ".b_norm") continue;
+        const std::string stem(foxburrow::lora_stem(key));
+        if (!seen.insert(stem).second) continue;
+        // The stem in the ONE spelling the registry's classifier reads it in
+        // (lora_canon_module), so that what is reported as a Z-Image LoRA is
+        // what is found here: "layers<n><target>", whatever root and
+        // separators the file's writer used.
+        const std::string canon = foxburrow::lora_canon_module(stem);
+        std::string_view rest = canon;
+        int target = -1;
+        std::size_t layer = 0;
+        constexpr std::string_view blocks = "layers";
+        if (rest.substr(0, blocks.size()) == blocks) {
+            rest.remove_prefix(blocks.size());
+            std::size_t digits = 0;
+            while (digits < rest.size() && digits < 4 && rest[digits] >= '0' && rest[digits] <= '9') ++digits;
+            if (digits > 0) {
+                layer = static_cast<std::size_t>(std::stoi(std::string(rest.substr(0, digits))));
+                rest.remove_prefix(digits);
+                for (std::size_t t = 0; t < table.size(); ++t)
+                    if (rest == foxburrow::lora_canon_module(table[t].lora_suffix)) { target = static_cast<int>(t); break; }
+            }
+        }
+        if (target < 0) {
+            if (out.unread++ == 0) out.unread_example = stem;
+            continue;
+        }
+        if (lora.layers.size() <= layer) lora.layers.resize(layer + 1);
+        lora.layers[layer].push_back({target, stem, foxburrow::lora_stem_needs_base(file, stem)});
+        ++out.bound;
+    }
+    return out;
+}
+
+namespace {
 
 // Forward decl — defined below stream_load_block. Applies any Z-Image
 // LoRAs that match the block's prefix; no-op for refiner blocks.
@@ -360,19 +285,38 @@ void apply_block_loras(torch::nn::Module& block,
                        const DiTStreamingSource& src,
                        const std::string& block_prefix)
 {
-    if (src.loras.empty() || block_prefix.rfind("layers.", 0) != 0) return;
-    int dim = 0;
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-        if (kv.key() == "attention.qkv.weight" && kv.value().defined()) {
-            dim = static_cast<int>(kv.value().size(0) / 3);
-            break;
-        }
+    // (the main blocks only, "layers.<n>.": what a LoRA has for them was
+    // resolved when it was installed, zimage_resolve_lora)
+    constexpr std::string_view main_blocks = "layers.";
+    if (src.loras.empty() || block_prefix.rfind(main_blocks, 0) != 0) return;
+    std::size_t layer = 0;
+    {
+        const std::string_view number = std::string_view(block_prefix).substr(main_blocks.size());
+        std::size_t digits = 0;
+        while (digits < number.size() && digits < 4 && number[digits] >= '0' && number[digits] <= '9') ++digits;
+        if (digits == 0) return;
+        layer = static_cast<std::size_t>(std::stoi(std::string(number.substr(0, digits))));
     }
-    if (dim <= 0) return;
-    const std::string lora_prefix = "diffusion_model." + block_prefix;
+    int dim = 0;
+    bool measured = false;
     for (const auto& lora : src.loras) {
-        apply_one_zimage_lora_to_block(block, lora_prefix, WeightSource(*lora.bag),
-                                       lora.scale, src.device, dim, lora.name);
+        if (layer >= lora.layers.size() || lora.layers[layer].empty()) continue;
+        if (!measured) {
+            measured = true;
+            for (auto& kv : block.named_parameters(/*recurse=*/true)) {
+                if (kv.key() == "attention.qkv.weight" && kv.value().defined()) {
+                    dim = static_cast<int>(kv.value().size(0) / 3);
+                    break;
+                }
+            }
+        }
+        if (dim <= 0) {
+            if (lora.failure->empty())
+                *lora.failure = "lora '" + lora.name + "', block " + block_prefix + ": its attention.qkv weight is not loaded";
+            continue;
+        }
+        apply_one_zimage_lora_to_block(block, lora.layers[layer], WeightSource(*lora.bag), lora.scale,
+                                       src.device, dim, lora.name, block_prefix, *lora.failure);
     }
 }
 
@@ -984,8 +928,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
             // weights and sent the search downstream, twice.
 
             // LoRAs need just-loaded weights present; apply on compute
-            // stream after the event has been waited on. On the fp8
-            // path this is just vector pushes (no GPU work).
+            // stream after the event has been waited on.
             apply_block_loras(*group[i], streamer_,
                 prefix_kind + std::to_string(i) + ".");
 

@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -201,8 +203,8 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        (blocks.N.attn.out_proj.lora_A.default.weight) is an H3 LoRA; "10"
 //        filed it as Unknown although the H3 loader reads that spelling
 //        (LoRA #40101). "11" re-reads Unknown rows only.
-static constexpr const char* kClassifierVersion = "11";
-
+//   "12", "13": kClassifierRevision (model_registry.hpp), which this number now is:
+//        a LoRA is the architecture a test finds in it, and there is no default.
 // A LoRA's architecture as the classification cache holds it: the family's
 // word, and the empty string for one that is unset (as it always was).
 std::string arch_to_cache(const std::optional<ModelFamily>& arch) {
@@ -253,7 +255,10 @@ FpRow fingerprint_row(const ModelEntry& e) {
     row.size = e.size_bytes;
     row.mtime_ns = e.mtime_ns;
     row.sha256 = e.sha256;
-    row.extras = {{"v", "3"}, {"cv", kClassifierVersion},
+    // (`cv` is the revision the entry's classification was MADE under, which is
+    // not this build's for an entry still waiting to be read again: a row
+    // written for it, by a rename or a move, must stay one that is read again)
+    row.extras = {{"v", "3"}, {"cv", std::to_string(e.classification_revision)},
                   {"sha256_data", e.sha256_data}, {"v_pred", e.sdxl_v_pred ? "1" : "0"},
                   {"ztsnr", e.sdxl_ztsnr ? "1" : "0"}, {"lora_arch", arch_to_cache(e.lora_arch)}};
     for (const auto& [kind, name] : kKindTokens)
@@ -277,35 +282,307 @@ FpRow superseding_row(const ModelEntry& e, const std::optional<FpRow>& previous)
     return row;
 }
 
-bool checkpoint_kind(ModelKind kind) {
-    return kind == ModelKind::SDXLCheckpoint || kind == ModelKind::SD15Checkpoint ||
-           kind == ModelKind::ZImageDiT || kind == ModelKind::Flux2DiT ||
-           kind == ModelKind::AnimaDiT || kind == ModelKind::LtxDiT ||
-           kind == ModelKind::H3DiT || kind == ModelKind::MossDiT;
+// ── What a LoRA file is ─────────────────────────────────────────────────────
+//
+// THE rule: a family is told by its modules' NAMES and their WIDTH (the input
+// width of a module's down factor). Names alone are what failed before: a Flux
+// LoRA in the diffusers spelling was read as LTX, a Wan one in kohya's as
+// Anima, a HunyuanDiT one as H3. Every key is read through lora_canon_module
+// (lora_keys.hpp), the function the loaders find a module by, so a spelling a
+// loader reads is a spelling this knows.
+//
+// LoraFacts is what one pass over the header's keys keeps of a LoRA: per ROOT
+// (the name in front of a block's number: "transformerblocks", "doubleblocks",
+// "blocks", "layers", a UNet's "inputblocks" ...), the highest block number and
+// each module name after the number with its width. lora_family() is the table
+// of tests over it.
+struct LoraFacts {
+    struct Root {
+        int max_index = -1;
+        std::map<std::string, int, std::less<>> modules;   // name after the block number -> width (-1: none read)
+    };
+    std::map<std::string, Root, std::less<>> roots;
+    bool has_factor = false;       // a low-rank / LyCORIS / diff factor: the file IS an adapter
+    // SD UNet families
+    bool unet = false;             // an SD UNet's own blocks
+    int  unet_context = -1;        // widest cross-attention context (attn2.to_k): 2048 SDXL, 1024 SD 2, 768 SD 1
+    int  unet_depth = -1;          // highest transformer_blocks index inside a UNet attention: > 0 only in SDXL
+    bool te_second = false;        // a second text encoder (CLIP-G): SDXL only
+    bool te_single = false;        // the one text encoder of SD 1 / SD 2 ("lora_te_")
+    int  te_width = -1;            // that encoder's width: 768 SD 1, 1024 SD 2
+    bool sd_text_encoder = false;  // a CLIP text encoder of an SD family, under any prefix
+    bool anima_te = false;         // Anima's Qwen3 text encoder ("lora_te_layers_")
+    bool kohya_flat_blocks = false;   // "lora_unet_blocks_<digit>": a flat DiT stack in kohya's spelling
+
+    void note(std::string_view key, const nlohmann::json& entry) {
+        const std::string_view suffix = lora_adapter_suffix(key);
+        if (suffix.empty()) return;
+        // (a scale or a norm beside a factor is not one: an activation's
+        // ".alpha" in a checkpoint must not make the file an adapter)
+        static constexpr std::string_view kNotFactors[] = {
+            ".alpha", ".scalar", ".rescale", ".on_input", ".dora_scale", ".w_norm", ".b_norm",
+            ".lora_magnitude_vector", ".lora_magnitude_vector.weight"};
+        if (std::find(std::begin(kNotFactors), std::end(kNotFactors), suffix) == std::end(kNotFactors))
+            has_factor = true;
+        // A module's width is the input width of its DOWN factor: the three
+        // spellings every loader reads (kLoraDownSuffixes), and the ones only
+        // an SD file is written with.
+        static constexpr std::string_view kOtherDownFactors[] = {
+            ".lora.down.weight", "_lora.down.weight", ".lora_linear_layer.down.weight", ".hada_w1_b", ".hada_w2_b"};
+        const bool down = std::find(std::begin(kLoraDownSuffixes), std::end(kLoraDownSuffixes), suffix) != std::end(kLoraDownSuffixes) ||
+            std::find(std::begin(kOtherDownFactors), std::end(kOtherDownFactors), suffix) != std::end(kOtherDownFactors);
+        const int width = down ? shape_at(entry, 1) : -1;
+        std::string stem(key.substr(0, key.size() - suffix.size()));
+        // (diffusers' older attention-processor files: "...attn2.processor.to_k")
+        if (const auto at = stem.find(".processor"); at != std::string::npos) stem.erase(at, 10);
+
+        // Text encoders: not a block of the denoiser, and told by their prefix.
+        const auto starts = [&](std::string_view prefix) { return std::string_view(stem).substr(0, prefix.size()) == prefix; };
+        if (starts("lora_te_layers_")) { anima_te = true; return; }
+        const bool second = starts("lora_te2_") || starts("text_encoder_2.") || starts("text_encoders.clip_g.");
+        const bool single = starts("lora_te_") || starts("text_encoder.");
+        if (second || single || starts("lora_te") || starts("text_encoders.") || starts("lora_prior_te")) {
+            te_second = te_second || second;
+            te_single = te_single || single;
+            sd_text_encoder = sd_text_encoder || stem.find("text_model") != std::string::npos;
+            // (the encoder's own width: a projection's or the first MLP layer's
+            // input. The second MLP layer's is four times it, and says nothing.)
+            const auto ends = [&](std::string_view tail) {
+                return stem.size() >= tail.size() && stem.compare(stem.size() - tail.size(), tail.size(), tail) == 0; };
+            if (single && width > te_width && stem.find("text_model") != std::string::npos &&
+                (ends("q_proj") || ends("k_proj") || ends("v_proj") || ends("mlp_fc1") || ends("mlp.fc1")))
+                te_width = width;
+            return;
+        }
+        if (starts("lora_unet_blocks_") && stem.size() > 17 && stem[17] >= '0' && stem[17] <= '9')
+            kohya_flat_blocks = true;
+
+        const std::string canon = lora_canon_module(stem);
+        std::size_t a = 0;
+        while (a < canon.size() && (canon[a] < '0' || canon[a] > '9')) ++a;
+        std::size_t b = a;
+        while (b < canon.size() && canon[b] >= '0' && canon[b] <= '9') ++b;
+        Root& root = roots[canon.substr(0, a)];
+        if (b > a && b - a < 6) root.max_index = std::max(root.max_index, std::stoi(canon.substr(a, b - a)));
+        const std::string module = canon.substr(b);
+        auto [slot, added] = root.modules.try_emplace(module, width);
+        if (!added && width > slot->second) slot->second = width;
+
+        // (a root BEGINS with one of these: diffusers' middle is
+        // "mid_block.attentions.0...", whose letters run on past "midblock")
+        static constexpr std::string_view kUnetRoots[] = {
+            "inputblocks", "outputblocks", "middleblock", "downblocks", "upblocks", "midblock"};
+        const std::string_view root_name = std::string_view(canon).substr(0, a);
+        if (std::any_of(std::begin(kUnetRoots), std::end(kUnetRoots),
+                        [&](std::string_view unet) { return root_name.substr(0, unet.size()) == unet; })) {
+            unet = true;
+            // (looked for in the whole name: the mid block's attention and depth
+            // are in the root's letters)
+            if (canon.size() >= 8 && canon.compare(canon.size() - 8, 8, "attn2tok") == 0 && width > unet_context)
+                unet_context = width;
+            if (const auto at = canon.find("transformerblocks"); at != std::string::npos) {
+                std::size_t d = at + 17, e = d;
+                while (e < canon.size() && canon[e] >= '0' && canon[e] <= '9') ++e;
+                if (e > d && e - d < 4) unet_depth = std::max(unet_depth, std::stoi(canon.substr(d, e - d)));
+            }
+        }
+    }
+
+    const Root* root(std::string_view name) const {
+        const auto it = roots.find(name);
+        return it == roots.end() ? nullptr : &it->second;
+    }
+    // Whether a root has a module of one of these names.
+    static bool has(const Root* r, std::initializer_list<std::string_view> names) {
+        if (!r) return false;
+        for (const auto name : names) if (r->modules.find(name) != r->modules.end()) return true;
+        return false;
+    }
+    // Whether a root has a module whose name begins with one of these.
+    static bool has_prefix(const Root* r, std::initializer_list<std::string_view> prefixes) {
+        if (!r) return false;
+        for (const auto& [name, width] : r->modules)
+            for (const auto prefix : prefixes)
+                if (std::string_view(name).substr(0, prefix.size()) == prefix) return true;
+        return false;
+    }
+    // Whether one of these modules of a root has this width.
+    static bool wide(const Root* r, std::initializer_list<std::string_view> names, int width) {
+        if (!r) return false;
+        for (const auto name : names)
+            if (const auto it = r->modules.find(name); it != r->modules.end() && it->second == width) return true;
+        return false;
+    }
+    // Whether any of these modules of a root has a width that was read.
+    static bool measured(const Root* r, std::initializer_list<std::string_view> names) {
+        if (!r) return false;
+        for (const auto name : names)
+            if (const auto it = r->modules.find(name); it != r->modules.end() && it->second > 0) return true;
+        return false;
+    }
+    static int top(const Root* r) { return r ? r->max_index : -1; }
+
+    // Whether the file is an adapter of an SD family (a UNet's blocks, or an SD
+    // text encoder), whichever of them it is.
+    bool sd_family() const { return unet || sd_text_encoder || te_second || te_single; }
+};
+
+// THE table of tests: the architecture of a LoRA, or none when no test knows
+// the file. Never a default. In this order; the first that holds wins. (The
+// table as prose, and its known gaps: docs/LORA_CLASSIFIER.md.)
+std::optional<ModelFamily> lora_family(const LoraFacts& f) {
+    using L = LoraFacts;
+    // ---- an SD UNet: SDXL, SD 1.x or SD 2.x by what only one of them has ----
+    if (f.unet) {
+        if (f.te_second)             return ModelFamily::SDXL;   // a second text encoder
+        if (f.unet_context == 2048)  return ModelFamily::SDXL;
+        if (f.unet_depth >= 1)       return ModelFamily::SDXL;   // SD 1 / SD 2 attentions are one block deep
+        if (f.unet_context == 768)   return ModelFamily::SD15;
+        if (f.unet_context == 1024)  return ModelFamily::SD2;
+        if (f.te_single && f.te_width == 1024) return ModelFamily::SD2;
+        if (f.te_single && f.te_width == 768)  return ModelFamily::SD15;
+        return std::nullopt;
+    }
+
+    const L::Root* layers = f.root("layers");
+    const L::Root* context_refiner = f.root("contextrefiner");
+    const L::Root* noise_refiner = f.root("noiserefiner");
+    // ---- MOSS-Image: layers.N.proj.* ----
+    // (a width where one can be read: 3072 MOSS, 3840 Z-Image, 2304 Lumina 2)
+    const std::initializer_list<std::string_view> moss = {"projq", "projk", "projv", "projo", "projqkv", "projffnupgate"};
+    if (L::has(layers, moss) || L::has(layers, {"projffndown"})) {
+        if (!L::measured(layers, moss) || L::wide(layers, moss, 3072)) return ModelFamily::Moss;
+        return std::nullopt;
+    }
+    // ---- Z-Image (diffusers' to_q / to_k / to_v, or the model's own fused qkv) and Lumina 2 ----
+    for (const L::Root* r : {layers, context_refiner, noise_refiner}) {
+        const std::initializer_list<std::string_view> zimage = {
+            "attentiontoq", "attentiontok", "attentiontov", "attentiontoout0", "attentionqkv", "attentionout", "feedforwardw1"};
+        if (L::has(r, zimage) || L::has(r, {"feedforwardw2", "feedforwardw3", "adalnmodulation0"})) {
+            if (!L::measured(r, zimage) || L::wide(r, zimage, 3840)) return ModelFamily::ZImage;
+            return std::nullopt;
+        }
+        const std::initializer_list<std::string_view> lumina = {"attntoq", "attntok", "attntov", "attntoout0", "feedforwardlinear1"};
+        if (L::has(r, lumina) || L::has(r, {"feedforwardlinear2", "feedforwardlinear3"})) {
+            if (!L::measured(r, lumina) || L::wide(r, lumina, 2304)) return ModelFamily::Lumina2;
+            return std::nullopt;
+        }
+    }
+    if (f.root("doublestreamblocks") || f.root("singlestreamblocks")) return ModelFamily::HiDream;
+    if (f.root("doublelayers") || f.root("singlelayers") || f.root("jointlayers")) return ModelFamily::AuraFlow;
+
+    // ---- Flux-shaped, in the model's own names: Flux.1 (and Chroma), Flux.2, Hunyuan Video ----
+    const L::Root* dbl = f.root("doubleblocks");
+    const L::Root* sgl = f.root("singleblocks");
+    if (dbl || sgl) {
+        if (L::has(dbl, {"imgmlpfc1", "imgmlpfc2", "txtmlpfc1", "txtmlpfc2", "imgmodlinear", "txtmodlinear"}) ||
+            L::has(sgl, {"modulationlinear"}))
+            return ModelFamily::HunyuanVideo;
+        const std::initializer_list<std::string_view> attn = {"imgattnqkv", "imgattnproj", "txtattnqkv", "txtattnproj"};
+        const std::initializer_list<std::string_view> mlp = {"imgmlp2", "txtmlp2"};
+        const bool flux2 =
+            L::wide(dbl, attn, 4096) || L::wide(dbl, attn, 6144) ||
+            L::wide(sgl, {"linear1"}, 4096) || L::wide(sgl, {"linear1"}, 6144) ||
+            L::wide(dbl, mlp, 9216) || L::wide(dbl, mlp, 18432) ||
+            L::wide(sgl, {"linear2"}, 12288) || L::wide(sgl, {"linear2"}, 16384) || L::wide(sgl, {"linear2"}, 24576);
+        if (flux2) return ModelFamily::Flux2;
+        if (L::top(dbl) >= 19 || L::top(sgl) >= 38) return ModelFamily::HunyuanVideo;   // 20 + 40 blocks; Flux.1 has 19 + 38
+        if (L::wide(dbl, attn, 3072) || L::wide(sgl, {"linear1"}, 3072) ||
+            L::wide(dbl, mlp, 12288) || L::wide(sgl, {"linear2"}, 15360))
+            return ModelFamily::Flux1;
+        return std::nullopt;
+    }
+
+    // ---- diffusers' joint-attention transformers: Flux.1, Flux.2, SD 3, Qwen, AuraFlow ----
+    const L::Root* tb = f.root("transformerblocks");
+    const L::Root* stb = f.root("singletransformerblocks");
+    const std::initializer_list<std::string_view> joint = {
+        "attntoq", "attntok", "attntov", "attntoout0", "attnaddkproj", "attnaddqproj", "attnaddvproj", "attntoqkvmlpproj"};
+    if (stb || L::has(tb, joint) ||
+        L::has_prefix(tb, {"imgmlp", "txtmlp", "imgmod", "txtmod", "ffcontext", "fflinearin", "fflinearout", "norm1linear"})) {
+        const auto w = [&](int width) { return L::wide(tb, joint, width) || L::wide(stb, joint, width); };
+        if (L::has(stb, {"attntoqkvmlpproj"}) || L::has_prefix(tb, {"fflinearin", "fflinearout", "ffcontextlinear"}) ||
+            w(4096) || w(6144))
+            return ModelFamily::Flux2;
+        if (w(1536) || w(2432)) return ModelFamily::SD3;
+        if (L::has_prefix(tb, {"imgmlp", "txtmlp", "imgmod", "txtmod"}) || (L::top(tb) >= 20 && !stb))
+            return ModelFamily::Qwen;                                      // 60 blocks, no single stream
+        // Hunyuan Video in diffusers' spelling has these same names at Flux.1's
+        // width, and is told by its counts alone, as in its native spelling
+        // above: 20 + 40 blocks against Flux.1's 19 + 38.
+        if (stb && (L::top(tb) >= 19 || L::top(stb) >= 38)) return ModelFamily::HunyuanVideo;
+        // (joint blocks 0..19 and no single stream: Hunyuan Video's twenty or the
+        // first third of Qwen's sixty, and nothing tells)
+        if (!stb && L::top(tb) == 19) return std::nullopt;
+        if (stb && L::has(stb, {"attntoout0"}) && L::top(stb) <= 31 && L::top(tb) <= 3)
+            return ModelFamily::AuraFlow;                                  // 4 joint + 32 single
+        if (stb || L::has_prefix(tb, {"ffnet", "ffcontextnet", "norm1linear"})) return ModelFamily::Flux1;
+        return std::nullopt;   // joint blocks only, 3072 wide: Flux.1 or Qwen, and nothing tells
+    }
+
+    // ---- transformer_blocks with numbered attentions: LTX, Mochi, PixArt ----
+    if (L::has_prefix(tb, {"attn1", "attn2", "audioattn", "audiotovideoattn", "videotoaudioattn", "ffnet", "audioff",
+                           "patchifyproj", "projout"})) {
+        const std::initializer_list<std::string_view> self = {"attn1toq", "attn1tok", "attn1tov", "attn1toout0"};
+        if (L::wide(tb, self, 4096) || L::wide(tb, self, 2048)) return ModelFamily::LTX;   // 2048: LTX-Video 0.9
+        // (3072 is CogVideoX-5B's width too, with 42 blocks to Mochi's 48; 1152
+        // is other 28-block-or-deeper DiTs' too: the block count must not exceed the family's)
+        if (L::wide(tb, self, 3072)) return L::top(tb) >= 42 && L::top(tb) <= 47 ? std::optional{ModelFamily::Mochi} : std::nullopt;
+        if (L::wide(tb, self, 1152)) return L::top(tb) <= 27 ? std::optional{ModelFamily::PixArt} : std::nullopt;
+        if (!L::measured(tb, self)) return ModelFamily::LTX;   // no self-attention width to read: the names decide, as they did
+        return std::nullopt;
+    }
+
+    // ---- a flat stack of blocks: HunyuanDiT, H3, Wan, Anima ----
+    const L::Root* blocks = f.root("blocks");
+    const L::Root* refiner = f.root("tokenrefinerblocks");
+    if (L::has(blocks, {"attn1wqkv", "attn1qproj", "attn1outproj", "attn2qproj", "attn2kvproj", "attn2outproj"}))
+        return ModelFamily::HunyuanDiT;
+    const std::initializer_list<std::string_view> h3 = {"attnqkvproj", "attnoutproj", "mlpfc1", "mlpfc2", "adalnprojlinear"};
+    if (L::has(blocks, h3) || L::has(refiner, h3) || f.root("finallayeradalnprojlinear")) {
+        const std::initializer_list<std::string_view> measure = {"attnqkvproj", "mlpfc1"};
+        if (L::wide(blocks, measure, 5376) || L::wide(refiner, measure, 5376)) return ModelFamily::MinimaxH3;
+        if (!L::measured(blocks, measure) && !L::measured(refiner, measure)) return ModelFamily::MinimaxH3;
+        return std::nullopt;   // H3's names at another model's width
+    }
+    if (L::has(blocks, {"selfattnq", "selfattnk", "selfattnv", "selfattno", "crossattnq", "crossattnk", "crossattnv",
+                        "crossattno", "crossattnkimg", "crossattnvimg", "ffn0", "ffn2",
+                        "attn1toq", "attn1tok", "attn1tov", "attn1toout0", "attn2toq", "attn2tok", "attn2tov",
+                        "attn2toout0", "attn2addkproj", "attn2addvproj", "ffnnet0proj", "ffnnet2"}))
+        return ModelFamily::Wan;
+    // Anima (Cosmos-Predict2). By its module names, and, for kohya's
+    // "lora_unet_blocks_<digit>", by the flat stack alone: a LoRA that trained
+    // only the MLP, or only some projections, has none of the names a
+    // fingerprint would ask for (it is every flat-stack family above that is
+    // excluded first, not Anima that is narrowed).
+    if (L::has_prefix(blocks, {"selfattn", "crossattn", "mlplayer", "adalnmodulation"}) || f.kohya_flat_blocks ||
+        f.anima_te)
+        return ModelFamily::Anima;
+
+    // ---- a text-encoder-only file of an SD family ----
+    if (f.roots.empty() && f.sd_text_encoder) {
+        if (f.te_second) return ModelFamily::SDXL;
+        if (f.te_single && f.te_width == 1024) return ModelFamily::SD2;
+        if (f.te_single && f.te_width == 768)  return ModelFamily::SD15;
+    }
+    return std::nullopt;
 }
 
-// Classify a safetensors header (already loaded as JSON) into a ModelKind +
-// extract any per-kind markers. Forge's classification heuristics:
+// Classify a safetensors header (already loaded as JSON): the kind of file, a
+// checkpoint's markers, a LoRA's architecture.
 //   SDXL:    has conditioner.embedders.0 AND .1 (or label_emb in the UNet)
 //   SD1.5:   has cond_stage_model.* (single CLIP-L) and model.diffusion_model.*
-//   LoRA:    has lora_unet_*, lora_te*, no model.diffusion_model.* keys
-//   LoRA arch (sdxl vs sd15): inferred from cross-attn context_dim — SDXL is
-//                             2048, SD1.5 is 768 — visible in any
-//                             lora_unet_*.attn2.to_k.lora_down.weight shape.
-// ComfyUI-native SD-family LoRA keys (diffusion_model.<sgm root>.* /
-// text_encoders.clip_{l,g}.*) are rewritten to their kohya form first, so they
-// take exactly the kohya path below -- see comfy_lora_key_to_kohya.
+//   a LoRA:  has an adapter's factor tensors and no model.diffusion_model.* keys;
+//            its architecture is lora_family()'s, or none.
+// ComfyUI-native and diffusers SD-family LoRA keys are rewritten to their kohya
+// form first (comfy_lora_key_to_kohya), so every SD spelling is read as one.
 // When the result is Unknown, `unknown_reason` says why, for the scan warning.
-void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknown_reason) {
+void classify(const nlohmann::json& header, Classification& out, std::string& unknown_reason) {
     bool has_unet_keys = false;
-    bool has_lora_keys = false;
     bool has_sdxl_clip_g = false;
     bool has_sdxl_label_emb = false;
     bool has_sd15_cond_stage = false;
-    bool has_lora_te2 = false;   // a second text encoder (CLIP-G) => dual-encoder SDXL, never SD1.5
-    bool has_lora_unet = false;  // an SD-family UNet module, under any of its spellings
-    bool transformer_lora = false;   // diffusers "transformer.*": a DiT family's LoRA (Flux, SD3, ...)
-    int lora_cross_attn_context_dim = -1;
+    LoraFacts lora;                // what the file has of a LoRA (lora_family)
 
     // Z-Image discriminators:
     bool zi_dit_x_embedder = false;     // S3-DiT signature: top-level x_embedder.weight
@@ -314,31 +591,12 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     int  zi_vae_latent_ch  = -1;        // from decoder.conv_in.weight shape[1]
     bool zi_qwen3_embed    = false;     // model.embed_tokens.weight present
     int  zi_qwen3_vocab    = -1;        // from model.embed_tokens.weight shape[0]
-    bool zi_lora_keys      = false;     // diffusion_model.layers.N.<x>.lora_A/B.weight
-    bool anima_lora_keys   = false;     // lora_unet_blocks_N_{adaln_modulation,{self,cross}_attn_*_proj}
-    bool anima_peft_lora   = false;     // PEFT: diffusion_model.blocks.N.<cosmos_mod>.lora_A/B.weight
-    // LTX-2.3 DiT LoRA. NO branch produced lora_arch="ltx", so an LTX LoRA was
-    // stamped "sdxl" by the generic fallback and then rejected by the
-    // dispatcher's arch gate — every LTX LoRA job failed at prepare time, even
-    // though LtxDiTImpl::apply_lora supports both key conventions in full.
-    bool ltx_lora_keys     = false;     // lora_unet_transformer_blocks_… / transformer.transformer_blocks.…
-    // MiniMax-H3 DiT LoRA (the turbo distills). PEFT spelling only in the wild:
-    //   diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight
-    //   diffusion_model.token_refiner.blocks.0.mlp.fc1.lora_B.weight
-    // Distinct from the Anima PEFT branch, which shares the
-    // diffusion_model.blocks. prefix but gates on Cosmos module names
-    // (adaln_modulation / self_attn / cross_attn) that H3 never uses.
-    bool h3_lora_keys      = false;
-    // MOSS-Image. The DiT's shared_block_modulation + fused block projections,
-    // the Qwen3.5 language model's Gated DeltaNet projection, and a LoRA on the
-    // block projections (layers.N.proj.{q,k,v,o,qkv,ffn_up_gate,ffn_down} in any
-    // trainer's spelling). MOSS was added without a classifier bump, as H3 was:
-    // no cached entry was ever a MOSS file.
+    // MOSS-Image: the DiT's shared_block_modulation + fused block projections,
+    // and the Qwen3.5 language model's Gated DeltaNet projection.
     bool moss_dit_modulation = false;
     bool moss_dit_proj = false;
     bool moss_dit_qkv = false;     // the fused q/k/v the loader requires
     bool moss_te_deltanet = false;
-    bool moss_lora_keys = false;
 
     // Flux2 (klein 9b/4b) signatures.
     bool flux2_dit_doubleblocks = false;   // double_blocks.0.img_attn.qkv.weight
@@ -369,13 +627,11 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     bool h3_avae_snake     = false;   // decoder.resblocks.*.activations.*.act.beta
     bool wan_vae_z48         = false;      // bare conv2.weight with 48 out-channels (Wan 2.2 z_dim)
     bool umt5_shared_vocab   = false;      // shared.weight [256384, 4096] — umT5-XXL, unique vocab
-    bool wan_lora_keys       = false;      // diffusion_model.blocks.N.{self_attn,cross_attn,ffn}.<bare>.lora_*
-
     for (auto it = header.begin(); it != header.end(); ++it) {
         if (it.key() == "__metadata__") continue;
         const auto comfy = comfy_lora_key_to_kohya(it.key());
         const std::string& k = comfy ? *comfy : it.key();
-        if (k.rfind("transformer.", 0) == 0) transformer_lora = true;
+        lora.note(k, it.value());
         if (k == "v_pred")  out.sdxl_v_pred = true;
         if (k == "ztsnr")   out.sdxl_ztsnr = true;
 
@@ -387,35 +643,6 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         }
         if (k.rfind("conditioner.embedders.1.", 0) == 0)   has_sdxl_clip_g = true;
         if (k.rfind("cond_stage_model.", 0) == 0)          has_sd15_cond_stage = true;
-
-        if (k.rfind("lora_unet_", 0) == 0 ||
-            k.rfind("lora_te1_", 0) == 0 ||
-            k.rfind("lora_te2_", 0) == 0 ||
-            k.rfind("lora_te_",  0) == 0)
-        {
-            has_lora_keys = true;
-            if (k.rfind("lora_unet_", 0) == 0) has_lora_unet = true;
-            // A second text encoder (CLIP-G) only exists in dual-encoder SDXL; SD1.5 LoRAs never
-            // carry lora_te2_ keys. Definitive SDXL signal on its own.
-            if (k.rfind("lora_te2_", 0) == 0) has_lora_te2 = true;
-            // Cross-attn context dim: SDXL is 2048, SD1.5 is 768. Take the MAX across ALL attn2
-            // layers, not the first one that happens to serialize -- some SDXL LoRAs (merged /
-            // frankenmerged, or trained with mixed tooling) carry a handful of stray 768-context
-            // attn2 blocks alongside the real 2048 ones. Grabbing the first key seen classified the
-            // whole LoRA by that stray block: "big hyper bulge v1" (Illustrious/SDXL) has 132
-            // attn2_to_k at 2048 and 16 at 768, and its first-serialized one is 768 -> was called
-            // sd15 and rejected at bake-prep on every SDXL job.
-            // (the down factor under each of its spellings: kohya, PEFT, diffusers)
-            if (k.find("attn2_to_k.lora_down.weight") != std::string::npos ||
-                k.find("attn2_to_k.lora_A.weight") != std::string::npos ||
-                k.find("attn2_to_k.lora_A.default.weight") != std::string::npos ||
-                k.find("attn2_to_k.lora.down.weight") != std::string::npos ||
-                k.find("attn2_to_k.lora_linear_layer.down.weight") != std::string::npos)
-            {
-                int cd = shape_at(it.value(), 1);
-                if (cd > lora_cross_attn_context_dim) lora_cross_attn_context_dim = cd;
-            }
-        }
 
         // Z-Image DiT signatures. Two file variants exist in the wild:
         //   * Comfy-Org split files: bare keys (e.g. "x_embedder.weight")
@@ -539,30 +766,6 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
                                  && shape_at(it.value(), 1) == 4096) {
             umt5_shared_vocab = true;
         }
-        // Wan LoRA (Kijai / Comfy-Org): dotted module paths under
-        // `diffusion_model.`, with BARE projection names (self_attn.q, ffn.0) —
-        // where Cosmos/Anima uses `_proj`-suffixed ones (self_attn.q_proj) and
-        // Z-Image uses `layers.` not `blocks.`. Must be tested BEFORE the Anima
-        // diffusion_model.blocks. branch, which would otherwise claim it.
-        if (k.rfind("diffusion_model.blocks.", 0) == 0 &&
-            (k.find(".lora_down.weight") != std::string::npos ||
-             k.find(".lora_up.weight")   != std::string::npos ||
-             k.find(".lora_A.weight")    != std::string::npos ||
-             k.find(".lora_B.weight")    != std::string::npos) &&
-            (k.find(".ffn.0.")        != std::string::npos ||
-             k.find(".ffn.2.")        != std::string::npos ||
-             k.find(".self_attn.q.")  != std::string::npos ||
-             k.find(".self_attn.k.")  != std::string::npos ||
-             k.find(".self_attn.v.")  != std::string::npos ||
-             k.find(".self_attn.o.")  != std::string::npos ||
-             k.find(".cross_attn.q.") != std::string::npos ||
-             k.find(".cross_attn.k.") != std::string::npos ||
-             k.find(".cross_attn.v.") != std::string::npos ||
-             k.find(".cross_attn.o.") != std::string::npos))
-        {
-            wan_lora_keys = true;
-        }
-
         // ---- MOSS-Image markers ----
         {
             std::string_view kv(k);
@@ -574,148 +777,8 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
                 if (rest == "layers.0.proj.ffn_up_gate.weight") moss_dit_proj = true;
             }
             if (k == "model.language_model.layers.0.linear_attn.in_proj_qkv.weight") moss_te_deltanet = true;
-            const bool factor = k.find("lora_A") != std::string::npos || k.find("lora_B") != std::string::npos ||
-                                k.find("lora_down") != std::string::npos || k.find("lora_up") != std::string::npos ||
-                                k.find(".alpha") != std::string::npos || k.find("lokr_") != std::string::npos ||
-                                k.find("hada_") != std::string::npos;
-            const bool dotted = k.find("layers.") != std::string::npos &&
-                (k.find(".proj.q.") != std::string::npos || k.find(".proj.k.") != std::string::npos ||
-                 k.find(".proj.v.") != std::string::npos || k.find(".proj.o.") != std::string::npos ||
-                 k.find(".proj.qkv.") != std::string::npos || k.find(".proj.ffn_up_gate.") != std::string::npos ||
-                 k.find(".proj.ffn_down.") != std::string::npos);
-            const bool kohya = (k.rfind("lora_unet_layers_", 0) == 0 || k.rfind("lycoris_layers_", 0) == 0) &&
-                (k.find("_proj_q.") != std::string::npos || k.find("_proj_k.") != std::string::npos ||
-                 k.find("_proj_v.") != std::string::npos || k.find("_proj_o.") != std::string::npos ||
-                 k.find("_proj_qkv.") != std::string::npos || k.find("_proj_ffn_up_gate.") != std::string::npos ||
-                 k.find("_proj_ffn_down.") != std::string::npos);
-            if (factor && (dotted || kohya)) moss_lora_keys = true;
         }
 
-        // Z-Image LoRA: diffusion_model.layers.N.<target>.lora_A/B.weight
-        // (No `model.` prefix, no `lora_unet_` prefix — distinguishes from SDXL.)
-        if (k.rfind("diffusion_model.layers.", 0) == 0 &&
-            (k.find(".lora_A.weight") != std::string::npos ||
-             k.find(".lora_B.weight") != std::string::npos))
-        {
-            zi_lora_keys = true;
-        }
-
-        // Anima (Cosmos-Predict2) LoRA in the `diffusion_model.blocks.` native naming:
-        //   diffusion_model.blocks.N.<cosmos_mod>.{lora_A/B | lora_down/up}.weight
-        // No `lora_unet_` prefix (so has_lora_keys stays false) and no `model.` prefix (so
-        // has_unet_keys stays false), which is why this format previously fell through to
-        // ModelKind::Unknown and was never recognised as a LoRA at all. Told apart from Z-Image
-        // (which is diffusion_model.LAYERS) by the `blocks` segment plus a Cosmos DiT module name.
-        //
-        // BOTH LoRA-tensor suffix conventions occur in the wild on this prefix: PEFT (.lora_A/.lora_B,
-        // e.g. Birisoba) and kohya (.lora_down/.lora_up, e.g. toony_e621_anima). Match either -- the
-        // suffix is just the factor naming; the arch is fixed by the prefix + Cosmos module. The baker
-        // already handles both: build_module_cands emits a `diffusion_model.<mod>` candidate for the
-        // lora_unet_ prefix, and reconstruct_lora maps .lora_A/.lora_B AND .lora_down/.lora_up.
-        if (k.rfind("diffusion_model.blocks.", 0) == 0 &&
-            (k.find(".lora_A.weight")    != std::string::npos ||
-             k.find(".lora_B.weight")    != std::string::npos ||
-             k.find(".lora_down.weight") != std::string::npos ||
-             k.find(".lora_up.weight")   != std::string::npos) &&
-            (k.find("adaln_modulation") != std::string::npos ||
-             k.find("cross_attn")       != std::string::npos ||
-             k.find("self_attn")        != std::string::npos))
-        {
-            anima_peft_lora = true;
-        }
-
-        // ---- MiniMax-H3 DiT LoRA ----
-        // Matched on the H3 module names, which no other family in the tree uses
-        // in this combination: qkv_proj/out_proj under `.attn.` (not self_attn or
-        // cross_attn), and fc1/fc2 under `.mlp.`. token_refiner is H3-only and is
-        // accepted on its own.
-        // Both spellings are in the wild: the CivitAI repacks carry a
-        // `diffusion_model.` prefix, larryvrh's originals do not. h3_canon()
-        // strips the prefix when present, so both reach the same modules.
-        if ((k.rfind("diffusion_model.blocks.", 0) == 0 ||
-             k.rfind("diffusion_model.token_refiner.blocks.", 0) == 0 ||
-             k.rfind("blocks.", 0) == 0 ||
-             k.rfind("token_refiner.blocks.", 0) == 0 ||
-             k.rfind("final_layer.adaln_proj.", 0) == 0) &&
-            (k.find(".lora_A.weight")    != std::string::npos ||
-             k.find(".lora_B.weight")    != std::string::npos ||
-             k.find(".lora_A.default.weight") != std::string::npos ||
-             k.find(".lora_B.default.weight") != std::string::npos ||
-             k.find(".lora_down.weight") != std::string::npos ||
-             k.find(".lora_up.weight")   != std::string::npos) &&
-            (k.find(".attn.qkv_proj") != std::string::npos ||
-             k.find(".attn.out_proj") != std::string::npos ||
-             k.find(".mlp.fc1")       != std::string::npos ||
-             k.find(".mlp.fc2")       != std::string::npos ||
-             k.find(".adaln_proj.")   != std::string::npos))
-        {
-            h3_lora_keys = true;
-        }
-        // The same modules in kohya's spelling (lora_unet_blocks_0_attn_qkv_proj
-        // .lora_down.weight): five of the first sixteen H3 LoRAs in the library
-        // are written this way. Their "lora_unet_blocks_<digit>" is also what
-        // the Anima test below goes by, so the module name decides: Cosmos has
-        // q_proj / k_proj / v_proj / output_proj under self_attn and cross_attn
-        // and layer1 / layer2 under mlp, never these four.
-        if ((k.rfind("lora_unet_blocks_", 0) == 0 ||
-             k.rfind("lora_unet_token_refiner_blocks_", 0) == 0) &&
-            (k.find(".lora_down.weight") != std::string::npos ||
-             k.find(".lora_up.weight")   != std::string::npos ||
-             k.find(".lora_A.weight")    != std::string::npos ||
-             k.find(".lora_B.weight")    != std::string::npos) &&
-            (k.find("_attn_qkv_proj.") != std::string::npos ||
-             k.find("_attn_out_proj.") != std::string::npos ||
-             k.find("_mlp_fc1.")       != std::string::npos ||
-             k.find("_mlp_fc2.")       != std::string::npos))
-        {
-            h3_lora_keys = true;
-        }
-
-        // ---- LTX-2.3 DiT LoRA ----
-        // Two spellings in the wild, both of which LtxDiTImpl::apply_lora's
-        // canon() already strips:
-        //   kohya     lora_unet_transformer_blocks_0_attn1_to_q.lora_down.weight
-        //   diffusers transformer.transformer_blocks.0.attn1.to_q.lora_A.weight
-        // Matched on the `transformer_blocks` segment PLUS one of the module
-        // names apply_lora targets, so a bare "some transformer" LoRA for an
-        // unsupported family is not swept in. Anima is `blocks.` (no
-        // `transformer_`) and Z-Image is `layers.`, so neither collides.
-        {
-            const bool ltx_prefix =
-                k.rfind("lora_unet_transformer_blocks_", 0) == 0 ||
-                k.find("transformer.transformer_blocks.") != std::string::npos ||
-                k.find("diffusion_model.transformer_blocks.") != std::string::npos;
-            const bool ltx_factor =
-                k.find(".lora_A.weight")    != std::string::npos ||
-                k.find(".lora_B.weight")    != std::string::npos ||
-                k.find(".lora_down.weight") != std::string::npos ||
-                k.find(".lora_up.weight")   != std::string::npos;
-            const bool ltx_module =
-                k.find("attn1")       != std::string::npos ||
-                k.find("attn2")       != std::string::npos ||
-                k.find("ff.net")      != std::string::npos ||
-                k.find("ff_net")      != std::string::npos ||
-                k.find("patchify_proj") != std::string::npos ||
-                k.find("proj_out")    != std::string::npos;
-            if (ltx_prefix && ltx_factor && ltx_module) ltx_lora_keys = true;
-        }
-
-        // Anima (Cosmos-Predict2) LoRA. It shares the `lora_unet_` prefix with SDXL LoRAs, but the
-        // block naming alone tells them apart: Cosmos DiT is a FLAT stack, so its keys are
-        // `lora_unet_blocks_<digit>_...`, whereas every SDXL UNet LoRA nests under
-        // down_blocks/up_blocks/mid_block (diffusers) or input_blocks/output_blocks/middle_block
-        // (ldm) -- none of which put a digit immediately after `lora_unet_blocks_`.
-        //
-        // This structural check is used INSTEAD OF fingerprinting specific module names
-        // (adaln_modulation / q_proj). A LoRA that trained only, say, the MLP or only k/v/o
-        // projections has none of those named modules, so the old fingerprint missed it, it fell
-        // through to the generic branch, and -- having no attn2_to_k either -- got stamped arch=sdxl
-        // and was then rejected on every Anima job. The block prefix is present regardless of which
-        // modules were trained. (Same class of bug as the SDXL context-dim issue above.)
-        if (k.rfind("lora_unet_blocks_", 0) == 0) {
-            const char c = k.size() > 17 ? k[17] : '\0';   // char after "lora_unet_blocks_"
-            if (c >= '0' && c <= '9') anima_lora_keys = true;
-        }
     }
 
     // ---- MOSS-Image classification: before Z-Image, whose LoRA test
@@ -729,16 +792,28 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         return;
     }
     if (moss_te_deltanet) { out.kind = ModelKind::MossTextEncoder; return; }
-    if (moss_lora_keys && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = ModelFamily::Moss;
-        return;
-    }
 
-    // ---- Z-Image LoRA classification (before generic LoRA) ----
-    if (zi_lora_keys && !has_unet_keys && !has_lora_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = ModelFamily::ZImage;
+    // ---- A LoRA: a file with an adapter's factor tensors and no UNet of its
+    // own. Before every checkpoint and component branch below (none of those
+    // files has a factor), and whatever its architecture: one this daemon runs,
+    // one it does not, or one no test knows (unset, never a default). It is
+    // listed with what it is; the bot and the job gate refuse it where it does
+    // not fit. ----
+    if (lora.has_factor && !has_unet_keys) {
+        out.lora_arch = lora_family(lora);
+        // An adapter no test knows is a LoRA only when it is at least an SD
+        // family's (a UNet's blocks, an SD text encoder: SDXL, SD 1 or SD 2,
+        // undecided between them). It then has no architecture and goes where
+        // the old default let it, an SD UNet job. Any other adapter nothing
+        // here recognises (of a language model, a ControlNet, an architecture
+        // not in the table) is no LoRA to offer: it would be listed, reach a
+        // job and do nothing there.
+        if (out.lora_arch || lora.sd_family()) {
+            out.kind = ModelKind::LoRA;
+        } else {
+            out.kind = ModelKind::Unknown;
+            unknown_reason = "an adapter of no architecture a test here knows";
+        }
         return;
     }
 
@@ -790,8 +865,9 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
     // So each still matches, and each returns Unknown: recognised, and
     // deliberately not offered. That is a file the burrow declines to advertise,
     // which is the loud-and-early failure the removal is for.
-    if (wan_dit_patch_embed || wan_vae_z48 || umt5_shared_vocab ||
-        (wan_lora_keys && !has_unet_keys)) {
+    // (A Wan LoRA is not one of them: it is a LoRA of the architecture "wan",
+    // reported as that above.)
+    if (wan_dit_patch_embed || wan_vae_z48 || umt5_shared_vocab) {
         out.kind = ModelKind::Unknown;
         unknown_reason = "Wan 2.x file (family retired; declined on purpose)";
         return;
@@ -826,67 +902,8 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         return;
     }
 
-    // ---- MiniMax-H3 DiT LoRA ----
-    // PEFT spelling sets neither has_lora_keys nor has_unet_keys, so without
-    // this it lands on Unknown and never reaches the bot at all. BEFORE the
-    // Anima branches: an H3 LoRA in kohya's spelling begins
-    // "lora_unet_blocks_<digit>" as an Anima one does, and h3_lora_keys is the
-    // test that reads the module names (no Cosmos LoRA has them).
-    if (h3_lora_keys && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = ModelFamily::MinimaxH3;
-        return;
-    }
-
-    // ---- Anima (Cosmos DiT) LoRA — a `lora_unet_` LoRA whose modules are Cosmos DiT
-    // (adaln_modulation / {self,cross}_attn_*_proj). MUST precede the generic
-    // has_lora_keys → SDXL fallback below, which would otherwise stamp it arch=sdxl and
-    // the dispatcher's arch gate would reject it on an Anima model. ----
-    if (anima_lora_keys && has_lora_keys && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = ModelFamily::Anima;
-        return;
-    }
-
-    // ---- Anima (Cosmos DiT) PEFT-format LoRA — diffusion_model.blocks.N.*.lora_A/B ----
-    // Separate from the kohya branch above because this format sets neither has_lora_keys
-    // (no lora_unet_ prefix) nor has_unet_keys (no model. prefix); without this it landed on
-    // ModelKind::Unknown and vanished. MUST precede the generic has_lora_keys → SDXL fallback.
-    if (anima_peft_lora && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = ModelFamily::Anima;
-        return;
-    }
-
-    // ---- LTX-2.3 DiT LoRA ----
-    // MUST precede the generic has_lora_keys → SDXL fallback: the kohya spelling
-    // carries a `lora_unet_` prefix, so it sets has_lora_keys and would otherwise
-    // be stamped "sdxl" and then rejected by the dispatcher's arch gate.
-    if (ltx_lora_keys && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = ModelFamily::LTX;
-        return;
-    }
-
-    // A diffusers-trained LoRA of a DiT family this daemon has no baker for
-    // (Flux, SD3) spells its CLIP-L "text_encoder.*", which the SD families
-    // share: with no SD UNet module beside it, that is not an SD LoRA.
-    if (has_lora_keys && !has_unet_keys && transformer_lora && !has_lora_unet) {
-        out.kind = ModelKind::Unknown;
-        unknown_reason = "LoRA of a transformer family with no supported key layout";
-        return;
-    }
-
-    // ---- SDXL/SD1.5/LoRA classification ----
-    if (has_lora_keys && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        // te2 (CLIP-G) is definitive SDXL and wins outright. Otherwise fall back to the cross-attn
-        // context dim (now the MAX over all attn2 layers): 2048 -> SDXL, 768 -> SD1.5, unknown -> SDXL.
-        if (has_lora_te2)                            out.lora_arch = ModelFamily::SDXL;
-        else if (lora_cross_attn_context_dim == 2048) out.lora_arch = ModelFamily::SDXL;
-        else if (lora_cross_attn_context_dim == 768)  out.lora_arch = ModelFamily::SD15;
-        else out.lora_arch = ModelFamily::SDXL;
-    } else if (has_unet_keys && (has_sdxl_clip_g || has_sdxl_label_emb)) {
+    // ---- SDXL / SD 1.5 checkpoints ----
+    if (has_unet_keys && (has_sdxl_clip_g || has_sdxl_label_emb)) {
         out.kind = ModelKind::SDXLCheckpoint;
     } else if (has_unet_keys && has_sd15_cond_stage) {
         out.kind = ModelKind::SD15Checkpoint;
@@ -894,11 +911,32 @@ void classify(const nlohmann::json& header, ModelEntry& out, std::string& unknow
         out.kind = ModelKind::SDXLCheckpoint;
     } else {
         out.kind = ModelKind::Unknown;
-        unknown_reason = "no supported model or LoRA key layout";
+        unknown_reason = "no supported model key layout, and no adapter factor tensors";
     }
 }
 
 }  // namespace
+
+Classification classify_safetensors_header(const nlohmann::json& header, std::string& unknown_reason) {
+    Classification out;
+    classify(header, out, unknown_reason);
+    return out;
+}
+
+Classification classify_safetensors_header_text(std::string_view header_json, std::string& unknown_reason) {
+    const auto header = parse_safetensors_metadata(header_json);
+    if (!header.is_object() || header.empty()) throw std::runtime_error("not a safetensors header");
+    return classify_safetensors_header(header, unknown_reason);
+}
+
+Classification classify_safetensors_file(const std::filesystem::path& path, std::string& unknown_reason) {
+    const auto version = FileVersion::read(path);
+    if (!version) throw std::runtime_error("cannot be read");
+    std::uint64_t header_bytes = 0;
+    const auto header = read_safetensors_header(path, header_bytes, *version);
+    if (header.empty()) throw std::runtime_error("not a safetensors file with a readable header");
+    return classify_safetensors_header(header, unknown_reason);
+}
 
 ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
     for (const auto& dir : cfg_.lora_dirs) {
@@ -1186,14 +1224,18 @@ void ModelRegistry::start() {
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        std::size_t total = 0, ready = 0;
+        std::size_t total = 0, ready = 0, stale = 0;
         {
             std::shared_lock lock(mu_);
             total = by_path_.size();
-            for (const auto& [_, e] : by_path_) if (e->status == HashStatus::Ready) ++ready;
+            for (const auto& [_, e] : by_path_) {
+                if (e->status == HashStatus::Ready) ++ready;
+                if (e->classification_stale) ++stale;
+            }
         }
-        spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
-                     total, ms, ready, total - ready);
+        spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash; {} of the cached "
+                     "classified by an older classifier: listed, and their headers read again)",
+                     total, ms, ready, total - ready, stale);
 
         } catch (const std::exception& ex) {
             // Deliberately does not say "the walk failed": this net also
@@ -1235,6 +1277,7 @@ void ModelRegistry::start() {
         // through a reconnect.
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
             bus->publish(RegistryInventorySettled{"discovery"});
+
     });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /
@@ -1357,7 +1400,7 @@ void ModelRegistry::watch_loop() {
                          discovered_name, sz / 1048576.0);
             {
                 std::lock_guard qlk(q_mu_);
-                queue_.push_back(e);
+                enqueue_locked(e, /*stale=*/false);
             }
             q_cv_.notify_one();
             note_hash_enqueued();
@@ -1963,8 +2006,23 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     (cvit->second == "9" || untouched_by_9);
                 const bool untouched_by_11 = cvit != row->extras.end() && !cached_unknown &&
                     (cvit->second == "10" || untouched_by_10);
+                // Revision 13 (12 was an uncommitted build's): a LoRA is the
+                // architecture a test finds in it and there is no default. EVERY
+                // LoRA row an older classifier wrote is read again at this
+                // start, whatever it was cached as, and every Unknown row (the
+                // files the old tests declined): no rule here may leave a LoRA
+                // reported by an answer the current tests did not give. What
+                // stands unread is a file that is no LoRA. A row read again is
+                // NOT taken off the lists meanwhile: see classification_stale.
+                const bool cached_lora = parsed_kind && *parsed_kind == ModelKind::LoRA;
+                const bool untouched_by_13 = cvit != row->extras.end() && !cached_unknown &&
+                    !cached_lora && (cvit->second == "11" || untouched_by_11);
+                // (the row's revision as a number; 0 for a `cv` that is not one)
+                int row_revision = 0;
+                if (cvit != row->extras.end())
+                    std::from_chars(cvit->second.data(), cvit->second.data() + cvit->second.size(), row_revision);
                 const bool classifier_current = cvit != row->extras.end() &&
-                    (cvit->second == kClassifierVersion || untouched_by_11);
+                    (row_revision == kClassifierRevision || untouched_by_13);
 
                 // A v3 row is complete by construction: the new writer stores
                 // every flag explicitly, so a missing one means a damaged row.
@@ -1984,7 +2042,13 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // without it is re-classified from the header, once.
                 const bool reason_complete = !parsed_kind || *parsed_kind != ModelKind::Unknown ||
                                              row->extras.contains("why");
-                if (classifier_current && parsed_kind && reason_complete &&
+                // A complete row is restored and ADVERTISED, whichever
+                // classifier wrote it. One an older classifier wrote is marked
+                // stale and queued as well, so that its header is read again by
+                // this one while the file stays on the lists (a library host's
+                // whole LoRA tier would otherwise be gone from every job for
+                // the length of the re-read).
+                if (cvit != row->extras.end() && parsed_kind && reason_complete &&
                     row->extras.contains("lora_arch") && flags_complete) {
                     const auto flag = [&](const char* k) {
                         const auto it2 = row->extras.find(k);
@@ -1994,6 +2058,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     e->sdxl_v_pred = flag("v_pred");
                     e->sdxl_ztsnr = flag("ztsnr");
                     e->lora_arch = arch_from_cache(row->extras.at("lora_arch"));
+                    e->classification_stale = !classifier_current;
+                    // (a row that stands unread is, by the rule that lets it stand,
+                    // what this build would make of it)
+                    e->classification_revision = classifier_current ? kClassifierRevision : row_revision;
                     e->status = HashStatus::Ready;
                     cached_ready = true;
                     // Same silent drop as a fresh Unknown, replayed from cache on
@@ -2055,6 +2123,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             }
             if (FileVersion::read(de.path()) != e->file_version) {
                 cached_ready = false;
+                e->classification_stale = false;
                 e->sha256.clear();
                 e->sha256_data.clear();
                 e->status = HashStatus::Pending;
@@ -2077,10 +2146,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             spdlog::warn("registry: {} registered by path; another model owns its name",
                          de.path().string());
 
-        if (!cached_ready) {
+        if (!cached_ready || e->classification_stale) {
             {
                 std::lock_guard ql(q_mu_);
-                queue_.push_back(e);
+                enqueue_locked(e, /*stale=*/cached_ready);
             }
             q_cv_.notify_one();
             note_hash_enqueued();
@@ -2088,9 +2157,21 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
     }
 }
 
+void ModelRegistry::enqueue_locked(const std::shared_ptr<ModelEntry>& e, bool stale) {
+    if (stale) {
+        queue_.push_back({e, /*stale=*/true, /*at_tail=*/true});
+        ++stale_tail_;
+        return;
+    }
+    // (ahead of the stale tail, whose length is kept: no walk over it)
+    queue_.insert(queue_.end() - static_cast<std::ptrdiff_t>(stale_tail_), {e, false, false});
+    fresh_pending_.fetch_add(1, std::memory_order_acq_rel);
+}
+
 void ModelRegistry::hasher_loop() {
     while (true) {
         std::shared_ptr<ModelEntry> e;
+        bool stale = false;
         {
             std::unique_lock lock(q_mu_);
             q_cv_.wait(lock, [&]{ return stopping_ || !queue_.empty(); });
@@ -2104,7 +2185,9 @@ void ModelRegistry::hasher_loop() {
             // its full hash (process_entry) and left Hashing, unwritten, to
             // the same next walk.
             if (stopping_) return;
-            e = std::move(queue_.front());
+            e = std::move(queue_.front().entry);
+            stale = queue_.front().stale;
+            if (queue_.front().at_tail) --stale_tail_;
             queue_.pop_front();
         }
         // EXCEPTION NET. hasher_loop is a raw std::thread entry point, so any
@@ -2130,6 +2213,17 @@ void ModelRegistry::hasher_loop() {
         // Count the file as done (whether it hashed cleanly or failed — either
         // way it left the queue) and tick the progress reporter.
         hash_done_.fetch_add(1, std::memory_order_relaxed);
+        // The last file that was NOT yet advertised has been dealt with, and only
+        // headers to read again remain (hours of them, on a library host): the
+        // card gates and the bots get the settle a drained queue gives them now,
+        // not when the re-read ends. (report_hash_progress settles again then,
+        // with what every LoRA turned out to be.)
+        if (!stale && fresh_pending_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+            hash_done_.load(std::memory_order_relaxed) < hash_total_.load(std::memory_order_relaxed)) {
+            fire_inventory_settled();
+            if (EventBus* bus = bus_.load(std::memory_order_acquire))
+                bus->publish(RegistryInventorySettled{"hashing"});
+        }
         report_hash_progress();
     }
 }
@@ -2277,15 +2371,28 @@ void ModelRegistry::fire_inventory_settled() {
 void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     if (!e) return;
     ModelEntry work;
+    // TWO kinds of work come off the queue, through this one function:
+    //   * a file that is not advertised yet (Pending): it goes Hashing, is
+    //     hashed if it has no hash, classified, and becomes Ready;
+    //   * a REREAD: a file that is Ready and advertised by a classification an
+    //     older classifier made (classification_stale). It STAYS Ready and on
+    //     every list while its header is read again; everything else below is
+    //     the same code, and the commit replaces the classification in place.
+    // `in_flight` is the status the entry has while this worker owns it.
+    bool reread = false;
+    HashStatus in_flight = HashStatus::Hashing;
     {
         std::unique_lock lock(mu_);
         const auto live = by_path_.find(e->path.string());
-        if (live == by_path_.end() || live->second != e ||
-            e->status != HashStatus::Pending) return;
+        if (live == by_path_.end() || live->second != e) return;
+        reread = e->status == HashStatus::Ready && e->classification_stale;
+        if (e->status != HashStatus::Pending && !reread) return;
         work = *e;  // immutable inputs for every unlocked read and diagnostic
         work.hash_attempt = ++e->hash_attempt;
-        e->status = HashStatus::Hashing;
+        if (reread) in_flight = HashStatus::Ready;
+        else e->status = HashStatus::Hashing;
     }
+    const Classification before_reread = work;
 
     // Set only by failures the file's own bytes prove (a parsed header whose
     // offsets are invalid or run past the end). I/O and resource failures
@@ -2296,19 +2403,33 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     // new snapshot; a removed/replaced entry cannot publish into its successor.
     auto fail_or_retry = [&] {
         bool retry = false;
+        bool kept_stale = false;
         std::optional<std::string> departed_name;
         std::vector<ModelReady> promoted;
         {
             std::unique_lock lock(mu_);
             const auto live = by_path_.find(e->path.string());
             if (live != by_path_.end() && live->second == e &&
-                e->hash_attempt == work.hash_attempt && e->status == HashStatus::Hashing) {
+                e->hash_attempt == work.hash_attempt && e->status == in_flight) {
+                // A reread that could not READ the file (an I/O error; nothing
+                // proven about its bytes, the file where and as it was) leaves
+                // the entry as it is: listed, still stale, with no architecture
+                // said of it, to be read again at the next start. Only a file
+                // proven bad, gone or moved goes the way any such file goes.
+                if (reread && !content_defect && e->path == work.path &&
+                    FileVersion::read(work.path) == work.file_version) {
+                    kept_stale = true;
+                } else {
+                e->classification_stale = false;
                 retry = e->path != work.path && !stopping_.load();
                 if (retry) {
+                    // (a moved file is hashed at its new place like a new one,
+                    // and is not advertised by its old classification meanwhile)
                     std::lock_guard qlock(q_mu_);
-                    queue_.push_back(e);
+                    enqueue_locked(e, /*stale=*/false);
                     ++e->hash_attempt;
                     e->status = HashStatus::Pending;
+                    e->classification_stale = false;
                 } else {
                     const auto& names = e->kind == ModelKind::LoRA
                         ? lora_by_lname_ : ckpt_by_lname_;
@@ -2321,8 +2442,12 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     erase_index_if(by_sha256_, e->sha256, e);
                     erase_index_if(by_sha256_data_, e->sha256_data, e);
                 }
+                }
             }
         }
+        if (kept_stale)
+            spdlog::warn("registry: {} could not be read again; it stays listed, with no architecture said of it, "
+                         "and is read again at the next start", work.path.string());
         if (retry) { note_hash_enqueued(); q_cv_.notify_one(); }
         ready_cv_.notify_all();
         // Failure can leave no Ready successor. Invalidate the retired name
@@ -2341,6 +2466,38 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         const auto before = FileVersion::read(work.path);
         if (!before) throw std::runtime_error("source is missing or unreadable");
         if (work.file_version != before) {
+            if (reread) {
+                // Not the bytes the cached hash is of: no longer a reread. The
+                // file is taken off the lists and hashed like a new one.
+                bool requeued = false;
+                {
+                    std::unique_lock lock(mu_);
+                    const auto live = by_path_.find(e->path.string());
+                    if (live != by_path_.end() && live->second == e &&
+                        e->hash_attempt == work.hash_attempt && e->status == HashStatus::Ready) {
+                        std::vector<ModelReady> none;
+                        withdraw_name_locked(true, to_lower(e->name), e, none);
+                        withdraw_name_locked(false, to_lower(e->name), e, none);
+                        erase_index_if(by_sha256_, e->sha256, e);
+                        erase_index_if(by_sha256_data_, e->sha256_data, e);
+                        e->sha256.clear();
+                        e->sha256_data.clear();
+                        e->classification_stale = false;
+                        e->status = HashStatus::Pending;
+                        ++e->hash_attempt;
+                        std::lock_guard qlock(q_mu_);
+                        enqueue_locked(e, /*stale=*/false);
+                        requeued = true;
+                    }
+                }
+                if (requeued) {
+                    note_hash_enqueued();
+                    q_cv_.notify_one();
+                    if (EventBus* bus = bus_.load(std::memory_order_acquire))
+                        bus->publish(ModelRemoved{std::string{}, std::string{}, work.name});
+                }
+                return;
+            }
             work.sha256.clear();
             work.sha256_data.clear();
         }
@@ -2374,6 +2531,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         work.sdxl_v_pred = false;
         work.sdxl_ztsnr = false;
         work.lora_arch.reset();
+        work.classification_stale = false;
+        work.classification_revision = kClassifierRevision;
         std::string unknown_reason;
         classify(header, work, unknown_reason);
         // An Unknown file is withdrawn from the catalog without an error, so
@@ -2421,8 +2580,15 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             std::unique_lock lock(mu_);
             const auto live = by_path_.find(work.path.string());
             if (live != by_path_.end() && live->second == e && e->path == work.path &&
-                e->hash_attempt == work.hash_attempt && e->status == HashStatus::Hashing &&
+                e->hash_attempt == work.hash_attempt && e->status == in_flight &&
                 FileVersion::read(work.path) == before) {
+                // A reread that changed what KIND of file this is leaves the
+                // name list of its old kind before it joins the new one's.
+                if (reread && (checkpoint_kind(before_reread.kind) != checkpoint_kind(work.kind) ||
+                               (before_reread.kind == ModelKind::LoRA) != (work.kind == ModelKind::LoRA))) {
+                    withdraw_name_locked(true, to_lower(e->name), e, promoted);
+                    withdraw_name_locked(false, to_lower(e->name), e, promoted);
+                }
                 // Liveness, version validation and every Ready index change
                 // belong to one transaction. No stale second lock acquisition.
                 *e = std::move(committed);
@@ -2443,10 +2609,31 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         // Kept: the payload digests, when the bytes hashed the same (a header
         // re-read for a classifier bump, or a re-hash of an unchanged file).
         if (cache) cache->put_keeping(row, kContentExtraPrefix);
-        if (EventBus* bus = bus_.load(std::memory_order_acquire))
-            bus->publish(ModelReady{work.name, work.path.string()});
+        // A reread says nothing per file unless the file became something else
+        // to list (its kind changed): a whole library read again would be a
+        // frame a file for hours. What each LoRA turned out to be reaches the
+        // bots in the ONE inventory report_hash_progress sends when the queue
+        // has drained.
+        const bool kind_changed = reread && before_reread.kind != work.kind;
+        if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
+            if (kind_changed && work.kind == ModelKind::Unknown)
+                bus->publish(ModelRemoved{std::string{}, std::string{}, work.name});
+            else if (!reread || kind_changed)
+                bus->publish(ModelReady{work.name, work.path.string()});
+        }
         publish_name_promotions(promoted);
-        if (hash_bulk_mode_.load(std::memory_order_relaxed))
+        if (reread) {
+            if (before_reread.lora_arch != work.lora_arch || kind_changed)
+                spdlog::info("registry: {} read again: {} -> {}", work.path.string(),
+                             before_reread.kind == ModelKind::LoRA ? "lora/" + arch_to_cache(before_reread.lora_arch)
+                                                                  : std::string(model_kind_word(before_reread.kind)),
+                             work.kind == ModelKind::LoRA ? "lora/" + arch_to_cache(work.lora_arch)
+                                                          : std::string(model_kind_word(work.kind)));
+            return;
+        }
+        // (quiet only while many files wait to be HASHED: a new file that arrives
+        // during a long re-read of headers is said at info)
+        if (fresh_pending_.load(std::memory_order_relaxed) > kBulkThreshold)
             spdlog::debug("registry: hashed {} [{}]", work.path.string(), work.sha256.substr(0, 10));
         else
             spdlog::info("registry: hashed {} [{}]", work.path.string(), work.sha256.substr(0, 10));
@@ -2569,9 +2756,10 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
             rehash = e->status != HashStatus::Pending;
             if (rehash) {
                 std::lock_guard qlock(q_mu_);
-                queue_.push_back(e);
+                enqueue_locked(e, /*stale=*/false);
                 ++e->hash_attempt;
                 e->status = HashStatus::Pending;
+                e->classification_stale = false;
             }
         }
         e->file_version = destination_version;
@@ -2680,9 +2868,10 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
             e->sha256.clear();
             e->sha256_data.clear();
             std::lock_guard qlock(q_mu_);
-            queue_.push_back(e);
+            enqueue_locked(e, /*stale=*/false);
             ++e->hash_attempt;
             e->status = HashStatus::Pending;
+            e->classification_stale = false;
         }
         e->file_version = destination_version;
         by_path_[new_path.string()] = e;
@@ -2761,12 +2950,12 @@ std::optional<ModelEntry> ModelRegistry::await_ready(
         // audit (LOW race): read status (+ copy *e) UNDER the lock -- the hasher mutates e->status
         // under mu_, so the old unlocked fast-path read below was a data race on the enum. The
         // fast-return now happens within this shared_lock scope.
-        if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return *e;
+        if ((e->status == HashStatus::Ready && !e->classification_stale) || e->status == HashStatus::Failed) return *e;
     }
 
     std::unique_lock<FairSharedMutex> lock(mu_);
     if (!ready_cv_.wait_for(lock, timeout, [&]{
-        return e->status == HashStatus::Ready || e->status == HashStatus::Failed;
+        return (e->status == HashStatus::Ready && !e->classification_stale) || e->status == HashStatus::Failed;
     })) {
         return *e;
     }
@@ -2785,12 +2974,15 @@ void ModelRegistry::prioritize(const std::filesystem::path& path) {
     // Linear walk is fine — backlog size is bounded by the file count under
     // the configured model dirs (hundreds of thousands at most), and this
     // path only runs when a live request hits an un-hashed dependency.
-    auto it = std::find(queue_.begin(), queue_.end(), target);
+    auto it = std::find_if(queue_.begin(), queue_.end(),
+                           [&](const Queued& queued) { return queued.entry == target; });
     if (it == queue_.end()) return;     // not queued (already hashing or terminal)
     if (it == queue_.begin()) return;   // already at front
-    auto e = std::move(*it);
+    // (to the very front, ahead of unhashed files too: a job waits on it)
+    auto queued = std::move(*it);
     queue_.erase(it);
-    queue_.push_front(std::move(e));
+    if (queued.at_tail) { queued.at_tail = false; --stale_tail_; }
+    queue_.push_front(std::move(queued));
     q_cv_.notify_one();
 }
 
@@ -2903,7 +3095,7 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::optional<ModelFam
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
         if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
-        if (!arch || e->lora_arch == arch) out.push_back(*e);
+        if (!arch || e->wire_lora_arch() == arch) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
@@ -2918,8 +3110,8 @@ std::vector<ModelIdentity> ModelRegistry::list_lora_identities_of_arch(
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
         if (e->status != HashStatus::Ready || is_private_lora(e->path)) continue;
-        if (arch && e->lora_arch != arch) continue;
-        out.push_back(ModelIdentity{e->name, e->sha256, e->lora_arch,
+        if (arch && e->wire_lora_arch() != arch) continue;
+        out.push_back(ModelIdentity{e->name, e->sha256, e->wire_lora_arch(),
                                     e->kind, e->sdxl_v_pred, e->sdxl_ztsnr});
     }
     std::sort(out.begin(), out.end(),

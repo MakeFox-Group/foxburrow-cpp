@@ -1,5 +1,6 @@
 #include <nlohmann/json.hpp>
 #include "foxburrow/weights.hpp"
+#include "foxburrow/lora_keys.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
@@ -1750,42 +1751,9 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
 // ---------------------------------------------------------------------------
 // LoRA
 // ---------------------------------------------------------------------------
-namespace {
-
-// Collapse a module path to letters and digits so the naming conventions in the
-// wild compare equal. The turbo LoRAs ship PEFT-style
-// "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight", which already matches
-// our module tree one-for-one, but kohya underscore form has to reduce to the
-// same string. Splitting on '_' cannot work: "qkv_proj" and "out_proj" use the
-// same separator as the path.
-std::string h3_canon(std::string s) {
-    for (const char* p : {"model.diffusion_model.", "diffusion_model.", "lora_unet_"}) {
-        const std::string pre(p);
-        if (s.rfind(pre, 0) == 0) { s = s.substr(pre.size()); break; }
-    }
-    std::string o;
-    o.reserve(s.size());
-    for (char c : s)
-        if (std::isalnum(static_cast<unsigned char>(c))) o += static_cast<char>(std::tolower(c));
-    return o;
-}
-
-std::string h3_lora_base(const std::string& k) {
-    for (const char* suf : {".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight"}) {
-        const std::size_t n = std::strlen(suf);
-        if (k.size() > n && k.compare(k.size() - n, n, suf) == 0)
-            return k.substr(0, k.size() - n);
-    }
-    return {};
-}
-
-std::optional<std::string> h3_find_up(const WeightSource& f, const std::string& base) {
-    for (const char* suf : {".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight"})
-        if (f.get(base + suf)) return base + suf;
-    return std::nullopt;
-}
-
-}  // namespace
+// A module is found by its name in ONE spelling (lora_canon_module), and a
+// low-rank pair by lora_down_stem / lora_up_key: lora_keys.hpp, shared with
+// the other loaders and the registry's classifier.
 
 torch::Tensor minimax_h3_curve_grid_from_dit(const WeightSource& f) {
     if (!f.get("adaln_basis") || !f.get("adaln_mean") || !f.get("adaln_t_table")) return {};
@@ -1977,14 +1945,14 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
     // the projection's output instead -- see H3AdalnProjImpl.
     std::unordered_map<std::string, H3AdalnProj*> adaln_map;
     for (int i = 0; i < cfg_.num_layers; ++i) {
-        adaln_map[h3_canon("blocks." + std::to_string(i) + ".adaln_proj.linear")] =
+        adaln_map[lora_canon_module("blocks." + std::to_string(i) + ".adaln_proj.linear")] =
             &blocks_[static_cast<std::size_t>(i)]->adaln_proj;
     }
-    adaln_map[h3_canon("final_layer.adaln_proj.linear")] = &final_adaln;
+    adaln_map[lora_canon_module("final_layer.adaln_proj.linear")] = &final_adaln;
     int adaln_hits = 0;
 
     std::unordered_map<std::string, nn::Linear*> map;
-    auto add = [&](const std::string& name, nn::Linear& l) { map[h3_canon(name)] = &l; };
+    auto add = [&](const std::string& name, nn::Linear& l) { map[lora_canon_module(name)] = &l; };
     for (int i = 0; i < cfg_.num_layers; ++i) {
         const std::string b = "blocks." + std::to_string(i) + ".";
         auto& blk = blocks_[static_cast<std::size_t>(i)];
@@ -2020,9 +1988,9 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
     int applied = 0, unmatched = 0, skipped = 0;
     std::unordered_set<std::string> plain_stems;
     for (const auto& key : f.keys()) {
-        const std::string base = h3_lora_base(key);
+        const std::string base = lora_down_stem(key);
         if (base.empty()) continue;
-        auto up = h3_find_up(f, base);
+        auto up = lora_up_key([&f](const std::string& k) { return static_cast<bool>(f.get(k)); }, base);
         if (!up) continue;
         const bool extra_terms = lora_stem_needs_base(f, base) || f.get(base + ".lora_mid.weight");
 
@@ -2030,7 +1998,7 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         // routing them explicitly keeps `unmatched` meaningful. An adaLN
         // adapter is evaluated as a low-rank CURVE; a DoRA magnitude or Tucker
         // mid on it has no curve form, so it is named and not applied.
-        if (auto ait = adaln_map.find(h3_canon(base)); ait != adaln_map.end()) {
+        if (auto ait = adaln_map.find(lora_canon_module(base)); ait != adaln_map.end()) {
             plain_stems.insert(base);
             if (extra_terms)
                 spdlog::warn("[minimax-h3] lora {}: adaLN adapter carries a DoRA magnitude or "
@@ -2068,7 +2036,7 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         // base-dependent one cannot run on a rotated layer).
         if (extra_terms) continue;
 
-        auto it = map.find(h3_canon(base));
+        auto it = map.find(lora_canon_module(base));
         if (it == map.end()) { plain_stems.insert(base); ++unmatched; continue; }
 
         nn::Linear& lin = *it->second;
@@ -2106,8 +2074,8 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
     // low-rank curve adapters only, so their stems never reach this pass.
     const int lyco = apply_full_delta_loras(f, scale, device, dtype, plain_stems,
         [&](const std::string& stem) -> nn::Linear* {
-            if (adaln_map.count(h3_canon(stem))) return nullptr;
-            auto it = map.find(h3_canon(stem));
+            if (adaln_map.count(lora_canon_module(stem))) return nullptr;
+            auto it = map.find(lora_canon_module(stem));
             // (a full delta is built in the model's dtype: not for the fp32 layers)
             return it == map.end() || fp32_layers.count(it->second) ? nullptr : it->second;
         }, "minimax-h3", unmatched);

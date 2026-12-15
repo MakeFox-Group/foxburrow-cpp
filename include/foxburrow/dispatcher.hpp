@@ -33,6 +33,8 @@
 
 namespace foxburrow {
 
+enum class TrafficKind : int;   // traffic_stats.hpp
+
 class Weights;
 class HostWarmer;
 class Job;
@@ -550,7 +552,7 @@ public:
     // are excluded.
     // Kind: "generate" / "upscale" / "tag" / "bgremove".
     // Unknown kinds return 0.
-    std::size_t max_concurrent(std::string_view kind) const;
+    std::size_t max_concurrent(TrafficKind kind) const;
 
     // Total main-lane parallelism for this burrow. A worker's main async
     // thread serializes Generate / Upscale / Bgremove — only
@@ -574,7 +576,7 @@ public:
 
     // Per-kind total capable workers (same semantics as
     // max_concurrent(kind) but ignoring busy/queued state).
-    std::size_t total_for_kind(std::string_view kind) const;
+    std::size_t total_for_kind(TrafficKind kind) const;
 
     // Per-capability total capable workers (same semantics as
     // max_concurrent_for_capability but ignoring busy/queued state).

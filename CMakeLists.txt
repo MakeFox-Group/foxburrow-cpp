@@ -758,6 +758,16 @@ target_link_libraries(ltx_upsampler_check PRIVATE
     Threads::Threads
 )
 
+# lora_classify — what the registry's classifier makes of safetensors headers
+# (files, or a stream of headers from another host), with no daemon. Run over a
+# library before a burrow takes a classifier change. Host-only.
+add_executable(lora_classify EXCLUDE_FROM_ALL tools/lora_classify.cpp)
+target_link_libraries(lora_classify PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # lycoris_check — every LoRA adapter type (LoRA/LoCon/Tucker, LoHa, LoKr,
 # GLoRA, OFT, BOFT, IA3, full/diff, DoRA on each) reconstructed by the shared
 # reconstruct_lora path and compared with an independent float64 reference

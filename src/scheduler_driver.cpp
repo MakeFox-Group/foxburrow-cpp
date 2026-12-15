@@ -1950,7 +1950,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // cannot tell a CPU-lane wait from a GPU placement wait.
             if (lane_full_logged_.insert(stage->id()).second)
                 spdlog::info("[prep] {} ({}) waits: {} lane full ({}/{} in flight) deferred={} warm={}",
-                             stage->id(), stage->op_tag(), load ? "cpu_load" : "cpu_bake",
+                             stage->id(), stage->op_tag(), to_wire(load ? kLaneCpuLoad : kLaneCpuBake),
                              count.load(), limit, deferred.has_value(), stage->prep_is_warm());
             (void)too_long();
             continue;

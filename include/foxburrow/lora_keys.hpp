@@ -8,6 +8,97 @@
 
 namespace foxburrow {
 
+// THE list of the tensor suffixes an adapter file hangs on a module's name:
+// every one reconstruct_lora (and the norm / bias probes) reads. A key that
+// ends in one names a module; what is left of the key is the module's stem.
+// (A bare ".weight" / ".bias" is not in it: that is what a checkpoint carries.)
+inline constexpr std::string_view kLoraAdapterSuffixes[] = {
+    ".lora_linear_layer.up.weight", ".lora_linear_layer.down.weight",
+    ".lora_A.default.weight", ".lora_B.default.weight",
+    ".lora_magnitude_vector.weight", ".lora_magnitude_vector",
+    ".lora_up.weight", ".lora_down.weight", ".lora_mid.weight",
+    ".lora.up.weight", ".lora.down.weight", "_lora.up.weight", "_lora.down.weight",
+    ".lora_B.weight", ".lora_A.weight",
+    ".hada_w1_a", ".hada_w1_b", ".hada_w2_a", ".hada_w2_b", ".hada_t1", ".hada_t2",
+    ".lokr_w1_a", ".lokr_w1_b", ".lokr_w2_a", ".lokr_w2_b", ".lokr_w1", ".lokr_w2", ".lokr_t1", ".lokr_t2",
+    ".a1.weight", ".a2.weight", ".b1.weight", ".b2.weight",
+    ".oft_blocks", ".oft_diag", ".rescale", ".dora_scale", ".scalar",
+    ".diff_b", ".diff", ".on_input", ".w_norm", ".b_norm", ".alpha",
+};
+
+// The suffix of the list a key ends in; empty when it ends in none.
+inline std::string_view lora_adapter_suffix(std::string_view key) {
+    for (const auto suffix : kLoraAdapterSuffixes)
+        if (key.size() > suffix.size() && key.substr(key.size() - suffix.size()) == suffix) return suffix;
+    return {};
+}
+
+// A key's stem: the key without its adapter suffix (the whole key when it has
+// none).
+inline std::string_view lora_stem(std::string_view key) {
+    return key.substr(0, key.size() - lora_adapter_suffix(key).size());
+}
+
+// A key's MODULE stem: its stem, and for a file that stores a whole tensor
+// under a module's name (no adapter suffix), the name without its ".weight".
+// THE reading every list of an adapter file's modules is made with.
+inline std::string_view lora_module_stem(std::string_view key) {
+    const std::string_view stem = lora_stem(key);
+    constexpr std::string_view weight = ".weight";
+    if (stem.size() == key.size() && key.size() > weight.size() &&
+        key.substr(key.size() - weight.size()) == weight)
+        return key.substr(0, key.size() - weight.size());
+    return stem;
+}
+
+// The suffixes of the DOWN factor of a low-rank pair, and of the UP one, in the
+// three spellings there are (kohya, PEFT, PEFT with its adapter's name).
+inline constexpr std::string_view kLoraDownSuffixes[] = {".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight"};
+inline constexpr std::string_view kLoraUpSuffixes[]   = {".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight"};
+
+// The stem of a DOWN-factor key; empty for any other key.
+inline std::string lora_down_stem(std::string_view key) {
+    for (const auto suffix : kLoraDownSuffixes)
+        if (key.size() > suffix.size() && key.substr(key.size() - suffix.size()) == suffix)
+            return std::string(key.substr(0, key.size() - suffix.size()));
+    return {};
+}
+
+// The UP-factor key that goes with a stem, in whichever spelling `has` knows.
+template <typename Has>
+std::optional<std::string> lora_up_key(const Has& has, const std::string& stem) {
+    for (const auto suffix : kLoraUpSuffixes)
+        if (has(stem + std::string(suffix))) return stem + std::string(suffix);
+    return std::nullopt;
+}
+
+// A module's name in ONE spelling, whatever convention wrote it:
+//   diffusion_model.transformer_blocks.0.attn1.to_q   (PEFT / diffusers)
+//   lora_unet_transformer_blocks_0_attn1_to_q         (kohya)
+// both give "transformerblocks0attn1toq": the root every writer puts in front
+// is dropped, and only letters and digits are kept, in lower case. (Splitting
+// on '_' cannot work: "transformer_blocks" and "to_q" use the separator the
+// path does.) The registry's classifier and the loaders that find a module by
+// name (LTX, H3, Z-Image) all read a key through this ONE function, so what
+// the registry reports is what the loaders can find.
+inline std::string lora_canon_module(std::string_view name) {
+    // (twice: PEFT's "base_model.model." may stand in front of a root of the
+    // model's own, "base_model.model.diffusion_model.blocks...")
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const std::string_view root : {"model.diffusion_model.", "base_model.model.", "diffusion_model.",
+                                            "lora_transformer_", "lora_unet_", "lora_te_", "lycoris_",
+                                            "transformer.", "unet."}) {
+            if (name.substr(0, root.size()) == root) { name.remove_prefix(root.size()); break; }
+        }
+    }
+    std::string out;
+    out.reserve(name.size());
+    for (const char c : name)
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out += c;
+        else if (c >= 'A' && c <= 'Z') out += static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
 // ComfyUI-native SD-family LoRA keys -> kohya keys.
 //
 // ComfyUI's own LoRA writers (the "Save LoRA" / extract nodes) do not use the
@@ -76,21 +167,6 @@ inline std::optional<std::string> comfy_lora_key_to_kohya(std::string_view key) 
         {"lycoris_output_blocks_", "lora_unet_output_blocks_"},
         {"oft_unet_",              "lora_unet_"},
     };
-    // Every tensor suffix reconstruct_lora (and the norm / bias probes) reads,
-    // multi-segment ones first so `.lora_down.weight` never splits at `.weight`.
-    static constexpr std::string_view kSuffixes[] = {
-        ".lora_down.weight", ".lora_up.weight", ".lora_mid.weight",
-        ".lora.down.weight", ".lora.up.weight",
-        ".lora_linear_layer.down.weight", ".lora_linear_layer.up.weight",
-        ".lora_A.default.weight", ".lora_B.default.weight",
-        ".lora_A.weight", ".lora_B.weight", ".lora_magnitude_vector.weight",
-        ".a1.weight", ".a2.weight", ".b1.weight", ".b2.weight",
-        ".alpha", ".dora_scale", ".lora_magnitude_vector", ".scalar", ".on_input",
-        ".diff_b", ".diff", ".w_norm", ".b_norm",
-        ".hada_w1_a", ".hada_w1_b", ".hada_w2_a", ".hada_w2_b", ".hada_t1", ".hada_t2",
-        ".lokr_w1_a", ".lokr_w1_b", ".lokr_w1", ".lokr_w2_a", ".lokr_w2_b", ".lokr_w2", ".lokr_t2",
-        ".oft_blocks", ".oft_diag", ".rescale",
-    };
     for (const auto& root : kRoots) {
         if (key.substr(0, root.from.size()) != root.from) continue;
         const std::string_view rest = key.substr(root.from.size());
@@ -112,7 +188,7 @@ inline std::optional<std::string> comfy_lora_key_to_kohya(std::string_view key) 
             stem.append(kohya);
             return stem;
         }
-        for (const auto suffix : kSuffixes) {
+        for (const auto suffix : kLoraAdapterSuffixes) {
             if (rest.size() <= suffix.size() ||
                 rest.substr(rest.size() - suffix.size()) != suffix) continue;
             // kohya stem = the module path with '.' -> '_'. The UNet root keeps

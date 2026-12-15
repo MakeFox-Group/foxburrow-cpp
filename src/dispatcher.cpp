@@ -1150,12 +1150,17 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
                 throw std::runtime_error("unknown lora: " + request.name);
             }
-            if (lora->status == HashStatus::Pending || lora->status == HashStatus::Hashing) {
+            // (also one whose classification an older classifier made: its
+            // header is read by this one before the job goes by its arch)
+            if (lora->status == HashStatus::Pending || lora->status == HashStatus::Hashing ||
+                lora->classification_stale) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
                 registry_->prioritize(lora->path);
                 lora = registry_->await_ready(lora->path, std::chrono::minutes(2));
             }
-            if (!lora || lora->status != HashStatus::Ready ||
+            // (a LoRA still waiting to be read by the current classifier when
+            // the wait ran out is not used by its old answer)
+            if (!lora || lora->status != HashStatus::Ready || lora->classification_stale ||
                 (lora->lora_arch && *lora->lora_arch != ModelFamily::SDXL)) {
                 if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
                 throw std::runtime_error("SDXL lora is not ready or compatible: " + request.name);
@@ -1699,12 +1704,12 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
                                          lreq.name + "' not walked yet");
             if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
             if (le->status == HashStatus::Pending ||
-                le->status == HashStatus::Hashing) {
+                le->status == HashStatus::Hashing || le->classification_stale) {
                 registry_->prioritize(le->path);
                 auto le2 = registry_->await_ready(le->path, std::chrono::minutes(2));
                 if (le2) le = std::move(le2);
                 if (le->status == HashStatus::Pending ||
-                    le->status == HashStatus::Hashing) {
+                    le->status == HashStatus::Hashing || le->classification_stale) {
                     throw std::runtime_error(
                         "timed out waiting for lora '" + lreq.name + "' (2 min)");
                 }
@@ -1715,6 +1720,15 @@ PreparedGenerateHost Dispatcher::resolve_generate_host_(GenerateParams& req) {
             if (le->lora_arch && *le->lora_arch != want_arch) {
                 throw std::runtime_error("lora '" + lreq.name +
                     "' arch=" + std::string(family_to_string(*le->lora_arch)) + " doesn't match "
+                    + std::string(family_to_string(want_arch)));
+            }
+            // A LoRA no test of the classifier knows has no architecture. It
+            // goes where the classifier's old default ("sdxl") let it go, an SD
+            // UNet job, and nowhere else: every family with a transformer has a
+            // test that knows every spelling its loader reads.
+            if (!le->lora_arch && want_arch != ModelFamily::SDXL && want_arch != ModelFamily::SD15) {
+                throw std::runtime_error("lora '" + lreq.name +
+                    "' is of no architecture this burrow recognises; it cannot be used on "
                     + std::string(family_to_string(want_arch)));
             }
             // RAM-RESIDENT LoRA MASTER. lora_master() reads the file ONCE into
@@ -2578,8 +2592,8 @@ bool Dispatcher::tagging_available() const {
     return tagger_model_available({});
 }
 
-std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
-    if (kind == "tag") {
+std::size_t Dispatcher::max_concurrent(TrafficKind kind) const {
+    if (kind == TrafficKind::Tag) {
         // (taggers with nothing on them: telemetry. Capacity is total_for_kind:
         // a busy tagger still takes the next tag job.)
         std::size_t idle = 0;
@@ -2605,14 +2619,12 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
             if (g.pending_work() > 0) continue;
         }
         const auto& caps = w->gpu.capabilities_derived;
-        if (kind == "generate" || kind == "img2img") {
-            if (has_main_lane_generate_family(caps)) ++n;
-        } else if (kind == "upscale") {
-            if (caps.count(kCapUpscale)) ++n;
-        } else if (kind == "bgremove") {
-            if (caps.count(kCapBgRemove)) ++n;
-        } else if (kind == "embed") {
-            if (caps.count(kCapEmbed)) ++n;
+        switch (kind) {
+            case TrafficKind::Generate: if (has_main_lane_generate_family(caps)) ++n; break;
+            case TrafficKind::Upscale:  if (caps.count(kCapUpscale)) ++n; break;
+            case TrafficKind::Bgremove: if (caps.count(kCapBgRemove)) ++n; break;
+            case TrafficKind::Embed:    if (caps.count(kCapEmbed)) ++n; break;
+            case TrafficKind::Tag:      break;   // counted above, by its taggers
         }
     }
     return n;
@@ -2677,13 +2689,13 @@ bool Dispatcher::capability_enabled_anywhere(Capability cap) const {
 }
 
 std::size_t Dispatcher::max_concurrent_for_capability(Capability cap) const {
-    if (cap == kCapTag || cap == kCapTags) return max_concurrent("tag");
+    if (cap == kCapTag || cap == kCapTags) return max_concurrent(TrafficKind::Tag);
     return max_concurrent_for_capability(cap, slot_openings());
 }
 
 std::size_t Dispatcher::max_concurrent_for_capability(
     Capability cap, const std::map<int, Opening>& openings) const {
-    if (cap == kCapTag || cap == kCapTags) return max_concurrent("tag");
+    if (cap == kCapTag || cap == kCapTags) return max_concurrent(TrafficKind::Tag);
 
     // Project the authoritative per-card admission promises. This keeps the
     // legacy scalar field aligned with slots_v2 when durable reservations,
@@ -2761,12 +2773,8 @@ std::size_t Dispatcher::lane_queued(Capability cap) const {
     // Over-provisioned jobs wait in the WorkQueue pre-placement, NOT in the
     // GpuRunner inbox, so pending_work would read ~0 and miss them.
     //
-    // This used to be `lane_occupancy(cap) - total`, which was permanently 0:
-    // lane_occupancy is fed by lane_admit(), whose bookkeeping was deleted in
-    // the push -> pull move, leaving `lane_admit({"tag"})` as the only surviving
-    // call site. So the backlog term the overprovision gate reads was a constant
-    // zero for every family lane. Counted from the WorkQueue's live job map
-    // instead, which cannot drift and needs no hook anyone can forget to call.
+    // Counted from the WorkQueue's live job map, which cannot drift and needs
+    // no hook anyone can forget to call.
     const auto lanes = WorkQueue::instance().live_lane_counts();
     auto it = lanes.find(cap);
     return it == lanes.end() ? 0 : it->second.queued;
@@ -2793,8 +2801,8 @@ std::size_t Dispatcher::total_main_lane() const {
     return n;
 }
 
-std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
-    if (kind == "tag") {
+std::size_t Dispatcher::total_for_kind(TrafficKind kind) const {
+    if (kind == TrafficKind::Tag) {
         // One per tagging card with its tagger loaded, whatever the number of
         // scheduler slots on the card: a card has one tagger.
         std::size_t ready = 0;
@@ -2812,14 +2820,12 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
                 || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
-        if (kind == "generate" || kind == "img2img") {
-            if (has_main_lane_generate_family(caps)) ++n;
-        } else if (kind == "upscale") {
-            if (caps.count(kCapUpscale)) ++n;
-        } else if (kind == "bgremove") {
-            if (caps.count(kCapBgRemove)) ++n;
-        } else if (kind == "embed") {
-            if (caps.count(kCapEmbed)) ++n;
+        switch (kind) {
+            case TrafficKind::Generate: if (has_main_lane_generate_family(caps)) ++n; break;
+            case TrafficKind::Upscale:  if (caps.count(kCapUpscale)) ++n; break;
+            case TrafficKind::Bgremove: if (caps.count(kCapBgRemove)) ++n; break;
+            case TrafficKind::Embed:    if (caps.count(kCapEmbed)) ++n; break;
+            case TrafficKind::Tag:      break;   // counted above, by its taggers
         }
     }
     return n;
@@ -2853,7 +2859,7 @@ bool Dispatcher::held_by_training(Capability cap, const std::string& model,
 std::size_t Dispatcher::total_for_capability(Capability cap,
                                              bool subtract_running) const {
     if (cap == kCapTag || cap == kCapTags)
-        return subtract_running ? max_concurrent("tag") : total_for_kind("tag");
+        return subtract_running ? max_concurrent(TrafficKind::Tag) : total_for_kind(TrafficKind::Tag);
     const char* defining = family_defining_stage(cap);
     // COUNT PER CARD, then apply that card's per-type cap.
     //
@@ -2899,7 +2905,7 @@ std::size_t Dispatcher::total_for_capability(Capability cap,
         if (dev >= 0 && dev < static_cast<int>(Gpus::instance().card_count())) {
             auto& card = Gpus::instance().card(dev);
             const auto advertised_family = family_from_string(fam_key);
-            if (subtract_running && advertised_family != ModelFamily::Unknown
+            if (subtract_running && family_has_pipeline(advertised_family)
                 && !card.accepts_job_family(advertised_family))
                 allowed = 0;
             const int lim = card.max_parallel_for(fam_key);
@@ -3711,11 +3717,8 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names
         // its video model with FirstOrDefault() over a sorted set: a mixed bag
         // would hand it the Gemma text encoder as the thing to generate with.
-        // This key existing at all is load-bearing -- when it was missing, the
-        // bot's video-model pick fell through to the wan_components group and
-        // every /video job ran Wan, leaving the LTX pipeline unreachable no
-        // matter what it contained. That group is gone now, so the same failure
-        // would present as "no video model" rather than as the wrong engine.
+        // This key existing at all is load-bearing: without it the bot has no
+        // video model to name.
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LtxDiT)) {
             add_if_allowed(ModelGroup::checkpoints_of(ModelFamily::LTX), e.name);

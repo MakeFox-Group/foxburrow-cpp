@@ -81,31 +81,30 @@ const std::map<std::string, std::set<std::string>>& op_groups() {
 }
 
 namespace {
-// The opt-in capability a training stage requires; none for any other tag.
-std::optional<Capability> training_capability_of(const std::string& op_tag) {
-    if (op_tag.rfind("train_sdxl_", 0) == 0) return Capability::train_of(ModelFamily::SDXL);
-    if (op_tag.rfind("train_anima_", 0) == 0) return Capability::train_of(ModelFamily::Anima);
-    return std::nullopt;
-}
-
-// The families whose stages are named "<family>_...": a stage of one is the
-// family's work, and a card denied the family's capability runs none of it.
-constexpr std::array<ModelFamily, 8> kStageFamilies{
-    ModelFamily::SDXL, ModelFamily::SD15, ModelFamily::ZImage, ModelFamily::Flux2,
-    ModelFamily::Anima, ModelFamily::Moss, ModelFamily::LTX, ModelFamily::MinimaxH3};
-
-// The families that have a hires capability of their own.
-constexpr std::array<ModelFamily, 6> kHiresFamilies{
-    ModelFamily::SDXL, ModelFamily::SD15, ModelFamily::ZImage, ModelFamily::Flux2,
-    ModelFamily::Anima, ModelFamily::Moss};
-
 // Opt-in capabilities: ones a card has only when its section lists them
 // (allow_capabilities), never by derivation from its ops.
 const CapabilitySet& opt_in_capabilities() {
-    static const CapabilitySet caps = {
-        Capability::train_of(ModelFamily::SDXL), Capability::train_of(ModelFamily::Anima) };
+    static const CapabilitySet caps = training_capabilities();
     return caps;
 }
+// Whether a card's capabilities hold a training one.
+bool trains_any(const CapabilitySet& capabilities) {
+    for (const Capability& training : opt_in_capabilities())
+        if (capabilities.count(training) > 0) return true;
+    return false;
+}
+
+// The opt-in capability a training stage requires; none for any other tag.
+std::optional<Capability> training_capability_of(const std::string& op_tag) {
+    // (a training stage is named "train_<family>_...", for the families the
+    // table has a training capability of)
+    for (const Capability& training : opt_in_capabilities()) {
+        const std::string prefix = "train_" + std::string(family_to_string(training.family)) + "_";
+        if (op_tag.rfind(prefix, 0) == 0) return training;
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 // Map a STAGE op_tag onto the canonical leaf op it actually executes.
@@ -131,9 +130,10 @@ std::string canonical_gate_op(const std::string& op_tag) {
     if (op_tag.rfind("train_", 0) == 0) return "train_step";
 
     std::string s = op_tag;
-    for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_", "moss_"}) {
-        const std::size_t n = std::char_traits<char>::length(fam);
-        if (s.size() > n && s.compare(0, n, fam) == 0) { s = s.substr(n); break; }
+    // (an image family's stage is "<family>_...": kImageFamilies, the one list)
+    for (const ModelFamily family : kImageFamilies) {
+        const std::string fam = std::string(family_to_string(family)) + "_";
+        if (s.size() > fam.size() && s.compare(0, fam.size(), fam) == 0) { s = s.substr(fam.size()); break; }
     }
     auto has = [&](const char* needle) { return s.find(needle) != std::string::npos; };
 
@@ -163,7 +163,8 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
 
     // Engine prohibitions are explicit policy. Derived whole-job capabilities
     // cannot forbid a permitted stage simply because another stage is absent.
-    for (const ModelFamily family : kStageFamilies) {
+    // (the families this daemon runs: a stage of one is named "<family>_...")
+    for (const ModelFamily family : main_lane_generate_families()) {
         const std::string prefix = std::string(family_to_string(family)) + "_";
         if (op_tag.size() > prefix.size() && op_tag.compare(0, prefix.size(), prefix) == 0) {
             if (g.deny_capabilities.count(Capability::of(family))) return false;
@@ -373,7 +374,7 @@ void compute_derived_caps(GpuConfig& g) {
     // Advertised, so that a bot sends a masked job only to a burrow whose
     // build knows masks, and never to an older one that would train the job
     // unmasked.
-    if (g.capabilities_derived.count(Capability::train_of(ModelFamily::SDXL)) || g.capabilities_derived.count(Capability::train_of(ModelFamily::Anima)))
+    if (trains_any(g.capabilities_derived))
         g.capabilities_derived.insert(kCapTrainMask);
 
     // Hard-deny pass: subtract anything explicitly blacklisted. Used to
@@ -387,14 +388,14 @@ void compute_derived_caps(GpuConfig& g) {
     // drop the hires variant too. Without this, deny_capabilities=zimage left
     // zimage_hires advertised (zimage:0 / zimage_hires:N), and the same latent
     // inconsistency existed for sdxl/flux2.
-    for (const ModelFamily family : kHiresFamilies) {
+    for (const ModelFamily family : kImageFamilies) {
+        if (!family_has_hires(family)) continue;
         if (!g.capabilities_derived.count(Capability::of(family)))
             g.capabilities_derived.erase(Capability::hires_of(family));
     }
     // (and no masked training without a family to train: a training capability
     // the deny pass has just taken away leaves none behind)
-    if (!g.capabilities_derived.count(Capability::train_of(ModelFamily::SDXL)) && !g.capabilities_derived.count(Capability::train_of(ModelFamily::Anima)))
-        g.capabilities_derived.erase(kCapTrainMask);
+    if (!trains_any(g.capabilities_derived)) g.capabilities_derived.erase(kCapTrainMask);
 }
 
 bool gpu_has_capability(const GpuConfig& g, Capability cap) {
@@ -430,11 +431,12 @@ const CapabilitySet& conditional_capabilities() {
     // Training is opt-in per card, so a burrow with no training card must not
     // advertise a zero-lane training entry either.
     // EMBED likewise: only a burrow holding a vision tower file encodes.
-    static const CapabilitySet caps = {
-        Capability::of(ModelFamily::MinimaxH3),
-        Capability::train_of(ModelFamily::SDXL), Capability::train_of(ModelFamily::Anima),
-        kCapEmbed,
-    };
+    static const CapabilitySet caps = [] {
+        CapabilitySet all = training_capabilities();
+        all.insert(Capability::of(ModelFamily::MinimaxH3));
+        all.insert(kCapEmbed);
+        return all;
+    }();
     return caps;
 }
 
@@ -443,7 +445,7 @@ const CapabilitySet& slot_capabilities() {
         CapabilitySet lanes;
         for (const ModelFamily family : main_lane_generate_families()) {
             lanes.insert(Capability::of(family));
-            if (std::find(kHiresFamilies.begin(), kHiresFamilies.end(), family) != kHiresFamilies.end())
+            if (family_has_hires(family))
                 lanes.insert(Capability::hires_of(family));
         }
         for (const Capability& capability : main_lane_other_capabilities()) lanes.insert(capability);
@@ -453,7 +455,13 @@ const CapabilitySet& slot_capabilities() {
 }
 
 const std::vector<ModelFamily>& main_lane_generate_families() {
-    static const std::vector<ModelFamily> fams(kStageFamilies.begin(), kStageFamilies.end());
+    // Every family this daemon runs: the image families, then the video ones
+    // (kImageFamilies, kVideoFamilies: THE two lists; none is written out here).
+    static const std::vector<ModelFamily> fams = [] {
+        std::vector<ModelFamily> all(kImageFamilies.begin(), kImageFamilies.end());
+        all.insert(all.end(), kVideoFamilies.begin(), kVideoFamilies.end());
+        return all;
+    }();
     return fams;
 }
 

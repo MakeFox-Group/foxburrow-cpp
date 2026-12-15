@@ -538,7 +538,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher,
     // would advertise a tagger before its model is on the card. A busy tagger
     // still counts: tag jobs queue on it, so idle=total and ovp_*=0.
     {
-        const std::size_t tag_total = dispatcher.total_for_kind("tag");
+        const std::size_t tag_total = dispatcher.total_for_kind(foxburrow::TrafficKind::Tag);
         slots[wire_key(foxburrow::kCapTag)] = entry(foxburrow::kCapTag, tag_total, tag_total, 0, 0, 0);
     }
     // Text embeds hold no slot (Job::counts_toward_main_lane: never refused at
@@ -1959,10 +1959,9 @@ std::uint64_t ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         head["limits"] = std::move(lim);
     }
     nlohmann::json mc;
-    for (const char* kind : {"generate", "upscale", "tag", "bgremove", "embed"})
-    {
-        mc[kind] = dispatcher.max_concurrent(kind);
-    }
+    // (the kinds there are and their words: kTrafficKindWords, the one list)
+    for (std::size_t kind = 0; kind < foxburrow::kTrafficKindCount; ++kind)
+        mc[foxburrow::kTrafficKindWords[kind]] = dispatcher.max_concurrent(static_cast<foxburrow::TrafficKind>(kind));
     // Aggregate main-lane ceiling: how many non-tag jobs can ACTUALLY
     // run in parallel on this burrow. The async_thread serializes
     // generate/upscale/bgremove per worker, so the honest cap
@@ -3621,7 +3620,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json endpoints;
     for (std::size_t i = 0; i < kKinds.size(); ++i) {
         nlohmann::json e;
-        e["max_concurrent"]      = dispatcher.max_concurrent(kKinds[i]);
+        e["max_concurrent"]      = dispatcher.max_concurrent(static_cast<foxburrow::TrafficKind>(i));
         e["in_flight"]           = snap[i].in_flight;
         e["queue_depth"]         = snap[i].queued;
         e["p50_ms"]              = snap[i].p50_ms;
@@ -3671,7 +3670,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     out["slots"] = build_slots_json(dispatcher, frame_openings);
     out["slots_v2"] = build_slots_v2_json(frame_openings);
     out["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
-    out["tag_slots"] = dispatcher.total_for_kind("tag");
+    out["tag_slots"] = dispatcher.total_for_kind(foxburrow::TrafficKind::Tag);
     out["taggers"] = build_taggers_json(dispatcher);
     out["llm"] = foxburrow::LlmService::status_json();   // (LLM_DESIGN §4.4)
 
@@ -4223,25 +4222,6 @@ bool get_or(const RequestParams& q, const std::string& k, bool def) {
 }
 
 // Serialize one ModelEntry to JSON for the /models /loras endpoints.
-// An inventory entry's `kind`: the family's word for the file a job of the
-// family is given by name (its checkpoint, or its DiT), "lora" for a LoRA, and
-// "unknown" for everything else (a family's other component files included).
-std::string model_kind_wire(ModelKind k) {
-    switch (k) {
-        case ModelKind::SDXLCheckpoint:
-        case ModelKind::SD15Checkpoint:
-        case ModelKind::ZImageDiT:
-        case ModelKind::Flux2DiT:
-        case ModelKind::AnimaDiT:
-        case ModelKind::LtxDiT:
-        case ModelKind::H3DiT:
-        case ModelKind::MossDiT:
-            return std::string(foxburrow::family_to_string(family_of(k)));
-        case ModelKind::LoRA:           return "lora";
-        default:                        return "unknown";
-    }
-}
-
 // Identity fields shared by the slim and full serializers: the routing-
 // essential subset makefoxsrv (and the scheduler) actually consume — name,
 // checksum, kind, and the cheap routing flags. The heavy bits (size, full
@@ -4254,14 +4234,19 @@ void entry_fill_identity(nlohmann::json& j, const E& e) {
     j["name"]   = e.name;
     j["sha256"] = e.sha256;                 // A1111/Forge full-file hash
     if (!e.sha256.empty()) j["short_hash"] = e.sha256.substr(0, 10);
-    j["kind"] = model_kind_wire(e.kind);
+    j["kind"] = foxburrow::model_kind_word(e.kind);
     if (e.kind == ModelKind::SDXLCheckpoint) {
         if (e.sdxl_v_pred) j["v_pred"] = true;
         if (e.sdxl_ztsnr)  j["ztsnr"]  = true;
     }
-    // (a LoRA with no architecture set says none)
-    if (e.kind == ModelKind::LoRA && e.lora_arch)
-        j["arch"] = std::string(foxburrow::family_to_string(*e.lora_arch));
+    // A LoRA's architecture: the one a test of the current classifier found in
+    // the file. Left out when no test knows the file (there is no default) and
+    // while an older classifier's answer still waits to be replaced
+    // (wire_lora_arch): to a client, present means found.
+    if (e.kind == ModelKind::LoRA) {
+        if (const auto arch = e.wire_lora_arch())
+            j["arch"] = std::string(foxburrow::family_to_string(*arch));
+    }
     // A distilled MOSS DiT (a baked file, or the virtual variant) runs its own
     // step count, CFG 1 and Euler whatever is asked: the bot records those on
     // the queue row.
@@ -5610,9 +5595,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         std::map<foxburrow::ModelFamily, int> depths;
         if (auto it = j.find("families"); it != j.end() && it->is_object()) {
             for (auto& [fam, d] : it->items()) {
-                // (a word that names no family is no demand for one)
+                // (a word that names no family this daemon runs is no demand for one)
                 const auto family = foxburrow::family_from_string(fam);
-                if (family == foxburrow::ModelFamily::Unknown) continue;
+                if (!foxburrow::family_has_pipeline(family)) continue;
                 if (d.is_number()) {
                     int v = d.get<int>();
                     if (v < 0) v = 0;
@@ -6193,6 +6178,13 @@ void handle_one_request(
                         welcome["version"]        = "v1";
                         welcome["delivery_ack_version"] = 2;
                         welcome["instance_id"]    = ws_instance_id();
+                        // The revision of this engine's classifier: a bot asks
+                        // the burrow with the highest one what a LoRA header is
+                        // (POST /loras/classify), and takes a LoRA's `arch` as
+                        // found only from an engine that sends this.
+                        {
+                            welcome["classifier_revision"] = foxburrow::kClassifierRevision;
+                        }
                         welcome["session_id"]     = sid;
                         welcome["default_topics"] = nlohmann::json::array({"all"});
                         nlohmann::json caps = nlohmann::json::array();
@@ -6202,10 +6194,10 @@ void handle_one_request(
                         welcome["capabilities"] = std::move(caps);
                         nlohmann::json mc;
                         nlohmann::json tot;
-                        for (const char* kind : {"generate", "upscale", "tag",
-                                                  "bgremove", "embed"}) {
-                            mc[kind]  = dispatcher.max_concurrent(kind);
-                            tot[kind] = dispatcher.total_for_kind(kind);
+                        for (std::size_t kind = 0; kind < foxburrow::kTrafficKindCount; ++kind) {
+                            const auto traffic_kind = static_cast<foxburrow::TrafficKind>(kind);
+                            mc[foxburrow::kTrafficKindWords[kind]]  = dispatcher.max_concurrent(traffic_kind);
+                            tot[foxburrow::kTrafficKindWords[kind]] = dispatcher.total_for_kind(traffic_kind);
                         }
                         mc[foxburrow::wire_key(foxburrow::kLaneMain)]  = dispatcher.max_concurrent_main_lane();
                         tot[foxburrow::wire_key(foxburrow::kLaneMain)] = dispatcher.total_main_lane();
@@ -6268,7 +6260,7 @@ void handle_one_request(
                         welcome["slots"] = build_slots_json(dispatcher, welcome_openings);
                         welcome["slots_v2"] = build_slots_v2_json(welcome_openings);
                         welcome["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
-                        welcome["tag_slots"] = dispatcher.total_for_kind("tag");
+                        welcome["tag_slots"] = dispatcher.total_for_kind(foxburrow::TrafficKind::Tag);
                         welcome["taggers"] = build_taggers_json(dispatcher);
                         welcome["llm"] = foxburrow::LlmService::status_json();
                         // Per-GPU snapshot (incl. `idle` + resident model set)
@@ -6507,7 +6499,7 @@ void handle_one_request(
                     std::vector<ModelEntry> out;
                     for (auto& e : reg.list_all())
                         if (e.kind == ModelKind::LoRA
-                            && (!arch || e.lora_arch == arch))
+                            && (!arch || e.wire_lora_arch() == arch))
                             out.push_back(e);
                     return out;
                 };
@@ -7535,6 +7527,45 @@ void handle_one_request(
                 r.prepare_payload();
                 write_http_result(socket, r, ec, stopping);
                 if (ec || !req.keep_alive()) break;
+                continue;
+            }
+
+            // POST /loras/classify → what the registry's classifier makes of a
+            // safetensors HEADER (the body: the header's JSON text, as it is in
+            // the file after its 8-byte length). Nothing is stored. The answer
+            // is what this burrow will say of the file once it is installed:
+            //   { "kind": "lora" | a family's word | "unknown",
+            //     "arch": the architecture a test found in a LoRA (absent: none),
+            //     "reason": why the kind is unknown: the classifier's own words,
+            //               or that the file is a family's component,
+            //     "classifier_revision": N }
+            // Parsed once, by the parser and under the limits a file's header
+            // is (parse_safetensors_metadata), within this server's body limit.
+            if (req.method() == http::verb::post && path_only == "/loras/classify") {
+                nlohmann::json out;
+                try {
+                    std::string reason;
+                    const auto result = foxburrow::classify_safetensors_header_text(req.body(), reason);
+                    out["kind"] = foxburrow::model_kind_word(result.kind);
+                    if (result.kind == ModelKind::LoRA && result.lora_arch)
+                        out["arch"] = std::string(foxburrow::family_to_string(*result.lora_arch));
+                    if (result.kind == ModelKind::Unknown)
+                        out["reason"] = reason;
+                    else if (out["kind"] == "unknown")
+                        out["reason"] = "a model component (a text encoder or a VAE), not a LoRA or a checkpoint";
+                    out["classifier_revision"] = foxburrow::kClassifierRevision;
+                } catch (const std::exception& e) {
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::bad_request,
+                        std::string("classify: ") + e.what()
+                            + " (body: the JSON text of a safetensors header)",
+                        "bad_request");
+                    write_http(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
+                if (!write_json(out)) break;
+                if (!req.keep_alive()) break;
                 continue;
             }
 

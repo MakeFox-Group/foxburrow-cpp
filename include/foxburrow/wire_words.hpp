@@ -17,19 +17,21 @@
 // strings it replaces was: a capability list is written in the same order.
 
 #include <array>
-#include <compare>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "foxburrow/model_family.hpp"
 
 namespace foxburrow {
 
-// A family's word (family_to_string), under the name every other word here is
-// written by.
+// A family's word under the name every other word here is written by: what
+// the generic writers of a list of words call (wire_array, wire_words_json.hpp,
+// for a card's drain families).
 constexpr std::string_view to_wire(ModelFamily family) { return family_to_string(family); }
 
 // ── Advertised job kinds ────────────────────────────────────────────────────
@@ -102,13 +104,6 @@ struct Capability {
     static constexpr Capability hires_of(ModelFamily f) { return {f, CapabilityUse::Hires}; }
     // Training a LoRA on a family.
     static constexpr Capability train_of(ModelFamily f) { return {f, CapabilityUse::Train}; }
-
-    // Whether this is a family's capability (its own, its hires pass or its
-    // training).
-    constexpr bool of_family() const {
-        return use == CapabilityUse::Generate || use == CapabilityUse::Hires
-            || use == CapabilityUse::Train;
-    }
 
     friend constexpr bool operator==(const Capability& a, const Capability& b) {
         return a.family == b.family && a.use == b.use;
@@ -187,11 +182,70 @@ constexpr std::optional<Capability> capability_from_wire(std::string_view word) 
 
 // Ordered by WORD, so that a set of capabilities is written in the order the
 // set of strings it replaces was.
+// (Two values with the same word are the same value, but for values that are
+// none of the capabilities there are, which all have no word: those are told
+// apart by their parts, so that the order agrees with ==.)
+// Compared by each value's place among the table's words, worked out once at
+// compile time and looked up by (family, use): never by the words themselves,
+// and with no scan (these sets are searched on the placement paths).
+inline constexpr std::size_t kFamilyCount = static_cast<std::size_t>(ModelFamily::Mochi) + 1;
+inline constexpr std::size_t kCapabilityUseCount = static_cast<std::size_t>(CapabilityUse::CpuLoad) + 1;
+
+inline constexpr auto kCapabilityRank = [] {
+    std::array<std::array<signed char, kCapabilityUseCount>, kFamilyCount> rank{};
+    for (auto& family : rank)
+        for (auto& use : family) use = -1;   // none of the capabilities there are: no word, sorts first
+    for (std::size_t i = 0; i < kCapabilityWords.size(); ++i) {
+        signed char before = 0;
+        for (std::size_t k = 0; k < kCapabilityWords.size(); ++k)
+            if (kCapabilityWords[k].word < kCapabilityWords[i].word) ++before;
+        const Capability& capability = kCapabilityWords[i].capability;
+        rank[static_cast<std::size_t>(capability.family)][static_cast<std::size_t>(capability.use)] = before;
+    }
+    return rank;
+}();
+
+constexpr int capability_rank(const Capability& capability) {
+    const auto family = static_cast<std::size_t>(capability.family);
+    const auto use = static_cast<std::size_t>(capability.use);
+    return family < kFamilyCount && use < kCapabilityUseCount ? kCapabilityRank[family][use] : -1;
+}
+
 constexpr bool operator<(const Capability& a, const Capability& b) {
-    return to_wire(a) < to_wire(b);
+    const int ra = capability_rank(a), rb = capability_rank(b);
+    if (ra != rb) return ra < rb;
+    if (a.family != b.family) return a.family < b.family;
+    return a.use < b.use;
+}
+
+// A family's own capabilities, in the table's order: its generation and its
+// hires pass (not its training, which is a card's and not a job family's).
+// THE list FamilyTraits::capabilities is filled from.
+inline std::vector<Capability> family_capabilities(ModelFamily family) {
+    std::vector<Capability> out;
+    for (const auto& row : kCapabilityWords)
+        if (row.capability.family == family &&
+            (row.capability.use == CapabilityUse::Generate || row.capability.use == CapabilityUse::Hires))
+            out.push_back(row.capability);
+    return out;
+}
+
+// Whether the family has a hires capability of its own.
+constexpr bool family_has_hires(ModelFamily family) {
+    for (const auto& row : kCapabilityWords)
+        if (row.capability == Capability::hires_of(family)) return true;
+    return false;
 }
 
 using CapabilitySet = std::set<Capability>;
+
+// The training capabilities there are (a family's "<word>_train"), from the table.
+inline CapabilitySet training_capabilities() {
+    CapabilitySet out;
+    for (const auto& row : kCapabilityWords)
+        if (row.capability.use == CapabilityUse::Train) out.insert(row.capability);
+    return out;
+}
 
 // The capability's word as a string of its own: a JSON key, a map key, a part
 // of a message.
@@ -234,10 +288,6 @@ struct ModelGroup {
     // The group of all a family's component files.
     static constexpr ModelGroup components_of(ModelFamily f) { return {f, ModelGroupPart::Components}; }
 
-    constexpr bool of_family() const {
-        return part == ModelGroupPart::Checkpoints || part == ModelGroupPart::Components;
-    }
-
     friend constexpr bool operator==(const ModelGroup& a, const ModelGroup& b) {
         return a.family == b.family && a.part == b.part;
     }
@@ -250,22 +300,6 @@ inline constexpr ModelGroup kGroupUpscalers{ModelFamily::Unknown, ModelGroupPart
 inline constexpr ModelGroup kGroupTaggers{ModelFamily::Unknown, ModelGroupPart::Taggers};
 inline constexpr ModelGroup kGroupBgRemovers{ModelFamily::Unknown, ModelGroupPart::BgRemovers};
 inline constexpr ModelGroup kGroupStandaloneVaes{ModelFamily::Unknown, ModelGroupPart::StandaloneVaes};
-
-// The group's word. A family's group is the family's word and a suffix.
-inline std::string to_wire(ModelGroup group) {
-    switch (group.part) {
-        case ModelGroupPart::Checkpoints:    return std::string(family_to_string(group.family)) + "_checkpoints";
-        case ModelGroupPart::Components:     return std::string(family_to_string(group.family)) + "_components";
-        case ModelGroupPart::Loras:          return "loras";
-        case ModelGroupPart::Embedders:      return "embedders";
-        case ModelGroupPart::TextEmbedders:  return "text_embedders";
-        case ModelGroupPart::Upscalers:      return "upscalers";
-        case ModelGroupPart::Taggers:        return "taggers";
-        case ModelGroupPart::BgRemovers:     return "bgremovers";
-        case ModelGroupPart::StandaloneVaes: return "standalone_vaes";
-    }
-    return {};
-}
 
 // The group a word names; none for any other word (a model's own name, in a
 // card's model gates).
@@ -280,16 +314,50 @@ inline std::optional<ModelGroup> model_group_from_wire(std::string_view word) {
     for (auto [suffix, part] : {std::pair<std::string_view, ModelGroupPart>{"_checkpoints", ModelGroupPart::Checkpoints},
                                 std::pair<std::string_view, ModelGroupPart>{"_components", ModelGroupPart::Components}}) {
         if (word.size() > suffix.size() && word.substr(word.size() - suffix.size()) == suffix) {
+            // (only a family this daemon runs has groups: "flux1_checkpoints" names none)
             const ModelFamily family = family_from_string(word.substr(0, word.size() - suffix.size()));
-            if (family != ModelFamily::Unknown) return ModelGroup{family, part};
+            if (family_has_pipeline(family)) return ModelGroup{family, part};
         }
     }
     return std::nullopt;
 }
 
-// Ordered by WORD, as the map of strings it replaces was.
-inline bool operator<(const ModelGroup& a, const ModelGroup& b) {
-    return to_wire(a) < to_wire(b);
+// Ordered by WORD, as the map of strings it replaces was, without building
+// the words: a group's word is a stem (a family's word, or the group's own)
+// and, for a family's group, a suffix.
+constexpr std::pair<std::string_view, std::string_view> wire_parts(ModelGroup group) {
+    switch (group.part) {
+        case ModelGroupPart::Checkpoints:    return {family_to_string(group.family), "_checkpoints"};
+        case ModelGroupPart::Components:     return {family_to_string(group.family), "_components"};
+        case ModelGroupPart::Loras:          return {"loras", {}};
+        case ModelGroupPart::Embedders:      return {"embedders", {}};
+        case ModelGroupPart::TextEmbedders:  return {"text_embedders", {}};
+        case ModelGroupPart::Upscalers:      return {"upscalers", {}};
+        case ModelGroupPart::Taggers:        return {"taggers", {}};
+        case ModelGroupPart::BgRemovers:     return {"bgremovers", {}};
+        case ModelGroupPart::StandaloneVaes: return {"standalone_vaes", {}};
+    }
+    return {};
+}
+
+constexpr bool operator<(const ModelGroup& a, const ModelGroup& b) {
+    const auto [a1, a2] = wire_parts(a);
+    const auto [b1, b2] = wire_parts(b);
+    const auto at = [](std::string_view first, std::string_view second, std::size_t i) {
+        return i < first.size() ? first[i] : second[i - first.size()];
+    };
+    const std::size_t na = a1.size() + a2.size(), nb = b1.size() + b2.size();
+    for (std::size_t i = 0; i < na && i < nb; ++i) {
+        const char ca = at(a1, a2, i), cb = at(b1, b2, i);
+        if (ca != cb) return static_cast<unsigned char>(ca) < static_cast<unsigned char>(cb);
+    }
+    return na < nb;
+}
+
+// The group's word.
+inline std::string to_wire(ModelGroup group) {
+    const auto [stem, suffix] = wire_parts(group);
+    return std::string(stem) + std::string(suffix);
 }
 
 // A burrow's models, by the group it lists them under.

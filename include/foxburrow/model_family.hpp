@@ -6,10 +6,18 @@
 
 namespace foxburrow {
 
-// A "family" is a coherent generation pipeline: SDXL uses CLIP-L + CLIP-G +
-// UNet + LDM-AutoencoderKL with eps/v-pred + Euler-Ancestral on Karras sigmas;
-// ZImage uses Qwen3-4B + S3-DiT + Flux-AutoencoderKL with flow-matching.
-// Each family is implemented by a concrete Pipeline subclass.
+// A "family" is a model ARCHITECTURE: what a checkpoint is and what a LoRA is
+// for. Some this daemon runs, each by a concrete Pipeline subclass (SDXL: CLIP-L
+// + CLIP-G + UNet + LDM-AutoencoderKL; ZImage: Qwen3-4B + S3-DiT + Flux
+// AutoencoderKL; ...): those are the members of kImageFamilies and
+// kVideoFamilies below, and family_has_pipeline() says so. The others have no
+// pipeline, stage, decomposer, capability or model group here. They are members
+// so that a LoRA of one is REPORTED as what it is (the registry's classifier)
+// and never as a family that is run.
+//
+// The bot has the same members in the same order as FoxModel.ModelType
+// (makefoxsrv/cs/FoxModel.cs), each joined to its member here by the word of
+// family_to_string; a member added here is added there.
 enum class ModelFamily {
     Unknown,
     SDXL,
@@ -17,12 +25,23 @@ enum class ModelFamily {
     ZImage,
     Flux2,        // FLUX.2-klein (9B and 4B), rectified-flow DiT + BFL AE + Qwen3
     Anima,        // NVIDIA Cosmos-Predict2-2B DiT + llm_adapter + Qwen3-0.6B + Qwen-Image VAE
-    // Wan is REMOVED (plan section 0.7). Not a gap in the numbering to fill:
-    // the family has no pipeline, no stages, no decomposer and no registration,
-    // so there is nothing for the label to name.
     LTX,          // LTX-2.3 22B video: Gemma 3 12B + connector + LTX DiT + TAEHV + NVENC
     MinimaxH3,    // MiniMax-H3 fl2va: Qwen3-VL-32B + packed audio+video DiT + two VAEs
     Moss,         // MOSS-Image 5B single-stream DiT + Qwen3.5-9B text encoder + FLUX.2 VAE
+    // ---- no pipeline here: the architecture of a LoRA file, nothing more ----
+    SD2,          // Stable Diffusion 2.x (OpenCLIP-H, cross-attention 1024)
+    Flux1,        // FLUX.1 dev / schnell / Kontext / Krea, and Chroma (the same tensors)
+    Qwen,         // Qwen-Image
+    HiDream,      // HiDream-I1
+    Wan,          // Wan 2.x video. Its pipeline was REMOVED (plan section 0.7) and stays
+                  // removed; the member is back only as the name of a LoRA's architecture.
+    HunyuanVideo,
+    SD3,          // Stable Diffusion 3 / 3.5
+    HunyuanDiT,
+    AuraFlow,
+    Lumina2,
+    PixArt,
+    Mochi,
 };
 
 constexpr std::string_view family_to_string(ModelFamily f) {
@@ -35,6 +54,18 @@ constexpr std::string_view family_to_string(ModelFamily f) {
         case ModelFamily::LTX:    return "ltx";
         case ModelFamily::MinimaxH3: return "h3";
         case ModelFamily::Moss:   return "moss";
+        case ModelFamily::SD2:          return "sd2";
+        case ModelFamily::Flux1:        return "flux1";
+        case ModelFamily::Qwen:         return "qwen";
+        case ModelFamily::HiDream:      return "hidream";
+        case ModelFamily::Wan:          return "wan";
+        case ModelFamily::HunyuanVideo: return "hunyuan_video";
+        case ModelFamily::SD3:          return "sd3";
+        case ModelFamily::HunyuanDiT:   return "hunyuan_dit";
+        case ModelFamily::AuraFlow:     return "auraflow";
+        case ModelFamily::Lumina2:      return "lumina2";
+        case ModelFamily::PixArt:       return "pixart";
+        case ModelFamily::Mochi:        return "mochi";
         case ModelFamily::Unknown:
         default:                  return "unknown";
     }
@@ -75,6 +106,14 @@ inline bool family_is_image(ModelFamily f) {
     return false;
 }
 
+// Whether this daemon runs the family (has a pipeline for it): an image family
+// or a video one, by the two lists above. A word that names a family is taken
+// for a capability, a model group, a sampler menu or a demand only when this
+// holds; the families that are a LoRA's architecture and nothing more are not.
+inline bool family_has_pipeline(ModelFamily f) {
+    return family_is_image(f) || family_is_video(f);
+}
+
 // Which image family a card that runs one image family at a time
 // (max_parallel image_families) goes to first when jobs of several wait
 // (owner, 2026-11-27): MOSS-Image ahead of the other image families. Video is
@@ -98,6 +137,18 @@ constexpr ModelFamily family_from_string(std::string_view s) {
     if (s == "ltx")    return ModelFamily::LTX;
     if (s == "h3")     return ModelFamily::MinimaxH3;
     if (s == "moss")   return ModelFamily::Moss;
+    if (s == "sd2")           return ModelFamily::SD2;
+    if (s == "flux1")         return ModelFamily::Flux1;
+    if (s == "qwen")          return ModelFamily::Qwen;
+    if (s == "hidream")       return ModelFamily::HiDream;
+    if (s == "wan")           return ModelFamily::Wan;
+    if (s == "hunyuan_video") return ModelFamily::HunyuanVideo;
+    if (s == "sd3")           return ModelFamily::SD3;
+    if (s == "hunyuan_dit")   return ModelFamily::HunyuanDiT;
+    if (s == "auraflow")      return ModelFamily::AuraFlow;
+    if (s == "lumina2")       return ModelFamily::Lumina2;
+    if (s == "pixart")        return ModelFamily::PixArt;
+    if (s == "mochi")         return ModelFamily::Mochi;
     return ModelFamily::Unknown;
 }
 

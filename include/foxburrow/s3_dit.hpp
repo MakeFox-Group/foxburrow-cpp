@@ -19,12 +19,39 @@
 
 namespace foxburrow {
 
+// One target of one main block that a LoRA file has an adapter for: which of
+// the applier's targets (an index into its table), and the stem the file hangs
+// the adapter on.
+struct ZImageLoraTarget {
+    int target = 0;
+    std::string stem;
+    bool needs_base = false;   // its adapter type computes its delta from the weight (DoRA, ...)
+};
+
 // One Z-Image LoRA to apply on top of the base DiT block weights.
 struct ZImageLora {
-    std::shared_ptr<const Weights> bag;   // RAM-resident delta (LoraMasterModel); read per block
-    float scale = 1.0f;       // user weight (alpha/rank baked in separately)
+    std::shared_ptr<const Weights> bag;   // RAM-resident adapter file (LoraMasterModel); read per block
+    float scale = 1.0f;       // user weight (the file's alpha / rank is the shared reader's to apply)
     std::string name;         // for logging
+    // What the file has for each main block, by block number: resolved ONCE,
+    // when the LoRA is installed for a job (zimage_resolve_lora), so that
+    // nothing is looked up by name per block per step.
+    std::vector<std::vector<ZImageLoraTarget>> layers;
+    // Why this LoRA could not be applied to some block, if it could not: set by
+    // the applier (which runs inside a streamed forward and must not throw
+    // there) and read by the pipeline after the forward, which fails the job.
+    std::shared_ptr<std::string> failure = std::make_shared<std::string>();
 };
+
+// What a LoRA file has for the Z-Image applier, filled into `lora.layers`:
+// how many (block, target) adapters it will apply, and how many of the file's
+// module stems no target takes (with one of them, for the log).
+struct ZImageLoraResolution {
+    std::size_t bound = 0;
+    std::size_t unread = 0;
+    std::string unread_example;
+};
+ZImageLoraResolution zimage_resolve_lora(ZImageLora& lora);
 
 // Streaming source for S3-DiT block weights. When enabled, the DiT does NOT
 // keep its 34 main+refiner block weights resident on the GPU. Instead, each

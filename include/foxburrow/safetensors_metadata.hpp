@@ -27,26 +27,13 @@ struct SafetensorsMetadata {
     std::size_t bytes;
 };
 
-// read_exact(dst, bytes, offset) must either fill the requested region or throw.
-// Length is checked before allocating the header; callers use the same parser
-// for discovery and full model reads.
-template <typename ReadExact>
-SafetensorsMetadata read_safetensors_metadata(std::uint64_t file_bytes,
-                                              ReadExact&& read_exact) {
-    if (file_bytes < 8)
-        throw std::runtime_error("safetensors file is smaller than its length prefix");
-    std::array<unsigned char, 8> prefix{};
-    read_exact(prefix.data(), prefix.size(), 0);
-    std::uint64_t length = 0;
-    for (std::size_t i = 0; i < prefix.size(); ++i)
-        length |= static_cast<std::uint64_t>(prefix[i]) << (8 * i);
-    if (length > file_bytes - 8)
-        throw std::runtime_error("safetensors header length exceeds file size");
-    if (length > SafetensorsMetadataLimits::header_bytes)
+// The header's JSON text, parsed and checked: the limits above, an object, and
+// every tensor entry with a shape array within the rank limit. THE parser of a
+// safetensors header: a file's header (read_safetensors_metadata) and a header
+// handed over without its file (the classify call) both go through it.
+inline nlohmann::json parse_safetensors_metadata(std::string_view text) {
+    if (text.size() > SafetensorsMetadataLimits::header_bytes)
         throw std::runtime_error("safetensors header exceeds the 100 MB metadata limit");
-
-    std::string buffer(static_cast<std::size_t>(length), '\0');
-    read_exact(buffer.data(), buffer.size(), 8);
     // SAX preflight bounds structure without constructing a DOM. A DOM parse
     // callback is deliberately avoided: its object-end cleanup can rescan the
     // parent map for every child, making wide tensor indexes quadratic.
@@ -88,9 +75,9 @@ SafetensorsMetadata read_safetensors_metadata(std::uint64_t file_bytes,
         std::size_t tensors_ = 0;
         std::size_t events_ = 0;
     } envelope;
-    if (!nlohmann::json::sax_parse(buffer.begin(), buffer.end(), &envelope))
+    if (!nlohmann::json::sax_parse(text.begin(), text.end(), &envelope))
         throw std::runtime_error("safetensors header JSON parse failed");
-    auto header = nlohmann::json::parse(buffer.begin(), buffer.end());
+    auto header = nlohmann::json::parse(text.begin(), text.end());
     if (!header.is_object())
         throw std::runtime_error("safetensors header must be an object");
     for (auto it = header.begin(); it != header.end(); ++it) {
@@ -102,7 +89,30 @@ SafetensorsMetadata read_safetensors_metadata(std::uint64_t file_bytes,
         if (entry["shape"].size() > SafetensorsMetadataLimits::rank)
             throw std::runtime_error("safetensors tensor rank limit exceeded: " + it.key());
     }
-    return {std::move(header), static_cast<std::size_t>(length)};
+    return header;
+}
+
+// read_exact(dst, bytes, offset) must either fill the requested region or throw.
+// Length is checked before allocating the header; callers use the same parser
+// for discovery and full model reads.
+template <typename ReadExact>
+SafetensorsMetadata read_safetensors_metadata(std::uint64_t file_bytes,
+                                              ReadExact&& read_exact) {
+    if (file_bytes < 8)
+        throw std::runtime_error("safetensors file is smaller than its length prefix");
+    std::array<unsigned char, 8> prefix{};
+    read_exact(prefix.data(), prefix.size(), 0);
+    std::uint64_t length = 0;
+    for (std::size_t i = 0; i < prefix.size(); ++i)
+        length |= static_cast<std::uint64_t>(prefix[i]) << (8 * i);
+    if (length > file_bytes - 8)
+        throw std::runtime_error("safetensors header length exceeds file size");
+    if (length > SafetensorsMetadataLimits::header_bytes)
+        throw std::runtime_error("safetensors header exceeds the 100 MB metadata limit");
+
+    std::string buffer(static_cast<std::size_t>(length), '\0');
+    read_exact(buffer.data(), buffer.size(), 8);
+    return {parse_safetensors_metadata(buffer), static_cast<std::size_t>(length)};
 }
 
 }  // namespace foxburrow

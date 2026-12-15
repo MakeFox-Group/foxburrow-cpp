@@ -143,8 +143,10 @@ struct ModelType {
         } else if (s.size() > 4 && s.substr(s.size() - 4) == "-vae") {
             role = ModelRole::Vae;   base = s.substr(0, s.size() - 4);
         }
+        // (a family this daemon runs: a pool type of an architecture that is
+        // only a LoRA's label, "wan-loras", names nothing and stays unknown)
         const ModelFamily f = family_from_string(base);
-        if (f == ModelFamily::Unknown) return std::nullopt;
+        if (!family_has_pipeline(f)) return std::nullopt;
         return ModelType{f, role};
     }
 
@@ -152,11 +154,10 @@ struct ModelType {
     // requires each entry to map to exactly one pool, so a family added later
     // fails loudly at boot instead of quietly sharing someone else's budget.
     [[nodiscard]] static std::vector<ModelType> all() {
-        static constexpr ModelFamily kFamilies[] = {
-            ModelFamily::SDXL,  ModelFamily::SD15,  ModelFamily::ZImage,
-            ModelFamily::Flux2, ModelFamily::Anima,
-            ModelFamily::LTX,   ModelFamily::MinimaxH3, ModelFamily::Moss,
-        };
+        // The families this daemon runs: kImageFamilies, then kVideoFamilies
+        // (model_family.hpp; no list of them is written out here).
+        std::vector<ModelFamily> kFamilies(kImageFamilies.begin(), kImageFamilies.end());
+        kFamilies.insert(kFamilies.end(), kVideoFamilies.begin(), kVideoFamilies.end());
         static constexpr ModelRole kRoles[] = {
             ModelRole::Checkpoint, ModelRole::Lora, ModelRole::Bake, ModelRole::Vae,
         };

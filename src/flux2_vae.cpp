@@ -244,7 +244,7 @@ struct RowSource {
     std::function<torch::Tensor(int64_t, int64_t)> produce;
 
     static RowSource held(torch::Tensor x) {
-        RowSource source{x.size(0), x.size(1), x.size(2), x.size(3)};
+        RowSource source{x.size(0), x.size(1), x.size(2), x.size(3), torch::Tensor(), nullptr};
         source.whole = std::move(x);
         return source;
     }
@@ -327,7 +327,7 @@ torch::Tensor upsample_streamed(ConvWrapImpl& up, const torch::Tensor& x) {
 // The upsample of `x` as a source produced on demand, never held: each strip
 // is recomputed from `x` (half the rows, a quarter of the size) when read.
 RowSource upsampled_source(ConvWrapImpl& up, torch::Tensor x) {
-    RowSource source{x.size(0), up.out_ch_, x.size(2) * 2, x.size(3) * 2};
+    RowSource source{x.size(0), up.out_ch_, x.size(2) * 2, x.size(3) * 2, torch::Tensor(), nullptr};
     source.produce = [&up, x = std::move(x)](int64_t a, int64_t b) { return upsample_rows(up, x, a, b); };
     return source;
 }

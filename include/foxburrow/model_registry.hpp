@@ -209,7 +209,9 @@ enum class RenameResult {
 //      like any older row.)
 //   14 Hunyuan Video in diffusers' spelling is told from Flux.1 by its block
 //      counts (it was Flux.1, and its joint blocks alone Qwen).
-inline constexpr int kClassifierRevision = 14;
+//   15 more than forty single blocks is Flux.2 (Dev's 48), whose LoKr has no
+//      width to be told by (it was Hunyuan Video, by the count rule of 14).
+inline constexpr int kClassifierRevision = 15;
 
 // What the classifier makes of a safetensors header: the kind of file, a
 // checkpoint's prediction markers, and a LoRA's architecture. ONE set of

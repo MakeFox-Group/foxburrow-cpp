@@ -103,5 +103,8 @@ They are told by block counts alone: 20 joint + 40 single blocks against Flux.1'
 Video LoRA trained on few enough blocks that its highest index fits Flux.1 is therefore reported as
 Flux.1: the one place where a file can be given a family that is not its own. Joint blocks 0..19 with
 no single stream (Hunyuan Video's twenty, or the first third of Qwen's sixty) are left unnamed.
+More than forty single blocks is Flux.2 (Dev has 48), which is how a Flux.2 file with no measurable
+width (a LoKr) is told from Hunyuan Video. A Flux.1 LoKr has neither a width nor a count of its own
+and is left unnamed.
 
 LyCORIS' `.scalar` is recognised as part of a module's stem and is not applied (ComfyUI does not read it).

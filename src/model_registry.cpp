@@ -486,7 +486,11 @@ std::optional<ModelFamily> lora_family(const LoraFacts& f) {
             L::wide(dbl, mlp, 9216) || L::wide(dbl, mlp, 18432) ||
             L::wide(sgl, {"linear2"}, 12288) || L::wide(sgl, {"linear2"}, 16384) || L::wide(sgl, {"linear2"}, 24576);
         if (flux2) return ModelFamily::Flux2;
-        if (L::top(dbl) >= 19 || L::top(sgl) >= 38) return ModelFamily::HunyuanVideo;   // 20 + 40 blocks; Flux.1 has 19 + 38
+        // By the counts, where no width was measured (a LoKr has none to measure):
+        // more than forty single blocks is Flux.2 Dev's 48 alone; Hunyuan Video
+        // has 20 + 40, Flux.1 19 + 38.
+        if (L::top(sgl) >= 40) return ModelFamily::Flux2;
+        if (L::top(dbl) >= 19 || L::top(sgl) >= 38) return ModelFamily::HunyuanVideo;
         if (L::wide(dbl, attn, 3072) || L::wide(sgl, {"linear1"}, 3072) ||
             L::wide(dbl, mlp, 12288) || L::wide(sgl, {"linear2"}, 15360))
             return ModelFamily::Flux1;
@@ -510,6 +514,8 @@ std::optional<ModelFamily> lora_family(const LoraFacts& f) {
         // Hunyuan Video in diffusers' spelling has these same names at Flux.1's
         // width, and is told by its counts alone, as in its native spelling
         // above: 20 + 40 blocks against Flux.1's 19 + 38.
+        // (and more than forty single blocks is Flux.2 Dev's 48, as above)
+        if (stb && L::top(stb) >= 40) return ModelFamily::Flux2;
         if (stb && (L::top(tb) >= 19 || L::top(stb) >= 38)) return ModelFamily::HunyuanVideo;
         // (joint blocks 0..19 and no single stream: Hunyuan Video's twenty or the
         // first third of Qwen's sixty, and nothing tells)

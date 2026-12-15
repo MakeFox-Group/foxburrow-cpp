@@ -1469,3 +1469,47 @@ Rehearsed 2026-12-14 20:58: old columns put back on the test database, parts 1 a
 test bot stopped, every id equal to what it was, part 2 refused a second run, the test bot started
 on the new build WITH the old columns present (55 model types loaded), part 3 run with it up.
 There are no backup tables any more (the old columns are the backup until part 3).
+
+## 20. Fifth audit round and the Anima step cache (2026-12-14, evening)
+
+Audit of bot 78bdf4fa / engine f04334a2 (Sonnet, unscoped). Fixed:
+
+- **HIGH, cutover:** part 1 ends with a call to the fill, and could be run again between parts 2 and 3,
+  putting the old columns' labels over what the new bot had written. The fill procedure itself now
+  does nothing once `model_types_cutover_done` exists.
+- **Cutover, old alias key:** part 2 dropped the old unique key of `embedding_aliases` before the new
+  one was known to be addable, and left the old bot (which may be started again) without it. The old
+  key now stays until part 3, which drops it before the columns; part 2 names a duplicate
+  `(alias, model_type_id)` before trying the new key.
+- **Cutover, forward after going back:** written at the head of part 2: stop the bot, drop
+  `model_types_cutover_done`, run part 2 again (the old columns are the truth again after the old bot
+  has run).
+- **Web, flagged images:** the video first frame, video reference pictures and the img2img mask were
+  not checked against the content filter's flag (and the mask not against being a video). One loader,
+  `FoxImage.LoadStillInput`, for every image a web request names for a job.
+- **Web limits:** `Generate:GetSettings` gives the caller's limits (not those of a user an admin reads);
+  the page's markup has no limit numbers left; a saved size the account may no longer use snaps to the
+  nearest allowed; dead `isPremium` / `userAccessLevel` removed. `Image:Put` takes Telegram's 20 MB.
+- **Classifier 15:** more than forty single blocks is Flux.2 (a Flux.2 Dev LoKr was Hunyuan Video).
+- **Uploads:** a duplicate is found before a burrow is asked; the draft's CivitAI suggestion is matched
+  through `ResolveAsync`; "ZImage…" names are Z-Image whatever follows; retry comments corrected.
+- **Z-Image failure slot** under a lock.
+
+NOT changed, and why:
+
+- `FoundRevision` stays 13: it is the revision from which an engine names an architecture only where a
+  test found it, not "the newest". Two burrows of different revisions disagreeing is logged and falls
+  back to the label.
+- The several `HttpClient`s for burrow calls (LoRA detail, classify, archive, training) stay separate:
+  they differ in timeout and lifetime, and joining them touches the trainer and the archive, which
+  this work does not otherwise change.
+- The CFG slider spans the bot's own 0 to 99.
+- UI order follows the engine's enum order; `FoxSampler.IsPremium` is always false (older than this work).
+
+**Anima step cache.** The incoherent Anima picture with `anima_furry_domain6` at weight 1 on glucose was
+the First Block Cache: with the cache off the same seed is clean. `decide_skip` moved its baseline on
+every step, so at threshold 0.15 it skipped every step the cap allowed (10 of 20); it now measures
+against the last computed step (engine 1bfb1123), as ComfyUI's First Block Cache, EasyCache and TeaCache
+do. Owner, 12-14: the saving (about 0.4 s a picture) is not worth it; the Anima step cache is OFF on
+every burrow and for every job. Off by default in the engine (27d95af3) and in the configuration files
+of glucose, Maltose and Sucrose (the latter two take effect at their next restart).

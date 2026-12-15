@@ -101,13 +101,10 @@ namespace foxburrow {
 
 namespace {
 
-// The work's job is no longer wanted: the user cancelled it (Cancelled), or the
-// queue failed it from outside, a torch or a preempt (Failed: work_queue.cpp
-// on_job_failed marks its stages so, and the pins they hold are exactly the
-// memory the kill promised). A composite counts once every member has gone.
-// The stage's cancel poll and the runner's failure path both ask this.
 // A failure text from the CUDA runtime or its libraries (cuBLAS, cuDNN, the
-// allocator), or a sticky context fault. "unknown error" is here: on this
+// allocator, the engine's own kernels: native_kernel_residency.cpp prefixes
+// cudaGetErrorString with "native CUDA code"/"native CUDA inventory"), or a
+// sticky context fault. "unknown error" is here: on this
 // fleet it is a transient launch failure, CUDA-class but not sticky
 // (events.hpp is_sticky_gpu_fault says why).
 bool cuda_failure_text(const std::string& m) {
@@ -120,6 +117,8 @@ bool cuda_failure_text(const std::string& m) {
         || m.find("cuDNN") != std::string::npos
         || m.find("CUDNN_STATUS") != std::string::npos
         || m.find("unknown error") != std::string::npos
+        || m.find("native CUDA code ") != std::string::npos
+        || m.find("native CUDA inventory ") != std::string::npos
         || foxburrow::is_sticky_gpu_fault(m);
 }
 
@@ -129,6 +128,11 @@ bool dead_card_text(const std::string& m) {
     return m.find("memory is poisoned (dying context)") != std::string::npos;
 }
 
+// The work's job is no longer wanted: the user cancelled it (Cancelled), or the
+// queue failed it from outside, a torch or a preempt (Failed: work_queue.cpp
+// on_job_failed marks its stages so, and the pins they hold are exactly the
+// memory the kill promised). A composite counts once every member has gone.
+// The stage's cancel poll and the runner's failure path both ask this.
 bool work_withdrawn(const Stage& stage) {
     const auto members = stage.composite_members();
     if (!members.empty())

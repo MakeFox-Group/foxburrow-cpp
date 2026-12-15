@@ -106,6 +106,29 @@ namespace {
 // on_job_failed marks its stages so, and the pins they hold are exactly the
 // memory the kill promised). A composite counts once every member has gone.
 // The stage's cancel poll and the runner's failure path both ask this.
+// A failure text from the CUDA runtime or its libraries (cuBLAS, cuDNN, the
+// allocator), or a sticky context fault. "unknown error" is here: on this
+// fleet it is a transient launch failure, CUDA-class but not sticky
+// (events.hpp is_sticky_gpu_fault says why).
+bool cuda_failure_text(const std::string& m) {
+    return m.find("CUDA error") != std::string::npos
+        || m.find("CUDA_ERROR") != std::string::npos
+        || m.find("cudaError") != std::string::npos
+        || m.find("cudaMalloc") != std::string::npos
+        || m.find("CUBLAS_STATUS") != std::string::npos
+        || m.find("cuBLAS") != std::string::npos
+        || m.find("cuDNN") != std::string::npos
+        || m.find("CUDNN_STATUS") != std::string::npos
+        || m.find("unknown error") != std::string::npos
+        || foxburrow::is_sticky_gpu_fault(m);
+}
+
+// The card's CUDA context is dying: the arena refuses further work
+// (fb::Arena::failed_completion) and the producer-completion path throws this.
+bool dead_card_text(const std::string& m) {
+    return m.find("memory is poisoned (dying context)") != std::string::npos;
+}
+
 bool work_withdrawn(const Stage& stage) {
     const auto members = stage.composite_members();
     if (!members.empty())
@@ -1003,9 +1026,10 @@ void GpuRunner::loop() {
         // "SDXL GPU execution preceded CPU preparation". The runner logged a
         // GPU failure and charged the card's health with it. Such an error is
         // the cancel. A torch/CUDA error (c10::Error), or any error whose text
-        // is a GPU fault (the native-kernel and poisoned-context throws are
-        // plain runtime_errors), still says something about the card, so it
-        // keeps its own path: the offline gate and the health score need it.
+        // is CUDA-class, a dying context or a GPU fault (the native-kernel and
+        // poisoned-context throws are plain runtime_errors), still says
+        // something about the card, so it keeps its own path: the offline
+        // gate, the dead-card bounce and the health score need it.
         auto run_and_finish = [&]() {
             try {
                 run_work();
@@ -1015,9 +1039,8 @@ void GpuRunner::loop() {
                 throw;
             } catch (const std::exception& e) {
                 const std::string what = e.what();
-                if (!w || !work_withdrawn(*w)
-                    || foxburrow::classify_error(what) == foxburrow::ErrorClass::GpuFault
-                    || foxburrow::is_sticky_gpu_fault(what))
+                if (!w || !work_withdrawn(*w) || cuda_failure_text(what) || dead_card_text(what)
+                    || foxburrow::classify_error(what) == foxburrow::ErrorClass::GpuFault)
                     throw;
                 spdlog::info("[gpu-{}] stage {} of withdrawn job {} ended with \"{}\" — "
                              "taken as its cancel", lane_.index(), w->op_tag(), w->job_id(), what);
@@ -1180,10 +1203,7 @@ void GpuRunner::loop() {
             // callers see a nullptr instead and fail on their own terms.)
             // Routed to the CAPACITY BOUNCE
             // below — never a local re-queue, see the branch there.
-            auto is_dead_card = [](const std::string& m) {
-                return m.find("memory is poisoned (dying context)") != std::string::npos;
-            };
-            bool cls_dead = is_dead_card(cls_msg);
+            bool cls_dead = dead_card_text(cls_msg);
             // A CARD THAT WAS ALREADY OFFLINE WHEN THIS FAILURE ARRIVED is a
             // dead card for this work, whatever the text says: a peer lane's
             // sticky fault, the D52 reaper or a hardware fault took it down
@@ -1204,22 +1224,10 @@ void GpuRunner::loop() {
             // first reaches this handler first, so the true offender can
             // arrive second and be bounced as capacity — one extra hop,
             // bounded by the bot's capacity-retry ceiling (round-9 audit).
-            auto cuda_text = [](const std::string& m) {
-                return m.find("CUDA error") != std::string::npos
-                    || m.find("CUDA_ERROR") != std::string::npos
-                    || m.find("cudaError") != std::string::npos
-                    || m.find("cudaMalloc") != std::string::npos
-                    || m.find("CUBLAS_STATUS") != std::string::npos
-                    || m.find("cuBLAS") != std::string::npos
-                    || m.find("cuDNN") != std::string::npos
-                    || m.find("CUDNN_STATUS") != std::string::npos
-                    || m.find("unknown error") != std::string::npos
-                    || foxburrow::is_sticky_gpu_fault(m);
-            };
             const bool card_was_offline =
                 lane_.card().power_status() == Gpu::Power::Offline;
             if (card_was_offline && !cls_dead &&
-                (cls_oom || cls_byte_gate || cuda_text(cls_msg))) {
+                (cls_oom || cls_byte_gate || cuda_failure_text(cls_msg))) {
                 spdlog::warn("[gpu-{}] work failed on a card that was ALREADY offline "
                              "({}) — treated as a dead-card bounce, not as this "
                              "job's own fault: {}",
@@ -1402,7 +1410,7 @@ void GpuRunner::loop() {
                         cls_oom       = is_oom(e2);
                         cls_byte_gate = is_byte_gate(e2);
                         cls_msg       = e2.what();
-                        cls_dead      = is_dead_card(cls_msg);
+                        cls_dead      = dead_card_text(cls_msg);
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "escalating (torch → re-queue → bounce)",
                                      lane_.index(), (*sp)->op_tag(),
@@ -1512,7 +1520,7 @@ void GpuRunner::loop() {
                         cls_oom       = is_oom(e3);
                         cls_byte_gate = is_byte_gate(e3);
                         cls_msg       = e3.what();
-                        cls_dead      = is_dead_card(cls_msg);
+                        cls_dead      = dead_card_text(cls_msg);
                         // Truthful on denial (gate #5 B3): a cooldown-denied
                         // torch left the card exactly as the ladder found it,
                         // and logging it as TORCHED sent the last two
@@ -1556,19 +1564,7 @@ void GpuRunner::loop() {
                     // misleading-forensics failure the narrowing was added to
                     // stop, just one level further in. Name the signatures a
                     // real CUDA/cuBLAS/cuDNN fault actually carries.
-                    const std::string_view what{cls_msg};
-                    const auto has = [&](std::string_view needle) {
-                        return what.find(needle) != std::string_view::npos;
-                    };
-                    const bool cuda_class =
-                        has("CUDA error") || has("CUDA_ERROR") ||
-                        has("cudaError") || has("cudaMalloc") ||
-                        has("CUBLAS_STATUS") || has("cuBLAS") ||
-                        has("cuDNN") || has("CUDNN_STATUS") ||
-                        has("device-side assert") ||
-                        has("illegal memory access") ||
-                        has("misaligned address") ||
-                        has("unknown error");
+                    const bool cuda_class = cuda_failure_text(cls_msg);
                     if (cuda_class) {
                     // FAILURE-INSTANT FORENSICS (2026-08-24 cublas bursts).
                     // CUBLAS_STATUS_INTERNAL_ERROR / "unknown error" from a
@@ -1657,7 +1653,7 @@ void GpuRunner::loop() {
                 // own offline gate runs below this point (round-9 audit).
                 if (!cls_dead &&
                     lane_.card().power_status() == Gpu::Power::Offline &&
-                    (cls_oom || cls_byte_gate || cuda_text(cls_msg))) {
+                    (cls_oom || cls_byte_gate || cuda_failure_text(cls_msg))) {
                     spdlog::warn("[gpu-{}] card went offline during this work's "
                                  "retries ({}) — treated as a dead-card bounce: {}",
                                  lane_.index(), lane_.card().offline_reason(),

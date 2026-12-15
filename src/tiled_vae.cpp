@@ -23,7 +23,13 @@ namespace {
 // any tone difference between two tiles shows there as a line at both edges of
 // the overlap; the cosine's slope is zero at both ends. The interior of a tile
 // (away from any edge) is 1.0.
-torch::Tensor make_feather_1d(int n, int overlap, torch::Device device) {
+//
+// Only a side with a neighbouring tile fades (`fade_start`, `fade_end`): a side
+// on the picture's border keeps full weight. The cosine starts near (pi/o)^2/4,
+// so two fading sides meeting in a picture corner, where no other tile adds
+// weight, would fall under the divide's clamp and grey the corner.
+torch::Tensor make_feather_1d(int n, int overlap, torch::Device device,
+                              bool fade_start = true, bool fade_end = true) {
     auto mask = torch::ones({n}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
     if (overlap <= 0) return mask;
     const int o = std::min(overlap, n / 2);
@@ -31,10 +37,25 @@ torch::Tensor make_feather_1d(int n, int overlap, torch::Device device) {
                              torch::TensorOptions().dtype(torch::kFloat32).device(device))
                  .slice(0, 1, o + 1);  // [o], excludes 0
     auto ramp = t.mul(std::numbers::pi).cos_().mul_(-0.5f).add_(0.5f);
-    mask.slice(0, 0, o) = ramp;
-    mask.slice(0, n - o, n) = ramp.flip({0});
+    if (fade_start) mask.slice(0, 0, o) = ramp;
+    if (fade_end) mask.slice(0, n - o, n) = ramp.flip({0});
     return mask;
 }
+
+// The four 1-D feathers of one axis, by (fades at its start, fades at its end).
+struct AxisFeathers {
+    torch::Tensor masks[2][2];
+    AxisFeathers(int n, int overlap, torch::Device device) {
+        for (int start = 0; start < 2; ++start)
+            for (int end = 0; end < 2; ++end)
+                masks[start][end] = make_feather_1d(n, overlap, device, start, end);
+    }
+    // For the tile starting at `start` of `extent`, `tile` long: a side fades
+    // only where another tile overlaps it.
+    const torch::Tensor& at(int start, int tile, int extent) const {
+        return masks[start > 0][start + tile < extent];
+    }
+};
 
 // Per-axis tile starts, shared by the decode and encode cores (which had identical copies
 // differing only in the stride floor: decode works on the LATENT lattice so its floor is 1,
@@ -125,10 +146,8 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
     // Rectangular feather sized to the ACTUAL (tile_h × tile_w) tile. Every
     // emitted tile is exactly this size because compute_starts shifts the
     // last tile back to fit (the start clamps to extent-tile, never past).
-    auto feather_h = make_feather_1d(tile_h * image_scale, overlap * image_scale, device);
-    auto feather_w = make_feather_1d(tile_w * image_scale, overlap * image_scale, device);
-    auto feather_2d = feather_h.unsqueeze(1) * feather_w.unsqueeze(0);
-    auto feather_4d = feather_2d.unsqueeze(0).unsqueeze(0);
+    const AxisFeathers feather_h(tile_h * image_scale, overlap * image_scale, device);
+    const AxisFeathers feather_w(tile_w * image_scale, overlap * image_scale, device);
 
     // Flatten the 2-D tile grid into a 1-D list so we can chunk it by tile_batch.
     struct TilePos { int sh, sw; };
@@ -172,6 +191,8 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
                 auto img_tile = img_group.slice(0, k * B, (k + 1) * B);
                 const int sh_i = tiles[t].sh * image_scale;
                 const int sw_i = tiles[t].sw * image_scale;
+                const auto feather_4d = (feather_h.at(tiles[t].sh, tile_h, Hl).unsqueeze(1)
+                    * feather_w.at(tiles[t].sw, tile_w, Wl).unsqueeze(0)).unsqueeze(0).unsqueeze(0);
                 accum.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
                      += img_tile * feather_4d;
                 weights.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
@@ -345,10 +366,8 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
     auto weights = torch::zeros({1, 1, Hl, Wl},
                                 torch::TensorOptions().dtype(torch::kFloat32).device(dev));
 
-    auto feather_h = make_feather_1d(tile_h / 8, overlap / 8, dev);
-    auto feather_w = make_feather_1d(tile_w / 8, overlap / 8, dev);
-    auto feather_2d = feather_h.unsqueeze(1) * feather_w.unsqueeze(0);
-    auto feather_4d = feather_2d.unsqueeze(0).unsqueeze(0);
+    const AxisFeathers feather_h(tile_h / 8, overlap / 8, dev);
+    const AxisFeathers feather_w(tile_w / 8, overlap / 8, dev);
 
     struct TilePos { int sh, sw; };
     std::vector<TilePos> tiles;
@@ -388,6 +407,8 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
                 auto z_tile = z_group.slice(0, k * B, (k + 1) * B);
                 const int sh_l = tiles[t].sh / 8;
                 const int sw_l = tiles[t].sw / 8;
+                const auto feather_4d = (feather_h.at(tiles[t].sh, tile_h, Hi).unsqueeze(1)
+                    * feather_w.at(tiles[t].sw, tile_w, Wi).unsqueeze(0)).unsqueeze(0).unsqueeze(0);
                 accum.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
                      += z_tile * feather_4d;
                 weights.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)

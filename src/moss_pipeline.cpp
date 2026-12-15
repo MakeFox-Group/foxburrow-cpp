@@ -2529,10 +2529,11 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     if (vae && request.vae_tile_size > 0) tiles = {request.vae_tile_size};
     else if (vae) {
         const int extent = std::max(latent_w, latent_h);
-        // Never below 32 latent units (256 px): the FLUX.2 VAE's mid-block
-        // attention sees one tile at a time, and smaller tiles (whose 8-unit
-        // overlap collapses to a sliver) leave a visible square grid. Memory
-        // short of a 32 tile is made by eviction, not by smaller tiles.
+        // The whole picture first: the streamed VAE (row_streaming.hpp) needs
+        // only a few full activations, so it fits most of the time and gives
+        // the untiled result. Tiles are the fallback, never below 32 latent
+        // units (256 px): every tile still has its own GroupNorm statistics
+        // and middle block, so many small tiles show more seams.
         for (int tile = extent / 2; tile >= kMossMinVaeTile; tile /= 2) tiles.push_back(tile);
     }
     const auto* dispatcher = dispatcher_for_generate();

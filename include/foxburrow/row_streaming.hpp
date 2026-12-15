@@ -9,10 +9,12 @@
 // 2026-12-15). Streaming runs the network LAYER BY LAYER over the whole
 // picture instead, each convolution in horizontal strips that read a halo of
 // rows above and below, and each GroupNorm with the statistics of the whole
-// tensor. The result is the untiled network's, up to rounding, while only
-// about two full activations of the current level are alive at once (no
-// layer's whole-picture temporaries: no normalised copy, no activation copy,
-// no im2col of the full tensor).
+// tensor. The result is the untiled network's, up to rounding, while only the
+// layer's own inputs and outputs are alive: two full activations in a plain
+// resnet, three where a shortcut changes the channels, input plus output at an
+// upsample (no normalised copy, no activation copy, no im2col of the full
+// tensor). At 2048 x 2048 in fp32 the FLUX.2 decoder peaks near 9 GiB, its
+// encoder near 5 GiB.
 //
 // The helpers work on [B, C, H, W] tensors on CUDA, the CPU or Meta (a
 // metadata replay prices them like any other operator sequence).
@@ -22,6 +24,7 @@
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <cstdint>
 #include <utility>
 
@@ -35,20 +38,33 @@ inline int64_t strip_rows(int64_t rows) {
 }
 
 // Per-(sample, group) mean and reciprocal standard deviation of `x` over the
-// WHOLE tensor, as GroupNorm computes them (biased variance, in fp32).
+// WHOLE tensor, as GroupNorm computes them (biased variance).
 struct GroupStats {
     torch::Tensor mean;   // [B, G, 1, 1, 1]
     torch::Tensor rstd;   // [B, G, 1, 1, 1]
 };
 
+// For each strip [r0, r1) of `rows` rows, `body(r0, r1)`.
+template <typename Body>
+void for_strips(int64_t rows, Body&& body);
+
+// Two passes, both through operators with Meta kernels so a replay prices them
+// (at::var_mean has none): the mean over the whole tensor (a reduction, no
+// temporary), then the squared deviations summed strip by strip in fp32 (only
+// strip-sized temporaries; two-pass, so no cancellation).
 inline GroupStats group_stats(const torch::Tensor& x, const nn::GroupNormImpl& norm) {
-    const auto B = x.size(0);
+    if (x.scalar_type() != at::kFloat)
+        throw std::logic_error("row_streaming::group_stats: fp32 activations only");
+    const auto B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const auto G = norm.num_groups_;
-    const auto grouped = x.reshape({B, G, -1});
-    const auto computed = grouped.scalar_type() == at::kFloat || grouped.scalar_type() == at::kDouble
-        ? grouped : grouped.to(at::kFloat);
-    auto [var, mean] = at::var_mean(computed, {2}, /*correction=*/0, /*keepdim=*/false);
-    return {mean.view({B, G, 1, 1, 1}), var.add_(norm.eps_).rsqrt_().view({B, G, 1, 1, 1})};
+    const auto mean = x.reshape({B, G, -1}).mean({2}).view({B, G, 1, 1, 1});
+    auto sum = torch::zeros({B, G}, x.options());
+    for_strips(H, [&](int64_t r0, int64_t r1) {
+        sum.add_(x.narrow(2, r0, r1 - r0).reshape({B, G, C / G, r1 - r0, W}).sub(mean)
+                     .square_().sum({2, 3, 4}));
+    });
+    const double count = static_cast<double>(C / G) * static_cast<double>(H) * static_cast<double>(W);
+    return {mean, sum.div_(count).add_(norm.eps_).rsqrt_().view({B, G, 1, 1, 1})};
 }
 
 // `rows` (a strip of the tensor `stats` were taken from) normalised with those
@@ -56,10 +72,12 @@ inline GroupStats group_stats(const torch::Tensor& x, const nn::GroupNormImpl& n
 // the strip's size and dtype.
 inline torch::Tensor group_norm_rows(const torch::Tensor& rows, const nn::GroupNormImpl& norm,
                                      const GroupStats& stats, bool silu) {
+    // (an at-output norm LoRA changes the affine: none exists on a VAE, and a
+    // streamed norm that ignored one would be silently wrong)
+    if (!norm.loras.empty()) throw std::logic_error("row_streaming::group_norm_rows: norm LoRAs are not streamed");
     const auto B = rows.size(0), C = rows.size(1), h = rows.size(2), w = rows.size(3);
     const auto G = norm.num_groups_;
-    auto y = rows.reshape({B, G, C / G, h, w}).sub(stats.mean.to(rows.scalar_type()))
-                 .mul_(stats.rstd.to(rows.scalar_type())).view({B, C, h, w});
+    auto y = rows.reshape({B, G, C / G, h, w}).sub(stats.mean).mul_(stats.rstd).view({B, C, h, w});
     if (norm.affine_) y.mul_(norm.weight.view({1, C, 1, 1})).add_(norm.bias.view({1, C, 1, 1}));
     if (silu) at::silu_(y);
     return y;
@@ -77,7 +95,6 @@ torch::Tensor conv_rows(nn::Conv2dImpl& conv, int64_t rows, int64_t r0, int64_t 
     return conv.forward(input(a, b)).narrow(2, r0 - a, r1 - r0);
 }
 
-// For each strip [r0, r1) of `rows` rows, `body(r0, r1)`.
 template <typename Body>
 void for_strips(int64_t rows, Body&& body) {
     const auto step = strip_rows(rows);

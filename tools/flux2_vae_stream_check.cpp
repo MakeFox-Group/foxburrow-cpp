@@ -1,6 +1,6 @@
 // flux2_vae_stream_check — the streamed FLUX.2 VAE (MOSS) against the plain one.
 //
-//   flux2_vae_stream_check VAE.safetensors IMAGE OUT_PREFIX [TILE] [cpu|cuda]
+//   flux2_vae_stream_check VAE.safetensors IMAGE OUT_PREFIX [TILE]
 //
 // Encodes IMAGE (cropped to a multiple of 16) and decodes the latent four ways:
 // plain (the whole network at once), streamed (forward_streamed), and tiled at
@@ -9,8 +9,8 @@
 // against plain and its metadata-replay peak (what the scheduler is told it
 // needs), and writes OUT_PREFIX_{plain,streamed,tiled}.png. The encoder is
 // compared the same way (plain vs streamed latent). Run on a card with room
-// for the plain decode of IMAGE, or on the CPU (`cpu`: slow, but it needs no
-// card, e.g. on a burrow whose cards the daemon holds).
+// for the plain decode of IMAGE (cuda:0; the metadata planning it runs first
+// needs a card, so there is no CPU mode).
 
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/image_io.hpp"
@@ -62,7 +62,7 @@ torch::Tensor run(const char* name, Flux2VAE& real, Flux2VAE& meta, const torch:
     auto plan = std::make_shared<StageResourcePlan>();
     std::size_t peak = 0;
     {
-        MetaOperatorPlanningScope operators(cuda ? 0 : -1, *plan, std::size_t{64} << 30);
+        MetaOperatorPlanningScope operators(0, *plan, std::size_t{64} << 30);
         MetaAllocationTraceScope trace(512, true);
         (void)f(meta, torch::empty(input.sizes(), input.options().device(torch::kMeta)));
         peak = trace.peak_bytes();
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
     }
     torch::NoGradGuard no_grad;
     const int tile = argc > 4 ? std::stoi(argv[4]) : 32;
-    const auto device = argc > 5 && std::string(argv[5]) == "cpu" ? torch::Device(torch::kCPU) : torch::Device(torch::kCUDA);
+    const auto device = torch::Device(torch::kCUDA, 0);
 
     auto file = SafetensorsFile::open(argv[1]);
     Flux2VAE vae;

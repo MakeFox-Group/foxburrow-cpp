@@ -30,6 +30,10 @@
 #include "foxburrow/vae_common.hpp"
 #include "foxburrow/row_streaming.hpp"
 
+#include <functional>
+#include <stdexcept>
+#include <utility>
+
 #include <spdlog/spdlog.h>
 
 namespace foxburrow {
@@ -232,28 +236,55 @@ torch::Tensor Flux2VAEUpBlockImpl::forward(const torch::Tensor& x) {
 namespace {
 namespace rs = row_streaming;
 
-// One resnet over the whole of `x` (which it may update in place and return).
-torch::Tensor resnet_streamed(Flux2VAEResnetImpl& r, torch::Tensor x) {
-    const auto B = x.size(0), H = x.size(2), W = x.size(3);
-    const auto stats1 = rs::group_stats(x, *r.norm1);
-    auto h = torch::empty({B, r.out_ch_, H, W}, x.options());
-    rs::for_strips(H, [&](int64_t r0, int64_t r1) {
-        h.narrow(2, r0, r1 - r0).copy_(rs::conv_rows(*r.conv1, H, r0, r1, 1, [&](int64_t a, int64_t b) {
-            return rs::group_norm_rows(x.narrow(2, a, b - a), *r.norm1, stats1, /*silu=*/true);
-        }));
-    });
-    const auto stats2 = rs::group_stats(h, *r.norm2);
+// A streamed layer's input: a tensor held whole, or one produced strip by
+// strip on demand (`produce(a, b)`: rows [a, b)) and never held.
+struct RowSource {
+    int64_t B = 0, C = 0, H = 0, W = 0;
+    torch::Tensor whole;
+    std::function<torch::Tensor(int64_t, int64_t)> produce;
+
+    static RowSource held(torch::Tensor x) {
+        RowSource source{x.size(0), x.size(1), x.size(2), x.size(3)};
+        source.whole = std::move(x);
+        return source;
+    }
+    torch::Tensor rows(int64_t a, int64_t b) const {
+        return whole.defined() ? whole.narrow(2, a, b - a) : produce(a, b);
+    }
+    // Drops this source's hold on its tensor (or on what produces it).
+    void release() { whole = torch::Tensor(); produce = nullptr; }
+};
+
+// One resnet over the whole of `x`. With no shortcut the residual is x
+// itself, which must be held: its tensor is updated in place and returned.
+// With a shortcut the input is read in one pass (conv1 and conv_shortcut
+// together) and released before the second: it may be produced on demand.
+torch::Tensor resnet_streamed(Flux2VAEResnetImpl& r, RowSource x) {
+    const auto B = x.B, H = x.H, W = x.W;
     const bool shortcut = r.in_ch_ != r.out_ch_;
-    // With no shortcut the residual is x itself: conv2 reads only h, so its
-    // strips are added into x as they come (h + x, as forward adds them).
-    auto out = shortcut ? torch::empty({B, r.out_ch_, H, W}, x.options()) : x;
+    if (!shortcut && !x.whole.defined())
+        throw std::logic_error("flux2 resnet_streamed: a resnet without a shortcut needs its input held");
+    const auto stats1 = rs::group_stats(B, x.C, H, W, *r.norm1, [&](int64_t a, int64_t b) { return x.rows(a, b); });
+    auto h = torch::empty({B, r.out_ch_, H, W}, x.whole.defined() ? x.whole.options() : stats1.mean.options());
+    auto out = shortcut ? torch::empty({B, r.out_ch_, H, W}, h.options()) : x.whole;
     rs::for_strips(H, [&](int64_t r0, int64_t r1) {
-        auto y = rs::conv_rows(*r.conv2, H, r0, r1, 1, [&](int64_t a, int64_t b) {
+        torch::Tensor input;
+        int64_t first = 0;
+        h.narrow(2, r0, r1 - r0).copy_(rs::conv_rows(*r.conv1, H, r0, r1, 1, [&](int64_t a, int64_t b) {
+            input = x.rows(a, b);
+            first = a;
+            return rs::group_norm_rows(input, *r.norm1, stats1, /*silu=*/true);
+        }));
+        // (conv2(h) is added to this below: shortcut + h, the same sum as forward's h + shortcut)
+        if (shortcut)
+            out.narrow(2, r0, r1 - r0).copy_(r.conv_shortcut->forward(input.narrow(2, r0 - first, r1 - r0)));
+    });
+    if (shortcut) x.release();
+    const auto stats2 = rs::group_stats(h, *r.norm2);
+    rs::for_strips(H, [&](int64_t r0, int64_t r1) {
+        out.narrow(2, r0, r1 - r0).add_(rs::conv_rows(*r.conv2, H, r0, r1, 1, [&](int64_t a, int64_t b) {
             return rs::group_norm_rows(h.narrow(2, a, b - a), *r.norm2, stats2, /*silu=*/true);
-        });
-        auto target = out.narrow(2, r0, r1 - r0);
-        if (shortcut) target.copy_(y.add_(r.conv_shortcut->forward(x.narrow(2, r0, r1 - r0))));
-        else target.add_(y);
+        }));
     });
     return out;
 }
@@ -274,18 +305,31 @@ torch::Tensor norm_out_streamed(nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, i
 // Nearest 2x upsample → conv3x3 over the whole of `x`, never holding the
 // upsampled tensor whole: each output strip upsamples only the source rows its
 // halo reaches.
+// Output rows [r0, r1) of the nearest 2x upsample → conv3x3 of `x`.
+torch::Tensor upsample_rows(ConvWrapImpl& up, const torch::Tensor& x, int64_t r0, int64_t r1) {
+    return rs::conv_rows(*up.conv, x.size(2) * 2, r0, r1, 1, [&](int64_t a, int64_t b) {
+        const auto s0 = a / 2, s1 = (b + 1) / 2;   // the source rows rows [a, b) repeat
+        auto doubled = at::upsample_nearest2d(x.narrow(2, s0, s1 - s0), c10::nullopt,
+                                              std::vector<double>{2.0, 2.0});
+        return doubled.narrow(2, a - 2 * s0, b - a);
+    });
+}
+
 torch::Tensor upsample_streamed(ConvWrapImpl& up, const torch::Tensor& x) {
     const auto B = x.size(0), H2 = x.size(2) * 2, W = x.size(3);
     auto out = torch::empty({B, up.out_ch_, H2, W * 2}, x.options());
     rs::for_strips(H2, [&](int64_t r0, int64_t r1) {
-        out.narrow(2, r0, r1 - r0).copy_(rs::conv_rows(*up.conv, H2, r0, r1, 1, [&](int64_t a, int64_t b) {
-            const auto s0 = a / 2, s1 = (b + 1) / 2;   // the source rows rows [a, b) repeat
-            auto doubled = at::upsample_nearest2d(x.narrow(2, s0, s1 - s0), c10::nullopt,
-                                                  std::vector<double>{2.0, 2.0});
-            return doubled.narrow(2, a - 2 * s0, b - a);
-        }));
+        out.narrow(2, r0, r1 - r0).copy_(upsample_rows(up, x, r0, r1));
     });
     return out;
+}
+
+// The upsample of `x` as a source produced on demand, never held: each strip
+// is recomputed from `x` (half the rows, a quarter of the size) when read.
+RowSource upsampled_source(ConvWrapImpl& up, torch::Tensor x) {
+    RowSource source{x.size(0), up.out_ch_, x.size(2) * 2, x.size(3) * 2};
+    source.produce = [&up, x = std::move(x)](int64_t a, int64_t b) { return upsample_rows(up, x, a, b); };
+    return source;
 }
 
 // The encoder's stride-2 downsample (zero row/column added at the bottom and
@@ -322,7 +366,7 @@ torch::Tensor Flux2VAEEncoderImpl::forward_streamed(const torch::Tensor& x) {
     for (size_t i = 0; i < down_blocks->size(); ++i) {
         auto* blk = down_blocks[i]->as<Flux2VAEDownBlockImpl>();
         for (size_t j = 0; j < blk->resnets->size(); ++j)
-            h = resnet_streamed(*blk->resnets[j]->as<Flux2VAEResnetImpl>(), std::move(h));
+            h = resnet_streamed(*blk->resnets[j]->as<Flux2VAEResnetImpl>(), RowSource::held(std::move(h)));
         if (blk->with_downsample_) h = downsample_streamed(*blk->downsamplers[0]->as<ConvWrapImpl>(), h);
     }
     // The middle block on the whole /8 latent, as forward: its attention sees
@@ -337,12 +381,25 @@ torch::Tensor Flux2VAEDecoderImpl::forward_streamed(const torch::Tensor& z) {
     auto h = conv_in->forward(z);
     // The middle block on the whole /8 latent, as forward (global attention).
     h = mid_block->forward(h);
+    // An upsample is made only when the next layer needs it held: a resnet
+    // that changes the channels reads it strip by strip as it is produced
+    // (at the last level that is the largest tensor the decoder would hold).
+    ConvWrapImpl* upsample = nullptr;
     for (size_t i = 0; i < up_blocks->size(); ++i) {
         auto* blk = up_blocks[i]->as<Flux2VAEUpBlockImpl>();
-        for (size_t j = 0; j < blk->resnets->size(); ++j)
-            h = resnet_streamed(*blk->resnets[j]->as<Flux2VAEResnetImpl>(), std::move(h));
-        if (blk->with_upsample_) h = upsample_streamed(*blk->upsamplers[0]->as<ConvWrapImpl>(), h);
+        for (size_t j = 0; j < blk->resnets->size(); ++j) {
+            auto& resnet = *blk->resnets[j]->as<Flux2VAEResnetImpl>();
+            if (upsample && resnet.in_ch_ != resnet.out_ch_) {
+                h = resnet_streamed(resnet, upsampled_source(*upsample, std::move(h)));
+                upsample = nullptr;
+                continue;
+            }
+            if (upsample) h = upsample_streamed(*std::exchange(upsample, nullptr), h);
+            h = resnet_streamed(resnet, RowSource::held(std::move(h)));
+        }
+        if (blk->with_upsample_) upsample = blk->upsamplers[0]->as<ConvWrapImpl>();
     }
+    if (upsample) h = upsample_streamed(*upsample, h);
     return norm_out_streamed(*conv_norm_out, *conv_out, 3, h);
 }
 

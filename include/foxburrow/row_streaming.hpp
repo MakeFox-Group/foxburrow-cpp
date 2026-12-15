@@ -11,10 +11,11 @@
 // rows above and below, and each GroupNorm with the statistics of the whole
 // tensor. The result is the untiled network's, up to rounding, while only the
 // layer's own inputs and outputs are alive: two full activations in a plain
-// resnet, three where a shortcut changes the channels, input plus output at an
-// upsample (no normalised copy, no activation copy, no im2col of the full
-// tensor). At 2048 x 2048 in fp32 the FLUX.2 decoder peaks near 9 GiB, its
-// encoder near 5 GiB.
+// resnet, three where a shortcut changes the channels (no normalised copy, no
+// activation copy, no im2col of the full tensor). A layer's input can also be
+// produced strip by strip and never held (the FLUX.2 decoder's upsample feeding
+// a resnet that changes the channels): at 2048 x 2048 in fp32 its decoder then
+// peaks near 6 GiB, its encoder near 5 GiB.
 //
 // The helpers work on fp32 [B, C, H, W] tensors on CUDA or Meta (a metadata
 // replay prices them like any other operator sequence).
@@ -48,23 +49,42 @@ struct GroupStats {
 template <typename Body>
 void for_strips(int64_t rows, Body&& body);
 
-// Two passes, both through operators with Meta kernels so a replay prices them
-// (at::var_mean has none): the mean over the whole tensor (a reduction, no
-// temporary), then the squared deviations summed strip by strip in fp32 (only
-// strip-sized temporaries; two-pass, so no cancellation).
-inline GroupStats group_stats(const torch::Tensor& x, const nn::GroupNormImpl& norm) {
-    if (x.scalar_type() != at::kFloat)
-        throw std::logic_error("row_streaming::group_stats: fp32 activations only");
-    const auto B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+// GroupNorm's statistics of a [B, C, H, W] fp32 tensor that `rows(a, b)`
+// hands over strip by strip (rows [a, b)), so the tensor need never be held
+// whole. One pass, through operators with Meta kernels (at::var_mean has
+// none): each strip's deviations from a per-group shift (the first strip's
+// mean, near the true one, so the subtraction below cancels nothing) are
+// summed, and squared and summed, in fp64. Only strip-sized temporaries.
+template <typename Rows>
+GroupStats group_stats(int64_t B, int64_t C, int64_t H, int64_t W, const nn::GroupNormImpl& norm, Rows&& rows) {
     const auto G = norm.num_groups_;
-    const auto mean = x.reshape({B, G, -1}).mean({2}).view({B, G, 1, 1, 1});
-    auto sum = torch::zeros({B, G}, x.options());
+    torch::Tensor shift, sum, squares;
     for_strips(H, [&](int64_t r0, int64_t r1) {
-        sum.add_(x.narrow(2, r0, r1 - r0).reshape({B, G, C / G, r1 - r0, W}).sub(mean)
-                     .square_().sum({2, 3, 4}));
+        const torch::Tensor strip = rows(r0, r1);
+        if (strip.scalar_type() != at::kFloat)
+            throw std::logic_error("row_streaming::group_stats: fp32 activations only");
+        // (a view: it only splits the channels, so a strip of a held tensor is not copied)
+        auto grouped = strip.reshape({B, G, C / G, r1 - r0, W});
+        if (!shift.defined()) {
+            shift = grouped.mean({2, 3, 4}, /*keepdim=*/true);
+            sum = torch::zeros({B, G}, strip.options().dtype(at::kDouble));
+            squares = torch::zeros({B, G}, strip.options().dtype(at::kDouble));
+        }
+        auto deviation = grouped.sub(shift);
+        sum.add_(deviation.sum({2, 3, 4}, /*keepdim=*/false, at::kDouble));
+        squares.add_(deviation.square_().sum({2, 3, 4}, /*keepdim=*/false, at::kDouble));
     });
     const double count = static_cast<double>(C / G) * static_cast<double>(H) * static_cast<double>(W);
-    return {mean, sum.div_(count).add_(norm.eps_).rsqrt_().view({B, G, 1, 1, 1})};
+    auto offset = sum.div_(count);                        // E[x - shift]
+    auto variance = squares.div_(count).sub_(offset.square()).clamp_min_(0.0);
+    auto mean = offset.to(at::kFloat).view({B, G, 1, 1, 1}).add_(shift.view({B, G, 1, 1, 1}));
+    return {mean, variance.add_(norm.eps_).rsqrt_().to(at::kFloat).view({B, G, 1, 1, 1})};
+}
+
+// The same of a tensor held whole.
+inline GroupStats group_stats(const torch::Tensor& x, const nn::GroupNormImpl& norm) {
+    return group_stats(x.size(0), x.size(1), x.size(2), x.size(3), norm,
+                       [&](int64_t a, int64_t b) { return x.narrow(2, a, b - a); });
 }
 
 // `rows` (a strip of the tensor `stats` were taken from) normalised with those

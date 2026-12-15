@@ -921,7 +921,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     std::string lora_label;   // joined active LoRA names → APPLY_LORA timing row model field
     // Each installed LoRA's "could not be applied" slot (ZImageLora::failure):
     // read after every forward, where a failure fails the job.
-    std::vector<std::shared_ptr<std::string>> lora_failures;
+    std::vector<std::shared_ptr<ZImageLoraFailure>> lora_failures;
     {
         std::vector<ZImageLora> dit_loras;
         dit_loras.reserve(req.resolved_loras.size());
@@ -1005,8 +1005,8 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
         // inside the streamed forward): the job asked for it and does not get a
         // picture without it.
         for (const auto& failure : lora_failures)
-            if (failure && !failure->empty())
-                throw std::runtime_error("a Z-Image LoRA could not be applied: " + *failure);
+            if (failure && failure->failed())
+                throw std::runtime_error("a Z-Image LoRA could not be applied: " + failure->text());
         nan_flags[2] += torch::isnan(raw).any().to(torch::kFloat32);
         // Tongyi-MAI pipeline NEGATES the model output before the Euler step
         // (`noise_pred = -noise_pred`). The DiT is trained to predict the

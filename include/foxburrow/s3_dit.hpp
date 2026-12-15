@@ -7,6 +7,7 @@
 #include "foxburrow/qwen3_encoder.hpp"   // for RMSNorm
 #include "foxburrow/safetensors.hpp"
 
+#include <mutex>
 #include <torch/torch.h>
 
 #include <filesystem>
@@ -22,6 +23,20 @@ namespace foxburrow {
 // One target of one main block that a LoRA file has an adapter for: which of
 // the applier's targets (an index into its table), and the stem the file hangs
 // the adapter on.
+// Why a LoRA could not be applied, the first reason: written by whichever thread
+// loads a block (the block stream's own) and read by the sampler's after the
+// forward, so it is kept under a lock.
+class ZImageLoraFailure {
+public:
+    bool failed() const { std::lock_guard lock(mutex_); return !text_.empty(); }
+    std::string text() const { std::lock_guard lock(mutex_); return text_; }
+    // (the first failure is the one reported)
+    void set(std::string text) { std::lock_guard lock(mutex_); if (text_.empty()) text_ = std::move(text); }
+private:
+    mutable std::mutex mutex_;
+    std::string text_;
+};
+
 struct ZImageLoraTarget {
     int target = 0;
     std::string stem;
@@ -40,7 +55,7 @@ struct ZImageLora {
     // Why this LoRA could not be applied to some block, if it could not: set by
     // the applier (which runs inside a streamed forward and must not throw
     // there) and read by the pipeline after the forward, which fails the job.
-    std::shared_ptr<std::string> failure = std::make_shared<std::string>();
+    std::shared_ptr<ZImageLoraFailure> failure = std::make_shared<ZImageLoraFailure>();
 };
 
 // What a LoRA file has for the Z-Image applier, filled into `lora.layers`:

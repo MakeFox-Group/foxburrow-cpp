@@ -90,11 +90,11 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
                                     int dim,
                                     const std::string& lora_name,
                                     const std::string& block_name,
-                                    std::string& failure)
+                                    ZImageLoraFailure& failure)
 {
     torch::NoGradGuard ng;
     // (a LoRA that has already failed on a block is not worked on again: its job is over)
-    if (!failure.empty() || targets.empty()) return;
+    if (failure.failed() || targets.empty()) return;
     // Accrue the time spent applying this LoRA to this block into the stage's
     // LoRA total — flushed as one APPLY_LORA row by stage_dit_sample.
     struct LoraApplyTimer {
@@ -105,8 +105,9 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         }
     } _lora_timer;
     const auto fail = [&](const std::string& why) {
-        failure = "lora '" + lora_name + "', block " + block_name + ": " + why;
-        spdlog::warn("zimage {}; the job fails when this forward has returned", failure);
+        const std::string text = "lora '" + lora_name + "', block " + block_name + ": " + why;
+        failure.set(text);
+        spdlog::warn("zimage {}; the job fails when this forward has returned", text);
     };
     auto fmt_sizes = [](c10::IntArrayRef sizes) {
         std::string r = "[";
@@ -194,7 +195,7 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
     } catch (const std::exception& e) {
         // (a bake already added stays: the block is run once more as it is, and
         // the job is failed after this forward)
-        if (failure.empty()) fail(std::string("could not be applied (") + e.what() + ")");
+        if (!failure.failed()) fail(std::string("could not be applied (") + e.what() + ")");
         return;
     }
 
@@ -311,8 +312,7 @@ void apply_block_loras(torch::nn::Module& block,
             }
         }
         if (dim <= 0) {
-            if (lora.failure->empty())
-                *lora.failure = "lora '" + lora.name + "', block " + block_prefix + ": its attention.qkv weight is not loaded";
+            lora.failure->set("lora '" + lora.name + "', block " + block_prefix + ": its attention.qkv weight is not loaded");
             continue;
         }
         apply_one_zimage_lora_to_block(block, lora.layers[layer], WeightSource(*lora.bag), lora.scale,

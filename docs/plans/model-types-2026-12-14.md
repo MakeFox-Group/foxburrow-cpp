@@ -1513,3 +1513,30 @@ against the last computed step (engine 1bfb1123), as ComfyUI's First Block Cache
 do. Owner, 12-14: the saving (about 0.4 s a picture) is not worth it; the Anima step cache is OFF on
 every burrow and for every job. Off by default in the engine (27d95af3) and in the configuration files
 of glucose, Maltose and Sucrose (the latter two take effect at their next restart).
+
+## 21. DONE ON PROD (2026-12-14, 22:13 to 22:25 CST); what changed after section 19
+
+Section 19's order held, with these differences:
+
+- Part 2 keeps the old alias key and only adds the new one; part 3 drops the old key with the old
+  columns. Part 2 run after part 3 says the cutover is finished. The fill names every unmapped
+  value at once.
+- `model_types.lora_allow_request` (owner, 12-14; default 1): `/request` and an upload's Submit
+  decline a LoRA whose base model's row has 0 (not a LoRA trained here). Read from the real row.
+- Owner, 12-14: the bot does NOT look at the database's schema or the cutover's state, and never
+  refuses to run in the middle of an update. `RequireCutoverAsync` (added on an audit's word) and
+  the start-up ENUM comparison were both removed. Guards live in the SQL files only.
+- Prod had one base model name the file lacked, `Kolors` (a test install on glucose that the prod
+  bot registered by itself: prod `lora_info` 40352). Row 57 was added to part 1.
+
+Prod, measured: part 1 0.6 s (bot up), part 2 0.37 s (bot stopped, marker 04:13:34 UTC), bot
+started 22:14:41 CST on `d8415817` ("Model types: 56 loaded"), part 3 2.4 s (bot up). After it:
+no old column, no helper table, 5 foreign keys, `uk_alias_scope` only. Owner: part 3 is run
+straight after the bot is seen up, without waiting for a second word.
+
+Engine `4787983c` on all five burrows the same evening, each checked by the running binary's
+hash: glucose 21:52, sucrose 22:03, maltose 22:06, carbohydrate 22:09, LLM VM 22:31. The Anima
+step cache is off on all of them (configuration, and the request field no longer turns it on).
+
+Open for the owner: prod LoRA 40352 (the test install) to remove or keep; an unknown base model's
+LoRA runs where the engine finds it fits, with no warning (designed fallback).

@@ -1353,9 +1353,9 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // single-trajectory residual assumption the cache relies on. The lambda sets branch (cond/
     // uncond) + step per forward; the DiT reads the active cache via the thread-local scope below.
     foxburrow::FBCache fbc = foxburrow::make_fbcache();
-    // A per-request "fbcache" override wins over the [anima] INI default, as for H3.
-    const bool fbcache_on = req.fbcache_override >= 0 ? req.fbcache_override == 1
-                                                     : foxburrow::fbcache_enabled();
+    // The [anima] setting alone decides (owner, 2026-12-14: the Anima step cache is off for every
+    // job on every burrow). A request's "fbcache" field does not turn it on here; H3 still reads it.
+    const bool fbcache_on = foxburrow::fbcache_enabled();
     const bool use_fbcache = fbcache_on && !composable && !regional;
     fbc.active      = use_fbcache;
     fbc.total_steps = Nsig - 1;

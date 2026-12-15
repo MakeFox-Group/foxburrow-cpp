@@ -2027,8 +2027,14 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 int row_revision = 0;
                 if (cvit != row->extras.end())
                     std::from_chars(cvit->second.data(), cvit->second.data() + cvit->second.size(), row_revision);
+                // Revisions 14 and 15 changed only what a LoRA is found to be
+                // (lora_family): a row of 13 or 14 that is no LoRA, and not an
+                // Unknown one (a file the older tests declined may be a LoRA
+                // the newer ones name), stands, its header unread.
+                const bool untouched_by_15 = !cached_unknown && !cached_lora &&
+                    (row_revision == 13 || row_revision == 14);
                 const bool classifier_current = cvit != row->extras.end() &&
-                    (row_revision == kClassifierRevision || untouched_by_13);
+                    (row_revision == kClassifierRevision || untouched_by_13 || untouched_by_15);
 
                 // A v3 row is complete by construction: the new writer stores
                 // every flag explicitly, so a missing one means a damaged row.

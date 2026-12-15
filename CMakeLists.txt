@@ -727,6 +727,16 @@ target_link_libraries(moss_int8_layout PRIVATE
     Threads::Threads
 )
 
+# flux2_vae_stream_check — the streamed FLUX.2 VAE (MOSS) against the plain
+# whole-picture one and the tiled one: PSNR, replay and measured peaks, PNGs.
+# Takes the VAE file and a picture, so it is not a default target.
+add_executable(flux2_vae_stream_check EXCLUDE_FROM_ALL tools/flux2_vae_stream_check.cpp)
+target_link_libraries(flux2_vae_stream_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # st_read_check — the parallel cold-read must be byte-identical to a plain
 # read. Compares every tensor against a single-pread ground truth at several
 # (threads, chunk) settings. Takes a real model path, so it is not a default

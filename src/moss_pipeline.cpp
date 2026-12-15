@@ -81,6 +81,11 @@ MossSettings g_settings;
 constexpr std::int64_t kMaxPromptTokens = 4096;
 constexpr int kLatentStride = 16;        // pixels per latent cell (VAE /8, then the 2x2 patch)
 constexpr int kMossMinVaeTile = 32;      // smallest VAE tile, in /8 latent units (256 px)
+// The overlap of two VAE tiles, in /8 latent units: a quarter of the tile (at
+// least 8). Tiles are now the fallback only (the streamed VAE fits a whole
+// picture most of the time); when they run, a wider overlap gives the cosine
+// blend more room to hide what tone difference is left.
+constexpr int moss_vae_overlap(int tile) { return std::max(8, tile / 4); }
 }
 
 void set_moss_settings(MossSettings settings) {
@@ -1935,7 +1940,8 @@ torch::Tensor MossPipeline::encode_pixels(const torch::Tensor& pixels) {
     SharedModuleGuard guard(impl_->vae_mu, impl_->device, SharedModuleGuard::Mode::Shared);
     record_module_stream(*vae, impl_->device);
     const auto tiles = selected_vae_tiles();
-    auto z32 = tiled_vae_encode_mean(vae, pixels.to(impl_->device, torch::kFloat32), tiles.tile_size, 8, tiles.tile_batch);
+    auto z32 = tiled_vae_encode_mean(vae, pixels.to(impl_->device, torch::kFloat32), tiles.tile_size,
+        moss_vae_overlap(tiles.tile_size), tiles.tile_batch);
     auto z = patch(z32.to(torch::kFloat32));
     const auto mean = vae->bn->running_mean.reshape({1, -1, 1, 1}).to(torch::kFloat32);
     const auto std = torch::sqrt(vae->bn->running_var.reshape({1, -1, 1, 1}).to(torch::kFloat32) + Flux2VAEImpl::bn_eps);
@@ -2362,7 +2368,8 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
     auto z32 = unpatch(latent.to(torch::kFloat32) * std + mean);
     set_stage_kind(tiles.tile_size > 0 && (tiles.tile_size < z32.size(2) || tiles.tile_size < z32.size(3))
         ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
-    auto decoded = tiled_vae_decode(vae, z32, tiles.tile_size, 8, tiles.tile_batch).clamp(-1.0f, 1.0f);
+    auto decoded = tiled_vae_decode(vae, z32, tiles.tile_size, moss_vae_overlap(tiles.tile_size),
+        tiles.tile_batch).clamp(-1.0f, 1.0f);
     // Inpaint "only masked": paste the processed box back into the original.
     const int height = static_cast<int>(latent.size(2)) * kLatentStride;
     const int width = static_cast<int>(latent.size(3)) * kLatentStride;

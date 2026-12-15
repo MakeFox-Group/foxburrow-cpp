@@ -180,6 +180,10 @@ struct Flux2VAEEncoderImpl : torch::nn::Cloneable<Flux2VAEEncoderImpl> {
     { Flux2VAEEncoderImpl::reset(); }
     void reset() override;
     torch::Tensor forward(const torch::Tensor& x);
+    // forward's result (up to rounding) with only about two full activations
+    // alive at once: layer by layer, convolutions in row strips, GroupNorms
+    // with whole-tensor statistics (row_streaming.hpp). No tile seams.
+    torch::Tensor forward_streamed(const torch::Tensor& x);
 
     foxburrow::nn::Conv2d    conv_in{nullptr};
     torch::nn::ModuleList    down_blocks{nullptr};
@@ -204,6 +208,8 @@ struct Flux2VAEDecoderImpl : torch::nn::Cloneable<Flux2VAEDecoderImpl> {
     { Flux2VAEDecoderImpl::reset(); }
     void reset() override;
     torch::Tensor forward(const torch::Tensor& z);
+    // As the encoder's forward_streamed: forward's result, streamed.
+    torch::Tensor forward_streamed(const torch::Tensor& z);
 
     foxburrow::nn::Conv2d    conv_in{nullptr};
     Flux2VAEMidBlock         mid_block{nullptr};

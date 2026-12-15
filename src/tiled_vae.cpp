@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -13,19 +14,23 @@ namespace foxburrow {
 
 namespace {
 
-// Build a 1-D linear feather mask of length `n` with `overlap` latent units
-// fading in/out on each side. Returns a [n] float tensor on `device`.
+// Build a 1-D feather mask of length `n` with `overlap` units fading in/out on
+// each side. Returns a [n] float tensor on `device`.
 //
-// Each tile has full weight in the center and linearly drops to ~0 at the
-// edges (matching forge/A1111-style alpha blending). The interior of a tile
+// Each tile has full weight in the center and drops to ~0 at the edges along a
+// RAISED COSINE, 0.5 - 0.5 cos(pi t). A linear ramp (the forge/A1111 blend this
+// replaced, 2026-12-15) has a slope that jumps where it starts and stops, and
+// any tone difference between two tiles shows there as a line at both edges of
+// the overlap; the cosine's slope is zero at both ends. The interior of a tile
 // (away from any edge) is 1.0.
 torch::Tensor make_feather_1d(int n, int overlap, torch::Device device) {
     auto mask = torch::ones({n}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
     if (overlap <= 0) return mask;
     const int o = std::min(overlap, n / 2);
-    auto ramp = torch::linspace(0.0f, 1.0f, o + 1,
-                                torch::TensorOptions().dtype(torch::kFloat32).device(device))
-                    .slice(0, 1, o + 1);  // [o], excludes 0
+    auto t = torch::linspace(0.0f, 1.0f, o + 1,
+                             torch::TensorOptions().dtype(torch::kFloat32).device(device))
+                 .slice(0, 1, o + 1);  // [o], excludes 0
+    auto ramp = t.mul(std::numbers::pi).cos_().mul_(-0.5f).add_(0.5f);
     mask.slice(0, 0, o) = ramp;
     mask.slice(0, n - o, n) = ramp.flip({0});
     return mask;
@@ -259,7 +264,10 @@ torch::Tensor tiled_vae_decode(Flux2VAE& vae, const torch::Tensor& z32,
     auto dt  = params.front().scalar_type();
     return tiled_vae_decode_impl(
         z32, tile_size, overlap,
-        [&](const torch::Tensor& t) { return vae->decoder->forward(vae->post_quant_conv->forward(t)); },
+        // Streamed (Flux2VAEDecoderImpl::forward_streamed): the untiled decoder's
+        // result with a fraction of its memory, so a whole picture fits as one
+        // "tile" far more often, and a real tile is no worse than before.
+        [&](const torch::Tensor& t) { return vae->decoder->forward_streamed(vae->post_quant_conv->forward(t)); },
         dev, tile_batch, dt);
 }
 
@@ -436,7 +444,8 @@ torch::Tensor tiled_vae_encode_mean(Flux2VAE& vae, const torch::Tensor& img,
     return tiled_vae_encode_mean_impl(
         img, tile_size, overlap,
         [&](const torch::Tensor& t) {
-            return vae->quant_conv->forward(vae->encoder->forward(t)).chunk(2, /*dim=*/1)[0];
+            // Streamed, as the decode above.
+            return vae->quant_conv->forward(vae->encoder->forward_streamed(t)).chunk(2, /*dim=*/1)[0];
         },
         dev, dt, tile_batch, /*latent_channels=*/32);
 }

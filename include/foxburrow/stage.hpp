@@ -259,6 +259,13 @@ public:
 
     // State
     StageState  state()         const { return state_.load(std::memory_order_acquire); }
+    // No longer wanted: cancelled (the user, WorkQueue::cancel, reap_stalled) or
+    // failed from outside (the job died: work_queue.cpp on_job_failed marks its
+    // stages Failed). Work still running for it stops at its next boundary.
+    bool        withdrawn()     const {
+        const auto s = state();
+        return s == StageState::Cancelled || s == StageState::Failed;
+    }
     // Returns false if REFUSED because the stage is already terminal
     // (Done/Failed/Cancelled) — terminal is FINAL and can never be overwritten
     // by a live state, exactly as for Job::set_state (D#6). Callers moving a

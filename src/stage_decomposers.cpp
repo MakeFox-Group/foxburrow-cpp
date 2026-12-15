@@ -1082,9 +1082,7 @@ public:
                 },
                 [weak] {
                     const auto member = weak.lock();
-                    if (!member) return true;
-                    const auto state = member->state();
-                    return state == StageState::Cancelled || state == StageState::Failed;
+                    return !member || member->withdrawn();
                 }});
         }
         std::vector<torch::Tensor> latents;
@@ -1099,9 +1097,7 @@ public:
                 const auto& member = members_[i];
                 try { latents[i] = member->consume_fusion_input(bus, lane.card().device()); }
                 catch (...) {
-                    const auto state = member->state();
-                    if (state != StageState::Cancelled && state != StageState::Failed)
-                        throw;
+                    if (!member->withdrawn()) throw;
                     latents[i] = execution_inputs_[i];
                 }
             }
@@ -1110,8 +1106,7 @@ public:
             ? pipe->generate_hires_batch_no_decode(items, latents)
             : pipe->generate_base_batch_no_decode(items);
         for (std::size_t i = 0; i < members_.size(); ++i) {
-            const auto state = members_[i]->state();
-            if (state == StageState::Cancelled || state == StageState::Failed) continue;
+            if (members_[i]->withdrawn()) continue;
             const auto owner = WorkQueue::instance().get_job_for_stage(members_[i]->id());
             if (!owner || owner->state() == JobState::Cancelled
                 || owner->state() == JobState::Failed) continue;

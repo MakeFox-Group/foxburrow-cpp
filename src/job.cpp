@@ -896,10 +896,7 @@ public:
         // Every member's texts run, as planned (the forwards' shapes are the
         // plan's): a member cancelled meanwhile whose rows are gone runs as
         // rows of its texts' lengths, and its vectors are dropped.
-        const auto live = [](const Stage& member) {
-            const auto state = member.state();
-            return state != StageState::Cancelled && state != StageState::Failed;
-        };
+        const auto live = [](const Stage& member) { return !member.withdrawn(); };
         std::vector<torch::Tensor> rows;
         std::vector<std::pair<std::size_t, std::size_t>> spans(members_.size(), {0, 0});
         for (std::size_t i = 0; i < members_.size(); ++i) {

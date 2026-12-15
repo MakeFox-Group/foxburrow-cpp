@@ -107,15 +107,11 @@ namespace {
 // memory the kill promised). A composite counts once every member has gone.
 // The stage's cancel poll and the runner's failure path both ask this.
 bool work_withdrawn(const Stage& stage) {
-    const auto gone = [](const Stage& s) {
-        const auto state = s.state();
-        return state == StageState::Cancelled || state == StageState::Failed;
-    };
     const auto members = stage.composite_members();
     if (!members.empty())
         return std::all_of(members.begin(), members.end(),
-                           [&](const auto& member) { return gone(*member); });
-    return gone(stage);
+                           [](const auto& member) { return member->withdrawn(); });
+    return stage.withdrawn();
 }
 
 void fail_execution_members(const std::shared_ptr<Stage>& stage,
@@ -1006,8 +1002,10 @@ void GpuRunner::loop() {
         // cancel unwound the job's SDXL preparation, and the encode threw
         // "SDXL GPU execution preceded CPU preparation". The runner logged a
         // GPU failure and charged the card's health with it. Such an error is
-        // the cancel; a torch/CUDA error (c10::Error) still says something
-        // about the card, so it keeps its own path.
+        // the cancel. A torch/CUDA error (c10::Error), or any error whose text
+        // is a GPU fault (the native-kernel and poisoned-context throws are
+        // plain runtime_errors), still says something about the card, so it
+        // keeps its own path: the offline gate and the health score need it.
         auto run_and_finish = [&]() {
             try {
                 run_work();
@@ -1015,9 +1013,15 @@ void GpuRunner::loop() {
                 throw;
             } catch (const c10::Error&) {
                 throw;
-            } catch (const std::exception&) {
-                if (w && work_withdrawn(*w)) throw foxburrow::CancelledSignal{};
-                throw;
+            } catch (const std::exception& e) {
+                const std::string what = e.what();
+                if (!w || !work_withdrawn(*w)
+                    || foxburrow::classify_error(what) == foxburrow::ErrorClass::GpuFault
+                    || foxburrow::is_sticky_gpu_fault(what))
+                    throw;
+                spdlog::info("[gpu-{}] stage {} of withdrawn job {} ended with \"{}\" — "
+                             "taken as its cancel", lane_.index(), w->op_tag(), w->job_id(), what);
+                throw foxburrow::CancelledSignal{};
             }
         };
 
@@ -1061,9 +1065,11 @@ void GpuRunner::loop() {
             run_and_finish();
         } catch (const foxburrow::CancelledSignal&) {
             // ORDERLY STOP, not a failure. A running stage polled
-            // throw_if_cancelled() and bailed at a clean boundary. Its state is
-            // already Cancelled (WorkQueue::cancel set it, which is what the poll
-            // observed), so there is nothing to terminalise -- the point is that
+            // throw_if_cancelled() and bailed at a clean boundary (or failed
+            // because its job was withdrawn: run_and_finish). Its state is
+            // already Cancelled or Failed (WorkQueue::cancel, or the job's
+            // failure, set it -- which is what the poll observed), so there is
+            // nothing to terminalise -- the point is that
             // we unwind NOW and release the lane instead of finishing 20 steps of
             // work nobody wants.
             spdlog::info("[gpu-{}] stage CANCELLED mid-run — unwinding, lane released",

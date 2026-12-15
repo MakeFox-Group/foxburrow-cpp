@@ -700,7 +700,7 @@ struct AnimaConfig {
     bool   fp8_dynamic_act = false;    // per-call activation amax instead (slower, same quality)
     int    fp8_calib_forwards = 1024;  // backstop only — anima_pipeline finalizes explicitly
     bool   cfg_interval    = true;     // guidance-interval CFG skip
-    bool   fbcache         = true;     // First-Block-Cache block-skip
+    bool   fbcache         = false;    // First-Block-Cache block-skip. OFF (owner, 2026-12-14): see foxburrow.ini.example
     double fbcache_threshold = 0.15;   // FBCache relative-L1 skip threshold
     int    fbcache_warmup  = 4;        // always compute the first N steps
     int    fbcache_max_consec_skips = 2;  // cap consecutive skips

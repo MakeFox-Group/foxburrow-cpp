@@ -461,7 +461,14 @@ cfg_interval = true
 # First-Block-Cache: run block 0 each step, and if its residual's relative-L1 change from the
 # previous computed step is below `fbcache_threshold`, skip blocks 1..27 and forecast their
 # contribution (TaylorSeer). ~1.30x @1024²/20-step, self-regulating (complex content skips less).
-fbcache = true
+# OFF on every burrow (owner, 2026-12-14). On, it saved about 0.4 s of a 20-step picture
+# (1.4 s against 1.8 s of sampling on a 5090) and changed every picture: the same seed gave a
+# visibly different one with no LoRA, and a strong LoRA at weight 1 (anima_furry_domain6) an
+# incoherent one that is clean with the cache off. The cache then measured each step against
+# the step before, so at 0.15 it skipped every step the cap allowed, 10 of 20; it measures
+# against the last computed step now (fbcache.hpp), and the values below have NOT been tuned
+# again for that. Keep this the same on all burrows.
+fbcache = false
 
 # Relative-L1 skip threshold. This rectified-flow DiT's block-0 rel-L1 floor is ~0.13 at 20
 # steps, so 0.15 catches the flat middle steps. Higher = more skips = faster but softer fine

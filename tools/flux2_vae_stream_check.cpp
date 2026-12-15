@@ -91,10 +91,11 @@ int main(int argc, char** argv) {
 
     auto file = SafetensorsFile::open(argv[1]);
     Flux2VAE vae;
-    for (auto& [key, tensor] : vae->named_parameters(true))
-        tensor.set_data(file->materialize(key).to(torch::kCUDA, torch::kFloat32));
-    for (auto& [key, tensor] : vae->named_buffers(true))
-        if (file->get(key)) tensor.set_data(file->materialize(key).to(torch::kCUDA, torch::kFloat32));
+    for (auto& item : vae->named_parameters(true))
+        item.value().set_data(file->materialize(item.key()).to(torch::kCUDA, torch::kFloat32));
+    for (auto& item : vae->named_buffers(true))
+        if (file->get(item.key()))
+            item.value().set_data(file->materialize(item.key()).to(torch::kCUDA, torch::kFloat32));
     Flux2VAE meta{nullptr};
     {
         ShapeModuleConstructionScope shape;

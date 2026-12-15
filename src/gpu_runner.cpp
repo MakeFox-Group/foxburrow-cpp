@@ -101,6 +101,23 @@ namespace foxburrow {
 
 namespace {
 
+// The work's job is no longer wanted: the user cancelled it (Cancelled), or the
+// queue failed it from outside, a torch or a preempt (Failed: work_queue.cpp
+// on_job_failed marks its stages so, and the pins they hold are exactly the
+// memory the kill promised). A composite counts once every member has gone.
+// The stage's cancel poll and the runner's failure path both ask this.
+bool work_withdrawn(const Stage& stage) {
+    const auto gone = [](const Stage& s) {
+        const auto state = s.state();
+        return state == StageState::Cancelled || state == StageState::Failed;
+    };
+    const auto members = stage.composite_members();
+    if (!members.empty())
+        return std::all_of(members.begin(), members.end(),
+                           [&](const auto& member) { return gone(*member); });
+    return gone(stage);
+}
+
 void fail_execution_members(const std::shared_ptr<Stage>& stage,
                             const std::string& reason) {
     if (!stage) return;
@@ -570,7 +587,7 @@ void GpuRunner::loop() {
         // first run only, never on the runner's second try of it in place after an out-of-memory.
         // A stage put back in the queue is a pass of its own; the arming was used up by the first.)
         bool test_fault_looked_for = false;
-        auto run_and_finish = [&]() {
+        auto run_work = [&]() {
             // GPU-split: pin this lane's work to its own CUDA stream so concurrent
             // lanes on the same physical card overlap on the hardware. When not split
             // this is the physical device's DEFAULT stream — identical scheduling to
@@ -701,23 +718,7 @@ void GpuRunner::loop() {
                         else for (const auto& member : members) tell(*member);
                     },
                     [](c10::Device, foxburrow::PipelineStage) { },
-                    [&stage] {
-                        const auto members = stage.composite_members();
-                        if (!members.empty()) {
-                            return std::all_of(members.begin(), members.end(), [](const auto& member) {
-                                const auto state = member->state();
-                                return state == StageState::Cancelled || state == StageState::Failed;
-                            });
-                        }
-                        const auto s = stage.state();
-                        // Failed too: a torch/preempt fails the JOB, which marks
-                        // its stages Failed (work_queue.cpp on_job_failed) — the
-                        // pins this stage holds are exactly the memory the kill
-                        // promised, so it stops at the next boundary like a
-                        // user cancel.
-                        return s == StageState::Cancelled
-                            || s == StageState::Failed;
-                    });
+                    [&stage] { return work_withdrawn(stage); });
 
                 // Refuse to start work already cancelled between claim and here.
                 foxburrow::throw_if_cancelled();
@@ -997,6 +998,26 @@ void GpuRunner::loop() {
                 // and this lane is eligible for the dependent stage.
                 claim_completion.success = true;
                 lane_.card().record_execution_success();
+            }
+        };
+        // A stage whose job was withdrawn while it ran can fail for that very
+        // reason before it reaches a cancel poll: maltose 2026-12-15 14:42, an
+        // enhance's hires VAE encode started 6 ms before the user's cancel, the
+        // cancel unwound the job's SDXL preparation, and the encode threw
+        // "SDXL GPU execution preceded CPU preparation". The runner logged a
+        // GPU failure and charged the card's health with it. Such an error is
+        // the cancel; a torch/CUDA error (c10::Error) still says something
+        // about the card, so it keeps its own path.
+        auto run_and_finish = [&]() {
+            try {
+                run_work();
+            } catch (const foxburrow::CancelledSignal&) {
+                throw;
+            } catch (const c10::Error&) {
+                throw;
+            } catch (const std::exception&) {
+                if (w && work_withdrawn(*w)) throw foxburrow::CancelledSignal{};
+                throw;
             }
         };
 

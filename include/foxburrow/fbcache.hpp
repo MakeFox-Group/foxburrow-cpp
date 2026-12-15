@@ -5,7 +5,7 @@
 //
 // Training-free step acceleration: at each denoise step run only block 0, then use its
 // residual (out−in) as a cheap proxy for how much the whole 28-block stack will change.
-// If block 0's residual is close to the previous computed step's (relative-L1 < threshold),
+// If block 0's residual is close to the last computed step's (relative-L1 < threshold),
 // SKIP blocks 1..27 and reuse the cached "rest-of-stack" residual; otherwise compute all
 // blocks and refresh the cache. Calibration-free. Speed/quality is governed by `threshold`.
 //
@@ -24,7 +24,7 @@
 namespace foxburrow {
 
 struct FBCacheBranch {
-    torch::Tensor prev_first_residual;   // previous step's block-0 residual [B,L,D] (skip indicator)
+    torch::Tensor prev_first_residual;   // block-0 residual [B,L,D] of the last COMPUTED step (skip indicator)
 
     // History of the last computed blocks-1..N-1 residuals (most-recent-first) + the step index each
     // was computed at, for the TaylorSeer forecast. Depth 3 supports up to 2nd-order extrapolation.
@@ -100,8 +100,9 @@ public:
     FBCacheBranch& cur() { return branches_[branch & 1]; }
 
     // Decide whether to SKIP blocks 1..N-1 this forward. Compares first_residual_now to the
-    // branch's cached previous first-residual (relative L1), applies the warmup/last/cap rails,
-    // then ALWAYS refreshes prev_first_residual to this step's value. Updates consec_skips.
+    // branch's first-residual of the last computed step (relative L1), applies the
+    // warmup/last/cap rails, and moves that baseline to this step only when this step is
+    // computed. Updates consec_skips.
     // Returns true ⇒ caller reuses cur().full_residual; false ⇒ caller computes + refreshes it.
     bool decide_skip(const torch::Tensor& first_residual_now);
 

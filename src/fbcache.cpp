@@ -55,7 +55,8 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
 
     bool skip = false;
     if (!rail_block) {
-        // Relative L1: mean|Δ(block0 residual)| / mean|prev block0 residual|, accumulated in fp32.
+        // Relative L1 against the last computed step: mean|block0 residual now - then| /
+        // mean|block0 residual then|, accumulated in fp32.
         auto diff = mean_abs(first_now, b.prev_first_residual);
         auto mag  = mean_abs(b.prev_first_residual, torch::Tensor{}).clamp_min(1e-8);
         auto relative = diff / mag;
@@ -76,8 +77,15 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
                      skip ? "SKIP" : "compute");
     }
 
-    // Always track the latest block-0 residual as the next step's comparison baseline.
-    b.prev_first_residual = first_now;
+    // The baseline is the block-0 residual of the last step that was COMPUTED:
+    // a skipped step leaves it where it is, so the next step is measured against
+    // the step the reused contribution came from and the change of a run of
+    // skipped steps adds up until it crosses the threshold. (As in the First
+    // Block Cache this follows, ComfyUI's EasyCache and TeaCache. Moving the
+    // baseline on every step measured one step's change only: on a smooth
+    // trajectory that is under the threshold at every step, and the cache then
+    // skipped every step max_consec_skips allowed, whatever the picture did.)
+    if (!skip) b.prev_first_residual = first_now;
     b.consec_skips = skip ? (b.consec_skips + 1) : 0;
     if (skip) ++skipped;
     return skip;

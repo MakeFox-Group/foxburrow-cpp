@@ -3302,7 +3302,7 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         request.hires_upscale = 1.0f;
         request.hires_width = request.hires_height = 0;
         request.sampler = "euler";
-        // A full MOSS job runs guided (CFG 3 by default, negative branch on): the figure is for such a
+        // A full MOSS job runs guided (any CFG but 1, negative branch on): the figure is for such a
         // job, so a CFG 1 request asking first does not set a ceiling no guided job reaches. (The
         // distilled variant never guides; its own key.)
         if (!prepared->bundle.moss_distill_time) request.cfg_scale = 3.0f;

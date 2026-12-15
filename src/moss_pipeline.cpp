@@ -451,21 +451,25 @@ std::string moss_sampler(const GenerateParams& req) { return fixed_steps_of(req)
 }  // namespace
 
 // The schedule a full MOSS request names: the release's (none, "normal" or its
-// aliases) or "sgm_uniform"; any other name is refused, not run on another. A baked
-// distilled DiT always walks the release grid it was distilled on.
-static bool moss_sgm_uniform(const GenerateParams& req) {
-    if (fixed_steps_of(req) > 0) return false;
+// aliases) or "sgm_uniform"; any other name is refused, not run on another. A
+// distilled DiT (baked: `fixed_steps` > 0, or the run-time variant) always walks
+// the release grid it was distilled on. `fixed_steps` is passed in because the
+// prompt is prepared before the request carries its prepared bundle.
+static bool moss_sgm_uniform(const GenerateParams& req, int fixed_steps, bool distilled) {
+    if (fixed_steps > 0 || distilled) return false;
     std::string name = req.scheduler_requested ? req.scheduler : "";
+    const auto first = name.find_first_not_of(" \t"), last = name.find_last_not_of(" \t");
+    name = first == std::string::npos ? "" : name.substr(first, last - first + 1);
     for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (name == "sgm_uniform" || name == "sgm uniform") return true;
     if (name.empty() || name == "normal" || name == "default" || name == "linear" || name == "linspace") return false;
     throw std::invalid_argument("invalid request: MOSS runs the scheduler 'normal' or 'sgm_uniform', not '" + req.scheduler + "'");
 }
 
-std::vector<double> moss_schedule(const GenerateParams& req, bool hires) {
+static std::vector<double> moss_schedule_for(const GenerateParams& req, bool hires, int fixed_steps, bool distilled) {
     const int steps = std::max(1, requested_steps(req, hires));
     std::vector<double> sig;
-    if (moss_sgm_uniform(req)) {
+    if (moss_sgm_uniform(req, fixed_steps, distilled)) {
         sig = flow_sgm_uniform_sigmas(steps, 5.0);   // ComfyUI's sgm_uniform at MOSS's shift 5
     } else {
         const auto floats = release_sigmas(steps);
@@ -474,6 +478,10 @@ std::vector<double> moss_schedule(const GenerateParams& req, bool hires) {
     if (hires) return truncate_schedule(std::move(sig), req.hires_denoise);
     if (!req.init_image.empty()) return truncate_schedule(std::move(sig), req.denoising_strength);
     return sig;
+}
+
+std::vector<double> moss_schedule(const GenerateParams& req, bool hires) {
+    return moss_schedule_for(req, hires, fixed_steps_of(req), distilled_request(req));
 }
 
 // ---- prompt preparation -------------------------------------------------------
@@ -598,10 +606,11 @@ std::shared_ptr<const PreparedMossText> prepare_moss_text(const GenerateParams& 
     // exactly as the sampler walks it.
     const int base_steps = distilled && fixed_steps <= 0
         ? kMossDistillSteps
-        : std::max(1, static_cast<int>(moss_schedule(req, false).size()) - 1);
+        : std::max(1, static_cast<int>(moss_schedule_for(req, false, fixed_steps, distilled).size()) - 1);
     schedule(base_steps, result->base);
     if (req.hires_upscale > 1.001f)
-        schedule(std::max(1, static_cast<int>(moss_schedule(req, true).size()) - 1), result->hires);
+        schedule(std::max(1, static_cast<int>(moss_schedule_for(req, true, fixed_steps, distilled).size()) - 1),
+                 result->hires);
     if (result->composable) {
         float sum = 0;
         for (const auto& prompt : subprompts) sum += prompt.weight;

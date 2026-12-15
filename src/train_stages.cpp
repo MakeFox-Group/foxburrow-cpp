@@ -4968,13 +4968,8 @@ public:
             positive = transfer_prepared_tensor(text.positive.sequence.unsqueeze(0), device).to(dtype);
             negative = transfer_prepared_tensor(text.negative.sequence.unsqueeze(0), device).to(dtype);
         }
-        // The model's schedule: t linear from 1 to the shifted floor, s =
-        // shift * t / (1 + (shift - 1) t) with shift 3, then a final 0.
-        const auto shifted = [](double t) { return 3.0 * t / (1.0 + 2.0 * t); };
-        std::vector<double> sigmas;
-        for (int step = 0; step < sample.steps; ++step)
-            sigmas.push_back(shifted(1.0 + (shifted(0.001) - 1.0) * step / sample.steps));
-        sigmas.push_back(0.0);
+        // The model's schedule: SGM-uniform at shift 3, Anima's default.
+        const std::vector<double> sigmas = flow_sgm_uniform_sigmas(sample.steps, 3.0);
         auto generator = make_job_generator(device, sample.seed);
         const auto fp32 = at::TensorOptions().device(device).dtype(at::kFloat);
         auto x = at::randn({1, 16, sample.height / 8, sample.width / 8}, generator, fp32);

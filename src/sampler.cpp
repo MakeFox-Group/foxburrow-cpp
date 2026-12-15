@@ -336,7 +336,10 @@ const std::map<ModelFamily, std::vector<SamplerOption>>& sampler_menu() {
         // MOSS-Image: the release's Euler on its own schedule (shift 5 snapped to
         // the training grid) is the default; the other one-eval flow samplers run
         // on the same schedule. Euler a and ER SDE use the rectified-flow noise.
+        // sgm_uniform (ComfyUI's, owner 2026-12-15) is advertised so a bot sends it only to a
+        // burrow that runs it.
         m[ModelFamily::Moss] = { {"euler",    "", "Euler",    false},
+                      {"euler",    "sgm_uniform", "Euler SGM Uniform", false},
                       {"euler_a",  "", "Euler a",  false},
                       {"dpmpp_2m", "", "DPM++ 2M", false},
                       {"er_sde",   "", "ER SDE",   false} };

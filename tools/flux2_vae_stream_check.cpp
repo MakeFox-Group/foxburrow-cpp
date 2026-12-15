@@ -58,7 +58,6 @@ void save(const torch::Tensor& image, const std::string& path) {
 // replay's peak, then for real inside that plan.
 torch::Tensor run(const char* name, Flux2VAE& real, Flux2VAE& meta, const torch::Tensor& input,
                   const std::function<torch::Tensor(Flux2VAE&, const torch::Tensor&)>& f) {
-    const bool cuda = input.is_cuda();
     auto plan = std::make_shared<StageResourcePlan>();
     std::size_t peak = 0;
     {
@@ -68,18 +67,15 @@ torch::Tensor run(const char* name, Flux2VAE& real, Flux2VAE& meta, const torch:
         peak = trace.peak_bytes();
     }
     StageResourcePlanScope scope(plan);
-    std::int64_t before = 0;
-    if (cuda) {
-        c10::cuda::CUDACachingAllocator::resetPeakStats(0);
-        before = c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].current;
-        torch::cuda::synchronize();
-    }
+    c10::cuda::CUDACachingAllocator::resetPeakStats(0);
+    const auto before = c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].current;
+    torch::cuda::synchronize();
     const auto start = std::chrono::steady_clock::now();
     auto out = f(real, input);
-    if (cuda) torch::cuda::synchronize();
+    torch::cuda::synchronize();
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    const double measured = cuda
-        ? (c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].peak - before) / 1048576.0 : 0.0;
+    const double measured =
+        (c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].peak - before) / 1048576.0;
     std::printf("%-22s replay peak %8.1f MiB  measured peak %8.1f MiB  %8.1f ms\n", name, peak / 1048576.0,
                 measured, ms);
     return out;

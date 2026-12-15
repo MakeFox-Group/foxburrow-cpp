@@ -16,8 +16,8 @@
 // tensor). At 2048 x 2048 in fp32 the FLUX.2 decoder peaks near 9 GiB, its
 // encoder near 5 GiB.
 //
-// The helpers work on [B, C, H, W] tensors on CUDA, the CPU or Meta (a
-// metadata replay prices them like any other operator sequence).
+// The helpers work on fp32 [B, C, H, W] tensors on CUDA or Meta (a metadata
+// replay prices them like any other operator sequence).
 
 #include "foxburrow/no_init_layers.hpp"
 

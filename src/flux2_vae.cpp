@@ -302,10 +302,8 @@ torch::Tensor norm_out_streamed(nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, i
     return out;
 }
 
-// Nearest 2x upsample → conv3x3 over the whole of `x`, never holding the
-// upsampled tensor whole: each output strip upsamples only the source rows its
-// halo reaches.
-// Output rows [r0, r1) of the nearest 2x upsample → conv3x3 of `x`.
+// Output rows [r0, r1) of the nearest 2x upsample → conv3x3 of `x`: only the
+// source rows its halo reaches are upsampled.
 torch::Tensor upsample_rows(ConvWrapImpl& up, const torch::Tensor& x, int64_t r0, int64_t r1) {
     return rs::conv_rows(*up.conv, x.size(2) * 2, r0, r1, 1, [&](int64_t a, int64_t b) {
         const auto s0 = a / 2, s1 = (b + 1) / 2;   // the source rows rows [a, b) repeat
@@ -315,6 +313,8 @@ torch::Tensor upsample_rows(ConvWrapImpl& up, const torch::Tensor& x, int64_t r0
     });
 }
 
+// Nearest 2x upsample → conv3x3 over the whole of `x`, never holding the
+// upsampled (pre-conv) tensor whole.
 torch::Tensor upsample_streamed(ConvWrapImpl& up, const torch::Tensor& x) {
     const auto B = x.size(0), H2 = x.size(2) * 2, W = x.size(3);
     auto out = torch::empty({B, up.out_ch_, H2, W * 2}, x.options());
@@ -325,7 +325,12 @@ torch::Tensor upsample_streamed(ConvWrapImpl& up, const torch::Tensor& x) {
 }
 
 // The upsample of `x` as a source produced on demand, never held: each strip
-// is recomputed from `x` (half the rows, a quarter of the size) when read.
+// is recomputed from `x` (half the rows, a quarter of the size) when read --
+// twice, by the reading resnet's stats pass and its conv1 pass (about +10
+// TFLOP over a 2048^2 decode, roughly a third more, for about 3 GiB less
+// peak). The two passes read different row ranges, so cuDNN may pick another
+// algorithm for each: the statistics and the values they normalise can differ
+// by rounding (~1e-6 relative), far below what GroupNorm itself resolves.
 RowSource upsampled_source(ConvWrapImpl& up, torch::Tensor x) {
     RowSource source{x.size(0), up.out_ch_, x.size(2) * 2, x.size(3) * 2, torch::Tensor(), nullptr};
     source.produce = [&up, x = std::move(x)](int64_t a, int64_t b) { return upsample_rows(up, x, a, b); };

@@ -74,7 +74,7 @@ struct AnimaTuning {
     // SdxlTuning) because there the bound is the only thing ending the synced path.
     int   fp8_calib_forwards    = 1024;
     bool  cfg_interval_enabled  = true;    // guidance-interval CFG skip (middle step-fraction only)
-    bool  fbcache_enabled       = true;    // First-Block-Cache block-skip
+    bool  fbcache_enabled       = false;   // First-Block-Cache block-skip (off: the same default as config.hpp)
     float fbcache_threshold     = 0.15f;   // FBCache relative-L1 skip threshold
     int   fbcache_warmup        = 4;       // FBCache: always compute the first N steps
     int   fbcache_max_consec_skips = 2;    // FBCache: cap consecutive skips

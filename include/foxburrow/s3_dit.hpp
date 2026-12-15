@@ -20,9 +20,6 @@
 
 namespace foxburrow {
 
-// One target of one main block that a LoRA file has an adapter for: which of
-// the applier's targets (an index into its table), and the stem the file hangs
-// the adapter on.
 // Why a LoRA could not be applied, the first reason: written by whichever thread
 // loads a block (the block stream's own) and read by the sampler's after the
 // forward, so it is kept under a lock.
@@ -37,6 +34,9 @@ private:
     std::string text_;
 };
 
+// One target of one main block that a LoRA file has an adapter for: which of
+// the applier's targets (an index into its table), and the stem the file hangs
+// the adapter on.
 struct ZImageLoraTarget {
     int target = 0;
     std::string stem;

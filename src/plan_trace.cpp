@@ -474,8 +474,16 @@ void PlanTrace::note_use_totals(std::uint32_t use, std::uint64_t invocations, do
 
 void PlanTrace::note_workspace(const at::Tensor& workspace) {
     const auto id = detail::traced_allocation_id(workspace);
-    if (!id) return;   // made while the trace was paused, or a zero-byte workspace
+    if (!id) return;   // made while the trace was paused
     auto& a = state_->allocations.at(*id);
+    // A zero-byte workspace is an allocation of 0 bytes (the Meta allocator records it) but no workspace of
+    // the use: the evaluator counts and indexes a use's NONZERO workspaces (plan_template.cpp evaluate), so
+    // it is explained as a constant 0 and left out of the list.
+    if (a.asked == 0) {
+        a.explained = true;
+        a.formula = pool_.constant(0);
+        return;
+    }
     if (state_->open_uses.empty()) {
         state_->fail("plan: a library workspace made outside an operator use (" + std::to_string(a.asked) + " bytes)");
         return;

@@ -5,6 +5,7 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/model_source.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/lora_linear_attach.hpp"   // LyCORIS / full-delta adapters
 #include "foxburrow/fused_norm.hpp"
 
@@ -919,12 +920,37 @@ std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
     return block_peak + fbcache_hist + vdn_extra + (256ull << 20);
 }
 
+// The layer whose packed fc2 width config_from_file turns into the FFN width,
+// and, on grouped-int8 files, the comfy_quant blob it reads for the group size.
+// One name for both readers: config_from_source selects exactly the bytes
+// config_from_file will ask for.
+constexpr const char* kFfnProbe = "blocks.0.mlp.fc2";
+
 MinimaxH3Config MinimaxH3DiTImpl::config_from_source(const ModelSource& source) {
-    static const std::string blob = "blocks.0.mlp.fc2.comfy_quant";
-    if (!source.header().get(blob)) return config_from_file(source.header());
-    // (the whole index, and the blob's bytes alone: a few hundred bytes of data)
-    const auto file = SafetensorsFile::open_selected(source.path(), {blob}, std::nullopt, {});
-    return config_from_file(WeightSource(*file));
+    const SafetensorsFile& header = source.header();
+    const std::string blob = std::string(kFfnProbe) + ".comfy_quant";
+    if (!header.get(blob)) return config_from_file(header);
+    // The blob's bytes are needed, which the retained header does not hold. Read
+    // once per file version (request preparation asks on every job) and kept,
+    // with the version it was read from: the config must describe the same
+    // bytes as the header and weights the job is bound to, so a file replaced
+    // since the source captured it fails here, as content_tag() does, rather
+    // than sizing the job from another file.
+    //
+    // Not funded or gated like a weight load: it is the index and a few hundred
+    // bytes of data, read once, and waiting behind the loader gate's multi-GiB
+    // loads would hold request preparation for nothing.
+    struct Read { FileVersion version; MinimaxH3Config config; };
+    static VersionedFileCache<Read> cache;
+    const FileVersion& captured = header.source_version();
+    const auto read = cache.get(source.path(), [&](const std::filesystem::path& path) {
+        const auto file = SafetensorsFile::open_selected(path, {blob}, captured, {});
+        return VersionedFileCache<Read>::Loaded{
+            std::make_shared<const Read>(Read{captured, config_from_file(WeightSource(*file))}), 0};
+    });
+    if (!read || read->version != captured)
+        throw std::runtime_error("model source changed after capture: " + source.path().string());
+    return read->config;
 }
 
 MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {
@@ -953,7 +979,7 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {
     //
     // Key off the STORED DTYPE rather than the filename or a config flag: the
     // dtype is the thing that actually determines the layout.
-    const auto fc2 = f.get("blocks.0.mlp.fc2.weight");
+    const auto fc2 = f.get(std::string(kFfnProbe) + ".weight");
     if (!fc2) throw std::runtime_error("minimax-h3: checkpoint missing "
                                        "'blocks.0.mlp.fc2.weight'");
     // fc2's ROWS are the model width and its input is ffn; its stored column
@@ -962,11 +988,11 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {
     // input width is the scale grid, groups x group_size, so it is read from
     // there rather than from a bit depth assumed from the width. Plain I8/BF16
     // stay unpacked.
-    if (auto srel = f.get("blocks.0.mlp.fc2.weight_s_rel"); fc2->dtype == "I8" && srel) {
-        const auto spec = grouped_int8_spec_of(f, "blocks.0.mlp.fc2", fc2->shape.at(1), srel->shape.at(1));
+    if (auto srel = f.get(std::string(kFfnProbe) + ".weight_s_rel"); fc2->dtype == "I8" && srel) {
+        const auto spec = grouped_int8_spec_of(f, kFfnProbe, fc2->shape.at(1), srel->shape.at(1));
         c.ffn = srel->shape.at(1) * spec.group;
     } else {
-        c.ffn = dim("blocks.0.mlp.fc2.weight", 1) * (fc2->dtype == "U8" ? 2 : 1);
+        c.ffn = dim(std::string(kFfnProbe) + ".weight", 1) * (fc2->dtype == "U8" ? 2 : 1);
     }
     c.time_embed_dim = dim("adaln_t_table", 1);
     c.adaln_grid     = dim("adaln_t_table", 0);

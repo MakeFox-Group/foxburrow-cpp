@@ -196,32 +196,60 @@ def simulate(trace, sizes):
             if capture and b: free_slots.append(b)
     return peak, pool
 
-TRANSFORMS = [("x", lambda x: x)] + [(f"ceil(x/{d})", (lambda d: lambda x: -(-x // d))(d)) for d in
-              (2, 3, 4, 8, 16, 32, 64, 128, 256, 512)] + [(f"floor(x/{d})", (lambda d: lambda x: x // d)(d)) for d in
-              (2, 3, 4, 8, 16, 32, 64, 128, 256, 512)]
-
-def fit_value(xs, ys):
-    """An integer formula y = a*f(x_i) [* g(x_j)] + c over the symbol vectors xs that gives every y. The
-    simplest first. -> callable(symbol vector) or None"""
-    if len(set(ys)) == 1: return lambda v, y=ys[0]: y
+def features(xs):
+    """The size terms the formula search multiplies: each varying symbol x as x, ceil(x/d) and floor(x/d)
+    (§5.1's floor division gives both). -> [(name, values over xs, callable)]"""
     width = min(len(x) for x in xs)
-    varying = [i for i in range(width) if len({x[i] for x in xs}) > 1]
-    def solve(fs):
-        (f0, y0), (f1, y1) = fs[0], next(((f, y) for f, y in fs if f != fs[0][0]), (None, None))
-        if f1 is None or (y1 - y0) % (f1 - f0): return None
-        a = (y1 - y0) // (f1 - f0); c = y0 - a * f0
-        return (a, c) if a and all(a * f + c == y for f, y in fs) else None
-    for i in varying:
-        for _, f in TRANSFORMS:
-            ac = solve([(f(x[i]), y) for x, y in zip(xs, ys)])
-            if ac: return lambda v, i=i, f=f, a=ac[0], c=ac[1]: a * f(v[i]) + c
-    for i in varying:
-        for j in varying:
-            if j < i: continue
-            for _, f in TRANSFORMS[:11]:
-                for _, g in TRANSFORMS[:11]:
-                    ac = solve([(f(x[i]) * g(x[j]), y) for x, y in zip(xs, ys)])
-                    if ac: return lambda v, i=i, j=j, f=f, g=g, a=ac[0], c=ac[1]: a * f(v[i]) * g(v[j]) + c
+    out = []
+    for i in range(width):
+        values = [x[i] for x in xs]
+        if len(set(values)) < 2: continue
+        out.append((f"s{i}", values, (lambda i: lambda v: v[i])(i)))
+        for d in (2, 3, 4, 5, 8, 16, 32, 64):
+            out.append((f"ceil(s{i}/{d})", [-(-v // d) for v in values], (lambda i, d: lambda v: -(-v[i] // d))(i, d)))
+            out.append((f"floor(s{i}/{d})", [v // d for v in values], (lambda i, d: lambda v: v[i] // d)(i, d)))
+    seen, unique = set(), []
+    for f in out:                                   # (two terms equal on every sample: keep the first)
+        key = tuple(f[1])
+        if key not in seen: seen.add(key); unique.append(f)
+    return unique
+
+def fit_value(xs, ys, max_terms=3):
+    """A formula in §5.1's language that gives every y from its symbol vector: a constant, or
+    a * P + c, ceil(r * P) or floor(r * P) with P a product of 1-3 size terms, a and c integers and r a
+    fraction whose denominator is a power of two up to 2^20. The simplest first.
+    -> callable(symbol vector) or None"""
+    from fractions import Fraction
+    if len(set(ys)) == 1: return lambda v, y=ys[0]: y
+    terms = features(xs)
+    import itertools as _it
+    for n in range(1, max_terms + 1):
+        for combo in _it.combinations_with_replacement(range(len(terms)), n):
+            P = [math.prod(terms[t][1][k] for t in combo) for k in range(len(ys))]
+            if len(set(P)) < 2: continue
+            fns = [terms[t][2] for t in combo]
+            prod = lambda v, fns=fns: math.prod(f(v) for f in fns)
+            # a * P + c
+            (p0, y0) = (P[0], ys[0])
+            other = next(((p, y) for p, y in zip(P, ys) if p != p0), None)
+            if other and (other[1] - y0) % (other[0] - p0) == 0:
+                a_ = (other[1] - y0) // (other[0] - p0); c_ = y0 - a_ * p0
+                if a_ and all(a_ * p + c_ == y for p, y in zip(P, ys)):
+                    return lambda v, a_=a_, c_=c_, prod=prod: a_ * prod(v) + c_
+            if min(P) <= 0: continue
+            # ceil(r P) = y  <=>  (y-1)/P < r <= y/P ;  floor(r P) = y  <=>  y/P <= r < (y+1)/P
+            for mode in ("ceil", "floor"):
+                lo = max(Fraction(y - 1, p) if mode == "ceil" else Fraction(y, p) for p, y in zip(P, ys))
+                hi = min(Fraction(y, p) if mode == "ceil" else Fraction(y + 1, p) for p, y in zip(P, ys))
+                for e in range(0, 21):
+                    den = 1 << e
+                    if mode == "ceil": num = math.floor(lo * den) + 1; ok = Fraction(num, den) <= hi
+                    else: num = math.ceil(lo * den); ok = Fraction(num, den) < hi
+                    if ok and num > 0:
+                        r = Fraction(num, den)
+                        if mode == "ceil":
+                            return lambda v, r=r, prod=prod: -(-(r.numerator * prod(v)) // r.denominator)
+                        return lambda v, r=r, prod=prod: (r.numerator * prod(v)) // r.denominator
     return None
 
 def symbols_of(header, job):
@@ -285,6 +313,50 @@ def qc():
             verdict["under" if delta < -0.001 else "over32" if delta > 32 else "ok"] += 1
         print(f"{model} / {op} / {position} | {len(items)} | {predicted_all}/{total_all} | {' '.join(results)}")
     print("held-out predictions:", dict(verdict))
+
+def qb():
+    """Q-B: within each structure (one op, one trace position, one structure) seen at >= 4 sizes, is every
+    dimension of every allocation's tensor a formula of the sizes (fit_value on ALL sizes)?"""
+    import re as _re
+    jobs = load_jobs()
+    groups = collections.defaultdict(list)
+    for path in sorted(trace_dir.glob("*.trace")):
+        op = op_of(path)
+        if only and only not in path.name: continue
+        m = _re.match(r"testset-[0-9a-f]+-(\d+)", path.name)
+        job = jobs[int(m[1])] if m and int(m[1]) < len(jobs) else {}
+        for header, traces in parse(path):
+            for position, t in enumerate(traces):
+                if t.peak is None: continue
+                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job), t))
+    totals = collections.defaultdict(lambda: [0, 0, 0, collections.Counter()])
+    for (model, op, position, _), samples in groups.items():
+        distinct = {}
+        for sym, t in samples: distinct.setdefault(tuple(sym), t)
+        if len(distinct) < 4: continue
+        items = list(distinct.items())
+        xs = [list(k) for k, _ in items]
+        tied = [tensor_of_each_allocation(t) for _, t in items]
+        numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
+        memo, row = {}, totals[op]
+        row[2] += 1
+        for k in numbers:
+            if not all(k in td for td in tied) or len({len(td[k][0]) for td in tied}) != 1:
+                row[1] += 1; row[3]["(no common tensor rank)"] += 1; continue
+            if len(tied[0][k][0]) == 1 and tied[0][k][1] == 1 and \
+                    items[0][1].allocs[numbers.index(k)][1] == "aten::empty":
+                row[3]["(a byte workspace: from the prepared operator, §5.5)"] += 1; row[0] += 1; continue
+            ok = True
+            for d in range(len(tied[0][k][0])):
+                ys = tuple(td[k][0][d] for td in tied)
+                if ys not in memo: memo[ys] = fit_value(xs, list(ys)) is not None
+                if not memo[ys]:
+                    maker = next((a[1] for a in [items[0][1].allocs[numbers.index(k)]]), "?")
+                    ok = False; row[3][f"{maker} {str(ys)[:70]}"] += 1; break
+            row[0 if ok else 1] += 1
+    print("op | structures at >= 4 sizes | allocations whose every dimension is a formula | not | commonest unfitted value lists")
+    for op, (good, bad, n, worst) in sorted(totals.items()):
+        print(f"{op} | {n} | {good} | {bad} ({100 * bad / max(1, good + bad):.2f}%) | {worst.most_common(3)}")
 
 def qsim():
     """The simulator against the recorded peaks and pools, with the traced sizes."""
@@ -508,4 +580,4 @@ def dump():
                 elif e[0] == "f": f.write(struct.pack("<qq", 1, e[1]))
         print(out)
 
-{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet, "qfix": qfix, "dump": dump}[question]()
+{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet, "qfix": qfix, "qb": qb, "dump": dump}[question]()

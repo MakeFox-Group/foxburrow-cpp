@@ -102,16 +102,28 @@ void set_plan_field(StageResourcePlan& plan, PlanField field, std::int64_t value
 void PlanDraft::set(PlanField field, const Dim& value) {
     set_plan_field(plan, field, value.traced_value());
     const auto e = value.expr();
-    for (auto& [f, expr] : fields) {
-        if (f == field) { expr = e; return; }
+    set_values.resize(fields.size());
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (fields[i].first == field) {
+            fields[i].second = e;
+            set_values[i] = value.traced_value();
+            return;
+        }
     }
     fields.emplace_back(field, e);
+    set_values.push_back(value.traced_value());
 }
 
 Dim PlanDraft::get(PlanField field) const {
     const auto value = get_plan_field(plan, field);
-    for (const auto& [f, expr] : fields)
-        if (f == field && expr != kNoExpr) return Dim::symbolic(value, expr);
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto& [f, expr] = fields[i];
+        if (f != field || expr == kNoExpr) continue;
+        if (i < set_values.size() && set_values[i] != value)
+            throw std::logic_error(std::string("plan: field ") + plan_field_name(field) +
+                                   " was written directly after its expression was set");
+        return Dim::symbolic(value, expr);
+    }
     return Dim(value);
 }
 

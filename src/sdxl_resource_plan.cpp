@@ -21,6 +21,7 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/sampler.hpp"
 #include "foxburrow/pixel_ceiling.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/plan_trace.hpp"
@@ -680,7 +681,10 @@ std::uint64_t sdxl_unet_layout_hash(const PreparedSdxlWeights& prepared) {
     key_sdxl_tuning(tuning, prepared.unet_tuning);
     const std::shared_ptr<const void> owner = prepared.unet_blocks
         ? std::shared_ptr<const void>(prepared.unet_blocks) : std::shared_ptr<const void>(prepared.unet_representation);
-    return plan::memo_layout(owner, tuning.text(), [&] { return sdxl_unet_layout(sdxl_unet_shape(prepared)).hash; });
+    return plan::memo_layout(owner, tuning.text(), [&] {
+        auto shape = sdxl_unet_shape(prepared);
+        return sdxl_unet_layout(shape).hash;
+    });
 }
 }
 

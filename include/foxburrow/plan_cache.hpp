@@ -108,8 +108,8 @@ struct PlanRequest {
     PlanKey key;
     // The symbols (declaration order) and this job's values. S3: a size of 1 (or 0) is never a symbol: the
     // family puts such a size in the key (count) and passes it as a constant.
-    std::vector<SymbolInfo> symbols;
-    std::vector<std::int64_t> bindings;
+    std::vector<SymbolInfo> symbols{};
+    std::vector<std::int64_t> bindings{};
     // false: the exact tier only (training, a family not yet on Dim).
     bool templated = true;
     // A key that names one stage (training: its run state is in no typed field): no other job shares it, so its
@@ -124,10 +124,10 @@ struct PlanRequest {
     bool graph_pool = false;
     // Runs the family's model code once and returns one draft per alternative. `symbols` are the symbols as
     // Dims: carrying expressions inside a template trace, plain values in an exact trace.
-    std::function<std::vector<PlanDraft>(std::span<const Dim> symbols)> trace;
+    std::function<std::vector<PlanDraft>(std::span<const Dim> symbols)> trace{};
     // The per-job parts (prepared models, retained components, owners), applied to every result.
-    std::function<void(std::vector<StageResourcePlan>&)> finish;
-    std::string detail;   // for the log line ("width=1280 height=720")
+    std::function<void(std::vector<StageResourcePlan>&)> finish{};
+    std::string detail{};   // for the log line ("width=1280 height=720")
 
     // S3 as one rule for every family: a size of 0 or 1 goes into the key as a count and stays a constant (it
     // changes which code runs); any other size is a symbol (`modulus`: its value is only ever this residue).

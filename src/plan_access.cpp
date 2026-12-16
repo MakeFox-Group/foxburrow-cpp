@@ -92,9 +92,9 @@ bool is_contiguous(const at::Tensor& t, at::MemoryFormat format) {
 }
 std::string sizes_text(const at::Tensor& t) { return c10::str(t.sizes()); }
 at::Tensor gemm_rows(const at::Tensor& t, const Dim& columns) {
-    return reshape(t, {foxburrow::plan::floordiv(numel(t), columns), columns});
+    return fb::reshape(t, {foxburrow::plan::floordiv(fb::numel(t), columns), columns});
 }
-Dim leading_rows(const at::Tensor& t) { return foxburrow::plan::floordiv(numel(t), dim(t, -1)); }
+Dim leading_rows(const at::Tensor& t) { return foxburrow::plan::floordiv(fb::numel(t), fb::dim(t, -1)); }
 
 void register_work_use() {
     foxburrow::plan::register_operator_kind("work",
@@ -444,7 +444,8 @@ void finish_body(foxburrow::plan::PlanDraft& draft, const std::function<std::uin
     draft.set(PlanField::library_workspace_bytes, library);
     draft.set(PlanField::activation_bytes, max(peak - output - library, Dim(0)));
     if (draft.traced_plan) {
-        if (const auto it = forward_sums.find(draft.traced_plan); it != forward_sums.end()) {
+        if (const auto it = forward_sums.find(static_cast<const foxburrow::StageResourcePlan*>(draft.traced_plan));
+            it != forward_sums.end()) {
             if (trace && it->second.trace == trace->serial())
                 draft.set(PlanField::forward_count, Dim(static_cast<std::int64_t>(draft.plan.forward_count) -
                                                         it->second.sum.traced_value()) + it->second.sum);

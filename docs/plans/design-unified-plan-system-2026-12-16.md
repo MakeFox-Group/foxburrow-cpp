@@ -112,6 +112,17 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     floor division of the product), 5,187 of 5,223 allocations have every dimension a formula across 8
     sizes; e.g. the fused group norm's per-chunk statistics `[B, 32, ceil(C/32 x H x W / 4096), 3]`. The
     rest are the byte workspaces above (all ops: being run).
+  - **Q-C, SDXL denoise (xavier_v10, 8 sizes, 512x512 to 2048x2048 and 1000x1304), leave one size out**
+    (`prove.py qc`): formulas fitted on 7 sizes, the 8th predicted and the allocator replayed on the
+    prediction. **7 of 8 held-out sizes: the predicted peak equals the traced peak to the byte** (41,784
+    allocations predicted, none unpredicted; byte workspaces taken from the operator, §5.5). The 8th,
+    1000x1304, is 27.4 MiB under: it is the only size whose latent (125x163) is not a multiple of 8, so
+    from the other seven a ceiling division and a floor division give the same numbers (e.g. the group
+    norm's chunk count) and the fit cannot tell them apart. This is a limit of fitting, which the design
+    does not do: its formulas come from the operator rules, which know which rounding the code uses. R3
+    also covers it (the first job bringing a new value is traced in full and compared). A second model
+    with only 3 sizes (willysNoobRealism) cannot be judged this way (two points fit too many formulas).
+    Every op: being run.
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
 

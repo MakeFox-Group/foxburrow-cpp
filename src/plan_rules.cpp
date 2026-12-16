@@ -411,7 +411,7 @@ void expand(RuleCall& call) { expand_to(call, call.shape_argument(1)); }
 void expand_as(RuleCall& call) { expand_to(call, call.layout(1).sizes); }
 
 // slice / narrow / select: start and end clamped like ATen, on Dims.
-Layout slice_layout(RuleCall& call, const Layout& in, std::size_t d, Dim start, Dim end, std::int64_t step) {
+Layout slice_layout(const Layout& in, std::size_t d, Dim start, Dim end, std::int64_t step) {
     if (step <= 0) throw RuleUnsupported("slice step must be positive");
     const Dim size = in.sizes.at(d);
     if (!start.is_symbolic() && start.traced_value() < 0) start = start + size;
@@ -432,7 +432,7 @@ void slice(RuleCall& call) {
     Dim end = call.has_integer(3) ? call.dim_argument(3) : in.sizes[d];
     if (!end.is_symbolic() && end.traced_value() >= INT64_C(1) << 62) end = in.sizes[d];
     const auto step = call.has_integer(4) ? call.integer(4) : 1;
-    call.result = {slice_layout(call, in, d, start, end, step)};
+    call.result = {slice_layout(in, d, start, end, step)};
 }
 
 void narrow(RuleCall& call) {

@@ -3,6 +3,9 @@
 #include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/lru_map.hpp"
 #include "foxburrow/plan_store.hpp"
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/weights.hpp"
+#include <ATen/core/Tensor.h>
 
 #include <ATen/Context.h>
 #include <spdlog/spdlog.h>
@@ -61,6 +64,67 @@ void LayoutHash::add(std::string_view name, std::span<const std::int64_t> sizes,
     mix(sizes.size());
     for (const auto s : sizes) mix(static_cast<std::uint64_t>(s));
     mix(static_cast<std::uint64_t>(dtype) | 0x5500);
+}
+
+void LayoutHash::add(std::string_view name, std::span<const std::int64_t> sizes, std::string_view dtype) {
+    std::uint64_t d = 0xcbf29ce484222325ULL;
+    for (const char c : dtype) d = (d ^ static_cast<unsigned char>(c)) * 0x100000001b3ULL;
+    add(name, sizes, 0);
+    add("dtype", d);
+}
+
+void LayoutHash::add(const SafetensorsFile& header) {
+    auto keys = header.keys();
+    std::sort(keys.begin(), keys.end());
+    add("tensors", keys.size());
+    for (const auto& k : keys) {
+        const auto e = header.get(k);
+        if (e) add(k, std::span<const std::int64_t>(e->shape), e->dtype);
+    }
+}
+
+void LayoutHash::add(const Weights& weights) {
+    auto keys = weights.keys();
+    std::sort(keys.begin(), keys.end());
+    add("tensors", keys.size());
+    for (const auto& k : keys) {
+        const auto* t = weights.get(k);
+        if (!t || !t->defined()) continue;
+        const auto sizes = t->sizes();
+        add(k, std::span<const std::int64_t>(sizes.data(), sizes.size()), static_cast<int>(t->scalar_type()));
+    }
+}
+
+PlanSize PlanRequest::size(std::string_view name, std::int64_t value, std::int64_t modulus) {
+    if (value < 0) throw std::logic_error("plan: size " + std::string(name) + " is negative");
+    if (value <= 1) {
+        key.count(name, value);
+        return PlanSize{-1, value};
+    }
+    const auto m = std::max<std::int64_t>(1, modulus);
+    key.choice(name, "symbol");
+    symbols.push_back(SymbolInfo{std::string(name), 2, INT64_C(1) << 40, m, value % m});
+    bindings.push_back(value);
+    return PlanSize{static_cast<std::int32_t>(symbols.size() - 1), value};
+}
+
+std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tensor& tensor) {
+    std::vector<PlanSize> out;
+    const std::string n(name);
+    key.flag(n + ".defined", tensor.defined());
+    if (!tensor.defined()) return out;
+    key.count(n + ".dtype", static_cast<std::int64_t>(tensor.scalar_type()));
+    key.count(n + ".rank", tensor.dim());
+    key.flag(n + ".contiguous", tensor.is_contiguous());
+    for (std::int64_t d = 0; d < tensor.dim(); ++d) out.push_back(size(n + "." + std::to_string(d), tensor.size(d)));
+    return out;
+}
+
+std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols) {
+    std::vector<Dim> out;
+    out.reserve(sizes.size());
+    for (const auto& s : sizes) out.push_back(s.in(symbols));
+    return out;
 }
 
 void LayoutHash::add(std::string_view name, std::uint64_t value) {

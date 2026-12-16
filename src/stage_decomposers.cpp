@@ -3931,9 +3931,6 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
-    void set_dit_successor(const std::shared_ptr<Stage>& successor) {
-        dit_successor_ = successor;
-    }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>& inputs) const override {
         return h3_resource_plans(*this, card, inputs);
@@ -3941,16 +3938,6 @@ public:
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj, this);
-        if (auto successor = dit_successor_.lock()) {
-            auto* card = &lane.card();
-            metadata_prewarm_ = std::async(std::launch::async,
-                [successor = std::move(successor), card] {
-                    try { prewarm_h3_dit_resource_plan(*successor, *card); }
-                    catch (const std::exception& e) {
-                        spdlog::warn("[h3-plan-prewarm] exact DiT template build failed: {}", e.what());
-                    }
-                });
-        }
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // The H3 text encoder is 14,956 MiB — the single largest resident the
@@ -3960,9 +3947,6 @@ public:
         bus.publish(id(), kSlotH3States, out.states, g.device());
         bus.publish(id(), kSlotH3Tags,   out.tags,   g.device());
     }
-private:
-    std::weak_ptr<Stage> dit_successor_;
-    std::future<void> metadata_prewarm_;
 };
 
 // fl2va ONLY. An INDEPENDENT DAG root: it reads the request's keyframes, not the
@@ -4294,7 +4278,6 @@ MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ct
         jid, "h3_dit_sample", g.sched_class(), mk(ModelSubkind::H3Dit),
         OutputRef{te, kSlotH3States}, OutputRef{te, kSlotH3Tags}, cond_ref, 1, geo);
     int dit = push(dit_stage);
-    text_stage->set_dit_successor(dit_stage);
     if (two_pass)
         dit = push(std::make_shared<H3DitRefineStage>(
             jid, "h3_dit_sample", g.sched_class(), mk(ModelSubkind::H3Dit),

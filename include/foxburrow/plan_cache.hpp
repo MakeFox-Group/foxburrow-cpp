@@ -18,6 +18,12 @@
 #include <string_view>
 #include <vector>
 
+namespace at { class Tensor; }
+namespace foxburrow {
+class SafetensorsFile;
+class Weights;
+}
+
 namespace foxburrow::plan {
 
 // A plan's key: typed fields only (§5.6). The constructor adds what every plan depends on: the family and
@@ -48,9 +54,20 @@ class LayoutHash {
 public:
     void add(std::string_view name, std::span<const std::int64_t> sizes, int dtype);
     void add(std::string_view name, std::uint64_t value);
+    void add(std::string_view name, std::span<const std::int64_t> sizes, std::string_view dtype);
+    // Every tensor of a weights file (its header: no data read) or of host weights, in name order.
+    void add(const SafetensorsFile& header);
+    void add(const Weights& weights);
     std::uint64_t value() const noexcept { return h_; }
 private:
     std::uint64_t h_ = 0xcbf29ce484222325ULL;
+};
+
+// A job size as the trace reads it back (PlanRequest::size).
+struct PlanSize {
+    std::int32_t symbol = -1;   // its index among the request's symbols; -1: a constant of the key
+    std::int64_t value = 0;
+    Dim in(std::span<const Dim> symbols) const { return symbol >= 0 ? symbols[symbol] : Dim(value); }
 };
 
 struct PlanRequest {
@@ -71,7 +88,16 @@ struct PlanRequest {
     // The per-job parts (prepared models, retained components, owners), applied to every result.
     std::function<void(std::vector<StageResourcePlan>&)> finish;
     std::string detail;   // for the log line ("width=1280 height=720")
+
+    // S3 as one rule for every family: a size of 0 or 1 goes into the key as a count and stays a constant (it
+    // changes which code runs); any other size is a symbol (`modulus`: its value is only ever this residue).
+    PlanSize size(std::string_view name, std::int64_t value, std::int64_t modulus = 1);
+    // A tensor input: its dtype, rank and contiguity in the key, each of its sizes through size(). The trace
+    // makes it with fb::meta_input(like, sizes).
+    std::vector<PlanSize> tensor(std::string_view name, const at::Tensor& tensor);
 };
+// The Dims of sizes made by PlanRequest::tensor.
+std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols);
 
 std::vector<StageResourcePlan> plan_stage(const PlanRequest& request);
 

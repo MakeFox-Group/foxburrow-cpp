@@ -226,10 +226,10 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             // The decode's paste-back (hires off) and the crop follow the prepared inpaint.
             key.flag("hires", request.hires_upscale > 1.001f);
             key_prepared_inpaint(key, request);
-            (void)plan_request.size("width", width);
-            (void)plan_request.size("height", height);
-            (void)plan_request.size("tile", tile);
-            (void)plan_request.size("batch", batch);
+            // (the tile and the batch are constants of the tiling code, TileAxis: key fields)
+            key.count("tile", tile).count("batch", batch);
+            const auto width_size = plan_request.size("width", width, 8);
+            const auto height_size = plan_request.size("height", height, 8);
             // (the full-res paste-back scales by the decoded size over the request's)
             (void)plan_request.size("request_width", request.width);
             (void)plan_request.size("request_height", request.height);
@@ -243,16 +243,20 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             } else if (!encode) source = latent;
             const bool local = source.defined() && source.device() == card.device();
             key.flag("local", local);
+            std::vector<plan::PlanSize> source_sizes;
             if (source.defined()) {
-                (void)plan_request.tensor("source", source);
+                // ([1, C, H, W]: the batch and the channels are structure)
+                source_sizes = plan_request.tensor("source", source, {0, 1});
                 // (the encode's copy to Meta keeps a source's strides, local or not: they pick the convolution's
                 // memory format; a non-local decode latent is traced contiguous, so for it this only over-keys)
                 if (!fb::is_contiguous(source))
                     for (std::int64_t d = 0; d < source.dim(); ++d)
                         key.count("source.stride." + std::to_string(d), fb::stride(source, d).value());
             }
-            // (the tiled VAE's code is not on Dims yet: the exact tier, with this complete key)
-            plan_request.templated = false;
+            // (templated: the tiled VAE is on TileAxis, every size a formula of the width and height)
+            plan_request.templated = true;
+            plan_request.alignment = 512;
+            plan_request.graph_pool = true;
             plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
                 for (auto& plan : plans) {
                     plan.retained_components = components;
@@ -260,7 +264,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 }
             };
             StageResourcePlan plan;   // (alive until the trace returns: draft_of)
-            plan_request.trace = [&](std::span<const plan::Dim>) {
+            plan_request.trace = [&](std::span<const plan::Dim> symbols) {
                 auto& vae = model_shape();
                 plan.representation = std::string("sdxl-vae-") + (encode ? "encode-" : "decode-")
                     + std::to_string(static_cast<int>(prepared.vae_dtype));
@@ -272,16 +276,22 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
                 MetaAllocationTraceScope trace(512, true);
                 torch::Tensor output;
+                // (the inputs at the job's symbols: fb::meta_input checks them against the job's tensor)
+                const auto source_meta = [&] {
+                    if (fb::is_contiguous(source)) return fb::meta_input(source, plan::dims_of(source_sizes, symbols));
+                    // (a strided bus latent: its strides follow the producer's layout, not this key's symbols)
+                    fb::exact_only("a non-contiguous SDXL VAE source");
+                    return at::empty_strided(fb::weight_sizes(source), fb::weight_strides(source),
+                                             source.options().device(at::kMeta));
+                };
                 if (encode) {
                     const auto input = source_prepared_pixels
-                        ? source.to(at::kMeta, prepared.inference_dtype)
-                        : sdxl_hires_encode_pixels(at::empty({height, width, 3},
+                        ? source_meta().to(prepared.inference_dtype)
+                        : sdxl_hires_encode_pixels(fb::empty({height_size.in(symbols), width_size.in(symbols), 3},
                               at::TensorOptions().device(at::kMeta).dtype(at::kByte)), at::kMeta, prepared.inference_dtype);
                     output = sdxl_vae_encode_tensor(vae.model, input, prepared.inference_dtype, tile, overlap, batch);
                 } else {
-                    const auto external = local
-                        ? at::empty_strided(source.sizes(), source.strides(), source.options().device(at::kMeta))
-                        : at::empty(source.sizes(), source.options().device(at::kMeta));
+                    const auto external = source_meta();
                     const auto image = sdxl_vae_decode_tensor(vae.model, external.to(prepared.inference_dtype),
                                                               tile, overlap, batch);
                     output = sdxl_vae_decode_pixels(image, request);

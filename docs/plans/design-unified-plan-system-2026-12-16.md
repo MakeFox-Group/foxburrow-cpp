@@ -832,6 +832,24 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   tiled alternative is kept only when its workspace is smaller). A template of it would be discarded on its
   first trace. The SDXL CLIP plan stays exact for the same reason as before: every chunk is 77 tokens, so its
   key already names every size (no symbol to declare).
+- DONE (12-16) hand-planner audit fixes:
+  - HIGH: simulated_attention held the native operator's other buffers (input copies, log-sum-exp, the
+    backend's) as numbers: constants in a template, so the text embedder's template stayed at the traced
+    tokens' sizes (under a full trace at other sizes). Now the "attention" use's entry 2 (a hand plan's): its
+    workspaces are the native's whole storage in its order, each a Workspace atom re-prepared at the evaluated
+    geometry; the library is their sum (the native's workspace_bytes, as the hand plans funded it before).
+  - Entry 2 counts the Math backend's query-tile loop (6 per tile: the simulation never executes it), as the
+    hand plans did; the Meta path's entries 0/1 are unchanged (its tile loop's operators are traced).
+  - simulated_reduction replays the walk's lifetimes (each step's buffers made and released when the walk
+    releases them: an accumulator spans the sub-iterators' steps), as replay_meta_storage holds them.
+  - One use-geometry builder per kind, called by the Meta path and the simulation: attention_use_geometry_of
+    (layouts), reduction_geometry_of, convolution_use_of (geometry and flags); simulated_convolution checks its
+    channels and a non-empty output; workspaces() checks its extents.
+  - Not changed, with reasons: the seat sweep's periodic checks and R3 verifications run inside it (each a
+    tagger trace, cheap; to be measured on glucose with the sweep); TextTrace, ClipStorageTrace and TaggerTrace
+    keep their own linear/norm/rms (each mirrors a different module's forward, whose kernels and counts
+    differ); the text embedder's output is the requested aligned bytes (a formula), not the best-fit slot it
+    was charged (output + activation still sum to the same peak).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

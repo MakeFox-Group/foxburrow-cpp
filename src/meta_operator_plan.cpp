@@ -24,6 +24,7 @@
 #include <ATen/native/Resize.h>
 #include <torch/library.h>
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <numeric>
 #include <span>
@@ -241,6 +242,28 @@ at::Tensor index_select_meta(const at::Tensor& input, std::int64_t dim,
     }
     return at::empty(shape, input.options(), at::MemoryFormat::Contiguous);
 }
+// The "convolution" use, the one layout: geometry [rank, input sizes, strides, offset, weight sizes, strides,
+// offset]; flags [transposed, groups, dtype, deterministic, tf32, workspace limit, stride, padding, dilation,
+// output padding (one per spatial axis each)]. Under a MetaOperatorPlanningScope (its workspace limit).
+struct ConvolutionUse { plan::Shape geometry; std::vector<std::int64_t> flags; };
+ConvolutionUse convolution_use_of(const plan::Layout& input, const at::Tensor& weight, bool transposed,
+                                  std::int64_t groups, c10::ScalarType dtype,
+                                  const std::array<std::vector<std::int64_t>, 4>& lists) {
+    ConvolutionUse use;
+    use.geometry.push_back(plan::Dim(static_cast<std::int64_t>(input.sizes.size())));
+    use.geometry.insert(use.geometry.end(), input.sizes.begin(), input.sizes.end());
+    use.geometry.insert(use.geometry.end(), input.strides.begin(), input.strides.end());
+    use.geometry.push_back(input.offset);
+    for (const auto v : weight.sizes()) use.geometry.push_back(plan::Dim(v));
+    for (const auto v : weight.strides()) use.geometry.push_back(plan::Dim(v));
+    use.geometry.push_back(plan::Dim(weight.storage_offset()));
+    use.flags = {transposed ? 1 : 0, groups, static_cast<std::int64_t>(dtype),
+                 (at::globalContext().deterministicCuDNN() || train::DeterministicScope::enabled()) ? 1 : 0,
+                 at::globalContext().allowTF32CuDNN() ? 1 : 0,
+                 static_cast<std::int64_t>(MetaOperatorPlanningScope::current()->workspace_limit())};
+    for (const auto& list : lists) use.flags.insert(use.flags.end(), list.begin(), list.end());
+    return use;
+}
 at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weight,
     const std::optional<at::Tensor>& bias, at::IntArrayRef stride, at::IntArrayRef padding,
     at::IntArrayRef dilation, bool transposed, at::IntArrayRef output_padding, std::int64_t groups) {
@@ -303,22 +326,15 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
             in_strides = plan::constant_shape(normalized.strides().vec());
             in_offset = plan::Dim(normalized.storage_offset());
         }
-        plan::Shape geometry;
-        geometry.push_back(plan::Dim(input.dim()));
-        geometry.insert(geometry.end(), in_sizes.begin(), in_sizes.end());
-        geometry.insert(geometry.end(), in_strides.begin(), in_strides.end());
-        geometry.push_back(in_offset);
-        for (const auto v : normalized_weight.sizes()) geometry.push_back(plan::Dim(v));
-        for (const auto v : normalized_weight.strides()) geometry.push_back(plan::Dim(v));
-        geometry.push_back(plan::Dim(normalized_weight.storage_offset()));
-        std::vector<std::int64_t> flags{
-            transposed ? 1 : 0, groups, static_cast<std::int64_t>(input.scalar_type()),
-            (at::globalContext().deterministicCuDNN() || train::DeterministicScope::enabled()) ? 1 : 0,
-            at::globalContext().allowTF32CuDNN() ? 1 : 0,
-            static_cast<std::int64_t>(MetaOperatorPlanningScope::current()->workspace_limit())};
-        for (const auto* list : {&stride, &padding, &dilation, &output_padding})
-            for (std::int64_t dim = 0; dim < dims; ++dim) flags.push_back(extent(*list, dim));
-        (void)plan::trace_use("convolution", geometry, std::move(flags));
+        std::array<std::vector<std::int64_t>, 4> lists;
+        std::size_t which = 0;
+        for (const auto* list : {&stride, &padding, &dilation, &output_padding}) {
+            for (std::int64_t dim = 0; dim < dims; ++dim) lists[which].push_back(extent(*list, dim));
+            ++which;
+        }
+        auto use = convolution_use_of(plan::Layout{in_sizes, in_strides, in_offset}, normalized_weight, transposed,
+                                      groups, input.scalar_type(), lists);
+        (void)plan::trace_use("convolution", use.geometry, std::move(use.flags));
     }
     return output;
 }
@@ -435,28 +451,18 @@ ResourceLiveness::Value simulated_convolution(ResourceLiveness& live, const plan
         stride.size() != rank - 2 || padding.size() != rank - 2 || dilation.size() != rank - 2)
         throw std::invalid_argument("invalid simulated convolution geometry");
     if (!weight.is_contiguous()) throw std::invalid_argument("a simulated convolution's weight must be dense");
-    // (convolution_meta_impl's use: [rank, input sizes, strides, offset, weight sizes, strides, offset]; flags
-    // [transposed, groups, dtype, deterministic, tf32, workspace limit, stride, padding, dilation, output padding])
-    plan::Shape geometry{plan::Dim(static_cast<std::int64_t>(rank))};
-    geometry.insert(geometry.end(), input.begin(), input.end());
-    const auto strides = plan::contiguous_strides(input);
-    geometry.insert(geometry.end(), strides.begin(), strides.end());
-    geometry.emplace_back(0);
-    for (const auto v : weight.sizes()) geometry.emplace_back(v);
-    for (const auto v : weight.strides()) geometry.emplace_back(v);
-    geometry.emplace_back(weight.storage_offset());
-    std::vector<std::int64_t> flags{
-        0, groups, static_cast<std::int64_t>(dtype),
-        (at::globalContext().deterministicCuDNN() || train::DeterministicScope::enabled()) ? 1 : 0,
-        at::globalContext().allowTF32CuDNN() ? 1 : 0, static_cast<std::int64_t>(scope->workspace_limit())};
-    for (const auto* list : {&stride, &padding, &dilation}) flags.insert(flags.end(), list->begin(), list->end());
-    flags.insert(flags.end(), rank - 2, 0);   // (no output padding: not transposed)
-    plan::OperatorUseScope use("convolution", geometry, std::move(flags));
+    if (weight.size(1) * groups != input[1].traced_value())
+        throw std::invalid_argument("simulated convolution channels disagree with the weight and groups");
+    auto conv = convolution_use_of(plan::Layout{input, plan::contiguous_strides(input), plan::Dim(0)}, weight, false,
+                                   groups, dtype, {stride, padding, dilation, std::vector<std::int64_t>(rank - 2, 0)});
+    plan::OperatorUseScope use("convolution", conv.geometry, std::move(conv.flags));
     plan::Shape output = input;
     output[1] = plan::Dim(weight.size(0));
     for (std::size_t d = 0; d + 2 < rank; ++d)
         output[d + 2] = plan::conv_output_side(input[d + 2], plan::Dim(weight.size(static_cast<std::int64_t>(d) + 2)),
                                                stride[d], padding[d], dilation[d]);
+    for (std::size_t d = 2; d < rank; ++d)
+        if (output[d].traced_value() <= 0) throw std::invalid_argument("empty simulated convolution output");
     auto result = live.tensor(std::move(output), dtype);
     const auto workspace = live.workspaces(use.prepared().workspaces);
     return result;

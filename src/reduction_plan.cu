@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -106,19 +107,21 @@ struct ReductionGeometry {
     plan::Shape geometry;
     std::vector<std::int64_t> flags;
 };
-ReductionGeometry reduction_geometry(const at::Tensor& self, std::vector<std::int64_t> flags) {
+// (the one layout of the geometry: [rank, sizes, strides])
+ReductionGeometry reduction_geometry_of(const plan::Shape& sizes, const plan::Shape& strides,
+                                        std::vector<std::int64_t> flags) {
     ReductionGeometry g;
-    g.geometry.emplace_back(self.dim());
-    const auto sizes = fb::shape(self);
+    g.geometry.emplace_back(static_cast<std::int64_t>(sizes.size()));
     g.geometry.insert(g.geometry.end(), sizes.begin(), sizes.end());
-    if (auto* trace = plan::PlanTrace::active()) {
-        const auto strides = trace->layout_of(self).strides;
-        g.geometry.insert(g.geometry.end(), strides.begin(), strides.end());
-    } else {
-        for (const auto v : self.strides()) g.geometry.emplace_back(v);
-    }
+    g.geometry.insert(g.geometry.end(), strides.begin(), strides.end());
     g.flags = std::move(flags);
     return g;
+}
+ReductionGeometry reduction_geometry(const at::Tensor& self, std::vector<std::int64_t> flags) {
+    auto* trace = plan::PlanTrace::active();
+    return reduction_geometry_of(fb::shape(self), trace ? trace->layout_of(self).strides
+                                                        : plan::constant_shape(self.strides().vec()),
+                                 std::move(flags));
 }
 at::TensorIterator stock_iterator(const at::Tensor& self, const at::Tensor& output, at::OptionalIntArrayRef dim,
                                   bool keepdim, at::Tensor& read);
@@ -195,15 +198,15 @@ void simulated_reduction(ResourceLiveness& memory, const std::vector<plan::Dim>&
                          c10::ScalarType dtype) {
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("a simulated reduction outside MetaOperatorPlanningScope");
-    // (reduce_tensor's use: geometry [rank, sizes, dense strides], flags [form 0, dtype in, out, keepdim, axis])
-    plan::Shape geometry{plan::Dim(static_cast<std::int64_t>(shape.size()))};
-    geometry.insert(geometry.end(), shape.begin(), shape.end());
-    const auto strides = plan::contiguous_strides(shape);
-    geometry.insert(geometry.end(), strides.begin(), strides.end());
-    plan::OperatorUseScope use("reduction", geometry,
-                               {0, static_cast<std::int64_t>(dtype), static_cast<std::int64_t>(dtype), 0, axis});
-    // The kernel's steps, from Meta descriptors (never the plan's tensors: paused).
+    // (reduce_tensor's use, of a dense tensor: flags [form 0, dtype in, out, keepdim, axis])
+    const auto g = reduction_geometry_of(shape, plan::contiguous_strides(shape),
+        {0, static_cast<std::int64_t>(dtype), static_cast<std::int64_t>(dtype), 0, axis});
+    plan::OperatorUseScope use("reduction", g.geometry, g.flags);
+    // The kernel's steps, from Meta descriptors (never the plan's tensors: paused): each step's buffers and when
+    // the walk lets them go (an accumulator is held across the sub-iterators' steps), replayed below in order.
     std::vector<std::vector<std::size_t>> steps;
+    struct Event { bool made; std::size_t step; };
+    std::vector<Event> events;
     {
         const plan::PlanTracePause untraced;
         const MetaAllocationTracePause descriptors;
@@ -214,12 +217,18 @@ void simulated_reduction(ResourceLiveness& memory, const std::vector<plan::Dim>&
         auto output = at::empty(output_shape(sizes, axis), options);
         auto iter = at::TensorIterator::reduce_op(output, input);
         const auto ok = walk_reduction_storage(iter, dtype, [&](const std::vector<std::size_t>& bytes) -> Held {
+            const auto step = steps.size();
             steps.push_back(bytes);
-            return {};
+            events.push_back({true, step});
+            return Held(nullptr, [&events, step](void*) { events.push_back({false, step}); });
         });
         if (!ok) throw std::invalid_argument("planned reduction dtype is unsupported");
     }
-    for (const auto& step : steps) (void)memory.workspaces(step);
+    std::map<std::size_t, std::vector<ResourceLiveness::Value>> held;
+    for (const auto& event : events) {
+        if (event.made) held[event.step] = memory.workspaces(steps[event.step]);
+        else held.erase(event.step);
+    }
     scope->plan().library_workspace_bytes = std::max(scope->plan().library_workspace_bytes, use.prepared().funding);
 }
 

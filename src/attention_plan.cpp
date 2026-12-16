@@ -546,28 +546,29 @@ namespace {
 // width, value width, then strides (4) and offset of q, k and v, then the mask's rank and sizes]; flags
 // [entry (0 managed, 1 flash with log-sum-exp), dtype, causal, mask, boolean mask, gqa, requires_lse,
 // deterministic, query tile].
+// The "attention" use's geometry, the one layout: the sizes, each operand's strides and offset, the mask's rank
+// and sizes (empty: none).
+plan::Shape attention_use_geometry_of(const plan::Layout& q, const plan::Layout& k, const plan::Layout& v,
+                                      const plan::Shape& mask) {
+    plan::Shape g{q.sizes.at(0), q.sizes.at(1), k.sizes.at(1), q.sizes.at(2), k.sizes.at(2), q.sizes.at(3),
+                  v.sizes.at(3)};
+    for (const auto* layout : {&q, &k, &v}) {
+        g.insert(g.end(), layout->strides.begin(), layout->strides.end());
+        g.push_back(layout->offset);
+    }
+    g.emplace_back(static_cast<std::int64_t>(mask.size()));
+    g.insert(g.end(), mask.begin(), mask.end());
+    return g;
+}
 plan::Shape attention_use_geometry(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
                                    const std::optional<at::Tensor>& mask) {
     auto* trace = plan::PlanTrace::active();
-    plan::Shape g{fb::dim(q, 0), fb::dim(q, 1), fb::dim(k, 1), fb::dim(q, 2), fb::dim(k, 2), fb::dim(q, 3),
-                  fb::dim(v, 3)};
-    for (const auto* t : {&q, &k, &v}) {
-        if (trace) {
-            const auto layout = trace->layout_of(*t);
-            g.insert(g.end(), layout.strides.begin(), layout.strides.end());
-            g.push_back(layout.offset);
-        } else {
-            for (const auto s : t->strides()) g.emplace_back(s);
-            g.emplace_back(t->storage_offset());
-        }
-    }
-    if (mask && mask->defined()) {
-        g.emplace_back(mask->dim());
-        for (const auto& extent : fb::shape(*mask)) g.push_back(extent);
-    } else {
-        g.emplace_back(0);
-    }
-    return g;
+    const auto layout = [&](const at::Tensor& t) {
+        if (trace) return trace->layout_of(t);
+        return plan::Layout{fb::shape(t), plan::constant_shape(t.strides().vec()), plan::Dim(t.storage_offset())};
+    };
+    return attention_use_geometry_of(layout(q), layout(k), layout(v),
+                                     mask && mask->defined() ? fb::shape(*mask) : plan::Shape{});
 }
 
 std::vector<std::int64_t> attention_use_flags(const AttentionGeometry& g, std::int64_t entry, std::int64_t query_tile) {
@@ -593,6 +594,7 @@ plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int
     g.batch = geo[0]; g.heads = geo[1]; g.kv_heads = geo[2];
     g.query_tokens = geo[3]; g.key_tokens = geo[4]; g.query_width = geo[5]; g.value_width = geo[6];
     const bool lse_entry = f[0] == 1;
+    if (f[0] < 0 || f[0] > 2) throw std::invalid_argument("attention use: unknown entry");
     g.dtype = static_cast<c10::ScalarType>(f[1]);
     g.causal = f[2] != 0; g.has_mask = f[3] != 0; g.boolean_mask = f[4] != 0; g.gqa = f[5] != 0;
     g.requires_lse = f[6] != 0; g.deterministic = f[7] != 0;
@@ -604,8 +606,16 @@ plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int
     use.compute_operations = 4.0 * static_cast<double>(g.batch) * static_cast<double>(g.heads) *
                              static_cast<double>(g.query_tokens) * static_cast<double>(g.key_tokens) *
                              static_cast<double>(g.query_width);
-    // What the Meta execution makes through MetaOperatorPlanningScope, in its order.
-    if (native->backend() == AttentionBackend::Flash) {
+    // What the Meta execution makes through MetaOperatorPlanningScope, in its order. Entry 2 (a hand-written
+    // plan's, simulated_attention): the native operator's whole storage, in its order (the input copies, the
+    // log-sum-exp, the backend's buffers: every one a workspace, so each follows the evaluated geometry), and the
+    // Math backend's query-tile loop counted (it is never executed in the simulation).
+    if (f[0] == 2) {
+        use.workspaces = native->storage_allocations();
+        if (native->backend() == AttentionBackend::Math)
+            use.invocations = 6 * static_cast<std::uint64_t>((g.query_tokens + native->query_tile() - 1) /
+                                                            native->query_tile());
+    } else if (native->backend() == AttentionBackend::Flash) {
         auto buffers = flash_allocations(g, cuda_index);
         buffers.erase(buffers.begin());   // (the log-sum-exp is a tensor of its own)
         use.workspaces = std::move(buffers);
@@ -712,32 +722,16 @@ ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const Attent
     if (q.size() != 4 || k.size() != 4 || v.size() != 4)
         throw std::invalid_argument("simulated attention requires rank-four operands");
     if (g.has_mask != !mask.empty()) throw std::invalid_argument("simulated attention mask disagrees with its geometry");
-    // (attention_use_geometry's layout: the sizes, each operand's dense strides and offset, the mask's shape)
-    plan::Shape geometry{q[0], q[1], k[1], q[2], k[2], q[3], v[3]};
-    for (const auto* shape : {&q, &k, &v}) {
-        const auto strides = plan::contiguous_strides(*shape);
-        geometry.insert(geometry.end(), strides.begin(), strides.end());
-        geometry.emplace_back(0);
-    }
-    geometry.emplace_back(static_cast<std::int64_t>(mask.size()));
-    geometry.insert(geometry.end(), mask.begin(), mask.end());
-    plan::OperatorUseScope use("attention", geometry, attention_use_flags(g, 0, query_tile));
+    const auto dense = [](const plan::Shape& shape) {
+        return plan::Layout{shape, plan::contiguous_strides(shape), plan::Dim(0)};
+    };
+    const auto geometry = attention_use_geometry_of(dense(q), dense(k), dense(v), mask);
+    plan::OperatorUseScope use("attention", geometry, attention_use_flags(g, 2, query_tile));
     const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
     check_templatable(*native);
     auto output = live.tensor({q[0], q[1], q[2], v[3]}, g.dtype);
-    // The native execution's storage: the use's workspaces, and the rest (its input copies, the log-sum-exp,
-    // the seed and offset, the mask's conversions).
-    auto rest = native->storage_allocations();
-    for (const auto bytes : use.prepared().workspaces) {
-        const auto it = std::find_if(rest.begin(), rest.end(), [&](std::size_t held) {
-            return aligned_device_tensor_bytes(held) == aligned_device_tensor_bytes(bytes);
-        });
-        if (it == rest.end()) throw std::logic_error("an attention workspace is missing from its storage");
-        rest.erase(it);
-    }
-    std::vector<ResourceLiveness::Value> held;
-    for (const auto bytes : rest) held.push_back(live.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
-    const auto workspaces = live.workspaces(use.prepared().workspaces);
+    // (the native execution's whole storage, held through the call: the use's workspaces, entry 2)
+    const auto storage = live.workspaces(use.prepared().workspaces);
     return output;
 }
 

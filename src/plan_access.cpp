@@ -533,6 +533,7 @@ std::vector<ResourceLiveness::Value> ResourceLiveness::workspaces(std::span<cons
     std::size_t total = 0;
     for (const auto bytes : sizes) {
         total = checked_resource_add(total, aligned_device_tensor_bytes(bytes));
+        if (bytes > static_cast<std::size_t>(INT64_MAX)) throw std::overflow_error("operator workspace extent overflow");
         made.push_back(tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
         const auto& link = made.back().storage->link;
         if (trace && link.linked) trace->note_workspace(link.id);

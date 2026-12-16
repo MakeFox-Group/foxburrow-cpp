@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/block_prefetcher.hpp"
@@ -339,8 +340,7 @@ StreamedBlockSequence::Block StreamedBlockSequence::exact_tensors(std::string pr
     block.release = [tensors] {
         for (const auto& [target, key] : tensors) {
             (void)key;
-            bind_inference_tensor(target, at::empty_strided(target.sizes(), target.strides(),
-                target.options().device(at::kMeta)));
+            bind_inference_tensor(target, fb::meta_like(target));
         }
     };
     return block;
@@ -378,8 +378,7 @@ void StreamedBlockSequence::release(std::size_t index) {
     for (auto& entry : block.module->named_parameters()) {
         auto tensor = entry.value();
         if (!tensor.defined() || !tensor.numel() || tensor.is_meta()) continue;
-        bind_inference_tensor(tensor, at::empty_strided(tensor.sizes(), tensor.strides(),
-            tensor.options().device(at::kMeta)));
+        bind_inference_tensor(tensor, fb::meta_like(tensor));
     }
 }
 

@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/lora_keys.hpp"
@@ -2325,7 +2326,7 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
         const auto& source = *clean.get(key);
         if ((!source.device().is_cpu() && !source.is_meta()) || !source.is_contiguous())
             throw std::logic_error("LoRA host planning requires contiguous CPU or metadata weights");
-        auto metadata = torch::empty_strided(source.sizes(), source.strides(), source.options().device(torch::kMeta));
+        auto metadata = fb::meta_like(source);
         HostBakeRowPlan row{key};
         {
             MetaTraceScope trace;

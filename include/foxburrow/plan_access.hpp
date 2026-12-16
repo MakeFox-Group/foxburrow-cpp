@@ -73,6 +73,9 @@ at::Tensor arange(const Dim& end, const at::TensorOptions& options);
 // A plan's input: a contiguous Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside
 // a trace). Throws when `sizes` are not `like`'s sizes at the trace's values (the family declared them wrong).
 at::Tensor meta_input(const at::Tensor& like, const Shape& sizes);
+// The tensor on Meta with its own sizes and strides (undefined: undefined): an exact trace's copy of a job's
+// tensor, or a weight's Meta stand-in. Its sizes are plain numbers: a templated input is meta_input.
+at::Tensor meta_like(const at::Tensor& tensor);
 // pads: the last dimension first, as at::pad. mode: "constant", "reflect", "replicate".
 at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode = "constant", double value = 0.0);
 // nearest or bilinear (align_corners false) to an explicit size of the last two dimensions.
@@ -86,7 +89,8 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
 void count_work(const Dim& compute, std::int64_t invocations);
 // The model forwards a plan stands for (StageResourcePlan::forward_count: a tiled decode's tile groups), added to
 // the planning scope's plan; inside a recording trace the alternative's draft carries the sum as a formula
-// (finish_trace). Outside MetaOperatorPlanningScope, nothing. Call it once per loop with the loop's count.
+// (finish_trace). Outside MetaOperatorPlanningScope, nothing (only planning runs inside one: no real run
+// counts). Call it once per loop with the loop's count.
 void count_forwards(const Dim& forwards);
 // Registers the "work" operator use: called once by install_meta_operator_planning, with the other kinds (a stored
 // variant holding a "work" use must evaluate before any trace counted one).
@@ -101,13 +105,19 @@ void exact_only(const std::string& why);
 // ---- loops and regions (§5.2a) ----------------------------------------------------------------------------
 // Runs body(pass) for pass in [0, count). Every pass must allocate and free alike (frees of earlier passes'
 // tensors included); the first and last passes may differ (they become the loop's head and tail).
-void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body);
+// Kept: a pass may leave tensors behind (outputs gathered for a later cat). InPlace: a pass writes its results
+// only into tensors made before the loop, so an exact plan may count, rather than run, the passes that repeat
+// an unchanged Meta pool (plan_repeat's no-trace path; a recording trace runs every pass).
+enum class RepeatPasses { Kept, InPlace };
+void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
+                 RepeatPasses kind = RepeatPasses::Kept);
 void plan_region(const std::string& name, const std::function<void()>& body);
 // Runs body(start, length) over [0, total) in pieces of `chunk` (the last piece the remainder), as a repeat:
 // the middle pieces are identical, the last piece's start and length are formulas in the piece count.
 // `chunk` may itself be a formula (a piece size that follows the job's sizes).
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
-                 const std::function<void(const Dim& start, const Dim& length)>& body);
+                 const std::function<void(const Dim& start, const Dim& length)>& body,
+                 RepeatPasses kind = RepeatPasses::Kept);
 
 // One tile of a tiled axis (tile_starts.hpp TileAxis), as plan_tiles hands it to its body.
 struct TileStep {
@@ -126,6 +136,7 @@ struct TileCell { TileStep y, x; };
 // Runs body over the tiles of ys x xs (row-major) in groups of `batch`, as plan_chunks: `length` is the group's
 // tile count (a formula in the counts for the last group), `cells` its tiles' positions, told without a guard.
 // A batch that groups tiles across rows: the groups' allocations follow their length, never their positions.
+// The body writes its results only into tensors made before the call (RepeatPasses::InPlace).
 void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, const foxburrow::TileAxis& xs,
                       std::int64_t batch, const std::function<void(const Dim& length,
                                                                    const std::vector<TileCell>& cells)>& body);

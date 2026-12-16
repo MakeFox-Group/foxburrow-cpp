@@ -7,6 +7,7 @@
 // plans that are an exact Meta replay of those methods.
 
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/fp_cache.hpp"
 #include "foxburrow/versioned_file_cache.hpp"
@@ -2487,7 +2488,7 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     const bool vae = decode || encode;
     std::vector<torch::Tensor> metadata;
     for (const auto& value : inputs)
-        metadata.push_back(torch::empty_strided(value.sizes(), value.strides(), value.options().device(torch::kMeta)));
+        metadata.push_back(fb::meta_like(value));
 
     auto dit_master = prepared.moss_dit_weights ? prepared.moss_dit_weights->snapshot() : nullptr;
     const auto text_master = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;

@@ -1,6 +1,7 @@
 // Training job stages. See train_job.hpp for how a training job relates to a
 // generation job, and train_state.hpp for the trainable state.
 
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/train_job.hpp"
 
 #include "foxburrow/anima_pipeline.hpp"
@@ -5262,8 +5263,7 @@ public:
             components.label = op_tag();
             components.vae_decode = true;
             components.resident_only = true;
-            const auto latent = torch::empty_strided(inputs.front().sizes(), inputs.front().strides(),
-                inputs.front().options().device(torch::kMeta));
+            const auto latent = fb::meta_like(inputs.front());
             components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, AnimaPipeline::InpaintConditioning&) {
                 output = pipeline.stage_vae_decode(request, latent);
                 // This stage also packs the image (generation does that in a

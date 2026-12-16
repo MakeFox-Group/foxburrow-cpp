@@ -1,4 +1,5 @@
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/model_base.hpp"
 #include <ATen/Context.h>
@@ -510,39 +511,55 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
     return plans;
 }
 
-std::string generate_plan_signature(const GenerateParams& r) {
-    ContentDigest d;
-    d.field("foxburrow-generate-plan-v1");
-    const auto text = [&](const std::string& value) { d.field(value); };
-    const auto whole = [&](std::int64_t value) { d.integer(static_cast<std::uint64_t>(value)); };
-    const auto real = [&](float value) { d.integer(std::bit_cast<std::uint32_t>(value)); };
-    const auto picture = [&](const EncodedImageBytes& image) { whole(image.empty() ? 0 : 1); };
-    text(r.model); text(r.model_sha256); text(r.vae_override); text(r.vae_dtype); text(r.text_encoder_override);
-    whole(r.fbcache_override);
-    d.field(lora_request_identity(r.loras));
-    whole(static_cast<std::int64_t>(r.embeddings.size()));
-    for (const auto& name : r.embeddings) text(name);
-    whole(r.width); whole(r.height); whole(r.frames); whole(r.fps); whole(r.video_cq);
-    real(r.flow_shift); whole(r.passes); whole(r.refine_steps); real(r.refine_sigma);
-    whole(r.steps); real(r.cfg_scale); real(r.subseed_strength);
-    text(r.regional_mode); real(r.regional_base_ratio);
-    picture(r.init_image); picture(r.end_image);
-    whole(static_cast<std::int64_t>(r.ref_images.size()));
-    for (const auto& image : r.ref_images) picture(image);
-    whole(r.ref_max_edge); real(r.denoising_strength);
-    picture(r.init_mask); whole(r.inpaint_fill); whole(r.mask_blur); whole(r.inpaint_full_res);
-    whole(r.inpaint_full_res_padding); whole(r.mask_invert);
-    whole(r.soft_inpainting); real(r.soft_mask_blend_power); real(r.soft_mask_blend_scale);
-    real(r.soft_inpaint_detail_preservation); real(r.soft_composite_mask_influence);
-    real(r.soft_composite_difference_threshold); real(r.soft_composite_difference_contrast);
-    whole(r.vae_tile_size); whole(r.vae_tile_overlap); whole(r.vae_tile_batch); whole(r.vae_enc_tile_batch);
-    whole(r.upscale_tile_batch);
-    real(r.hires_upscale); whole(r.hires_width); whole(r.hires_height); whole(r.hires_steps);
-    real(r.hires_denoise); text(r.hires_upscaler);
-    whole(r.cache_interval); whole(r.cache_branch_id); whole(r.hires_cache_interval);
-    whole(static_cast<std::int64_t>(r.prediction)); whole(r.zsnr);
-    text(r.sampler); text(r.scheduler); whole(r.scheduler_requested);
-    return d.finish();
+void key_generate_request(plan::PlanKey& key, const GenerateParams& r) {
+    const auto real = [&](std::string_view name, float value) { key.real(name, static_cast<double>(value)); };
+    const auto picture = [&](std::string_view name, const EncodedImageBytes& image) { key.flag(name, !image.empty()); };
+    key.choice("vae_dtype", r.vae_dtype);
+    key.count("fbcache_override", r.fbcache_override);
+    key.count("embeddings", static_cast<std::int64_t>(r.embeddings.size()));
+    {
+        // (embedding names select the vectors a prompt's tokens become: free text, its digest)
+        ContentDigest names;
+        for (const auto& name : r.embeddings) names.field(name);
+        key.digest("embedding_names", names.finish());
+    }
+    key.count("width", r.width).count("height", r.height).count("frames", r.frames).count("fps", r.fps)
+       .count("video_cq", r.video_cq);
+    real("flow_shift", r.flow_shift);
+    key.count("passes", r.passes).count("refine_steps", r.refine_steps);
+    real("refine_sigma", r.refine_sigma);
+    key.count("steps", r.steps);
+    real("cfg_scale", r.cfg_scale);
+    real("subseed_strength", r.subseed_strength);
+    key.choice("regional_mode", r.regional_mode);
+    real("regional_base_ratio", r.regional_base_ratio);
+    picture("init_image", r.init_image);
+    picture("end_image", r.end_image);
+    key.count("ref_images", static_cast<std::int64_t>(r.ref_images.size()));
+    for (std::size_t i = 0; i < r.ref_images.size(); ++i) picture("ref_image." + std::to_string(i), r.ref_images[i]);
+    key.count("ref_max_edge", r.ref_max_edge);
+    real("denoising_strength", r.denoising_strength);
+    picture("init_mask", r.init_mask);
+    key.count("inpaint_fill", r.inpaint_fill).count("mask_blur", r.mask_blur)
+       .count("inpaint_full_res", r.inpaint_full_res).count("inpaint_full_res_padding", r.inpaint_full_res_padding)
+       .count("mask_invert", r.mask_invert).count("soft_inpainting", r.soft_inpainting);
+    real("soft_mask_blend_power", r.soft_mask_blend_power);
+    real("soft_mask_blend_scale", r.soft_mask_blend_scale);
+    real("soft_inpaint_detail_preservation", r.soft_inpaint_detail_preservation);
+    real("soft_composite_mask_influence", r.soft_composite_mask_influence);
+    real("soft_composite_difference_threshold", r.soft_composite_difference_threshold);
+    real("soft_composite_difference_contrast", r.soft_composite_difference_contrast);
+    key.count("vae_tile_size", r.vae_tile_size).count("vae_tile_overlap", r.vae_tile_overlap)
+       .count("vae_tile_batch", r.vae_tile_batch).count("vae_enc_tile_batch", r.vae_enc_tile_batch)
+       .count("upscale_tile_batch", r.upscale_tile_batch);
+    real("hires_upscale", r.hires_upscale);
+    key.count("hires_width", r.hires_width).count("hires_height", r.hires_height).count("hires_steps", r.hires_steps);
+    real("hires_denoise", r.hires_denoise);
+    key.choice("hires_upscaler", r.hires_upscaler);
+    key.count("cache_interval", r.cache_interval).count("cache_branch_id", r.cache_branch_id)
+       .count("hires_cache_interval", r.hires_cache_interval);
+    key.count("prediction", static_cast<std::int64_t>(r.prediction)).count("zsnr", r.zsnr);
+    key.choice("sampler", r.sampler).choice("scheduler", r.scheduler).count("scheduler_requested", r.scheduler_requested);
 }
 
 std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& key,

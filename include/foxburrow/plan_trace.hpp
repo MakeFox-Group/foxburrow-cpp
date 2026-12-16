@@ -126,6 +126,8 @@ public:
     PlanTrace& operator=(const PlanTrace&) = delete;
 
     static PlanTrace* active() noexcept;
+    // This trace's number, unique for the process (never reused, as an address is by a later trace).
+    std::uint64_t serial() const noexcept { return serial_; }
 
     // Symbols (§7): declared by the family's spec(), bound to the job's value.
     Dim declare(SymbolInfo info, std::int64_t value);
@@ -191,6 +193,7 @@ private:
     std::uint64_t observer_ = 0;
     bool observing_ = false;
     bool finished_ = false;
+    std::uint64_t serial_ = 0;
 };
 
 // Stops the recording trace on this thread from seeing operators (and their stashed Dims) for its

@@ -184,9 +184,9 @@ void key_loras(PlanKey& key, const std::vector<std::pair<std::shared_ptr<const W
 }
 
 std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights) {
-    // (host weights can still gain tensors while built: the count is in the memo's key, so a hash made before
-    // the last insert is never reused after it)
-    const auto what = "weights:" + std::to_string(weights ? weights->param_count() : 0);
+    // (host weights change while built -- inserted, renamed, retyped: their revision is in the memo's key, so a
+    // hash made before the last change is never reused after it)
+    const auto what = "weights:" + std::to_string(weights ? weights->revision() : 0);
     return memo_layout(weights, what, [&] {
         LayoutHash h;
         if (weights) h.add(*weights);

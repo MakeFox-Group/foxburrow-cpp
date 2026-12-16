@@ -297,12 +297,16 @@ private:
 };
 
 struct GenerateParams;
-// The part of a generation request a resource plan can depend on, as a digest for a shared plan key: every
-// setting EXCEPT the prompt text, the seeds and the pictures' bytes (their presence and count are in). A
-// plan whose shape follows the prompt or a picture keys that through its own inputs (token counts, tensor
-// layouts). A new GenerateParams field must be added here: left out, two jobs differing only in it would
-// share a plan.
-std::string generate_plan_signature(const GenerateParams& request);
+namespace plan { class PlanKey; }
+// The settings of a generation request, as typed PlanKey fields, for builders that read the request broadly
+// (the Anima and MOSS stage replays, SDXL's non-plain denoise): every setting EXCEPT the prompt text, the
+// seeds, the pictures' bytes (their presence and count are in), and what the family keys from the prepared
+// bundle instead (the model, VAE and text encoder files: their layouts; the LoRAs: their resolved files,
+// plan::key_loras). A plan whose shape follows the prompt or a picture keys that through its own inputs.
+// Over-specific for any one op, never wrong; a family narrows it to what its op reads as its model code
+// moves to Dims. A new GenerateParams field must be added here: left out, two jobs differing only in it
+// would share a plan.
+void key_generate_request(plan::PlanKey& key, const GenerateParams& request);
 
 // Names a burrow-wide plan for its log line: "[resource-template] family=ltx op=ltx_vae_decode cuda=1 ...".
 struct SharedPlanName {

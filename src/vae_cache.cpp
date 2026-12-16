@@ -1,4 +1,5 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache for the drop path
 
@@ -161,8 +162,7 @@ protected:
                     const auto* source = host->get(entry.key());
                     if (!source || source->sizes() != target.sizes() || source->scalar_type() != dtype_)
                         throw std::logic_error("VAE prepared streaming tensor differs: " + entry.key());
-                    bind_inference_tensor(target, at::empty_strided(source->sizes(), source->strides(),
-                        source->options().device(at::kMeta)));
+                    bind_inference_tensor(target, fb::meta_like(*source));
                 }
             };
             bind((*model)->named_parameters(true)); bind((*model)->named_buffers(true));

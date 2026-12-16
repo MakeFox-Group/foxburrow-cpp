@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -1744,7 +1745,7 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
                             (op == "anima_init_latent" && !request.init_image.empty());
     std::vector<torch::Tensor> metadata;
     for (const auto& value : inputs)
-        metadata.push_back(torch::empty_strided(value.sizes(), value.strides(), value.options().device(torch::kMeta)));
+        metadata.push_back(fb::meta_like(value));
     const bool denoise = components.dit;
     components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, InpaintConditioning& inpaint_output) {
         if (denoise) {

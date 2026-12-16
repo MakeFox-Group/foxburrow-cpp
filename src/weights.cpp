@@ -669,6 +669,7 @@ void Weights::finalize() {
 void Weights::invalidate_digest() {
     // Mutators run only before publication. A copied bag shares immutable
     // tensors and may share its digest until either copy is changed.
+    ++revision_;
     if (!digest_cache_ || !digest_cache_.unique() ||
         digest_cache_->read_started.load(std::memory_order_relaxed))
         digest_cache_ = std::make_shared<DigestCache>();

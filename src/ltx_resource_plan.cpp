@@ -49,12 +49,6 @@ void key_input(plan::PlanRequest& request, const std::string& name, const torch:
             request.key.count(name + ".stride." + std::to_string(d), strides[d]);
     }
 }
-// The job's input on Meta with its own sizes and strides. (LTX's model code is not on Dims yet: its traces
-// are exact, so the job's sizes are the trace's.)
-torch::Tensor meta_like(const torch::Tensor& tensor) {
-    return tensor.defined() ? at::empty_strided(fb::weight_sizes(tensor), fb::weight_strides(tensor),
-                                                tensor.options().device(meta_device)) : torch::Tensor{};
-}
 std::size_t retained_bytes(const std::vector<torch::Tensor>& inputs) {
     std::size_t bytes = 0;
     for (const auto& input : inputs)
@@ -144,7 +138,7 @@ std::vector<plan::PlanDraft> connector_drafts(const Gpu& card, const PreparedGen
         video_model->load(WeightSource(*file), meta_device, dtype);
         audio_model->load(WeightSource(*file), meta_device, dtype);
     });
-    const auto context = meta_like(input);
+    const auto context = fb::meta_like(input);
     MetaAllocationTraceScope trace(512, true);
     auto video = context.narrow(2, 0, 4096).contiguous();
     auto audio = context.narrow(2, 4096, 2048).contiguous();
@@ -183,7 +177,7 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
                 if (auto* linear = dynamic_cast<nn::LinearImpl*>(module.get())) linear->compact_loras();
     });
     std::vector<torch::Tensor> meta_inputs;
-    for (const auto& input : inputs) meta_inputs.push_back(meta_like(input));
+    for (const auto& input : inputs) meta_inputs.push_back(fb::meta_like(input));
     const auto geometry = LtxPipeline::geometry_for(request);
     std::optional<plan::PlanDraft> traced;
     {

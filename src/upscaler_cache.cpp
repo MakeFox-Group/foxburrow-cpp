@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
@@ -420,8 +421,7 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
                 const auto* source = weights->get(parameter.key());
                 if (!source || source->sizes() != parameter.value().sizes())
                     throw std::logic_error("RRDB prepared shape mismatch: " + parameter.key());
-                bind_inference_tensor(parameter.value(), at::empty_strided(source->sizes(), source->strides(),
-                    source->options().device(at::kMeta)));
+                bind_inference_tensor(parameter.value(), fb::meta_like(*source));
             }
             shape_model->eval();
         }

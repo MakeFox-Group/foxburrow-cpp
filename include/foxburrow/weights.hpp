@@ -222,6 +222,9 @@ public:
     int                   home_node()   const noexcept { return home_node_; }
     std::size_t           bytes()       const noexcept { return bytes_; }
     std::size_t           param_count() const noexcept { return params_.size(); }
+    // Counts this bag's mutations (insert, rename, retype: every change that invalidates its digest), for
+    // memos of what it holds (plan::layout_of).
+    std::uint64_t         revision()    const noexcept { return revision_; }
 
     // Storage after casting floating tensors; integer buffers retain their dtype.
     std::size_t bytes_as(c10::ScalarType target_dtype) const;
@@ -262,6 +265,7 @@ private:
     struct DigestCache;
     void invalidate_digest();
     std::shared_ptr<DigestCache> digest_cache_;
+    std::uint64_t revision_ = 0;
     std::string                                    label_;
     std::string                                    prefix_;
     c10::ScalarType                                dtype_;

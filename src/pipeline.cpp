@@ -523,8 +523,8 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
                               std::isfinite(ratio)    && ratio != 0.0f;
     if (sound > 0.0f &&
         !(a1111_usable && ratio >= sound / kRenormAgreement && ratio <= sound * kRenormAgreement)) {
-        spdlog::warn("[emphasis] renorm ratio {:.4g} (mean {:.4e} -> {:.4e}, width {}) is not the "
-                     "weights' doing: {:.4g} used", ratio, orig_mean, new_mean, fb::raw_size(z, -1), sound);
+        spdlog::warn("[emphasis] renorm ratio {:.4g} (mean {:.4e} -> {:.4e}, shape {}) is not the "
+                     "weights' doing: {:.4g} used", ratio, orig_mean, new_mean, fb::sizes_text(z), sound);
         zw = zw * sound;
     } else if (a1111_usable) {
         zw = zw * ratio;
@@ -1817,8 +1817,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // sample() call.
         auto gen_hr = foxburrow::make_job_generator(
             device, static_cast<uint64_t>(seed) + 0x9E3779B97F4A7C15ULL);
-        auto noise_hr = torch::randn({execution_batch, 4, H_lat_hr, W_lat_hr}, gen_hr,
-                                     torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        // (x_hr's own latent sizes, H_lat_hr x W_lat_hr: in a plan's trace, formulas of its symbols)
+        auto noise_hr = fb::randn({execution_batch, 4, fb::dim(x_hr, 2), fb::dim(x_hr, 3)}, gen_hr,
+                                  torch::TensorOptions().dtype(torch::kFloat32).device(device));
         x_hr = x_hr.to(torch::kFloat32) + noise_hr * sigma_start;
         x_hr = x_hr.to(dtype);
 
@@ -2600,8 +2601,9 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
             auto mask_o = to_out(ip.overlay_mask).clamp(0.0f, 1.0f).to(img_01.dtype());
             torch::Tensor decoded_full;
             if (ip.full_res) {
-                // (the full-res paste-back: the box scales by the decoded size, so it is read; an inpaint job is
-                // keyed by its digest, the exact tier)
+                // (the full-res paste-back: the box scales by the decoded size over the request's, plain numbers
+                // the plan's key does not carry as symbols: exact)
+                fb::exact_only("SDXL full-res inpaint paste-back reads the request's size");
                 const auto out_w = Wout.value(), out_h = Hout.value();
                 const double sx = double(out_w) / double(req.width);
                 const double sy = double(out_h) / double(req.height);

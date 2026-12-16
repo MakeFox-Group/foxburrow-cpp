@@ -230,9 +230,6 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             key.count("tile", tile).count("batch", batch);
             const auto width_size = plan_request.size("width", width, 8);
             const auto height_size = plan_request.size("height", height, 8);
-            // (the full-res paste-back scales by the decoded size over the request's)
-            (void)plan_request.size("request_width", request.width);
-            (void)plan_request.size("request_height", request.height);
             // The source: a bus latent keeps its strides on the same card (cross-card transport makes it
             // contiguous); a prepared CPU picture; or the hires pass's HWC bytes of width x height.
             torch::Tensor source;
@@ -247,8 +244,8 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             if (source.defined()) {
                 // ([1, C, H, W]: the batch and the channels are structure)
                 source_sizes = plan_request.tensor("source", source, {0, 1});
-                // (the encode's copy to Meta keeps a source's strides, local or not: they pick the convolution's
-                // memory format; a non-local decode latent is traced contiguous, so for it this only over-keys)
+                // (a strided source is traced with its strides, which pick the convolution's memory format; a
+                // non-local decode latent is traced contiguous, as transport delivers it, so for it this over-keys)
                 if (!fb::is_contiguous(source))
                     for (std::int64_t d = 0; d < source.dim(); ++d)
                         key.count("source.stride." + std::to_string(d), fb::stride(source, d).value());
@@ -278,11 +275,12 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 torch::Tensor output;
                 // (the inputs at the job's symbols: fb::meta_input checks them against the job's tensor)
                 const auto source_meta = [&] {
-                    if (fb::is_contiguous(source)) return fb::meta_input(source, plan::dims_of(source_sizes, symbols));
-                    // (a strided bus latent: its strides follow the producer's layout, not this key's symbols)
+                    // (a decode latent from another card arrives contiguous: cross-card transport copies it)
+                    if (fb::is_contiguous(source) || (!encode && !local))
+                        return fb::meta_input(source, plan::dims_of(source_sizes, symbols));
+                    // (a strided local source: its strides follow the producer's layout, not this key's symbols)
                     fb::exact_only("a non-contiguous SDXL VAE source");
-                    return at::empty_strided(fb::weight_sizes(source), fb::weight_strides(source),
-                                             source.options().device(at::kMeta));
+                    return fb::meta_like(source);
                 };
                 if (encode) {
                     const auto input = source_prepared_pixels
@@ -758,8 +756,6 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     // The job's sizes.
     const auto width_size = plan_request.size("width", width, 8);
     const auto height_size = plan_request.size("height", height, 8);
-    (void)plan_request.size("request_width", request.width);
-    (void)plan_request.size("request_height", request.height);
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
     std::vector<plan::PlanSize> input_sizes;
     // ([B, 4, h, w]: the batch and the channels are structure)
@@ -783,8 +779,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         }
         key.count("prompts", static_cast<std::int64_t>(conditioning.by_text.size()));
     } else {
+        key_generate_request(key, request);
         ContentDigest digest;
-        digest.field(generate_plan_signature(request));
         digest.field(request.positive_prompt);
         digest.field(request.negative_prompt);
         std::vector<std::string> texts;

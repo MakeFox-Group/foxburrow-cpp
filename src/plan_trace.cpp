@@ -367,6 +367,8 @@ void on_end(const at::RecordFunction& function, at::ObserverContext*) {
 PlanTrace::PlanTrace(std::string label, std::size_t alignment, bool graph_pool)
     : state_(std::make_shared<State>()) {
     if (recording_state) throw std::logic_error("plan: a PlanTrace is already recording on this thread");
+    static std::atomic<std::uint64_t> serials{0};
+    serial_ = ++serials;
     state_->owner = this;
     state_->alignment = alignment;
     state_->label = std::move(label);

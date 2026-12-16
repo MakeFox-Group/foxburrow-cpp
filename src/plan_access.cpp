@@ -1,6 +1,7 @@
 #include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/plan_operator.hpp"
 
 #include "foxburrow/plan_rules.hpp"
@@ -105,8 +106,9 @@ void register_work_use() {
 
 namespace {
 // count_forwards' sums for the recording trace, per planning scope plan (finish_trace reads them by its draft's
-// plan object). A sum made under another trace is stale and starts over.
-struct ForwardSum { const PlanTrace* trace = nullptr; Dim sum{0}; };
+// plan object). A sum made under another trace (by its serial: a later trace can reuse an earlier one's
+// address, and a trace ended by an exception leaves its sums behind) is stale and starts over.
+struct ForwardSum { std::uint64_t trace = 0; Dim sum{0}; };
 thread_local std::unordered_map<const foxburrow::StageResourcePlan*, ForwardSum> forward_sums;
 }
 
@@ -118,7 +120,7 @@ void count_forwards(const Dim& forwards) {
                                                          static_cast<std::size_t>(forwards.traced_value()));
     if (const auto* trace = PlanTrace::active()) {
         auto& entry = forward_sums[&plan];
-        if (entry.trace != trace) entry = ForwardSum{trace, Dim(0)};
+        if (entry.trace != trace->serial()) entry = ForwardSum{trace->serial(), Dim(0)};
         entry.sum += forwards;
     }
 }
@@ -192,6 +194,11 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
     return empty(sizes, like.options().device(at::kMeta));
 }
 
+at::Tensor meta_like(const at::Tensor& tensor) {
+    return tensor.defined() ? at::empty_strided(weight_sizes(tensor), weight_strides(tensor),
+                                                tensor.options().device(at::kMeta)) : at::Tensor{};
+}
+
 at::Tensor zeros(const Shape& sizes, const at::TensorOptions& options) {
     stash_all({"aten::zeros", "aten::empty"}, sizes);
     return at::zeros(traced_values(sizes), options);
@@ -248,11 +255,32 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
 
 // ---- loops and regions -------------------------------------------------------------------------------------
 
-void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body) {
+void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
+                 RepeatPasses kind) {
     const auto passes = count.traced_value();
     auto* trace = PlanTrace::active();
     if (!trace) {
-        for (std::int64_t pass = 0; pass < passes; ++pass) body(pass);
+        // An exact plan (no recording trace) of in-place passes: once a pass leaves the Meta pool as it found
+        // it, every pass up to the last repeats it, so their work is counted and they are not run. The last
+        // runs (plan_chunks' may be shorter).
+        auto* planning = kind == RepeatPasses::InPlace ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
+        for (std::int64_t pass = 0; pass < passes; ++pass) {
+            const bool may_skip = planning && pass + 2 < passes;
+            const auto before_pool = may_skip ? foxburrow::current_meta_pool_state() : foxburrow::MetaPoolState{};
+            const double operations = may_skip ? planning->plan().compute_operations : 0.0;
+            const std::uint64_t invocations = may_skip ? planning->plan().operator_invocations : 0;
+            const std::uint64_t forwards = may_skip ? planning->plan().forward_count : 0;
+            body(pass);
+            if (may_skip && before_pool == foxburrow::current_meta_pool_state()) {
+                const auto remaining = passes - pass - 2;
+                auto& counted = planning->plan();
+                counted.compute_operations += (counted.compute_operations - operations) * static_cast<double>(remaining);
+                counted.operator_invocations += (counted.operator_invocations - invocations) *
+                                                static_cast<std::uint64_t>(remaining);
+                counted.forward_count += (counted.forward_count - forwards) * static_cast<std::uint64_t>(remaining);
+                pass += remaining;
+            }
+        }
         return;
     }
     const auto id = trace->begin_repeat(name, count);
@@ -273,7 +301,7 @@ void exact_only(const std::string& why) {
 }
 
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
-                 const std::function<void(const Dim& start, const Dim& length)>& body) {
+                 const std::function<void(const Dim& start, const Dim& length)>& body, RepeatPasses kind) {
     if (chunk.traced_value() <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");
     const auto count = foxburrow::plan::ceildiv(total, chunk);
     const auto passes = count.traced_value();
@@ -284,7 +312,7 @@ void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
         } else {
             body(Dim(pass) * chunk, chunk);
         }
-    });
+    }, kind);
 }
 
 void plan_region(const std::string& name, const std::function<void()>& body) {
@@ -380,7 +408,7 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
     draft.set(PlanField::activation_bytes, max(peak - output - library, Dim(0)));
     if (draft.traced_plan) {
         if (const auto it = forward_sums.find(draft.traced_plan); it != forward_sums.end()) {
-            if (trace && it->second.trace == trace)
+            if (trace && it->second.trace == trace->serial())
                 draft.set(PlanField::forward_count, Dim(static_cast<std::int64_t>(draft.plan.forward_count) -
                                                         it->second.sum.traced_value()) + it->second.sum);
             forward_sums.erase(it);
@@ -429,7 +457,7 @@ void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, co
         for (std::int64_t t = first; t < first + n; ++t)
             cells.push_back(TileCell{axis_step(ys, t / columns), axis_step(xs, t % columns)});
         body(length, cells);
-    });
+    }, RepeatPasses::InPlace);
 }
 
 foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan) {

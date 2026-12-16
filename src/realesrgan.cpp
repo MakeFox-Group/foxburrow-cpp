@@ -97,7 +97,6 @@ RRDBNetImpl::RRDBNetImpl(int scale, int num_in_ch, int num_out_ch,
 }
 
 torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
-
     // pixel_unshuffle (below) views the input as [b,c,H/f,f,W/f,f], which is
     // only valid when H and W are divisible by the unshuffle factor f. An odd
     // input dimension (e.g. a 741-px tile from a non-/2 hires/ESRGAN source)
@@ -308,7 +307,10 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
         for (std::size_t k = 0; k < cells.size(); ++k)
             fb::narrow(group, 0, B * static_cast<std::int64_t>(k), B)
                 .copy_(fb::narrow(fb::narrow(padded, 2, cells[k].y.start, tile_h), 3, cells[k].x.start, tile_w));
-        const auto out = net->forward(to_compute(group));
+        // (the caller-dtype group freed before the forward, as the cat temporary it replaced was)
+        auto stacked = to_compute(group);
+        group = torch::Tensor();
+        const auto out = net->forward(stacked);
         // Each tile's core (its margin stripped) into the canvas at its core's place.
         for (std::size_t k = 0; k < cells.size(); ++k) {
             const auto piece = fb::narrow(fb::narrow(fb::narrow(out, 0, B * static_cast<std::int64_t>(k), B),

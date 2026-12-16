@@ -115,6 +115,8 @@ PlanSize PlanRequest::size(std::string_view name, std::int64_t value, std::int64
     }
     const auto m = std::max<std::int64_t>(1, modulus);
     key.choice(name, "symbol");
+    // (a variant serves one residue: keyed, sizes of another residue are another key, never a ninth variant)
+    if (m > 1) key.count(std::string(name) + ".residue", value % m);
     symbols.push_back(SymbolInfo{std::string(name), 2, INT64_C(1) << 40, m, value % m});
     bindings.push_back(value);
     return PlanSize{static_cast<std::int32_t>(symbols.size() - 1), value};

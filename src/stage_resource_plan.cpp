@@ -277,8 +277,9 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
         }
         request.detail += (request.detail.empty() ? "" : " ") + size.name + "=" + std::to_string(size.value);
     }
-    request.templated = symbols;
-    request.key.flag("sized_by_symbols", symbols);
+    // (a size of 0 or 1 is a key count even when asked as a symbol: PlanRequest::size)
+    request.templated = symbols && !request.symbols.empty();
+    request.key.flag("sized_by_symbols", request.templated);
     std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
     request.trace = [&](std::span<const plan::Dim> values) {
         std::vector<plan::Dim> dims;

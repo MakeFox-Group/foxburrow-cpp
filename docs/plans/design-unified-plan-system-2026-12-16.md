@@ -778,6 +778,12 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   (its plan in shared_model_plans' deque); the sides are symbols with modulus 3 (whole 3x3 blocks); the tower's
   weight measurement under PlanTracePause and its check a plain exception. (gemma4_vision.cpp is not an S1
   file: its host preprocessing reads picture sizes on purpose.)
+- DONE (12-16) upscaler audit fixes: PlanRequest::size keys a symbol's residue mod its modulus (every family:
+  a variant serves one residue, so sizes of another residue were a new variant, and a ninth discarded the
+  template with an error); the upscaler keys each candidate's grid structure (tiled, each axis single), which
+  the forward's guards decide, so one key is one variant; shared_model_plans is templated only when a symbol
+  was declared (a size of 0 or 1 is a key count); the RRDB group buffer is freed before the forward (as the cat
+  temporary was); the unused rrdbnet_tiled_forward(int, int) overload removed.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

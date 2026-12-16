@@ -407,8 +407,11 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     const int scale = 4 / unshuffle;
     const auto b = shape[0], h = shape[2], w = shape[3];
     // The alternatives: each tile candidate (the override, else untiled then the longer side halved) with its
-    // tile-batch halvings. Structure, from the request's sizes: keyed as a list (design §11, upscaler).
+    // tile-batch halvings. Structure, from the request's sizes: keyed as a list (design §11, upscaler), with
+    // each candidate's grid structure (tiled; each axis one tile or many), which the forward's guards decide:
+    // one key, one variant.
     std::vector<std::pair<int, int>> candidates;   // (tile, tile batch)
+    std::vector<std::int64_t> structure;          // per candidate: tiled + 2 * single row + 4 * single column
     {
         std::vector<int> tiles;
         if (tile_override <= 0) {
@@ -420,9 +423,12 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
         for (const int tile : tiles) {
             const auto grid = rrdb_tile_grid(plan::Dim(h), plan::Dim(w), tile, tile_pad);
             const auto tile_count = (grid.y.tiles.count * grid.x.tiles.count).traced_value();
+            const std::int64_t shape_of = (grid.tiled ? 1 : 0) + (grid.y.tiles.single ? 2 : 0) +
+                                          (grid.x.tiles.single ? 4 : 0);
             for (int batch = static_cast<int>(std::min<std::int64_t>(max_tile_batch, tile_count));;
                  batch = std::max(1, batch / 2)) {
                 candidates.emplace_back(tile, batch);
+                structure.push_back(shape_of);
                 if (!grid.tiled || batch == 1) break;
             }
         }
@@ -437,6 +443,7 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         sizes.push_back({"alternative." + std::to_string(i) + ".tile", candidates[i].first});
         sizes.push_back({"alternative." + std::to_string(i) + ".batch", candidates[i].second});
+        sizes.push_back({"alternative." + std::to_string(i) + ".grid", structure[i]});
     }
     return shared_model_plans("upscale", "rrdb", prepared, card, sizes,
         [&](std::size_t limit, std::span<const plan::Dim> dims, std::deque<StageResourcePlan>& traced) {

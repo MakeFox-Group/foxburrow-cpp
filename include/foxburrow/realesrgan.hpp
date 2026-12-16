@@ -117,14 +117,4 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
                                     const torch::Tensor& img,
                                     const RrdbnetTiledOptions& opts);
 
-// Back-compat overload — keeps the old call sites working.
-inline torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
-                                           const torch::Tensor& img,
-                                           int tile_size = 256,
-                                           int tile_pad = 10)
-{
-    RrdbnetTiledOptions o; o.tile_size = tile_size; o.tile_pad = tile_pad;
-    return rrdbnet_tiled_forward(net, img, o);
-}
-
 }  // namespace foxburrow

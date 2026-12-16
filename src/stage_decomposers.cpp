@@ -281,10 +281,9 @@ public:
             if (image_input) {
                 // Both families' latents are /16 pixels (the DiT's 2x2 patch; MOSS's VAE patches): each family's
                 // own size (MossPipeline::request_sizes, AnimaPipeline::latent_size).
-                const auto moss_sizes = moss ? MossPipeline::request_sizes(req) : MossStageSizes{};
                 const auto anima_latent = AnimaPipeline::latent_size(req);
-                int height = moss ? static_cast<int>(moss_sizes.latent_h.value()) * 16 : anima_latent.second * 8;
-                int width = moss ? static_cast<int>(moss_sizes.latent_w.value()) * 16 : anima_latent.first * 8;
+                int height = moss ? MossPipeline::latent_extent(req.height) * 16 : anima_latent.second * 8;
+                int width = moss ? MossPipeline::latent_extent(req.width) * 16 : anima_latent.first * 8;
                 if (op == family + "enhance_source") width = height = 0;
                 if (op == family + "inpaint_encode" || op == family + "vae_decode") {
                     auto refs = target->inputs();
@@ -3114,8 +3113,8 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
         // The starting latent: 128 channels, a sixteenth of the picture a side,
         // exactly as the pipeline rounds it.
         const auto latent = inputs[1].sizes().vec();
-        if (latent.size() < 2 || latent[latent.size() - 2] != (height + 8) / 16
-            || latent[latent.size() - 1] != (width + 8) / 16) return;
+        if (latent.size() < 2 || latent[latent.size() - 2] != MossPipeline::latent_extent(height)
+            || latent[latent.size() - 1] != MossPipeline::latent_extent(width)) return;
         const std::size_t text = static_cast<std::size_t>(inputs[0].numel());
         // The settings that shape the plans are in the key (as the MOSS plan cache
         // key has them): attention path, weight streaming, guidance interval, the
@@ -3329,8 +3328,8 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // LoRA factors attach for a stage, never mutating the shared DiT, so the
     // DiT's residency identity is the bare checkpoint: a LoRA job is credited
     // the card that holds it.
-    const int w = std::max(1, (params.width + 8) / 16) * 16;
-    const int h = std::max(1, (params.height + 8) / 16) * 16;
+    const int w = MossPipeline::latent_extent(params.width) * 16;
+    const int h = MossPipeline::latent_extent(params.height) * 16;
     const bool inpaint = !params.init_image.empty() && !params.init_mask.empty();
     const bool hires = params.hires_upscale > 1.001f;
     const bool enhance = hires && !params.init_image.empty() && params.init_mask.empty();

@@ -1910,8 +1910,9 @@ std::pair<int, int> MossPipeline::hires_size(const GenerateParams& req) {
     return hires_ratio_size(req, 16);
 }
 
+int MossPipeline::latent_extent(int pixels) { return std::max(1, (pixels + kLatentStride / 2) / kLatentStride); }
+
 namespace {
-int latent_extent(int pixels) { return std::max(1, (pixels + kLatentStride / 2) / kLatentStride); }
 
 const PreparedAnimaImage& image_inputs(const GenerateParams& req, int width = 0, int height = 0) {
     if (!req.prepared_anima_image) throw std::logic_error("MOSS image GPU stage has no CPU-prepared inputs");
@@ -2534,8 +2535,6 @@ MossStageSizes MossPipeline::request_sizes(const GenerateParams& req) {
             sizes.prompt_tokens.emplace_back(static_cast<std::int64_t>(prompt.ids.size()));
     return sizes;
 }
-
-
 
 void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request,
                                        bool hires) {

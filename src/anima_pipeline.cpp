@@ -1776,8 +1776,6 @@ GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
     return out;
 }
 
-
-
 std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const AnimaStageSizes* sizes, const GenerateParams& request,
     int width, int height, std::deque<StageResourcePlan>& traced) {

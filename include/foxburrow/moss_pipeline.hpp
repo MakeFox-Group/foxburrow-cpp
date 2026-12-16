@@ -384,6 +384,8 @@ public:
 
     // The hires target, /16 pixels (even /8 latent for the 2x2 patch).
     static std::pair<int, int> hires_size(const GenerateParams& req);
+    // A picture side's latent extent: a sixteenth, rounded to nearest, at least 1 (every MOSS site's one rule).
+    static int latent_extent(int pixels);
 
 private:
     Qwen35TextEncoder& load_text(const PreparedGenerateHost& prepared);

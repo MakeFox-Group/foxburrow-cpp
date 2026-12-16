@@ -14,6 +14,7 @@
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/tile_starts.hpp"
 
 #include <torch/torch.h>
 
@@ -98,18 +99,19 @@ struct RrdbnetTiledOptions {
     bool channels_last = false;
 };
 
-// The tile grid of a tiled RRDB forward: one rule for the forward, its canvas
-// estimate and its plan. The image tiles only when it is larger than a tile on
-// some axis; an axis no larger than a tile plus the overlap margin is then one
-// tile the size of the image (never padded past its content, and the reflect
-// pad stays inside it).
+// The tile grid of a tiled RRDB forward: one rule for the forward and its plan (the plan replays the forward).
+// The image tiles only when it is larger than a tile on some axis; an axis no larger than a tile plus the
+// overlap margin is then one tile the size of the image (never padded past its content, and the reflect pad
+// stays inside it). An axis's tiles are a TileAxis over the reflect-padded axis: count * core + 2 * margin
+// long, each tile core + 2 * margin, stride core (so the last tile's start, extent - tile, is (count - 1) *
+// core: every tile at its own core's start).
 struct RrdbTileAxis {
-    std::int64_t extent = 0;   // a tile's core along the axis
-    std::int64_t count = 1;
-    std::int64_t margin = 0;   // the reflected overlap on each side (below the axis's size)
+    plan::Dim core;        // a tile's core along the axis
+    plan::Dim margin{0};   // the reflected overlap on each side (below the axis's size)
+    TileAxis tiles;
 };
 struct RrdbTileGrid { bool tiled = false; RrdbTileAxis y, x; };
-RrdbTileGrid rrdb_tile_grid(std::int64_t height, std::int64_t width, int tile, int tile_pad);
+RrdbTileGrid rrdb_tile_grid(const plan::Dim& height, const plan::Dim& width, int tile, int tile_pad);
 
 torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
                                     const torch::Tensor& img,

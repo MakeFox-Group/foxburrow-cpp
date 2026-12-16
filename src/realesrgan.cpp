@@ -1,5 +1,6 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -57,12 +58,11 @@ namespace {
 // pixel_unshuffle: inverse of pixel_shuffle.
 // [B, C, H*s, W*s] -> [B, C*s*s, H, W].
 torch::Tensor pixel_unshuffle(const torch::Tensor& x, int scale) {
-    auto b = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3);
-    auto out_c = c * scale * scale;
-    auto out_h = h / scale;
-    auto out_w = w / scale;
-    auto y = x.view({b, c, out_h, scale, out_w, scale});
-    return y.permute({0, 1, 3, 5, 2, 4}).contiguous().view({b, out_c, out_h, out_w});
+    const auto b = fb::dim(x, 0), c = fb::dim(x, 1);
+    const auto out_h = plan::floordiv(fb::dim(x, 2), plan::Dim(scale));
+    const auto out_w = plan::floordiv(fb::dim(x, 3), plan::Dim(scale));
+    auto y = fb::view(x, {b, c, out_h, scale, out_w, scale});
+    return fb::view(y.permute({0, 1, 3, 5, 2, 4}).contiguous(), {b, c * (scale * scale), out_h, out_w});
 }
 
 }  // namespace
@@ -97,7 +97,6 @@ RRDBNetImpl::RRDBNetImpl(int scale, int num_in_ch, int num_out_ch,
 }
 
 torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
-    namespace F = torch::nn::functional;
 
     // pixel_unshuffle (below) views the input as [b,c,H/f,f,W/f,f], which is
     // only valid when H and W are divisible by the unshuffle factor f. An odd
@@ -111,14 +110,14 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
     // that to recover exactly orig_dim × net_scale.
     const int unshuffle = (scale_ == 2) ? 2 : (scale_ == 1) ? 4 : 1;
     const int net_scale = 4 / unshuffle;
-    const int64_t H0 = x_in.size(2), W0 = x_in.size(3);
-    const int64_t padH = (unshuffle - H0 % unshuffle) % unshuffle;
-    const int64_t padW = (unshuffle - W0 % unshuffle) % unshuffle;
+    const auto H0 = fb::dim(x_in, 2), W0 = fb::dim(x_in, 3);
+    const plan::Dim u(unshuffle);
+    const auto padH = unshuffle > 1 ? plan::mod(u - plan::mod(H0, u), u) : plan::Dim(0);
+    const auto padW = unshuffle > 1 ? plan::mod(u - plan::mod(W0, u), u) : plan::Dim(0);
+    // (guards on the sides' residues: a template's sizes keep them, PlanRequest::size's modulus)
+    const bool pad = unshuffle > 1 && (padH > 0 || padW > 0);
     torch::Tensor x = x_in;
-    if (padH || padW) {
-        x = F::pad(x, F::PadFuncOptions({0, padW, 0, padH})
-                          .mode(torch::kReplicate));
-    }
+    if (pad) x = fb::pad(x, {0, padW, 0, padH}, "replicate");
 
     torch::Tensor feat;
     if (scale_ == 2)      feat = pixel_unshuffle(x, 2);
@@ -132,14 +131,13 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
     }
 
     // Two stages of 2× nearest-neighbour upsample + 3x3 conv + LeakyReLU.
-    feat = F::interpolate(feat,
-        F::InterpolateFuncOptions().scale_factor(std::vector<double>{2.0, 2.0})
-            .mode(torch::kNearest));
+    const auto twice = [](const torch::Tensor& t) {
+        return fb::interpolate(t, {fb::dim(t, 2) * 2, fb::dim(t, 3) * 2}, "nearest");
+    };
+    feat = twice(feat);
     feat = conv_up1->forward(feat);
     at::leaky_relu_(feat, 0.2);
-    feat = F::interpolate(feat,
-        F::InterpolateFuncOptions().scale_factor(std::vector<double>{2.0, 2.0})
-            .mode(torch::kNearest));
+    feat = twice(feat);
     feat = conv_up2->forward(feat);
     at::leaky_relu_(feat, 0.2);
     feat = conv_hr->forward(feat);
@@ -147,11 +145,7 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
     auto out = conv_last->forward(feat);
     // Crop the upscaled padding margin so the result is exactly the original
     // dims × net_scale (no-op when the input was already aligned).
-    if (padH || padW) {
-        out = out.slice(2, 0, H0 * net_scale)
-                 .slice(3, 0, W0 * net_scale)
-                 .contiguous();
-    }
+    if (pad) out = fb::narrow(fb::narrow(out, 2, 0, H0 * net_scale), 3, 0, W0 * net_scale).contiguous();
     return out;
 }
 
@@ -240,14 +234,28 @@ c10::ScalarType net_dtype(const RRDBNet& net) {
 
 }  // namespace
 
-RrdbTileGrid rrdb_tile_grid(std::int64_t height, std::int64_t width, int tile, int tile_pad) {
+RrdbTileGrid rrdb_tile_grid(const plan::Dim& height, const plan::Dim& width, int tile, int tile_pad) {
     RrdbTileGrid grid;
     grid.tiled = tile > 0 && (height > tile || width > tile);
-    const auto axis = [&](std::int64_t size) {
+    const auto axis = [&](const plan::Dim& size) {
         RrdbTileAxis a;
-        a.extent = !grid.tiled || size <= std::int64_t(tile) + tile_pad ? size : std::int64_t(tile);
-        a.count = a.extent > 0 ? (size + a.extent - 1) / a.extent : 1;
-        a.margin = grid.tiled ? std::min<std::int64_t>(tile_pad, std::max<std::int64_t>(size - 1, 0)) : 0;
+        if (!grid.tiled || size <= std::int64_t(tile) + tile_pad) {
+            // one tile the size of the axis, its margin clamped below the axis (reflect requires pad < dim)
+            a.core = size;
+            if (grid.tiled) a.margin = plan::min(plan::Dim(tile_pad), size - 1);
+            a.tiles.extent = size + a.margin * 2;
+            a.tiles.single = true;
+            a.tiles.count = plan::Dim(1);
+            return a;
+        }
+        // (the axis exceeds a tile plus the margin: its margin is the whole pad, below the axis)
+        a.core = plan::Dim(tile);
+        a.margin = plan::Dim(tile_pad);
+        a.tiles.count = plan::ceildiv(size, plan::Dim(tile));
+        a.tiles.tile = std::int64_t(tile) + 2 * std::int64_t(tile_pad);
+        a.tiles.stride = tile;
+        a.tiles.single = false;
+        a.tiles.extent = a.tiles.count * tile + 2 * std::int64_t(tile_pad);
         return a;
     };
     grid.y = axis(height);
@@ -255,123 +263,60 @@ RrdbTileGrid rrdb_tile_grid(std::int64_t height, std::int64_t width, int tile, i
     return grid;
 }
 
+// The forward, a plan's replay too (upscaler_resource_plans): the tile groups are one plan_tile_groups repeat.
 torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
                                     const torch::Tensor& img,
                                     const RrdbnetTiledOptions& opts)
 {
-    if (img.dim() != 4) throw std::invalid_argument("rrdbnet_tiled_forward: img must be [B,C,H,W]");
+    if (fb::rank(img) != 4) throw std::invalid_argument("rrdbnet_tiled_forward: img must be [B,C,H,W]");
     const int scale = net->scale_;
-    const int64_t B = img.size(0), C = img.size(1);
-    const int64_t H = img.size(2), W = img.size(3);
-    const int tile_size  = opts.tile_size;
-    const int tile_pad   = opts.tile_pad;
+    const auto B = fb::dim(img, 0), C = fb::dim(img, 1), H = fb::dim(img, 2), W = fb::dim(img, 3);
     const int tile_batch = std::max(1, opts.tile_batch);
     const auto compute_dtype = net_dtype(net);
     const auto caller_dtype  = img.scalar_type();
     const auto mem_format    = opts.channels_last
         ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
-
-    auto to_compute = [&](const torch::Tensor& t) {
-        return t.to(compute_dtype).contiguous(mem_format);
-    };
-    auto forward_one = [&](const torch::Tensor& x) {
-        return net->forward(x);
-    };
+    const auto to_compute = [&](const torch::Tensor& t) { return t.to(compute_dtype).contiguous(mem_format); };
+    torch::NoGradGuard ng;
 
     // No tiling if tile_size <= 0 or input fits inside a single tile.
-    const auto grid = rrdb_tile_grid(H, W, tile_size, tile_pad);
+    const auto grid = rrdb_tile_grid(H, W, opts.tile_size, opts.tile_pad);
     if (!grid.tiled) {
-        torch::NoGradGuard ng;
-        auto out = forward_one(to_compute(img));
-        return out.to(caller_dtype);
+        fb::count_forwards(plan::Dim(1));
+        return net->forward(to_compute(img)).to(caller_dtype);
     }
-
-    namespace F = torch::nn::functional;
-
-    // (rrdb_tile_grid: an axis no larger than a tile plus the margin is one tile
-    // the size of the image, so a dimension that fits is never padded past its
-    // content; the "+ tile_pad" guard keeps an axis a hair over a tile from
-    // spawning a near-empty second tile whose fill pad would exceed the image.
-    // The margin is clamped below the axis: reflect requires pad < dim.)
-    const int64_t th = grid.y.extent, tw = grid.x.extent;
-    const int tiles_y = static_cast<int>(grid.y.count), tiles_x = static_cast<int>(grid.x.count);
-    const int64_t pmy = grid.y.margin, pmx = grid.x.margin;
-
-    // Pad so every tile is exactly (th + 2*pmy) × (tw + 2*pmx) — uniform shape
-    // lets a batch of tiles cat along dim 0 and forward in one shot. left/top =
-    // margin; right/bottom = margin + how far the last tile runs past the image.
-    const int64_t pad_right  = int64_t(tiles_x) * tw - W + pmx;
-    const int64_t pad_bottom = int64_t(tiles_y) * th - H + pmy;
-    auto padded = F::pad(img,
-        F::PadFuncOptions({pmx, pad_right, pmy, pad_bottom}).mode(torch::kReflect));
-
-    const int64_t tile_full_h = th + 2 * pmy;
-    const int64_t tile_full_w = tw + 2 * pmx;
-
-    // Accumulate the (padded, upscaled) output into `out_padded`, then crop
-    // to the actual H*scale × W*scale at the end.
-    const int64_t out_h_padded = int64_t(tiles_y) * th * scale;
-    const int64_t out_w_padded = int64_t(tiles_x) * tw * scale;
-    auto out_padded = at::empty({B, C, out_h_padded, out_w_padded},
-        img.options().dtype(compute_dtype).memory_format(mem_format));
-
-    const int64_t pad_out_y    = pmy * scale;
-    const int64_t pad_out_x    = pmx * scale;
-    const int64_t core_out_h   = th  * scale;
-    const int64_t core_out_w   = tw  * scale;
-
-    const int total_tiles = tiles_x * tiles_y;
-    std::vector<torch::Tensor> batch_slices;
-    batch_slices.reserve(static_cast<std::size_t>(tile_batch));
-
-    auto flush_batch = [&](int batch_first_idx) {
-        if (batch_slices.empty()) return;
-        torch::NoGradGuard ng;
-        // Each slice is [B, C, tile_full_h, tile_full_w] — cat along dim=0 gives
-        // [B * n, ...]; the net is fully convolutional so the batch dim is free.
-        auto stacked = to_compute(torch::cat(batch_slices, /*dim=*/0));
-        auto stacked_out = forward_one(stacked);
-
-        const int n_in_batch = static_cast<int>(batch_slices.size());
-        for (int j = 0; j < n_in_batch; ++j) {
-            const int idx = batch_first_idx + j;
-            const int ty = idx / tiles_x;
-            const int tx = idx % tiles_x;
-            // Strip the pad margin and write the core_out_h × core_out_w patch
-            // into the padded output canvas.
-            auto piece = stacked_out
-                .slice(0, int64_t(j) * B, int64_t(j + 1) * B)
-                .slice(2, pad_out_y, pad_out_y + core_out_h)
-                .slice(3, pad_out_x, pad_out_x + core_out_w);
-            out_padded
-                .slice(2, int64_t(ty) * core_out_h, int64_t(ty + 1) * core_out_h)
-                .slice(3, int64_t(tx) * core_out_w, int64_t(tx + 1) * core_out_w)
-                .copy_(piece);
+    const auto& y = grid.y;
+    const auto& x = grid.x;
+    // Pad so every tile is exactly (core + 2*margin) on each axis — uniform shape lets a group of tiles stack
+    // on the batch axis and forward in one shot. left/top = margin; right/bottom = margin + how far the last
+    // tile runs past the image.
+    auto padded = fb::pad(img, {x.margin, x.tiles.count * x.core - W + x.margin,
+                                y.margin, y.tiles.count * y.core - H + y.margin}, "reflect");
+    // The upscaled cores land in `out_padded`, cropped to H*scale x W*scale at the end.
+    auto out_padded = fb::empty({B, C, y.tiles.count * y.core * scale, x.tiles.count * x.core * scale},
+                                img.options().dtype(compute_dtype).memory_format(mem_format));
+    const auto tile_h = y.tiles.length(), tile_w = x.tiles.length();
+    const auto core_h = y.core * scale, core_w = x.core * scale;
+    fb::count_forwards(plan::ceildiv(y.tiles.count * x.tiles.count, plan::Dim(tile_batch)));
+    fb::plan_tile_groups("rrdb_tile_groups", y.tiles, x.tiles, tile_batch,
+                         [&](const plan::Dim& length, const std::vector<fb::TileCell>& cells) {
+        // The group's tiles side by side on the batch axis: [B*K, C, tile_h, tile_w] (the net is fully
+        // convolutional, so the batch axis is free).
+        auto group = fb::empty({B * length, C, tile_h, tile_w}, img.options());
+        for (std::size_t k = 0; k < cells.size(); ++k)
+            fb::narrow(group, 0, B * static_cast<std::int64_t>(k), B)
+                .copy_(fb::narrow(fb::narrow(padded, 2, cells[k].y.start, tile_h), 3, cells[k].x.start, tile_w));
+        const auto out = net->forward(to_compute(group));
+        // Each tile's core (its margin stripped) into the canvas at its core's place.
+        for (std::size_t k = 0; k < cells.size(); ++k) {
+            const auto piece = fb::narrow(fb::narrow(fb::narrow(out, 0, B * static_cast<std::int64_t>(k), B),
+                                                     2, y.margin * scale, core_h), 3, x.margin * scale, core_w);
+            fb::narrow(fb::narrow(out_padded, 2, cells[k].y.start * scale, core_h), 3, cells[k].x.start * scale,
+                       core_w).copy_(piece);
         }
-        batch_slices.clear();
-    };
-
-    for (int idx = 0; idx < total_tiles; ++idx) {
-        const int ty = idx / tiles_x;
-        const int tx = idx % tiles_x;
-        const int64_t y0 = int64_t(ty) * th;
-        const int64_t x0 = int64_t(tx) * tw;
-        auto tile_in = padded.slice(2, y0, y0 + tile_full_h)
-                             .slice(3, x0, x0 + tile_full_w);
-        batch_slices.push_back(tile_in);
-        if (static_cast<int>(batch_slices.size()) == tile_batch) {
-            flush_batch(idx + 1 - tile_batch);
-        }
-    }
-    flush_batch(total_tiles - static_cast<int>(batch_slices.size()));
-
-    // Crop the padded canvas down to the actual output size, restore the
-    // caller's memory format + dtype, return.
-    auto out = out_padded
-        .slice(2, 0, H * scale)
-        .slice(3, 0, W * scale)
-        .contiguous();
-    return out.to(caller_dtype);
+    });
+    // Crop the padded canvas down to the actual output size, restore the caller's dtype.
+    return fb::narrow(fb::narrow(out_padded, 2, 0, H * scale), 3, 0, W * scale).contiguous().to(caller_dtype);
 }
 
 }  // namespace foxburrow

@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/sdxl_vae_execution.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
@@ -87,7 +88,7 @@ torch::Tensor sdxl_vae_decode_to_image(
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
         choice.tile_size, choice.tile_batch);
     const bool tiled = choice.tile_size > 0 &&
-        (choice.tile_size < x_latent.size(2) || choice.tile_size < x_latent.size(3));
+        (choice.tile_size < fb::raw_size(x_latent, 2) || choice.tile_size < fb::raw_size(x_latent, 3));
     set_stage_kind(tiled ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
     return image;
 }
@@ -138,7 +139,7 @@ torch::Tensor sdxl_esrgan_upscale(
                  esrgan_dev.str(), up_res.tile_size, net->scale_,
                  esrgan_budget / (1024.0 * 1024.0));
     spdlog::info("hires-fix ESRGAN: '{}' upscaled to [{}, {}] on {}",
-                 upscaler_name, up.size(2), up.size(3), esrgan_dev.str());
+                 upscaler_name, fb::raw_size(up, 2), fb::raw_size(up, 3), esrgan_dev.str());
 
     return up;
 }
@@ -151,7 +152,7 @@ torch::Tensor sdxl_bicubic_to_target(
     int target_h,
     int target_w)
 {
-    if (up.size(2) == target_h && up.size(3) == target_w) return up;
+    if (fb::dim(up, 2) == target_h && fb::dim(up, 3) == target_w) return up;
     namespace F = torch::nn::functional;
     return F::interpolate(up,
         F::InterpolateFuncOptions()

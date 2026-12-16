@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/sdxl_vae_execution.hpp"
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
@@ -111,17 +112,20 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
     if (req.init_image.empty() || req.init_mask.empty()) return p;
     const int W = req.width, H = req.height;
     auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    if (img_hwc.size(2) == 4)      img_hwc = img_hwc.slice(2, 0, 3).contiguous();
-    else if (img_hwc.size(2) == 1) img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
-    if (img_hwc.size(0) != H || img_hwc.size(1) != W) img_hwc = lanczos_resize_u8(img_hwc, H, W);
+    // (a host picture: its sizes are data, read plainly)
+    auto picture = fb::weight_sizes(img_hwc);
+    if (picture[2] == 4)      img_hwc = img_hwc.slice(2, 0, 3).contiguous();
+    else if (picture[2] == 1) img_hwc = img_hwc.expand({picture[0], picture[1], 3}).contiguous();
+    if (picture[0] != H || picture[1] != W) img_hwc = lanczos_resize_u8(img_hwc, H, W);
 
     auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
     // `> 1`, not `>= 3`: a 2-channel grey+alpha PNG is a legal mask and was NOT
     // collapsed, so it reached the downstream single-channel math with two
     // channels and the job failed. Every Anima mask site already uses this test.
-    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
-    if (mh.size(0) != H || mh.size(1) != W)
-        mh = lanczos_resize_u8(mh.expand({mh.size(0), mh.size(1), 3}).contiguous(), H, W)
+    const auto mask_sizes = fb::weight_sizes(mh);   // (a host mask)
+    if (mask_sizes[2] > 1) mh = mh.slice(2, 0, 1).contiguous();
+    if (mask_sizes[0] != H || mask_sizes[1] != W)
+        mh = lanczos_resize_u8(mh.expand({mask_sizes[0], mask_sizes[1], 3}).contiguous(), H, W)
                  .slice(2, 0, 1).contiguous();
     auto m = mh.to(at::kFloat).div_(255.0f).permute({2, 0, 1}).contiguous()
                .unsqueeze(0).to(device, torch::kFloat32);   // 1 = repaint
@@ -159,9 +163,10 @@ std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateP
     if (req.init_image.empty() || (req.hires_upscale > 1.001f && req.init_mask.empty())) return prepared;
     if (!prepared->img_proc_hwc.defined()) {
         auto pixels = decode_image_bytes(req.init_image, false);
-        if (pixels.size(2) == 4) pixels = pixels.slice(2, 0, 3).contiguous();
-        else if (pixels.size(2) == 1) pixels = pixels.expand({pixels.size(0), pixels.size(1), 3}).contiguous();
-        if (pixels.size(0) != req.height || pixels.size(1) != req.width)
+        const auto picture = fb::weight_sizes(pixels);   // (a host picture)
+        if (picture[2] == 4) pixels = pixels.slice(2, 0, 3).contiguous();
+        else if (picture[2] == 1) pixels = pixels.expand({picture[0], picture[1], 3}).contiguous();
+        if (picture[0] != req.height || picture[1] != req.width)
             pixels = lanczos_resize_u8(pixels, req.height, req.width);
         prepared->img_proc_hwc = std::move(pixels);
     }
@@ -224,15 +229,15 @@ std::shared_ptr<const std::vector<SdxlPromptEmbedding>> sdxl_bundled_embeddings(
                                        "' was offered to prompt preparation without its values");
             embedding.clip_l = left.to(torch::kCPU, torch::kFloat32).contiguous();
             embedding.clip_g = right.to(torch::kCPU, torch::kFloat32).contiguous();
-            if (embedding.clip_l.dim() != 2 || embedding.clip_g.dim() != 2 || embedding.clip_l.size(1) != 768 ||
-                embedding.clip_g.size(1) != 1280 || embedding.clip_l.size(0) != embedding.clip_g.size(0) ||
-                embedding.clip_l.size(0) < 1) {
+            const auto l_sizes = fb::weight_sizes(embedding.clip_l), g_sizes = fb::weight_sizes(embedding.clip_g);
+            if (l_sizes.size() != 2 || g_sizes.size() != 2 || l_sizes[1] != 768 ||
+                g_sizes[1] != 1280 || l_sizes[0] != g_sizes[0] || l_sizes[0] < 1) {
                 spdlog::warn("[lora] bundled embedding '{}' of '{}' does not fit SDXL's two encoders ({} / {}); left out",
-                             name, bag->label(), c10::str(embedding.clip_l.sizes()), c10::str(embedding.clip_g.sizes()));
+                             name, bag->label(), fb::sizes_text(embedding.clip_l), fb::sizes_text(embedding.clip_g));
                 continue;
             }
             spdlog::info("[lora] '{}' bundles the embedding '{}' ({} vector(s)): a prompt that names it uses it",
-                         bag->label(), name, embedding.clip_l.size(0));
+                         bag->label(), name, fb::weight_sizes(embedding.clip_l)[0]);
             found->push_back(std::move(embedding));
         }
     }
@@ -247,7 +252,7 @@ std::shared_ptr<const PreparedSdxlPrompts> prepare_sdxl_prompts_host(
     std::vector<PromptEmbedding> named;
     if (embeddings)
         for (const auto& embedding : *embeddings)
-            named.push_back({tokenizer.encode(embedding.name), static_cast<int>(embedding.clip_l.size(0))});
+            named.push_back({tokenizer.encode(embedding.name), static_cast<int>(fb::weight_sizes(embedding.clip_l)[0])});
     const auto add = [&](const std::string& text) {
         if (prepared->by_text.count(text)) return;
         const auto fragments = parse_attention(text);
@@ -500,7 +505,7 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
             const auto sums = transfer_prepared_tensor(
                 reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum).contiguous(),
                 torch::Device(torch::kCPU)).reshape({-1});
-            if (sums.numel() != static_cast<int64_t>(rows.size()) || sums.scalar_type() != torch::kFloat32)
+            if (fb::weight_numel(sums) != static_cast<int64_t>(rows.size()) || sums.scalar_type() != torch::kFloat32)
                 throw std::logic_error("emphasis: the token rows' sums do not match the weights");
             std::memcpy(rows.data(), sums.data_ptr<float>(), rows.size() * sizeof(float));
         }
@@ -519,7 +524,7 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     if (sound > 0.0f &&
         !(a1111_usable && ratio >= sound / kRenormAgreement && ratio <= sound * kRenormAgreement)) {
         spdlog::warn("[emphasis] renorm ratio {:.4g} (mean {:.4e} -> {:.4e}, width {}) is not the "
-                     "weights' doing: {:.4g} used", ratio, orig_mean, new_mean, z.size(-1), sound);
+                     "weights' doing: {:.4g} used", ratio, orig_mean, new_mean, fb::raw_size(z, -1), sound);
         zw = zw * sound;
     } else if (a1111_usable) {
         zw = zw * ratio;
@@ -814,7 +819,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         if (found == pre->by_text.end()) throw std::logic_error("undeclared SDXL conditioning text");
         if (auto* planning = MetaOperatorPlanningScope::current()) {
             planning->plan().initial_h2d_bytes = checked_resource_add(planning->plan().initial_h2d_bytes,
-                checked_resource_add(found->second.sequence.nbytes(), found->second.pooled.nbytes()));
+                checked_resource_add(fb::weight_bytes(found->second.sequence), fb::weight_bytes(found->second.pooled)));
         }
         EncodedSide side{transfer_prepared_tensor(found->second.sequence.to(dtype), device),
                          transfer_prepared_tensor(found->second.pooled.to(dtype), device), found->second.num_chunks};
@@ -1205,7 +1210,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                           req.steps, schedule_natural, torch::Device(torch::kCPU))
                      .to(torch::kFloat32);
         const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
-        const int total = static_cast<int>(sigmas.size(0));
+        const int total = static_cast<int>(fb::raw_size(sigmas, 0));
         const int steps_n = total - 1;
         const int t_enc = static_cast<int>(std::min(strength, 0.999f)
                                            * static_cast<float>(steps_n));
@@ -1213,7 +1218,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         sigmas = sigmas.slice(0, start_idx, total).contiguous();
         spdlog::info("img2img: sigma start_idx={}/{} → {} sigmas, {} denoise steps, "
                      "sigma_start={:.3f}",
-                     start_idx, total - 1, sigmas.size(0), sigmas.size(0) - 1,
+                     start_idx, total - 1, fb::raw_size(sigmas, 0), fb::raw_size(sigmas, 0) - 1,
                      sigmas[0].item<double>());
 
         // 7. Latent mask (Forge latmask): BICUBIC to the latent grid, clamped to
@@ -1317,7 +1322,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         auto keep    = inpaint_nmask.to(init_latent.device(), init_latent.dtype());
         auto repaint = (1.0 - keep);
         if (req.inpaint_fill == 2) {
-            auto n = at::randn(init_latent.sizes(), gen, init_latent.options());
+            auto n = fb::randn(fb::shape(init_latent), gen, init_latent.options());
             init_latent = init_latent * keep + n * repaint;
         } else {  // mode 3 — latent nothing
             init_latent = init_latent * keep;
@@ -1334,7 +1339,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             {execution_batch, 4, H_latent, W_latent}, device);
         const double sigma_start = sigmas[0].item<double>();
         auto init = init_latent.to(torch::kFloat32);
-        if (execution_batch > 1 && init.size(0) == 1)
+        if (execution_batch > 1 && fb::dim(init, 0) == 1)
             init = init.repeat({execution_batch, 1, 1, 1});
         x = init + noise * sigma_start;
         x = x.to(dtype);
@@ -1434,7 +1439,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // fires a job_event so WS subscribers get the update without
     // polling.
     int progress_step = 0;
-    int progress_total = static_cast<int>(sigmas.size(0)) - 1;   // audit: non-const so the hires pass can reset it (was overshooting >100%)
+    int progress_total = static_cast<int>(fb::raw_size(sigmas, 0)) - 1;   // audit: non-const so the hires pass can reset it (was overshooting >100%)
 
     // Active conditioning selection for the advanced (scheduling/AND) path.
     // Re-pointed for the hires pass. `active_sigmas` maps a sampler sigma to a
@@ -1453,8 +1458,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     int active_total = base_sched_steps;
     auto load_active_sigmas = [&](const torch::Tensor& sg) {
         auto sc = sg.to(torch::kCPU, torch::kFloat32).contiguous();
-        active_sigmas.assign(sc.data_ptr<float>(), sc.data_ptr<float>() + sc.numel());
-        active_total = std::max(1, static_cast<int>(sc.numel()) - 1);
+        // (host sigmas: their count is data)
+        active_sigmas.assign(sc.data_ptr<float>(), sc.data_ptr<float>() + fb::weight_numel(sc));
+        active_total = std::max(1, static_cast<int>(fb::weight_numel(sc)) - 1);
     };
     if (advanced_cond) load_active_sigmas(sigmas);
 
@@ -1502,7 +1508,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             auto init_l = init_latent.to(x_in.device(), x_in.dtype());
             auto keep   = inpaint_nmask.to(x_in.device(), x_in.dtype());
             auto noised = init_l
-                + at::randn(init_l.sizes(), gen, init_l.options()) * sigma;
+                + fb::randn(fb::shape(init_l), gen, init_l.options()) * sigma;
             x_eff = x_in * (1.0 - keep) + noised * keep;
         }
         // Same preconditioning for both eps and v-pred: scale x by 1/sqrt(σ²+1)
@@ -1515,7 +1521,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // log-sigma space, so t carries a fractional part. timestep_embedding
         // floats it anyway; truncating to kLong here dropped the interpolation
         // (e.g. 543.7 -> 543), perturbing the conditioning every step. Keep fp32.
-        auto t_batched = torch::full({x_scaled.size(0) * 2}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        auto t_batched = fb::full({fb::dim(x_scaled, 0) * 2}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));
 
         // calculate_denoised (forge's parameterisation, sigma_data = 1):
         //   eps:   x_denoised = x_in - sigma * out
@@ -1536,11 +1542,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             if (!latent_masks.defined()) {
                 latent_masks = build_region_masks(
                     rp_parsed.regions,
-                    x_in.size(2), x_in.size(3),
+                    fb::raw_size(x_in, 2), fb::raw_size(x_in, 3),   // (regional: the exact tier)
                     x_in.device(), x_in.scalar_type());
-                spdlog::info("regional/latent: masks built {}x{}x{}x{}",
-                             latent_masks.size(0), latent_masks.size(1),
-                             latent_masks.size(2), latent_masks.size(3));
+                spdlog::info("regional/latent: masks built {}", fb::sizes_text(latent_masks));
             }
 
             auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);
@@ -1663,12 +1667,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         }
         rstate.region_masks = build_region_masks(
             rp_parsed.regions, H_latent, W_latent, device, dtype);
-        spdlog::info("regional/attn: state ready — region_embeds={}x{}x{}, "
-                     "masks={}x{}x{}x{}, uncond={}",
-                     rstate.region_embeds.size(0), rstate.region_embeds.size(1),
-                     rstate.region_embeds.size(2),
-                     rstate.region_masks.size(0), rstate.region_masks.size(1),
-                     rstate.region_masks.size(2), rstate.region_masks.size(3),
+        spdlog::info("regional/attn: state ready — region_embeds={}, masks={}, uncond={}",
+                     fb::sizes_text(rstate.region_embeds), fb::sizes_text(rstate.region_masks),
                      rstate.uncond_region_embeds.defined() ? "per-region" : "shared");
     }
 
@@ -1733,11 +1733,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                     + std::to_string(hr_height));
             }
             x_hr = transfer_prepared_tensor(hires_resume->x_hr_cpu.to(dtype), device);
-            if (execution_batch > 1 && x_hr.size(0) == 1)
+            if (execution_batch > 1 && fb::dim(x_hr, 0) == 1)
                 x_hr = x_hr.repeat({execution_batch, 1, 1, 1});
-            spdlog::info("sdxl hires-resume: using upstream x_hr "
-                         "[{},{},{},{}] from CPU",
-                         x_hr.size(0), x_hr.size(1), x_hr.size(2), x_hr.size(3));
+            spdlog::info("sdxl hires-resume: using upstream x_hr {} from CPU", fb::sizes_text(x_hr));
         } else {
             throw std::logic_error("hires denoise requires an upstream latent stage");
         }
@@ -1754,7 +1752,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             build_sigmas_for_sampler(sampler_choice, scheduler_choice,
                                      hr_steps, schedule_natural, torch::Device(torch::kCPU))
                 .to(torch::kFloat32);
-        const int total = static_cast<int>(sigmas_hr_full.size(0));
+        const int total = static_cast<int>(fb::raw_size(sigmas_hr_full, 0));
         // FORGE t_enc math, the same expression img2img uses ~800 lines up.
         //
         // This used to be `round((1 - denoise) * (total - 1))`, so the SAME
@@ -1775,7 +1773,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         const double sigma_start = sigmas_hr[0].item<double>();
         spdlog::info("hires-fix: sigma_start={:.3f} (idx {}/{}), {} sigmas → {} denoise steps",
                      sigma_start, start_idx, total - 1,
-                     sigmas_hr.size(0), sigmas_hr.size(0) - 1);
+                     fb::raw_size(sigmas_hr, 0), fb::raw_size(sigmas_hr, 0) - 1);
 
         // 2b) INPAINT + HIRES: rebuild the keep-mask and init_latent at the HIRES latent
         //     grid. Both were built ONCE at the base latent res and are captured by the
@@ -1918,7 +1916,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // pass's values, so progress_step overshot progress_total and the bar pinned >100% for the
         // whole hires refinement.
         progress_step  = 0;
-        progress_total = static_cast<int>(sigmas_hr.size(0)) - 1;
+        progress_total = static_cast<int>(fb::raw_size(sigmas_hr, 0)) - 1;
 
         // 6) Re-sample from the noised hires latent through the truncated schedule.
         //    Hires-fix uses the same sampler the user picked for the base pass.
@@ -2176,7 +2174,7 @@ SDXLPipeline::generate_base_batch_no_decode(
     const bool v_pred = (first.prediction == PredictionType::VPrediction)
                      || (first.prediction == PredictionType::Epsilon && detected_v_prediction());
     const auto sigma_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    const int64_t steps = sigmas.size(0) - 1;
+    const int64_t steps = fb::raw_size(sigmas, 0) - 1;
     std::map<double, float> timestep_cache;
     for (int64_t step = 0; step < steps; ++step) {
         bool any_live = false;
@@ -2330,7 +2328,7 @@ SDXLPipeline::generate_hires_batch_no_decode(
     auto full_sigmas = build_sigmas_for_sampler(
         Sampler::EulerA, *first_scheduler, first_steps, natural_schedule,
         torch::Device(torch::kCPU)).to(torch::kFloat32);
-    const int total = static_cast<int>(full_sigmas.size(0));
+    const int total = static_cast<int>(fb::raw_size(full_sigmas, 0));
     const int steps_n = total - 1;
     const int t_enc = static_cast<int>(std::min(first_strength, 0.999f)
                                        * static_cast<float>(steps_n));
@@ -2367,14 +2365,14 @@ SDXLPipeline::generate_hires_batch_no_decode(
         const auto pos_sequence = padded_sequence(pos_it->second, empty);
         const auto neg_sequence = padded_sequence(neg_it->second, empty);
         if (sequence_shape.empty()) {
-            sequence_shape.assign(pos_sequence.sizes().begin(), pos_sequence.sizes().end());
-            pooled_shape.assign(pos_it->second.pooled.sizes().begin(),
-                                 pos_it->second.pooled.sizes().end());
+            // (the encoded conditioning: host tensors of the job, their shapes read plainly)
+            sequence_shape = fb::weight_sizes(pos_sequence);
+            pooled_shape = fb::weight_sizes(pos_it->second.pooled);
         }
-        if (!pos_sequence.sizes().equals(sequence_shape)
-            || !neg_sequence.sizes().equals(sequence_shape)
-            || !pos_it->second.pooled.sizes().equals(pooled_shape)
-            || !neg_it->second.pooled.sizes().equals(pooled_shape))
+        if (fb::weight_sizes(pos_sequence) != sequence_shape
+            || fb::weight_sizes(neg_sequence) != sequence_shape
+            || fb::weight_sizes(pos_it->second.pooled) != pooled_shape
+            || fb::weight_sizes(neg_it->second.pooled) != pooled_shape)
             throw std::invalid_argument("fused SDXL hires conditioning shapes differ");
         pos_seq.push_back(pos_sequence.to(dtype));
         neg_seq.push_back(neg_sequence.to(dtype));
@@ -2401,8 +2399,8 @@ SDXLPipeline::generate_hires_batch_no_decode(
     std::random_device random;
     for (std::size_t i = 0; i < items.size(); ++i) {
         auto latent = pre_noise_latents[i];
-        if (latent.dim() != 4 || latent.size(0) != 1 || latent.size(1) != 4
-            || latent.size(2) != h || latent.size(3) != w)
+        if (fb::rank(latent) != 4 || fb::dim(latent, 0) != 1 || fb::dim(latent, 1) != 4
+            || fb::dim(latent, 2) != h || fb::dim(latent, 3) != w)
             throw std::invalid_argument("fused SDXL hires latent geometry differs");
         int64_t seed = items[i].request->seed;
         if (seed == -1) {
@@ -2419,7 +2417,7 @@ SDXLPipeline::generate_hires_batch_no_decode(
     auto x = torch::cat(rows, 0);
     const bool v_pred = resolved_prediction(*first_request) == PredictionType::VPrediction;
     const auto sigma_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    const int64_t denoise_steps = sigmas.size(0) - 1;
+    const int64_t denoise_steps = fb::raw_size(sigmas, 0) - 1;
     std::map<double, float> timestep_cache;
     for (int64_t step = 0; step < denoise_steps; ++step) {
         bool any_live = false;
@@ -2591,23 +2589,24 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
         InpaintPrep ip = prepare_inpaint(req, img.device());
         if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
             namespace F = torch::nn::functional;
-            const int64_t Hout = img_01.size(2), Wout = img_01.size(3);
+            const auto Hout = fb::dim(img_01, 2), Wout = fb::dim(img_01, 3);
             auto to_out = [&](const torch::Tensor& t) {
-                if (t.size(2) == Hout && t.size(3) == Wout) return t;
-                return F::interpolate(t, F::InterpolateFuncOptions()
-                    .size(std::vector<int64_t>{Hout, Wout})
-                    .mode(torch::kBilinear).align_corners(false));
+                if (fb::dim(t, 2) == Hout && fb::dim(t, 3) == Wout) return t;
+                return fb::interpolate(t, {Hout, Wout}, "bilinear");
             };
             auto orig_o = to_out(ip.orig_img).to(img_01.dtype());
             auto mask_o = to_out(ip.overlay_mask).clamp(0.0f, 1.0f).to(img_01.dtype());
             torch::Tensor decoded_full;
             if (ip.full_res) {
-                const double sx = double(Wout) / double(req.width);
-                const double sy = double(Hout) / double(req.height);
-                int ox1 = std::clamp((int)(ip.x1 * sx), 0, (int)Wout - 1);
-                int oy1 = std::clamp((int)(ip.y1 * sy), 0, (int)Hout - 1);
-                int ox2 = std::clamp((int)(ip.x2 * sx), ox1 + 1, (int)Wout);
-                int oy2 = std::clamp((int)(ip.y2 * sy), oy1 + 1, (int)Hout);
+                // (the full-res paste-back: the box scales by the decoded size, so it is read; an inpaint job is
+                // keyed by its digest, the exact tier)
+                const auto out_w = Wout.value(), out_h = Hout.value();
+                const double sx = double(out_w) / double(req.width);
+                const double sy = double(out_h) / double(req.height);
+                int ox1 = std::clamp((int)(ip.x1 * sx), 0, (int)out_w - 1);
+                int oy1 = std::clamp((int)(ip.y1 * sy), 0, (int)out_h - 1);
+                int ox2 = std::clamp((int)(ip.x2 * sx), ox1 + 1, (int)out_w);
+                int oy2 = std::clamp((int)(ip.y2 * sy), oy1 + 1, (int)out_h);
                 auto patch = F::interpolate(img_01, F::InterpolateFuncOptions()
                     .size(std::vector<int64_t>{oy2 - oy1, ox2 - ox1})
                     .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(img_01.dtype());

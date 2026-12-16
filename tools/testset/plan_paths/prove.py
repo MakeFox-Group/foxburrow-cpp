@@ -33,14 +33,25 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
 
 How to capture traces and what a new family needs: §13 of the design.
 
-Usage: prove.py <trace dir> <question> [op substring]"""
+Usage: prove.py <trace dir> <question> [file-name substring] [--why]
+       prove.py <trace dir> dump <trace file path> [...]
+Flags may go anywhere; the substring is the first argument after the question that is not a flag.
+qb and qc group by card (cuda0 = RTX 5080, cuda1 = RTX 5090 on Glucose) as well as model, op and structure."""
 import collections, hashlib, math, pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from traces import parse_cached as parse, tensors
 
-trace_dir, question = pathlib.Path(sys.argv[1]), sys.argv[2]
-only = sys.argv[3] if len(sys.argv) > 3 else ""
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+FLAGS = {a for a in sys.argv[1:] if a.startswith("--")}
+trace_dir, question = pathlib.Path(ARGS[0]), ARGS[1]
+only = ARGS[2] if len(ARGS) > 2 and question != "dump" else ""
+
+def card_of(path):
+    """The card a trace was taken on (cuda<N>); traces from different card models never share a group."""
+    return next((p for p in path.name.split(".") if p.startswith("cuda")), "?")
+
+VERDICT_SIZES = 8   # a qc verdict from fewer sizes is printed as indicative only (§13.2: the fit can be fooled)
 
 def op_of(path):
     # <stage>.<op>.cuda<N>[.ahead].trace
@@ -335,7 +346,7 @@ def job_of(path):
 
 def qc():
     import re as _re
-    groups = collections.defaultdict(list)     # (model, op, position, signature) -> [(symbols, trace)]
+    groups = collections.defaultdict(list)     # (model, card, op, position, signature) -> [(symbols, trace)]
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
         if only and only not in path.name: continue
@@ -343,18 +354,21 @@ def qc():
         for header, traces in parse(path):
             for position, t in enumerate(traces):
                 if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
-                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job, t), t))
-    print("model / op / trace | sizes | allocations predicted | peak predicted - traced, MiB, per held-out size "
-          "(never under, at most 32 over is the bar)")
+                groups[(job.get("model", "?"), card_of(path), op, position, t.signature)].append(
+                    (symbols_of(header, job, t), t))
+    print("model / card / op / trace | sizes | allocations predicted (workspaces from the trace) | peak and pool "
+          "predicted - traced, MiB, per held-out size (never under, at most 32 over is the bar; under "
+          f"{VERDICT_SIZES} sizes the verdict is indicative only)")
     verdict = collections.Counter()
-    for (model, op, position, _), samples in sorted(groups.items(), key=lambda kv: kv[0][:3]):
+    for (model, card, op, position, _), samples in sorted(groups.items(), key=lambda kv: kv[0][:4]):
         distinct = {}
         for sym, t in samples: distinct.setdefault(tuple(sym), t)
         if len(distinct) < 5: continue          # (with fewer, a held-out fit has too few points to mean anything)
         items = list(distinct.items())
         tied = [tensor_of_each_allocation(t) for _, t in items]
         numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
-        results, predicted_all, total_all = [], 0, 0
+        results, predicted_all, total_all, workspaces = [], 0, 0, 0
+        tier = "" if len(items) >= VERDICT_SIZES else "indicative "
         for h in range(len(items)):
             train = [i for i in range(len(items)) if i != h]
             sym_h, t_h = items[h]
@@ -365,7 +379,7 @@ def qc():
                         t_h.allocs[numbers.index(k)][1] == "aten::empty":
                     # a library operator's byte workspace: the evaluator takes it from the operator
                     # prepared for the job's geometry (§5.5), as execution does -- the traced value
-                    sizes[k] = nbytes(tied[h][k]); predicted += 1; continue
+                    sizes[k] = nbytes(tied[h][k]); predicted += 1; workspaces += 1; continue
                 if all(k in tied[i] for i in train) and len({len(tied[i][k][0]) for i in train}) == 1:
                     dims = []
                     for d in range(len(tied[train[0]][k][0])):
@@ -380,18 +394,21 @@ def qc():
                 sizes[k] = None
             total_all += len(numbers); predicted_all += predicted
             if any(v is None for v in sizes.values()):
-                results.append("unpredicted"); verdict["unpredicted"] += 1; continue
-            peak, _ = simulate(t_h, sizes)
+                results.append("unpredicted"); verdict[tier + "unpredicted"] += 1; continue
+            peak, pool = simulate(t_h, sizes)
             delta = (peak - t_h.peak) / 2**20
-            if "--why" in sys.argv and peak != t_h.peak:
+            pool_delta = (pool - t_h.pool) / 2**20 if t_h.pool else delta
+            if "--why" in FLAGS and (peak != t_h.peak or (t_h.pool and pool != t_h.pool)):
                 actual = {e[3]: e[1] for e in t_h.events if e[0] == "a"}
                 wrong = [(k, sizes[k], actual[k], t_h.allocs[numbers.index(k)][1],
                           tied[h].get(k, ((), 0))[0]) for k in numbers if sizes[k] != actual[k]]
                 print(f"   held out {sym_h[:4]}: {len(wrong)} allocations mispredicted, e.g.",
                       [(w[3], w[4], f"pred {w[1]} actual {w[2]}") for w in wrong[:4]])
-            results.append(f"{delta:+.1f}")
-            verdict["under" if delta < -0.001 else "over32" if delta > 32 else "ok"] += 1
-        print(f"{model} / {op} / {position} | {len(items)} | {predicted_all}/{total_all} | {' '.join(results)}")
+            results.append(f"{delta:+.1f}/{pool_delta:+.1f}")
+            under = peak < t_h.peak or (t_h.pool and pool < t_h.pool)          # zero tolerance: one byte is under
+            verdict[tier + ("under" if under else "over32" if max(delta, pool_delta) > 32 else "ok")] += 1
+        print(f"{model} / {card} / {op} / {position} | {len(items)} | {predicted_all}/{total_all} "
+              f"({workspaces} workspaces) | {' '.join(results)}")
     print("held-out predictions:", dict(verdict))
 
 def qb():
@@ -406,9 +423,10 @@ def qb():
         for header, traces in parse(path):
             for position, t in enumerate(traces):
                 if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
-                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job, t), t))
+                groups[(job.get("model", "?"), card_of(path), op, position, t.signature)].append(
+                    (symbols_of(header, job, t), t))
     totals = collections.defaultdict(lambda: [0, 0, 0, collections.Counter()])
-    for (model, op, position, _), samples in groups.items():
+    for (model, card, op, position, _), samples in groups.items():
         distinct = {}
         for sym, t in samples: distinct.setdefault(tuple(sym), t)
         if len(distinct) < 4: continue
@@ -651,10 +669,10 @@ def qfix():
         print(f"{op} | {dict(rows[op])} | events still replayed: {100 * r[0] / max(1, r[1]):.1f}%")
 
 def dump():
-    """For evalbench.cpp: the largest trace of each file named (sys.argv[3:]) as int64 pairs, kind 0 an
+    """For evalbench.cpp: the largest trace of each file named (paths, after "dump") as int64 pairs, kind 0 an
     allocation of <requested bytes>, kind 1 a free of allocation <number>; written beside a temp name."""
     import struct, tempfile
-    for name in sys.argv[3:]:
+    for name in ARGS[2:]:
         path = pathlib.Path(name)
         traces = [t for _, ts in parse(path) for t in ts]
         t = max(traces, key=lambda t: len(t.allocs))

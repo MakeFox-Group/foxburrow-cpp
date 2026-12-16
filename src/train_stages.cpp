@@ -3081,13 +3081,13 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
             // Everything replayed lives in the pool the captured steps share
             // (and the libraries' workspace for its stream with it).
             plan.graph_storage_bytes = checked_resource_add(trace.graph_pool_bytes(), plan.library_workspace_bytes);
+            plan.complete = true;
+            alternatives.push_back(std::move(plan));
         } else {
-            const auto separated = plan.library_workspace_bytes;
-            plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
-            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
+            auto draft = fb::draft_of(plan);
+            fb::finish_trace(draft, trace, {});
+            alternatives.push_back(std::move(draft.plan));
         }
-        plan.complete = true;
-        alternatives.push_back(std::move(plan));
     }
     chain_training_plan_costs(alternatives);
     log_training_plans(job, "train_sdxl_segment", card, alternatives);
@@ -3438,12 +3438,9 @@ public:
             const auto denoised = x - out;
             x = x + (x - denoised) * 1.0;
             const auto output = x.to(dtype);
-            plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
-            const auto separated = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
-            plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
-            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
-            plan.complete = true;
-            return std::vector<StageResourcePlan>{std::move(plan)};
+            auto draft = fb::draft_of(plan);
+            fb::finish_trace(draft, trace, {output});
+            return std::vector<StageResourcePlan>{std::move(draft.plan)};
         });
     }
     void run(Lane& lane, StageBus& bus) override {
@@ -3878,11 +3875,9 @@ public:
                     ++level;
                 });
             });
-            const auto separated = plan.library_workspace_bytes;
-            plan.activation_bytes = trace.peak_bytes() > separated ? trace.peak_bytes() - separated : 0;
-            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
-            plan.complete = true;
-            return std::vector<StageResourcePlan>{std::move(plan)};
+            auto draft = fb::draft_of(plan);
+            fb::finish_trace(draft, trace, {});
+            return std::vector<StageResourcePlan>{std::move(draft.plan)};
         });
     }
     void run(Lane& lane, StageBus&) override {

@@ -1893,17 +1893,13 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
         torch::Tensor output;
         InpaintConditioning inpaint_output;
         components.body(pipeline, output, inpaint_output);
-        plan->output_bytes = output.defined() ? aligned_device_tensor_bytes(output.nbytes()) : 0;
-        if (inpaint_output.clean.defined() && !inpaint_output.clean.is_alias_of(output))
-            plan->output_bytes = checked_resource_add(plan->output_bytes,
-                aligned_device_tensor_bytes(inpaint_output.clean.nbytes()));
-        if (inpaint_output.keep.defined())
-            plan->output_bytes = checked_resource_add(plan->output_bytes,
-                aligned_device_tensor_bytes(inpaint_output.keep.nbytes()));
-        const auto peak = trace.peak_bytes();
-        const auto described = checked_resource_add(plan->output_bytes, plan->library_workspace_bytes);
-        plan->activation_bytes = peak > described ? peak - described : 0;
-        plan->workspace_reuse_bytes = trace.graph_pool_bytes();
+        {
+            // (the one output / pool / activation arithmetic; each storage once)
+            auto draft = fb::draft_of(*plan);
+            fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
+            draft.plan.complete = plan->complete;
+            *plan = std::move(draft.plan);
+        }
         if (denoise) {
             plan->forward_count = pipeline.impl_->dit->metadata_forward_count;
             if (!plan->forward_count && components.requires_forward)

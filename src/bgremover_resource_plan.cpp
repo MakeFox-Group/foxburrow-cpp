@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpu.hpp"
@@ -42,12 +43,10 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
         const auto outputs = metadata->forward(input);
         const auto output = outputs.back().squeeze(0).squeeze(0);
         const auto nonfinite = torch::empty({1}, output.options().dtype(torch::kInt32));
-        plan.output_bytes = aligned_device_tensor_bytes(output.storage().nbytes());
-        plan.workspace_reuse_bytes = trace.graph_pool_bytes();
-        const auto named = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
-        plan.activation_bytes = trace.peak_bytes() > named ? trace.peak_bytes() - named : 0;
-        plan.complete = true;
-        return std::vector<StageResourcePlan>{std::move(plan)};
+        (void)nonfinite;
+        auto draft = fb::draft_of(plan);
+        fb::finish_trace(draft, trace, {output});
+        return std::vector<StageResourcePlan>{std::move(draft.plan)};
     });
     return std::move(plans.front());
 }

@@ -1,5 +1,6 @@
-#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/gemma4_vision.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/rope_ops.hpp"
 
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/gemma4_ops.hpp"
@@ -625,10 +626,9 @@ void plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int 
     input.rope_cos = torch::empty({P, 1, kVisionHeadDim}, f32);
     input.rope_sin = torch::empty({P, 1, kVisionHeadDim}, f32);
     const auto output = encode_image(meta, input);
-    plan.output_bytes = aligned_device_tensor_bytes(output.storage().nbytes());
-    plan.workspace_reuse_bytes = trace.graph_pool_bytes();
-    const auto named = checked_resource_add(plan.output_bytes, plan.library_workspace_bytes);
-    plan.activation_bytes = trace.peak_bytes() > named ? trace.peak_bytes() - named : 0;
+    auto draft = fb::draft_of(plan);
+    fb::finish_trace(draft, trace, {output});
+    plan = std::move(draft.plan);
 }
 
 }  // namespace foxburrow::gemma4

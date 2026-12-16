@@ -2685,19 +2685,15 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         } else if (op == "moss_hires_latent") output = pipeline.stage_hires_init(meta_request, metadata.at(0));
         else if (op == "moss_enhance_source") output = pipeline.stage_decode_init_pixels(meta_request);
         else throw std::logic_error("MOSS operation has no resource implementation: " + op);
-        plan->output_bytes = output.defined() ? aligned_device_tensor_bytes(output.nbytes()) : 0;
-        if (inpaint_output.clean.defined() && !inpaint_output.clean.is_alias_of(output))
-            plan->output_bytes = checked_resource_add(plan->output_bytes,
-                aligned_device_tensor_bytes(inpaint_output.clean.nbytes()));
-        if (inpaint_output.keep.defined())
-            plan->output_bytes = checked_resource_add(plan->output_bytes,
-                aligned_device_tensor_bytes(inpaint_output.keep.nbytes()));
-        const auto peak = trace.peak_bytes();
-        const auto described = checked_resource_add(plan->output_bytes, plan->library_workspace_bytes);
-        plan->activation_bytes = peak > described ? peak - described : 0;
+        {
+            // (the one output / pool / activation arithmetic; each storage once)
+            auto draft = fb::draft_of(*plan);
+            fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
+            draft.plan.complete = plan->complete;
+            *plan = std::move(draft.plan);
+        }
         // The merge runs as the DiT loads, before any forward: the larger of the two.
         if (merging) plan->activation_bytes = std::max(plan->activation_bytes, pending_bake->plan.device_bytes);
-        plan->workspace_reuse_bytes = trace.graph_pool_bytes();
         if (denoise) {
             // The replay ran two steps (each allocates alike); every forward is priced.
             const auto& moss_text = *request.prepared_host->moss_text;

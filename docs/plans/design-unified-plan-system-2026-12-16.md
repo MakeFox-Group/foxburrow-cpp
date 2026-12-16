@@ -538,6 +538,10 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   allocator (MetaAllocationTraceState in lora.cpp), ResourceLiveness and the template evaluator count with:
   three best-fit copies before. The Meta allocator rolls its charge back if recording the allocation throws.
   The training segment schedule and validation replays share SettledReplays (meta_pool_state.hpp).
+- DONE (12-16) §9 "per-builder finish_trace arithmetic": the seven Meta-trace builders that still wrote their
+  own output/pool/activation (bgremover, gemma4 vision, the Anima and MOSS image plans, three training plans)
+  call fb::finish_trace (outputs counted per storage, once). The ResourceLiveness builders (text embedder,
+  image-family text, SDXL text, tagger) count analytically with no Meta trace and keep their own lines.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

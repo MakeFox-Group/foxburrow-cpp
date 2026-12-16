@@ -479,10 +479,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     std::string verify_reason;
     if (answer && used) {
         std::lock_guard lock(entry->mu);
-        if (used_index < entry->variants.size() && entry->variants[used_index].variant == used)
-            verify_reason = r3_missing(entry->variants[used_index], used_signature, request.bindings, used->pool());
-        else
-            verify_reason = "variant replaced";
+        try {
+            if (used_index < entry->variants.size() && entry->variants[used_index].variant == used)
+                verify_reason = r3_missing(entry->variants[used_index], used_signature, request.bindings, used->pool());
+            else
+                verify_reason = "variant replaced";
+        } catch (...) {
+            end_check();   // (a check this call holds is never left open)
+            throw;
+        }
     }
     if (!answer || !verify_reason.empty() || check_due) {
         std::shared_ptr<const Traced> traced_ptr;

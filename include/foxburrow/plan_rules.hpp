@@ -1,0 +1,71 @@
+#pragma once
+
+// Shape rules: one per operator the engine calls (design-unified-plan-system-2026-12-16.md §6).
+//
+// A rule carries shadow layouts from an operator's inputs to its outputs. It reads the inputs' layouts (Dims)
+// and the operator's plain arguments; it never calls an ATen operator. Plain integers given where an input is
+// symbolic are constants, and whatever equalities the shapes then require are recorded as guards (S2). A
+// rule that meets a case it does not model throws RuleUnsupported: the trace then makes no template (S8).
+
+#include "foxburrow/plan_trace.hpp"
+
+#include <ATen/core/ivalue.h>
+
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace foxburrow::plan {
+
+struct RuleUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+enum class RuleKind : std::uint8_t {
+    Ruled,          // has its own rule; operators nested inside it are not ruled again
+    Transparent,    // a composite whose decomposition reads ranks and dtypes only: its nested operators are ruled
+    Unknown,        // no rule: the trace makes no template
+};
+RuleKind rule_kind(std::string_view op);
+
+class RuleCall {
+public:
+    RuleCall(std::string_view op, PlanTrace& trace, std::vector<c10::IValue> inputs,
+             std::vector<std::vector<Layout>> input_layouts);
+
+    std::string_view op;
+    PlanTrace& trace;
+    std::vector<c10::IValue> inputs;
+    std::vector<std::vector<Layout>> input_layouts;   // per input: one layout per tensor (lists flattened)
+    std::vector<c10::IValue> outputs;                 // set before the rule runs
+    std::vector<Layout> result;                       // the rule's output: one per output tensor, flattened
+
+    std::size_t input_count() const noexcept { return inputs.size(); }
+    bool is_tensor(std::size_t i) const;
+    const at::Tensor& tensor(std::size_t i) const;
+    const Layout& layout(std::size_t i, std::size_t k = 0) const;
+    std::int64_t integer(std::size_t i) const;
+    bool has_integer(std::size_t i) const;
+    std::vector<std::int64_t> integers(std::size_t i) const;
+    // An integer list argument as Dims: the stashed shape a Dim wrapper handed over when its values match,
+    // otherwise constants (S2).
+    Shape shape_argument(std::size_t i);
+    // A single integer argument as a Dim (a stashed scalar when one matches, else a constant).
+    Dim dim_argument(std::size_t i);
+    // The output tensors, flattened (tensor lists expanded), in order.
+    std::vector<at::Tensor> output_tensors() const;
+    // A rule's guard: recorded at this rule's site.
+    void require(const Dim& a, Relation rel, const Dim& b, const char* why);
+    bool decide(const Dim& a, Relation rel, const Dim& b);
+};
+
+// Runs the rule for call.op; fills call.result. Throws RuleUnsupported when the rule cannot model the call.
+void apply_rule(RuleCall& call);
+
+// The Dim wrappers (§5.2) hand their Dims to the next rule that reads a matching integer list or integer.
+void stash_shape(const Shape& shape);
+void stash_dim(const Dim& dim);
+void clear_stash() noexcept;
+
+}  // namespace foxburrow::plan

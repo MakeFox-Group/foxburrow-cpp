@@ -1,0 +1,187 @@
+#pragma once
+
+// PlanTrace: the one tracer (design-unified-plan-system-2026-12-16.md §5.3).
+//
+// The model code runs on ordinary meta tensors at the job's real shape, exactly as before; the Meta
+// allocator and the online live/peak/graph-pool simulation are unchanged (MetaAllocationTraceScope, which a
+// PlanTrace owns). Beside every tensor rides a SHADOW LAYOUT: its sizes, strides and offset as Dims. An
+// operator observer applies one shape rule per operator (plan_rules.cpp, §6) to carry layouts from inputs to
+// outputs and checks each against what LibTorch produced (R1). Every allocation the Meta allocator makes is
+// tied, through the storage it backs, to an output tensor, and recorded as align(storage bytes) in
+// expressions; one nobody explains fails R2. A library operator's workspace is an operator use's, never a
+// formula (§5.5). Any failure (R1, R2, an operator with no rule) is kept as the trace's first failure: the
+// trace still runs to the end (its concrete plan is still right), it just makes no template (§4 S8).
+
+#include "foxburrow/plan_dim.hpp"
+
+#include <c10/core/ScalarType.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace at { class Tensor; }
+namespace c10 { class TensorImpl; }
+
+namespace foxburrow {
+class MetaAllocationTraceScope;
+}
+
+namespace foxburrow::plan {
+
+struct Layout {
+    Shape sizes;
+    Shape strides;
+    Dim offset{0};
+    bool operator==(const Layout&) const = delete;   // compare traced values or expressions explicitly
+};
+// Dense strides for `sizes` (row-major).
+Shape contiguous_strides(const Shape& sizes);
+// Dense strides for `sizes` in the dimension order of `order` (order[0] the innermost dimension).
+Shape dense_strides_in_order(const Shape& sizes, const std::vector<std::size_t>& order);
+// Storage bytes a layout spans: item * (offset + 1 + sum((size - 1) * stride)); 0 when a size is 0.
+Dim storage_bytes(const Layout& layout, std::size_t item_size);
+
+enum class EventKind : std::uint8_t {
+    Alloc,          // a = allocation id
+    Free,           // a = allocation id
+    OpBegin,        // a = operator name id (names())
+    OpEnd,          // a = operator name id
+    UseBegin,       // a = operator use id
+    UseEnd,         // a = operator use id
+    RepeatBegin,    // a = repeat id
+    PassEnd,        // a = repeat id: one pass of the repeat's body ended
+    RepeatEnd,      // a = repeat id
+    RegionBegin,    // a = region id
+    RegionEnd,      // a = region id
+    Guard,          // a = guard id: a shape decision was taken here (branch point position, §5.2a)
+};
+struct TraceEvent {
+    EventKind kind;
+    std::uint32_t a;
+};
+
+struct TraceAllocation {
+    std::int64_t asked = 0;       // bytes asked of the allocator (aligned), at the trace's sizes
+    ExprId formula = kNoExpr;     // its expression once explained (a constant has a Const node)
+    std::int32_t use = -1;        // >= 0: a workspace of this operator use (§5.5)
+    std::uint32_t maker = 0;      // the innermost operator open when it was made (name id)
+    bool explained = false;
+    bool freed = false;
+};
+
+// A library operator's use (§5.3): its kind, its geometry as Dims, its flags. Evaluation prepares the
+// operator for the evaluated geometry (the operator cache, §5.5) and takes its workspaces from it.
+struct OperatorUse {
+    std::string kind;                    // "convolution", "attention", "sage", "nvfp4_linear", ...
+    Shape geometry;
+    std::vector<std::int64_t> flags;
+    std::vector<std::uint32_t> workspaces;   // allocation ids
+};
+
+struct GuardRecord {
+    Guard guard;
+    const void* site = nullptr;          // the code address that asked (branch identity, §5.2a)
+    std::uint32_t event = 0;             // its position in the event list
+};
+
+struct RepeatRecord {
+    std::string name;
+    ExprId count = kNoExpr;              // the pass count's expression (Const node when constant)
+    std::int64_t count_value = 0;
+    std::uint32_t begin = 0, end = 0;    // event positions of RepeatBegin / RepeatEnd
+    std::vector<std::uint32_t> pass_ends;
+};
+
+struct RegionRecord {
+    std::string name;
+    std::uint32_t begin = 0, end = 0;
+};
+
+class PlanTrace final : public ExprContext {
+public:
+    // `alignment` and `graph_pool` as MetaAllocationTraceScope's (CUDA traces: the device tensor alignment
+    // and the managed pool). The trace is active on this thread for the object's lifetime.
+    PlanTrace(std::string label, std::size_t alignment, bool graph_pool);
+    ~PlanTrace() override;
+    PlanTrace(const PlanTrace&) = delete;
+    PlanTrace& operator=(const PlanTrace&) = delete;
+
+    static PlanTrace* active() noexcept;
+
+    // Symbols (§7): declared by the family's spec(), bound to the job's value.
+    Dim declare(SymbolInfo info, std::int64_t value);
+    // An input tensor's layout in symbols (a tensor with no layout is all constants).
+    void bind_input(const at::Tensor& tensor, Layout layout);
+    // The shadow layout (constants from the tensor itself when it has none).
+    Layout layout_of(const at::Tensor& tensor) const;
+    bool has_layout(const at::Tensor& tensor) const;
+    void set_layout(const at::Tensor& tensor, Layout layout);
+
+    // Library operator uses (§5.3, §5.5). Workspaces made between begin and end belong to the use.
+    std::uint32_t begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags);
+    void end_use(std::uint32_t use);
+    // MetaOperatorPlanningScope::workspace calls this with the tensor it made.
+    void note_workspace(const at::Tensor& workspace);
+
+    // Repeats and regions (§5.2a), opened by fb::plan_repeat / fb::plan_region.
+    std::uint32_t begin_repeat(std::string name, const Dim& count);
+    void end_pass(std::uint32_t repeat);
+    void end_repeat(std::uint32_t repeat);
+    std::uint32_t begin_region(std::string name);
+    void end_region(std::uint32_t region);
+
+    // The first failure (R1, R2, an operator with no rule, a symbolic size misused); empty when none.
+    const std::string& failure() const noexcept;
+    void fail(const std::string& why);
+
+    // Results.
+    const std::vector<TraceEvent>& events() const noexcept;
+    const std::vector<TraceAllocation>& allocations() const noexcept;
+    const std::vector<OperatorUse>& uses() const noexcept;
+    const std::vector<GuardRecord>& guards() const noexcept;
+    const std::vector<RepeatRecord>& repeats() const noexcept;
+    const std::vector<RegionRecord>& regions() const noexcept;
+    const std::vector<std::string>& names() const noexcept;
+    const std::vector<std::int64_t>& symbol_values() const noexcept;
+    std::size_t peak_bytes() const noexcept;
+    std::size_t pool_bytes() const noexcept;
+    std::size_t live_bytes() const noexcept;
+    const std::string& label() const noexcept;
+    // Ends recording (the allocations still alive stay unfreed in the event list); called by the destructor
+    // if not before. After it, the trace's results are final and frees of its tensors are ignored.
+    void finish();
+
+    void record_guard(const Guard& guard, const void* site) override;
+
+    struct State;   // shared with the allocator's records, which may outlive the trace
+private:
+    std::shared_ptr<State> state_;
+    std::unique_ptr<ExprContextScope> context_scope_;
+    std::unique_ptr<MetaAllocationTraceScope> meta_;
+    PlanTrace* previous_ = nullptr;
+    std::uint64_t observer_ = 0;
+    bool observing_ = false;
+    bool finished_ = false;
+};
+
+// The Meta allocator's link to the active trace (lora.cpp). An allocation made while a trace is recording
+// gets an id; its free is reported through a weak reference, so a tensor outliving its trace is harmless.
+namespace detail {
+struct AllocationLink {
+    std::weak_ptr<PlanTrace::State> state;
+    std::uint32_t id = 0;
+    bool linked = false;
+};
+// Called by the Meta allocator for every allocation while a PlanTrace records (asked: aligned bytes).
+AllocationLink on_meta_allocate(std::size_t asked);
+void on_meta_free(const AllocationLink& link) noexcept;
+// The allocation backing a Meta tensor's storage, when it was made by the traced allocator during the
+// active trace (implemented in lora.cpp, which owns the allocator's records).
+std::optional<std::uint32_t> traced_allocation_id(const at::Tensor& tensor);
+}  // namespace detail
+
+}  // namespace foxburrow::plan

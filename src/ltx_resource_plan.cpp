@@ -290,6 +290,12 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     if (op != "ltx_vae_decode" && op != "ltx_image_encode" && op != "ltx_connect" && op != "ltx_dit_sample")
         for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
+    // Each op's trace and finish capture its own block's locals by reference: plan_stage runs inside that
+    // block (a call after it would read them dead: the 12-16 testset's garbage shapes and SIGSEGV).
+    const auto run = [&] {
+        torch::NoGradGuard no_grad;
+        return plan::plan_stage(plan_request);
+    };
 
     if (op == "ltx_text_encode") {
         const auto storage = stage.retain_host_preparation();
@@ -333,6 +339,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                         ":ltx_text:" + mode, dtype, ModelSubkind::LtxGemma, "ltx_gemma")};
             }
         };
+        return run();
     } else if (op == "ltx_connect") {
         TORCH_CHECK(inputs.size() == 1, "LTX connectors require one context");
         plan::key_source(key, "text_connectors", prepared->bundle.text_connectors);
@@ -353,6 +360,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                     component_key(stage, source.content_tag() + ":ltx_conn", dtype, ModelSubkind::LtxConnector, "ltx_connector"),
                     component_key(stage, source.content_tag() + ":ltx_aconn", dtype, ModelSubkind::LtxConnector, "ltx_audio_connector")};
         };
+        return run();
     } else if (op == "ltx_dit_sample") {
         TORCH_CHECK(!inputs.empty() && inputs.size() <= 2, "LTX DiT plan takes a context and an optional guide");
         const auto& tuning = runtime_tuning();
@@ -452,6 +460,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                 else plan.retained_components = {weights};
             }
         };
+        return run();
     } else if (op == "ltx_image_encode" || op == "ltx_vae_decode") {
         if (inputs.size() != 1 || !inputs.front().defined())
             throw std::logic_error("LTX VAE plan has no declared tensor input");
@@ -514,10 +523,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             for (auto& plan : plan::plan_stage(request)) alternatives.push_back(std::move(plan));
         }
         return alternatives;
-    } else {
-        throw std::logic_error("unknown LTX stage resource plan: " + op);
     }
-    torch::NoGradGuard no_grad;
-    return plan::plan_stage(plan_request);
+    throw std::logic_error("unknown LTX stage resource plan: " + op);
 }
 }

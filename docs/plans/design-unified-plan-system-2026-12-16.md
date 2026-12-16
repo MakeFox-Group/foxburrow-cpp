@@ -1,246 +1,197 @@
-# One plan system for every family (design, 2026-12-16, third version: INCOMPLETE, see Q-H)
+# One plan system for every family (design, 2026-12-16, third version: INCOMPLETE, see Remaining work)
 
-**Status: INCOMPLETE. The questions in "Open questions" below are not yet answered by measurement; the
-design is not presented to the owner until every one is. Nothing here is built. No code is written until
-the owner signs off.** Every discovery is written into this file the moment it is made (owner, 2026-12-16).
+**Status: INCOMPLETE. Not every question in "Open questions" is answered by measurement yet ("Remaining
+work" lists what is left); the design is not presented to the owner until every one is. The plan system is
+not built, and no plan-system code is written until the owner signs off.** The one code change so far is
+the H3 tiling change the owner accepted for a visual A/B (Q-H, commit 04269546). Every discovery is written
+into this file the moment it is made (owner, 2026-12-16).
 
 ## Open questions (each answered here, with its measurement, as it is settled)
-Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-16) unless a run is named.
+Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): the plan-paths test's 420 traces, the
+coverage run's 53 and the video coverage run's (13.1 says how they are captured, 13.2 how each question is
+run). **Every number below is current; superseded measurements are noted where they once stood.**
+
+**Summary.** Answered: Q-A, Q-D, Q-E, and Q-H's direction (owner decision). Answered for the ops measured,
+with named gaps: Q-B, Q-C, Q-F. Open: Q-G (ops never traced), Q-H's visual A/B, and the items in "Remaining
+work" at the end of this section.
+
 - **Q-A Attribution.** Is every allocation the storage of a tensor the allocating operator returns, so its
-  formula can come from that tensor's layout (§5.3)? Which allocations are not, and from which operators?
-  **ANSWERED 2026-12-16: yes, every one.** `prove.py qa` over all 420 traces: 7,330,000 allocations across
-  31 ops (every SDXL, Anima, MOSS, H3 and LTX op traced, the ESRGAN upscalers, background removal), and
-  **every allocation is `align512(elements x item size)` of a tensor returned by the operator that made it,
-  or by an operator enclosing it** (a temporary a composite makes and returns from an inner call). None is
-  unexplained: no workspace, no hidden scratch. §5.3's attribution through the returned tensor's layout
-  therefore covers every allocation the engine makes on Meta today, including our own Meta kernels'
-  temporaries (they are created through `at::empty` and returned by it).
-- **Q-B Formulas for every op.** Is every allocation of every op (not only SDXL denoise) a formula in the
-  §5.1 language of the job's sizes?
-- **Q-C Prediction at an unseen size.** Formulas taken from some sizes, evaluated at a held-out size, and the
-  simulation replayed on them: is the peak never under the traced peak and at most 32 MiB over?
-- **Q-D Loops.** Are the repeated stretches (sampling steps, tile groups, row chunks, time windows) balanced
-  (live bytes equal at each repetition's start and end), as `plan_repeat` requires (§5.2a)?
-- **Q-E Branches.** Is each local branch's condition a formula of the sizes (e.g. a row count modulo the
-  kernel tile)?
-  **ANSWERED 2026-12-16: yes, for every branch the traces show** (read in the code each split leads to):
-  - **NVFP4 row padding** (nvfp4_native.cpp: the scale layout pads when `rows != ceil(rows/128) x 128`),
-    the commonest branch in the LTX and H3 DiT traces (§1: 1,151 `zeros` stretches): the condition is
-    `rows mod 128 != 0`, a modular fact the analyzer holds (§5.1).
-  - **H3 row chunks** (minimax_h3_dit.cpp, `kH3RowChunk = 8192`): `rows <= 8192` runs whole, otherwise a
-    loop of `ceil(rows / 8192)` passes with a shorter last one: a comparison guard and a loop count.
-  - **The MOSS DiT's split at 1536x1024 and 2048x2048** is the first-block cache's chunked mean
-    (fbcache.cpp `mean_abs`): `step = max(1, floor(2^24 / per_row))` (5,461 rows at width 3,072), chunked
-    only when `rows > step` (1024x1024 has 4,120 rows), `ceil(rows / step)` passes with a shorter last
-    one; its `count / rows` weight is a value read (`Dim::scalar()`).
-  - **Tiling candidates:** the list is computed by plain code per job (§5.2a).
-  - **Library kernel choices** (which attention kernel, how many key splits: attention_plan.cpp picks
-    splits by occupancy in floating point, from the card's SM count) are made inside the operator's
-    preparation for the exact geometry; their allocations come from the prepared operator (§5.5), never
-    from a formula. This is also why traces differ between the 5080 and the 5090 (card model in the key).
-  - **Veda** is the one exception: its plan choice is floating point and sets shapes, so it is served by
-    the exact tier (above).
-- **Q-F Evaluation time.** Does evaluating the largest template and replaying its simulation take at most
-  2 ms (§12)?
-- **Found while answering (2026-12-16):**
-  - **The trace analysers matched every free to the wrong allocation.** The Meta allocator numbers its
-    allocations from 1 (lora.cpp: the count is raised before the `Allocation` takes it as its index), the
-    hand-written plans (ResourceLiveness) from 0, and analyse.py read both from 0. A replay therefore freed the
-    next allocation's bytes: the 12-step SDXL denoise trace replayed to 54.2 GB live against its recorded
-    230.8 MB peak. Fixed in tools/testset/plan_paths/traces.py (one parser for every tool); with it the same
-    trace replays to exactly 230,812,672 bytes and ends with nothing live. **§1's "replaying each trace's
-    allocations gave its traced peak exactly" was checked with the wrong numbering on traces without a graph
-    pool only; it is being re-verified on all 420 traces (Q-C).**
-  - **The asked bytes are already rounded up to 512** (the allocator's alignment), so a tensor's
-    allocation is `align512(elements x item size)`; Q-A compares with that.
-  - **The sampling loop is visible in the trace:** the 12-step SDXL denoise (xavier_v10, 768 high) repeats
-    one stretch of 26,696 events 11 times; the 12th step differs from the others (Q-D).
-  - **Settings that leave a trace identical, event for event** (SDXL denoise, xavier_v10 640x768, 53,902
-    events): CFG 4 against CFG 1, no negative prompt against a short one, and the base pass of a job with
-    hires against one without. Longer prompts, BREAK and AND change the trace (more text chunks or
-    conditionings), as the key's structure has them. (An earlier comparison said these differed; that was
-    the analysis tool hashing with Python's per-process randomised string hash. Fixed: signatures are now
-    stable digests.)
-  - **The allocator replay is exact, for every op:** `prove.py qsim` replays the engine's Meta allocator
-    (512 alignment, best-fit graph-pool slots, lora.cpp) from the traced sizes and reproduces the recorded
-    peak AND pool of all 420 traces, every op, to the byte. (This replaces §1's earlier claim, which was
-    checked with the wrong free numbering.)
+  formula can come from that tensor's layout (§5.3)?
+  **ANSWERED: yes, every one.** `prove.py qa` over the 420 traces: 7,330,000 allocations across 31 ops
+  (every SDXL, Anima, MOSS, H3 and LTX op traced, the ESRGAN upscalers, background removal). **Every
+  allocation is `align512(elements x item size)` of a tensor returned by the operator that made it, or by an
+  operator enclosing it** (a temporary a composite makes and returns from an inner call). None is
+  unexplained. The asked bytes in a trace are already rounded up to 512 (the allocator's alignment).
+  - **The allocator replay is exact, for every op:** `prove.py qsim` replays the engine's Meta allocator (512
+    alignment, best-fit graph-pool slots, lora.cpp) from the traced sizes and reproduces the recorded peak
+    AND pool of all 420 traces to the byte. (It replaces §1's first claim, made when the analysers numbered
+    frees wrongly: the Meta allocator numbers allocations from 1, the hand-written ResourceLiveness plans
+    from 0; read from 0, the 12-step SDXL denoise replayed to 54.2 GB live against its 230.8 MB peak. One
+    parser, tools/testset/plan_paths/traces.py, now serves every tool.)
   - **Determinism:** 86 stages were planned on both of Glucose's cards. 61 pairs are identical event for
-    event; all 25 that differ are 5080 against 5090, and differ in card-dependent workspace sizes (e.g. a
-    128 MiB against a 64 MiB workspace `empty`) and LTX's streaming choice. The card model is in `PlanKey`
-    (§5.6), so these are separate keys, as designed. (No pair on one card model differed.)
-  - **Loops, as they are in the traces** (`prove.py ql`): repeated stretches are of three kinds. Balanced
-    (every pass leaves live bytes unchanged); growing by the same bytes every pass (outputs kept: tile
-    results, saved hidden states, per-block caches), common in the VAEs (e.g. SDXL VAE decode: 280 growing
-    against 435 balanced) and LTX; and structural repeats whose passes allocate different sizes (different
-    blocks of one shape, streamed weights), which are not loops and are simply replayed. **§5.2a's
-    `plan_repeat` needs a second form, a growing repeat** (each pass leaves the same bytes live, so live and
-    peak rise by a formula per pass); this is added to §5.2a.
-  - **The exact loop shortcut (Q-F):** the allocator's state at a pass boundary (live bytes, peak, pool,
-    the free-slot multiset and the live allocations' sizes) stops changing after 1 to 3 passes of a
-    balanced loop. From there every further pass is the same transition, so the evaluator replays passes
-    until the state repeats and skips the rest, freeing a skipped pass's allocations as the last pass that
-    ran, the passes lined up from the loop's end (a pass may free the allocation of one or more passes
-    back: LTX DiT's loops free two passes back). **Verified EXACT (peak and pool to the byte against the
-    whole trace) on every trace of every op where a loop settles: 0 failures** (`prove.py qfix`, all 420
-    traces; the first run's 2 LTX failures were the check mapping a two-passes-back free to the wrong pass). It leaves 41% (SDXL 12 steps), 5.6% (H3 DiT), 11.7% (LTX DiT)
-    and 11.5% (H3 VAE decode) of the events to replay: from the timings above, about 0.7, 0.5, 1.4 and 3.5 ms.
-  - **Q-F first measurement: evaluation time with NO loop shortcut** (tools/testset/plan_paths/evalbench.cpp,
-    Glucose, -O2; every allocation's size from a three-node formula, then the engine's allocator replayed
-    over the whole event list; median of 20):
+    event; all 25 that differ are 5080 against 5090 (card-dependent workspace sizes, e.g. 128 MiB against
+    64 MiB, and LTX's streaming choice). No pair on one card model differed. The card model is in `PlanKey`
+    (§5.6).
+  - **Settings that leave a trace identical** (SDXL denoise, 640x768, 53,902 events): CFG 4 against CFG 1,
+    no negative prompt against a short one, and the base pass of a job with hires against one without.
+    Longer prompts, BREAK and AND change the trace (more chunks or conditionings: key structure).
+- **Q-B Formulas for every op.** Is every allocation a formula in §5.1's language of the job's real inputs?
+  **ANSWERED for every op measured at 4 or more sizes: yes, apart from library workspaces** (which come from
+  the prepared operator, §5.3/§5.5, and are counted separately). `prove.py qb`, whose search covers §5.1's
+  language: products of up to three size terms (each a size, or its floor or ceiling division by a
+  constant up to 8,192), times an integer plus a constant, or a ceiling or floor division of such a
+  product, or such a product plus a second term (`a x P + b x t + c`).
+  - **100% (workspaces apart):** SDXL denoise (5,223 allocations, 8 sizes; e.g. the fused group norm's
+    per-chunk statistics `[B, 32, ceil(C/32 x H x W / 4096), 3]`), H3 DiT (22,984), LTX DiT (61,334 of 61,526:
+    the 192 others in groups too small to fit), LTX connect, LTX VAE decode, H3 audio decode, MOSS VAE decode,
+    MOSS text encode.
+  - **Library workspaces are not formulas, and need not be:** e.g. SDXL denoise's one-dimensional byte
+    buffers whose size jumps between geometries (10.5 MB, then 0 at the largest sizes): a kernel needing
+    scratch at some geometries and none at others. They are `Workspace(operator use)` atoms (§5.1).
+  - **Every miss examined was a missing input, not a missing formula:**
+    - *MOSS DiT*: the cond sequence is exactly **`LH x LW + T_pos - 10`** (1048 at 512x512, 2578 with the
+      long prompt, 5127 at 1008x1296) and the uncond `LH x LW + T_neg - 10`, checked by hand at 13 sizes and
+      prompts. The trace header shows only the packed text tensor (41 = 34 positive + 7 negative), not each
+      prompt's length: the symbols §7 already lists ("tokens per prompt").
+    - *H3 DiT*: the sizes that did not fit at first (2929, 3484, 1708, ...) are **the 8,192-row chunk loop's
+      last pass, `rows mod 8192`**, checked at all 19 H3 sizes and lengths (11,121 rows -> 2,929). Rows =
+      video tokens + audio tokens (414, 810, 1,604 at 121, 241, 481 frames) + text tokens (14); sizes of
+      1008x1008 and over run a base pass and a refine pass, each by the same rule. The header showed only
+      the text input; with the row count as a symbol, 100% fit.
+    - *LTX text encode*: its odd-numbered traces need the prompt's token count, which no symbol carries yet.
+  - **Not yet measured:** tiled decodes and the upscaler (SDXL, Anima, H3 VAE decode, ESRGAN). The tool groups
+    traces by exact operator sequence, and a tile COUNT that changes with size splits every size into its
+    own group (H3 VAE decode: every size its own group; folding nested exact repeats merges lengths and
+    same-shaped sizes but not the tile grid). The tile edges themselves (138, 202, 394, 522) are computed per
+    job by plain code (§5.2a, §5.8), not fitted. See Remaining work.
+- **Q-C Prediction at an unseen size.** Formulas fitted on all sizes but one, evaluated at the held-out size,
+  the allocator replayed on them: is the peak never under the traced peak and at most 32 MiB over?
+  **ANSWERED for every structure measured at 8 or more sizes: the predicted peak equals the traced peak to the
+  byte, with one exception explained below** (`prove.py qc`; groups under 5 sizes are not judged, because a
+  held-out fit then has 4 points or fewer).
+  - SDXL denoise, 12 sizes (4 with latents that are not multiples of 8): **12 of 12 to the byte**, 62,676
+    allocations. (With 8 sizes, all multiples of 64, 1000x1304 was 27 MiB under: from those sizes a ceiling
+    and a floor division give the same numbers. Sizes that separate them fixed it. The design takes its
+    roundings from the operator rules, not from a fit, and R3 traces the first job with a new value.)
+  - H3 DiT fl2va nvfp4, 11 sizes at 121 frames: **11 of 11 to the byte** (152,592 allocations); ref2va, 8 sizes:
+    7 of 8 to the byte, the 8th 10.4 MiB over (inside the bar).
+  - LTX DiT: **1,176 of 1,176 held-out predictions to the byte** (every structure seen at 24 sizes). LTX
+    connect 50 of 50; LTX VAE decode's main structure 23 of 23; LTX text encode's even traces 23 of 23.
+  - **Small groups (5-7 sizes):** LTX VAE decode's later traces gave two predictions over the bar (+40.8 and
+    +98.4 MiB, over, so safe, but outside 32 MiB). H3 audio decode (5 sizes) gave one prediction 146.3 MiB
+    UNDER after the symbols were widened (it was 5 of 5 exact before): with more candidate symbols and only 4
+    training points, a wrong formula fits. **This is the fitting tool's limit, and the reason the design
+    never fits:** its formulas come from the operator rules (§6), checked by R1/R2 on every trace, and R3/R4
+    compare a template with a full trace before it is used. For the tool, a verdict needs 8 or more sizes,
+    and any "under" is checked by hand.
+  - Not yet measured: across video LENGTHS at one size (241 and 481 frames were traced at 4 and 3 sizes),
+    MOSS and Anima DiT with per-prompt token counts, tiled decodes. See Remaining work.
+- **Q-D Loops.** Are the repeated stretches balanced, as `plan_repeat` requires (§5.2a)?
+  **ANSWERED: three kinds exist, and §5.2a holds the first two.** Balanced (every pass leaves live bytes
+  unchanged); growing by the same bytes every pass (tile results, saved hidden states, per-block caches:
+  e.g. SDXL VAE decode 280 growing against 435 balanced); and structural repeats whose passes allocate
+  different sizes (different blocks of one shape, streamed weights), which are not loops and are replayed.
+  The 12-step SDXL denoise repeats one stretch of 26,696 events 11 times; its 12th step differs.
+  - **The exact loop shortcut:** the allocator's state at a pass boundary (live bytes, peak, pool, the
+    free-slot multiset, the live allocations' sizes) stops changing after 1 to 3 passes; from there every
+    pass is the same transition, so evaluation replays passes until the state repeats and skips the rest.
+    **Verified exact (peak and pool to the byte against the whole trace) on every trace of every op where a
+    loop settles: 0 failures** (`prove.py qfix`). A free of an allocation made in a skipped pass frees the
+    matching allocation of the replayed passes, lined up from the loop's end (LTX DiT's loops free two
+    passes back; the first check's 2 failures were it lining them up from the start).
+- **Q-E Branches.** Is each local branch's condition a formula of the sizes?
+  **ANSWERED: yes, for every branch the traces show** (read in the code each split leads to):
+  - **NVFP4 row padding** (nvfp4_native.cpp: pads when `rows != ceil(rows/128) x 128`), the commonest branch in
+    the LTX and H3 DiT traces (§1: 1,151 `zeros` stretches): `rows mod 128 != 0`, a modular fact (§5.1).
+  - **H3 row chunks** (minimax_h3_dit.cpp, `kH3RowChunk = 8192`): `rows <= 8192` runs whole, otherwise
+    `ceil(rows / 8192)` passes with a shorter last one (`rows mod 8192`, Q-B).
+  - **The MOSS DiT's split at 1536x1024 and 2048x2048**: the first-block cache's chunked mean (fbcache.cpp
+    `mean_abs`), `step = max(1, floor(2^24 / per_row))` (5,461 rows at width 3,072), chunked only when
+    `rows > step`, `ceil(rows / step)` passes with a shorter last one; its `count / rows` weight is a value
+    read (`Dim::scalar()`).
+  - **Tiling candidates:** the list is computed by plain code per job (§5.2a).
+  - **Library kernel choices** (which attention kernel, how many key splits: attention_plan.cpp picks splits
+    by occupancy in floating point from the card's SM count) are made inside the operator's preparation for
+    the exact geometry; their allocations come from the prepared operator (§5.3, §5.5). This is also why
+    traces differ between the 5080 and the 5090.
+  - **Veda (H3 sparse attention) is the one exception:** it picks its tile plan in floating point (h3_veda.cpp:
+    the plan nearest the grid's log aspect ratio, a floored budget, rounded fractions per row), and the plan
+    sets the sparse index tensors' shapes. **Veda keys are served by the exact tier** (`templated()` false
+    for a key with Veda on) unless its planner is rewritten in integer arithmetic. Veda is configured on
+    Glucose only (`veda_models`, one model); Sucrose and Maltose do not run it.
+  - **Value reads (found reading the H3 DiT; added to S1 and §5.2):** model code reads sizes to compute tensor
+    VALUES as well as shapes (`frame_grid` takes `sqrt(h x w)` for RoPE coordinates; RoPE frequencies,
+    timestep tables, scales). Under S1 as first written each would record an equality guard and pin the
+    template to one size. **`Dim::scalar()`** returns the number with no guard. Sound on Meta: contents do
+    not exist and a scalar argument never sets a shape (§6 takes sizes only from shape arguments); a scalar
+    read that reached a shape is caught by R1/R2.
+- **Q-F Evaluation time.** Does evaluating a template and replaying its simulation take at most 2 ms (§12)?
+  **Measured** (tools/testset/plan_paths/evalbench.cpp, Glucose, -O2, median of 20; every allocation's size
+  from a formula, then the engine's allocator replayed over the WHOLE event list, no loop skipped):
 
-    | Largest trace of | Allocations | Engine's linear slot scan | Ordered multiset of slots |
-    |---|---|---|---|
-    | SDXL denoise (12 steps) | 31,173 | 1.8 ms | 2.1 ms |
-    | Anima DiT | 30,784 | 1.4 ms | 1.4 ms |
-    | MOSS VAE decode | 10,910 | 0.38 ms | 0.52 ms |
-    | LTX VAE decode | 2,423 | 0.07 ms | 0.09 ms |
-    | H3 DiT | 124,386 | 47.6 ms | 9.7 ms |
-    | LTX DiT | 171,784 | 11.8 ms | 13.6 ms |
-    | H3 VAE decode | 668,838 | 42.5 ms | 30.1 ms |
+  | Largest trace of | Allocations | Engine's linear slot scan | Ordered multiset of slots |
+  |---|---|---|---|
+  | SDXL denoise (12 steps) | 31,173 | 1.8 ms | 2.1 ms |
+  | Anima DiT | 30,784 | 1.4 ms | 1.4 ms |
+  | MOSS VAE decode | 10,910 | 0.38 ms | 0.52 ms |
+  | LTX VAE decode | 2,423 | 0.07 ms | 0.09 ms |
+  | H3 DiT | 124,386 | 47.6 ms | 9.7 ms |
+  | LTX DiT | 171,784 | 11.8 ms | 13.6 ms |
+  | H3 VAE decode | 668,838 | 42.5 ms | 30.1 ms |
 
-    Against today's 0.3-6 s full trace every row is 20x to 4,000x faster, but the video ops miss §12's 2 ms
-    without a loop shortcut. Being tested next: whether a loop's passes can be skipped EXACTLY once the
-    allocator's state (live bytes and the free-slot multiset) repeats from one pass to the next.
-  - **Value reads (a gap in S1, found reading the H3 DiT, 2026-12-16).** Model code reads sizes to compute
-    tensor VALUES as well as shapes: `frame_grid` (minimax_h3_dit.cpp) takes `sqrt(h x w)` to place RoPE
-    coordinates, and RoPE frequencies, timestep tables and scales do the same. As S1 was written, any read
-    of a size as a plain number records an equality guard, so these value-only reads would pin the H3 DiT
-    to one size although its memory does not depend on them. Added to S1 and §5.2: **`Dim::scalar()`**
-    returns the number with NO guard, for a size that only becomes an operator's scalar argument or a
-    tensor's contents. It is sound because on Meta a tensor has no contents and a scalar argument never
-    changes an output's shape (the shape rules of §6 take sizes only from shape arguments); a scalar read
-    that reached a shape argument would be caught by R1/R2 (the produced layout or allocation would not
-    match its formula), never silently.
-  - **Veda (H3 sparse attention) picks its tile plan with floating-point arithmetic** (h3_veda.cpp: the
-    plan nearest the grid's log aspect ratio, a floored budget, rounded fractions per row), and the chosen
-    plan sets the sparse index tensors' shapes. That cannot be a formula, so **Veda models are served by
-    the exact tier** (`templated()` false for a key with Veda on) unless its planner is rewritten in integer
-    arithmetic. Veda is configured on Glucose only (`veda_models`, one model); Sucrose and Maltose do not
-    run it, and the plan-paths test did not include it.
-  - **Library workspaces are not formulas, and need not be:** in SDXL denoise, 30 of the 36 allocations
-    whose sizes fit no formula are one-dimensional byte buffers (`aten::empty`, uint8) whose size jumps
-    between sizes (10.5 MB, then 0 at the largest sizes): a kernel needing scratch at some geometries and
-    another needing none at others. §5.5 already takes a workspace from the operator prepared for the
-    job's exact geometry, as execution does; these are `Workspace(operator use)` atoms (§5.1), not
-    formulas. Q-B counts them separately.
-  - **Q-B, SDXL denoise:** with the search covering §5.1's language (products of up to three size terms,
-    each a size or its floor or ceiling division, then an integer multiple plus a constant, or a ceiling or
-    floor division of the product), 5,187 of 5,223 allocations have every dimension a formula across 8
-    sizes; e.g. the fused group norm's per-chunk statistics `[B, 32, ceil(C/32 x H x W / 4096), 3]`. The
-    rest are the byte workspaces above.
-  - **Q-B, every op (2026-12-16, the 420 traces of the first run):** every dimension a formula, apart from
-    library workspaces, for LTX DiT (16,378 allocations, 49 structures), LTX connect, LTX VAE decode, MOSS VAE
-    decode, MOSS text encode and SDXL denoise. LTX text encode: 0.7% unfitted (a token count of 15 or 201:
-    prompt length, a symbol the fit did not have). **Not yet answered, and why:**
-    - *MOSS and Anima DiT* (67% and 3% unfitted): the values are image tokens PLUS text tokens. Checked by
-      hand on MOSS's 13 sizes and prompts: the cond sequence is **`LH x LW + T_pos - 10`** exactly (1048 at
-      512x512, 2578 with the long prompt, 5127 at 1008x1296), and the uncond sequence `LH x LW + T_neg - 10`
-      (1930 = 1920 + 10 for the empty negative). The fit missed it for two reasons, neither the design's:
-      it only tried one product plus a constant (now widened to `a x P + b x t + c`, `fit_value`'s
-      `_fit_sum`), and the trace header shows only the PACKED text tensor (41 = 34 positive + 7 negative),
-      not each prompt's length. The right symbols are the per-prompt token counts that §7 already lists for
-      MOSS and Anima ("tokens per prompt"), declared by the family's `spec()`. **Lesson for §13: the
-      symbols must be the family's real inputs (each prompt's tokens, each reference's grid), not whatever
-      sizes a trace header happens to show.**
-    - *Tiled ops* (SDXL, Anima and H3 VAE decode, upscale): the unfitted values are tile edges (138, 202,
-      394, 522), computed per job by the tiling code (§5.2a: candidates are plain code). And the tool
-      groups traces by their exact operator sequence, so a different tile COUNT splits the group: every
-      H3 VAE decode size is its own group. Folding the outer loop alone merges lengths (536x536 at 121
-      and 241 frames fold to one structure); the inner tile loop needs nested folding, as §5.2a describes.
-      The tool is being extended to fold nested loops.
-    - *H3 DiT*: only one structure at 4 or more sizes. **H3 and LTX were not traced at enough sizes**:
-      H3 fl2va nvfp4 at 6 sizes, ref2va at 3, every other H3 and LTX model at 1. A video coverage run
-      from prod's shapes is being traced (`coverage_video.jsonl`: H3 fl2va nvfp4 and LTX nvfp4 at 10 sizes at
-      121 frames plus 241 and 481 frames, ref2va at 8). Prod in the shape snapshot: H3 3,026 videos, LTX
-      1,401; lengths mostly 121, 241 and 481 frames.
-  - **Q-C, SDXL denoise (xavier_v10, 8 sizes, 512x512 to 2048x2048 and 1000x1304), leave one size out**
-    (`prove.py qc`): formulas fitted on 7 sizes, the 8th predicted and the allocator replayed on the
-    prediction. **7 of 8 held-out sizes: the predicted peak equals the traced peak to the byte** (41,784
-    allocations predicted, none unpredicted; byte workspaces taken from the operator, §5.5). The 8th,
-    1000x1304, is 27.4 MiB under: it is the only size whose latent (125x163) is not a multiple of 8, so
-    from the other seven a ceiling division and a floor division give the same numbers (e.g. the group
-    norm's chunk count) and the fit cannot tell them apart. This is a limit of fitting, which the design
-    does not do: its formulas come from the operator rules, which know which rounding the code uses. R3
-    also covers it (the first job bringing a new value is traced in full and compared). A second model
-    with only 3 sizes (willysNoobRealism) cannot be judged this way (two points fit too many formulas).
-    **With the coverage run's 4 more sizes (12 in all, 4 of them with latents that are not multiples of 8):
-    12 of 12 held-out sizes predicted to the byte, 1000x1304 included** (62,676 allocations, none
-    unpredicted): given sizes that separate them, the fit picks the right rounding, confirming the miss
-    above was missing evidence, not a formula the language cannot hold.
-    Every op: being run.
-- **Q-H The H3 VAE decode is not covered by §5.8 (found 2026-12-16 while testing H3; OPEN).** §5.8 models
-  the three tiled loops that keep every tile identical and blend through a canvas (tiled_vae.cpp, LTX's
-  `decode_tiled`, the upscaler). The H3 video VAE (minimax_h3_vae.cpp) tiles differently:
-  - `decode_tiles` runs a 2-D grid whose tile body **depends on the tile's position**: a tile blends with
-    the row above only when `i > 0` and with its left neighbour only when `j > 0`, and stashes tails (clones)
-    for the next row and next tile only when it is not the last row or column. That is up to 9 position
-    kinds (corner, edge, interior), branches on loop indices.
-  - `split_tiles` makes **unequal overlaps**: it spreads the slack over the seams in whole latent cells, so
-    the first `units mod (N - 1)` seams are one cell (8 pixels) wider than the rest. The stashed tails and
-    the blends therefore differ in size from seam to seam, and passes of the "interior" body are NOT
-    identical in shape: `plan_repeat`'s requirement fails.
-  - Row tails stay live across the whole next row (a set that is rebuilt each row), and `decode_temporal`
-    wraps the grid in a temporal chunk loop (with two splits per chunk when `token_drop > 0`).
-  - It is the op with the most allocations (2.1 M over the test) and the one over the 2 ms evaluation bar
-    (about 3.5 ms with loops skipped, Q-F).
-  Measured: folding nested exact repeats merges lengths and same-shaped sizes (536x536 at 121, 241 frames;
-  664x440 with 720x400) but leaves 14,000-129,000 events unfolded per trace, growing with the picture: the
-  position kinds and unequal seams.
-  **Two ways to close it, to be decided with the owner:**
-  1. *Model it as it is:* the grid as nested loops of position kinds (first, middle, last; per row and per
-     column), each a body, with the seam overlap as a per-pass binding taking two values (`ov` and
-     `ov + 8`), i.e. two loop runs per axis (the wider seams, then the narrower). §5.2a then needs "a body
-     whose shapes take a per-pass binding from a short list", and the evaluator replays each run. Output
-     pixels unchanged.
-  2. *Move it onto §5.8's one `tile_starts` model* (equal stride, every tile identical). Simpler template
-     and faster evaluation, but the seams move: decoded pixels change near seams, so it needs a visual A/B
-     against today's output before it could be accepted.
-  Until it is closed, the H3 VAE decode would be served by the exact tier (a full trace per new key), which
-  is what happens today.
-  **OWNER DECISION 2026-12-16: way 2 ("b is acceptable if visual testing shows no quality loss").** The H3
-  VAE decode moves onto §5.8's `tile_starts` model (equal stride, every tile identical) IF a visual A/B of
-  decoded videos, today's tiling against equal-stride tiling at the same seeds, shows no quality loss
-  (seams included). If it does show a loss, way 1 is used instead.
-- **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
-  1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
-  - **2026-12-16, coverage run** (`tools/testset/plan_paths/coverage.jsonl`, run e09c9c3c, Glucose, tracing
-    on): **16 of 16 jobs passed, 53 traces.** It covered SDXL at 776x1048, 1008x1296, 880x1168 and 1040x720
-    (latents that are not multiples of 8, where ceiling and floor divisions differ); MOSS and Anima at
-    1008x1296, 880x1168 and 1040x720 (they serve them; the earlier 1000x1304 failure was that size not being
-    a multiple of 16, the test's request, not the plan); ref2va text, video and image-to-video at 416x512,
-    536x536 and 640x352 (0a304c2e confirmed on Glucose); LTX at 640x352 and 768x448. Still not traced:
-    tagger, embedder, Z-Image, training.
-  - **2026-12-16, video coverage run** (`tools/testset/plan_paths/coverage_video.jsonl`, run 6ea2e3a1, from
-    prod's shapes): **41 of 41 jobs passed.** H3 fl2va nvfp4 at 10 prod sizes (416x704 to 1008x1008 and
-    936x1096) at 121 frames, 4 of them at 241 and 3 at 481; LTX nvfp4 at 10 prod sizes (488x592 to 1280x720
-    and 944x1280) at 121, 3 at 241 and 3 at 481; ref2va at 8 sizes. Q-B and Q-C on every H3 and LTX op:
-    being run.
-  - **Video results so far (2026-12-16):**
-    - *Exact at every held-out size*: LTX DiT (every structure seen at 24 sizes: 1,178 held-out predictions,
-      to the byte), LTX connect (50 of 50), LTX VAE decode's main structure (23 sizes), LTX text encode's
-      first and third traces (23 sizes), H3 audio decode (5 of 5). Q-B: LTX DiT 61,334 allocations fit, 192
-      not (0.3%); LTX VAE, LTX connect, H3 audio 100% (workspaces apart).
-    - *Groups with 3 to 5 sizes* gave misses both ways (LTX VAE decode's later traces, three LTX DiT
-      groups): with 3 sizes a held-out fit has 2 points. The tool no longer judges a group under 5 sizes;
-      those structures need more sizes, not a verdict.
-    - *H3 DiT: the first result was empty.* The H3 DiT's plans are "ahead" plans whose first trace is empty,
-      and the prediction test counted those as passes. Fixed: an empty trace proves nothing. The real
-      trace's unfitted sizes (2929, 3484, 1708, ...) are **H3's 8,192-row chunk loop's last pass, `rows mod
-      8192`**, checked at all 19 H3 sizes and lengths (e.g. 11,121 rows -> 2,929). The rows are video tokens +
-      audio tokens (414, 810, 1,604 at 121, 241, 481 frames) + text tokens (14). Sizes of 1008x1008 and over
-      run two passes (base and refine), each by the same rule. All of it is §5.1's language (a floor
-      division); the fit missed it because the trace header shows only the text input, not the row count,
-      and the divisors stopped at 64. Fixed in the tool: symbols also come from the shapes entering the
-      trace's first operators, and divisors include code-sized ones up to 8,192. (A first version dropped
-      repeated values from those symbols, which shifted positions between square and non-square sizes; they
-      are now kept in position.)
-    - **H3 DiT, rerun: Q-B 22,984 of 22,984 allocations a formula** (workspaces apart). **Q-C: fl2va nvfp4,
-      11 of 11 held-out sizes predicted to the byte (152,592 allocations); ref2va, 7 of 8 to the byte and
-      the 8th 10.4 MiB over (safe, inside the bar).** These are the 121-frame structures (the only ones at 5
-      or more sizes); 241 and 481 frames were traced at 4 and 3 sizes, so prediction ACROSS lengths at one
-      structure still needs more lengths per size.
+  With the exact loop shortcut (Q-D), the share of events still replayed is 41% (SDXL, 12 steps), 5.6% (H3
+  DiT), 11.7% (LTX DiT) and 11.5% (H3 VAE decode): about **0.7, 0.5, 1.4 and 3.5 ms**. Every op but the H3
+  VAE decode meets the bar; against today's 0.3-6 s full trace every row is 20x to 4,000x faster. The H3 VAE
+  decode's tile grid is Q-H; with equal-stride tiles its interior tiles become one repeated body, and its
+  time is to be measured again then (Remaining work).
+- **Q-G Coverage.** Every model and op in its common shapes.
+  - **Coverage run** (`tools/testset/plan_paths/coverage.jsonl`, run e09c9c3c): **16 of 16 jobs passed, 53
+    traces.** SDXL at 776x1048, 1008x1296, 880x1168 and 1040x720 (latents not multiples of 8); MOSS and Anima
+    at 1008x1296, 880x1168 and 1040x720 (the plan-paths test's 1000x1304 failure was that size not being a
+    multiple of 16: the test's request, not the plan); ref2va text, video and image-to-video at 416x512,
+    536x536 and 640x352 (the ref2va fix 0a304c2e confirmed on Glucose); LTX at 640x352 and 768x448.
+  - **Video coverage run** (`tools/testset/plan_paths/coverage_video.jsonl`, run 6ea2e3a1, from prod's shapes;
+    prod in the shape snapshot: H3 3,026 videos, LTX 1,401, lengths mostly 121, 241 and 481 frames): **41 of
+    41 jobs passed.** H3 fl2va nvfp4 at 10 prod sizes at 121 frames, 4 of them at 241 and 3 at 481; LTX nvfp4
+    at 10 prod sizes at 121, 3 at 241 and 3 at 481; ref2va at 8 sizes.
+  - **Never traced:** tagger, embedder, Z-Image, training (training is on the exact tier, §7, so it needs no
+    template; the other three do).
+- **Q-H The H3 VAE decode's tiles (found 2026-12-16 while testing H3).** §5.8 first modelled only tiled loops
+  whose tiles are all alike. The H3 video VAE (minimax_h3_vae.cpp) tiled differently:
+  - `decode_tiles` runs a 2-D grid whose tile body **depends on the tile's position**: it blends with the row
+    above only when `i > 0` and with its left neighbour only when `j > 0`, and stashes tails (clones) for the
+    next row and tile only when it is not last in its row or column: first, interior and last kinds per axis.
+  - Its old `split_tiles` made **unequal overlaps**: it spread the slack over the seams in whole latent cells,
+    so the first `units mod (N - 1)` seams were one cell (16 pixels: H3's `vae_ratio`) wider than the rest.
+    The stashed tails and blends then differed in size from seam to seam, so interior passes were NOT
+    identical in shape and `plan_repeat`'s requirement failed.
+  - Row tails stay live across the whole next row, and `decode_temporal` wraps the grid in a temporal chunk
+    loop (two splits per chunk when `token_drop > 0`).
+  - It is the op with the most allocations (2.1 M over the test) and the only one over the 2 ms bar (Q-F).
+  Two ways were weighed: (1) model the grid as it was, with the seam overlap as a per-pass binding taking two
+  values (pixels unchanged, a more complex template), or (2) move it onto §5.8's one `tile_starts` rule
+  (equal stride, the last tile moved back to end on the edge), which changes decoded pixels near seams.
+  **OWNER DECISION 2026-12-16: way 2, "acceptable if visual testing shows no quality loss".** If the A/B
+  shows a loss, way 1 is used instead. Status: the shared `tile_starts` (include/foxburrow/tile_starts.hpp,
+  used by tiled_vae.cpp and the H3 VAE) and the H3 change are committed (04269546) for the A/B; the A/B is in
+  progress (Remaining work). With equal stride, every interior tile does the same work on the same shapes;
+  the first and last tiles of each axis remain their own bodies (§5.2a: first, repeated middle, last).
 
+**Remaining work before the design is complete** (each item is recorded here when it is done):
+1. **Q-H visual A/B** (tools/testset/plan_paths/h3_tiling_ab.jsonl: tenErosMaxCompact, prod's H3 model, 8
+   steps, 121 frames, 5 prod sizes including 1008x1008). Today's build twice (proves generation is
+   deterministic, so only tiling differs), then the equal-stride build at the same seeds; frame-by-frame
+   difference over the whole frame and in the seam strips, and still frames side by side for the owner.
+2. **H3 VAE decode evaluation time** with equal-stride tiles (Q-F), against the 2 ms bar.
+3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
+   per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN
+   are predicted at held-out sizes.
+4. **Video lengths:** trace H3 and LTX at 5 or more lengths per size and predict a held-out length.
+5. **MOSS and Anima DiT prediction** with per-prompt token counts as symbols (the tool must take them from
+   the job), and LTX text encode's odd traces with the prompt's token count.
+6. **Q-G:** trace the tagger, embedder and Z-Image and run every question on them.
+7. **Code audit** of commit 04269546 (shared `tile_starts`, H3 equal-stride tiles), with the build for the
+   A/B.
 
 Owner's orders, 2026-12-16:
 - "Re-assess the entire plan system as it exists now across all families."
@@ -254,6 +205,16 @@ Owner's orders, 2026-12-16:
 - "Very well, so we build it ourselves."
 - "WRITE the DESIGN. THE WHOLE DESIGN, WITH NO OPEN QUESTIONS, PENDING RESEARCH ITEMS, BUILT ONLY FROM THE
   BEST BLEEDING EDGE SCIENCE."
+- "You should have cited the research you used in the original design!" "IN THE DESIGN FILE." (The Sources
+  list at the end; every row of §2 cites it.)
+- "We're still discussing, don't start working until I've signed off on the design!!"
+- "Don't show me the design again until every question is answered. SAVE EVERY DISCOVERY TO THE DESIGN FILE
+  IMMEDIATELY."
+- "I don't want you to build most of it to learn near the end that it chokes on one vital thing." "Test the
+  things you need to know to increase that confidence level."
+- On Q-H: "b is acceptable if visual testing shows no quality loss."
+- "Make sure the design file includes instructions on how to do these tests and what info is needed in the
+  future when we add new model families." (§13.)
 
 This design replaces section 1 of plan-builds-loader-2026-12-16.md.
 
@@ -374,8 +335,9 @@ A formula set (§3) covers one code path, so the number of paths per op decides 
   candidates). A plan's number of tiling candidates changes with the picture size.
 - **The plan-paths test, run 2026-12-16 on Glucose** (tools/testset/plan_paths; 142 jobs, 25 models, every
   architecture and weight format on the burrow; 8 minutes; whole traces with every operator's shapes and every
-  allocation, analysed by analyse.py, diff.py and converge.sh). Replaying each trace's allocations gave its
-  traced peak exactly, for every trace.
+  allocation, analysed by analyse.py, diff.py and converge.sh). (A first claim here, that replaying each
+  trace's allocations gave its traced peak exactly, was checked with the frees numbered wrongly; the replay
+  is now verified exact on every trace, peak and pool, by `prove.py qsim`: Q-A.)
 
   | Op | Shapes | Code paths |
   |---|---|---|
@@ -404,7 +366,8 @@ A formula set (§3) covers one code path, so the number of paths per op decides 
   the same two per-block patterns as item 2 plus the row chunks; the MOSS and LTX VAE candidates at two sizes
   differ only by repeated stretches that each begin with a tile or time-window cut (`narrow`), and the LTX
   trace doubles from 121 to 241 frames: tile and window loop counts, as §5.8 has them.
-  **Every allocation is a formula of the sizes.** SDXL denoise, 8 sizes, 5,223 allocations: 1,214 constant;
+  **Every allocation is a formula of the sizes** (first look; Q-B has the full measurement). SDXL denoise,
+  8 sizes, 5,223 allocations: 1,214 constant;
   3,881 are `K x product(level size^e)` with the latent's per-level sizes (`ceil(h/8/2^k)`); the other 128
   are all `align512(1.875 x roundup(h x w, 128))`, NVFP4's scale buffer with its rows padded to 128 (the same
   padding as item 2). All are in the expression language of §5.1 (floor division gives ceil and round-up).
@@ -621,11 +584,14 @@ The research is plain that a template per code path is the weak form (§2). A te
     so replaying one pass and multiplying is NOT exact; the traces show the state settles after 1 to 3
     passes, after which every pass is the same transition. A free of an allocation made in a skipped pass
     frees the corresponding allocation of the replayed passes, lined up from the loop's end (the last
-    skipped pass is the last replayed pass, the one before it the replayed pass before that). For a growing body the per-pass rise of live,
-    peak and pool is measured once settled and extrapolated over the remaining passes (live and pool rise
+    skipped pass is the last replayed pass, the one before it the replayed pass before that). For a growing
+    body the per-pass rise of live, peak and pool is measured once settled and extrapolated over the
+    remaining passes (live and pool rise
     by the kept bytes per pass). Operator invocations and compute are multiplied by `count`. Verified exact
-    on the largest SDXL, H3 DiT and H3 VAE decode traces (Q-F).
-  - A loop with a different last iteration is two calls: the full iterations, then the remainder.
+    on every trace of every op where a loop settles (Q-D).
+  - A loop whose first or last iteration differs is up to three calls: the first iteration, the repeated
+    middle, the last (or the remainder). A row-chunk loop is the full chunks then the shorter last one; a
+    tile grid whose edge tiles blend or stash differently (H3's VAE, Q-H) is first, middle, last per axis.
 - **Regions: `fb::plan_region(name, body)`**, a stretch of the trace that is planned on its own.
   - Each alternative of a plan (each tiling candidate, each query-tile setting) is a region, and so is each
     part of a forward that a decision can change (a decode's tile loop, a DiT's one step).
@@ -749,11 +715,16 @@ std::vector<StageResourcePlan> plan_stage(const PlanFamily&, const Stage&, const
 ---
 
 ### 5.8 The memory model of a tiled decode (ours; none is published)
-Three loops tile today, each with its own tile arithmetic: the SDXL-class decode and encode (tiled_vae.cpp),
-LTX's `decode_tiled` (ltx_vae.cpp:342) and the upscaler (upscaler_cache.cpp:433). All three already keep
-every tile the same shape, edges included. They move onto one model.
+Four loops tile today: the SDXL-class decode and encode (tiled_vae.cpp), LTX's `decode_tiled`
+(ltx_vae.cpp:342), the upscaler (upscaler_cache.cpp:433) and the H3 video VAE's spatial tiles
+(minimax_h3_vae.cpp `decode_tiles`). The first three keep every tile the same shape, edges included, and
+blend through a canvas. The H3 VAE blends each tile with its neighbours' stashed tails, so its first and
+last tiles per axis do different work from the interior ones; with equal stride (Q-H) its interior tiles
+are alike, and it is held as first, repeated middle, last per axis (§5.2a). All four move onto one model.
 
-- **One tile-start function, `fb::tile_starts(extent, tile, overlap, minimum stride)`,** used by all three.
+- **One tile-start function, `tile_starts(extent, tile, overlap, minimum stride)`,** used by all four. It
+  exists (include/foxburrow/tile_starts.hpp, commit 04269546) and serves tiled_vae.cpp and the H3 VAE; LTX's
+  `decode_tiled` and the upscaler move onto it with this design.
   It returns the starts and their count as a formula:
   `1` when the tile covers the extent, otherwise `1 + ceil((extent − tile) / stride)` with
   `stride = max(minimum stride, tile − overlap)`. The trace checks the formula against the list it built.
@@ -878,8 +849,9 @@ correct key reuses every plan after its first build. Today every segment rebuild
 - `MetaAllocationTraceScope`'s and `ResourceLiveness`' own simulations: one copy in `PlanTrace`.
 - The per-builder `finish_trace` arithmetic: one in `PlanTrace`.
 - The two `replay` skips in tiled_vae.cpp: `plan_repeat`.
-- The three copies of tile-start arithmetic (tiled_vae.cpp `compute_tile_starts`, ltx_vae.cpp `decode_tiled`,
-  upscaler_cache.cpp): one `fb::tile_starts` (§5.8).
+- The copies of tile-start arithmetic: one `tile_starts` (§5.8). Done for tiled_vae.cpp's
+  `compute_tile_starts` and the H3 VAE's slack-spreading `split_tiles` (04269546); ltx_vae.cpp `decode_tiled`
+  and upscaler_cache.cpp remain.
 - `prewarm_h3_dit_resource_plan` and its std::async: the DiT's plan is an evaluation.
 - Commit 85ad69c6's bucket logic (`kH3DitTextBucket`, `kLtxDitContextBucket`, the padded inputs). Its
   `h3_build_pack` de-duplication stays.
@@ -920,7 +892,7 @@ correct key reuses every plan after its first build. Today every segment rebuild
    `plan_stage`.
 5. Every site of §0 moved onto `PlanFamily`, and everything in §9 deleted.
 6. Model code moved to `Dim`, family by family, in the order of §1's measured cost: H3 (text, DiT, VAE
-   decode), SDXL (denoise, VAE, CLIP), LTX (VAE decode, DiT, text), MOSS, Anima, upscaler, tagger, embedders.
+   decode, the VAE decode as Q-H's A/B decides), SDXL (denoise, VAE, CLIP), LTX (VAE decode, DiT, text), MOSS, Anima, upscaler, tagger, embedders.
    The AST check is switched on for a family's files as that family is moved.
    Scale: about 3,600 lines in src/ call a size-like method (`size`, `sizes`, `numel`, `nbytes`, `dim`),
    container calls included; the ones on tensors in traced code are the ones changed.
@@ -941,7 +913,8 @@ Every family is correct at every step: a family not yet moved is served by the e
 - **Reuse:** traces per op over a testset run and a prod-shaped run. Accepted: a trace only on a new code path
   or a symbol's first variation; for each templated op, one template per key and at most 8 arms in any region.
 - **Time:** stage Ready to plan, per op, against §1. Accepted: a template evaluation takes at most 2 ms at the
-  99th percentile for every op, measured on Glucose.
+  99th percentile for every op, measured on Glucose (measured so far, Q-F: every op but the H3 VAE decode,
+  which is re-measured after Q-H).
 - **Safety:** a size read through `Dim::value()` pins its template; a raw `Tensor::size` in a model file fails
   the build; a rule deliberately broken is caught by R1; an operator with no rule sends its key to the exact
   tier.
@@ -1005,8 +978,8 @@ take up to about 50 minutes: run them in the background.
 | `qa` | Every allocation is the storage of a tensor that its operator, or an operator enclosing it, returns | 0 unexplained | 7.33 M allocations, 31 ops: 0 unexplained |
 | `qsim` | The replica of the engine's Meta allocator (512 alignment, best-fit graph-pool slots) reproduces each trace's peak and pool | equal to the byte on every trace | 420 of 420 |
 | `qdet` | The same stage at the same sizes gives the same trace | identical within one card model | 61 of 86 pairs identical; all 25 differences are 5080 vs 5090 |
-| `qb` | Within one structure seen at 4 or more sizes, every dimension of every allocated tensor is a formula in §5.1's language | everything fits except library byte workspaces (§5.5) | SDXL denoise: 5,187 of 5,223, the other 36 workspaces; every op: being run |
-| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peaks. `--why` lists mispredicted allocations | never under, at most 32 MiB over | SDXL denoise: 12 of 12 to the byte |
+| `qb` | Within one structure seen at 4 or more sizes, every dimension of every allocated tensor is a formula in §5.1's language | everything fits except library byte workspaces (§5.5) | 100% for SDXL denoise, H3 DiT, LTX DiT/connect/VAE, H3 audio, MOSS VAE/text (Q-B); tiled decodes not yet measurable |
+| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peaks. Groups under 5 sizes and empty traces are not judged. `--why` lists mispredicted allocations | never under, at most 32 MiB over | to the byte: SDXL denoise 12 of 12, H3 DiT 11 of 11, LTX DiT 1,176 of 1,176 (Q-C) |
 | `qfix` | Exact loop skipping: the allocator state settles after 1-3 passes, and skipping the rest gives the same peak and pool | 0 "SKIP CHANGED THE RESULT" | 0 failures on every op; prints the share of events still replayed |
 | `qd`, `ql` | Earlier loop reports | (superseded by `qfix`: `ql`'s two-pass column cut passes by age and is invalid) | |
 | `dump` | Writes the largest trace of each named file as events for `evalbench` | | |
@@ -1023,9 +996,17 @@ whether the split is local).
 
 **What the fit needs as symbols:** the family's real inputs as `spec()` declares them (§7): each prompt's
 token count, each reference's grid, frames, steps. `symbols_of` takes the job's width, height, frames and
-steps plus every integer in the trace header, and a header can hide a symbol (MOSS packs the positive and
-negative prompts into one text tensor, so neither prompt's own length appears). When a value fails to fit,
-first check by hand whether a real input is missing before concluding the formula does not exist.
+steps, every integer in the trace header, and every integer in the shapes entering the trace's first 24
+operators, kept in position (duplicates kept: dropping a square grid's equal second side shifted every later
+symbol at some sizes only). A header can hide a symbol: MOSS packs the positive and negative prompts into one
+text tensor, so neither prompt's own length appears; H3's DiT header shows only the text, and its row count
+appears first in the operators' inputs. When a value fails to fit, first check by hand whether a real input
+is missing before concluding the formula does not exist.
+
+**The fit can be fooled, so the tool is evidence, not proof:** more candidate symbols with few sizes let a
+wrong formula fit the training sizes (H3 audio decode, 5 sizes: exact, then 146 MiB under once the symbols
+were widened). A `qc` verdict needs 8 or more sizes, and any "under" is examined by hand (`--why`). The design
+itself never fits: its formulas come from the operator rules, checked by R1-R4.
 
 **What the fit needs from the job set:** two sizes fit too many formulas, so `qc` needs **at least 8 sizes**
 per model and op. Rounding is only visible at sizes that separate it: include sizes whose latents are **not

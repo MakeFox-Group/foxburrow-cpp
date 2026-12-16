@@ -140,7 +140,9 @@ if(CCACHE_PROGRAM)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
 endif()
 
-set(CMAKE_CUDA_STANDARD 17)
+# C++20 like the host code: the CUDA sources share the plan system's headers (std::span, defaulted
+# comparisons). The fleet's nvcc is 13.x, which supports it.
+set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # libtorch — 2.13 is REQUIRED (the allocator overrides markCaptureBegin /

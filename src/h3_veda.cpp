@@ -1,11 +1,11 @@
 // h3_veda.cpp — Veda learned sparse attention for the MiniMax-H3 DiT.
 // See h3_veda.hpp for the rules; every function here names the reference
 // routine it mirrors (veda-sparse/Veda-on-ComfyUI, veda_comfy/core/*.py).
-#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/h3_veda.hpp"
 
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sage_attention.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -15,8 +15,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <system_error>
@@ -388,10 +386,15 @@ std::shared_ptr<const VedaBundle> read_host_bundle(const std::filesystem::path& 
 std::shared_ptr<VedaBundle> VedaBundle::load(const std::filesystem::path& path, torch::Device device) {
     // One host copy per file version, shared by every load.
     static VersionedFileCache<VedaBundle> cache;
+    std::error_code error;
     const auto host = cache.get(path, [](const std::filesystem::path& file) {
-        return VersionedFileCache<VedaBundle>::Loaded{read_host_bundle(file), 0};
-    });
-    if (!host) throw bundle_error(path, "cannot be read");
+        auto host = read_host_bundle(file);
+        std::size_t bytes = 0;
+        for (const auto& tensor : host->proj_q) bytes += tensor.nbytes();
+        for (const auto& tensor : host->proj_k) bytes += tensor.nbytes();
+        return VersionedFileCache<VedaBundle>::Loaded{std::move(host), bytes};
+    }, &error);
+    if (!host) throw bundle_error(path, "cannot be read (" + error.message() + ")");
     auto bundle = std::make_shared<VedaBundle>(*host);
     for (auto& tensor : bundle->proj_q) tensor = tensor.to(device);
     for (auto& tensor : bundle->proj_k) tensor = tensor.to(device);

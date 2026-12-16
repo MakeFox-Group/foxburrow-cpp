@@ -1,13 +1,11 @@
-#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/h3_latent_upscaler.hpp"
 
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <cmath>
-#include <map>
-#include <mutex>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -187,12 +185,13 @@ std::shared_ptr<const H3LatentUpscaler> H3LatentUpscaler::load(const std::filesy
                                                                torch::Device device) {
     // One host copy per file version, shared by every load.
     static VersionedFileCache<H3LatentUpscaler> cache;
+    std::error_code error;
     const auto host = cache.get(path, [](const std::filesystem::path& file) {
         auto host = read_host(file);
         const auto bytes = host->bytes();
         return VersionedFileCache<H3LatentUpscaler>::Loaded{std::move(host), bytes};
-    });
-    if (!host) throw file_error(path, "cannot be read");
+    }, &error);
+    if (!host) throw file_error(path, "cannot be read (" + error.message() + ")");
     auto model = std::make_shared<H3LatentUpscaler>(*host);
     for (auto& [key, tensor] : model->weights) tensor = tensor.to(device);
     return model;

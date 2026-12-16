@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -95,9 +96,15 @@ public:
     };
     struct Stats { std::size_t files = 0; std::size_t bytes = 0; };
 
+    // nullptr when the file cannot be stat'ed (or is not a regular file);
+    // `error`, when given, then says why.
     template <typename Loader>
-    std::shared_ptr<const Value> get(const std::filesystem::path& path, Loader&& loader) {
-        const auto canonical = std::filesystem::weakly_canonical(path);
+    std::shared_ptr<const Value> get(const std::filesystem::path& path, Loader&& loader,
+                                     std::error_code* error = nullptr) {
+        std::error_code canonical_error;
+        auto canonical = std::filesystem::weakly_canonical(path, canonical_error);
+        // (a path that cannot be resolved is read as given: the stat below reports why)
+        if (canonical_error) canonical = path;
         std::shared_ptr<Cell> cell;
         {
             std::lock_guard lock(mu_);
@@ -116,8 +123,13 @@ public:
 
         std::lock_guard lock(cell->mu);
         for (int attempt = 0; attempt < 3; ++attempt) {
-            const auto before = FileVersion::read(canonical);
-            if (!before) { cell->loaded = {}; cell->version.reset(); return nullptr; }
+            std::error_code stat_error;
+            const auto before = FileVersion::read(canonical, stat_error);
+            if (!before) {
+                cell->loaded = {}; cell->version.reset();
+                if (error) *error = stat_error;
+                return nullptr;
+            }
             if (cell->loaded.value && cell->version == before) return cell->loaded.value;
             cell->loaded = {};
             cell->version.reset();
@@ -127,7 +139,7 @@ public:
             cell->version = before;
             return cell->loaded.value;
         }
-        throw std::runtime_error("file changed repeatedly while reading its header: " + canonical.string());
+        throw std::runtime_error("file changed repeatedly while it was read: " + canonical.string());
     }
 
     // Configure before warming. Existing entries under the directory are also

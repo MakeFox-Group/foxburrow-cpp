@@ -1,12 +1,10 @@
-#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/ltx_latent_upsampler.hpp"
 
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include <nlohmann/json.hpp>
 
-#include <map>
-#include <mutex>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -91,12 +89,13 @@ std::shared_ptr<const LtxLatentUpsampler> LtxLatentUpsampler::load(const std::fi
                                                                  torch::Device device, c10::ScalarType dtype) {
     // One host copy per file version, shared by every load.
     static VersionedFileCache<LtxLatentUpsampler> cache;
+    std::error_code error;
     const auto host = cache.get(path, [](const std::filesystem::path& file) {
         auto host = read_host(file);
         const auto bytes = host->bytes();
         return VersionedFileCache<LtxLatentUpsampler>::Loaded{std::move(host), bytes};
-    });
-    if (!host) throw file_error(path, "cannot be read");
+    }, &error);
+    if (!host) throw file_error(path, "cannot be read (" + error.message() + ")");
     auto model = std::make_shared<LtxLatentUpsampler>(*host);
     for (auto& [key, tensor] : model->weights) tensor = tensor.to(device, dtype);
     return model;

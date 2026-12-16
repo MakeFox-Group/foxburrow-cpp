@@ -271,53 +271,39 @@ int moss_baked_steps(const ModelSource& dit) {
 
 std::optional<int> moss_offered_steps(const std::filesystem::path& dit) {
     // Asked on every status frame (the ops advertisement) and inventory: a
-    // successful read is kept per file until its device, inode, size or
-    // modification time changes. A failed read is never kept (it may be
-    // passing: an I/O error, a file being copied in) and is read again next
-    // time, but reported once per version of the file, not per frame.
-    struct Version {
-        dev_t device = 0;
-        ino_t inode = 0;
-        off_t size = 0;
-        std::int64_t modified_ns = 0;
-        bool operator==(const Version&) const = default;
-    };
-    struct stat st {};
-    Version version;
-    const bool versioned = ::stat(dit.c_str(), &st) == 0;
-    if (versioned)
-        version = Version{st.st_dev, st.st_ino, st.st_size,
-                          static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec};
+    // successful read is kept per version of the file (VersionedFileCache). A
+    // failed read is never kept (it may be passing: an I/O error, a file being
+    // copied in) and is read again next time, but reported once per version of
+    // the file, not per frame.
+    static VersionedFileCache<int> known;
     static std::mutex mu;
-    static std::unordered_map<std::string, std::pair<Version, int>> known;
-    static std::unordered_map<std::string, Version> reported;
+    static std::unordered_map<std::string, std::optional<FileVersion>> reported;
     const auto key = dit.string();
-    if (versioned) {
-        std::lock_guard lock(mu);
-        if (const auto it = known.find(key); it != known.end() && it->second.first == version)
-            return it->second.second;
-    }
+    std::string failure;
     try {
-        const int steps = moss_baked_steps(ModelSource(dit));
-        std::lock_guard lock(mu);
-        // (kept only under a real version: a file that could not be stat'ed
-        // is read again next time)
-        if (versioned) known[key] = {version, steps};
-        else known.erase(key);
-        reported.erase(key);
-        return steps;
-    } catch (const std::exception& error) {
-        bool report = false;
-        {
+        std::error_code error;
+        const auto steps = known.get(dit, [](const std::filesystem::path& file) {
+            return VersionedFileCache<int>::Loaded{std::make_shared<const int>(moss_baked_steps(ModelSource(file))), 0};
+        }, &error);
+        if (steps) {
             std::lock_guard lock(mu);
-            known.erase(key);
-            const auto it = reported.find(key);
-            report = it == reported.end() || !(it->second == version);
-            reported[key] = version;
+            reported.erase(key);
+            return *steps;
         }
-        if (report) spdlog::warn("moss: {} is not offered: {}", dit.filename().string(), error.what());
-        return std::nullopt;
+        failure = "cannot be read (" + error.message() + ")";
+    } catch (const std::exception& error) {
+        failure = error.what();
     }
+    const auto version = FileVersion::read(dit);
+    bool report = false;
+    {
+        std::lock_guard lock(mu);
+        const auto it = reported.find(key);
+        report = it == reported.end() || it->second != version;
+        reported[key] = version;
+    }
+    if (report) spdlog::warn("moss: {} is not offered: {}", dit.filename().string(), failure);
+    return std::nullopt;
 }
 
 std::vector<std::string> moss_offered_names(const std::string& name, const std::filesystem::path& dit) {
@@ -347,18 +333,16 @@ std::string moss_distilled_base(const std::string& name) {
 }
 
 std::shared_ptr<const Qwen3Tokenizer> moss_tokenizer() {
-    static std::mutex mutex;
-    static std::shared_ptr<const Qwen3Tokenizer> cached;
-    static std::filesystem::path cached_path;
-    static std::optional<FileVersion> cached_version;
+    static VersionedFileCache<Qwen3Tokenizer> cache;
     const auto path = moss_path(moss_settings().tokenizer);
-    const auto version = FileVersion::read(path);
-    if (!version) throw std::runtime_error("MOSS tokenizer file is unavailable: " + path.string());
-    std::lock_guard lock(mutex);
-    if (cached && cached_path == path && cached_version == version) return cached;
-    auto tokenizer = std::make_shared<Qwen3Tokenizer>(Qwen3Tokenizer::load(path, version));
-    cached_path = path; cached_version = version; cached = std::move(tokenizer);
-    return cached;
+    std::error_code error;
+    auto tokenizer = cache.get(path, [](const std::filesystem::path& file) {
+        return VersionedFileCache<Qwen3Tokenizer>::Loaded{
+            std::make_shared<const Qwen3Tokenizer>(Qwen3Tokenizer::load(file, FileVersion::read(file))), 0};
+    }, &error);
+    if (!tokenizer)
+        throw std::runtime_error("MOSS tokenizer file is unavailable: " + path.string() + " (" + error.message() + ")");
+    return tokenizer;
 }
 
 const MossDistillSpace& moss_distill_space() {

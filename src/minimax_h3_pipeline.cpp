@@ -25,6 +25,7 @@
 #include "foxburrow/noise_blend.hpp"   // make_job_generator: the seeded noise between sampler steps
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <optional>
@@ -134,20 +135,16 @@ void h3_text_embedding_store(std::string key, const torch::Tensor& states,
 
 // The tokenizer is a pure CPU table shared by every lane; load it once.
 std::shared_ptr<const Qwen3Tokenizer> h3_tokenizer() {
-    static std::mutex mutex;
-    static std::filesystem::path cached_path;
-    static std::optional<FileVersion> cached_version;
-    static std::shared_ptr<const Qwen3Tokenizer> cached;
+    static VersionedFileCache<Qwen3Tokenizer> cache;
     const auto path = h3_tokenizer_path();
-    const auto version = FileVersion::read(path);
-    if (!version) throw std::runtime_error("H3 tokenizer file is unavailable: " + path.string());
-    std::lock_guard lock(mutex);
-    if (cached && cached_path == path && cached_version == version) return cached;
-    auto tokenizer = std::make_shared<Qwen3Tokenizer>(Qwen3Tokenizer::load(path));
-    if (FileVersion::read(path) != version)
-        throw std::runtime_error("H3 tokenizer changed during CPU preparation");
-    cached_path = path; cached_version = version; cached = std::move(tokenizer);
-    return cached;
+    std::error_code error;
+    auto tokenizer = cache.get(path, [](const std::filesystem::path& file) {
+        return VersionedFileCache<Qwen3Tokenizer>::Loaded{
+            std::make_shared<const Qwen3Tokenizer>(Qwen3Tokenizer::load(file)), 0};
+    }, &error);
+    if (!tokenizer)
+        throw std::runtime_error("H3 tokenizer file is unavailable: " + path.string() + " (" + error.message() + ")");
+    return tokenizer;
 }
 
 // budget_fraction_is_large() is deleted. It gated "is this ask a big enough

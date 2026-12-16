@@ -1,4 +1,3 @@
-#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/ltx_host_weights.hpp"
 #include "foxburrow/block_prefetcher.hpp"
@@ -36,6 +35,7 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/Parallel.h>
 #include "foxburrow/cpu_preparation_scope.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -45,8 +45,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <mutex>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -988,11 +986,13 @@ LtxLatentStatistics read_ltx_latent_statistics(const std::filesystem::path& path
 }
 std::pair<torch::Tensor, torch::Tensor> ltx_latent_statistics(const std::filesystem::path& path) {
     static VersionedFileCache<LtxLatentStatistics> cache;
+    std::error_code error;
     const auto statistics = cache.get(path, [](const std::filesystem::path& file) {
-        return VersionedFileCache<LtxLatentStatistics>::Loaded{
-            std::make_shared<const LtxLatentStatistics>(read_ltx_latent_statistics(file)), 0};
-    });
-    if (!statistics) throw std::runtime_error("ltx: cannot read " + path.string());
+        auto read = std::make_shared<const LtxLatentStatistics>(read_ltx_latent_statistics(file));
+        const auto bytes = read->mean.nbytes() + read->std.nbytes();
+        return VersionedFileCache<LtxLatentStatistics>::Loaded{std::move(read), bytes};
+    }, &error);
+    if (!statistics) throw std::runtime_error("ltx: cannot read " + path.string() + " (" + error.message() + ")");
     return {statistics->mean, statistics->std};
 }
 }  // namespace

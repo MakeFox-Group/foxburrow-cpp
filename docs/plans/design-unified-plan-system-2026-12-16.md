@@ -792,6 +792,11 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   net's pad guards, follow it, for unshuffle 4); `stacked` released after the forward; one vision_patch_grid
   and one check_vision_grid for the five grid derivations and three block checks. Old store entries keyed
   without the residue are orphaned, never misread (their digest differs).
+- DONE (12-16) RRDB audit round 3: the tall and wide comparisons keyed (bits 32, 64: both are recorded, and
+  their OR alone left two outcomes under one key); the builder reads `tiled` from the keyed structure (a second
+  rrdb_tile_grid in the trace recorded the same guards at another site). Verified, not changed: the last tile
+  group's cell loop runs its traced length's count of narrow + in-place copy_ passes, which allocate nothing,
+  so the recorded allocations follow the group's length formula alone (plan_chunks), as tiled_vae's do.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

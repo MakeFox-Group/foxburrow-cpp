@@ -475,12 +475,13 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
         const auto input = fb::empty({dims[0], 3, dims[1], dims[2]},
                                      at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
         std::vector<plan::PlanDraft> alternatives;
-        for (const auto& [tile, tile_batch] : candidates) {
+        for (std::size_t alternative = 0; alternative < candidates.size(); ++alternative) {
+            const auto [tile, tile_batch] = candidates[alternative];
             auto& plan = traced.emplace_back();
             plan.representation = "rrdb-fp16";
             plan.resident_weights_bytes = resident;
             plan.initial_h2d_bytes = weights->bytes();
-            const bool tiled = rrdb_tile_grid(dims[1], dims[2], tile, tile_pad).tiled;
+            const bool tiled = structure[alternative] & 1;   // (keyed: the grid's structure, never a guard here)
             plan.tile_width = tiled ? tile : 0;
             plan.tile_height = tiled ? tile : 0;
             plan.tile_batch = tile_batch;

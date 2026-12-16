@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstddef>
+#include <set>
 #include <vector>
 namespace foxburrow {
 // Diagnostic ([training] pool_trace): when non-zero, every growth of at least
@@ -18,4 +19,22 @@ struct MetaPoolState {
 MetaPoolState current_meta_pool_state();
 // Diagnostic: the size of every slot the active pooled trace has grown.
 std::vector<std::size_t> current_meta_pool_slot_sizes();
+
+// Keyed steps replayed through one growing pooled trace: a step that left the
+// pool as it found it does so every time it meets that pool again, so its key
+// is settled until the pool grows (any growth makes every key due again).
+template <class Key>
+class SettledReplays {
+public:
+    bool settled(const Key& key) const { return settled_.count(key) > 0; }
+    template <class Step>
+    void replay(const Key& key, Step&& step) {
+        const auto before = current_meta_pool_state();
+        step();
+        if (before == current_meta_pool_state()) settled_.insert(key);
+        else settled_.clear();
+    }
+private:
+    std::set<Key> settled_;
+};
 }

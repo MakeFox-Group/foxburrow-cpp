@@ -2743,14 +2743,10 @@ void key_segment_shapes(plan::PlanKey& key, const TrainDataset& dataset, int beg
 // since makes every shape due again. Must run inside a pooled Meta trace.
 void replay_segment_schedule(const TrainDataset& dataset, int begin, int end,
     const std::function<void(const TrainBatchShape&)>& step) {
-    std::set<TrainBatchShape> settled;
+    SettledReplays<TrainBatchShape> replays;
     for (int index = begin; index < end; ++index) {
         const auto shape = train_step_shape(dataset, index);
-        if (settled.count(shape)) continue;
-        const auto before = current_meta_pool_state();
-        step(shape);
-        if (before == current_meta_pool_state()) settled.insert(shape);
-        else settled.clear();
+        if (!replays.settled(shape)) replays.replay(shape, [&] { step(shape); });
     }
 }
 
@@ -3614,25 +3610,24 @@ void replay_validation(const std::vector<Geometry>& sequence, std::size_t levels
         int images = 0, forwards = 0, count = 0;   // replayed images and forwards; images of it in the sequence
     };
     std::map<Geometry, Cost> costs;
-    std::set<Geometry> settled;
+    SettledReplays<Geometry> replays;
     for (const auto& geometry : sequence) {
         auto& cost = costs[geometry];
         ++cost.count;
-        if (settled.count(geometry)) continue;
-        const auto before = current_meta_pool_state();
-        const double operations = plan.compute_operations;
-        const auto invocations = plan.operator_invocations;
-        ValidationReplay tally;
-        image(geometry, tally);
-        cost.text_operations += tally.text_operations;
-        cost.text_invocations += tally.text_invocations;
-        cost.forward_operations += plan.compute_operations - operations - tally.text_operations;
-        cost.forward_invocations += static_cast<double>(plan.operator_invocations - invocations)
-            - tally.text_invocations;
-        cost.forwards += tally.forwards;
-        ++cost.images;
-        if (before == current_meta_pool_state()) settled.insert(geometry);
-        else settled.clear();
+        if (replays.settled(geometry)) continue;
+        replays.replay(geometry, [&] {
+            const double operations = plan.compute_operations;
+            const auto invocations = plan.operator_invocations;
+            ValidationReplay tally;
+            image(geometry, tally);
+            cost.text_operations += tally.text_operations;
+            cost.text_invocations += tally.text_invocations;
+            cost.forward_operations += plan.compute_operations - operations - tally.text_operations;
+            cost.forward_invocations += static_cast<double>(plan.operator_invocations - invocations)
+                - tally.text_invocations;
+            cost.forwards += tally.forwards;
+            ++cost.images;
+        });
     }
     double operations = 0.0, invocations = 0.0;
     for (const auto& [geometry, cost] : costs) {

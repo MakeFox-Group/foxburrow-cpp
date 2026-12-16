@@ -216,10 +216,57 @@ void require_no_host_owners(const ResourcePlanCache::Plans& plans) {
 
 namespace {
 thread_local bool plan_worker = false;
+thread_local DeferredPlanChecks* deferred_checks = nullptr;
+// Room for every model, card and shape a burrow serves at once, several times over: an entry is a few
+// KiB of metadata. (H3 kept 64, SDXL denoise 128 and SDXL VAE 128 in their own copies.)
+ResourcePlanCache& shared_plan_cache() {
+    static ResourcePlanCache cache(1024);
+    return cache;
+}
 }
 PlanWorkerScope::PlanWorkerScope() : previous_(plan_worker) { plan_worker = true; }
 PlanWorkerScope::~PlanWorkerScope() { plan_worker = previous_; }
 bool PlanWorkerScope::active() { return plan_worker; }
+
+DeferredPlanChecks::DeferredPlanChecks() : previous_(deferred_checks) { deferred_checks = this; }
+DeferredPlanChecks::~DeferredPlanChecks() {
+    deferred_checks = previous_;
+    for (const auto& due : due_) {
+        try { shared_plan_cache().finish_check(due.key, due.generation); } catch (...) {}
+    }
+}
+DeferredPlanChecks* DeferredPlanChecks::current() noexcept { return deferred_checks; }
+bool DeferredPlanChecks::note(const std::string& key, std::uint64_t generation) {
+    if (running_) return false;
+    due_.push_back({key, generation});
+    return true;
+}
+bool DeferredPlanChecks::take(const std::string& key, std::uint64_t generation) {
+    if (!running_) return false;
+    const auto noted = std::ranges::find_if(due_, [&](const Due& due) {
+        return due.key == key && due.generation == generation;
+    });
+    if (noted == due_.end()) return false;
+    due_.erase(noted);
+    return true;
+}
+void DeferredPlanChecks::run(const std::function<void()>& replay) {
+    if (due_.empty()) return;
+    // (this scope is the thread's current one again for the replay, inline checks and all)
+    auto* const outer = deferred_checks;
+    deferred_checks = this;
+    running_ = true;
+    try {
+        replay();
+    } catch (const std::exception& error) {
+        spdlog::warn("[resource-template] a deferred check's replay failed; its plans are kept unchecked: {}",
+                     error.what());
+    } catch (...) {
+        spdlog::warn("[resource-template] a deferred check's replay failed; its plans are kept unchecked");
+    }
+    running_ = false;
+    deferred_checks = outer;
+}
 
 ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const std::function<Plans()>& builder,
                                                 Lookup* lookup, bool may_check) {
@@ -332,9 +379,7 @@ void ResourcePlanCache::unshare(const std::string& key) {
 
 std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
     const std::function<std::vector<StageResourcePlan>()>& builder) {
-    // Room for every model, card and shape a burrow serves at once, several times over: an entry is a few
-    // KiB of metadata. (H3 kept 64, SDXL denoise 128 and SDXL VAE 128 in their own copies.)
-    static ResourcePlanCache cache(1024);
+    auto& cache = shared_plan_cache();
     const auto begin = std::chrono::steady_clock::now();
     const auto cache_key = std::string(name.family) + ':' + name.op + ':' + key;
     ResourcePlanCache::Lookup lookup;
@@ -348,6 +393,15 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
     // (A builder whose plan follows live state -- the video encoder's NVENC
     // pool -- is never a shared plan: it would mismatch with a correct key.)
     std::string_view outcome = lookup.built ? "build" : "reuse";
+    // (a check due on a replay its stage waits for: noted, made once the stage has its plan -- see
+    // DeferredPlanChecks)
+    if (lookup.check && deferred_checks && deferred_checks->note(cache_key, lookup.generation)) {
+        lookup.check = false;
+        outcome = "reuse+check-deferred";
+    }
+    // (the deferred check's own replay: the noted key, if the entry it noted is still the one cached)
+    if (!lookup.check && !lookup.built && deferred_checks && deferred_checks->take(cache_key, lookup.generation))
+        lookup.check = true;
     if (lookup.check) {
         // (the check ends however this block is left, a throw included: a key left "checking" would
         // never be checked again)

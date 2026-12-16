@@ -261,6 +261,37 @@ private:
     bool previous_;
 };
 
+// THE CHECK IS MADE AFTER THE STAGE HAS ITS PLAN. A plan-build worker's
+// replay is what its stage waits for, and a shared plan's check rebuilds the
+// plan whole: on the first reuse of each key that is a second build on the
+// stage's critical path (an H3 DiT's 330-560 ms, glucose 2026-12-16). While
+// one of these is alive on the thread, a check that falls due is only noted
+// and the cached plan returned at once; run() then repeats the replay, after
+// the stage's build has been reported, with each noted key rebuilt and
+// compared. A noted check never run (the stage gone, the replay throwing) is
+// ended unchecked when this is destroyed: the key is checked at a later reuse.
+class DeferredPlanChecks {
+public:
+    DeferredPlanChecks();
+    ~DeferredPlanChecks();
+    DeferredPlanChecks(const DeferredPlanChecks&) = delete;
+    DeferredPlanChecks& operator=(const DeferredPlanChecks&) = delete;
+    bool empty() const noexcept { return due_.empty(); }
+    // `replay` asks for the same plans again; its checks are made inline.
+    void run(const std::function<void()>& replay);
+    // The thread's current one, if any (shared_resource_plans).
+    static DeferredPlanChecks* current() noexcept;
+    // A check fell due: noted for run() (true), or, inside run(), to be made now (false).
+    bool note(const std::string& key, std::uint64_t generation);
+    // Inside run(): whether this key's entry `generation` was noted (and no longer is).
+    bool take(const std::string& key, std::uint64_t generation);
+private:
+    struct Due { std::string key; std::uint64_t generation; };
+    std::vector<Due> due_;
+    bool running_ = false;
+    DeferredPlanChecks* previous_;
+};
+
 struct GenerateParams;
 // The part of a generation request a resource plan can depend on, as a digest for a shared plan key: every
 // setting EXCEPT the prompt text, the seeds and the pictures' bytes (their presence and count are in). A

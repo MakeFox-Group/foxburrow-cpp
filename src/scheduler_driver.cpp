@@ -1382,6 +1382,9 @@ void SchedulerDriver::plan_worker() {
             Gpus::instance().lane(task.lane).card().power_status() == Gpu::Power::Online;
         const bool wanted = (state == StageState::Ready || (task.ahead && state == StageState::Pending))
             && owner && !terminal_job(owner) && card_online;
+        // (a shared plan's check due on this replay is made after the stage's
+        // build is reported below, not before it: see DeferredPlanChecks)
+        DeferredPlanChecks checks;
         if (wanted) {
             // (a replay made ahead decides nothing that lasts: see
             // set_ahead_plan_replay)
@@ -1410,6 +1413,14 @@ void SchedulerDriver::plan_worker() {
                          failure.empty() ? "" : " failed: ", failure);
         const bool task_ahead = task.ahead;
         const auto task_id = task.id;
+        // (kept for the checks' replay, which repeats this one)
+        std::shared_ptr<Stage> check_stage;
+        std::vector<torch::Tensor> check_inputs;
+        const int check_lane = task.lane;
+        if (!checks.empty() && failure.empty()) {
+            check_stage = task.stage;
+            check_inputs = std::move(task.inputs);
+        }
         task = {};   // the stage and its inputs are let go outside the lock
         bool wake_tick = false;
         lock.lock();
@@ -1454,9 +1465,23 @@ void SchedulerDriver::plan_worker() {
                 plan_done_cv_.notify_all();
             }
         }
-        if (wake_tick) {
+        if (wake_tick || check_stage) {
             lock.unlock();
-            wake();
+            if (wake_tick) wake();
+            if (check_stage) {
+                // (this thread is not idle meanwhile: a replay queued now
+                // starts another worker rather than wait for the check)
+                const PlanWorkerScope worker;
+                checks.run([&] {
+                    // (as the replay it repeats: one made ahead decides nothing that lasts)
+                    set_ahead_plan_replay(task_ahead);
+                    struct AheadEnd { ~AheadEnd() { set_ahead_plan_replay(false); } } ahead_end;
+                    (void)check_stage->resource_plans_for_inputs(
+                        Gpus::instance().lane(check_lane).card(), check_inputs);
+                });
+                check_stage.reset();
+                check_inputs.clear();
+            }
             lock.lock();
         }
     }

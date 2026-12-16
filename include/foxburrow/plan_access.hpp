@@ -32,8 +32,11 @@ Dim dim(const at::Tensor& t, std::int64_t i);
 Shape shape(const at::Tensor& t);
 Dim numel(const at::Tensor& t);
 Dim stride(const at::Tensor& t, std::int64_t i);
-// A plain number; inside a trace it pins the template to this value (records the equality guard).
+// A plain number; inside a trace it pins the template to this value (records the equality guard). For a
+// weight's or a layout's size this is a constant of the key, and the guard always holds.
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i);
+// The rank: structure, never a symbol (an input's rank is in its key, PlanRequest::tensor), so no guard.
+std::int64_t rank(const at::Tensor& t);
 
 // ---- shape-taking operators -----------------------------------------------------------------------------
 at::Tensor view(const at::Tensor& t, const Shape& sizes);

@@ -663,6 +663,37 @@ add_custom_command(TARGET foxburrowd POST_BUILD
     COMMENT "tripwire: no direct bus.take in stage run bodies"
     VERBATIM)
 
+# S1 tripwire (docs/plans/design-unified-plan-system-2026-12-16.md §4, §11): traced model code reads tensor
+# sizes only through fb:: (plan_access.hpp). Switched on for a family's sources as the family moves onto Dim;
+# every source is checked on its own (a stamp per file), and any plain size read fails the build. CUDA
+# sources are not parsed by clang-query against nvcc's flags: their Meta branches are kept on fb:: by review.
+set(FB_PLAN_CHECKED_SOURCES
+    src/minimax_h3_dit.cpp
+)
+find_program(FB_CLANG_QUERY clang-query)
+if(FB_CLANG_QUERY)
+    set(_fb_plan_stamps "")
+    foreach(_fb_source ${FB_PLAN_CHECKED_SOURCES})
+        get_filename_component(_fb_name ${_fb_source} NAME)
+        set(_fb_stamp ${CMAKE_BINARY_DIR}/plan_size_check/${_fb_name}.stamp)
+        add_custom_command(OUTPUT ${_fb_stamp}
+            COMMAND bash ${CMAKE_SOURCE_DIR}/tools/plan_size_check/check_size_reads.sh
+                    ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/tools/plan_size_check/size_reads.query
+                    ${CMAKE_SOURCE_DIR}/${_fb_source}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/plan_size_check
+            COMMAND ${CMAKE_COMMAND} -E touch ${_fb_stamp}
+            DEPENDS ${CMAKE_SOURCE_DIR}/${_fb_source}
+                    ${CMAKE_SOURCE_DIR}/tools/plan_size_check/size_reads.query
+                    ${CMAKE_SOURCE_DIR}/tools/plan_size_check/check_size_reads.sh
+            COMMENT "plan size check (S1): ${_fb_source}"
+            VERBATIM)
+        list(APPEND _fb_plan_stamps ${_fb_stamp})
+    endforeach()
+    add_custom_target(plan_size_check ALL DEPENDS ${_fb_plan_stamps})
+else()
+    message(WARNING "clang-query not found: the plan size check (S1) does not run on this host")
+endif()
+
 # Export the dynamic symbol table so the std::set_terminate handler's
 # backtrace_symbols_fd() prints FUNCTION NAMES rather than bare addresses.
 # Without this the handler still fires and still says whether an exception was

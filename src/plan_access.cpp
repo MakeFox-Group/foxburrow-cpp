@@ -73,6 +73,8 @@ Dim stride(const at::Tensor& t, std::int64_t i) {
 
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i) { return dim(t, i).value(); }
 
+std::int64_t rank(const at::Tensor& t) { return t.dim(); }
+
 // ---- shape-taking operators ---------------------------------------------------------------------------------
 // Each hands its Dims to the rule of every operator the call may reach (the stash matches by value and is
 // cleared when the outermost operator ends, so an entry no rule takes costs nothing).

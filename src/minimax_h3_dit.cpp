@@ -107,7 +107,7 @@ torch::Tensor audio_grid(double cursor, int64_t t, double w_low, double w_high) 
 }
 
 torch::Tensor video_grid(int64_t vt, const torch::Tensor& frame, double cursor) {
-    const int64_t fr = frame.size(0);
+    const int64_t fr = fb::raw_size(frame, 0);
     auto g = nn::construction_empty({vt, fr, 3}, torch::TensorOptions().dtype(torch::kFloat64));
     g.index_put_({torch::indexing::Slice(), torch::indexing::Slice(), 0},
                  video_t_grid(vt, cursor).unsqueeze(1));
@@ -135,7 +135,7 @@ int64_t convrot_group_of(const WeightSource& f, const std::string& base) {
     auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
     return foxburrow::int8cr::convrot_group_from_json(
         reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
-        static_cast<std::size_t>(blob.numel()), base);
+        static_cast<std::size_t>(fb::numel(blob).value()), base);
 }
 int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
     return convrot_group_of(WeightSource(f), base);
@@ -167,7 +167,7 @@ GroupedInt8Spec grouped_int8_spec_of(const WeightSource& f, const std::string& b
     } else {
         auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
         const auto q = foxburrow::int8cr::parse_comfy_quant(
-            reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()), static_cast<std::size_t>(blob.numel()), base);
+            reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()), static_cast<std::size_t>(fb::numel(blob).value()), base);
         if (q.format == "asym_w4a8_int8")   s.bits = 4;
         else if (q.format == "w6a8_int8")   s.bits = 6;
         else throw std::runtime_error("minimax-h3: " + base + " is grouped-int8 format '" + q.format
@@ -201,7 +201,7 @@ torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double 
     auto f = x.to(torch::kFloat32);
     auto v = f.pow(2).mean(-1, /*keepdim=*/true);
     auto n = f * torch::rsqrt(v + eps);
-    if (w.defined() && w.numel() > 0) n = n * w.to(torch::kFloat32);
+    if (w.defined() && fb::numel(w).value() > 0) n = n * w.to(torch::kFloat32);
     return n.to(x.scalar_type());
 }
 
@@ -242,7 +242,7 @@ torch::Tensor h3_rope_split_half(const torch::Tensor& t, const torch::Tensor& c,
 constexpr int64_t kH3RowChunk = 8192;
 template <class RowWise>
 torch::Tensor h3_by_rows(const torch::Tensor& x, RowWise&& op) {
-    if (x.dim() != 2) return op(x);
+    if (fb::rank(x) != 2) return op(x);
     const auto rows = fb::dim(x, 0);
     if (rows <= kH3RowChunk) return op(x);
     torch::Tensor out;
@@ -276,12 +276,12 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     const int64_t inner = heads_ * head_dim_;
     // (the w4a8 weight is expanded once for a layer's slices, not per slice)
     const auto project_out = [&](const torch::Tensor& rows) {
-        const auto expanded = rows.dim() == 2 && fb::dim(rows, 0) > kH3RowChunk
+        const auto expanded = fb::rank(rows) == 2 && fb::dim(rows, 0) > kH3RowChunk
             ? out_proj->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
         return h3_by_rows(rows, [&](const torch::Tensor& part) { return out_proj->forward(part); });
     };
     torch::Tensor q, k, v;
-    if (x.dim() != 2 || s <= kH3RowChunk) {
+    if (fb::rank(x) != 2 || s <= kH3RowChunk) {
         auto qkv = qkv_proj->forward(x);
         q = qkv.narrow(-1, 0, inner);
         k = qkv.narrow(-1, inner, inner);
@@ -463,7 +463,7 @@ torch::Tensor H3AttentionImpl::forward_owned(torch::Tensor& x,
         return out;
     };
     const bool has_rope = rope.size() == 2 && rope[0].defined();
-    if (x.dim() != 2 || !(x.is_cuda() || x.is_meta())) return fall_back();
+    if (fb::rank(x) != 2 || !(x.is_cuda() || x.is_meta())) return fall_back();
     // Everything that reads q/k/v in another form keeps the copying path.
     if (auto* veda = foxburrow::current_h3_veda(); foxburrow::h3_veda_active(veda) && has_rope) return fall_back();
     if (auto* vctx = foxburrow::current_h3_vdn(); vdn && vctx && vctx->enabled && has_rope) return fall_back();
@@ -549,7 +549,7 @@ torch::Tensor H3MLPImpl::forward(const torch::Tensor& x) {
         // once, vs the silu-then-mul_ pair's two launches and three passes.
         // The whole layer per slice of rows (h3_by_rows): fc1's [S, 2*ffn]
         // output and its accumulator are the largest tensors of the forward.
-        const bool sliced = x.dim() == 2 && fb::dim(x, 0) > kH3RowChunk;
+        const bool sliced = fb::rank(x) == 2 && fb::dim(x, 0) > kH3RowChunk;
         const auto expanded1 = sliced ? fc1->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
         const auto expanded2 = sliced ? fc2->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
         return h3_by_rows(x, [&](const torch::Tensor& part) {
@@ -672,10 +672,10 @@ std::size_t H3DiTBlockImpl::vram_bytes() const {
     auto* self = const_cast<H3DiTBlockImpl*>(this);
     for (const auto& kv : self->named_parameters(/*recurse=*/true))
         if (kv.value().defined() && kv.value().is_cuda())
-            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+            total += static_cast<std::size_t>(fb::numel(kv.value()).value()) * kv.value().element_size();
     for (const auto& kv : self->named_buffers(/*recurse=*/true))
         if (kv.value().defined() && kv.value().is_cuda())
-            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+            total += static_cast<std::size_t>(fb::numel(kv.value()).value()) * kv.value().element_size();
     return total;
 }
 
@@ -1098,7 +1098,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         // to store the master at the dtype the module wants, not to chase the
         // link.
         if (dt && t.scalar_type() != *dt) t = f.materialize_ready(key, *dt);
-        h2d_bytes += static_cast<std::size_t>(t.nbytes());
+        h2d_bytes += static_cast<std::size_t>(fb::numel(t).value() * t.element_size());
         const auto x0 = std::chrono::steady_clock::now();
         bind_inference_tensor(dst, transfer_prepared_tensor(t, device));
         h2d_ms += std::chrono::duration<double, std::milli>(
@@ -1247,7 +1247,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
         std::optional<torch::Tensor> exact_f32;
         if (!device.is_meta() && f.get("rope.inv_freq")) {
             auto stored = f.materialize("rope.inv_freq").to(torch::kFloat64);
-            const int64_t n = stored.numel();
+            const int64_t n = fb::numel(stored).value();
             auto exact = torch::pow(torch::full({n}, 10000.0, torch::kFloat64),
                                     -torch::arange(n, torch::kFloat64) / static_cast<double>(n));
             const double worst = n ? ((stored.reshape({-1}) - exact).abs() / exact).max().item<double>() : 0.0;
@@ -1261,7 +1261,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             }
         }
         if (exact_f32) {
-            h2d_bytes += static_cast<std::size_t>(exact_f32->nbytes());
+            h2d_bytes += static_cast<std::size_t>(fb::numel(*exact_f32).value() * exact_f32->element_size());
             bind_inference_tensor(rope_inv_freq, transfer_prepared_tensor(*exact_f32, device));
             ++loaded;
         } else {
@@ -1330,7 +1330,7 @@ std::vector<std::array<int64_t, 2>> MinimaxH3Pack::text_runs(const torch::Tensor
     // encoder's presentation) are video, everything else text.
     std::vector<std::array<int64_t, 2>> runs;
     if (text_len <= 0) return runs;
-    if (!text_tags.defined() || text_tags.numel() != text_len) return {{text_len, kTagText}};
+    if (!text_tags.defined() || fb::numel(text_tags).value() != text_len) return {{text_len, kTagText}};
     auto host = text_tags.to(torch::kCPU).contiguous().to(torch::kLong);
     const auto* t = host.data_ptr<int64_t>();
     const auto tag_of = [&](int64_t i) -> int64_t { return t[i] == 0 ? kTagVideo : kTagText; };
@@ -1424,7 +1424,7 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
     const double origin = static_cast<double>(n(text_len)) + static_cast<double>(ref_grids.size());
     auto [frame, w_axis] = frame_grid(n(lat_h), n(lat_w), cfg.patch_h, cfg.patch_w);
     const double w_low  = w_axis[0].item<double>();
-    const double w_high = w_axis[w_axis.size(0) - 1].item<double>();
+    const double w_high = w_axis[fb::raw_size(w_axis, 0) - 1].item<double>();
     std::vector<torch::Tensor> pos;
     auto g = torch::zeros({n(text_len), 3}, torch::TensorOptions().dtype(torch::kFloat64));
     g.index_put_({torch::indexing::Slice(), 0},
@@ -1437,7 +1437,7 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
     for (double sp : video_t_spans(n(lat_t))) span_sum += sp;
     for (int64_t pixel_index : keyframe_frames) {
         const double cond_t = pixel_index == 0 ? origin : origin + span_sum - kFrameRescale;
-        auto kg = nn::construction_empty({frame.size(0), 3}, torch::TensorOptions().dtype(torch::kFloat64));
+        auto kg = nn::construction_empty({fb::raw_size(frame, 0), 3}, torch::TensorOptions().dtype(torch::kFloat64));
         kg.index_put_({torch::indexing::Slice(), 0}, cond_t);
         kg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, frame);
         pos.push_back(kg);
@@ -1445,7 +1445,7 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
     // A reference: all its rows at the block's place on the time axis, on its own area-normalised grid.
     for (std::size_t i = 0; i < ref_grids.size(); ++i) {
         auto ref_frame = frame_grid(n(ref_grids[i][0]), n(ref_grids[i][1]), cfg.patch_h, cfg.patch_w).first;
-        auto rg = nn::construction_empty({ref_frame.size(0), 3}, torch::TensorOptions().dtype(torch::kFloat64));
+        auto rg = nn::construction_empty({fb::raw_size(ref_frame, 0), 3}, torch::TensorOptions().dtype(torch::kFloat64));
         rg.index_put_({torch::indexing::Slice(), 0}, static_cast<double>(n(text_len)) + static_cast<double>(i));
         rg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, ref_frame);
         pos.push_back(rg);
@@ -1825,8 +1825,8 @@ torch::Tensor minimax_h3_curve_grid_from_dit(const WeightSource& f) {
     auto table = f.materialize("adaln_t_table").to(torch::kFloat32);   // [grid, 8]
     auto basis = f.materialize("adaln_basis").to(torch::kFloat32);     // [8, 2688]
     auto mean  = f.materialize("adaln_mean").to(torch::kFloat32);      // [2688]
-    if (table.dim() != 2 || basis.dim() != 2 || mean.dim() != 1 || table.size(1) != basis.size(0)
-        || basis.size(1) != mean.size(0))
+    if (fb::rank(table) != 2 || fb::rank(basis) != 2 || fb::rank(mean) != 1 || fb::raw_size(table, 1) != fb::raw_size(basis, 0)
+        || fb::raw_size(basis, 1) != fb::raw_size(mean, 0))
         throw std::runtime_error("minimax-h3: adaln_basis/adaln_mean/adaln_t_table do not fit together");
     return mean.unsqueeze(0) + table.matmul(basis);
 }
@@ -2069,7 +2069,7 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
                 spdlog::warn("[minimax-h3] lora {}: adaLN adapter carries a DoRA magnitude or "
                              "Tucker mid, which curve mode cannot apply; using its low-rank "
                              "factors only", base);
-            if (!adaln_curve_grid.defined() || adaln_curve_grid.numel() == 0) {
+            if (!adaln_curve_grid.defined() || fb::numel(adaln_curve_grid).value() == 0) {
                 spdlog::warn("[minimax-h3] lora {}: adaLN adapter present but no "
                              "silu(t_emb) curve grid is loaded; SKIPPED. The pruned "
                              "checkpoint cannot evaluate it without one.", base);
@@ -2078,12 +2078,12 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
             }
             auto A = transfer_prepared_tensor(f.materialize(key).to(dtype), device);      // [r, 2688]
             auto B = transfer_prepared_tensor(f.materialize(*up).to(dtype), device);      // [out, r]
-            if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)
-                || A.size(1) != adaln_curve_grid.size(1)) {
+            if (fb::rank(A) != 2 || fb::rank(B) != 2 || fb::raw_size(A, 0) != fb::raw_size(B, 1)
+                || fb::raw_size(A, 1) != fb::raw_size(adaln_curve_grid, 1)) {
                 spdlog::warn("[minimax-h3] lora {}: adaLN shape mismatch "
                              "(A {}x{}, B {}x{}, grid width {}); skipped", base,
-                             A.size(0), A.size(1), B.size(0), B.size(1),
-                             adaln_curve_grid.size(1));
+                             fb::raw_size(A, 0), fb::raw_size(A, 1), fb::raw_size(B, 0), fb::raw_size(B, 1),
+                             fb::raw_size(adaln_curve_grid, 1));
                 ++skipped;
                 continue;
             }
@@ -2113,8 +2113,8 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         // the forward or, worse, broadcast. Factors that do not fit the
         // low-rank form are NOT marked plain: the full-delta pass reconstructs
         // them against the layer's shape, and names them if it cannot.
-        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1) ||
-            B.size(0) != lin->out_features_) continue;
+        if (fb::rank(A) != 2 || fb::rank(B) != 2 || fb::raw_size(A, 0) != fb::raw_size(B, 1) ||
+            fb::raw_size(B, 0) != lin->out_features_) continue;
         plain_stems.insert(base);
 
         // alpha/rank is the conventional extra factor. These turbo files declare
@@ -2123,7 +2123,7 @@ int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Devi
         float s = scale;
         if (f.get(base + ".alpha")) {
             const float alpha = f.materialize(base + ".alpha").to(torch::kFloat32).item<float>();
-            s *= alpha / static_cast<float>(A.size(0));
+            s *= alpha / static_cast<float>(fb::raw_size(A, 0));
         }
 
         nn::LinearImpl::LoraRec rec;

@@ -120,6 +120,12 @@ void plan_region(const std::string& name, const std::function<void()>& body);
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body,
                  RepeatPasses kind = RepeatPasses::Kept);
+// The same, telling the body which piece it is: the first piece (start 0) and the last (ending at `total`) are
+// the loop's head and tail, so a piece that reads past its ends (a halo) can clamp at the range's own ends
+// structurally, leaving every middle piece's sizes one formula.
+struct Chunk { Dim start, length; bool first = true, last = true; };
+void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
+                 const std::function<void(const Chunk&)>& body, RepeatPasses kind = RepeatPasses::Kept);
 
 // Overlapping windows over [0, total) (LTX's decode in time, ltx_vae.cpp): every window `window` long but the
 // last, with `halo` extra at each end that is not an end of the range. Window k begins at k x (window - 2 halo)

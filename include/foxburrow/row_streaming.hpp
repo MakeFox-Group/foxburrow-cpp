@@ -21,21 +21,41 @@
 // replay prices them like any other operator sequence).
 
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <torch/torch.h>
 
-#include <algorithm>
-#include <stdexcept>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace foxburrow::row_streaming {
 
-// Rows per strip for a tensor `rows` tall: a sixteenth of it (at least 8 rows,
-// never more than all of it), so a strip's temporaries stay a small fraction
-// of the full activations whatever the picture's size.
-inline int64_t strip_rows(int64_t rows) {
-    return std::clamp<int64_t>((rows + 15) / 16, std::min<int64_t>(8, rows), std::max<int64_t>(rows, 1));
+using plan::Dim;
+
+// Rows per strip for a tensor `rows` tall: a sixteenth of it (at least 8 rows),
+// rounded up to an even count. Even strips keep every strip of a 2x upsample's
+// output on whole source rows, so a plan's middle strips are one formula; a strip
+// longer than the tensor is the whole tensor (plan_chunks' last piece).
+inline Dim strip_rows(const Dim& rows) {
+    return plan::align_up(plan::max(plan::max(plan::ceildiv(rows, Dim(16)), plan::min(Dim(8), rows)), Dim(1)), 2);
+}
+
+// One strip: rows [r0, r1), and whether it is the tensor's first or last.
+struct Strip {
+    Dim r0, r1;
+    bool first = true, last = true;
+};
+
+// For each strip of `rows` rows, `body(strip)`: a plan repeat named `name`
+// (fb::plan_chunks), whose body writes only into tensors made before it (or
+// by its first strip).
+template <typename Body>
+void for_strips(const std::string& name, const Dim& rows, Body&& body) {
+    fb::plan_chunks(name, rows, strip_rows(rows), [&](const fb::Chunk& piece) {
+        body(Strip{piece.start, piece.start + piece.length, piece.first, piece.last});
+    }, fb::RepeatPasses::InPlace);
 }
 
 // Per-(sample, group) mean and reciprocal standard deviation of `x` over the
@@ -45,10 +65,6 @@ struct GroupStats {
     torch::Tensor rstd;   // [B, G, 1, 1, 1]
 };
 
-// For each strip [r0, r1) of `rows` rows, `body(r0, r1)`.
-template <typename Body>
-void for_strips(int64_t rows, Body&& body);
-
 // GroupNorm's statistics of a [B, C, H, W] fp32 tensor that `rows(a, b)`
 // hands over strip by strip (rows [a, b)), so the tensor need never be held
 // whole. One pass, through operators with Meta kernels (at::var_mean has
@@ -56,35 +72,38 @@ void for_strips(int64_t rows, Body&& body);
 // mean, near the true one, so the subtraction below cancels nothing) are
 // summed, and squared and summed, in fp64. Only strip-sized temporaries.
 template <typename Rows>
-GroupStats group_stats(int64_t B, int64_t C, int64_t H, int64_t W, const nn::GroupNormImpl& norm, Rows&& rows) {
-    const auto G = norm.num_groups_;
+GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, const nn::GroupNormImpl& norm,
+                       Rows&& rows) {
+    const Dim G = norm.num_groups_;
+    const auto per_group = plan::floordiv(C, G);
     torch::Tensor shift, sum, squares;
-    for_strips(H, [&](int64_t r0, int64_t r1) {
-        const torch::Tensor strip = rows(r0, r1);
+    for_strips("row_stats", H, [&](const Strip& s) {
+        const torch::Tensor strip = rows(s.r0, s.r1);
         if (strip.scalar_type() != at::kFloat)
             throw std::logic_error("row_streaming::group_stats: fp32 activations only");
         // (a view: it only splits the channels, so a strip of a held tensor is not copied)
-        auto grouped = strip.reshape({B, G, C / G, r1 - r0, W});
+        auto grouped = fb::reshape(strip, {B, G, per_group, s.r1 - s.r0, W});
         if (!shift.defined()) {
             shift = grouped.mean({2, 3, 4}, /*keepdim=*/true);
-            sum = torch::zeros({B, G}, strip.options().dtype(at::kDouble));
-            squares = torch::zeros({B, G}, strip.options().dtype(at::kDouble));
+            sum = fb::zeros({B, G}, strip.options().dtype(at::kDouble));
+            squares = fb::zeros({B, G}, strip.options().dtype(at::kDouble));
         }
         auto deviation = grouped.sub(shift);
         sum.add_(deviation.sum({2, 3, 4}, /*keepdim=*/false, at::kDouble));
         squares.add_(deviation.square_().sum({2, 3, 4}, /*keepdim=*/false, at::kDouble));
     });
-    const double count = static_cast<double>(C / G) * static_cast<double>(H) * static_cast<double>(W);
+    // (a value, not a size: no guard)
+    const double count = (per_group * H * W).scalar().as_double();
     auto offset = sum.div_(count);                        // E[x - shift]
     auto variance = squares.div_(count).sub_(offset.square()).clamp_min_(0.0);
-    auto mean = offset.to(at::kFloat).view({B, G, 1, 1, 1}).add_(shift.view({B, G, 1, 1, 1}));
-    return {mean, variance.add_(norm.eps_).rsqrt_().to(at::kFloat).view({B, G, 1, 1, 1})};
+    auto mean = fb::view(offset.to(at::kFloat), {B, G, 1, 1, 1}).add_(fb::view(shift, {B, G, 1, 1, 1}));
+    return {mean, fb::view(variance.add_(norm.eps_).rsqrt_().to(at::kFloat), {B, G, 1, 1, 1})};
 }
 
 // The same of a tensor held whole.
 inline GroupStats group_stats(const torch::Tensor& x, const nn::GroupNormImpl& norm) {
-    return group_stats(x.size(0), x.size(1), x.size(2), x.size(3), norm,
-                       [&](int64_t a, int64_t b) { return x.narrow(2, a, b - a); });
+    return group_stats(fb::dim(x, 0), fb::dim(x, 1), fb::dim(x, 2), fb::dim(x, 3), norm,
+                       [&](const Dim& a, const Dim& b) { return fb::narrow(x, 2, a, b - a); });
 }
 
 // `rows` (a strip of the tensor `stats` were taken from) normalised with those
@@ -95,30 +114,27 @@ inline torch::Tensor group_norm_rows(const torch::Tensor& rows, const nn::GroupN
     // (an at-output norm LoRA changes the affine: none exists on a VAE, and a
     // streamed norm that ignored one would be silently wrong)
     if (!norm.loras.empty()) throw std::logic_error("row_streaming::group_norm_rows: norm LoRAs are not streamed");
-    const auto B = rows.size(0), C = rows.size(1), h = rows.size(2), w = rows.size(3);
-    const auto G = norm.num_groups_;
-    auto y = rows.reshape({B, G, C / G, h, w}).sub(stats.mean).mul_(stats.rstd).view({B, C, h, w});
-    if (norm.affine_) y.mul_(norm.weight.view({1, C, 1, 1})).add_(norm.bias.view({1, C, 1, 1}));
+    const auto shape = fb::shape(rows);
+    const Dim G = norm.num_groups_;
+    auto y = fb::view(fb::reshape(rows, {shape[0], G, plan::floordiv(shape[1], G), shape[2], shape[3]})
+                          .sub(stats.mean).mul_(stats.rstd), shape);
+    if (norm.affine_) y.mul_(norm.weight.view({1, -1, 1, 1})).add_(norm.bias.view({1, -1, 1, 1}));
     if (silu) at::silu_(y);
     return y;
 }
 
-// Output rows [r0, r1) of a stride-1 convolution padded by `halo` on each side
-// (3x3 → 1, 1x1 → 0), whose input rows [a, b) `input(a, b)` returns: the
-// convolution runs on rows [r0-halo, r1+halo) clamped to the tensor, and its
-// own zero padding stands in for the rows past the picture's edge only.
+// Output rows [s.r0, s.r1) of a stride-1 convolution padded by `halo` on each
+// side (3x3 -> 1, 1x1 -> 0) over a tensor `rows` tall, whose input rows [a, b)
+// `input(a, b)` returns: the convolution runs on the strip's rows and `halo`
+// more on each side that is not the tensor's own edge (a strip is at least
+// two rows: never shorter than the halo), and its zero padding stands in for
+// the rows past the picture's edge only.
 template <typename Input>
-torch::Tensor conv_rows(nn::Conv2dImpl& conv, int64_t rows, int64_t r0, int64_t r1, int64_t halo,
-                        Input&& input) {
-    const auto a = std::max<int64_t>(0, r0 - halo);
-    const auto b = std::min<int64_t>(rows, r1 + halo);
-    return conv.forward(input(a, b)).narrow(2, r0 - a, r1 - r0);
-}
-
-template <typename Body>
-void for_strips(int64_t rows, Body&& body) {
-    const auto step = strip_rows(rows);
-    for (int64_t r0 = 0; r0 < rows; r0 += step) body(r0, std::min(rows, r0 + step));
+torch::Tensor conv_rows(nn::Conv2dImpl& conv, const Dim& rows, const Strip& s, std::int64_t halo, Input&& input) {
+    if (halo < 0 || halo > 1) throw std::logic_error("row_streaming::conv_rows: a halo of 0 or 1 rows");
+    const auto a = s.first ? Dim(0) : s.r0 - Dim(halo);
+    const auto b = s.last ? rows : s.r1 + Dim(halo);
+    return fb::narrow(conv.forward(input(a, b)), 2, s.r0 - a, s.r1 - s.r0);
 }
 
 }  // namespace foxburrow::row_streaming

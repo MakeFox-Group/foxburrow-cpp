@@ -1,5 +1,7 @@
 #include "foxburrow/plan_expr.hpp"
 
+#include <optional>
+
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -194,12 +196,32 @@ ExprId ExprPool::add(ExprId a, ExprId b) { return build_add({a, b}); }
 ExprId ExprPool::sub(ExprId a, ExprId b) { return build_add({a, build_mul({constant(-1), b})}); }
 ExprId ExprPool::mul(ExprId a, ExprId b) { return build_mul({a, b}); }
 
+// `a` as d x q + k with q an expression and k a constant, when every non-constant term's coefficient is a
+// multiple of d (then floor(a / d) = q + floor(k / d) and a mod d = k mod d for every integer value of q):
+// the strips and halves of a loop's passes, k x 2X - 1 halved, come out as one formula per pass shape.
+std::optional<std::pair<ExprId, std::int64_t>> ExprPool::divide_terms(ExprId a, std::int64_t d) {
+    const auto& n = nodes_.at(a);
+    const std::vector<ExprId> terms = n.op == ExprOp::Add ? std::vector<ExprId>(operands(a).begin(), operands(a).end())
+                                                          : std::vector<ExprId>{a};
+    std::vector<ExprId> quotient;
+    std::int64_t k = 0;
+    for (const auto id : terms) {
+        const auto [c, rest] = split_coefficient(id);
+        if (rest == kNoExpr) { k = checked_add(k, c); continue; }
+        if (c % d != 0) return std::nullopt;
+        quotient.push_back(build_mul({constant(c / d), rest}));
+    }
+    if (quotient.empty()) return std::nullopt;   // (a constant: folded by the callers)
+    return std::pair{build_add(std::move(quotient)), k};
+}
+
 ExprId ExprPool::floordiv(ExprId a, ExprId b) {
     if (is_const(b)) {
         const auto d = const_value(b);
         if (d <= 0) throw std::domain_error("plan expression: division by a non-positive constant");
         if (d == 1) return a;
         if (is_const(a)) return constant(floor_div(const_value(a), d));
+        if (const auto split = divide_terms(a, d)) return add(split->first, constant(floor_div(split->second, d)));
     }
     return intern(ExprOp::FloorDiv, 0, {a, b});
 }
@@ -212,6 +234,7 @@ ExprId ExprPool::mod(ExprId a, ExprId b) {
         if (d <= 0) throw std::domain_error("plan expression: modulo by a non-positive constant");
         if (d == 1) return constant(0);
         if (is_const(a)) return constant(floor_mod(const_value(a), d));
+        if (const auto split = divide_terms(a, d)) return constant(floor_mod(split->second, d));
     }
     return intern(ExprOp::Mod, 0, {a, b});
 }

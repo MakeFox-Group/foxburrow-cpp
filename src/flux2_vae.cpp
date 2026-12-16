@@ -29,6 +29,7 @@
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/vae_common.hpp"
 #include "foxburrow/row_streaming.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <functional>
 #include <stdexcept>
@@ -37,6 +38,8 @@
 #include <spdlog/spdlog.h>
 
 namespace foxburrow {
+
+using plan::Dim;
 
 namespace {
 
@@ -95,13 +98,10 @@ void Flux2VAEAttentionImpl::reset() {
 }
 torch::Tensor Flux2VAEAttentionImpl::forward(const torch::Tensor& x) {
     // x: [B, C, H, W]
-    const int64_t B = x.size(0);
-    const int64_t C = x.size(1);
-    const int64_t H = x.size(2);
-    const int64_t W = x.size(3);
+    const auto B = fb::dim(x, 0), C = fb::dim(x, 1), H = fb::dim(x, 2), W = fb::dim(x, 3);
     auto h = group_norm->forward(x);
     // [B, C, H, W] → [B, H*W, C]
-    auto flat = h.reshape({B, C, H * W}).transpose(1, 2).contiguous();
+    auto flat = fb::reshape(h, {B, C, H * W}).transpose(1, 2).contiguous();
     auto q = to_q->forward(flat);
     auto k = to_k->forward(flat);
     auto v = to_v->forward(flat);
@@ -117,7 +117,7 @@ torch::Tensor Flux2VAEAttentionImpl::forward(const torch::Tensor& x) {
     auto* to_out_lin = to_out[0]->as<foxburrow::nn::LinearImpl>();
     out = to_out_lin->forward(out);
     // back to [B, C, H, W] and add the input residual.
-    out = out.transpose(1, 2).contiguous().reshape({B, C, H, W});
+    out = fb::reshape(out.transpose(1, 2).contiguous(), {B, C, H, W});
     return x + out;
 }
 
@@ -239,17 +239,17 @@ namespace rs = row_streaming;
 // A streamed layer's input: a tensor held whole, or one produced strip by
 // strip on demand (`produce(a, b)`: rows [a, b)) and never held.
 struct RowSource {
-    int64_t B = 0, C = 0, H = 0, W = 0;
+    Dim B, C, H, W;
     torch::Tensor whole;
-    std::function<torch::Tensor(int64_t, int64_t)> produce;
+    std::function<torch::Tensor(const Dim&, const Dim&)> produce;
 
     static RowSource held(torch::Tensor x) {
-        RowSource source{x.size(0), x.size(1), x.size(2), x.size(3), torch::Tensor(), nullptr};
+        RowSource source{fb::dim(x, 0), fb::dim(x, 1), fb::dim(x, 2), fb::dim(x, 3), torch::Tensor(), nullptr};
         source.whole = std::move(x);
         return source;
     }
-    torch::Tensor rows(int64_t a, int64_t b) const {
-        return whole.defined() ? whole.narrow(2, a, b - a) : produce(a, b);
+    torch::Tensor rows(const Dim& a, const Dim& b) const {
+        return whole.defined() ? fb::narrow(whole, 2, a, b - a) : produce(a, b);
     }
     // Drops this source's hold on its tensor (or on what produces it).
     void release() { whole = torch::Tensor(); produce = nullptr; }
@@ -264,26 +264,27 @@ torch::Tensor resnet_streamed(Flux2VAEResnetImpl& r, RowSource x) {
     const bool shortcut = r.in_ch_ != r.out_ch_;
     if (!shortcut && !x.whole.defined())
         throw std::logic_error("flux2 resnet_streamed: a resnet without a shortcut needs its input held");
-    const auto stats1 = rs::group_stats(B, x.C, H, W, *r.norm1, [&](int64_t a, int64_t b) { return x.rows(a, b); });
-    auto h = torch::empty({B, r.out_ch_, H, W}, x.whole.defined() ? x.whole.options() : stats1.mean.options());
-    auto out = shortcut ? torch::empty({B, r.out_ch_, H, W}, h.options()) : x.whole;
-    rs::for_strips(H, [&](int64_t r0, int64_t r1) {
+    const auto stats1 = rs::group_stats(B, x.C, H, W, *r.norm1, [&](const Dim& a, const Dim& b) { return x.rows(a, b); });
+    auto h = fb::empty({B, r.out_ch_, H, W}, x.whole.defined() ? x.whole.options() : stats1.mean.options());
+    auto out = shortcut ? fb::empty({B, r.out_ch_, H, W}, h.options()) : x.whole;
+    rs::for_strips("flux2_resnet_conv1", H, [&](const rs::Strip& s) {
         torch::Tensor input;
-        int64_t first = 0;
-        h.narrow(2, r0, r1 - r0).copy_(rs::conv_rows(*r.conv1, H, r0, r1, 1, [&](int64_t a, int64_t b) {
+        Dim first;
+        fb::narrow(h, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(*r.conv1, H, s, 1, [&](const Dim& a, const Dim& b) {
             input = x.rows(a, b);
             first = a;
             return rs::group_norm_rows(input, *r.norm1, stats1, /*silu=*/true);
         }));
         // (conv2(h) is added to this below: shortcut + h, the same sum as forward's h + shortcut)
         if (shortcut)
-            out.narrow(2, r0, r1 - r0).copy_(r.conv_shortcut->forward(input.narrow(2, r0 - first, r1 - r0)));
+            fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(
+                r.conv_shortcut->forward(fb::narrow(input, 2, s.r0 - first, s.r1 - s.r0)));
     });
     if (shortcut) x.release();
     const auto stats2 = rs::group_stats(h, *r.norm2);
-    rs::for_strips(H, [&](int64_t r0, int64_t r1) {
-        out.narrow(2, r0, r1 - r0).add_(rs::conv_rows(*r.conv2, H, r0, r1, 1, [&](int64_t a, int64_t b) {
-            return rs::group_norm_rows(h.narrow(2, a, b - a), *r.norm2, stats2, /*silu=*/true);
+    rs::for_strips("flux2_resnet_conv2", H, [&](const rs::Strip& s) {
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).add_(rs::conv_rows(*r.conv2, H, s, 1, [&](const Dim& a, const Dim& b) {
+            return rs::group_norm_rows(fb::narrow(h, 2, a, b - a), *r.norm2, stats2, /*silu=*/true);
         }));
     });
     return out;
@@ -291,49 +292,60 @@ torch::Tensor resnet_streamed(Flux2VAEResnetImpl& r, RowSource x) {
 
 // conv_norm_out → SiLU → conv_out over the whole of `x`.
 torch::Tensor norm_out_streamed(nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, int out_ch, const torch::Tensor& x) {
-    const auto B = x.size(0), H = x.size(2), W = x.size(3);
+    const auto B = fb::dim(x, 0), H = fb::dim(x, 2), W = fb::dim(x, 3);
     const auto stats = rs::group_stats(x, norm);
-    auto out = torch::empty({B, out_ch, H, W}, x.options());
-    rs::for_strips(H, [&](int64_t r0, int64_t r1) {
-        out.narrow(2, r0, r1 - r0).copy_(rs::conv_rows(conv, H, r0, r1, 1, [&](int64_t a, int64_t b) {
-            return rs::group_norm_rows(x.narrow(2, a, b - a), norm, stats, /*silu=*/true);
+    auto out = fb::empty({B, out_ch, H, W}, x.options());
+    rs::for_strips("flux2_norm_out", H, [&](const rs::Strip& s) {
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(conv, H, s, 1, [&](const Dim& a, const Dim& b) {
+            return rs::group_norm_rows(fb::narrow(x, 2, a, b - a), norm, stats, /*silu=*/true);
         }));
     });
     return out;
 }
 
-// Output rows [r0, r1) of the nearest 2x upsample → conv3x3 of `x`: only the
+// Rows [a, b) of the nearest 2x upsample of `x`: only the source rows they
+// repeat are upsampled.
+torch::Tensor upsampled_rows(const torch::Tensor& x, const Dim& a, const Dim& b) {
+    const auto s0 = plan::floordiv(a, Dim(2)), s1 = plan::floordiv(b + Dim(1), Dim(2));
+    auto doubled = at::upsample_nearest2d(fb::narrow(x, 2, s0, s1 - s0), c10::nullopt,
+                                          std::vector<double>{2.0, 2.0});
+    return fb::narrow(doubled, 2, a - Dim(2) * s0, b - a);
+}
+
+// Output rows `s` of the nearest 2x upsample → conv3x3 of `x`: only the
 // source rows its halo reaches are upsampled.
-torch::Tensor upsample_rows(ConvWrapImpl& up, const torch::Tensor& x, int64_t r0, int64_t r1) {
-    return rs::conv_rows(*up.conv, x.size(2) * 2, r0, r1, 1, [&](int64_t a, int64_t b) {
-        const auto s0 = a / 2, s1 = (b + 1) / 2;   // the source rows rows [a, b) repeat
-        auto doubled = at::upsample_nearest2d(x.narrow(2, s0, s1 - s0), c10::nullopt,
-                                              std::vector<double>{2.0, 2.0});
-        return doubled.narrow(2, a - 2 * s0, b - a);
-    });
+torch::Tensor upsample_rows(ConvWrapImpl& up, const torch::Tensor& x, const rs::Strip& s) {
+    return rs::conv_rows(*up.conv, fb::dim(x, 2) * Dim(2), s, 1,
+                         [&](const Dim& a, const Dim& b) { return upsampled_rows(x, a, b); });
 }
 
 // Nearest 2x upsample → conv3x3 over the whole of `x`, never holding the
 // upsampled (pre-conv) tensor whole.
 torch::Tensor upsample_streamed(ConvWrapImpl& up, const torch::Tensor& x) {
-    const auto B = x.size(0), H2 = x.size(2) * 2, W = x.size(3);
-    auto out = torch::empty({B, up.out_ch_, H2, W * 2}, x.options());
-    rs::for_strips(H2, [&](int64_t r0, int64_t r1) {
-        out.narrow(2, r0, r1 - r0).copy_(upsample_rows(up, x, r0, r1));
+    const auto B = fb::dim(x, 0), H2 = fb::dim(x, 2) * Dim(2), W = fb::dim(x, 3);
+    auto out = fb::empty({B, up.out_ch_, H2, W * Dim(2)}, x.options());
+    rs::for_strips("flux2_upsample", H2, [&](const rs::Strip& s) {
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(upsample_rows(up, x, s));
     });
     return out;
 }
 
-// The upsample of `x` as a source produced on demand, never held: each strip
-// is recomputed from `x` (half the rows, a quarter of the size) when read --
+// The upsample (2x nearest, then conv3x3) of `x` as a source produced on demand,
+// never held: each strip is recomputed from `x` (half the rows, a quarter of
+// the size) when read --
 // twice, by the reading resnet's stats pass and its conv1 pass (about +10
 // TFLOP over a 2048^2 decode, roughly a third more, for about 3 GiB less
 // peak). The two passes read different row ranges, so cuDNN may pick another
 // algorithm for each: the statistics and the values they normalise can differ
 // by rounding (~1e-6 relative), far below what GroupNorm itself resolves.
 RowSource upsampled_source(ConvWrapImpl& up, torch::Tensor x) {
-    RowSource source{x.size(0), up.out_ch_, x.size(2) * 2, x.size(3) * 2, torch::Tensor(), nullptr};
-    source.produce = [&up, x = std::move(x)](int64_t a, int64_t b) { return upsample_rows(up, x, a, b); };
+    RowSource source{fb::dim(x, 0), up.out_ch_, fb::dim(x, 2) * Dim(2), fb::dim(x, 3) * Dim(2), torch::Tensor(), nullptr};
+    // (the reader asks for rows [a, b) already clamped to the tensor: the conv's own halo on each side that is
+    // not an edge of [a, b) is the source's edge exactly when a or b is)
+    source.produce = [&up, x = std::move(x), rows = source.H](const Dim& a, const Dim& b) {
+        const bool first = a == Dim(0), last = b == rows;   // (guards: the reader's strips decide them)
+        return upsample_rows(up, x, rs::Strip{a, b, first, last});
+    };
     return source;
 }
 
@@ -341,25 +353,27 @@ RowSource upsampled_source(ConvWrapImpl& up, torch::Tensor x) {
 // right, then an unpadded conv3x3) over the whole of `x`: output row i reads
 // input rows 2i..2i+2, the last of them the added zero row at the bottom edge.
 torch::Tensor downsample_streamed(ConvWrapImpl& down, const torch::Tensor& x) {
-    const auto B = x.size(0), H = x.size(2), W = x.size(3);
-    const auto Ho = H / 2, Wo = W / 2;
-    auto out = torch::empty({B, down.out_ch_, Ho, Wo}, x.options());
-    rs::for_strips(Ho, [&](int64_t r0, int64_t r1) {
+    const auto B = fb::dim(x, 0), H = fb::dim(x, 2), W = fb::dim(x, 3);
+    const auto Ho = plan::floordiv(H, Dim(2)), Wo = plan::floordiv(W, Dim(2));
+    auto out = fb::empty({B, down.out_ch_, Ho, Wo}, x.options());
+    rs::for_strips("flux2_downsample", Ho, [&](const rs::Strip& s) {
         // Rows [2 r0, 2 r1 + 1): ConvWrap's own bottom pad is past them and
-        // unread, but for the last strip, where it IS the picture's edge.
-        const auto a = 2 * r0, b = std::min<int64_t>(H, 2 * r1 + 1);
-        out.narrow(2, r0, r1 - r0).copy_(down.forward(x.narrow(2, a, b - a)).narrow(2, 0, r1 - r0));
+        // unread, but for the last strip, where it IS the picture's edge (the
+        // rest of the tensor: 2 r1 or 2 r1 + 1 rows).
+        const auto a = Dim(2) * s.r0, b = s.last ? H : Dim(2) * s.r1 + Dim(1);
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(
+            fb::narrow(down.forward(fb::narrow(x, 2, a, b - a)), 2, 0, s.r1 - s.r0));
     });
     return out;
 }
 
 // A plain stride-1 conv3x3 with no norm in front (conv_in) over the whole of `x`.
 torch::Tensor conv_streamed(nn::Conv2dImpl& conv, int out_ch, const torch::Tensor& x) {
-    const auto B = x.size(0), H = x.size(2), W = x.size(3);
-    auto out = torch::empty({B, out_ch, H, W}, x.options());
-    rs::for_strips(H, [&](int64_t r0, int64_t r1) {
-        out.narrow(2, r0, r1 - r0).copy_(rs::conv_rows(conv, H, r0, r1, 1, [&](int64_t a, int64_t b) {
-            return x.narrow(2, a, b - a);
+    const auto B = fb::dim(x, 0), H = fb::dim(x, 2), W = fb::dim(x, 3);
+    auto out = fb::empty({B, out_ch, H, W}, x.options());
+    rs::for_strips("flux2_conv_in", H, [&](const rs::Strip& s) {
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(conv, H, s, 1, [&](const Dim& a, const Dim& b) {
+            return fb::narrow(x, 2, a, b - a);
         }));
     });
     return out;
@@ -501,14 +515,14 @@ torch::Tensor Flux2VAEImpl::encode(const torch::Tensor& x_in) {
     auto mean = h.chunk(2, /*dim=*/1)[0];        // [B, 32, H/8, W/8]
     // Pixel-shuffle 2×2: [B, 32, H/8, W/8] → [B, 128, H/16, W/16].
     // einops: "... c (i pi) (j pj) -> ... (c pi pj) i j"  with pi=pj=2.
-    const int64_t B = mean.size(0), C = mean.size(1);
-    const int64_t Hf = mean.size(2), Wf = mean.size(3);
-    TORCH_CHECK(Hf % 2 == 0 && Wf % 2 == 0,
+    TORCH_CHECK(mean.size(2) % 2 == 0 && mean.size(3) % 2 == 0,
         "Flux2VAE::encode: encoder output spatial dims must be even (got ",
-        Hf, "x", Wf, ")");
-    auto z = mean.reshape({B, C, Hf / 2, 2, Wf / 2, 2})
-                 .permute({0, 1, 3, 5, 2, 4})       // B, C, 2, 2, h, w
-                 .reshape({B, C * 4, Hf / 2, Wf / 2});
+        mean.size(2), "x", mean.size(3), ")");
+    const auto B = fb::dim(mean, 0), C = fb::dim(mean, 1);
+    const auto half_h = plan::floordiv(fb::dim(mean, 2), Dim(2)), half_w = plan::floordiv(fb::dim(mean, 3), Dim(2));
+    auto z = fb::reshape(fb::reshape(mean, {B, C, half_h, 2, half_w, 2})
+                 .permute({0, 1, 3, 5, 2, 4}),      // B, C, 2, 2, h, w
+                 {B, C * Dim(4), half_h, half_w});
     // BN normalize: (x - mean) / sqrt(var + eps). affine=false → no scale/bias.
     auto m = bn->running_mean.reshape({1, -1, 1, 1});
     auto s = torch::sqrt(bn->running_var.reshape({1, -1, 1, 1}) + bn_eps);
@@ -523,14 +537,13 @@ torch::Tensor Flux2VAEImpl::decode(const torch::Tensor& z_in) {
     // Pixel-unshuffle 2×2: [B, 128, h, w] → [B, 32, h*2, w*2].
     // Inverse of: B, C', h, w  with C' = C * 4 → reshape (B, C, 2, 2, h, w)
     // then permute back to (B, C, h, 2, w, 2) → (B, C, h*2, w*2).
-    const int64_t B = z.size(0), C4 = z.size(1);
-    const int64_t hf = z.size(2), wf = z.size(3);
-    TORCH_CHECK(C4 % 4 == 0,
-        "Flux2VAE::decode: z must have C divisible by 4 (got ", C4, ")");
-    const int64_t C = C4 / 4;
-    z = z.reshape({B, C, 2, 2, hf, wf})
-         .permute({0, 1, 4, 2, 5, 3})        // B, C, h, 2, w, 2
-         .reshape({B, C, hf * 2, wf * 2});
+    TORCH_CHECK(z.size(1) % 4 == 0,
+        "Flux2VAE::decode: z must have C divisible by 4 (got ", z.size(1), ")");
+    const auto B = fb::dim(z, 0), C = plan::floordiv(fb::dim(z, 1), Dim(4));
+    const auto hf = fb::dim(z, 2), wf = fb::dim(z, 3);
+    z = fb::reshape(fb::reshape(z, {B, C, 2, 2, hf, wf})
+         .permute({0, 1, 4, 2, 5, 3}),       // B, C, h, 2, w, 2
+         {B, C, hf * Dim(2), wf * Dim(2)});
     auto h = post_quant_conv->forward(z);
     return decoder->forward(h);
 }

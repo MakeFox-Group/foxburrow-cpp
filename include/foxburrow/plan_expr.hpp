@@ -10,9 +10,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace foxburrow::plan {
@@ -140,6 +142,7 @@ private:
     ExprId build_mul(std::vector<ExprId> factors);
     // A term as (coefficient, the rest): 6*x -> (6, x); x -> (1, x); a Const -> (c, kNoExpr).
     std::pair<std::int64_t, ExprId> split_coefficient(ExprId id);
+    std::optional<std::pair<ExprId, std::int64_t>> divide_terms(ExprId a, std::int64_t d);
 
     std::vector<Node> nodes_;
     std::vector<ExprId> args_;

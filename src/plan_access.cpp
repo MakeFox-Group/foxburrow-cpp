@@ -322,18 +322,30 @@ void plan_time_windows(const std::string& name, const Dim& total, const Dim& win
 }
 
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
-                 const std::function<void(const Dim& start, const Dim& length)>& body, RepeatPasses kind) {
+                 const std::function<void(const Chunk&)>& body, RepeatPasses kind) {
     if (chunk.traced_value() <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");
     const auto count = foxburrow::plan::ceildiv(total, chunk);
     const auto passes = count.traced_value();
     plan_repeat(name, count, [&](std::int64_t pass) {
-        if (pass + 1 == passes) {
-            const auto start = (count - Dim(1)) * chunk;
-            body(start, total - start);
+        Chunk piece;
+        piece.first = pass == 0;
+        piece.last = pass + 1 == passes;
+        if (piece.last) {
+            piece.start = (count - Dim(1)) * chunk;
+            piece.length = total - piece.start;
         } else {
-            body(Dim(pass) * chunk, chunk);
+            piece.start = Dim(pass) * chunk;
+            piece.length = chunk;
         }
+        body(piece);
     }, kind);
+}
+
+void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
+                 const std::function<void(const Dim& start, const Dim& length)>& body, RepeatPasses kind) {
+    plan_chunks(name, total, chunk, std::function<void(const Chunk&)>([&](const Chunk& piece) {
+        body(piece.start, piece.length);
+    }), kind);
 }
 
 void plan_region(const std::string& name, const std::function<void()>& body) {

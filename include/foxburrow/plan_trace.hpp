@@ -179,6 +179,9 @@ struct AllocationLink {
 // Called by the Meta allocator for every allocation while a PlanTrace records (asked: aligned bytes).
 AllocationLink on_meta_allocate(std::size_t asked);
 void on_meta_free(const AllocationLink& link) noexcept;
+// Whether `state` is the trace recording on this thread now (an allocation of an ended or another thread's
+// trace is not this trace's).
+bool is_current(const std::shared_ptr<PlanTrace::State>& state) noexcept;
 // The allocation backing a Meta tensor's storage, when it was made by the traced allocator during the
 // active trace (implemented in lora.cpp, which owns the allocator's records).
 std::optional<std::uint32_t> traced_allocation_id(const at::Tensor& tensor);

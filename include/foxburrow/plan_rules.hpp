@@ -11,6 +11,7 @@
 
 #include <ATen/core/ivalue.h>
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>

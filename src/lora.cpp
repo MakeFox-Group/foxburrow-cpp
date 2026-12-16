@@ -4,6 +4,7 @@
 #include "foxburrow/host_parallel.hpp"
 #include "foxburrow/lora_linear_attach.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/plan_trace.hpp"
 #include <ATen/record_function.h>
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/cuda_arena.hpp"
@@ -98,13 +99,16 @@ thread_local std::shared_ptr<MetaPreparationTrace> active_meta_trace;
 thread_local bool resident_bake_planning = false;
 
 class PreparationMetaAllocator final : public c10::Allocator {
+public:
     struct Allocation {
         std::shared_ptr<MetaPreparationTrace> trace;
         std::size_t bytes;
         std::size_t index;   // which of the trace's allocations this is
+        plan::detail::AllocationLink plan_link;   // its record in the recording PlanTrace, if one is
         Allocation(std::shared_ptr<MetaPreparationTrace> owner, std::size_t n)
             : trace(std::move(owner)), bytes(n), index(trace->allocations) {}
         ~Allocation() {
+            plan::detail::on_meta_free(plan_link);
             ++trace->frees;
             trace->note(0x4600000000000000ULL | index);
             // (a free of the trace now open is f<n>; of an earlier trace of this build, g<trace>.<n>;
@@ -151,17 +155,32 @@ public:
             PlanStructureScope::raw("a" + std::to_string(requested) + "/" + std::to_string(bytes));
         if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
         auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
+        allocation->plan_link = plan::detail::on_meta_allocate(requested);
         trace.live += bytes;
         trace.peak = std::max(trace.peak, trace.live);
-        return {nullptr, allocation.release(), [](void* p) { delete static_cast<Allocation*>(p); },
-                c10::Device(c10::DeviceType::Meta)};
+        return {nullptr, allocation.release(), &delete_allocation, c10::Device(c10::DeviceType::Meta)};
     }
+    static void delete_allocation(void* p) { delete static_cast<Allocation*>(p); }
     void copy_data(void* destination, const void* source, std::size_t bytes) const override {
         fallback->copy_data(destination, source, bytes);
     }
 };
 PreparationMetaAllocator preparation_meta_allocator;
 bool preparation_meta_allocator_installed = false;
+}  // namespace
+
+std::optional<std::uint32_t> plan::detail::traced_allocation_id(const at::Tensor& tensor) {
+    if (!tensor.defined() || !tensor.has_storage()) return std::nullopt;
+    const auto& data = tensor.storage().data_ptr();
+    if (data.get_deleter() != &PreparationMetaAllocator::delete_allocation) return std::nullopt;
+    const auto* allocation = static_cast<const PreparationMetaAllocator::Allocation*>(data.get_context());
+    if (!allocation || !allocation->plan_link.linked) return std::nullopt;
+    const auto state = allocation->plan_link.state.lock();
+    if (!plan::detail::is_current(state)) return std::nullopt;
+    return allocation->plan_link.id;
+}
+
+namespace {
 
 struct MetaTraceScope {
     std::shared_ptr<MetaPreparationTrace> previous = active_meta_trace;

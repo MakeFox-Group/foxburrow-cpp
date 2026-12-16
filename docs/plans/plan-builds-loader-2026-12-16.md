@@ -10,11 +10,11 @@ correct every case found, not only the files being edited. Duplicates found so f
 - Copied prep after-edge code: fixed (cacefac2).
 - Four "one host copy per file version" loaders: merged (354eaa04, b0e0efbc).
 - Seven Model<> loaders, each with its own materialise: item 2.
-- The H3 DiT plan prewarm, a one-off std::async in H3TextEncodeStage::run: it must use the same
-  bucketed key as the stage (item 1a).
+- The H3 DiT plan prewarm, a one-off std::async in H3TextEncodeStage::run: deleted by item 1 (the plan
+  becomes an evaluation).
 
 ## 1. Plan builds: ONE plan system for every family
-**The design is docs/plans/design-unified-plan-system-2026-12-16.md (second version). It is NOT signed off:
+**The design is docs/plans/design-unified-plan-system-2026-12-16.md (third version, complete). It is NOT signed off:
 no code for this section is written until the owner signs off on it.**
 
 In short: one trace per code path with every size carrying its formula (our own symbolic layer over the
@@ -27,8 +27,8 @@ Already written and audited:
 Written, to be undone or reused by the design:
 - 85ad69c6 (H3 128 / LTX 1,024 token buckets): the owner rejected planning at a larger size, and the bucket
   plan's operator geometry would not match the job's. The bucket logic is removed; h3_build_pack stays.
-- 93ed4f6c: the plan_cache_store header and the ConvolutionPlan/LinearPlan "prepared with" fields become the
-  disk store of the design's section 4.7.
+- 93ed4f6c: the plan_cache_store header is replaced by the design's section 8 store; the
+  ConvolutionPlan/LinearPlan "prepared with" fields are removed (design section 9).
 
 ### 1c. Audit; fix every in-scope finding
 
@@ -79,8 +79,7 @@ The T2/T3 tests answered "off". Remove the switch and its config handling.
    - **Encode overlap (#2, engine through 488839a9, bot through e3ed9995), never tested yet:** the
      next video starts during the previous one's encode; the lane is kept for the encode; NVENC
      stays open; the bot's ledger is correct.
-   - **Plan builds:** time from stage Ready to plan; DiT plans reused within a bucket; deferred
-     checks run after placement.
+   - **Plan builds:** time from stage Ready to plan; the design's section 12 acceptance list.
    - **Disk plan cache:** restart Glucose; plans load without rebuilding; a changed binary
      invalidates them.
    - **Unified loader:** every family loads, evicts, streams and reloads; no new OOMs and no

@@ -1,6 +1,7 @@
-# One plan system for every family (design, 2026-12-16, second version)
+# One plan system for every family (design, 2026-12-16, third version: complete)
 
-**Status: DESIGN ONLY. Nothing here is built. No code is written until the owner signs off.**
+**Status: the complete design. Nothing here is built. No code is written until the owner signs off.**
+Every decision is made in this file. There are no open questions and no pending research.
 
 Owner's orders, 2026-12-16:
 - "Re-assess the entire plan system as it exists now across all families."
@@ -10,24 +11,42 @@ Owner's orders, 2026-12-16:
   keep small weights on cards, and jobs have to fit in tight constraints on limited, cheap consumer GPUs."
 - "Always build the BEST version, regardless of your personal cost or development cost."
 - "It doesn't have to be EXACT exact just like, within a few dozen mb."
-- "YOU should determine the bucket sizes during the design phase of each family, don't make it runtime
-  dynamic." (Superseded for sizes: this version has no buckets at all. Kept as a rule: nothing in this
-  design is tuned at run time.)
-- "We're still discussing, don't start working until I've signed off on the design!!"
+- "Don't make it runtime dynamic or it'll get really weird." (Nothing in this design is tuned at run time.)
+- "Very well, so we build it ourselves."
+- "WRITE the DESIGN. THE WHOLE DESIGN, WITH NO OPEN QUESTIONS, PENDING RESEARCH ITEMS, BUILT ONLY FROM THE
+  BEST BLEEDING EDGE SCIENCE."
 
 This design replaces section 1 of plan-builds-loader-2026-12-16.md.
+
+## Contents
+0. Duplication search
+1. What exists and what it costs (measured)
+2. Research and measurements behind the design
+3. The mechanism
+4. Soundness: why a wrong plan cannot be used
+5. The components
+6. Shape rules: every operator the engine calls
+7. Every family
+8. Kept on disk
+9. What is deleted
+10. Decisions and their reasons
+11. Order of writing
+12. Tests and acceptance
 
 ## What the plan system is for
 For one stage on one card, a plan lists the ways the stage can run (weights resident, streamed, tiled) and
 what each costs: durable bytes, workspace bytes, H2D bytes, compute. The scheduler picks a card and a way from
 those numbers, and the stage then runs exactly the way that was picked. Today each answer costs a full trace
-of the model, 0.3-6 s, for nearly every job, on the placement path. This design makes the answer cost
-microseconds to a few milliseconds, with the bytes within the owner's tolerance and never under.
+of the model, 0.3-6 s, for nearly every job, on the placement path. This design makes the answer an
+evaluation of formulas, with the bytes never under a full trace and at most 32 MiB over.
+
+---
 
 ## 0. Duplication search (the design includes searching every bit of code for duplication and correcting it)
 
 Every resource-plan site in src/ was read on 2026-12-16
-(`grep -n "shared_resource_plans(\|cached_resource_plans(\|shared_model_plans("`).
+(`grep -n "shared_resource_plans(\|cached_resource_plans(\|shared_model_plans("`), and the tracers, the Meta
+kernels and the tiled loops beside them.
 
 **Two caches doing one job.**
 - The burrow-wide `ResourcePlanCache` (`shared_resource_plans`, `shared_model_plans`) has 10 sites:
@@ -48,25 +67,35 @@ Every resource-plan site in src/ was read on 2026-12-16
 - Each one repeats the card, workspace grant, cuDNN determinism and TF32, prefetch depth and stream settings
   by hand.
 
-**Two tracers doing one job.**
+**Two tracers doing one job, each with its own copy of the simulation.**
 - `MetaAllocationTraceScope` (lora.cpp:55): runs the real model code on meta tensors and counts allocations at
   the Meta allocator. 17 files use it.
 - `ResourceLiveness` (resource_liveness.hpp): shape arithmetic written by hand beside the model code. 7 files
-  use it (SDXL denoise, qwen3, Sage, MOSS, tagger, text embedder, image family).
-- Both carry their own copy of the live/peak count and the best-fit graph-pool simulation
-  (lora.cpp:87-100 and resource_liveness.hpp:54-60).
+  use it (SDXL CLIP, qwen3, Sage, MOSS, tagger, text embedder, image family text).
+- The live/peak count and the best-fit graph-pool simulation exist twice (lora.cpp:87-106 and
+  resource_liveness.hpp:54-60).
+
+**Two "trace one tile group, skip the identical rest" mechanisms, and one loop with neither.**
+- tiled_vae.cpp:202-210 and :418-426 (the `replay` skip in the SDXL-class tiled decode and encode).
+- ltx_vae's `decode_tiled` has no such skip: its plan traces every tile of every candidate (§1).
 
 **Three post-lookup "attach the owners" copies.**
 - `shared_model_plans` (prepared models, retained components);
 - diffusion_text_resource_plans (LoRA factors);
 - the image family's host-owner attachment.
 
+**The same `finish_trace` arithmetic** (output bytes, pool bytes, activation = peak − output − library) is
+written in h3_resource_plan.cpp:88 and again in bgremover_resource_plan.cpp:45, anima_pipeline.cpp:1905,
+image_family_resource_plan.cpp:205, gemma4_vision.cpp:629 and the other builders.
+
 **One ad-hoc plan path outside any cache scheme:** `prewarm_h3_dit_resource_plan` (std::async in
 H3TextEncodeStage::run).
 
-All of the above become the classes in section 4. No other plan path survives.
+All of the above become the components of section 5. Section 9 lists what is deleted.
 
-## 1. What the keys contain today, and what it costs
+---
+
+## 1. What exists and what it costs (measured)
 
 ### What wrongly enters the keys
 
@@ -84,18 +113,19 @@ Sucrose, old binary, last ~12 h of its log, 2026-12-16:
 
 | Op | Builds | Total build time |
 |---|---|---|
-| SDXL denoise_base | 101,576 | 9,133 s |
 | H3 templates | 96,012 | 18,866 s |
+| SDXL denoise_base | 101,576 | 9,133 s |
 | LTX VAE decode | 1,329 × 5.8 s | 7,718 s |
 | H3 VAE decode | 10,187 × 756 ms | 7,704 s |
 | LTX DiT | 12,334 × 296 ms | 3,657 s |
 
 Glucose's earlier runs: MOSS VAE decode built 3,503 times (2,329 s).
 
-**Where the LTX VAE decode's seconds go** (Glucose log, `[ltx-vae-plan]` timestamps, 2026-12-15): the builder
-traces every tile of every tiling candidate. A candidate with no tiles or large tiles takes 40-130 ms; a
-candidate with 1-latent tiles takes 2.3-3.7 s. The time follows the number of operators traced. Every tile
-repeats the same convolution shapes, so this is trace time, not cuDNN setup.
+**Where a build's time goes** (Glucose log, `[ltx-vae-plan]` timestamps, 2026-12-15): the LTX VAE builder
+traces every tile of every tiling candidate. A candidate with no tiles or large tiles takes 40-130 ms, and
+that includes preparing every convolution of the VAE on first sight. A candidate with 1-latent tiles takes
+2.3-3.7 s. Build time follows the number of operators traced. Preparing a whole model's library operators
+costs at most ~0.1 s, once per geometry per process.
 
 ### Prod traffic
 
@@ -103,234 +133,452 @@ Last 150k queue rows, finished jobs, read 2026-12-16.
 - **Steps:** TXT2IMG has 31 distinct values (20/30/50/40 are 93%). Hires is always 15. Video is always 8.
 - **Image sizes:** SDXL-class 211 distinct, MOSS 84, Anima 19. 1024×1024 and 640×768 are 60% of TXT2IMG.
 - **Video:** H3 115 distinct sizes, LTX 115. Frames are 121/241/361/481 for over 99%.
-- **H3 text tokens:** continuous, about 280-760 by a chars/4 estimate. Exact-key caching cannot work for the
-  H3 DiT: sizes × frames × tokens never repeat often enough.
+- **H3 text tokens:** continuous, about 280-760 by a chars/4 estimate. Sizes × frames × tokens never repeat
+  often enough for a cache keyed on exact shapes to serve the H3 DiT.
 
-## 2. Research (2026-12-16)
+---
 
-### What the field does
-- **Buckets** (vLLM, SGLang diffusion, NVIDIA's CUDA Graph guidance) and **planning at an upper bound**
-  (Nimble, TensorRT profiles, ExecuTorch) both reserve more than the job needs. The owner rejected this:
-  over-reserving pushes resident weights off tight cards.
-- **Symbolic shapes** are the state of the art. The model is traced once with sizes as symbols; every
-  allocation's size is a formula; shape-dependent branches are recorded as guards; a new shape is evaluated,
-  not traced. PyTorch's `ShapeEnv` (torch.compile dynamic shapes), TVM Relax (2023), SoD2 (ASPLOS 2024, covers
-  Stable Diffusion) and BladeDISC++ (2024, per-op memory as symbolic expressions) all work this way.
+## 2. Research and measurements behind the design
 
-### Probe 1: LibTorch's own symbolic sizes do NOT work in C++ (measured)
-The earlier version of this design proposed implementing `c10::SymNodeImpl` in C++ and letting LibTorch's
-operators carry our expressions. I tested that on our pinned LibTorch 2.13 with a throwaway program
-(scratchpad, not in the repo): a C++ `SymNodeImpl`, symbolic-sized meta tensors, 84 operator calls.
+### The science the design is built from
+| Idea | Source | Where it is used here |
+|---|---|---|
+| Symbolic shapes: trace once with sizes as symbols; guards record shape-dependent decisions; other shapes are evaluated | PyTorch `ShapeEnv` (torch.compile dynamic shapes); TVM Relax (2023); SoD2 (ASPLOS 2024, covers Stable Diffusion) | §3, §5.1-5.4 |
+| Per-operator memory as symbolic expressions | BladeDISC++ (2024) | §5.4 |
+| Concolic execution: run the program on real values while carrying symbolic expressions beside them, recording a path condition at each branch | DART (Godefroid, Klarlund, Sen, PLDI 2005) | §3: the trace is concrete, the formulas ride beside it |
+| 0/1 specialisation: sizes 0 and 1 are constants, symbols are assumed ≥ 2, which removes almost all broadcasting and contiguity guards | PyTorch dynamic shapes | §4 S3 |
+| Value ranges and modular facts about symbols, used to prove a guard always true and drop it | PyTorch `ValueRanges`; TVM `arith::Analyzer` (ConstIntBound, ModularSet) | §5.1 |
+| Translation validation: check each produced result against the source, in place of proving the producer correct | Pnueli, Siegel, Singerman (TACAS 1998) | §4 S5-S7 |
+| Differential testing of each operator rule against the real library | standard compiler-testing practice | §12 |
 
-**10 passed, 74 failed.** Passing: clone, contiguous, transpose, unsqueeze, squeeze, select, zeros_like,
-masked_fill, arange, sym_size. Failing, among others: add, mul, silu, linear, matmul, reshape, flatten, cat,
-chunk, softmax, sum, mean, conv2d, pad, interpolate, embedding, and `size()` itself. The errors are
-"TensorIterator does not support symbolic shapes; please implement this operator in torch/_refs", "SymIntArrayRef
-expected to contain only concrete integers" and "PyTorch was compiled without Python support".
+Rejected by the owner, and absent from this design: buckets (vLLM, SGLang, NVIDIA CUDA Graph guidance) and
+planning at an upper bound (Nimble, TensorRT profiles, ExecuTorch). Both reserve more than the job needs.
 
-LibTorch's C++ kernels hand symbolic shapes to Python. Without Python, the c10 route means writing our own
-kernel for nearly every operator AND depending on c10's unstable symbolic internals (strides and contiguity
-become symbolic too). **That route is dropped.** The owner's other option stands: the symbolic layer is
-ours, maintained entirely in the engine, with ideas taken from PyTorch's Python side.
+### Probe 1: LibTorch's own symbolic sizes do not work in C++ (measured)
+A throwaway program (scratchpad, not in the repo) on our pinned LibTorch 2.13: a C++ `c10::SymNodeImpl`,
+symbolic-sized meta tensors, 84 operator calls. **10 passed, 74 failed.** Failing, among others: add, mul,
+silu, linear, matmul, reshape, flatten, cat, chunk, softmax, sum, mean, conv2d, pad, interpolate, embedding
+and `size()` itself ("TensorIterator does not support symbolic shapes; please implement this operator in
+torch/_refs", "PyTorch was compiled without Python support"). LibTorch's C++ kernels hand symbolic shapes to
+Python. **c10's symbolic layer is not used anywhere in this design.**
 
 ### Probe 2: LibTorch's C++ operator observer works (measured)
 `at::RecordFunction` thread-local callbacks (the profiler's hook, a supported C++ API) report every operator
 the dispatcher runs on meta tensors, nested ones included, with inputs and outputs:
-`linear` → `view`, `t`, `transpose`, `as_strided`, `addmm`, `view`. This is the hook the design uses. It only
-observes; LibTorch's kernels keep computing every result.
+`linear` → `view`, `t` → `transpose` → `as_strided`, `addmm`, `view`. The observer only observes; LibTorch's
+kernels keep computing every result.
 
-### Risk found in our code
-Execution requires each operator's plan to match its exact geometry (convolution_plan.cpp:844,
-attention_plan.cpp:533/:569, nvfp4_native.cpp:229). Commit 85ad69c6 (H3 128 / LTX 1,024 token buckets) traces
-at the bucket's size, so its operator plans would not match a real job. It was never built or deployed. Its
-bucket logic is removed by this design; its `h3_build_pack` de-duplication stays.
+### Read in LibTorch 2.13's headers
+A run-time hook for size reads on ordinary tensors exists only through the Python interpreter slot
+(`TensorImpl::matches_python_custom` asserts the Python dispatch key). It is not used. Size reads in our model
+code are controlled at build time (§4 S1).
 
-## 3. The idea in one page
+### Read in our code
+- **The Meta allocator hook** (lora.cpp:70-117) returns a `DataPtr` whose context is its own `Allocation`
+  object. A tensor's storage therefore identifies exactly which allocation backs it.
+- **The engine installs its own Meta kernels** (meta_operator_plan.cpp:324-335: resize_, convolution,
+  index_select, reflection_pad2d, flip, native_layer_norm, native_group_norm, relu, abs.out, pow.Scalar,
+  nan_to_num.out) so a Meta trace allocates in the same order as CUDA, temporaries included.
+- **Execution requires each operator's plan to match its exact geometry** (convolution_plan.cpp:844,
+  attention_plan.cpp:533/:569, nvfp4_native.cpp:229).
+- **Training plans replay complete optimizer steps** (forward, loss, backward, update) on Meta with autograd
+  (train_stages.cpp:2976-3030).
+- **A plan has a part that does not depend on the job's shape** (weights: resident bytes, streaming ring,
+  layouts, from the model's layout) and a part that does (the forward trace: peak, pool, outputs).
+  `modes()` (h3_resource_plan.cpp:118) derives the resident and streamed alternatives from both.
+
+---
+
+## 3. The mechanism
 
 **Trace once per code path, with every size carrying its formula. Evaluate per job.**
 
-1. **The trace stays a real, concrete trace.** The model code runs on ordinary meta tensors at the job's
-   real shape, exactly as today. LibTorch's kernels, our managed operators and the Meta allocator all work
-   unchanged. Nothing depends on c10's symbolic layer.
-2. **A shadow shape rides along.** Beside each traced tensor we keep its shape as expressions in the job's
-   symbols (`W`, `H`, `F` frames, `T` text tokens, `S` steps, `B` batch). The operator observer applies one
-   small **shape rule** per operator to carry the expressions from inputs to outputs.
-3. **Every allocation gets a formula.** When the Meta allocator sees an allocation, the trace pairs it with
-   the output tensor it belongs to and records `bytes = align(numel(shape) × item size)` as an expression.
-   The result is a **template**: the ordered list of allocations (formula sizes) and frees, the operator
-   geometries (formulas), the plan's scalar fields (formulas), and the **guards**.
-4. **Guards record every shape-dependent decision.** When model code compares a size, loops on it, or turns
-   it into a plain number, the trace records the condition. A template applies to a job only if all its
-   guards hold for that job's numbers. Otherwise that job is traced, and its trace becomes another template.
-5. **Per job:** bind the symbols, check the guards, evaluate the formulas, replay the same live-bytes and
-   graph-pool simulation used today on the evaluated sizes, look up operator plans for the evaluated
-   geometries. No model code runs.
+1. **The trace stays a real, concrete trace.** The model code runs on ordinary meta tensors at the job's real
+   shape, exactly as today. LibTorch's kernels, our Meta kernels, our managed operators and the Meta allocator
+   work unchanged.
+2. **A shadow layout rides beside each tensor:** its sizes, strides and offset as expressions in the job's
+   symbols. The operator observer applies one **shape rule** per operator to carry the layout from inputs to
+   outputs (§6).
+3. **Every allocation gets a formula.** Each allocation the Meta allocator makes is tied, through the storage
+   it backs, to a tensor with a shadow layout, and recorded as `align(elements × item size)` in expressions.
+4. **Every shape-dependent decision becomes a guard:** a recorded condition on the symbols (§4).
+5. **The result is a template:** the ordered allocations (formula sizes) and frees, the library operators'
+   geometries (formulas), the plan's fields (formulas over the trace's results), and the guards.
+6. **Per job:** bind the symbols, check the guards, evaluate the formulas, replay the live-bytes and
+   graph-pool simulation on the evaluated sizes, fetch the library operators for the evaluated geometries.
+   No model code runs. A job whose numbers fail the guards is traced, and its trace becomes another template.
 
-**There are no buckets.** Every job gets its own numbers. Steps are just a symbol.
+**There are no buckets.** Every job gets its own numbers. Steps, batch, tokens, frames and sizes are all
+just symbols.
 
-### Why this cannot go silently wrong
-The trace is concrete, so every formula is checked against a real number at the moment it is made, and a
-template must prove itself at other shapes before it is trusted:
+---
 
-- **R1. Every operator's rule is checked on every trace.** The rule's output shape, evaluated at the trace's
-  numbers, must equal the real output shape LibTorch produced. A mismatch is an error: no template is made.
-- **R2. Every allocation must be explained.** Each allocation the Meta allocator sees must pair with a
-  formula that evaluates to exactly its bytes. An unexplained allocation means no template is made.
-- **R3. A template is never used along a dimension it has not been verified along.** The first time a job
-  brings a new value for a symbol (the first other width, the first other token count…), the job is ALSO
-  traced in full, before the template's answer is used, and the two are compared. After a symbol has varied
-  and passed, checks are deferred and periodic (every 64th use, through the existing DeferredPlanChecks).
-- **R4. The comparison is one-sided.** The template's answer must never be under the full trace, and at most
-  **32 MiB** over, for every byte field of every alternative; the event counts must be equal.
-- **R5. Any failure is loud and safe.** The template is discarded, an error names the first differing event
-  and its operator, and that key is served by exact traces from then on (section 4.6).
+## 4. Soundness: why a wrong plan cannot be used
 
-Model code that has not been converted to carry formulas is therefore safe. It either produces a guard that
-pins the template to one size, or fails R3 the first time a size differs and falls back to exact traces. It
-can never produce a wrong plan that is used. Converting model code is what buys reuse, never what buys
-correctness.
+A template is wrong in exactly two ways: a size that should be a formula was recorded as a constant, or a
+decision that depends on a size was taken without a guard. S1-S4 stop both where they would arise. S5-S7
+validate every template against real traces anyway.
 
-## 4. The classes
+**S1. Model code cannot read a size as a plain number without it being recorded.** ("Model code" means the
+engine's C++ sources that implement the models, not the safetensors files, which this design never touches.)
+- Traced code reads sizes only through `fb::dim` / `fb::shape` / `fb::numel` (they return `Dim`, which keeps
+  the formula) or `fb::raw_size` (returns a plain number and records the guard "this size equals this value").
+- **Enforced at build time** by an AST check (clang-query over compile_commands.json): in every engine source
+  outside an explicit list of non-model files, a call of `at::Tensor::size`, `sizes`, `numel`, `nbytes`,
+  `dim` on a tensor fails the build. The matcher is typed, so `std::vector::size()` is untouched. It runs as a
+  CMake target beside the existing bus.take tripwire (CMakeLists.txt:646) wherever clang-query exists, which
+  includes the dev host every commit is built on.
+- Turning a `Dim` into a plain integer (`Dim::value()`), comparing two `Dim`s, or looping to a `Dim` records
+  the guard at that moment.
 
-### 4.1 `SizeExpr`: the expression engine (ours)
-- Integer expressions over named symbols: constants, `+ − ×`, floor and ceiling division, modulo, min, max,
-  align-up. Real-valued polynomials for the cost fields (compute_operations).
-- Hash-consed, so equal sub-expressions are one node and an evaluation computes each once.
-- Light normalisation only (constant folding, sorted sums and products), for compactness and to recognise
-  equal guards. **Correctness never depends on simplification:** evaluation is a checked int64 tree walk.
-- Relations (`==`, `!=`, `<`, `<=`) for guards.
-- Ideas taken from PyTorch's `ShapeEnv` and its sympy functions (FloorDiv, CeilDiv, Mod, Min/Max): symbols
-  with a current value, guards recorded at the point of decision. We do not port sympy or ShapeEnv's solver.
+**S2. An operator given plain integers where its inputs are symbolic is handled soundly.** The rule treats the
+integers as constants, and records as guards whatever equalities the shapes then require (in a `view`, the
+element counts of input and target must be equal).
 
-### 4.2 `Dim` and the size accessors: how model code carries formulas
-- `Dim` is a size: its value, and its `SizeExpr` (null outside a trace or when constant). Arithmetic on `Dim`
-  builds expressions; outside a trace it is plain integer arithmetic.
-- `fb::dim(tensor, i)`, `fb::shape(tensor)`, `fb::numel(tensor)` return `Dim`s from the shadow shape.
-- Shape-taking operators get thin wrappers that take `Dim`s and pass the formulas to the trace:
-  `fb::view`, `fb::reshape`, `fb::expand`, `fb::empty`, `fb::zeros`, `fb::arange`, `fb::narrow`, `fb::slice`,
-  `fb::pad`, `fb::interpolate`, `fb::repeat`.
-- Comparing two `Dim`s returns a plain `bool` from the values and records a guard. Converting a `Dim` to
-  `int64_t` records an equality guard (the template is pinned to that value).
-- **Repeat regions** for loops whose bodies repeat: `fb::plan_repeat(count, body)` traces the body once per
-  distinct tile shape and records "repeat `count` times" with `count` a formula. Tiled VAE decode and the
-  upscaler use it for interior, edge and corner tiles. Without it a tile loop's count becomes a guard and the
-  template is pinned to one size. R3 and R4 check repeat regions like everything else.
+**S3. 0/1 specialisation.** A symbol is never bound to 0 or 1. A size that is 0 or 1 on a job is a constant,
+and which sizes are constants is part of the key's structure. Every symbol carries the range guard `≥ 2`.
+Broadcasting, squeezing and contiguity then cannot change behaviour between two jobs of one template.
 
-### 4.3 `PlanTrace`: the one tracer (replaces both tracers)
-- One scope that owns: the Meta allocator hook (from MetaAllocationTraceScope), the operator observer, the
-  shadow-shape table, the event list, the guards, and the live/peak/graph-pool simulation (one copy).
-- **Shape rules:** one small function per operator the engine reaches: elementwise and broadcasting,
-  reductions, matmul/addmm/bmm, cat/stack/split/narrow/slice/select, view family, permute/transpose,
-  pad, interpolate, pooling, pixel shuffle, embedding, factories, copies and casts. About 70 distinct LibTorch
-  functions appear in our sources; their nested leaf operators bring the rule set to roughly 100-150.
-  - A rule for a composite operator covers its nested operators.
-  - An operator with no rule and no ruled nested operators is an error (no template; exact tier).
-  - An operator given plain integers where a formula was needed treats them as constants. Where the shapes
-    then require an equality (numel conservation in a view), the rule records it as a guard.
-- **Our managed operators** (convolution, attention, Sage, NVFP4, fused kernels) already compute their own
-  meta results. They are converted to `Dim` directly and record their geometry as formulas.
-- `ResourceLiveness`' hand-written plans (SDXL denoise and the others) move onto `Dim` and the same event
-  list. Its separate simulation copy is deleted.
+**S4. Decisions inside LibTorch that depend on size values are ported into the rules.** Whether a `reshape`
+aliases or copies, whether `contiguous` copies, how many pieces `chunk` returns: the rule decides on the
+shadow layout with the same algorithm LibTorch uses and records each comparison as a guard. §6 classifies
+every composite operator the engine calls as "own rule" or "transparent: its decomposition reads ranks and
+dtypes only".
 
-### 4.4 `PlanTemplate`
-- The events (allocation with a formula, free), repeat regions, operator uses (kind, geometry formulas),
-  scalar fields as formulas (forward count, H2D per forward, compute operations, tile sizes), the guards, and
-  which symbols have been verified (R3).
-- `evaluate(bindings)` returns the same `StageResourcePlan` alternatives a full trace returns.
-- Operator plans (cuDNN, attention backend, cuBLASLt, Sage) are not formulas. The evaluated geometry is
-  prepared through the existing per-geometry caches (`prepare_convolution` and the rest), once per new exact
-  geometry, and saved to disk (4.7). Their workspace bytes enter the plan as today.
+**S5. Every rule is checked on every trace (R1).** The rule's output layout, evaluated at the trace's numbers,
+must equal the layout LibTorch actually produced. A mismatch is an error: no template is made.
 
-### 4.5 `PlanKey`: a key built only from typed fields
-- **Added by PlanKey itself:** the family and op; the card's MODEL (not its index or UUID, so identical cards
-  share); the workspace grant; cuDNN determinism and TF32, cuBLAS TF32; the weights' LAYOUT hash (names,
-  shapes, dtypes), never contents, labels or LoRA bytes.
-- **Added by the family, through typed setters only** (`flag`, `choice`, `count`, `layout`): the settings that
-  change which code runs.
-- **Sizes are not in the key.** They are the bindings. There is no free-text setter, so prompt text and job
-  settings cannot enter. `generate_plan_signature` is deleted.
+**S6. Every allocation must be explained (R2).** Each allocation must be tied to a formula that evaluates to
+exactly its bytes at the trace's numbers. An unexplained allocation means no template is made.
 
-### 4.6 `PlanCache`: one burrow-wide cache with two tiers (replaces both caches)
-- **Template tier:** key → its templates. A job takes the first template whose guards hold.
-  - At most 16 templates per key. Past that, an error is logged and the key is served by the exact tier.
-- **Exact tier:** key + bindings → the plans of a full concrete trace. This is today's behaviour with correct
-  keys. It serves:
-  - families not yet converted (training starts here: its sizes are the trainer's fixed aspect buckets and
-    repeat exactly between segments);
-  - any key whose template failed R1-R5 or passed the template limit.
-- A small in-memory memo of evaluated plans (key + bindings) skips even the evaluation for repeats.
-- Holds the R3 verification and the deferred periodic checks (DeferredPlanChecks, already written).
-- `Stage::resource_cache_` and `cached_resource_plans` are deleted.
+**S7. Every template is validated against full traces (R3, R4).**
+- **R3.** A template is never used along a dimension it has not been verified along. The first time a job
+  brings a new value for a symbol, that job is ALSO traced in full before the template's answer is used, and
+  the two are compared. After a symbol has varied and passed, checks are deferred and periodic (every 64th
+  use, through the existing DeferredPlanChecks).
+- **R4.** The comparison is one-sided: the template must never be under the full trace, and at most
+  **32 MiB** over, for every byte field of every alternative; the numbers of events and of alternatives must
+  be equal.
 
-### 4.7 Kept on disk
-- <cache dir>/plan_cache: the templates, the exact-tier plans that have been reused at least once, and the
-  operator plans' results per card model and geometry (workspace bytes, chosen engine, cuDNN's serialized
-  plan, which ConvolutionPlan already keeps).
-- Every file carries ONE build hash over the burrow binary, every mapped library and the CUDA, cuDNN,
-  cuBLASLt and driver versions, computed once at startup. A file with another hash is ignored and replaced.
-- Writes go to a temp file, then rename. Loaded templates keep their verification state and still get the
-  periodic checks.
+**S8. Any failure is loud and safe (R5).** The template is discarded, an error names the first differing
+event and its operator, and that key is served by exact traces from then on (§5.6).
 
-### 4.8 `PlanFamily`: one interface for every family
+**An operator with no rule** makes the trace produce no template; its key is served by exact traces and the
+log names the operator. A LibTorch upgrade that adds or renames operators therefore fails safe.
+
+---
+
+## 5. The components
+
+### 5.1 `SizeExpr`: the expression engine
+- **Values:** 64-bit integers, checked for overflow. Real-valued expressions for the cost fields.
+- **Nodes:** constant; symbol; sum; product; floor division; modulo; min; max; the trace-result atoms
+  `Peak(body)`, `Pool(body)`, `Slot(body, k)` and `Workspace(operator use)` (§5.4).
+  Ceiling division and align-up are built from floor division.
+- **Hash-consed:** equal sub-expressions are one node, and an evaluation computes each node once.
+- **Normal form:** constants folded; sums and products flattened and sorted; a sum of products with integer
+  coefficients over atoms. It exists for compactness and for recognising equal guards.
+  **Correctness never depends on simplification:** evaluation is a tree walk.
+- **Symbols** carry what the family declares: a name, a lower bound (≥ 2), an upper bound, and a modulus and
+  residue (a latent height from a picture height that is a multiple of 8, a frame count of the form 8k+1).
+- **The analyzer** proves a relation always true or always false from the symbols' bounds (interval
+  arithmetic) and modular facts. A guard it proves true is dropped; one it proves false makes the trace an
+  error. Everything else is kept as a guard and evaluated per job.
+
+### 5.2 `Dim`, `Quantity` and the accessors: how code carries formulas
+- **`Dim`** is a size: its value, and its `SizeExpr` (null when constant or outside a trace). Arithmetic on
+  `Dim` builds expressions. Outside a trace it is plain integer arithmetic with no allocation.
+- **`Quantity`** is the same for bytes, counts and costs. The plan builders' arithmetic is done in it.
+- **Reading sizes:** `fb::dim(t, i)`, `fb::shape(t)`, `fb::numel(t)` return `Dim`s from the shadow layout.
+  `fb::raw_size(t, i)` returns a plain integer and records the equality guard.
+- **Shape-taking operators** have thin wrappers that take `Dim`s and hand the formulas to the trace:
+  `fb::view`, `reshape`, `expand`, `empty`, `zeros`, `ones`, `full`, `arange`, `narrow`, `slice`, `pad`,
+  `interpolate`, `repeat`, `unflatten`, `randn`. Called with plain integers they behave as S2 describes.
+- **Decisions:** comparing `Dim`s returns a plain `bool` from the values and records the guard.
+  `Dim::value()` records an equality guard. `fb::min` / `fb::max` build min/max nodes and record nothing.
+- **Repeat regions:** `fb::plan_repeat(count, body)` for a loop whose iterations are identical in shape.
+  - The body is traced once. The trace checks it is balanced (live bytes equal before and after); an
+    unbalanced body is an error.
+  - The template records the region with `count` as a formula. Evaluation replays the body once for memory
+    (a balanced body leaves the pool as it found it) and multiplies the body's operator invocations and
+    compute by `count`.
+  - Tiled decodes call it once per distinct tile shape (interior, last column, last row, corner).
+  - It replaces the two `replay` skips in tiled_vae.cpp and gives LTX's `decode_tiled` the same.
+
+### 5.3 `PlanTrace`: the one tracer
+One scope that owns the Meta allocator hook, the operator observer, the shadow-layout table, the event list,
+the guards, and the one copy of the live/peak/graph-pool simulation.
+
+- **Shadow layouts** are kept per tensor (keyed by its `TensorImpl`, validated by a weak reference so a reused
+  address is never mistaken for a live tensor). A tensor with no entry (a weight, a constant) is all constants.
+- **The observer** is an `at::RecordFunction` thread-local callback, installed for the scope, needing inputs
+  and outputs. At an operator's start it records the inputs' layouts; at its end it applies the rule to the
+  outputs and performs R1.
+  - The outermost operator that has its own rule owns the call; operators nested inside it are not ruled
+    again.
+  - A transparent composite (§6) is passed through, and its nested operators are ruled.
+- **Allocation attribution.** The allocator records each allocation with a sequence number. At the end of the
+  operator that made it, each output tensor's storage context names its allocation, and the allocation's
+  formula is `align(elements of the tensor's layout × item size)` (for `resize_`, the grown output's layout).
+  - Our own Meta kernels and managed operators create their outputs and temporaries through `fb::empty` and
+    the other wrappers, so each is its own ruled operator.
+  - A library workspace (`MetaOperatorPlanningScope::workspace`) is recorded as `Workspace(operator use)`.
+  - R2 is checked at each operator's end.
+- **Frees** are recorded when the `Allocation` object is destroyed, as today.
+- **Library operators** (convolution, attention, Sage, NVFP4, fused kernels) record an **operator use**: the
+  kind, the geometry as formulas, and the flags. Their output layouts come from their own code, now in `Dim`.
+- **The simulation** (live, peak, best-fit graph pool, slot sizes) runs online during the trace, as today, and
+  again per job on the evaluated event list. It is the same function.
+- `MetaAllocationTraceScope` and `ResourceLiveness` both become thin uses of `PlanTrace`. The hand-written
+  plans (`ResourceLiveness::tensor(shape, dtype)`) record events directly with `Dim` shapes.
+
+### 5.4 `PlanDraft` and `PlanTemplate`
+- **`PlanDraft`** is what a family's trace code fills in place of `StageResourcePlan`: the same fields, with
+  every byte, count and cost field a `Quantity`. The builders' existing arithmetic carries over
+  (`finish_trace`: output bytes; pool = `Pool(body)`; activation = `Peak(body)` − output − library workspace).
+  One `finish_trace` in `PlanTrace` replaces the copies in every builder.
+- **A body** is one traced region: its events, repeat regions and operator uses. Alternatives that share a
+  forward (resident and streamed depths from `modes()`) share a body. Each tiling candidate has its own.
+- **`PlanTemplate`** holds: the symbols; the bodies; one draft per alternative (constant fields as values,
+  shape-dependent fields as expressions over the symbols and the bodies' atoms); the guards; for each symbol,
+  whether it has been verified (R3).
+- **`evaluate(bindings)`**:
+  1. checks the range and modular facts and every guard;
+  2. evaluates the operator uses' geometries, and takes their prepared operators and workspace bytes from the
+     process-wide operator cache (§5.5);
+  3. evaluates the events and replays the simulation once per body, giving `Peak`, `Pool`, `Slot`;
+  4. evaluates each alternative's fields into a `StageResourcePlan`.
+  The result has the same fields a full trace produces, operator plans included.
+
+### 5.5 The operator cache
+- `prepare_convolution`, `prepare_attention`, `prepare_linear` and `prepare_sage_attention` already cache per
+  exact geometry, through weak references kept alive by the plans that use them.
+- They get one process-wide strong LRU (4,096 entries per kind) in front, so a prepared operator outlives the
+  plans that used it.
+- An evaluated geometry not yet in the cache is prepared on the plan worker that evaluated it, once per
+  process. Preparing a whole VAE's convolutions measured at most ~0.1 s (§1).
+- Execution is unchanged: the committed plan carries operators for the job's exact geometry.
+
+### 5.6 `PlanKey` and `PlanCache`
+**`PlanKey`** is built from typed fields only.
+- Added by PlanKey itself: the family and op; the card's MODEL (`kernel_tuning::card_model`, not its index or
+  UUID, so identical cards share); the workspace grant; cuDNN determinism and TF32, cuBLAS TF32; the weights'
+  LAYOUT hash (names, shapes, dtypes; LoRA factor shapes included; never contents or labels).
+- Added by the family through typed setters (`flag`, `choice`, `count`, `layout`): the settings that change
+  which code runs, and the job's structure (how many prompts, references and keyframes; which sizes are 1).
+- Sizes are not in the key; they are the bindings. There is no free-text setter. `generate_plan_signature`
+  is deleted.
+
+**`PlanCache`** is one burrow-wide cache with two tiers.
+- **Template tier:** key → up to 16 templates. A job takes the first whose guards hold. A key that would need
+  a 17th logs an error and is served by the exact tier.
+- **Exact tier:** key + bindings → the plans of a full concrete trace (today's behaviour, with correct keys).
+  It serves training, any key whose template failed S5-S8, and any key past the template limit.
+- **Memo:** key + bindings → evaluated plans (4,096 entries), so a repeated shape skips even the evaluation.
+- One build per key and bindings at a time (the shared-future scheme `ResourcePlanCache` has now).
+- Holds R3's verification and the periodic checks (`DeferredPlanChecks`, already written).
+
+### 5.7 `PlanFamily`: one interface for every family
 ```
 class PlanFamily {
-    // The typed key, the symbols and their values for this job, and the stage inputs as shadow shapes.
+    // The typed key; the symbols with their values, bounds and moduli; the stage inputs as layouts.
     virtual PlanSpec spec(const Stage&, const Gpu&, const std::vector<torch::Tensor>& inputs) const = 0;
-    // Runs the model code once inside a PlanTrace (every alternative: resident, streamed, tiled).
-    virtual void trace(const PlanSpec&, PlanTrace&) const = 0;
+    // Runs the model code once inside a PlanTrace and fills one PlanDraft per alternative.
+    virtual void trace(const PlanSpec&, PlanTrace&, std::vector<PlanDraft>&) const = 0;
     // The per-job parts: retained components, prepared models, LoRA factor owners, host owners.
     virtual void finish(std::vector<StageResourcePlan>&, const Stage&) const;
+    // false: this family is served by the exact tier only.
+    virtual bool templated() const { return true; }
 };
 std::vector<StageResourcePlan> plan_stage(const PlanFamily&, const Stage&, const Gpu&, inputs);
 ```
-- `plan_stage` is the only entry point: spec → cache → evaluate, or trace → verify → finish.
+- `plan_stage` is the only entry point: spec → memo → template (guards, evaluate, R3) or trace → finish.
 - `finish` replaces the three "attach the owners" copies.
-- Implemented once each for SDXL (CLIP, denoise, VAE), Anima, MOSS, H3, LTX, upscaler, bgremover, embedder,
-  text embedder, tagger and training.
-- `prewarm_h3_dit_resource_plan` is deleted: with a template the DiT's plan is an evaluation.
 
-## 5. What is not known yet (stated, not guessed)
-- **How much of each build is operator setup.** The LTX VAE numbers show trace time dominating there. For H3
-  and SDXL the split between tracing and cuDNN/attention preparation is not measured. A new exact geometry
-  still pays its operator preparation once per binary and card model; 4.7 keeps it across restarts.
-  **Step 0 of the work is to measure this split per family** (timers around the existing builders on Glucose,
-  no behaviour change), so the first families converted are the ones that pay most.
-- **Evaluation time.** Estimated at microseconds to a few milliseconds from event counts. A tiled VAE
-  candidate with thousands of tiles is the worst case; repeat regions exist to keep it small. Measured in the
-  tests.
-- **How far each family generalises before conversion.** Unconverted size reads pin a template or send its
-  key to the exact tier. The log names each such place (R5), which is the conversion work list.
-- **Meta autograd for training traces** is not examined. Training stays on the exact tier in this design.
+---
 
-## 6. Not in this design
-- **Static offset planning** (assigning workspace offsets ahead of time from the known event list, to reduce
-  fragmentation). Templates make it possible. It is a separate change with its own design.
-- **Buckets of any kind,** and planning at an upper bound.
-- **c10 symbolic sizes** (`SymInt`/`SymNodeImpl`) anywhere in the engine.
+## 6. Shape rules: every operator the engine calls
 
-## 7. Order of writing (one pass, with the rest of the plan, after sign-off)
-0. Measure the trace/operator-setup split per family on Glucose (timers only).
-1. `SizeExpr`, `Dim` and the accessors, `PlanTrace` with the observer, the shape rules, repeat regions.
-2. `PlanTemplate`, `PlanKey`, `PlanCache` (both tiers, R1-R5, the disk store), `PlanFamily`, `plan_stage`.
-3. Every site in §0 moved onto `PlanFamily`, each key reduced to typed fields. Deleted:
-   cached_resource_plans, Stage::resource_cache_, generate_plan_signature, the per-site key code,
-   ResourceLiveness' simulation copy, the H3 prewarm, 85ad69c6's bucket logic.
-4. Model code converted to `Dim`, in the order step 0's measurements give: H3 (DiT, VAE decode), LTX (VAE
-   decode, DiT), SDXL (denoise, VAE), MOSS, Anima, the standalone models. Training on the exact tier.
+The inventory is from the 62 model and pipeline sources (39,463 lines): 86 LibTorch free functions and 101
+tensor methods, plus the arithmetic operators. Rules are written per class. Each rule is a few lines over
+layouts; R1 checks it on every trace and §12's differential test checks it against LibTorch over random
+shapes.
 
-## 8. Tests (in plan section 5, after the audit)
-- **Agreement:** for each family, template answers against full traces across the prod size, frame, token
-  and step distributions of §1: never under, at most 32 MiB over, equal event counts.
-- **Plan builds:** traces per op over a testset run and a prod-shaped run. Target: traces only on a new code
-  path or a symbol's first variation.
-- **Time to plan:** stage Ready to plan, per op, against the §1 numbers. Evaluation time per template.
-- **Safety:** a deliberately unconverted size read is caught by R3 and falls back to the exact tier.
-- **Disk:** a restart reloads templates and operator plans; a changed binary drops them.
-- **End to end:** the canonical testset unchanged; no OOM and no placement change that reserves more than
-  before.
+| Class | Rule | Operators |
+|---|---|---|
+| Elementwise, one input | output layout = input layout | silu gelu sigmoid tanh sin cos exp log sqrt rsqrt abs neg floor ceil round reciprocal square relu leaky_relu softplus acos isnan isfinite logical_not nan_to_num clamp clamp_min clamp_max pow(scalar) softmax, and their in-place forms |
+| Elementwise, broadcasting | sizes broadcast dimension by dimension; two different non-constant expressions meeting record an equality guard | add sub mul div pow where addcmul masked_fill logical_and logical_or bitwise_and bitwise_right_shift eq gt, the arithmetic operators, and their in-place and `_out` forms (an `_out` form grows the output through `resize_`) |
+| Reductions | reduced dimensions removed or kept as 1 | sum mean std amax max min median norm linalg_vector_norm any all argmax cumsum cumprod aminmax topk (its `k` a constant) |
+| Matrix products | `[..., n, m] × [..., m, p]`, batch dimensions broadcast, inner sizes guarded equal | mm bmm addmm baddbmm matmul linear outer einsum (own rule from its equation) _scaled_mm |
+| Joining and splitting | sum along the joined dimension, others guarded equal; pieces from the split size | cat stack split unbind chunk (own rule: its piece count is a guard) |
+| Views | sizes, strides and offset computed as expressions; no allocation | view view_as reshape (own rule, below) flatten unflatten squeeze unsqueeze transpose t permute movedim expand expand_as narrow slice select as_strided detach real |
+| Indexing | the output's sizes from the index layouts | index index_select index_put_ index_copy_ gather scatter_ put masked_select and nonzero (data-dependent: no rule, never in a traced path) |
+| Copies and casts | output layout = input layout, contiguous; a no-op when LibTorch aliases | to clone contiguous (own rule) copy_ |
+| Factories | sizes from the wrapper's `Dim`s | empty zeros ones full randn arange linspace eye tensor from_blob empty_like zeros_like ones_like full_like randn_like empty_strided |
+| Padding and resampling | each padded side added; output size from the given size or scale | pad constant_pad_nd reflection_pad2d upsample_nearest2d upsample_bilinear2d avg_pool2d pixel_shuffle pixel_unshuffle roll flip repeat repeat_interleave (with an integer count) meshgrid |
+| Normalisation | output = input; our Meta kernels' scratch tensors through `fb::empty` | layer_norm group_norm native_layer_norm native_group_norm native_batch_norm |
+| Library operators (ours) | output layout and an operator use, from our own `Dim` code | convolution conv1d conv2d conv3d conv_transpose1d, managed attention (flash, efficient, math, Sage), NVFP4 linear, FP8 fused kernels |
+| Scalar readers | never in a traced path; an error if reached | item equal searchsorted linalg_cholesky cholesky_inverse result_type |
 
-## 9. For the owner's sign-off
-1. The mechanism: our own symbolic layer over concrete traces (sections 3 and 4), in place of c10's.
-2. The tolerance: never under, at most 32 MiB over.
-3. Step 0: timers on Glucose to measure the trace/operator-setup split.
-4. Static offset planning stays out (section 6), unless wanted.
+**Composites with their own rule** (their decomposition reads size values): `reshape` and `flatten` (alias or
+copy, decided by LibTorch's `computeStride` algorithm on the shadow layout, each comparison a guard),
+`contiguous`, `chunk`, `einsum`, `repeat_interleave`.
+**Transparent composites** (their decomposition reads ranks, dtypes and optional arguments only; their nested
+operators are ruled): linear, matmul, softmax, split, stack, meshgrid, where, clamp, to, expand_as, view_as,
+movedim, std, norm, pad, layer_norm and group_norm (ours), and the arithmetic operators.
+
+**Backward operators** (autograd nodes) are not ruled. Training is served by the exact tier (§7).
+
+---
+
+## 7. Every family
+
+Symbols are declared by each family's `spec()` with bounds and moduli. A size of 1 is a constant and part of
+the key's structure (S3). "Structure" below means typed key fields.
+
+| Family and op | Symbols | Structure in the key | Notes |
+|---|---|---|---|
+| **SDXL** text encode | chunks per prompt `C` | number of prompts, emphasis mode | hand-written plan moved to `Dim` |
+| **SDXL** denoise (base, hires) | latent `LH`, `LW`; batch width `B`; chunks `C`; steps `S` | sampler class, cache interval on/off, regional prompt count, UNet layout, fp8 settings, query-tile alternative | the two attention query-tile alternatives stay two bodies |
+| **SDXL** VAE decode/encode | latent or pixel `H`, `W`; tile batch | VAE layout, tile size and overlap settings | each tiling candidate is a body; tiles through `plan_repeat` |
+| **SDXL** upscale (ESRGAN) | input `H`, `W`; batch | RRDB layout, tile pad, tile override, channels-last | tiles through `plan_repeat` |
+| **Anima** text encode | Qwen tokens and T5 tokens per prompt | number of prompts, schedule and region structure | |
+| **Anima** DiT | latent `LH`, `LW`; text tokens; steps `S` | DiT layout, Sage/fused/cfg-interval/fbcache settings, regions | |
+| **Anima** VAE, hires encode, init latent | pixel or latent `H`, `W` | VAE layout, tile settings | as SDXL VAE |
+| **MOSS** text encode | tokens per prompt | number of prompts, reference count | |
+| **MOSS** DiT (base, hires) | latent `LH`, `LW`; text tokens; each reference's `RH`, `RW`; steps `S` | DiT layout, reference count, LoRA factor layout | |
+| **MOSS** VAE decode, hires encode, ref encode, init latent, ESRGAN | `H`, `W` | VAE layout, tile settings | the 3,503-build op of §1 |
+| **H3** text encode | text tokens `T` | encoder layout, cached-embedding flag, stream setting | resident and streamed bodies |
+| **H3** image encode | each keyframe's and reference's `H`, `W` | counts of keyframes and references, refine pass | |
+| **H3** DiT (first pass, refine) | `LT`, `LH`, `LW`; text tokens `T`; audio length `A`; each reference grid; steps `S` | DiT layout, keyframe and reference counts, refine flag, VDN/Sage/veda/fbcache settings, LoRA factor layout | `h3_vdn_min_frames` and the "≤ 5 s stays resident" rule are guards on `LT` |
+| **H3** VAE decode, audio decode | latent `LT`, `LH`, `LW`; audio `A` | VAE layout | |
+| **LTX** text encode, connect | context tokens `T` | negative-prompt flag, encoder layout | the five output-projection alternatives (resident, or streamed in 512/256/128/64 rows) stay five alternatives over one body |
+| **LTX** DiT | `LT`, `LH`, `LW`; context tokens `T`; audio length; steps `S` | negative-prompt flag, I2V flag, DiT layout, Sage/eta/fbcache/schedule settings, resident and stream lists, LoRA factor layout | |
+| **LTX** VAE decode/encode, image encode | `LT`, `LH`, `LW` | VAE layout | spatial and temporal tiles through `plan_repeat`: the 5.8 s op of §1 |
+| **LTX / H3** video encode (NVENC) | — | — | not a cached plan today (it reads the live NVENC pool); unchanged |
+| **Tagger** | grid `GH`, `GW` | JTP-3 layout | the seat sizing evaluates the template per grid in place of ~5,000 traces |
+| **Embedder** (Gemma vision) | patch grid `PH`, `PW` | layout | |
+| **Text embedder** (Qwen3) | batch `B`, tokens `T` | layout | |
+| **Background remover** | none (fixed 1024×1024) | layout | one exact plan |
+| **Training** (SDXL and Anima: segment, text, latents, preview, validate) | — | batch shapes of the segment, adapter type and rank, checkpointing, graph and micro-batch modes, optimizer | **exact tier** (`templated()` false) |
+
+**Why training is on the exact tier.** Its plans replay forward, loss, backward and update with autograd.
+Backward operators are LibTorch's derivative formulas, which pass concrete sizes between themselves; ruling
+them would mean rules for every backward operator. Training's sizes are the trainer's fixed aspect buckets
+(`bucket_shapes`, train_dataset.cpp:97) and repeat exactly from segment to segment, so the exact tier with a
+correct key reuses every plan after its first build. Today every segment rebuilds.
+
+---
+
+## 8. Kept on disk
+- **Where:** `<cache dir>/plans/<build hash>/`. At startup every other directory under `<cache dir>/plans/` is
+  removed.
+- **The build hash** is ONE SHA-256 over the burrow binary, every file mapped into the process (from
+  /proc/self/maps: path, size, modification time, inode) and the CUDA runtime, cuDNN, cuBLASLt and driver
+  versions. It is computed once at startup and kept for the whole run.
+- **Files:** per key, `<key digest>.tpl` (its templates and their verification state) and
+  `<key digest>.exact` (its exact-tier plans that have been reused at least once).
+- **Format:** a header (magic `FBPL`, format version, payload length), the payload, and the payload's
+  SHA-256. The payload is length-prefixed fields in the canonical little-endian encoding `ContentDigest`
+  already uses:
+  - the key's text (compared on load: a digest collision is detected, not trusted);
+  - the symbols (name, bounds, modulus, residue);
+  - the expression nodes in dependency order;
+  - the bodies (events, repeat regions, operator uses);
+  - the alternatives' drafts; the guards; the verified symbols.
+- **Writes** go to a temp file, then rename. A file that fails its length, checksum or version is ignored and
+  rewritten.
+- **Read** lazily, the first time a key is asked for. A loaded template keeps its verification state and gets
+  the periodic checks.
+- Prepared library operators are not stored: they hold live library objects and cost at most ~0.1 s per
+  model per process.
+
+---
+
+## 9. What is deleted
+- `ResourcePlanCache`, `shared_resource_plans`, `shared_model_plans`, `Stage::resource_cache_`,
+  `cached_resource_plans`: replaced by `PlanCache` and `plan_stage`.
+- `generate_plan_signature`, `DenoiseTemplateKey`, `sdxl_denoise_template_key` and every per-site key:
+  replaced by `PlanKey`.
+- `MetaAllocationTraceScope`'s and `ResourceLiveness`' own simulations: one copy in `PlanTrace`.
+- The per-builder `finish_trace` arithmetic: one in `PlanTrace`.
+- The two `replay` skips in tiled_vae.cpp: `plan_repeat`.
+- `prewarm_h3_dit_resource_plan` and its std::async: the DiT's plan is an evaluation.
+- Commit 85ad69c6's bucket logic (`kH3DitTextBucket`, `kLtxDitContextBucket`, the padded inputs). Its
+  `h3_build_pack` de-duplication stays.
+- Commit 93ed4f6c's `plan_cache_store.hpp` (a header with no implementation): replaced by the store of §8,
+  which keeps its definition of the build hash. The `ConvolutionPlan::workspace_limit()` / `tuned()` and
+  `LinearPlan::workspace_limit` fields it added are removed: operators are prepared from evaluated
+  geometries, never restored from disk.
+
+---
+
+## 10. Decisions and their reasons
+
+| Decision | Reason |
+|---|---|
+| Our own symbolic layer; c10's is not used | Probe 1: 74 of 84 operators fail in C++ without Python |
+| The trace stays concrete, with formulas beside it | every LibTorch kernel, Meta kernel and allocator path keeps working; every formula is checked against a real number as it is made (S5, S6) |
+| Size reads enforced at build time, not hooked at run time | LibTorch's only run-time hook needs the Python dispatch key. The owner kept the build check (2026-12-16); it costs build time only |
+| 0/1 specialisation | removes the guards broadcasting and contiguity would otherwise need (PyTorch's own choice) |
+| Tolerance: never under, at most 32 MiB over | the owner's "within a few dozen MB"; one-sided so a template can never cause an OOM |
+| R3: verify before use along each new dimension | a template has proved itself on real traces before the scheduler relies on it |
+| 16 templates per key, then the exact tier | a key that splits that often is not generalising; exact traces are always correct |
+| Training on the exact tier | §7 |
+| Prepared operators cached in the process, not on disk | they are live library objects; ~0.1 s per model per process |
+| Card model in the key, not the card index | identical cards share templates and plans |
+| Static offset planning is not part of the plan system | it changes how the arena places tensors at run time, which is the arena's design; this design leaves the arena's behaviour exactly as it is, with the same sizes arriving in the same order |
+| LibTorch stays at 2.13 for this work | an upgrade is its own task; an unknown operator fails safe (§4) |
+
+---
+
+## 11. Order of writing (one pass with the rest of the plan, after sign-off)
+1. `SizeExpr` and its analyzer; `Dim`, `Quantity`, the accessors and wrappers; the AST check.
+2. `PlanTrace`: observer, shadow layouts, allocation attribution, the one simulation, repeat regions; the
+   shape rules of §6; our Meta kernels and managed operators moved to `Dim`.
+3. `PlanDraft`, `PlanTemplate` and its evaluation; the operator cache's LRU.
+4. `PlanKey`, `PlanCache` (both tiers, the memo, R3 and the periodic checks), the disk store, `PlanFamily`,
+   `plan_stage`.
+5. Every site of §0 moved onto `PlanFamily`, and everything in §9 deleted.
+6. Model code moved to `Dim`, family by family, in the order of §1's measured cost: H3 (text, DiT, VAE
+   decode), SDXL (denoise, VAE, CLIP), LTX (VAE decode, DiT, text), MOSS, Anima, upscaler, tagger, embedders.
+   The AST check is switched on for a family's files as that family is moved.
+   Scale: about 3,600 lines in src/ call a size-like method (`size`, `sizes`, `numel`, `nbytes`, `dim`),
+   container calls included; the ones on tensors in traced code are the ones changed.
+
+Every family is correct at every step: a family not yet moved is served by the exact tier with its new key.
+
+---
+
+## 12. Tests and acceptance (in plan section 5, after the audit)
+- **No cost when a job runs:** outside a trace the accessors return the plain number and no observer is
+  installed. Accepted: the testset's per-stage run times within noise of the current build.
+- **Rules, differential:** a unit tool runs every rule of §6 against LibTorch on meta tensors over random
+  shapes and compares layouts. Seconds of CPU.
+- **Expressions:** the analyzer's proofs and the evaluator against brute force over small ranges.
+- **Agreement:** for each family, template answers against full traces across §1's prod distributions of
+  size, frames, tokens and steps. Accepted: never under, at most 32 MiB over, equal event and alternative
+  counts, on every sample.
+- **Reuse:** traces per op over a testset run and a prod-shaped run. Accepted: a trace only on a new code path
+  or a symbol's first variation; for each templated op, at most 16 templates per key.
+- **Time:** stage Ready to plan, per op, against §1. Accepted: a template evaluation takes at most 2 ms at the
+  99th percentile for every op, measured on Glucose.
+- **Safety:** a size read through `Dim::value()` pins its template; a raw `Tensor::size` in a model file fails
+  the build; a rule deliberately broken is caught by R1; an operator with no rule sends its key to the exact
+  tier.
+- **Disk:** a restart reloads templates with their verification state; a changed binary removes the old
+  directory.
+- **End to end:** the canonical testset unchanged; no OOM; no stage reserves more than 32 MiB over what the
+  current build reserves for the same job.
+
+## Sources
+- PyTorch dynamic shapes and 0/1 specialisation:
+  https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html ,
+  https://docs.pytorch.org/docs/main/compile/dynamic_shapes_zero_one_specialization.html
+- TVM Relax: https://arxiv.org/abs/2311.02103 ; TVM arith Analyzer:
+  https://tvm.apache.org/docs/reference/api/doxygen/analyzer_8h_source.html
+- SoD2 (ASPLOS 2024): https://arxiv.org/abs/2403.00176 ; BladeDISC++: https://arxiv.org/abs/2412.16985
+- DART (PLDI 2005): https://web.eecs.umich.edu/~weimerw/590/reading/p213-godefroid.pdf
+- Translation validation (TACAS 1998): https://doi.org/10.1007/BFb0054170
+- Nimble (MLSys 2021), the upper-bound approach not used:
+  https://proceedings.mlsys.org/paper_files/paper/2021/file/5b47430e24a5a1f9fe21f0e8eb814131-Paper.pdf

@@ -455,6 +455,20 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   the step counts a burrow sees are few. Revisit when the samplers' loops are `plan_repeat`.
 - RULE (12-16): a plan object handed to `draft_of` must stay alive until the family's trace callback returns,
   and two alternatives' plan objects must be alive at the same time (their addresses identify their uses).
+- DONE (12-16) SDXL on plan_stage (sdxl_resource_plan.cpp): the denoise keyed by the UNet layout, EVERY
+  SdxlTuning field (a static_assert on its size forces a new field into the key; the old key missed sage,
+  fp8_conv, int8 and the GEGLU interleave), the checkpoint markers, sampler and schedule, steps, the cache
+  rails and the plain prompts' encoded structure; CLIP by the encoders' layouts and the chunk structure; the VAE
+  per (tile, batch) candidate (bindings) by the VAE's layout. `DenoiseTemplateKey`, the shared templates, the
+  string keys and the SDXL stages' per-attempt caches are deleted; one `sdxl_denoise_is_plain`; one
+  `key_prepared_inpaint`. All three on the exact tier until their code is on Dims.
+- DECISION (12-16): SDXL requests that are not plain (regional, scheduled, composable prompts; sources, masks,
+  variation) re-derive their structure from the prompt text and the pictures inside the forward. Their key
+  carries a digest of the text and settings (`PlanKey::digest`, exact tier: over-specific, never wrong) plus the
+  prepared inpaint's box and sizes (a full-resolution crop follows the mask's content). Typing that structure
+  is later work.
+- DECISION (12-16): the SDXL VAE plan uses the one finish_trace arithmetic; its old builder counted the
+  output inside the activation as well (twice).
 - TO MEASURE in testing: `key_layout` hashes a whole header per planning call (the 20B DiT has thousands of
   tensors); memoise by the source's identity if it shows in the placement path's time.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey

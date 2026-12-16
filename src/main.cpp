@@ -8,6 +8,7 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 // foxburrow-cpp daemon entry point.
 //
 //   foxburrowd [--config PATH]
@@ -1142,6 +1143,8 @@ int main(int argc, char** argv) {
                 // The code each op's first run loaded, per card model (lazy
                 // native code: native_kernel_residency.hpp).
                 foxburrow::configure_native_code_table(cdir.empty() ? std::filesystem::path{} : cdir / "native_code.tsv");
+                // Each card model's measured stage compute (placement's runtime per card).
+                foxburrow::configure_compute_fits(cdir.empty() ? std::filesystem::path{} : cdir / "compute_fits.tsv");
             }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;

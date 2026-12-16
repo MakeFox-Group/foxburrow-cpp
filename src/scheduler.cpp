@@ -1299,8 +1299,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (!sch.model_ref.label.empty()
             && foxburrow::broker_instance().keeper_protected(sch.model_ref.label, static_cast<int>(i)))
             vi.protect_ms = foxburrow::broker_instance().config().value_coeffs.keeper_floor;
-        vi.setup_ms      = evict + selected_plan.plan.compute_ms
-                          + selected_plan.demand_h2d_ms + selected_plan.producer_wait_ms;
+        const double run_ms = selected_plan.plan.compute_ms
+                            + selected_plan.demand_h2d_ms + selected_plan.producer_wait_ms;
+        vi.setup_ms      = evict + run_ms;
         vi.transfer_ms   = pcie + input_xfer;
         vi.spill_self_ms = lp;
         const double switch_cost_ms = -foxburrow::value_8term(vi, foxburrow::broker_instance().config().value_coeffs).total;
@@ -1381,7 +1382,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             fc.externality      = evict;
             fc.spill_self_ms    = lp;                  // F1: the job's own queue wait
             fc.make_resident_ms = pcie + input_xfer;   // F1: the job's own reload cost
-            fc.horizon_feasible = true;   // reached scoring ⇒ passed the feasibility gates
+            fc.run_ms           = run_ms;              // F1: the job's own run on this card
             fcands.push_back(fc);
         }
     }
@@ -1445,9 +1446,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             fd.gpu_index           = fc.gpu_id;
             // F1 = D + E_contended + spill_self (forced_ladder.hpp:49's own
             // contract): eviction this placement triggers + bytes it must move
-            // + queue it must wait. externality alone picked max-reload cards.
+            // + queue it must wait + its own run there. externality alone
+            // picked max-reload cards; without the run, the slower card.
             fd.time_to_progress_ms = fc.externality + fc.make_resident_ms
-                                   + fc.spill_self_ms;                              // F1
+                                   + fc.spill_self_ms + fc.run_ms;                  // F1
             fd.switch_externality_ms = fc.externality;   // reporting (field exists)
             fd.gpu_uuid_lo         = static_cast<unsigned long long>(fc.gpu_id);    // F4
             fd.stage_id            = fc.gpu_id;
@@ -1462,12 +1464,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 if (fdec.target.gpu_id != best.gpu_index && !sch.quiet)
                     spdlog::info("[force] {} urgent (waited {:.0f}ms) → forced onto "
                                  "{} (was {}) — ext={:.0f}ms self={:.0f}ms "
-                                 "resident={:.0f}ms",
+                                 "resident={:.0f}ms run={:.0f}ms",
                                  sch.op_tag, sch.wait_ms,
                                  lane_tag(gpus, fdec.target.gpu_id),
                                  lane_tag(gpus, best.gpu_index),
                                  fcands[k].externality, fcands[k].spill_self_ms,
-                                 fcands[k].make_resident_ms);
+                                 fcands[k].make_resident_ms, fcands[k].run_ms);
                 best.gpu_index = fdec.target.gpu_id;
                 break;
             }

@@ -379,6 +379,7 @@ add_library(foxburrow_core STATIC
     src/attention_kernel_plan.cu
     src/convolution_plan.cpp
     src/kernel_tuning.cpp
+    src/measurement_table.cpp
     src/sdxl_resource_plan.cpp
     src/pixel_ceiling.cpp
     src/prompt_embeddings.cpp

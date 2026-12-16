@@ -88,40 +88,20 @@ struct ForceCandidate {
     // value() already computed for this candidate; nothing is re-derived.
     double spill_self_ms    = 0.0;  // queue wait on this card (load_penalty)
     double make_resident_ms = 0.0;  // pcie weight load + cross-GPU input xfer
-    bool horizon_feasible = false;
+    // The stage's own run on this card: its measured compute there (the card
+    // model's fit, stage_compute_cost_ms) and the waits value()'s setup term
+    // prices with it. Without it a forced stage went to the card that was
+    // cheapest to start, not soonest done: an LTX decode forced off the
+    // RTX 5090 (32 s there) onto the RTX 5080, tiled, 84 s (glucose,
+    // 2026-12-15 19:28).
+    double run_ms = 0.0;
 };
 
 struct ForceTarget {
     int gpu_id = -1;
     bool found = false;
-    bool needs_keeper_hold = false;  // §7.8.4: no horizon-feasible GPU ⇒ urgency→keeper_hold
 };
 
-// §7.8.4 / §7.8.7: pick the argmin-externality GPU bearing horizon_feasible_bit=1.
-// If none carries the bit, signal keeper_hold (urgency creates horizon where none
-// existed, seating exactly one formation). Forcing sets retention-heat to 0 — done
-// by the caller; this only selects the target.
-inline ForceTarget select_force_target(const std::vector<ForceCandidate>& cands) {
-    ForceTarget t;
-    double best = std::numeric_limits<double>::infinity();
-    bool any_candidate = false;
-    for (const auto& c : cands) {
-        any_candidate = true;
-        if (c.horizon_feasible && c.externality < best) {
-            best = c.externality; t.gpu_id = c.gpu_id; t.found = true;
-        }
-    }
-    if (!t.found && any_candidate) {
-        // §7.8.4 sink: no horizon-feasible GPU — convert urgency to a keeper_hold
-        // on the argmin-externality can_host GPU to CREATE horizon.
-        double bestE = std::numeric_limits<double>::infinity();
-        for (const auto& c : cands)
-            if (c.externality < bestE) { bestE = c.externality; t.gpu_id = c.gpu_id; }
-        t.needs_keeper_hold = true;
-        t.found = t.gpu_id >= 0;
-    }
-    return t;
-}
 
 // (The D0-D3 DEMOTION LADDER is DELETED: DemotionLevel, ReqRole, BlockingTerm,
 //  GpuFitViewD, FeasResultD and the predicate over them. Every one had zero

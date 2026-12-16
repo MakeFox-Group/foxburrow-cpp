@@ -1,4 +1,5 @@
 #include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/measurement_table.hpp"
 #include "foxburrow/vmm_space.hpp"
 
 #include <ATen/ATen.h>
@@ -75,7 +76,6 @@ std::unordered_map<Key, Config, KeyHash> g_choices;
 std::unordered_set<Key, KeyHash> g_measuring;
 // card identity + '\t' + convolution geometry -> (candidate count, chosen index)
 std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> g_convolutions;
-std::mutex g_file_mutex;
 
 std::string version_tag() { return std::to_string(cublasLtGetVersion()); }
 std::string cudnn_version_tag() { return std::to_string(cudnnGetVersion()); }
@@ -311,15 +311,8 @@ std::string describe(const Config& config) {
 }
 
 void persist(const std::string& card, const Key& key, const Config& config) {
-    if (g_file.empty()) return;
-    std::lock_guard lock(g_file_mutex);
-    std::ofstream out(g_file, std::ios::app);
-    if (!out) {
-        spdlog::warn("[kernel-tuning] cannot append to {}", g_file.string());
-        return;
-    }
-    out << "gemm\t" << version_tag() << '\t' << card << '\t' << c10::toString(key.dtype) << '\t' << key.m << '\t'
-        << key.n << '\t' << key.k << '\t' << (key.bias ? 1 : 0) << '\t' << describe(config) << '\n';
+    measurement_table::append(g_file, {"gemm", version_tag(), card, c10::toString(key.dtype), std::to_string(key.m),
+        std::to_string(key.n), std::to_string(key.k), key.bias ? "1" : "0", describe(config)}, "kernel-tuning");
 }
 
 // Time ATen's path and every zero-workspace cuBLASLt configuration on the
@@ -426,21 +419,16 @@ struct Loaded {
 Loaded load(const std::filesystem::path& path) {
     Loaded n;
     if (path.empty()) return n;
-    std::ifstream in(path);
-    n.opened = static_cast<bool>(in);
+    n.opened = static_cast<bool>(std::ifstream(path));
     const auto version = version_tag();
     const auto cudnn_version = cudnn_version_tag();
-    std::string line;
+    const auto lines = measurement_table::read(path);
     std::unique_lock lock(g_mutex);
     std::size_t& loaded = n.gemm;
     std::size_t& loaded_convolutions = n.convolutions;
     std::size_t& other_library = n.other_library;
     {
-        while (std::getline(in, line)) {
-            std::vector<std::string> fields;
-            std::string field;
-            std::istringstream split(line);
-            while (std::getline(split, field, '\t')) fields.push_back(field);
+        for (const auto& fields : lines) {
             if (fields.size() == 6 && fields[0] == "conv") {
                 if (fields[1] != cudnn_version) {
                     ++other_library;
@@ -543,15 +531,8 @@ void record_convolution_choice(int device, const std::string& geometry, std::siz
         std::unique_lock lock(g_mutex);
         g_convolutions[card + '\t' + geometry] = {candidates, chosen};
     }
-    if (g_file.empty()) return;
-    std::lock_guard lock(g_file_mutex);
-    std::ofstream out(g_file, std::ios::app);
-    if (!out) {
-        spdlog::warn("[kernel-tuning] cannot append to {}", g_file.string());
-        return;
-    }
-    out << "conv\t" << cudnn_version_tag() << '\t' << card << '\t' << geometry << '\t' << candidates << '\t' << chosen
-        << '\n';
+    measurement_table::append(g_file, {"conv", cudnn_version_tag(), card, geometry, std::to_string(candidates),
+        std::to_string(chosen)}, "kernel-tuning");
 }
 
 double time_on_stream(void* stream, int reps, const std::function<bool()>& run) {

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <limits>
@@ -329,8 +330,13 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     // prices several lanes or alternatives; null works them out here (this stage excluded).
     const UpcomingComponentUses* upcoming = nullptr);
 
+// A stage's measured compute on its card, learned per card model and representation and kept in
+// the compute-fits table (configure_compute_fits) across restarts.
 void observe_stage_resource_cost(int cuda_index, const StageResourcePlan& plan,
                                  double elapsed_compute_ms);
+// Loads the compute-fits table (<cache dir>/compute_fits.tsv: measurement_table.hpp), keeping only
+// its latest line for each fit, and appends to it from then on; empty keeps them in memory only.
+void configure_compute_fits(const std::filesystem::path& file);
 double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan);
 double stage_transfer_cost_ms(const Gpu& card, std::size_t bytes);
 // `upcoming` (WorkQueue::upcoming_component_uses for this card): a resident that queued stages

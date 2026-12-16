@@ -3,11 +3,9 @@
 // forced_ladder.hpp — FORCING orchestration (§ glossary line 125; §7.8.4;
 // §SA.13.3). Forcing is a CLASS-II CONSTRAINT, not a score term: once a job has
 // waited into the urgency FORCING phase it MUST run, and the scheduler places it
-// target-aware on the argmin-EXTERNALITY horizon-feasible GPU rather than
-// rejecting. The argmin-externality + keeper-hold-sink selection primitive lives
-// in feasibility.hpp (select_force_target); this module is the thin policy that
-// gates it on urgency so the rest of the time placement stays the pure cost
-// ranker (no forcing term leaks into the non-urgent path).
+// by the F0..F4 ladder below (soonest to progress: eviction + bytes to move +
+// queue + its own run on the card) rather than rejecting. Only the scheduler's
+// forcing phase uses it, so placement otherwise stays the pure cost ranker.
 
 #include "foxburrow/feasibility.hpp"
 #include "foxburrow/urgency.hpp"
@@ -20,19 +18,6 @@ struct ForceDecision {
     bool       active = false;        // true ⇒ urgency compelled a forced placement
     ForceTarget target{};             // the selected GPU (see feasibility.hpp)
 };
-
-// Decide whether — and where — to force. Returns active=false (no forcing) until
-// the job's wait reaches the FORCING phase; then runs select_force_target over the
-// feasible candidates (argmin externality with the horizon-feasible bit, falling
-// back to a keeper-hold that creates horizon when no GPU carries it).
-[[nodiscard]] inline ForceDecision force_decision(
-        const std::vector<ForceCandidate>& cands, const Urgency& urg) {
-    ForceDecision d;
-    if (urg.phase != UrgencyPhase::Forcing) return d;   // not urgent — no forcing
-    d.target = select_force_target(cands);
-    d.active = d.target.found;
-    return d;
-}
 
 // ---- code_design [value-scorer] F0-F4 forced ladder (ForcedKey, §7.12.1) ----
 // Target-aware forcing ranks feasible-at-D_force GPUs by the ForcedKey lexicographic

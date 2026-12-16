@@ -17,6 +17,8 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/measurement_table.hpp"
 #include "foxburrow/size_class.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -28,7 +30,9 @@
 #include <chrono>
 #include <future>
 #include <cmath>
+#include <filesystem>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -38,19 +42,68 @@
 namespace foxburrow {
 namespace {
 thread_local std::shared_ptr<const StageResourcePlan> current_plan;
+// A stage representation's measured compute on one card MODEL (every card of
+// a model shares it, as the kernel choices do: kernel_tuning::card_model),
+// kept across restarts in compute_fits.tsv (configure_compute_fits).
 struct ComputeFit {
+    std::uint64_t n = 0;   // observations
     double work2 = 0.0, calls2 = 0.0, cross = 0.0, work_time = 0.0, calls_time = 0.0;
 };
+using ComputeFitKey = std::pair<std::string, std::string>;   // card model, representation
 std::mutex compute_fit_mu;
-std::unordered_map<std::string, ComputeFit> compute_fits;
+std::map<ComputeFitKey, ComputeFit> compute_fits;
 std::unordered_map<int, double> arithmetic_priors;
-// Effective service time per declared operator from completed real stages.
-// The fastest observation is a transferable cold prior, not a memory bound
-// or a claim that kernel dispatch itself has been separately measured.
-std::unordered_map<int, double> operator_priors;
-std::string compute_fit_key(int device, const StageResourcePlan& plan) {
-    return std::to_string(device) + ":" + plan.representation;
+// Effective service time per declared operator from completed real stages,
+// by card model. The fastest observation is a transferable cold prior, not a
+// memory bound or a claim that kernel dispatch itself has been separately
+// measured.
+std::map<std::string, double> operator_priors;
+std::filesystem::path compute_fits_file;   // (compute_fit_mu) empty: kept in memory only
+ComputeFitKey compute_fit_key(int device, const std::string& representation) {
+    return {kernel_tuning::card_model(device), representation};
 }
+std::string exact(double value) { return fmt::format("{:.17g}", value); }
+std::vector<std::string> fit_line(const ComputeFitKey& key, const ComputeFit& fit) {
+    return {"fit", measurement_table::cuda_versions(), key.first, key.second, std::to_string(fit.n),
+            exact(fit.work2), exact(fit.calls2), exact(fit.cross), exact(fit.work_time), exact(fit.calls_time)};
+}
+std::vector<std::string> operator_line(const std::string& model, double ms) {
+    return {"operator", measurement_table::cuda_versions(), model, exact(ms)};
+}
+}
+
+void configure_compute_fits(const std::filesystem::path& file) {
+    std::lock_guard lock(compute_fit_mu);
+    compute_fits_file = file;
+    if (file.empty()) return;
+    const auto version = measurement_table::cuda_versions();
+    std::size_t other = 0;
+    for (const auto& fields : measurement_table::read(file)) {
+        if (fields.size() < 2 || (fields[0] != "fit" && fields[0] != "operator")) continue;
+        if (fields[1] != version) { ++other; continue; }
+        try {
+            if (fields[0] == "fit" && fields.size() == 10) {
+                ComputeFit fit;
+                fit.n = std::stoull(fields[4]);
+                fit.work2 = std::stod(fields[5]); fit.calls2 = std::stod(fields[6]); fit.cross = std::stod(fields[7]);
+                fit.work_time = std::stod(fields[8]); fit.calls_time = std::stod(fields[9]);
+                const bool finite = std::isfinite(fit.work2) && std::isfinite(fit.calls2) && std::isfinite(fit.cross)
+                    && std::isfinite(fit.work_time) && std::isfinite(fit.calls_time);
+                if (finite && fit.n) compute_fits[{fields[2], fields[3]}] = fit;   // (a later line wins)
+            } else if (fields[0] == "operator" && fields.size() == 4) {
+                const double ms = std::stod(fields[3]);
+                if (std::isfinite(ms) && ms > 0.0) operator_priors[fields[2]] = ms;
+            }
+        } catch (const std::exception&) {}
+    }
+    // (one line per measurement left: the file holds only the latest of each, under this CUDA)
+    std::vector<std::vector<std::string>> lines;
+    for (const auto& [model, ms] : operator_priors) lines.push_back(operator_line(model, ms));
+    for (const auto& [key, fit] : compute_fits) lines.push_back(fit_line(key, fit));
+    measurement_table::rewrite(file, lines, "compute-fits");
+    spdlog::info("[compute-fits] table {}: {} stage compute fits, {} operator priors{}", file.string(),
+                 compute_fits.size(), operator_priors.size(),
+                 other ? ", " + std::to_string(other) + " lines for another CUDA dropped" : std::string{});
 }
 
 std::vector<ComponentTransferDemand> Stage::cached_component_transfer_demand(
@@ -476,6 +529,7 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
         (!(plan.compute_operations > 0.0) && !plan.operator_invocations)) return;
     const double work = plan.compute_operations / 1e9;
     const double calls = static_cast<double>(plan.operator_invocations);
+    const auto key = compute_fit_key(device, plan.representation);
     std::lock_guard lock(compute_fit_mu);
     // A plan that runs captured graphs counts one invocation for a whole
     // replayed step: thousands of launches. That is no price of an operator.
@@ -484,16 +538,24 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
     // stage finished.)
     if (calls > 0.0 && !plan.graph_storage_bytes) {
         const auto per_operator = elapsed_compute_ms / calls;
-        const auto found = operator_priors.find(device);
-        if (found == operator_priors.end()) operator_priors.emplace(device, per_operator);
-        else found->second = std::min(found->second, per_operator);
+        const auto [found, fresh] = operator_priors.try_emplace(key.first, per_operator);
+        if (fresh || per_operator < found->second) {
+            found->second = per_operator;
+            measurement_table::append(compute_fits_file, operator_line(key.first, per_operator), "compute-fits");
+        }
     }
-    auto& fit = compute_fits[compute_fit_key(device, plan)];
+    auto& fit = compute_fits[key];
+    ++fit.n;
     fit.work2 += work * work;
     fit.calls2 += calls * calls;
     fit.cross += work * calls;
     fit.work_time += work * elapsed_compute_ms;
     fit.calls_time += calls * elapsed_compute_ms;
+    // Kept at the 1st, 2nd, 4th, 8th... observation: a line for each doubling of
+    // what is known, so the file grows by the logarithm of the stages run, and a
+    // restart keeps at least half of every fit.
+    if (std::has_single_bit(fit.n))
+        measurement_table::append(compute_fits_file, fit_line(key, fit), "compute-fits");
 }
 
 double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
@@ -503,9 +565,10 @@ double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
     double estimate = std::numeric_limits<double>::quiet_NaN();
     {
         std::lock_guard lock(compute_fit_mu);
-        if (const auto prior = operator_priors.find(card.cuda_index()); prior != operator_priors.end())
+        const auto key = compute_fit_key(card.cuda_index(), plan.representation);
+        if (const auto prior = operator_priors.find(key.first); prior != operator_priors.end())
             operator_ms = prior->second;
-        const auto found = compute_fits.find(compute_fit_key(card.cuda_index(), plan));
+        const auto found = compute_fits.find(key);
         if (found != compute_fits.end()) {
             const auto& fit = found->second;
             const double determinant = fit.work2 * fit.calls2 - fit.cross * fit.cross;
@@ -557,7 +620,7 @@ double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
         bool measured_reference = false;
         {
             std::lock_guard lock(compute_fit_mu);
-            measured_reference = compute_fits.count(std::to_string(card.cuda_index()) + ":" + name) != 0;
+            measured_reference = compute_fits.count(compute_fit_key(card.cuda_index(), name)) != 0;
         }
         if (!measured_reference) return;
         StageResourcePlan reference;
@@ -656,7 +719,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     bool priced_operators;
     {
         std::lock_guard lock(compute_fit_mu);
-        priced_operators = operator_priors.count(card.cuda_index()) != 0;
+        priced_operators = operator_priors.count(kernel_tuning::card_model(card.cuda_index())) != 0;
     }
     const auto residency = card.residency_snapshot();
     // The queued stages' certain next uses of this card's residents, counted once per decision

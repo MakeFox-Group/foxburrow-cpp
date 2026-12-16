@@ -3,6 +3,7 @@
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/measurement_table.hpp"
 
 #include <cuda_runtime_api.h>
 #include <cuda.h>
@@ -714,12 +715,7 @@ std::map<std::string, std::map<std::string, std::size_t>> native_measures;
 
 // The CUDA runtime and driver the table's bytes were measured with: the same
 // op loads different code under another.
-std::string native_code_version() {
-    int runtime = 0, driver = 0;
-    (void)cudaRuntimeGetVersion(&runtime);
-    (void)cudaDriverGetVersion(&driver);
-    return "rt" + std::to_string(runtime) + " drv" + std::to_string(driver);
-}
+std::string native_code_version() { return measurement_table::cuda_versions(); }
 
 // What the driver holds on `device` that the arena did not allocate, read
 // with nothing of the arena's changing in between (or nullopt).
@@ -754,15 +750,9 @@ void configure_native_code_table(const std::filesystem::path& file) {
     std::lock_guard lock(native_code_mu);
     native_code_file = file;
     if (file.empty()) return;
-    std::ifstream in(file);
     const auto version = native_code_version();
     std::size_t loaded = 0, other = 0;
-    std::string line;
-    while (std::getline(in, line)) {
-        std::vector<std::string> fields;
-        std::string field;
-        std::istringstream split(line);
-        while (std::getline(split, field, '\t')) fields.push_back(field);
+    for (const auto& fields : measurement_table::read(file)) {
         if (fields.size() != 5 || (fields[0] != "native" && fields[0] != "measure")) continue;
         if (fields[1] != version) { ++other; continue; }
         try {
@@ -878,12 +868,8 @@ void account_native_code(int device, const std::string& op_tag, bool record_firs
         auto [known, fresh] = native_code_table[model].try_emplace(op_tag, added);
         if (fresh || added > known->second) {
             known->second = std::max(known->second, added);
-            if (!native_code_file.empty()) {
-                std::ofstream out(native_code_file, std::ios::app);
-                if (out) out << "native\t" << native_code_version() << '\t' << model << '\t' << op_tag << '\t'
-                             << added << '\n';
-                else spdlog::warn("[native-code] cannot append to {}", native_code_file.string());
-            }
+            measurement_table::append(native_code_file,
+                {"native", native_code_version(), model, op_tag, std::to_string(added)}, "native-code");
         }
     }
 }
@@ -897,10 +883,8 @@ void record_native_measure(int device, const std::string& key, std::size_t value
     auto [known, fresh] = native_measures[model].try_emplace(key, value);
     if (!fresh && value <= known->second) return;
     known->second = std::max(known->second, value);
-    if (native_code_file.empty()) return;
-    std::ofstream out(native_code_file, std::ios::app);
-    if (out) out << "measure\t" << native_code_version() << '\t' << model << '\t' << key << '\t' << value << '\n';
-    else spdlog::warn("[native-code] cannot append to {}", native_code_file.string());
+    measurement_table::append(native_code_file,
+        {"measure", native_code_version(), model, key, std::to_string(value)}, "native-code");
 }
 
 std::optional<std::size_t> native_measure(int device, const std::string& key) {

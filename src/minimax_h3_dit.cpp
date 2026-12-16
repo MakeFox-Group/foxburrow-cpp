@@ -5,7 +5,6 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/model_source.hpp"
-#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/lora_linear_attach.hpp"   // LyCORIS / full-delta adapters
 #include "foxburrow/fused_norm.hpp"
 
@@ -943,12 +942,20 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_source(const ModelSource& source) 
     struct Read { FileVersion version; MinimaxH3Config config; };
     static VersionedFileCache<Read> cache;
     const FileVersion& captured = header.source_version();
+    // (checked before the cache, so a stale job neither evicts the current
+    // version's entry nor reports differently depending on what is kept)
+    std::error_code stat_error;
+    const auto now = FileVersion::read(source.path(), stat_error);
+    if (!now)
+        throw std::runtime_error("cannot read model file " + source.path().string() + ": " + stat_error.message());
+    if (*now != captured)
+        throw std::runtime_error("model source changed after capture: " + source.path().string());
     const auto read = cache.get(source.path(), [&](const std::filesystem::path& path) {
         const auto file = SafetensorsFile::open_selected(path, {blob}, captured, {});
         return VersionedFileCache<Read>::Loaded{
             std::make_shared<const Read>(Read{captured, config_from_file(WeightSource(*file))}), 0};
     });
-    if (!read || read->version != captured)
+    if (!read || read->version != captured)   // (replaced between the stat above and the read)
         throw std::runtime_error("model source changed after capture: " + source.path().string());
     return read->config;
 }
@@ -980,8 +987,8 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {
     // Key off the STORED DTYPE rather than the filename or a config flag: the
     // dtype is the thing that actually determines the layout.
     const auto fc2 = f.get(std::string(kFfnProbe) + ".weight");
-    if (!fc2) throw std::runtime_error("minimax-h3: checkpoint missing "
-                                       "'blocks.0.mlp.fc2.weight'");
+    if (!fc2) throw std::runtime_error("minimax-h3: checkpoint missing '"
+                                       + std::string(kFfnProbe) + ".weight'");
     // fc2's ROWS are the model width and its input is ffn; its stored column
     // count is ffn only when unpacked. U8 = NVFP4 nibbles (ffn/2). I8 with a
     // weight_s_rel sibling = grouped int8, 4-bit (ffn/2) or 6-bit (3*ffn/4): its

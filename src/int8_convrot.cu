@@ -553,7 +553,6 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     // multiple of 8, K and N of 8 -- so pad rather than fall off the tensor-core
     // path. The padding rows/cols are dropped before the epilogue, and zeros
     // contribute nothing to the dot products that survive.
-    const int64_t Mp = ((M + 31) / 32) * 32;
     const auto dim_mp = foxburrow::plan::align_up(dim_m, 32);
     const int64_t Kp = ((K + 7) / 8) * 8;
     const int64_t Np = ((N + 7) / 8) * 8;

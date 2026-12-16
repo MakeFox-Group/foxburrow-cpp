@@ -328,5 +328,7 @@ private:
 MinimaxH3Pack h3_build_pack(const MinimaxH3Config& config, const GenerateParams& req,
     const MinimaxH3Pipeline::Geometry& geo, const torch::Tensor& text_tags, int64_t text_len,
     const std::vector<torch::Tensor>& references);
+// The pixel frames the request's keyframes anchor (the first, the last), as the pack takes them.
+std::vector<int64_t> h3_keyframe_frames(const GenerateParams& req, int64_t frames);
 
 }  // namespace foxburrow

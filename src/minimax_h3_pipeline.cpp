@@ -907,12 +907,17 @@ std::vector<double> h3_refine_sigmas(int steps, double start, double shift) {
     return out;
 }
 
+std::vector<int64_t> h3_keyframe_frames(const GenerateParams& req, int64_t frames) {
+    std::vector<int64_t> keyframes;
+    if (!req.init_image.empty()) keyframes.push_back(0);
+    if (!req.end_image.empty()) keyframes.push_back(frames - 1);
+    return keyframes;
+}
+
 MinimaxH3Pack h3_build_pack(const MinimaxH3Config& config, const GenerateParams& req,
     const MinimaxH3Pipeline::Geometry& geo, const torch::Tensor& text_tags, int64_t text_len,
     const std::vector<torch::Tensor>& references) {
-    std::vector<int64_t> keyframes;
-    if (!req.init_image.empty()) keyframes.push_back(0);
-    if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);
+    const auto keyframes = h3_keyframe_frames(req, geo.frames);
     // (each reference's grid from the sized picture itself, [1, 3, h, w])
     std::vector<std::array<plan::Dim, 2>> ref_grids;
     for (const auto& reference : references) {

@@ -1344,8 +1344,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // waits behind another job's whole stage. The other job's host work goes on
     // meanwhile. (Only until the encode has had its try here: not for one this
     // card may not run -- policy, the job's pin, a failed arena -- nor one
-    // refused here for any reason, nor one that ran out of memory here and was
-    // requeued. Refused for memory, an idle kept lane would not give it room,
+    // refused here once it asked for room (EncodeRefusalNote, above), nor one
+    // that ran out of memory here and was requeued. Refused for memory, an idle kept lane would not give it room,
     // and a smaller stage might fit there; the encode is placed first in every
     // pass instead, so it has the first claim on the room when it comes back.)
     if (!encoding_only && !encodes_ready.empty()) {
@@ -1594,6 +1594,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             return true;
         }
     } catch (...) {
+        tried_for_room = false;   // (a failure, not a refusal for room: the keep stays)
         release_stage_claim(stage.id());
         {
             std::lock_guard lock(stage_claim_mu_);

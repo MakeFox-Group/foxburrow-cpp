@@ -232,12 +232,16 @@ DeferredPlanChecks::DeferredPlanChecks() : previous_(deferred_checks) { deferred
 DeferredPlanChecks::~DeferredPlanChecks() {
     deferred_checks = previous_;
     for (const auto& due : due_) {
-        try { shared_plan_cache().finish_check(due.key, due.generation); } catch (...) {}
+        try {
+            if (due.abandon) due.abandon();
+            else shared_plan_cache().finish_check(due.key, due.generation);
+        } catch (...) {}
     }
 }
-bool DeferredPlanChecks::note(const std::string& key, std::uint64_t generation) {
+DeferredPlanChecks* DeferredPlanChecks::current() noexcept { return deferred_checks; }
+bool DeferredPlanChecks::note(const std::string& key, std::uint64_t generation, std::function<void()> abandon) {
     if (running_) return false;
-    due_.push_back({key, generation});
+    due_.push_back({key, generation, std::move(abandon)});
     return true;
 }
 bool DeferredPlanChecks::take(const std::string& key, std::uint64_t generation) {

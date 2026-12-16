@@ -282,12 +282,15 @@ public:
     void run(const std::function<void()>& replay);
     // Inside run(): the replay that makes the checks.
     bool running() const noexcept { return running_; }
-    // A check fell due: noted for run() (true), or, inside run(), to be made now (false).
-    bool note(const std::string& key, std::uint64_t generation);
+    // A check fell due: noted for run() (true), or, inside run(), to be made now (false). `abandon` is
+    // called for a noted check that never ran (the plan cache's own entries; empty: ResourcePlanCache's).
+    bool note(const std::string& key, std::uint64_t generation, std::function<void()> abandon = {});
+    // The thread's current scope, if any.
+    static DeferredPlanChecks* current() noexcept;
     // Inside run(): whether this key's entry `generation` was noted (and no longer is).
     bool take(const std::string& key, std::uint64_t generation);
 private:
-    struct Due { std::string key; std::uint64_t generation; };
+    struct Due { std::string key; std::uint64_t generation; std::function<void()> abandon; };
     std::vector<Due> due_;
     bool running_ = false;
     DeferredPlanChecks* previous_;

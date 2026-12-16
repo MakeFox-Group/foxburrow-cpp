@@ -1,0 +1,95 @@
+#pragma once
+
+// PlanKey, PlanCache and plan_stage: the one entry point for every family's resource plans
+// (design-unified-plan-system-2026-12-16.md §5.6, §5.7, §4 R3-R5).
+//
+// plan_stage(request): memo (key + bindings) -> template (guards, evaluation, R3) -> or a full trace, which
+// verifies the template (R4) or adds a variant -> the family's per-job finish. A key whose template fails
+// (S5-S8, R5) or that is not templated is served by the exact tier: key + bindings -> the plans of a full
+// concrete trace, as before, with a correct key.
+
+#include "foxburrow/plan_template.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace foxburrow::plan {
+
+// A plan's key: typed fields only (§5.6). The constructor adds what every plan depends on: the family and
+// op, the card's MODEL (identical cards share), the workspace grant, cuDNN determinism and TF32, cuBLAS TF32.
+// The family adds the settings that change which code runs and the job's structure. Sizes are never in the
+// key: they are the bindings.
+class PlanKey {
+public:
+    PlanKey(std::string_view family, std::string_view op, int cuda_index, std::size_t workspace_grant);
+    PlanKey& flag(std::string_view name, bool value);
+    PlanKey& count(std::string_view name, std::int64_t value);
+    // One of a fixed set of named choices (a representation, a sampler class): never free text from a request.
+    PlanKey& choice(std::string_view name, std::string_view value);
+    // A weights' layout (names, shapes, dtypes; never contents or labels) as its hash.
+    PlanKey& layout(std::string_view name, std::uint64_t layout_hash);
+    const std::string& text() const noexcept { return text_; }
+    const std::string& family() const noexcept { return family_; }
+    const std::string& op() const noexcept { return op_; }
+    int cuda_index() const noexcept { return cuda_; }
+private:
+    void field(std::string_view name, std::string_view value);
+    std::string family_, op_, text_;
+    int cuda_ = -1;
+};
+
+// A weights' layout hash from (name, sizes, dtype) triples, for PlanKey::layout.
+class LayoutHash {
+public:
+    void add(std::string_view name, std::span<const std::int64_t> sizes, int dtype);
+    void add(std::string_view name, std::uint64_t value);
+    std::uint64_t value() const noexcept { return h_; }
+private:
+    std::uint64_t h_ = 0xcbf29ce484222325ULL;
+};
+
+struct PlanRequest {
+    PlanKey key;
+    // The symbols (declaration order) and this job's values. S3: a size of 1 (or 0) is never a symbol: the
+    // family puts such a size in the key (count) and passes it as a constant.
+    std::vector<SymbolInfo> symbols;
+    std::vector<std::int64_t> bindings;
+    // false: the exact tier only (training, a family not yet on Dim).
+    bool templated = true;
+    // The PlanTrace's own allocator scope (body 0). Families that open their own scopes per alternative
+    // leave the defaults.
+    std::size_t alignment = 1;
+    bool graph_pool = false;
+    // Runs the family's model code once and returns one draft per alternative. `symbols` are the symbols as
+    // Dims: carrying expressions inside a template trace, plain values in an exact trace.
+    std::function<std::vector<PlanDraft>(std::span<const Dim> symbols)> trace;
+    // The per-job parts (prepared models, retained components, owners), applied to every result.
+    std::function<void(std::vector<StageResourcePlan>&)> finish;
+    std::string detail;   // for the log line ("width=1280 height=720")
+};
+
+std::vector<StageResourcePlan> plan_stage(const PlanRequest& request);
+
+// R4 (§4): the template's plans against a full trace's. Empty when they agree: every byte field never under
+// and at most 32 MiB over, every other field equal, the same alternatives, the same library operator
+// counts, and the same number of nonzero allocations. Otherwise the first difference, named.
+std::string compare_plans(const std::vector<StageResourcePlan>& templated,
+                          const std::vector<StageResourcePlan>& traced,
+                          std::size_t templated_nonzero, std::size_t traced_nonzero);
+inline constexpr std::size_t kTemplateToleranceBytes = std::size_t{32} << 20;
+inline constexpr std::size_t kMaxVariants = 8;
+inline constexpr std::uint64_t kCheckInterval = 64;
+
+// For tests and the log: the cache's counts.
+struct PlanCacheStats {
+    std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
+    std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
+};
+PlanCacheStats plan_cache_stats();
+
+}  // namespace foxburrow::plan

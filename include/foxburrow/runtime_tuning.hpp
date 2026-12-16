@@ -183,6 +183,8 @@ struct RuntimeTuning {
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
     int nvenc_max_width = 2112;    // (set from [defaults] at boot; see config.hpp for why 2112)
     int nvenc_max_height = 2112;
+    int nvenc_min_width = 256;     // (set from [defaults] at boot; see config.hpp)
+    int nvenc_min_height = 256;
     std::string thermal_trace_path;    // [defaults] thermal_trace: per-GPU thermal CSV ('' = off)
     // [defaults] always_stream: vram-registry labels that stream their blocks
     // regardless of whether the checkpoint would fit resident, e.g. `h3_dit`.

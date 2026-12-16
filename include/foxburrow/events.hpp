@@ -254,6 +254,9 @@ inline ErrorClass classify_error(const std::string& s) {
     // here; the bot ends the job only once every capable burrow has said so. MUST precede the "out of range"
     // ParamInvalid rule below, which the message also matches.
     if (s.find("out of range for the video encoder") != std::string::npos) return ErrorClass::WontFitForever;
+    // NVENC refused the video's settings (nv_check, video_encoder.cpp): the same video is refused the same way on
+    // every attempt and every card. An invalid request, not retried.
+    if (s.find("the video encoder refused a video of") != std::string::npos) return ErrorClass::ParamInvalid;
     if (s.find("won't fit on cuda") != std::string::npos
      || s.find("resolution too large") != std::string::npos) return ErrorClass::OutOfMemoryHard;
     // Deterministic "the named model can't be resolved" — terminal. Covers

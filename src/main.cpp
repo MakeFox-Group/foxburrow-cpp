@@ -1157,6 +1157,8 @@ int main(int argc, char** argv) {
             rt.nvenc_max_sessions           = ini.defaults.nvenc_max_sessions;
             rt.nvenc_max_width = ini.defaults.nvenc_max_width;
             rt.nvenc_max_height = ini.defaults.nvenc_max_height;
+            rt.nvenc_min_width = ini.defaults.nvenc_min_width;
+            rt.nvenc_min_height = ini.defaults.nvenc_min_height;
             rt.thermal_trace_path           = ini.defaults.thermal_trace;
             rt.always_stream                = ini.defaults.always_stream;
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;

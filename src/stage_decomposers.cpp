@@ -57,8 +57,16 @@ namespace {
 // ([defaults] nvenc_max_width/height). A video larger than that would fail at the encoder after its whole render
 // (H3 caps only the area, so a long, thin request keeps its long edge): it is refused here, when the job is taken.
 // (WontFitForever, see classify_error: never here again, while a burrow configured larger may still take it.)
+//
+// A video smaller than the floor ([defaults] nvenc_min_width/height) is refused here too, as an invalid request
+// (ParamInvalid: no burrow makes it). NVENC's own minimum would otherwise fail it after the whole render, and
+// the failure was retried on every attempt.
 void require_encodable(int out_width, int out_height) {
     const auto& tuning = runtime_tuning();
+    if (out_width < tuning.nvenc_min_width || out_height < tuning.nvenc_min_height)
+        throw std::invalid_argument("video size " + std::to_string(out_width) + "x" + std::to_string(out_height)
+            + " out of range: a video is at least " + std::to_string(tuning.nvenc_min_width) + "x"
+            + std::to_string(tuning.nvenc_min_height));
     if (out_width > tuning.nvenc_max_width || out_height > tuning.nvenc_max_height)
         throw std::invalid_argument("video size " + std::to_string(out_width) + "x" + std::to_string(out_height)
             + " out of range for the video encoder (at most " + std::to_string(tuning.nvenc_max_width) + "x"

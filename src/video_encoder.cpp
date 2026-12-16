@@ -270,10 +270,52 @@ std::string nv_err(void* encoder, NVENCSTATUS st) {
     return msg;
 }
 
-void nv_check(void* encoder, NVENCSTATUS st, const char* what) {
-    if (st != NV_ENC_SUCCESS) {
-        throw std::runtime_error(std::string("video_encoder: ") + what + " failed: " + nv_err(encoder, st));
+const char* nv_status_name(NVENCSTATUS st) {
+    switch (st) {
+        case NV_ENC_ERR_NO_ENCODE_DEVICE: return "NV_ENC_ERR_NO_ENCODE_DEVICE";
+        case NV_ENC_ERR_UNSUPPORTED_DEVICE: return "NV_ENC_ERR_UNSUPPORTED_DEVICE";
+        case NV_ENC_ERR_INVALID_ENCODERDEVICE: return "NV_ENC_ERR_INVALID_ENCODERDEVICE";
+        case NV_ENC_ERR_INVALID_DEVICE: return "NV_ENC_ERR_INVALID_DEVICE";
+        case NV_ENC_ERR_DEVICE_NOT_EXIST: return "NV_ENC_ERR_DEVICE_NOT_EXIST";
+        case NV_ENC_ERR_INVALID_PTR: return "NV_ENC_ERR_INVALID_PTR";
+        case NV_ENC_ERR_INVALID_EVENT: return "NV_ENC_ERR_INVALID_EVENT";
+        case NV_ENC_ERR_INVALID_PARAM: return "NV_ENC_ERR_INVALID_PARAM";
+        case NV_ENC_ERR_INVALID_CALL: return "NV_ENC_ERR_INVALID_CALL";
+        case NV_ENC_ERR_OUT_OF_MEMORY: return "NV_ENC_ERR_OUT_OF_MEMORY";
+        case NV_ENC_ERR_ENCODER_NOT_INITIALIZED: return "NV_ENC_ERR_ENCODER_NOT_INITIALIZED";
+        case NV_ENC_ERR_UNSUPPORTED_PARAM: return "NV_ENC_ERR_UNSUPPORTED_PARAM";
+        case NV_ENC_ERR_LOCK_BUSY: return "NV_ENC_ERR_LOCK_BUSY";
+        case NV_ENC_ERR_NOT_ENOUGH_BUFFER: return "NV_ENC_ERR_NOT_ENOUGH_BUFFER";
+        case NV_ENC_ERR_INVALID_VERSION: return "NV_ENC_ERR_INVALID_VERSION";
+        case NV_ENC_ERR_MAP_FAILED: return "NV_ENC_ERR_MAP_FAILED";
+        case NV_ENC_ERR_NEED_MORE_INPUT: return "NV_ENC_ERR_NEED_MORE_INPUT";
+        case NV_ENC_ERR_ENCODER_BUSY: return "NV_ENC_ERR_ENCODER_BUSY";
+        case NV_ENC_ERR_EVENT_NOT_REGISTERD: return "NV_ENC_ERR_EVENT_NOT_REGISTERD";
+        case NV_ENC_ERR_GENERIC: return "NV_ENC_ERR_GENERIC";
+        case NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY: return "NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY";
+        case NV_ENC_ERR_UNIMPLEMENTED: return "NV_ENC_ERR_UNIMPLEMENTED";
+        case NV_ENC_ERR_RESOURCE_REGISTER_FAILED: return "NV_ENC_ERR_RESOURCE_REGISTER_FAILED";
+        case NV_ENC_ERR_RESOURCE_NOT_REGISTERED: return "NV_ENC_ERR_RESOURCE_NOT_REGISTERED";
+        case NV_ENC_ERR_RESOURCE_NOT_MAPPED: return "NV_ENC_ERR_RESOURCE_NOT_MAPPED";
+        case NV_ENC_ERR_NEED_MORE_OUTPUT: return "NV_ENC_ERR_NEED_MORE_OUTPUT";
+        default: return "NV_ENC_ERR_UNKNOWN";
     }
+}
+
+// `video`, when given, is the video the call was made for ("1536x1280 at 24 fps"). A refusal of the
+// settings themselves (an invalid or unsupported parameter, or one this encoder does not implement) is
+// said as such: classify_error reads "the video encoder refused" as an invalid request, never retried
+// (the same video is refused the same way on every attempt and every card). Any other status (out of
+// memory, busy, a device fault) keeps its plain form and is retried as before.
+void nv_check(void* encoder, NVENCSTATUS st, const char* what, const std::string& video = {}) {
+    if (st == NV_ENC_SUCCESS) return;
+    const bool refused = st == NV_ENC_ERR_INVALID_PARAM || st == NV_ENC_ERR_UNSUPPORTED_PARAM
+                      || st == NV_ENC_ERR_UNIMPLEMENTED;
+    const std::string detail = std::string(what) + ": " + nv_status_name(st) + ", " + nv_err(encoder, st);
+    if (refused && !video.empty())
+        throw std::runtime_error("video_encoder: the video encoder refused a video of " + video + " (" + detail + ")");
+    throw std::runtime_error(std::string("video_encoder: ") + what + " failed: " + nv_status_name(st) + ", "
+                             + nv_err(encoder, st));
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,7 +1269,9 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         initialization.encodeConfig = &configuration;
         init.encodeConfig = &configuration;
 
-        nv_check(enc, api.fn.nvEncInitializeEncoder(enc, &init), "NvEncInitializeEncoder");
+        nv_check(enc, api.fn.nvEncInitializeEncoder(enc, &init), "NvEncInitializeEncoder",
+                 std::to_string(init.encodeWidth) + "x" + std::to_string(init.encodeHeight) + " at "
+                     + std::to_string(init.frameRateNum) + "/" + std::to_string(init.frameRateDen) + " fps");
         initialized = true;
 
         // Conversion and encoder I/O share this session stream. Each pending
@@ -1317,7 +1361,9 @@ void VideoEncoderSession::Impl::begin_job(const VideoEncodeParams& params) {
     reconfigure.reInitEncodeParams = initialization;
     reconfigure.resetEncoder = 1; reconfigure.forceIDR = 1;
     nv_check(owned->encoder->get(), nvenc_api().fn.nvEncReconfigureEncoder(owned->encoder->get(), &reconfigure),
-             "NvEncReconfigureEncoder");
+             "NvEncReconfigureEncoder",
+             std::to_string(w) + "x" + std::to_string(h) + " at " + std::to_string(p.fps_num) + "/"
+                 + std::to_string(p.fps_den) + " fps");
     eos_sent = false; eos_attempted = false; finished = false;
     frame_index = 0; next_buffer = 0; pending_head = 0;
     audio_pcm.clear(); audio_rate = 0; audio_channels = 0;

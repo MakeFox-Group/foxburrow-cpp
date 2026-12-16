@@ -681,7 +681,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             auto built = exact_trace(request);
             Memo memo{0, built, 0, true};
             if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(1)) memo.next_check = kCheckInterval;
-            cache.remember(memo_key, std::move(memo), kind);
+            if (request.memoize) cache.remember(memo_key, std::move(memo), kind);
             built_here = true;
             return built;
         });
@@ -903,11 +903,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             entry->variants.push_back(std::move(state));
             persist(*entry, key);
         }
-        cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
+        if (request.memoize) cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
         log(answer ? (check_due ? "template+check" : "template+verify") : "trace");
         return finished(request, traced.plans);
     }
-    if (used) cache.remember(memo_key, Memo{generation, *answer, answer_nonzero, false});
+    if (used && request.memoize) cache.remember(memo_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");
     return finished(request, std::move(*answer));
 }

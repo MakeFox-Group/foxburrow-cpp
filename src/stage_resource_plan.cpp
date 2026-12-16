@@ -259,11 +259,12 @@ void DeferredPlanChecks::run(const std::function<void()>& replay) {
 
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
-    const ModelPlanBuilder& builder) {
+    const ModelPlanBuilder& builder, bool memoize) {
     if (!prepared) throw std::logic_error("a standalone model's plan requires its prepared model");
     const auto key = prepared->key();
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     plan::PlanRequest request{plan::PlanKey(family, op, card.cuda_index(), workspace)};
+    request.memoize = memoize;
     request.key.digest("model", key.hash.digest.hex());
     std::vector<plan::PlanSize> sizes;
     bool symbols = false;

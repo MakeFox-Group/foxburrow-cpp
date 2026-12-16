@@ -115,6 +115,9 @@ struct PlanRequest {
     // A key that names one stage (training: its run state is in no typed field): no other job shares it, so its
     // answers sit in a small memo of their own (never evicting shared plans) and are never checked.
     bool per_stage = false;
+    // false: answers are not remembered (a sweep over many sizes, as the tagger seat's sizing: each is evaluated
+    // from its template and would only evict the shared plans jobs reuse).
+    bool memoize = true;
     // The PlanTrace's own allocator scope (body 0). Families that open their own scopes per alternative
     // leave the defaults.
     std::size_t alignment = 1;

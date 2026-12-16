@@ -9,6 +9,7 @@
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_trace.hpp"
+#include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include <ATen/ATen.h>
@@ -423,4 +424,42 @@ void install_meta_operator_planning() {
         implementation->impl("nan_to_num.out", TORCH_FN(nan_to_num_out_meta));
     });
 }
+ResourceLiveness::Value simulated_convolution(ResourceLiveness& live, const plan::Shape& input, c10::ScalarType dtype,
+                                              const at::Tensor& weight, const std::vector<std::int64_t>& stride,
+                                              const std::vector<std::int64_t>& padding,
+                                              const std::vector<std::int64_t>& dilation, std::int64_t groups) {
+    auto* scope = MetaOperatorPlanningScope::current();
+    if (!scope) throw std::logic_error("a simulated convolution outside MetaOperatorPlanningScope");
+    const auto rank = input.size();
+    if (rank < 3 || rank > 5 || static_cast<std::size_t>(weight.dim()) != rank || groups <= 0 ||
+        stride.size() != rank - 2 || padding.size() != rank - 2 || dilation.size() != rank - 2)
+        throw std::invalid_argument("invalid simulated convolution geometry");
+    if (!weight.is_contiguous()) throw std::invalid_argument("a simulated convolution's weight must be dense");
+    // (convolution_meta_impl's use: [rank, input sizes, strides, offset, weight sizes, strides, offset]; flags
+    // [transposed, groups, dtype, deterministic, tf32, workspace limit, stride, padding, dilation, output padding])
+    plan::Shape geometry{plan::Dim(static_cast<std::int64_t>(rank))};
+    geometry.insert(geometry.end(), input.begin(), input.end());
+    const auto strides = plan::contiguous_strides(input);
+    geometry.insert(geometry.end(), strides.begin(), strides.end());
+    geometry.emplace_back(0);
+    for (const auto v : weight.sizes()) geometry.emplace_back(v);
+    for (const auto v : weight.strides()) geometry.emplace_back(v);
+    geometry.emplace_back(weight.storage_offset());
+    std::vector<std::int64_t> flags{
+        0, groups, static_cast<std::int64_t>(dtype),
+        (at::globalContext().deterministicCuDNN() || train::DeterministicScope::enabled()) ? 1 : 0,
+        at::globalContext().allowTF32CuDNN() ? 1 : 0, static_cast<std::int64_t>(scope->workspace_limit())};
+    for (const auto* list : {&stride, &padding, &dilation}) flags.insert(flags.end(), list->begin(), list->end());
+    flags.insert(flags.end(), rank - 2, 0);   // (no output padding: not transposed)
+    plan::OperatorUseScope use("convolution", geometry, std::move(flags));
+    plan::Shape output = input;
+    output[1] = plan::Dim(weight.size(0));
+    for (std::size_t d = 0; d + 2 < rank; ++d)
+        output[d + 2] = plan::conv_output_side(input[d + 2], plan::Dim(weight.size(static_cast<std::int64_t>(d) + 2)),
+                                               stride[d], padding[d], dilation[d]);
+    auto result = live.tensor(std::move(output), dtype);
+    const auto workspace = live.workspaces(use.prepared().workspaces);
+    return result;
+}
+
 }  // namespace foxburrow

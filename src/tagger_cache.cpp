@@ -18,11 +18,13 @@
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/attention_plan.hpp"
-#include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/size_class.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 #include <climits>
 #include <ATen/Context.h>
 
@@ -30,6 +32,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <spdlog/spdlog.h>
 
+#include <deque>
 #include <set>
 #include <map>
 #include <mutex>
@@ -462,30 +465,33 @@ TaggerCache& global_tagger_cache() {
 }
 
 namespace {
+// A tag job's plan, written by hand against the tagger's own modules (§5.3 "thin uses"): a ResourceLiveness
+// simulation whose shapes are Dims (the token grid's sides symbols in a template), its library operators and
+// its work operator uses of the plan (under the MetaOperatorPlanningScope plan_tagger_grid opens).
 class TaggerTrace {
 public:
     using Value = ResourceLiveness::Value;
-    TaggerTrace(const Gpu& card, StageResourcePlan& plan, c10::ScalarType dtype)
-        : card_(card), plan_(plan), dtype_(dtype) {}
+    using Dim = plan::Dim;
+    explicit TaggerTrace(c10::ScalarType dtype) : dtype_(dtype) {}
     ResourceLiveness live{true};
-    Value tensor(std::vector<std::int64_t> shape) { return live.tensor(std::move(shape), dtype_); }
+    Value tensor(plan::Shape shape) { return live.tensor(std::move(shape), dtype_); }
     Value linear(const Value& input, const nn::Linear& module) {
         auto shape = input.shape;
-        if (shape.empty() || shape.back() != module->weight.size(1))
+        // (a declaration check on constants of the architecture: traced, never a guard)
+        if (shape.empty() || shape.back().traced_value() != module->weight.size(1))
             throw std::logic_error("tagger linear declaration disagrees with source shape");
-        const auto rows = ResourceLiveness::bytes(shape, c10::kByte) / shape.back();
-        plan_.compute_operations += 2.0 * rows * module->weight.size(0) * module->weight.size(1);
-        ++plan_.operator_invocations;
-        shape.back() = module->weight.size(0);
+        const auto rows = plan::floordiv(plan::product(shape), shape.back());
+        fb::count_work(rows * (2 * module->weight.size(0) * module->weight.size(1)), 1);
+        shape.back() = Dim(module->weight.size(0));
         return live.tensor(std::move(shape), input.dtype);
     }
     Value norm(const Value& input) {
         auto result = live.like(input);
         auto stats = input.shape;
-        stats.back() = 1;
+        stats.back() = Dim(1);
         const auto mean = live.tensor(stats, c10::kFloat);
         const auto rstd = live.tensor(stats, c10::kFloat);
-        ++plan_.operator_invocations;
+        invocations(1);
         return result;
     }
     Value rms(const Value& input) {
@@ -494,45 +500,37 @@ public:
         {
             auto square = live.like(source);
             auto reduced = input.shape;
-            reduced.back() = 1;
+            reduced.back() = Dim(1);
             auto mean = live.tensor(reduced, c10::kFloat);
-            plan_.library_workspace_bytes = std::max(plan_.library_workspace_bytes,
-                fp32_reduction_workspace(card_.cuda_index(), input.shape, static_cast<int>(input.shape.size() - 1)));
-            trace_reduction_storage(live, card_.cuda_index(), input.shape,
-                static_cast<int>(input.shape.size() - 1), c10::kFloat);
+            simulated_reduction(live, input.shape, static_cast<int>(input.shape.size()) - 1, c10::kFloat);
             auto epsilon = live.like(mean);
             inverse = live.like(mean);
         }
         const auto product = live.like(source);
-        plan_.operator_invocations += 6;
+        invocations(6);
         return live.cast(product, input.dtype);
     }
     Value attention(const Value& q, const Value& k, const Value& v, bool masked) {
-        AttentionGeometry geometry;
-        geometry.batch = q.shape[0]; geometry.heads = q.shape[1];
-        geometry.kv_heads = k.shape[1]; geometry.query_tokens = q.shape[2];
-        geometry.key_tokens = k.shape[2]; geometry.query_width = q.shape[3];
-        geometry.value_width = v.shape[3]; geometry.dtype = q.dtype;
+        AttentionGeometry geometry;   // (its flags; the sizes are the use's, from the shapes)
+        geometry.batch = q.shape[0].traced_value(); geometry.heads = q.shape[1].traced_value();
+        geometry.kv_heads = k.shape[1].traced_value(); geometry.query_tokens = q.shape[2].traced_value();
+        geometry.key_tokens = k.shape[2].traced_value(); geometry.query_width = q.shape[3].traced_value();
+        geometry.value_width = v.shape[3].traced_value(); geometry.dtype = q.dtype;
         geometry.has_mask = masked; geometry.boolean_mask = masked;
-        if (masked) geometry.mask_shape = {1, 1, 1, k.shape[2]};
-        const auto selected = prepare_attention(card_.cuda_index(), geometry);
-        if (std::find(plan_.attention_plans.begin(), plan_.attention_plans.end(), selected) == plan_.attention_plans.end())
-            plan_.attention_plans.push_back(selected);
-        plan_.library_workspace_bytes = std::max(plan_.library_workspace_bytes, selected->workspace_bytes());
-        plan_.compute_operations += 2.0 * geometry.batch * geometry.heads * geometry.query_tokens *
-            geometry.key_tokens * (geometry.query_width + geometry.value_width);
-        ++plan_.operator_invocations;
-        auto output = tensor({geometry.batch, geometry.heads, geometry.query_tokens, geometry.value_width});
-        std::vector<Value> scratch;
-        for (const auto bytes : selected->storage_allocations())
-            scratch.push_back(live.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
-        return output;
+        plan::Shape mask;
+        if (masked) {
+            mask = {Dim(1), Dim(1), Dim(1), k.shape[2]};
+            geometry.mask_shape = plan::traced_values(mask);
+        }
+        return simulated_attention(live, geometry, q.shape, k.shape, v.shape, mask);
     }
     Value block(const Value& input, SigLIPBlockImpl& module) {
         auto normalized = norm(input);
         auto packed = linear(normalized, module.qkv);
-        const auto b = input.shape[0], n = input.shape[1], d = input.shape[2];
-        const auto q = live.reshape(packed, {b, module.num_heads_, n, module.head_dim_});
+        const auto& b = input.shape[0];
+        const auto& n = input.shape[1];
+        const auto& d = input.shape[2];
+        const auto q = live.reshape(packed, {b, Dim(module.num_heads_), n, Dim(module.head_dim_)});
         auto attended = attention(q, q, q, false);
         attended = tensor({b, n, d});
         auto projected = linear(attended, module.proj);
@@ -542,7 +540,7 @@ public:
         auto hidden = live.like(hidden_projection);
         hidden_projection = {};
         auto output_projection = linear(hidden, module.mlp_fc2);
-        plan_.operator_invocations += 3;
+        invocations(3);
         return live.like(residual);
     }
     Value block(const Value& input, NaFlexBlockImpl& module) {
@@ -550,8 +548,10 @@ public:
         {
             auto normalized = norm(input);
             auto packed = linear(normalized, module.attn->qkv);
-            const auto b = input.shape[0], n = input.shape[1], d = input.shape[2];
-            const auto q = live.reshape(packed, {b, kJTP3NumHeads, n, d / kJTP3NumHeads});
+            const auto& b = input.shape[0];
+            const auto& n = input.shape[1];
+            const auto& d = input.shape[2];
+            const auto q = live.reshape(packed, {b, Dim(kJTP3NumHeads), n, plan::floordiv(d, Dim(kJTP3NumHeads))});
             auto attended = attention(q, q, q, true);
             attended = tensor({b, n, d});
             auto projection = linear(attended, module.attn->proj);
@@ -561,7 +561,7 @@ public:
         auto hidden = linear(normalized, module.mlp->fc1);
         hidden = live.like(hidden);
         auto output = linear(hidden, module.mlp->fc2);
-        plan_.operator_invocations += 3;
+        invocations(3);
         return live.like(residual);
     }
     Value feed_forward(const Value& input, const nn::Linear& in, const nn::Linear& out) {
@@ -569,149 +569,154 @@ public:
         value = linear(value, in);
         {
             auto half_shape = value.shape;
-            half_shape.back() /= 2;
+            half_shape.back() = plan::floordiv(half_shape.back(), Dim(2));
             auto gate = tensor(half_shape);
             auto gated = tensor(half_shape);
             value = std::move(gated);
         }
-        plan_.operator_invocations += 2;
+        invocations(2);
         return linear(value, out);
     }
 private:
-    const Gpu& card_;
-    StageResourcePlan& plan_;
+    // Kernels whose work the plan does not cost (as counted before: invocations only).
+    static void invocations(std::int64_t count) { fb::count_work(Dim(0), count); }
     c10::ScalarType dtype_;
 };
 }
 
 namespace {
-// The plan of one tag job whose picture makes the token grid `grid` (rows,
-// columns), traced from the tagger's own modules. Not cached: see
-// tagger_resource_plan for a picture's plan, tagger_seat_budget for the
-// largest of them all.
-StageResourcePlan plan_tagger_grid(const std::shared_ptr<TaggerModel>& model,
-    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, std::pair<int, int> grid, std::size_t workspace) {
+// The draft of one tag job whose picture makes the token grid (rows, columns), traced from the tagger's own
+// modules: its plan is `plan` (in shared_model_plans' deque). Its sides are Dims: a template's symbols (only the
+// position embedding's resize reads them).
+plan::PlanDraft plan_tagger_grid(const std::shared_ptr<TaggerModel>& model, const Gpu& card, const plan::Dim& rows,
+                                 const plan::Dim& columns, std::size_t workspace, StageResourcePlan& plan) {
     const auto source = model->master();
     auto& module = model->blueprint()->module();
-    StageResourcePlan plan;
     plan.representation = model->blueprint()->architecture();
-    plan.retained_components = {prepared->key()};
-    plan.prepared_models = {prepared};
     for (const auto& name : source->keys())
         plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
             aligned_device_tensor_bytes(source->get(name)->nbytes()));
     plan.initial_h2d_bytes = source->bytes();
-    TaggerTrace trace(card, plan, source->dtype());
-    if (auto* pilot = dynamic_cast<SigLIPViTTaggerImpl*>(&module)) {
-        const auto input = trace.live.external_tensor({1, 3, kJTPImageSize, kJTPImageSize}, source->dtype());
-        const auto& conv = pilot->patch_embed_proj;
-        ConvolutionGeometry geometry;
-        geometry.input_shape = input.shape; geometry.weight_shape = conv->weight.sizes().vec();
-        geometry.weight_strides = conv->weight.strides().vec(); geometry.dtype = source->dtype();
-        geometry.stride = {conv->stride_, conv->stride_}; geometry.padding = {conv->padding_, conv->padding_};
-        geometry.dilation = {conv->dilation_, conv->dilation_}; geometry.groups = conv->groups_;
-        geometry.deterministic = at::globalContext().deterministicCuDNN();
-        geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
-        const auto selected = prepare_convolution(card.cuda_index(), geometry, workspace);
-        plan.convolution_plans.push_back(selected);
-        plan.library_workspace_bytes = selected->workspace_bytes();
-        auto value = trace.tensor(selected->output_shape());
-        value = trace.live.reshape(value, {1, kJTPNumPatches, kJTPEmbedDim});
-        value = trace.live.like(value);
-        for (const auto& block : *pilot->blocks)
-            value = trace.block(value, *block->as<SigLIPBlockImpl>());
-        value = trace.norm(value);
-        const auto& pool = pilot->attn_pool;
-        auto latent = trace.tensor({1, 1, kJTPEmbedDim});
-        auto query = trace.linear(latent, pool->q);
-        query = trace.live.reshape(query, {1, pool->num_heads_, 1, pool->head_dim_});
-        auto kv = trace.linear(value, pool->kv);
-        const auto key = trace.live.reshape(kv, {1, pool->num_heads_, kJTPNumPatches, pool->head_dim_});
-        auto attended = trace.attention(query, key, key, false);
-        attended = trace.tensor({1, 1, kJTPEmbedDim});
-        auto projected = trace.linear(attended, pool->proj);
-        auto pooled = trace.live.like(latent);
-        auto hidden = trace.norm(pooled);
-        auto hidden1 = trace.linear(hidden, pool->mlp_fc1);
-        auto gelu = trace.live.like(hidden1);
-        hidden = trace.linear(gelu, pool->mlp_fc2);
-        pooled = trace.live.like(pooled);
-        auto head = trace.linear(pooled, pilot->head->linear);
-        auto scores = trace.tensor({1, pilot->num_classes_});
-        auto gates = trace.live.like(scores);
-        auto result = trace.live.like(scores);
-        auto fp32 = trace.live.cast(result, c10::kFloat);
-        (void)head; (void)gates; (void)fp32;
-    } else {
-        const auto pixels = trace.live.external_tensor({1, kJTP3MaxSeqLen, kJTP3PatchInDim}, source->dtype());
-        const auto coordinates = trace.live.external_tensor({1, kJTP3MaxSeqLen, 2}, c10::kLong);
-        const auto valid = trace.live.external_tensor({1, kJTP3MaxSeqLen}, c10::kBool);
-        (void)coordinates; (void)valid;
-        auto* hydra = dynamic_cast<NaFlexViTHydraImpl*>(&module);
-        auto* hydra35 = dynamic_cast<Hydra35Impl*>(&module);
-        if (!hydra && !hydra35) throw std::logic_error("unsupported tagger architecture declaration");
-        const auto& embeds = hydra ? hydra->embeds : hydra35->embeds;
-        const auto& blocks = hydra ? hydra->blocks : hydra35->blocks;
-        auto value = trace.linear(pixels, embeds->proj);
-        {
-            auto position = trace.live.tensor({1, kJTP3EmbedDim, kJTP3PosEmbedH, kJTP3PosEmbedW}, c10::kFloat);
-            auto horizontal = trace.live.tensor({1, kJTP3EmbedDim, kJTP3PosEmbedH, grid.second}, c10::kFloat);
-            auto resized = trace.live.tensor({1, kJTP3EmbedDim, grid.first, grid.second}, c10::kFloat);
-            auto converted = trace.live.cast(resized, source->dtype());
-            (void)position; (void)horizontal; (void)converted;
-        }
-        for (const auto& block : *blocks)
-            value = trace.block(value, *block->as<NaFlexBlockImpl>());
-        value = trace.norm(value);
-        const auto& kv_module = hydra ? hydra->attn_pool->kv : hydra35->attn_pool->kv;
-        const auto& query_weight = hydra ? hydra->attn_pool->q : hydra35->attn_pool->q;
-        const auto heads = query_weight.size(0), classes = query_weight.size(1), width = query_weight.size(2);
-        auto kv = trace.linear(value, kv_module);
-        auto key = trace.live.reshape(kv, {1, heads, kJTP3MaxSeqLen, width});
-        key = trace.rms(key);
-        const auto values = trace.live.reshape(kv, {1, heads, kJTP3MaxSeqLen, width});
-        // The learned query is retained weight storage; this value intentionally
-        // overbounds the contiguous query normalization accepted by attention.
-        auto query = trace.tensor({1, heads, classes, width});
-        auto attended = trace.attention(query, key, values, true);
-        auto pooled = trace.tensor({1, classes, heads * width});
-        if (hydra) {
-            if (hydra->attn_pool->has_ff) {
-                auto ff = trace.feed_forward(pooled, hydra->attn_pool->ff_in, hydra->attn_pool->ff_out);
-                pooled = trace.live.like(pooled);
-            }
-            const auto output_width = hydra->attn_pool->out_proj_weight.size(2);
-            auto projected = trace.tensor({1, classes, output_width});
-            auto gate = trace.tensor({1, classes, output_width / 2});
-            auto result = trace.live.like(gate);
+    TaggerTrace trace(source->dtype());
+    {
+        MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
+        if (auto* pilot = dynamic_cast<SigLIPViTTaggerImpl*>(&module)) {
+            const auto input = trace.live.external_tensor({1, 3, kJTPImageSize, kJTPImageSize}, source->dtype());
+            const auto& conv = pilot->patch_embed_proj;
+            auto value = simulated_convolution(trace.live, input.shape, source->dtype(), conv->weight,
+                                               {conv->stride_, conv->stride_}, {conv->padding_, conv->padding_},
+                                               {conv->dilation_, conv->dilation_}, conv->groups_);
+            value = trace.live.reshape(value, {1, kJTPNumPatches, kJTPEmbedDim});
+            value = trace.live.like(value);
+            for (const auto& block : *pilot->blocks)
+                value = trace.block(value, *block->as<SigLIPBlockImpl>());
+            value = trace.norm(value);
+            const auto& pool = pilot->attn_pool;
+            auto latent = trace.tensor({1, 1, kJTPEmbedDim});
+            auto query = trace.linear(latent, pool->q);
+            query = trace.live.reshape(query, {1, pool->num_heads_, 1, pool->head_dim_});
+            auto kv = trace.linear(value, pool->kv);
+            const auto key = trace.live.reshape(kv, {1, pool->num_heads_, kJTPNumPatches, pool->head_dim_});
+            auto attended = trace.attention(query, key, key, false);
+            attended = trace.tensor({1, 1, kJTPEmbedDim});
+            auto projected = trace.linear(attended, pool->proj);
+            auto pooled = trace.live.like(latent);
+            auto hidden = trace.norm(pooled);
+            auto hidden1 = trace.linear(hidden, pool->mlp_fc1);
+            auto gelu = trace.live.like(hidden1);
+            hidden = trace.linear(gelu, pool->mlp_fc2);
+            pooled = trace.live.like(pooled);
+            auto head = trace.linear(pooled, pilot->head->linear);
+            auto scores = trace.tensor({1, pilot->num_classes_});
+            auto gates = trace.live.like(scores);
+            auto result = trace.live.like(scores);
             auto fp32 = trace.live.cast(result, c10::kFloat);
-            (void)projected; (void)fp32;
+            (void)head; (void)gates; (void)fp32;
         } else {
+            const auto pixels = trace.live.external_tensor({1, kJTP3MaxSeqLen, kJTP3PatchInDim}, source->dtype());
+            const auto coordinates = trace.live.external_tensor({1, kJTP3MaxSeqLen, 2}, c10::kLong);
+            const auto valid = trace.live.external_tensor({1, kJTP3MaxSeqLen}, c10::kBool);
+            (void)coordinates; (void)valid;
+            auto* hydra = dynamic_cast<NaFlexViTHydraImpl*>(&module);
+            auto* hydra35 = dynamic_cast<Hydra35Impl*>(&module);
+            if (!hydra && !hydra35) throw std::logic_error("unsupported tagger architecture declaration");
+            const auto& embeds = hydra ? hydra->embeds : hydra35->embeds;
+            const auto& blocks = hydra ? hydra->blocks : hydra35->blocks;
+            auto value = trace.linear(pixels, embeds->proj);
             {
-                auto ff = trace.feed_forward(pooled, hydra35->attn_pool->ff->proj_in, hydra35->attn_pool->ff->proj_out);
-                pooled = trace.live.like(pooled);
+                auto position = trace.live.tensor({1, kJTP3EmbedDim, kJTP3PosEmbedH, kJTP3PosEmbedW}, c10::kFloat);
+                auto horizontal = trace.live.tensor({1, kJTP3EmbedDim, kJTP3PosEmbedH, columns}, c10::kFloat);
+                auto resized = trace.live.tensor({1, kJTP3EmbedDim, rows, columns}, c10::kFloat);
+                auto converted = trace.live.cast(resized, source->dtype());
+                (void)position; (void)horizontal; (void)converted;
             }
-            for (const auto& item : *hydra35->attn_pool->mid_blocks) {
-                auto* block = item->as<Hydra35MidBlockImpl>();
-                auto projected_query = trace.linear(pooled, block->q_proj);
-                projected_query = trace.live.reshape(projected_query, {1, heads, classes, width});
-                projected_query = trace.rms(projected_query);
-                auto result = trace.attention(projected_query, key, values, true);
-                result = trace.tensor({1, classes, heads * width});
-                auto output = trace.linear(result, block->o_proj);
-                auto residual = trace.live.like(pooled);
-                auto ff = trace.feed_forward(residual, block->ff->proj_in, block->ff->proj_out);
-                pooled = trace.live.like(residual);
+            for (const auto& block : *blocks)
+                value = trace.block(value, *block->as<NaFlexBlockImpl>());
+            value = trace.norm(value);
+            const auto& kv_module = hydra ? hydra->attn_pool->kv : hydra35->attn_pool->kv;
+            const auto& query_weight = hydra ? hydra->attn_pool->q : hydra35->attn_pool->q;
+            const auto heads = query_weight.size(0), classes = query_weight.size(1), width = query_weight.size(2);
+            auto kv = trace.linear(value, kv_module);
+            auto key = trace.live.reshape(kv, {1, heads, kJTP3MaxSeqLen, width});
+            key = trace.rms(key);
+            const auto values = trace.live.reshape(kv, {1, heads, kJTP3MaxSeqLen, width});
+            // The learned query is retained weight storage; this value intentionally
+            // overbounds the contiguous query normalization accepted by attention.
+            auto query = trace.tensor({1, heads, classes, width});
+            auto attended = trace.attention(query, key, values, true);
+            auto pooled = trace.tensor({1, classes, heads * width});
+            if (hydra) {
+                if (hydra->attn_pool->has_ff) {
+                    auto ff = trace.feed_forward(pooled, hydra->attn_pool->ff_in, hydra->attn_pool->ff_out);
+                    pooled = trace.live.like(pooled);
+                }
+                const auto output_width = hydra->attn_pool->out_proj_weight.size(2);
+                auto projected = trace.tensor({1, classes, output_width});
+                auto gate = trace.tensor({1, classes, output_width / 2});
+                auto result = trace.live.like(gate);
+                auto fp32 = trace.live.cast(result, c10::kFloat);
+                (void)projected; (void)fp32;
+            } else {
+                {
+                    auto ff = trace.feed_forward(pooled, hydra35->attn_pool->ff->proj_in, hydra35->attn_pool->ff->proj_out);
+                    pooled = trace.live.like(pooled);
+                }
+                for (const auto& item : *hydra35->attn_pool->mid_blocks) {
+                    auto* block = item->as<Hydra35MidBlockImpl>();
+                    auto projected_query = trace.linear(pooled, block->q_proj);
+                    projected_query = trace.live.reshape(projected_query, {1, heads, classes, width});
+                    projected_query = trace.rms(projected_query);
+                    auto result = trace.attention(projected_query, key, values, true);
+                    result = trace.tensor({1, classes, heads * width});
+                    auto output = trace.linear(result, block->o_proj);
+                    auto residual = trace.live.like(pooled);
+                    auto ff = trace.feed_forward(residual, block->ff->proj_in, block->ff->proj_out);
+                    pooled = trace.live.like(residual);
+                }
+                auto product = trace.live.like(pooled);
+                auto result = trace.tensor({1, classes});
+                auto fp32 = trace.live.cast(result, c10::kFloat);
+                (void)product; (void)fp32;
             }
-            auto product = trace.live.like(pooled);
-            auto result = trace.tensor({1, classes});
-            auto fp32 = trace.live.cast(result, c10::kFloat);
-            (void)product; (void)fp32;
         }
     }
-    trace.live.finish(plan, 0);   // (the logits are counted in the activation)
-    plan.complete = true;
-    return plan;
+    auto draft = fb::draft_of(plan);
+    trace.live.finish(draft, plan::Dim(0));   // (the logits are counted in the activation)
+    return draft;
+}
+
+// A tag job's plan for the token grid `grid`, from plan_stage: the grid's sides are the template's symbols (a
+// side of 1 a key count, PlanRequest::size). `memoize`: false for the seat's sweep (PlanRequest::memoize).
+StageResourcePlan tagger_grid_plan(const std::shared_ptr<TaggerModel>& model,
+                                   const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
+                                   std::pair<int, int> grid, bool memoize) {
+    auto plans = shared_model_plans("tag", "tagger", prepared, card,
+        {{"grid_high", grid.first, 1}, {"grid_wide", grid.second, 1}},
+        [&](std::size_t workspace, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced) {
+            return std::vector<plan::PlanDraft>{
+                plan_tagger_grid(model, card, sizes[0], sizes[1], workspace, traced.emplace_back())};
+        }, memoize);
+    return std::move(plans.front());
 }
 }  // namespace
 
@@ -722,15 +727,7 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
         throw std::logic_error("tagger planning requires its prepared source and valid image geometry");
     const auto grid = jtp3_grid_for_image(static_cast<int>(image_height), static_cast<int>(image_width),
         kJTP3PatchSize, kJTP3MaxSeqLen);
-    // A plan for each token grid asked for, from the burrow-wide cache. A grid not yet there is planned by
-    // the caller, which for a tag job is the scheduler's thread (SchedulerDriver::place_tag_stage). That is
-    // affordable, and measured: the seat's sizing plans every grid there is (tagger_seat_budget, about 5,000
-    // of them) in about 640 ms on glucose, 0.13 ms a grid; it is why the sizing does not fill the cache.
-    auto plans = shared_model_plans("tag", "tagger", prepared, card,
-        {{"grid_high", grid.first}, {"grid_wide", grid.second}}, [&](std::size_t workspace, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
-            return plan::drafts_of(std::vector<StageResourcePlan>{plan_tagger_grid(model, prepared, card, grid, workspace)});
-        });
-    return std::move(plans.front());
+    return tagger_grid_plan(model, prepared, card, grid, true);
 }
 
 namespace {
@@ -763,9 +760,9 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const auto copies = tagger_input_copy_bytes(*model->blueprint(), model->master()->dtype());
     fb::VmmSpace::ExecutionBudget budget;
     std::pair<int, int> largest{1, 1};   // the grid whose plan holds the most working memory
-    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    // (each grid's plan as a job of that grid gets it: evaluated from the key's template, never remembered)
     const auto hold = [&](std::pair<int, int> grid) {
-        auto plan = plan_tagger_grid(model, prepared, card, grid, workspace);
+        auto plan = tagger_grid_plan(model, prepared, card, grid, false);
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
         if (plan.workspace_bytes() > budget.bytes[1]) largest = grid;
         budget.bytes[0] = std::max(budget.bytes[0], plan.durable_bytes());

@@ -296,10 +296,10 @@ using ModelPlanBuilder = std::function<std::vector<plan::PlanDraft>(
 // plan_stage: keyed by the model's content, `shape` (everything else the builder reads that varies by job),
 // the card, its workspace grant and the library settings (PlanKey); a template when any size is a symbol. The
 // model and its content key are attached to the returned copies as prepared_models and retained_components; the
-// cached plans hold neither.
+// cached plans hold neither. `memoize`: PlanRequest::memoize.
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
-    const ModelPlanBuilder& builder);
+    const ModelPlanBuilder& builder, bool memoize = true);
 
 struct StagePlanSelection {
     StageResourcePlan plan;

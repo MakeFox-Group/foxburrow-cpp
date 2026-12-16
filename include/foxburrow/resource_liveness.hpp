@@ -151,4 +151,12 @@ struct AttentionGeometry;
 ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const AttentionGeometry& geometry,
                                             const plan::Shape& q, const plan::Shape& k, const plan::Shape& v,
                                             const plan::Shape& mask = {}, std::int64_t query_tile = 0);
+// A hand-written plan's convolution of a contiguous input of `input` sizes and `dtype` by a dense `weight`, under
+// the MetaOperatorPlanningScope of its plan: the "convolution" operator use as convolution_meta_impl makes it
+// (its operator attached, its invocations and compute added), its output, and its workspace held through the
+// call. One entry per spatial axis in each list. (meta_operator_plan.cpp)
+ResourceLiveness::Value simulated_convolution(ResourceLiveness& live, const plan::Shape& input, c10::ScalarType dtype,
+                                              const at::Tensor& weight, const std::vector<std::int64_t>& stride,
+                                              const std::vector<std::int64_t>& padding,
+                                              const std::vector<std::int64_t>& dilation, std::int64_t groups);
 }

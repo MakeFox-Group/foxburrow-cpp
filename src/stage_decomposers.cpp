@@ -938,21 +938,13 @@ public:
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         const auto context = SdxlBaseContextRegistry::instance().get(job->attempt_id());
         if (!prepared || !context || !context->encoded.valid()) return {};
-        const auto key = card.uuid() + ":" + request.prepared_sdxl->commitment()
-            + ":stream=" + std::to_string(runtime_tuning().stream_always("sdxl_unet"))
-            + ":prefetch=" + std::to_string(dispatcher_for_generate()->defaults().prefetch_depth)
-            + ":prefetch-override=" + std::to_string(runtime_tuning().prefetch_depth_override)
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
-            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
         // (the card's exact picture ceiling is replayed off this build's weights
         // and prompts the first time a card sees a UNet architecture)
         sdxl_request_pixel_ceiling(prepared, context->encoded, request, card,
             request.prepared_sdxl->commitment(), dispatcher_for_generate()->clip_tokenizer());
-        return cached_resource_plans(key, [&] {
-            return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
-                card, hires_, width_, height_, inputs, dispatcher_for_generate()->clip_tokenizer());
-        });
+        // (plan_stage keys and remembers it: plan_cache.hpp)
+        return sdxl_denoise_resource_plans(*prepared, context->encoded, request,
+            card, hires_, width_, height_, inputs, dispatcher_for_generate()->clip_tokenizer());
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         torch::Tensor latent;

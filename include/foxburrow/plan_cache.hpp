@@ -40,6 +40,9 @@ public:
     PlanKey& choice(std::string_view name, std::string_view value);
     // A weights' layout (names, shapes, dtypes; never contents or labels) as its hash.
     PlanKey& layout(std::string_view name, std::uint64_t layout_hash);
+    // The digest of structure a family derives from free text it does not type yet (SDXL's regional,
+    // scheduled and composable prompts are a parse of the prompt): over-specific, never wrong. Exact tier.
+    PlanKey& digest(std::string_view name, std::string_view digest);
     const std::string& text() const noexcept { return text_; }
     const std::string& family() const noexcept { return family_; }
     const std::string& op() const noexcept { return op_; }

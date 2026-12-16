@@ -56,6 +56,7 @@ PlanKey& PlanKey::layout(std::string_view name, std::uint64_t layout_hash) {
     field(name, std::to_string(layout_hash));
     return *this;
 }
+PlanKey& PlanKey::digest(std::string_view name, std::string_view digest) { field(name, digest); return *this; }
 
 void LayoutHash::add(std::string_view name, std::span<const std::int64_t> sizes, int dtype) {
     const auto mix = [&](std::uint64_t v) { h_ = (h_ ^ v) * 0x100000001b3ULL; };

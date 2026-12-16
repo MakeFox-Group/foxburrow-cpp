@@ -157,8 +157,7 @@ const std::string& embedder_identity(const std::shared_ptr<ModelBase>& prepared)
 StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                          std::int64_t patches_high, std::int64_t patches_wide) {
     const auto model = as_embedder(prepared);
-    if (patches_high <= 0 || patches_wide <= 0 || patches_high % gemma4::kVisionPool || patches_wide % gemma4::kVisionPool)
-        throw std::logic_error("embed planning requires a grid of whole 3x3 patch blocks");
+    gemma4::check_vision_grid(patches_high, patches_wide);
     const auto source = model->master();
     // The patch grid's sides are the template's symbols (whole 3x3 blocks: their residue mod 3 is 0).
     auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,
@@ -167,10 +166,14 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
             torch::NoGradGuard no_grad;
             auto& plan = traced.emplace_back();
             plan.representation = "gemma4-vision-bf16";
-            auto tower = shape_tower();
+            gemma4::Gemma4VisionTower tower{nullptr};
             {
-                // (the tower's layout: constant work of the key's weights, never the trace)
+                // (the tower and its layout: constant work of the key's weights, never the trace or its pool)
                 const plan::PlanTracePause untraced;
+                {
+                    const MetaAllocationTracePause unpooled;
+                    tower = shape_tower();
+                }
                 MetaAllocationTraceScope weights(512);
                 const auto loaded = restore_module_from_host(*tower, *source, torch::kMeta, c10::kBFloat16);
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())

@@ -411,7 +411,7 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     // each candidate's grid structure (tiled; each axis one tile or many), which the forward's guards decide:
     // one key, one variant.
     std::vector<std::pair<int, int>> candidates;   // (tile, tile batch)
-    std::vector<std::int64_t> structure;          // per candidate: tiled + 2 * single row + 4 * single column
+    std::vector<std::int64_t> structure;   // per candidate: tiled, single row/column, full row/column margin bits
     {
         std::vector<int> tiles;
         if (tile_override <= 0) {
@@ -424,7 +424,8 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             const auto grid = rrdb_tile_grid(plan::Dim(h), plan::Dim(w), tile, tile_pad);
             const auto tile_count = (grid.y.tiles.count * grid.x.tiles.count).traced_value();
             const std::int64_t shape_of = (grid.tiled ? 1 : 0) + (grid.y.tiles.single ? 2 : 0) +
-                                          (grid.x.tiles.single ? 4 : 0);
+                                          (grid.x.tiles.single ? 4 : 0) + (grid.y.full_margin ? 8 : 0) +
+                                          (grid.x.full_margin ? 16 : 0);
             for (int batch = static_cast<int>(std::min<std::int64_t>(max_tile_batch, tile_count));;
                  batch = std::max(1, batch / 2)) {
                 candidates.emplace_back(tile, batch);

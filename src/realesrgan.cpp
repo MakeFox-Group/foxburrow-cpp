@@ -237,13 +237,21 @@ c10::ScalarType net_dtype(const RRDBNet& net) {
 
 RrdbTileGrid rrdb_tile_grid(const plan::Dim& height, const plan::Dim& width, int tile, int tile_pad) {
     RrdbTileGrid grid;
-    grid.tiled = tile > 0 && (height > tile || width > tile);
+    // (both sides compared: a short-circuit would record a different guard set for the same structure)
+    if (tile > 0) {
+        const bool tall = height > tile, wide = width > tile;
+        grid.tiled = tall || wide;
+    }
     const auto axis = [&](const plan::Dim& size) {
         RrdbTileAxis a;
         if (!grid.tiled || size <= std::int64_t(tile) + tile_pad) {
             // one tile the size of the axis, its margin clamped below the axis (reflect requires pad < dim)
             a.core = size;
-            if (grid.tiled) a.margin = plan::min(plan::Dim(tile_pad), size - 1);
+            if (grid.tiled) {
+                a.margin = plan::min(plan::Dim(tile_pad), size - 1);
+                // (which side of the min: the extent's residue, and so the net's pad guards, follow it)
+                a.full_margin = size.traced_value() - 1 >= tile_pad;
+            }
             a.tiles.extent = size + a.margin * 2;
             a.tiles.single = true;
             a.tiles.count = plan::Dim(1);
@@ -252,6 +260,7 @@ RrdbTileGrid rrdb_tile_grid(const plan::Dim& height, const plan::Dim& width, int
         // (the axis exceeds a tile plus the margin: its margin is the whole pad, below the axis)
         a.core = plan::Dim(tile);
         a.margin = plan::Dim(tile_pad);
+        a.full_margin = true;
         a.tiles.count = plan::ceildiv(size, plan::Dim(tile));
         a.tiles.tile = std::int64_t(tile) + 2 * std::int64_t(tile_pad);
         a.tiles.stride = tile;
@@ -311,6 +320,7 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
         auto stacked = to_compute(group);
         group = torch::Tensor();
         const auto out = net->forward(stacked);
+        stacked = torch::Tensor();   // (read by nothing after the forward)
         // Each tile's core (its margin stripped) into the canvas at its core's place.
         for (std::size_t k = 0; k < cells.size(); ++k) {
             const auto piece = fb::narrow(fb::narrow(fb::narrow(out, 0, B * static_cast<std::int64_t>(k), B),

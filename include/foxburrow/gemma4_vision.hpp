@@ -56,6 +56,12 @@ struct VisionInput {
 // largest multiples of 48 within max_soft_tokens * 9 patches, aspect kept.
 // Throws std::invalid_argument for an image it cannot fit.
 std::pair<std::int64_t, std::int64_t> vision_resize(std::int64_t height, std::int64_t width, int max_soft_tokens);
+// The patch grid (rows, columns) of an image resized to (height, width) by vision_resize.
+inline std::pair<std::int64_t, std::int64_t> vision_patch_grid(std::int64_t resized_height, std::int64_t resized_width) {
+    return {resized_height / kVisionPatch, resized_width / kVisionPatch};
+}
+// Throws std::invalid_argument unless the grid is whole 3x3 pooling blocks (the encode's and its plan's one test).
+void check_vision_grid(std::int64_t patches_high, std::int64_t patches_wide);
 // The soft tokens an image of this size becomes.
 std::int64_t vision_tokens(std::int64_t height, std::int64_t width, int max_soft_tokens);
 

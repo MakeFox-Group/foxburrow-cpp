@@ -713,6 +713,21 @@ void index_select(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
+// index(self, indices): one integer index on the first dimension (a gather of rows: index.shape + self's other
+// sizes). A boolean index's size is the data's, and several indices broadcast: neither is ruled.
+void index(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    if (in.empty()) throw RuleUnsupported("index of a 0-d tensor");
+    const auto list = call.inputs.at(1).toListRef();
+    if (list.size() != 1 || !list[0].isTensor() || !list[0].toTensor().defined())
+        throw RuleUnsupported("index other than one tensor on the first dimension");
+    if (!c10::isIntegralType(list[0].toTensor().scalar_type(), false))
+        throw RuleUnsupported("index by a boolean mask");
+    Shape out = call.layout(1).sizes;
+    out.insert(out.end(), in.begin() + 1, in.end());
+    call.result = {fresh(out, out_tensor(call))};
+}
+
 void embedding(RuleCall& call) {
     const auto& weight = call.layout(0).sizes;
     Shape out = call.layout(1).sizes;
@@ -862,6 +877,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::pixel_shuffle"}, pixel_shuffle);
         ruled({"aten::repeat"}, repeat);
         ruled({"aten::index_select"}, index_select);
+        ruled({"aten::index"}, index);
         ruled({"aten::embedding"}, embedding);
         ruled({"aten::convolution"}, convolution);
         ruled({"aten::native_layer_norm"}, native_layer_norm);

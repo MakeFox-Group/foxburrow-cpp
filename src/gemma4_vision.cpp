@@ -329,7 +329,8 @@ std::pair<std::int64_t, std::int64_t> vision_resize(std::int64_t height, std::in
 
 std::int64_t vision_tokens(std::int64_t height, std::int64_t width, int max_soft_tokens) {
     const auto [h, w] = vision_resize(height, width, max_soft_tokens);
-    return (h / kVisionPatch) * (w / kVisionPatch) / (kVisionPool * kVisionPool);
+    const auto [rows, columns] = vision_patch_grid(h, w);
+    return rows * columns / (kVisionPool * kVisionPool);
 }
 
 torch::Tensor to_rgb(const torch::Tensor& hwc) {
@@ -365,7 +366,7 @@ VisionInput preprocess_image(const torch::Tensor& rgb, int max_soft_tokens) {
     // Rescale by 1/255 in float32; no normalisation.
     const auto pixels = image[0].to(torch::kFloat32) * static_cast<float>(1.0 / 255.0);
     VisionInput in;
-    const std::int64_t rows = th / kVisionPatch, columns = tw / kVisionPatch;
+    const auto [rows, columns] = vision_patch_grid(th, tw);
     in.patches_high = rows;
     in.patches_wide = columns;
     in.patches = pixels.reshape({3, rows, kVisionPatch, columns, kVisionPatch})
@@ -539,15 +540,16 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
     const auto& ph = input.patches_high;
     const auto& pw = input.patches_wide;
     // (the caller's invariant, as traced: no guard; a plan's sides keep their residue, PlanRequest::size)
-    if (P.traced_value() != ph.traced_value() * pw.traced_value() || ph.traced_value() % kVisionPool ||
-        pw.traced_value() % kVisionPool)
-        throw std::invalid_argument("gemma4 vision: patches do not form a grid of whole 3x3 blocks");
+    check_vision_grid(ph.traced_value(), pw.traced_value());
+    if (P.traced_value() != ph.traced_value() * pw.traced_value())
+        throw std::invalid_argument("gemma4 vision: patch count disagrees with its grid");
 
     // Patch embedding: Linear on 2 (p - 0.5), plus the x and y position rows.
     const auto pixels = (input.patches.to(device) - 0.5f) * 2.0f;
     auto x = torch::matmul(pixels.to(torch::kBFloat16), w.patch_proj.t());
     const auto pos = input.positions.to(device);
-    // (Indexing, not index_select: the planning replay needs its meta kernel.)
+    // (Indexing, not index_select: the planning replay needs its meta kernel; aten::index has a shape rule for
+    // one integer index on the first dimension, plan_rules.cpp.)
     x = x + (w.position_table[0].index({pos.select(1, 0)}) + w.position_table[1].index({pos.select(1, 1)}));
 
     // 2D axial RoPE, its tables made in preprocessing.
@@ -635,6 +637,11 @@ plan::PlanDraft plan_vision_encode(StageResourcePlan& plan, const VisionWeights&
     auto draft = fb::draft_of(plan);
     fb::finish_trace(draft, trace, {output});
     return draft;
+}
+
+void check_vision_grid(std::int64_t patches_high, std::int64_t patches_wide) {
+    if (patches_high <= 0 || patches_wide <= 0 || patches_high % kVisionPool || patches_wide % kVisionPool)
+        throw std::invalid_argument("gemma4 vision: patches do not form a grid of whole 3x3 blocks");
 }
 
 }  // namespace foxburrow::gemma4

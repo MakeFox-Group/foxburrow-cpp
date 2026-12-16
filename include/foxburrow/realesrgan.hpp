@@ -108,6 +108,7 @@ struct RrdbnetTiledOptions {
 struct RrdbTileAxis {
     plan::Dim core;        // a tile's core along the axis
     plan::Dim margin{0};   // the reflected overlap on each side (below the axis's size)
+    bool full_margin = false;   // the margin is the whole pad (not clamped below the axis)
     TileAxis tiles;
 };
 struct RrdbTileGrid { bool tiled = false; RrdbTileAxis y, x; };

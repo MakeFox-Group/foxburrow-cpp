@@ -784,6 +784,14 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   the forward's guards decide, so one key is one variant; shared_model_plans is templated only when a symbol
   was declared (a size of 0 or 1 is a key count); the RRDB group buffer is freed before the forward (as the cat
   temporary was); the unused rrdbnet_tiled_forward(int, int) overload removed.
+- DONE (12-16) vision-embedder audit fixes: aten::index ruled (one integer index on the first dimension:
+  index.shape + self's other sizes; a boolean or broadcast index stays unruled) — without it the embedder's
+  template never formed (the position-row gather); the tower is built inside the trace pause and the allocator
+  pause (as MOSS, Anima, the upscaler); the RRDB grid compares both sides (a short-circuit recorded different
+  guards for one structure) and keys whether each single axis has its full margin (the extent's residue, so the
+  net's pad guards, follow it, for unshuffle 4); `stacked` released after the forward; one vision_patch_grid
+  and one check_vision_grid for the five grid derivations and three block checks. Old store entries keyed
+  without the residue are orphaned, never misread (their digest differs).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

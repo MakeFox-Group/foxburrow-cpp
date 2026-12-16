@@ -526,8 +526,8 @@ public:
         const std::vector<torch::Tensor>& inputs) const override {
         if (inputs.size() != 4 || !inputs.front().defined())
             throw std::logic_error("embed planning has no prepared patches");
-        return {embedder_resource_plan(prepared_model(), card, resized_height_ / gemma4::kVisionPatch,
-                                       resized_width_ / gemma4::kVisionPatch)};
+        const auto [rows, columns] = gemma4::vision_patch_grid(resized_height_, resized_width_);
+        return {embedder_resource_plan(prepared_model(), card, rows, columns)};
     }
     void run(Lane& lane, StageBus& bus) override {
         const auto device = lane.card().device();
@@ -536,8 +536,9 @@ public:
         input.positions = take_or_cached(bus, 1, device);
         input.rope_cos = take_or_cached(bus, 2, device);
         input.rope_sin = take_or_cached(bus, 3, device);
-        input.patches_high = resized_height_ / gemma4::kVisionPatch;
-        input.patches_wide = resized_width_ / gemma4::kVisionPatch;
+        const auto [rows, columns] = gemma4::vision_patch_grid(resized_height_, resized_width_);
+        input.patches_high = rows;
+        input.patches_wide = columns;
         const auto prepared = prepared_model();
         const auto tower = global_embedder_cache().get(prepared->key().ref.label, device);
         const auto encoding = transfer_prepared_tensor(gemma4::encode_image(tower->weights, input), torch::Device(torch::kCPU));

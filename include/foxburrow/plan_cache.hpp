@@ -147,13 +147,21 @@ std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim
 
 std::vector<StageResourcePlan> plan_stage(const PlanRequest& request);
 
-// R4 (§4): the template's plans against a full trace's. Empty when they agree: every byte field never under
-// and at most 32 MiB over, every other field equal, the same alternatives, the same library operator
-// counts, and the same number of nonzero allocations. Otherwise the first difference, named.
+inline constexpr std::size_t kTemplateToleranceBytes = std::size_t{32} << 20;
+// How two answers are compared: their names in the message, and how far the first's byte fields may exceed
+// the second's (never fall under: that is the unsafe direction).
+struct PlanComparison { const char* first; const char* second; std::uint64_t over_bytes; };
+// R4: a template's answer against a full trace's (at most 32 MiB over).
+inline constexpr PlanComparison kTemplateComparison{"template", "trace", kTemplateToleranceBytes};
+// The exact tier's check: a remembered plan against a fresh trace of the same key (any amount over is safe).
+inline constexpr PlanComparison kExactComparison{"remembered", "fresh", UINT64_MAX};
+// R4 (§4) and the exact tier's check: `templated` against `traced`. Empty when they agree: every byte field
+// never under and at most `how.over_bytes` over, every other field equal, the same alternatives, the same
+// library operator counts, and the same number of nonzero allocations. Otherwise the first difference, named.
 std::string compare_plans(const std::vector<StageResourcePlan>& templated,
                           const std::vector<StageResourcePlan>& traced,
-                          std::size_t templated_nonzero, std::size_t traced_nonzero);
-inline constexpr std::size_t kTemplateToleranceBytes = std::size_t{32} << 20;
+                          std::size_t templated_nonzero, std::size_t traced_nonzero,
+                          const PlanComparison& how = kTemplateComparison);
 inline constexpr std::size_t kMaxVariants = 8;
 inline constexpr std::uint64_t kCheckInterval = 64;
 

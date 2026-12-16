@@ -50,7 +50,7 @@
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
 #include "foxburrow/noise_blend.hpp"            // make_job_generator (per-job stochastic sampler RNG)
-#include "foxburrow/realesrgan.hpp"             // rrdbnet_tiled_forward / pick_rrdbnet_tile_size (hires)
+#include "foxburrow/realesrgan.hpp"             // rrdbnet_tiled_forward (hires)
 #include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/qwenimage_vae.hpp"

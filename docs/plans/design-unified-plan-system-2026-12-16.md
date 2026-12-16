@@ -568,6 +568,12 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   guide encode stay exact. The VAE's Meta module is built once per planning call (LtxVaeShape).
   PlanRequest::strided_tensor keys an input's storage bytes only when the tensor does not span its storage
   (plan::spans_storage; the stage retains the whole storage: a formula of the sizes when spanned).
+- DONE (12-16) audit 9 (every finding fixed): the exact tier's check compares remembered against fresh with
+  its own PlanComparison (kExactComparison: only a fresh plan larger than the remembered is a mismatch;
+  compare_plans names its two sides), counts every use on any thread, checks first at the second reuse, keeps
+  unshared keys for the process (and a late build never re-remembers one); the MOSS key takes the replay's
+  own moss_edit_available(); key_file stamps a file by device, inode, size, mtime and ctime; the unused
+  pick_rrdbnet_tile_size and its two estimates are removed.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

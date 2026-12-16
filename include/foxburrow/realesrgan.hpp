@@ -125,47 +125,4 @@ inline torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
     return rrdbnet_tiled_forward(net, img, o);
 }
 
-// ---------- VRAM-aware tile-size picker ----------
-
-// Predicted peak activation bytes for a single forward of RRDBNet at the
-// given input tile dims + batch + scale. Closed-form, conservative:
-//   peak ≈ batch × internal_ch × (scale * tile_in)² × 2B × FUDGE
-// Calibrated against the OOM boundaries from scripts/bench_tile_size.sh —
-// FUDGE = 3× covers input + output + cuDNN workspace + dense-block
-// intermediates within the single largest spatial dim.
-//
-// Use this BEFORE allocating to decide if a given (tile, batch) will fit;
-// don't rely on catching cudaErrorMemoryAllocation after the fact.
-std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
-                                        int internal_ch = 64);
-
-// Predicted bytes for the WHOLE-IMAGE buffers a tiled forward holds outside
-// any single tile: the padded output canvas it accumulates into, the cropped
-// contiguous copy, and the caller-dtype conversion of that crop. These scale
-// with input_area × scale², NOT with the tile, so on a large input they can
-// dwarf the per-tile activation — and choosing a smaller tile does not shrink
-// them. Model them so the budget the picker spends on tiles is what is
-// actually left after the canvas.
-std::size_t estimate_rrdbnet_canvas_bytes(int img_h, int img_w, int scale,
-                                          int tile, int tile_pad,
-                                          int batch, int channels);
-
-// Pick the largest tile_size from a sane candidate list ({1024, 512, 256,
-// 128}) that fits within `budget_bytes`. The candidate 768 is deliberately
-// skipped — empirically it hits a 2–3× slower cuDNN algorithm path on both
-// Ada and Ampere. Tile sizes greater than the image dimension cap to the
-// image (no point in padding past it).
-//
-// `batch` is the requested tile_batch; the picker caps it by the actual
-// tile count for very small images (avoids over-allocating when there's
-// only 1–2 tiles total). `img_batch`/`img_channels` describe the INPUT
-// tensor and are used only for the whole-image canvas term above.
-//
-// Returns 128 as a last resort if even that doesn't fit — caller can still
-// try, will OOM cleanly if the budget really is too small.
-int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
-                           std::size_t budget_bytes, int tile_pad = 10,
-                           int num_feat = 64, int img_batch = 1,
-                           int img_channels = 3);
-
 }  // namespace foxburrow

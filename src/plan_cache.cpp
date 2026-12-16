@@ -13,8 +13,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -23,7 +25,10 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#include <sys/stat.h>
 
 namespace foxburrow::plan {
 
@@ -196,16 +201,26 @@ void key_source(PlanKey& key, std::string_view name, const ModelSource& source) 
 }
 
 void key_file(PlanKey& key, std::string_view name, const std::filesystem::path& path) {
-    struct Entry { std::uintmax_t size = 0; std::filesystem::file_time_type modified; std::uint64_t value = 0; };
+    // (a file's version: its device and inode, size, and modification and change times -- a replacement that
+    // keeps the size and the modification time, cp -p or rsync -t, still changes the inode or the change time)
+    struct Stamp {
+        std::uint64_t device = 0, inode = 0, size = 0;
+        std::int64_t modified_s = 0, modified_ns = 0, changed_s = 0, changed_ns = 0;
+        bool operator==(const Stamp&) const = default;
+    };
+    struct Entry { Stamp stamp; std::uint64_t value = 0; };
     static std::mutex mu;
     static std::unordered_map<std::string, Entry> entries;
-    const auto size = std::filesystem::file_size(path);
-    const auto modified = std::filesystem::last_write_time(path);
     const auto text = path.string();
+    struct stat st {};
+    if (::stat(text.c_str(), &st) != 0)
+        throw std::runtime_error("plan: weights file " + text + " cannot be read: " + std::strerror(errno));
+    const Stamp stamp{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino),
+                      static_cast<std::uint64_t>(st.st_size), st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                      st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
     {
         std::lock_guard lock(mu);
-        if (const auto it = entries.find(text);
-            it != entries.end() && it->second.size == size && it->second.modified == modified) {
+        if (const auto it = entries.find(text); it != entries.end() && it->second.stamp == stamp) {
             key.layout(name, it->second.value);
             return;
         }
@@ -213,7 +228,7 @@ void key_file(PlanKey& key, std::string_view name, const std::filesystem::path& 
     LayoutHash h;
     h.add(*SafetensorsFile::open_header(path));   // (outside the lock: two racing callers agree)
     std::lock_guard lock(mu);
-    entries.insert_or_assign(text, Entry{size, modified, h.value()});
+    entries.insert_or_assign(text, Entry{stamp, h.value()});
     key.layout(name, h.value());
 }
 
@@ -257,34 +272,33 @@ void LayoutHash::add(std::string_view name, std::uint64_t value) {
 // ---- R4 ---------------------------------------------------------------------------------------------------------
 
 std::string compare_plans(const std::vector<StageResourcePlan>& templated, const std::vector<StageResourcePlan>& traced,
-                          std::size_t templated_nonzero, std::size_t traced_nonzero) {
+                          std::size_t templated_nonzero, std::size_t traced_nonzero, const PlanComparison& how) {
+    const std::string A = std::string(" ") + how.first + " ", B = std::string(", ") + how.second + " ";
     if (templated.size() != traced.size())
-        return "alternatives: template " + std::to_string(templated.size()) + ", trace " + std::to_string(traced.size());
+        return "alternatives:" + A + std::to_string(templated.size()) + B + std::to_string(traced.size());
     if (templated_nonzero != traced_nonzero)
-        return "nonzero allocations: template " + std::to_string(templated_nonzero) + ", trace " +
-               std::to_string(traced_nonzero);
+        return "nonzero allocations:" + A + std::to_string(templated_nonzero) + B + std::to_string(traced_nonzero);
     for (std::size_t i = 0; i < traced.size(); ++i) {
         const auto& a = templated[i];
         const auto& b = traced[i];
         const auto where = "alternative " + std::to_string(i) + " (" + b.representation + "): ";
-        if (a.representation != b.representation) return where + "representation " + a.representation;
+        if (a.representation != b.representation) return where + "representation " + a.representation + " / " + b.representation;
         for (std::uint8_t f = 0; f < static_cast<std::uint8_t>(PlanField::count_); ++f) {
             const auto field = static_cast<PlanField>(f);
             const auto x = get_plan_field(a, field), y = get_plan_field(b, field);
             if (plan_field_is_bytes(field)) {
-                if (x < y || x - y > static_cast<std::int64_t>(kTemplateToleranceBytes))
-                    return where + plan_field_name(field) + " template " + std::to_string(x) + ", trace " +
-                           std::to_string(y);
+                if (x < y || static_cast<std::uint64_t>(x - y) > how.over_bytes)
+                    return where + plan_field_name(field) + A + std::to_string(x) + B + std::to_string(y);
             } else if (x != y) {
-                return where + plan_field_name(field) + " template " + std::to_string(x) + ", trace " + std::to_string(y);
+                return where + plan_field_name(field) + A + std::to_string(x) + B + std::to_string(y);
             }
         }
         if (a.operator_invocations != b.operator_invocations)
-            return where + "operator_invocations template " + std::to_string(a.operator_invocations) + ", trace " +
+            return where + "operator_invocations" + A + std::to_string(a.operator_invocations) + B +
                    std::to_string(b.operator_invocations);
         const auto scale = std::max({1.0, std::abs(a.compute_operations), std::abs(b.compute_operations)});
         if (std::abs(a.compute_operations - b.compute_operations) > 1e-9 * scale)
-            return where + "compute_operations template " + std::to_string(a.compute_operations) + ", trace " +
+            return where + "compute_operations" + A + std::to_string(a.compute_operations) + B +
                    std::to_string(b.compute_operations);
         if (a.convolution_plans.size() != b.convolution_plans.size() || a.attention_plans.size() != b.attention_plans.size() ||
             a.sage_plans.size() != b.sage_plans.size() || a.nvfp4_plans.size() != b.nvfp4_plans.size())
@@ -372,8 +386,9 @@ struct Memo {
     std::size_t nonzero = 0;             // the answer's nonzero allocations (R4 compares them)
     bool traced = false;                 // a full trace's answer (exact whatever the generation)
     // The exact tier's shape-equivalence check (its key claims every job of it shares the plan): on a plan
-    // worker at its first reuse (its 64th for a build of a second or more), then every 64th use.
-    std::uint64_t uses = 0, next_check = 1;
+    // worker at its second reuse (the first is often a waiter on the build itself; the 64th for a build of a
+    // second or more), then every 64th use. Every use counts, on any thread.
+    std::uint64_t uses = 0, next_check = 2;
     bool checking = false;
 };
 
@@ -420,14 +435,16 @@ public:
 
     void remember(const std::string& key, Memo memo, MemoKind kind = MemoKind::Templated) {
         std::lock_guard lock(mu_);
+        if (unshared_.count(key)) return;   // (a build that finished after its key was unshared)
         memo_of(kind).put(key, std::move(memo));
     }
 
-    // An exact-tier reuse: whether its check is due now (then it is this caller's until exact_check_end).
-    bool exact_check_due(const std::string& key, MemoKind kind) {
+    // An exact-tier reuse, counted: whether its check is due now and `may_check` (then it is this caller's until
+    // exact_check_end).
+    bool exact_check_due(const std::string& key, MemoKind kind, bool may_check) {
         std::lock_guard lock(mu_);
         auto* m = memo_of(kind).find(key);
-        if (!m || m->checking || ++m->uses < m->next_check) return false;
+        if (!m || ++m->uses < m->next_check || m->checking || !may_check) return false;
         m->checking = true;
         return true;
     }
@@ -442,11 +459,11 @@ public:
     void unshare(const std::string& key, MemoKind kind) {
         std::lock_guard lock(mu_);
         memo_of(kind).erase(key);
-        unshared_.put(key, true);
+        unshared_.insert(key);
     }
     bool unshared(const std::string& key) {
         std::lock_guard lock(mu_);
-        return unshared_.find(key) != nullptr;
+        return unshared_.count(key) > 0;
     }
 
     // One build per key at a time: a caller asking for what another is building waits for it.
@@ -509,7 +526,9 @@ private:
     LruMap<std::string, Memo> memo_{kMemoEntries};
     LruMap<std::string, Memo> untemplated_memo_{kMemoEntries / 4};
     LruMap<std::string, Memo> stage_memo_{256};
-    LruMap<std::string, bool> unshared_{kMemoEntries / 4};
+    // (never forgotten: a key found too loose stays unshared for the process; such keys are rare, each a fault
+    // logged at error)
+    std::unordered_set<std::string> unshared_;
 };
 
 std::string bindings_text(const std::vector<std::int64_t>& bindings) {
@@ -680,7 +699,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         if (!built_here) {
             if (deferred && deferred->running()) {
                 check_due = deferred->take(memo_key, 0);
-            } else if (!request.per_stage && PlanWorkerScope::active() && cache.exact_check_due(memo_key, kind)) {
+            } else if (!request.per_stage && cache.exact_check_due(memo_key, kind, PlanWorkerScope::active())) {
                 // (a per-stage key is shared by no other job: nothing to check)
                 const bool noted = deferred && deferred->note(memo_key, 0, [memo_key, kind] {
                     Cache::instance().exact_check_end(memo_key, kind);
@@ -706,7 +725,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
             outcome = "exact-memo+check";
             if (fresh) {
-                if (const auto diff = compare_plans(plans, *fresh, 0, 0); !diff.empty()) {
+                if (const auto diff = compare_plans(plans, *fresh, 0, 0, kExactComparison); !diff.empty()) {
                     spdlog::error("[plan] family={} op={} cuda={} {}: the remembered plan differs from a fresh "
                                   "trace (key too loose): never sharing this key again; {}", request.key.family(),
                                   request.key.op(), request.key.cuda_index(), request.detail, diff);

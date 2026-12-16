@@ -435,7 +435,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
            .count("moss_fbcache_warmup", settings.fbcache_warmup)
            .count("moss_fbcache_max_skips", settings.fbcache_max_consec_skips)
            .count("moss_fbcache_taylor", settings.fbcache_taylor_order)
-           .choice("moss_edit_layout", settings.edit_layout).flag("moss_edit_adapter", !settings.edit_adapter.empty());
+           .choice("moss_edit_layout", settings.edit_layout).flag("moss_edit_adapter", moss_edit_available());   // (the replay's own test)
         plan::key_content(key, "moss_distill", prepared->bundle.moss_distill_time);
         auto moss_plans = plans_for([&] {
             auto request = owner->params();

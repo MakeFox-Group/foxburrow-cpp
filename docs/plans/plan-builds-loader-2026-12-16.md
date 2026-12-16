@@ -14,18 +14,21 @@ correct every case found, not only the files being edited. Duplicates found so f
   bucketed key as the stage (item 1a).
 
 ## 1. Plan builds: ONE plan system for every family
-Owner, 2026-12-16: re-assess the whole plan system; buckets all the way through (common step values, common
-image/video shapes); the plan system becomes one set of classes usable by every family.
-**The design is docs/plans/design-unified-plan-system-2026-12-16.md** (duplication search, measured costs,
-prod traffic, research, the classes, run-time operator binding, the fits check). It replaces the old 1a/1b.
+**The design is docs/plans/design-unified-plan-system-2026-12-16.md (second version). It is NOT signed off:
+no code for this section is written until the owner signs off on it.**
+
+In short: one trace per code path with every size carrying its formula (our own symbolic layer over the
+concrete meta trace), evaluated per job; no buckets, never under and at most 32 MiB over a full trace; one
+PlanCache (templates, plus exact traces as the fallback tier), typed keys, one PlanFamily interface, kept on
+disk under one startup build hash.
 
 Already written and audited:
-- e71b1dee, 9f9f687b: deferred guard checks (kept; they become PlanCache's).
-Written, NOT correct as it stands:
-- 85ad69c6 (H3 128 / LTX 1,024 token buckets): the bucket plan's attention geometry does not match the job's
-  real geometry, and execution requires exact operator geometry. Reworked by the design's run-time binding (3.4).
-- The plan_cache_store header and the ConvolutionPlan/LinearPlan "prepared with" fields (uncommitted at the
-  time of the redesign) become PlanCache's persistence.
+- e71b1dee, 9f9f687b: deferred guard checks (kept; they become PlanCache's periodic checks).
+Written, to be undone or reused by the design:
+- 85ad69c6 (H3 128 / LTX 1,024 token buckets): the owner rejected planning at a larger size, and the bucket
+  plan's operator geometry would not match the job's. The bucket logic is removed; h3_build_pack stays.
+- 93ed4f6c: the plan_cache_store header and the ConvolutionPlan/LinearPlan "prepared with" fields become the
+  disk store of the design's section 4.7.
 
 ### 1c. Audit; fix every in-scope finding
 

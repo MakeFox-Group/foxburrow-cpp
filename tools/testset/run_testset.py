@@ -345,7 +345,7 @@ async def run_job(job, url, job_id, deadline_s, on_accepted=None):
         if job["kind"] == "generate":
             raise ValueError("input attachments require kind=img2img; generate ignores them")
         payload = Path(job["_input_file"]).read_bytes()
-    elif job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption"):
+    elif job["kind"] in ("upscale", "bgremove", "img2img", "tag", "caption", "embed"):
         path = fixture(job.get("_input_width", job.get("width", 1024)),
                        job.get("_input_height", job.get("height", 1024)),
                        job.get("_input_format", "png"))

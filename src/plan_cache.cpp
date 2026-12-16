@@ -627,7 +627,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                                " values to " + std::to_string(request.symbols.size()) + " symbols");
     const auto log = [&](std::string_view outcome) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-        if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo") && ms < 50.0)
+        // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
+        if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || !request.memoize) && ms < 50.0)
             spdlog::debug("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}", request.key.family(),
                           request.key.op(), request.key.cuda_index(), request.detail, outcome, ms);
         else

@@ -32,6 +32,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <deque>
 #include <set>
 #include <map>
@@ -793,10 +794,16 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const int side = max_input_edge_limit() > 0
         ? std::clamp(max_input_edge_limit() / kJTP3PatchSize, 1, kJTP3MaxSeqLen)
         : kJTP3MaxSeqLen;
+    const auto begin = std::chrono::steady_clock::now();
+    std::size_t grids = 0;
     for (int rows = 1; rows <= side; ++rows)
-        for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns)
+        for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns, ++grids)
             hold({rows, columns});
     remember();
+    spdlog::info("[tagger] seat cuda={} {}: {} grids sized in {:.0f} ms; durable {} MiB, working {} MiB "
+                 "(largest at {}x{}), external {} MiB", card.cuda_index(), model->blueprint()->architecture(), grids,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
+                 budget.bytes[0] >> 20, budget.bytes[1] >> 20, largest.first, largest.second, budget.bytes[2] >> 20);
     return budget;
 }
 

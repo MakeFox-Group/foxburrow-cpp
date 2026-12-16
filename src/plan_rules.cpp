@@ -855,8 +855,9 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::scalar_tensor"}, scalar_tensor);
         ruled({"aten::arange"}, arange);
         ruled({"aten::linspace"}, linspace);
-        ruled({"aten::constant_pad_nd", "aten::reflection_pad2d", "aten::reflection_pad3d",
-               "aten::replication_pad1d", "aten::replication_pad2d"}, pad_sides);
+        ruled({"aten::constant_pad_nd", "aten::reflection_pad1d", "aten::reflection_pad2d",
+               "aten::reflection_pad3d", "aten::replication_pad1d", "aten::replication_pad2d",
+               "aten::replication_pad3d"}, pad_sides);
         ruled({"aten::upsample_nearest2d", "aten::upsample_bilinear2d"}, upsample);
         ruled({"aten::pixel_shuffle"}, pixel_shuffle);
         ruled({"aten::repeat"}, repeat);
@@ -876,7 +877,9 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::item", "aten::_local_scalar_dense", "aten::searchsorted"}, scalar_reader);
         transparent({"aten::to", "aten::conv1d", "aten::conv2d", "aten::conv3d", "aten::conv_transpose1d",
                      "aten::layer_norm", "aten::group_norm", "aten::softmax", "aten::stack", "aten::movedim",
-                     "aten::pad", "aten::_pad_enum"});
+                     "aten::pad", "aten::_pad_enum",
+                     // (its nested view/reshape takes fb::unflatten's whole shape)
+                     "aten::unflatten"});
         return m;
     }();
     return t;

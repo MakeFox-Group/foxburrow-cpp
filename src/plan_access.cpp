@@ -97,7 +97,6 @@ at::Tensor unflatten(const at::Tensor& t, std::int64_t d, const Shape& sizes) {
     const auto k = wrap(d, full.size());
     full.erase(full.begin() + static_cast<std::ptrdiff_t>(k));
     full.insert(full.begin() + static_cast<std::ptrdiff_t>(k), sizes.begin(), sizes.end());
-    stash_all({"aten::unflatten"}, sizes);
     stash_all({"aten::view", "aten::reshape", "aten::_reshape_alias", "aten::_unsafe_view"}, full);
     return t.unflatten(d, traced_values(sizes));
 }

@@ -4,6 +4,7 @@
 #include "foxburrow/host_parallel.hpp"
 #include "foxburrow/lora_linear_attach.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include <ATen/record_function.h>
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache for the bake flushes
@@ -58,7 +59,32 @@ struct MetaAllocationTraceState {
     bool capture = false;
     std::vector<std::size_t> free_slots;
     std::vector<std::size_t> slot_sizes;   // every slot the pool has grown, for diagnostics
+    // The trace's structure, with no sizes in it (PlanStructureRecord).
+    std::size_t frees = 0, operators = 0;
+    std::uint64_t sequence = 0x9e3779b97f4a7c15ULL, before[2] = {0, 0};
+    std::unordered_set<std::uint64_t> operator_triples;
+    void note(std::uint64_t value) noexcept { sequence = plan_structure_mix(sequence, value); }
+    void note_operator(const char* name) {
+        std::uint64_t hash = 0xcbf29ce484222325ULL;
+        for (const char* at = name; *at; ++at) hash = (hash ^ static_cast<unsigned char>(*at)) * 0x100000001b3ULL;
+        ++operators;
+        note(hash);
+        operator_triples.insert(plan_structure_mix(plan_structure_mix(before[0], before[1]), hash));
+        before[0] = before[1];
+        before[1] = hash;
+    }
+    PlanStructureRecord structure() const {
+        PlanStructureRecord record{allocations, frees, operators, sequence, 0};
+        for (const auto triple : operator_triples) record.operator_set += plan_structure_mix(0, triple);
+        return record;
+    }
 };
+std::uint64_t plan_structure_mix(std::uint64_t state, std::uint64_t value) noexcept {
+    std::uint64_t z = state ^ (value + 0x9e3779b97f4a7c15ULL + (state << 6) + (state >> 2));
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
 namespace {
 using MetaPreparationTrace = MetaAllocationTraceState;
 thread_local std::shared_ptr<MetaPreparationTrace> active_meta_trace;
@@ -71,8 +97,12 @@ class PreparationMetaAllocator final : public c10::Allocator {
     struct Allocation {
         std::shared_ptr<MetaPreparationTrace> trace;
         std::size_t bytes;
-        Allocation(std::shared_ptr<MetaPreparationTrace> owner, std::size_t n) : trace(std::move(owner)), bytes(n) {}
+        std::size_t index;   // which of the trace's allocations this is
+        Allocation(std::shared_ptr<MetaPreparationTrace> owner, std::size_t n)
+            : trace(std::move(owner)), bytes(n), index(trace->allocations) {}
         ~Allocation() {
+            ++trace->frees;
+            trace->note(0x4600000000000000ULL | index);
             trace->live -= bytes;
             if (bytes && trace->capture) trace->free_slots.push_back(bytes);
         }
@@ -108,6 +138,7 @@ public:
         if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
         trace.allocated += bytes;
         ++trace.allocations;
+        trace.note(0x41);
         if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
         auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
         trace.live += bytes;
@@ -1133,7 +1164,57 @@ MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool g
     if (graph_pool)
         spdlog::debug("[meta-pool] trace={} begin", static_cast<const void*>(state_.get()));
 }
-MetaAllocationTraceScope::~MetaAllocationTraceScope() { active_meta_trace = previous_; }
+namespace { thread_local PlanStructureScope* active_plan_structure = nullptr; }
+MetaAllocationTraceScope::~MetaAllocationTraceScope() {
+    if (active_plan_structure && (state_->allocations || state_->operators))
+        active_plan_structure->records_.push_back(state_->structure());
+    active_meta_trace = previous_;
+}
+PlanStructureScope::PlanStructureScope() : previous_(active_plan_structure) {
+    active_plan_structure = this;
+    // (one observer per thread: a scope opened inside another shares the outer one's)
+    if (!previous_) {
+        observer_ = at::addThreadLocalCallback(at::RecordFunctionCallback(
+            [](const at::RecordFunction& function) -> std::unique_ptr<at::ObserverContext> {
+                if (active_meta_trace) active_meta_trace->note_operator(function.name());
+                return nullptr;
+            }).scopes({at::RecordScope::FUNCTION}));
+        observing_ = true;
+    }
+}
+PlanStructureScope::~PlanStructureScope() {
+    if (observing_) at::removeCallback(observer_);
+    active_plan_structure = previous_;
+}
+void PlanStructureScope::record(const PlanStructureRecord& record) {
+    if (active_plan_structure) active_plan_structure->records_.push_back(record);
+}
+void PlanStructureScope::log(const std::string& stage, const std::string& op, int cuda, const std::string& job,
+                             bool ahead, double elapsed_ms, const std::vector<at::Tensor>& inputs) const {
+    if (records_.empty()) return;
+    std::string shapes;
+    for (const auto& input : inputs) {
+        shapes += shapes.empty() ? "" : ",";
+        if (!input.defined()) { shapes += "-"; continue; }
+        for (std::int64_t at = 0; at < input.dim(); ++at)
+            shapes += (at ? "x" : "") + std::to_string(input.size(at));
+    }
+    PlanStructureRecord total;
+    std::string each;
+    for (const auto& record : records_) {
+        total.allocations += record.allocations;
+        total.frees += record.frees;
+        total.operators += record.operators;
+        total.sequence = plan_structure_mix(total.sequence, record.sequence);
+        total.operator_set = plan_structure_mix(total.operator_set, record.operator_set);
+        each += fmt::format("{}{}/{}/{:016x}/{:016x}", each.empty() ? "" : ",", record.operators,
+                            record.allocations, record.sequence, record.operator_set);
+    }
+    spdlog::info("[plan-structure] stage={} op={} cuda={} job={} ahead={} elapsed_ms={:.0f} inputs=[{}] traces={} "
+                 "allocations={} frees={} operators={} sequence={:016x} operator_set={:016x} each=[{}]",
+                 stage, op, cuda, job, ahead ? 1 : 0, elapsed_ms, shapes, records_.size(), total.allocations,
+                 total.frees, total.operators, total.sequence, total.operator_set, each);
+}
 std::size_t MetaAllocationTraceScope::live_bytes() const noexcept { return state_->live; }
 std::size_t MetaAllocationTraceScope::peak_bytes() const noexcept { return state_->peak; }
 std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return state_->allocations; }

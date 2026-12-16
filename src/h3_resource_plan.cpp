@@ -150,19 +150,8 @@ std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& st
 
 }
 
-// THE DiT's PLAN IS MADE FOR A BUCKET OF PROMPT LENGTHS. The prompt's text
-// rows are part of the DiT's joint sequence: 0.35-0.6 MiB of planned peak per
-// token at 480x608 (60 tokens 1,713 MiB, 6,000 tokens 4,395 MiB; glucose,
-// 2026-12-16), so a plan for the longest prompt would hold gigabytes for an
-// ordinary one -- and keyed on the exact count, nearly every job built its own
-// (~0.46 s on the stage's path). The plan is traced at the length rounded up
-// to a multiple of this, so it holds at most 127 tokens more than the step
-// uses (~64 MiB) and every prompt in the bucket shares it. The step itself
-// runs at its real length. (Owner, 2026-12-16: 128.)
-constexpr int64_t kH3DitTextBucket = 128;
-
 std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& card,
-                                               const std::vector<torch::Tensor>& given_inputs) {
+                                               const std::vector<torch::Tensor>& inputs) {
     // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
     // so it is never a shared plan; it costs nothing to make)
     if (stage.op_tag() == "h3_encode_video")
@@ -174,41 +163,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     if (!prepared || !prepared->h3_inputs || !job || !dispatcher)
         throw std::logic_error("H3 resource planning requires prepared source and input metadata");
     const auto& req = job->params();
+    const auto& cpu = *prepared->h3_inputs;
     const auto geometry = MinimaxH3Pipeline::geometry_for(req);
-    // The DiT's inputs at its bucket's text length (kH3DitTextBucket): the
-    // packs rebuilt for that many text rows, the text states and tags padded
-    // to it. Everything below, key and trace, reads these.
-    const bool dit = stage.op_tag() == "h3_dit_sample";
-    const int64_t text_tokens = prepared->h3_inputs->text->tokens;
-    const int64_t text_bucket = (text_tokens + kH3DitTextBucket - 1) / kH3DitTextBucket * kH3DitTextBucket;
-    std::shared_ptr<PreparedH3Inputs> bucketed;
-    std::vector<torch::Tensor> bucketed_inputs;
-    if (dit) {
-        const auto& exact = *prepared->h3_inputs;
-        const auto config = MinimaxH3DiTImpl::config_from_file(prepared->bundle.primary.header());
-        bucketed = std::make_shared<PreparedH3Inputs>(exact);
-        bucketed->pack = h3_build_pack(config, req, MinimaxH3Pipeline::base_geometry_for(req), {}, text_bucket,
-                                       exact.references);
-        if (exact.refine) {
-            auto refine = std::make_shared<PreparedH3Inputs>(*exact.refine);
-            refine->pack = h3_build_pack(config, req, geometry, {}, text_bucket, exact.refine->references);
-            bucketed->refine = std::move(refine);
-        }
-        bucketed_inputs = given_inputs;
-        // (the text states [1, tokens, hidden] and tags [.., tokens]: only their shapes are read)
-        const auto padded = [&](const torch::Tensor& tensor, int64_t dim) {
-            if (!tensor.defined() || tensor.dim() <= dim || tensor.size(dim) != text_tokens)
-                throw std::logic_error("H3 DiT plan: a text input does not have the prompt's length");
-            auto sizes = tensor.sizes().vec();
-            sizes[static_cast<std::size_t>(dim)] = text_bucket;
-            return torch::empty(sizes, tensor.options().device(torch::kMeta));
-        };
-        if (bucketed_inputs.size() < 2) throw std::logic_error("H3 DiT text inputs missing");
-        bucketed_inputs[0] = padded(bucketed_inputs[0], 1);
-        bucketed_inputs[1] = padded(bucketed_inputs[1], bucketed_inputs[1].dim() - 1);
-    }
-    const auto& cpu = bucketed ? *bucketed : *prepared->h3_inputs;
-    const auto& inputs = bucketed ? bucketed_inputs : given_inputs;
     const auto dtype = torch::kBFloat16;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     std::ostringstream key;
@@ -224,7 +180,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     key << ':' << prepared->request_signature << ':' << resolved_stack_sig(prepared->loras)
         << ':' << geometry.width << ':' << geometry.height
         << ':' << geometry.frames << ':' << geometry.output_frames << ':' << geometry.fps
-        << ':' << (dit ? text_bucket : text_tokens) << ':' << req.steps << ':' << req.sampler;
+        << ':' << cpu.text->tokens << ':' << req.steps << ':' << req.sampler;
     key << ':' << req.scheduler << ':' << req.fbcache_override
         << ':' << !req.init_image.empty() << ':' << !req.end_image.empty()
         << ':' << prepared->bundle.h3_auxiliary_identity;
@@ -242,21 +198,17 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     };
     // Equal total token counts do not imply equal vision or embedding graphs.
     // Key the actual prepared structure without retaining its host storage.
-    // (Not the DiT's: it reads the text only as its states, keyed below at
-    // the bucket's length.)
-    if (!dit) {
-        key << ":images:" << cpu.text->images.size();
-        for (const auto& image : cpu.text->images) {
-            key << ':' << image.grid_h << ':' << image.grid_w;
-            tensor_key(image.patches);
-        }
-        key << ":pieces:" << cpu.text->pieces.size();
-        for (const auto& piece : cpu.text->pieces) {
-            key << ':' << piece.image;
-            tensor_key(piece.ids);
-        }
-        tensor_key(cpu.text->positions); tensor_key(cpu.text->tags); tensor_key(cpu.text->visual_mask);
+    key << ":images:" << cpu.text->images.size();
+    for (const auto& image : cpu.text->images) {
+        key << ':' << image.grid_h << ':' << image.grid_w;
+        tensor_key(image.patches);
     }
+    key << ":pieces:" << cpu.text->pieces.size();
+    for (const auto& piece : cpu.text->pieces) {
+        key << ':' << piece.image;
+        tensor_key(piece.ids);
+    }
+    tensor_key(cpu.text->positions); tensor_key(cpu.text->tags); tensor_key(cpu.text->visual_mask);
     tensor_key(cpu.pack.position_ids); tensor_key(cpu.pack.mod_tag); tensor_key(cpu.pack.t_class);
     key << ":segments:" << cpu.pack.segments.size();
     for (const auto& segment : cpu.pack.segments)
@@ -744,6 +696,11 @@ void prewarm_h3_dit_resource_plan(const Stage& stage, const Gpu& card) {
     if (!cpu.keyframes.empty())
         inputs.push_back(torch::empty(cpu.condition_noise.sizes(),
             cpu.condition_noise.options().device(torch::kCPU)));
+    // (this build is made here, not on a plan worker: its traces are reported from here)
+    const PlanStructureScope structure;
+    const auto started = std::chrono::steady_clock::now();
     (void)h3_resource_plans(stage, card, inputs);
+    structure.log(stage.id(), stage.op_tag(), card.cuda_index(), "-", true,
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), inputs);
 }
 }

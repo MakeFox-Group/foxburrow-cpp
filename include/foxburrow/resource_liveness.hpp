@@ -2,6 +2,7 @@
 
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/size_class.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
 #include <c10/core/ScalarType.h>
 
 #include <algorithm>
@@ -20,12 +21,16 @@ class ResourceLiveness {
         std::size_t live = 0, peak = 0, graph_pool = 0, graph_slots = 0;
         bool capture = false;
         std::vector<std::size_t> free_slots;
+        // (the trace's structure, with no sizes in it: PlanStructureRecord)
+        PlanStructureRecord structure{0, 0, 0, 0x9e3779b97f4a7c15ULL, 0};
     };
     struct Allocation {
         std::shared_ptr<State> state;
-        std::size_t bytes = 0;
+        std::size_t bytes = 0, index = 0;
         ~Allocation() {
             if (!state) return;
+            ++state->structure.frees;
+            state->structure.sequence = plan_structure_mix(state->structure.sequence, 0x4600000000000000ULL | index);
             assert(state->live >= bytes);
             state->live -= bytes;
             if (bytes && state->capture) state->free_slots.push_back(bytes);
@@ -33,6 +38,7 @@ class ResourceLiveness {
     };
 public:
     explicit ResourceLiveness(bool capture = false) { state_->capture = capture; }
+    ~ResourceLiveness() { if (state_->structure.allocations) PlanStructureScope::record(state_->structure); }
     struct Value {
         std::vector<std::int64_t> shape;
         c10::ScalarType dtype = c10::kFloat;
@@ -51,6 +57,8 @@ public:
         auto count = aligned_device_tensor_bytes(bytes(shape, dtype));
         auto storage = std::make_shared<Allocation>();
         storage->state = state_;
+        storage->index = state_->structure.allocations++;
+        state_->structure.sequence = plan_structure_mix(state_->structure.sequence, 0x41);
         if (state_->capture && count) {
             auto selected = state_->free_slots.end();
             for (auto it = state_->free_slots.begin(); it != state_->free_slots.end(); ++it)

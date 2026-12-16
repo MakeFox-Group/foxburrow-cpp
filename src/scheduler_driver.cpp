@@ -8,6 +8,7 @@
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/job.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/text_embedder.hpp"   // text_embed_forwards / text_embed_padded_tokens
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
@@ -1370,6 +1371,8 @@ void SchedulerDriver::plan_worker() {
         const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
         const auto started = std::chrono::steady_clock::now();
         std::string failure;
+        // (what the traces this build makes look like: [plan-structure] below)
+        PlanStructureScope structure;
         // (a stage that was placed, cancelled or withdrawn while its replay
         // was queued has no use for it: seconds of a segment's replay, and the
         // stage's inputs held for as long)
@@ -1411,6 +1414,7 @@ void SchedulerDriver::plan_worker() {
         if (elapsed > 250.0 || !failure.empty())
             spdlog::info("[plan-build] stage={} op={} cuda={} elapsed_ms={:.0f}{}{}", id, op, cuda, elapsed,
                          failure.empty() ? "" : " failed: ", failure);
+        structure.log(id, op, cuda, owner ? owner->id() : std::string("-"), task.ahead, elapsed, task.inputs);
         const bool task_ahead = task.ahead;
         const auto task_id = task.id;
         // (kept for the checks' replay, which repeats this one)

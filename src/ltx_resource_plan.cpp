@@ -285,30 +285,8 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
     return plans;
 }
 }
-// THE DiT's PLAN IS MADE FOR A BUCKET OF CONTEXT LENGTHS. The text encoder
-// pads every prompt to about 1,024 tokens, so ordinary prompts already share
-// one plan; past that the context grows the plan ~0.034 MiB a token (6,000
-// tokens 484 MiB against 315 MiB, glucose 2026-12-16) and, keyed on the exact
-// length, each long prompt built its own. The plan is traced at the context
-// length rounded up to a multiple of this; the step runs at its real length.
-// (Owner, 2026-12-16: 1,024.)
-constexpr int64_t kLtxDitContextBucket = 1024;
-
 std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu& card,
-                                                const std::vector<torch::Tensor>& given_inputs) {
-    // (the DiT's context [batch, tokens, channels] at its bucket's length: only its shape is read)
-    std::vector<torch::Tensor> bucketed;
-    if (stage.op_tag() == "ltx_dit_sample") {
-        if (given_inputs.empty() || !given_inputs.front().defined() || given_inputs.front().dim() != 3)
-            throw std::logic_error("LTX DiT plan has no [batch, tokens, channels] context input");
-        bucketed = given_inputs;
-        const auto& context = given_inputs.front();
-        const auto tokens = context.size(1);
-        const auto bucket = (tokens + kLtxDitContextBucket - 1) / kLtxDitContextBucket * kLtxDitContextBucket;
-        bucketed.front() = torch::empty({context.size(0), bucket, context.size(2)},
-                                        context.options().device(torch::kMeta));
-    }
-    const auto& inputs = bucketed.empty() ? given_inputs : bucketed;
+                                                const std::vector<torch::Tensor>& inputs) {
     // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
     // so it is never a shared plan; it costs nothing to make)
     if (stage.op_tag() == "ltx_encode_video")

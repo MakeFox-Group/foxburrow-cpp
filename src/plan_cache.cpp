@@ -1,0 +1,527 @@
+#include "foxburrow/plan_cache.hpp"
+
+#include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/plan_store.hpp"
+
+#include <ATen/Context.h>
+#include <spdlog/spdlog.h>
+
+#include <chrono>
+#include <cmath>
+#include <future>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+
+namespace foxburrow::plan {
+
+// ---- PlanKey -------------------------------------------------------------------------------------------------
+
+PlanKey::PlanKey(std::string_view family, std::string_view op, int cuda_index, std::size_t workspace_grant)
+    : family_(family), op_(op), cuda_(cuda_index) {
+    field("family", family);
+    field("op", op);
+    field("card", cuda_index >= 0 ? kernel_tuning::card_model(cuda_index) : std::string("host"));
+    field("workspace", std::to_string(workspace_grant));
+    const auto& context = at::globalContext();
+    field("cudnn_deterministic", context.deterministicCuDNN() ? "1" : "0");
+    field("cudnn_tf32", context.allowTF32CuDNN() ? "1" : "0");
+    field("cublas_tf32", context.allowTF32CuBLAS() ? "1" : "0");
+}
+
+void PlanKey::field(std::string_view name, std::string_view value) {
+    // name=value; with the value's length first, so no value can imitate a field boundary
+    text_ += name;
+    text_ += '=';
+    text_ += std::to_string(value.size());
+    text_ += ':';
+    text_ += value;
+    text_ += ';';
+}
+
+PlanKey& PlanKey::flag(std::string_view name, bool value) { field(name, value ? "1" : "0"); return *this; }
+PlanKey& PlanKey::count(std::string_view name, std::int64_t value) { field(name, std::to_string(value)); return *this; }
+PlanKey& PlanKey::choice(std::string_view name, std::string_view value) { field(name, value); return *this; }
+PlanKey& PlanKey::layout(std::string_view name, std::uint64_t layout_hash) {
+    field(name, std::to_string(layout_hash));
+    return *this;
+}
+
+void LayoutHash::add(std::string_view name, std::span<const std::int64_t> sizes, int dtype) {
+    const auto mix = [&](std::uint64_t v) { h_ = (h_ ^ v) * 0x100000001b3ULL; };
+    for (const char c : name) mix(static_cast<unsigned char>(c));
+    mix(0xff);
+    mix(sizes.size());
+    for (const auto s : sizes) mix(static_cast<std::uint64_t>(s));
+    mix(static_cast<std::uint64_t>(dtype) | 0x5500);
+}
+
+void LayoutHash::add(std::string_view name, std::uint64_t value) {
+    const auto mix = [&](std::uint64_t v) { h_ = (h_ ^ v) * 0x100000001b3ULL; };
+    for (const char c : name) mix(static_cast<unsigned char>(c));
+    mix(0xfe);
+    mix(value);
+}
+
+// ---- R4 ---------------------------------------------------------------------------------------------------------
+
+std::string compare_plans(const std::vector<StageResourcePlan>& templated, const std::vector<StageResourcePlan>& traced,
+                          std::size_t templated_nonzero, std::size_t traced_nonzero) {
+    if (templated.size() != traced.size())
+        return "alternatives: template " + std::to_string(templated.size()) + ", trace " + std::to_string(traced.size());
+    if (templated_nonzero != traced_nonzero)
+        return "nonzero allocations: template " + std::to_string(templated_nonzero) + ", trace " +
+               std::to_string(traced_nonzero);
+    for (std::size_t i = 0; i < traced.size(); ++i) {
+        const auto& a = templated[i];
+        const auto& b = traced[i];
+        const auto where = "alternative " + std::to_string(i) + " (" + b.representation + "): ";
+        if (a.representation != b.representation) return where + "representation " + a.representation;
+        for (std::uint8_t f = 0; f < static_cast<std::uint8_t>(PlanField::count_); ++f) {
+            const auto field = static_cast<PlanField>(f);
+            const auto x = get_plan_field(a, field), y = get_plan_field(b, field);
+            if (plan_field_is_bytes(field)) {
+                if (x < y || x - y > static_cast<std::int64_t>(kTemplateToleranceBytes))
+                    return where + plan_field_name(field) + " template " + std::to_string(x) + ", trace " +
+                           std::to_string(y);
+            } else if (x != y) {
+                return where + plan_field_name(field) + " template " + std::to_string(x) + ", trace " + std::to_string(y);
+            }
+        }
+        if (a.operator_invocations != b.operator_invocations)
+            return where + "operator_invocations template " + std::to_string(a.operator_invocations) + ", trace " +
+                   std::to_string(b.operator_invocations);
+        const auto scale = std::max({1.0, std::abs(a.compute_operations), std::abs(b.compute_operations)});
+        if (std::abs(a.compute_operations - b.compute_operations) > 1e-9 * scale)
+            return where + "compute_operations template " + std::to_string(a.compute_operations) + ", trace " +
+                   std::to_string(b.compute_operations);
+        if (a.convolution_plans.size() != b.convolution_plans.size() || a.attention_plans.size() != b.attention_plans.size() ||
+            a.sage_plans.size() != b.sage_plans.size() || a.nvfp4_plans.size() != b.nvfp4_plans.size())
+            return where + "library operator counts differ";
+        if (a.workspace_prewarm.size() != b.workspace_prewarm.size()) return where + "workspace_prewarm differs";
+        if (a.streamed != b.streamed || a.stream_when_best != b.stream_when_best || a.complete != b.complete)
+            return where + "streamed/complete flags differ";
+    }
+    return {};
+}
+
+// ---- the cache ------------------------------------------------------------------------------------------------
+
+namespace {
+
+std::int64_t legal_values(const SymbolInfo& s) {
+    const auto m = std::max<std::int64_t>(1, s.modulus);
+    const auto r = floor_mod(s.residue, m);
+    auto first = s.lo + floor_mod(r - s.lo, m);
+    if (first > s.hi) return 0;
+    return (s.hi - first) / m + 1;
+}
+
+struct VariantState {
+    std::shared_ptr<const PlanVariant> variant;
+    std::vector<std::uint8_t> division_seen;   // bit 0: a multiple seen; bit 1: a non-multiple seen
+    std::vector<std::uint8_t> class_seen;      // bit c: count class c seen
+    std::vector<std::set<std::int64_t>> verified;
+};
+
+struct TemplateEntry {
+    std::mutex mu;
+    std::vector<VariantState> variants;
+    bool exact_only = false;
+    std::string reason;
+    std::uint64_t generation = 1;
+    std::uint64_t uses = 0, next_check = kCheckInterval;
+    bool checking = false;
+    bool loaded = false;
+};
+
+// What the R3 state says about one evaluation: whether it may skip the full trace.
+std::string r3_missing(const VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings,
+                       const ExprPool& pool) {
+    for (std::size_t d = 0; d < sig.division_zero.size(); ++d) {
+        const std::uint8_t bit = sig.division_zero[d] ? 1 : 2;
+        if (!(s.division_seen.at(d) & bit)) return "division entry " + std::to_string(d);
+    }
+    for (std::size_t l = 0; l < sig.count_class.size(); ++l)
+        if (!(s.class_seen.at(l) & (1u << sig.count_class[l]))) return "loop count class " + std::to_string(l);
+    const auto& symbols = pool.symbols();
+    for (std::size_t k = 0; k < bindings.size(); ++k) {
+        const auto& seen = s.verified.at(k);
+        if (seen.empty() || bindings[k] < *seen.begin() || bindings[k] > *seen.rbegin())
+            return "symbol " + symbols[k].name + " outside its verified range";
+        const auto need = std::min<std::int64_t>(8, legal_values(symbols[k]));
+        if (static_cast<std::int64_t>(seen.size()) < need)
+            return "symbol " + symbols[k].name + " verified at " + std::to_string(seen.size()) + " of " +
+                   std::to_string(need) + " values";
+    }
+    return {};
+}
+
+void r3_pass(VariantState& s, const Signature& sig, std::span<const std::int64_t> bindings) {
+    s.division_seen.resize(sig.division_zero.size(), 0);
+    s.class_seen.resize(sig.count_class.size(), 0);
+    s.verified.resize(bindings.size());
+    for (std::size_t d = 0; d < sig.division_zero.size(); ++d) s.division_seen[d] |= sig.division_zero[d] ? 1 : 2;
+    for (std::size_t l = 0; l < sig.count_class.size(); ++l) s.class_seen[l] |= static_cast<std::uint8_t>(1u << sig.count_class[l]);
+    for (std::size_t k = 0; k < bindings.size(); ++k) s.verified[k].insert(bindings[k]);
+}
+
+struct Traced {
+    std::vector<StageResourcePlan> plans;
+    std::size_t nonzero = 0;
+    std::shared_ptr<PlanVariant> variant;   // null when the trace could not be compiled
+    std::string reason;                      // why not
+};
+
+struct Memo {
+    std::uint64_t generation = 0;
+    std::vector<StageResourcePlan> plans;
+};
+
+class Cache {
+public:
+    static Cache& instance() {
+        static Cache cache;
+        return cache;
+    }
+
+    std::shared_ptr<TemplateEntry> entry(const std::string& key) {
+        std::lock_guard lock(mu_);
+        auto& e = templates_[key];
+        if (!e) e = std::make_shared<TemplateEntry>();
+        return e;
+    }
+
+    std::optional<Memo> memo(const std::string& key) {
+        std::lock_guard lock(mu_);
+        const auto it = memo_index_.find(key);
+        if (it == memo_index_.end()) return std::nullopt;
+        memo_order_.splice(memo_order_.begin(), memo_order_, it->second);
+        ++stats_.memo_hits;
+        return it->second->second;
+    }
+
+    void remember(const std::string& key, Memo memo) {
+        std::lock_guard lock(mu_);
+        if (const auto it = memo_index_.find(key); it != memo_index_.end()) {
+            it->second->second = std::move(memo);
+            memo_order_.splice(memo_order_.begin(), memo_order_, it->second);
+            return;
+        }
+        memo_order_.emplace_front(key, std::move(memo));
+        memo_index_.emplace(key, memo_order_.begin());
+        if (memo_order_.size() > kMemoEntries) {
+            memo_index_.erase(memo_order_.back().first);
+            memo_order_.pop_back();
+        }
+    }
+
+    // One build per key at a time: a caller asking for what another is building waits for it.
+    template <class T>
+    T once(std::unordered_map<std::string, std::shared_future<std::shared_ptr<const T>>>& flights,
+           const std::string& key, const std::function<T()>& build) {
+        std::shared_ptr<std::promise<std::shared_ptr<const T>>> producer;
+        std::shared_future<std::shared_ptr<const T>> future;
+        {
+            std::lock_guard lock(mu_);
+            if (const auto it = flights.find(key); it != flights.end()) future = it->second;
+            else {
+                producer = std::make_shared<std::promise<std::shared_ptr<const T>>>();
+                future = producer->get_future().share();
+                flights.emplace(key, future);
+            }
+        }
+        if (producer) {
+            try {
+                producer->set_value(std::make_shared<const T>(build()));
+            } catch (...) {
+                producer->set_exception(std::current_exception());
+            }
+            std::lock_guard lock(mu_);
+            flights.erase(key);
+        }
+        return *future.get();
+    }
+
+    std::unordered_map<std::string, std::shared_future<std::shared_ptr<const Traced>>> trace_flights;
+    std::unordered_map<std::string, std::shared_future<std::shared_ptr<const std::vector<StageResourcePlan>>>> exact_flights;
+    PlanCacheStats stats_;
+    std::mutex mu_;
+
+    PlanCacheStats stats() {
+        std::lock_guard lock(mu_);
+        auto s = stats_;
+        s.keys = templates_.size();
+        s.memo_entries = memo_order_.size();
+        for (const auto& [k, e] : templates_) {
+            std::lock_guard el(e->mu);
+            s.variants += e->variants.size();
+            s.exact_keys += e->exact_only ? 1 : 0;
+        }
+        return s;
+    }
+
+private:
+    static constexpr std::size_t kMemoEntries = 4096;
+    std::unordered_map<std::string, std::shared_ptr<TemplateEntry>> templates_;
+    std::list<std::pair<std::string, Memo>> memo_order_;
+    std::unordered_map<std::string, decltype(memo_order_)::iterator> memo_index_;
+};
+
+std::string bindings_text(const std::vector<std::int64_t>& bindings) {
+    std::string s = "|";
+    for (const auto b : bindings) s += std::to_string(b) + ",";
+    return s;
+}
+
+std::vector<StageResourcePlan> plans_of(const std::vector<PlanDraft>& drafts) {
+    std::vector<StageResourcePlan> plans;
+    plans.reserve(drafts.size());
+    for (const auto& d : drafts) plans.push_back(d.plan);
+    return plans;
+}
+
+// A full trace inside a PlanTrace (the template tier's), compiled into a variant when it can be.
+Traced template_trace(const PlanRequest& request) {
+    Traced out;
+    std::vector<PlanDraft> drafts;
+    {
+        PlanTrace trace(request.key.family() + ":" + request.key.op(), request.alignment, request.graph_pool);
+        std::vector<Dim> symbols;
+        for (std::size_t k = 0; k < request.symbols.size(); ++k)
+            symbols.push_back(trace.declare(request.symbols[k], request.bindings.at(k)));
+        drafts = request.trace(symbols);
+        trace.finish();
+        for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
+        out.plans = plans_of(drafts);
+        try {
+            out.variant = PlanVariant::compile(trace, std::move(drafts));
+        } catch (const TemplateUnsupported& e) {
+            out.reason = e.what();
+        } catch (const std::exception& e) {
+            out.reason = std::string("compiling the trace threw: ") + e.what();
+        }
+    }
+    std::lock_guard lock(Cache::instance().mu_);
+    ++Cache::instance().stats_.traces;
+    return out;
+}
+
+// A full trace with plain sizes (the exact tier's): no observer, no shadow layouts.
+std::vector<StageResourcePlan> exact_trace(const PlanRequest& request) {
+    std::vector<Dim> symbols;
+    for (const auto b : request.bindings) symbols.emplace_back(b);
+    return plans_of(request.trace(symbols));
+}
+
+// The entry's state, kept on disk (written in the background). Called with the entry locked.
+void persist(const TemplateEntry& e, const std::string& key) {
+    store::StoredKey state;
+    state.exact_only = e.exact_only;
+    state.reason = e.reason;
+    for (const auto& v : e.variants)
+        state.variants.push_back(store::StoredVariant{v.variant, v.division_seen, v.class_seen, v.verified});
+    store::save(key, std::move(state));
+}
+
+void discard_template(TemplateEntry& e, const PlanRequest& request, const std::string& why) {
+    e.exact_only = true;
+    e.reason = why;
+    e.variants.clear();
+    ++e.generation;   // every memo entry of the older generation is stale at once
+    persist(e, request.key.text());
+    spdlog::error("[plan] family={} op={} cuda={} {}: template discarded, the key is served by exact traces: {}",
+                  request.key.family(), request.key.op(), request.key.cuda_index(), request.detail, why);
+    std::lock_guard lock(Cache::instance().mu_);
+    ++Cache::instance().stats_.failures;
+}
+
+std::vector<StageResourcePlan> finished(const PlanRequest& request, std::vector<StageResourcePlan> plans) {
+    if (request.finish) request.finish(plans);
+    return plans;
+}
+
+}  // namespace
+
+PlanCacheStats plan_cache_stats() { return Cache::instance().stats(); }
+
+std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
+    auto& cache = Cache::instance();
+    const auto begin = std::chrono::steady_clock::now();
+    const auto& key = request.key.text();
+    const auto memo_key = key + bindings_text(request.bindings);
+    if (request.bindings.size() != request.symbols.size())
+        throw std::logic_error("plan: " + request.key.op() + " binds " + std::to_string(request.bindings.size()) +
+                               " values to " + std::to_string(request.symbols.size()) + " symbols");
+    const auto log = [&](std::string_view outcome) {
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        if ((outcome == "memo" || outcome == "template") && ms < 50.0)
+            spdlog::debug("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}", request.key.family(),
+                          request.key.op(), request.key.cuda_index(), request.detail, outcome, ms);
+        else
+            spdlog::info("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}", request.key.family(),
+                         request.key.op(), request.key.cuda_index(), request.detail, outcome, ms);
+    };
+
+    // An exact-tier request (not templated, or a binding outside its symbol's facts: S3's 0 and 1 included).
+    bool exact = !request.templated;
+    for (std::size_t k = 0; k < request.symbols.size() && !exact; ++k) {
+        const auto& s = request.symbols[k];
+        const auto v = request.bindings[k];
+        const auto m = std::max<std::int64_t>(1, s.modulus);
+        exact = v < s.lo || v > s.hi || floor_mod(v, m) != floor_mod(s.residue, m);
+    }
+    auto entry = cache.entry(key);
+    {
+        std::lock_guard lock(entry->mu);
+        if (!entry->loaded) {
+            entry->loaded = true;
+            if (auto stored = store::load(key)) {
+                entry->exact_only = stored->exact_only;
+                entry->reason = stored->reason;
+                for (auto& v : stored->variants)
+                    entry->variants.push_back(VariantState{std::move(v.variant), std::move(v.division_seen),
+                                                           std::move(v.class_seen), std::move(v.verified)});
+            }
+        }
+        exact = exact || entry->exact_only;
+    }
+    if (exact) {
+        auto plans = cache.once<std::vector<StageResourcePlan>>(cache.exact_flights, memo_key, [&] {
+            if (auto memo = cache.memo(memo_key)) return memo->plans;
+            auto built = exact_trace(request);
+            cache.remember(memo_key, Memo{0, built});
+            return built;
+        });
+        log("exact");
+        return finished(request, std::move(plans));
+    }
+
+    // The memo, then the periodic check every 64th use (memo hits included).
+    std::uint64_t generation;
+    bool check_due = false;
+    {
+        std::lock_guard lock(entry->mu);
+        generation = entry->generation;
+        ++entry->uses;
+        if (!entry->checking && entry->uses >= entry->next_check) {
+            auto* deferred = DeferredPlanChecks::current();
+            const bool replaying = deferred && deferred->running();
+            if (replaying && deferred->take(memo_key, generation)) {
+                check_due = true;
+            } else if (!replaying && PlanWorkerScope::active()) {
+                const std::weak_ptr<TemplateEntry> weak = entry;
+                if (deferred && deferred->note(memo_key, generation, [weak] {
+                        if (const auto e = weak.lock()) {
+                            std::lock_guard l(e->mu);
+                            e->checking = false;
+                        }
+                    }))
+                    entry->checking = true;
+                else
+                    check_due = true;   // (no deferral scope: checked now, on this plan worker)
+            }
+            if (check_due) entry->checking = true;
+        }
+    }
+    std::optional<std::vector<StageResourcePlan>> answer;
+    std::size_t answer_nonzero = 0;
+    std::shared_ptr<const PlanVariant> used;
+    std::size_t used_index = 0;
+    Signature used_signature;
+    if (auto memo = cache.memo(memo_key); memo && memo->generation == generation) answer = std::move(memo->plans);
+
+    std::vector<VariantState> variants;
+    if (!answer) {
+        {
+            std::lock_guard lock(entry->mu);
+            variants = entry->variants;
+        }
+        for (std::size_t i = 0; i < variants.size() && !answer; ++i) {
+            EvaluationResult r;
+            try {
+                r = variants[i].variant->evaluate(request.bindings, request.key.cuda_index());
+            } catch (const std::exception& e) {
+                std::lock_guard lock(entry->mu);
+                discard_template(*entry, request, std::string("evaluation threw: ") + e.what());
+                break;
+            }
+            if (!r.applies) continue;
+            {
+                std::lock_guard lock(cache.mu_);
+                ++cache.stats_.evaluations;
+            }
+            answer = std::move(r.plans);
+            answer_nonzero = r.nonzero_allocations;
+            used = variants[i].variant;
+            used_index = i;
+            used_signature = std::move(r.signature);
+        }
+    }
+
+    // A full trace: no variant applies, R3 asks for verification, or the periodic check is due.
+    std::string verify_reason;
+    if (answer && used) {
+        std::lock_guard lock(entry->mu);
+        if (used_index < entry->variants.size() && entry->variants[used_index].variant == used)
+            verify_reason = r3_missing(entry->variants[used_index], used_signature, request.bindings, used->pool());
+        else
+            verify_reason = "variant replaced";
+    }
+    if (!answer || !verify_reason.empty() || check_due) {
+        const auto traced = cache.once<Traced>(cache.trace_flights, memo_key, [&] { return template_trace(request); });
+        std::lock_guard lock(entry->mu);
+        if (check_due) {
+            entry->checking = false;
+            entry->next_check = entry->uses + kCheckInterval;
+        }
+        if (entry->generation != generation || entry->exact_only) {
+            // (discarded meanwhile)
+        } else if (answer) {
+            // R4: the template's answer against the trace.
+            const auto diff = compare_plans(*answer, traced.plans, answer_nonzero, traced.nonzero);
+            if (!diff.empty()) {
+                discard_template(*entry, request, (check_due ? "periodic check: " : "verification: ") + diff);
+            } else if (used && used_index < entry->variants.size() && entry->variants[used_index].variant == used) {
+                r3_pass(entry->variants[used_index], used_signature, request.bindings);
+                persist(*entry, key);
+            }
+        } else if (!traced.variant) {
+            discard_template(*entry, request, "no template: " + traced.reason);
+        } else if (entry->variants.size() >= kMaxVariants) {
+            discard_template(*entry, request, "a ninth variant (the limit is " + std::to_string(kMaxVariants) +
+                                                  "): a size is pinned to a value");
+        } else {
+            // A new variant, checked against the trace that made it.
+            EvaluationResult r;
+            std::string diff;
+            try {
+                r = traced.variant->evaluate(request.bindings, request.key.cuda_index());
+                diff = !r.applies ? "the new variant does not apply to its own job: " + r.reason
+                                  : compare_plans(r.plans, traced.plans, r.nonzero_allocations, traced.nonzero);
+            } catch (const std::exception& e) {
+                diff = std::string("the new variant's evaluation threw: ") + e.what();
+            }
+            if (!diff.empty()) {
+                discard_template(*entry, request, "self-check: " + diff);
+            } else {
+                VariantState state;
+                state.variant = traced.variant;
+                r3_pass(state, r.signature, request.bindings);
+                entry->variants.push_back(std::move(state));
+                persist(*entry, key);
+            }
+        }
+        const auto current = entry->generation;
+        cache.remember(memo_key, Memo{current, traced.plans});
+        log(answer ? (check_due ? "template+check" : "template+verify") : "trace");
+        return finished(request, traced.plans);
+    }
+    cache.remember(memo_key, Memo{generation, *answer});
+    log(used ? "template" : "memo");
+    return finished(request, std::move(*answer));
+}
+
+}  // namespace foxburrow::plan

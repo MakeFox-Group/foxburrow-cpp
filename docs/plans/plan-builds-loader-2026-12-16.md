@@ -1,7 +1,8 @@
 # Plan builds, the unified loader, and the build/test list (2026-12-16)
 
-Owner's orders, 2026-12-16. Work through the items in order. Do not build or test until every
-item is written and audited (section 5).
+Owner's orders, 2026-12-16. HOW IT IS RUN (owner): once the plan is written, write THE WHOLE THING
+in one pass, without stopping, compiling or testing. At least one set of audit passes must look at ALL
+the changes. Then build and test everything in one go (section 5).
 
 ## 0. Duplication search (done before any design; repeated for each item)
 Before writing an item, search every part of the code for duplicates of what it touches, and

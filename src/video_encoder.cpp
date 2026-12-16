@@ -302,15 +302,15 @@ const char* nv_status_name(NVENCSTATUS st) {
     }
 }
 
-// `video`, when given, is the video the call was made for ("1536x1280 at 24 fps"). A refusal of the
-// settings themselves (an invalid or unsupported parameter, or one this encoder does not implement) is
-// said as such: classify_error reads "the video encoder refused" as an invalid request, never retried
-// (the same video is refused the same way on every attempt and every card). Any other status (out of
-// memory, busy, a device fault) keeps its plain form and is retried as before.
+// `video`, when given, is the user's video the call was made for ("1536x1280 at 24 fps"). NVENC's
+// refusal of its settings (NV_ENC_ERR_INVALID_PARAM: a frame size below its minimum, measured on prod
+// 2026-12-16) is said as such: classify_error reads "the video encoder refused" as an invalid request,
+// never retried (the same video is refused the same way on every attempt). Every other status keeps its
+// plain form and is retried as before, UNSUPPORTED_PARAM and UNIMPLEMENTED included: those say what one
+// card's NVENC generation lacks, and another card may have it.
 void nv_check(void* encoder, NVENCSTATUS st, const char* what, const std::string& video = {}) {
     if (st == NV_ENC_SUCCESS) return;
-    const bool refused = st == NV_ENC_ERR_INVALID_PARAM || st == NV_ENC_ERR_UNSUPPORTED_PARAM
-                      || st == NV_ENC_ERR_UNIMPLEMENTED;
+    const bool refused = st == NV_ENC_ERR_INVALID_PARAM;
     const std::string detail = std::string(what) + ": " + nv_status_name(st) + ", " + nv_err(encoder, st);
     if (refused && !video.empty())
         throw std::runtime_error("video_encoder: the video encoder refused a video of " + video + " (" + detail + ")");
@@ -999,6 +999,10 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     // closer is closing it now; still listed, and counted toward the card's
     // sessions, until that close ends. Both under the pool's mutex.
     bool closing = false, tearing_down = false;
+    // discard: its job's setup (begin_job) failed, which leaves the encoder in a state NVENC does not
+    // promise; never leased again, only closed (marked closing, and no video cancels that mark).
+    // Under the pool's mutex.
+    bool discard = false;
     std::atomic<bool> healthy{true};
     // The arena's standing charge for what the driver allocated for this
     // session beyond its input surfaces (VmmSpace::charge_standing), given back
@@ -1489,7 +1493,7 @@ VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& param
             // card's closer is closing now).
             for (auto* session : pool.sessions)
                 if (session->device_index == device && session->healthy.load(std::memory_order_acquire)
-                    && !session->leased && !session->tearing_down
+                    && !session->leased && !session->tearing_down && !session->discard
                     && session->max_width >= params.width && session->max_height >= params.height
                     && (!selected || static_cast<long long>(session->max_width) * session->max_height
                                      < static_cast<long long>(selected->max_width) * selected->max_height))
@@ -1528,7 +1532,22 @@ VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& param
     }
     if (selected) {
         try { selected->begin_job(params); }
-        catch (...) { release(selected); throw; }
+        catch (...) {
+            // (a failed reconfigure: back from its lease, then closed by its card's closer, never reused --
+            // a later video is not refused for what this one left behind)
+            {
+                std::lock_guard lock(pool.mutex);
+                selected->discard = true;
+            }
+            release(selected);
+            {
+                std::lock_guard lock(pool.mutex);
+                selected->closing = true;
+                try { wake_closer_locked(device); }
+                catch (...) {}   // (a closer that could not be started: the next mark tries again)
+            }
+            throw;
+        }
         return selected;
     }
     const auto opened = [&] {
@@ -1556,7 +1575,12 @@ VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& param
             // next video or the next close; a quarantined one is not reused)
             if (!close(session) && session->pooled && session->healthy.load(std::memory_order_acquire)) {
                 std::lock_guard lock(pool.mutex);
+                // (its setup failed: only ever closed, never leased)
+                session->discard = true;
+                session->closing = true;
                 pool.sessions.push_back(session);
+                try { wake_closer_locked(device); }
+                catch (...) {}
             }
         }
         opened();
@@ -1597,7 +1621,7 @@ bool VideoEncoderPool::has_idle(int device, int width, int height) {
     // being closed does not)
     for (const auto* session : pool.sessions)
         if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
-            && !session->tearing_down
+            && !session->tearing_down && !session->discard
             && session->max_width >= width && session->max_height >= height) return true;
     return false;
 }

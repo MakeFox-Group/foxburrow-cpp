@@ -492,7 +492,8 @@ struct DefaultsConfig {
     int nvenc_max_height = 2112;
     // [defaults] nvenc_min_width / nvenc_min_height: the smallest video made. Below NVENC's own minimum the
     // encoder fails only after the whole render (a 112x168 video, prod 2026-12-16, rendered five times); the
-    // owner's floor, 256x256, is above it and is refused when the job is taken.
+    // owner's floor, 256x256, is above it and is refused when the job is taken. makefoxsrv refuses the same
+    // floor at admission (FoxGenerate.MinimumVideoSide): raise both together.
     int nvenc_min_width = 256;
     int nvenc_min_height = 256;
     // [defaults] always_stream: components that stream their blocks REGARDLESS

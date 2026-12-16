@@ -160,7 +160,11 @@ cards retain their existing family prohibitions and lane counts. Local INI
 sets [defaults] nvenc_max_width and nvenc_max_height for persistent encoder
 initialization: 2112x2112 since 2026-11-23 (the default too), the largest
 edge a video can be encoded at. 4096x4096 before cost each video card about
-634 MiB of its budget. Automatic service restarting remains disabled during
+634 MiB of its budget. [defaults] nvenc_min_width and nvenc_min_height
+(256x256, the default, since 2026-12-16) are the smallest video made: a
+smaller one is refused when the job is taken, as an invalid request, before
+it renders (below NVENC's own minimum it used to fail at the encoder after
+its whole render). makefoxsrv refuses the same floor at admission. Automatic service restarting remains disabled during
 validation. Encoder pool reuse and late-allocation behavior still need real
 workload evidence.
 

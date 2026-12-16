@@ -8,6 +8,7 @@
 // operators are written with __fmul_rn / __fadd_rn so the compiler cannot
 // contract them into a fused multiply-add the chain does not have.
 
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/anima_fused.hpp"
 
 #include <ATen/ATen.h>
@@ -354,7 +355,8 @@ ModRows mod_rows(const torch::Tensor& value, const torch::Tensor& like, long lon
     TORCH_CHECK(value.numel() == batches * cols && value.scalar_type() == like.scalar_type(),
                 "anima fused: modulate tensor must be [B, 1, D] in the activation dtype");
     rows.keep = value.dim() == 3 && value.stride(-1) == 1 ? value : value.contiguous();
-    const auto shaped = rows.keep.reshape({batches, cols});
+    // (the batch as a Dim: a formula inside a PlanTrace; like is [B, T, D])
+    const auto shaped = fb::reshape(rows.keep, {fb::dim(like, 0), fb::dim(like, -1)});
     if (shaped.stride(-1) != 1) {
         rows.keep = value.contiguous();
         rows.stride = cols;
@@ -427,7 +429,7 @@ std::pair<torch::Tensor, torch::Tensor> norm_forward(
     const auto sh = mod_rows(shift, input, batches, cols);
     auto summed = update ? torch::empty_like(input) : torch::Tensor();
     auto out = torch::empty_like(input);
-    if (stats) *stats = torch::empty({rows, 2}, input.options().dtype(torch::kFloat32));
+    if (stats) *stats = fb::empty({fb::dim(input, 0) * fb::dim(input, 1), 2}, input.options().dtype(torch::kFloat32));
     if (input.is_meta() || rows == 0) return {summed, out};
     const auto launch = [&](auto element) {
         using T = decltype(element);
@@ -536,8 +538,8 @@ std::pair<torch::Tensor, torch::Tensor> layer_norm_mod_backward_mod(
     const auto input = x.contiguous();
     const auto upstream = grad.to(input.scalar_type()).contiguous();
     const auto batches = input.size(0), cols = input.size(2);
-    auto dscale = torch::empty({batches, 1, cols}, input.options());
-    auto dshift = torch::empty({batches, 1, cols}, input.options());
+    auto dscale = fb::empty({fb::dim(input, 0), 1, fb::dim(input, 2)}, input.options());
+    auto dshift = fb::empty({fb::dim(input, 0), 1, fb::dim(input, 2)}, input.options());
     if (input.is_meta() || input.numel() == 0) return {dscale, dshift};
     TORCH_CHECK(stats.numel() == 2 * batches * input.size(1) && stats.scalar_type() == torch::kFloat32,
                 "layer_norm_mod_backward_mod: stats do not belong to this input");
@@ -602,7 +604,7 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, const torch::Tensor& weight,
     c10::cuda::OptionalCUDAGuard guard;
     if (x.is_cuda()) guard.set_device(x.device());
     const auto in = qk_inputs(x, weight, cos, sin);
-    auto out = torch::empty({x.size(0), x.size(2), x.size(1), x.size(3)}, in.x.options());
+    auto out = fb::empty({fb::dim(x, 0), fb::dim(x, 2), fb::dim(x, 1), fb::dim(x, 3)}, in.x.options());
     if (in.x.is_meta() || in.rows == 0) return out;
     const auto stream = at::cuda::getCurrentCUDAStream(in.x.device().index());
     const auto blocks = static_cast<unsigned>((in.rows + kWarps - 1) / kWarps);

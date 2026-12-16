@@ -13,6 +13,7 @@
 // SITU and the q/k norm+RoPE chains replace 6-8 elementwise launches each on
 // the DiT's [tokens, 3072..16384] tensors.
 
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/moss_kernels.hpp"
 
 #include <ATen/ATen.h>
@@ -281,7 +282,7 @@ torch::Tensor causal_conv_silu(const torch::Tensor& x, const torch::Tensor& weig
     const auto channels = weight.size(0);
     const auto width = weight.numel() / channels;
     TORCH_CHECK(width == 4 && x.size(1) >= channels, "causal_conv_silu: kernel width 4 over the first channels");
-    auto out = at::empty({x.size(0), channels}, x.options());
+    auto out = fb::empty({fb::dim(x, 0), channels}, x.options());   // (Dims: formulas in a PlanTrace)
     if (x.is_meta() || !x.size(0)) return out;
     TORCH_CHECK(x.is_cuda() && weight.device() == x.device(), "causal_conv_silu: CUDA tensors on one device");
     c10::cuda::CUDAGuard guard(x.device());
@@ -311,7 +312,7 @@ torch::Tensor gated_delta_prefill(const torch::Tensor& conv, const torch::Tensor
                 "gated_delta_prefill: z must be [T, Hv*Dv]");
     TORCH_CHECK(value_heads % key_heads == 0, "gated_delta_prefill: value heads must be a multiple of key heads");
     TORCH_CHECK(norm_weight.numel() == kHeadWidth, "gated_delta_prefill: head width 128 only");
-    auto out = at::empty({conv.size(0), value_heads * kHeadWidth}, conv.options());
+    auto out = fb::empty({fb::dim(conv, 0), value_heads * kHeadWidth}, conv.options());
     if (conv.is_meta() || !conv.size(0)) return out;
     for (const auto* t : {&ab, &z, &A_log, &dt_bias, &norm_weight})
         TORCH_CHECK(conv.is_cuda() && t->device() == conv.device(), "gated_delta_prefill: CUDA tensors on one device");
@@ -334,10 +335,9 @@ torch::Tensor gated_delta_prefill(const torch::Tensor& conv, const torch::Tensor
 torch::Tensor situ(const torch::Tensor& hg) {
     TORCH_CHECK(hg.dim() >= 1 && hg.size(-1) % 2 == 0, "situ: expected [..., 2F]");
     const auto input = hg.contiguous();
-    auto shape = input.sizes().vec();
-    const auto width = shape.back() / 2;
-    shape.back() = width;
-    auto out = at::empty(shape, input.options());
+    auto shape = fb::shape(input);
+    shape.back() = foxburrow::plan::Dim(input.size(-1) / 2);
+    auto out = fb::empty(shape, input.options());
     if (hg.is_meta() || !out.numel()) return out;
     TORCH_CHECK(hg.is_cuda(), "situ: CUDA only");
     c10::cuda::CUDAGuard guard(hg.device());
@@ -365,7 +365,7 @@ torch::Tensor qk_norm_rope(const torch::Tensor& x, int64_t col, int64_t heads,
     TORCH_CHECK(cos.dim() == 2 && cos.size(0) == tokens && cos.size(1) == kHeadWidth / 2 &&
                 sin.sizes() == cos.sizes() && cos.scalar_type() == torch::kFloat &&
                 sin.scalar_type() == torch::kFloat, "qk_norm_rope: cos/sin must be fp32 [N, 64]");
-    auto out = at::empty({1, heads, tokens, kHeadWidth}, x.options());
+    auto out = fb::empty({1, heads, fb::dim(x, 0), kHeadWidth}, x.options());
     if (x.is_meta() || !tokens) return out;
     TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && cos.device() == x.device() &&
                 sin.device() == x.device(), "qk_norm_rope: CUDA tensors on one device");
@@ -393,7 +393,7 @@ torch::Tensor rms_norm_modulate(const torch::Tensor& x, const torch::Tensor& wei
     const auto cols = x.size(1);
     TORCH_CHECK(weight.numel() == cols && scale.numel() == cols && shift.numel() == cols,
                 "rms_norm_modulate: weight/scale/shift must hold C values");
-    auto out = at::empty({x.size(0), cols}, x.options().dtype(out_dtype));
+    auto out = fb::empty({fb::dim(x, 0), cols}, x.options().dtype(out_dtype));
     if (x.is_meta() || !x.size(0)) return out;
     TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && scale.device() == x.device() &&
                 shift.device() == x.device(), "rms_norm_modulate: CUDA tensors on one device");

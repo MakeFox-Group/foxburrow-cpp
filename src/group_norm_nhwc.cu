@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -650,6 +651,17 @@ void launch_backward(const at::Tensor& input, const at::Tensor& grad, const at::
 }
 }
 
+namespace {
+// The scratch tensors' sizes as Dims (formulas inside a PlanTrace): the batch, and the tiles of one group.
+struct ScratchDims {
+    foxburrow::plan::Dim n, tiles;
+};
+ScratchDims scratch_dims(const at::Tensor& input, int64_t groups) {
+    const auto length = fb::dim(input, 2) * fb::dim(input, 3) * (input.size(1) / groups);
+    return {fb::dim(input, 0), foxburrow::plan::ceildiv(length, kTile)};
+}
+}  // namespace
+
 at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& weight,
     const at::Tensor& bias, const at::Tensor& statistics, const at::Tensor& grad,
     int64_t groups, bool silu, GroupNormLaunch form) {
@@ -661,8 +673,9 @@ at::Tensor group_norm_nhwc_backward(const at::Tensor& input, const at::Tensor& w
     const auto n = input.size(0), c = input.size(1), spatial = input.size(2) * input.size(3);
     const auto length = spatial * (c / groups), tiles = (length + kTile - 1) / kTile;
     const auto upstream = grad.to(input.scalar_type()).contiguous(at::MemoryFormat::ChannelsLast);
-    auto partial = at::empty({n, groups, tiles, 2}, input.options().dtype(at::kFloat));
-    auto sums = at::empty({n, groups, 2}, input.options().dtype(at::kFloat));
+    const auto dims = scratch_dims(input, groups);
+    auto partial = fb::empty({dims.n, groups, dims.tiles, 2}, input.options().dtype(at::kFloat));
+    auto sums = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);
     if (input.is_meta()) return output;
     TORCH_CHECK(statistics.numel() == n * groups * 2 && statistics.scalar_type() == at::kFloat,
@@ -726,11 +739,12 @@ std::pair<at::Tensor, at::Tensor> group_norm_silu_nhwc_fp8(const at::Tensor& inp
             parameter.scalar_type() == input.scalar_type() && parameter.numel() == c &&
             parameter.is_contiguous()), "invalid NHWC group norm affine parameter");
     const auto floats = input.options().dtype(at::kFloat);
-    auto partial = at::empty({n, groups, tiles, 5}, floats);
-    auto statistics = at::empty({n, groups, 2}, floats);
+    const auto dims = scratch_dims(input, groups);
+    auto partial = fb::empty({dims.n, groups, dims.tiles, 5}, floats);
+    auto statistics = fb::empty({dims.n, groups, 2}, floats);
     auto amax = at::empty({1}, input.options().dtype(at::kInt));
-    auto output = at::empty(input.sizes(), input.options().dtype(int8 ? at::kChar : at::kFloat8_e4m3fn),
-                            at::MemoryFormat::ChannelsLast);
+    auto output = at::empty_like(input, input.options().dtype(int8 ? at::kChar : at::kFloat8_e4m3fn),
+                                 at::MemoryFormat::ChannelsLast);
     auto scale = at::empty({1}, floats);
     if (input.is_meta()) return {output, scale};
     c10::cuda::CUDAGuard guard(input.device());
@@ -763,8 +777,9 @@ at::Tensor group_norm_nhwc(const at::Tensor& input, const at::Tensor& weight,
         TORCH_CHECK(!parameter.defined() || (parameter.device() == input.device() &&
             parameter.scalar_type() == input.scalar_type() && parameter.numel() == c &&
             parameter.is_contiguous()), "invalid NHWC group norm affine parameter");
-    auto partial = at::empty({n, groups, tiles, 3}, input.options().dtype(at::kFloat));
-    auto statistics = at::empty({n, groups, 2}, input.options().dtype(at::kFloat));
+    const auto dims = scratch_dims(input, groups);
+    auto partial = fb::empty({dims.n, groups, dims.tiles, 3}, input.options().dtype(at::kFloat));
+    auto statistics = fb::empty({dims.n, groups, 2}, input.options().dtype(at::kFloat));
     auto output = at::empty_like(input, input.options(), at::MemoryFormat::ChannelsLast);
     if (statistics_out) *statistics_out = statistics;
     if (input.is_meta()) return output;

@@ -278,7 +278,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         if (inputs.size() != 1) throw std::logic_error("H3 audio decode input geometry missing");
         key_layout(key, "audio_vae", prepared->bundle.audio_vae);
         const auto latent_sizes = request.tensor("latent", inputs.front());
-        request.templated = false;   // (the audio VAE's code is not on Dims yet: exact tier)
+        request.alignment = 512;
+        request.graph_pool = true;
         finish_component(ModelSubkind::H3AudioVae, false, false);
         request.trace = [&](std::span<const plan::Dim> symbols) {
             torch::NoGradGuard no_grad;

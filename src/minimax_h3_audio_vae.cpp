@@ -2,6 +2,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/minimax_h3_audio_vae.hpp"
 #include "foxburrow/h3_vae_load.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
@@ -81,7 +82,7 @@ void H3Activation1dImpl::reset() {
 }
 
 torch::Tensor H3Activation1dImpl::forward(const torch::Tensor& x_in) {
-    const int64_t C = x_in.size(1);
+    const int64_t C = fb::raw_size(x_in, 1);   // (the channels: a constant of the layout)
     // ---- upsample x ratio (transposed conv with the sinc kernel) ----
     const int64_t pad       = kernel_ / ratio_ - 1;
     const int64_t pad_left  = pad * ratio_ + (kernel_ - ratio_) / 2;
@@ -91,7 +92,7 @@ torch::Tensor H3Activation1dImpl::forward(const torch::Tensor& x_in) {
                              /*bias=*/{}, /*stride=*/ratio_, /*padding=*/0,
                              /*output_padding=*/0, /*groups=*/C, /*dilation=*/1)
             * static_cast<double>(ratio_);
-    x = x.narrow(-1, pad_left, x.size(-1) - pad_left - pad_right);
+    x = fb::narrow(x, -1, pad_left, fb::dim(x, -1) - pad_left - pad_right);
 
     x = act->forward(x);
 
@@ -277,17 +278,16 @@ void MinimaxH3AudioVAEImpl::load(const WeightSource& f, torch::Device device,
 
 torch::Tensor MinimaxH3AudioVAEImpl::decode(const torch::Tensor& z_in) {
     torch::NoGradGuard ng;
-    const int64_t B = z_in.size(0), C = z_in.size(1),
-                  S = z_in.size(2), T = z_in.size(3);
+    const auto B = fb::dim(z_in, 0), C = fb::dim(z_in, 1), S = fb::dim(z_in, 2), T = fb::dim(z_in, 3);
     // The two stereo channels fold into the BATCH: the vocoder is mono.
-    auto z = z_in.permute({0, 2, 1, 3}).reshape({B * S, C, T}).to(torch::kFloat32);
+    auto z = fb::reshape(z_in.permute({0, 2, 1, 3}), {B * S, C, T}).to(torch::kFloat32);
     auto m = latents_mean.view({1, -1, 1}).to(z.options());
     auto s = latents_std.view({1, -1, 1}).to(z.options());
     z = z * s + m;
 
     auto wdt = dec_in_proj->weight.scalar_type();
     auto x = decoder->forward(dec_in_proj->forward(z.to(wdt)));   // [B*S, 1, L]
-    return x.reshape({B, S, -1}).to(torch::kFloat32);
+    return fb::reshape(x, {B, S, fb::dim(x, 1) * fb::dim(x, 2)}).to(torch::kFloat32);
 }
 
 }  // namespace foxburrow

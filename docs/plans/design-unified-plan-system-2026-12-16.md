@@ -2,14 +2,17 @@
 
 **Status: INCOMPLETE. Not every question in "Open questions" is answered by measurement yet ("Remaining
 work" lists what is left); the design is not presented to the owner until every one is. The plan system is
-not built, and no plan-system code is written until the owner signs off.** The one code change so far is
-the H3 tiling change the owner accepted for a visual A/B (Q-H, commit 04269546). Every discovery is written
-into this file the moment it is made (owner, 2026-12-16).
+not built, and no plan-system code is written until the owner signs off.** The one engine behaviour change
+made for this design is the H3 tiling the owner accepted for a visual A/B (Q-H, commits 04269546 and
+6716034f); the trace capture used by the proofs (`plan_trace_dir`, §13.1) is an existing diagnostic, off in
+service. Every discovery is written into this file the moment it is made (owner, 2026-12-16).
 
 ## Open questions (each answered here, with its measurement, as it is settled)
-Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): the plan-paths test's 420 traces, the
-coverage run's 53 and the video coverage run's (13.1 says how they are captured, 13.2 how each question is
-run). **Every number below is current; superseded measurements are noted where they once stood.**
+Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
+(run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,
+`qdet` and `qfix` were first run over the 420 and are being rerun over all 610 (Remaining work); `qb` and
+`qc` were run over all 610. Card index: cuda0 is the RTX 5080, cuda1 the RTX 5090 (13.1 says how traces are
+captured, 13.2 how each question is run). **Every number below is current; superseded measurements are noted where they once stood.**
 
 **Summary.** Answered: Q-A, Q-D, Q-E, and Q-H's direction (owner decision). Answered for the ops measured,
 with named gaps: Q-B, Q-C, Q-F. Open: Q-G (ops never traced), Q-H's visual A/B, and the items in "Remaining
@@ -41,10 +44,12 @@ work" at the end of this section.
   language: products of up to three size terms (each a size, or its floor or ceiling division by a
   constant up to 8,192), times an integer plus a constant, or a ceiling or floor division of such a
   product, or such a product plus a second term (`a x P + b x t + c`).
-  - **100% (workspaces apart):** SDXL denoise (5,223 allocations, 8 sizes; e.g. the fused group norm's
-    per-chunk statistics `[B, 32, ceil(C/32 x H x W / 4096), 3]`), H3 DiT (22,984), LTX DiT (61,334 of 61,526:
-    the 192 others in groups too small to fit), LTX connect, LTX VAE decode, H3 audio decode, MOSS VAE decode,
-    MOSS text encode.
+  - **Every allocation of every structure seen at 4 or more sizes fits (workspaces apart):** SDXL denoise
+    (5,223 allocations, 8 sizes; e.g. the fused group norm's per-chunk statistics
+    `[B, 32, ceil(C/32 x H x W / 4096), 3]`), H3 DiT (22,984), LTX DiT (61,334 allocations in such structures;
+    192 more sit in structures seen at fewer sizes, not judged), LTX connect, H3 audio decode, MOSS text
+    encode, and the decodes' structures that recur at 4 or more sizes (LTX VAE decode, MOSS VAE decode: sizes
+    sharing one tile count; the tile grid across counts is Remaining work 3).
   - **Library workspaces are not formulas, and need not be:** e.g. SDXL denoise's one-dimensional byte
     buffers whose size jumps between geometries (10.5 MB, then 0 at the largest sizes): a kernel needing
     scratch at some geometries and none at others. They are `Workspace(operator use)` atoms (§5.1).
@@ -67,16 +72,21 @@ work" at the end of this section.
 - **Q-C Prediction at an unseen size.** Formulas fitted on all sizes but one, evaluated at the held-out size,
   the allocator replayed on them: is the peak never under the traced peak and at most 32 MiB over?
   **ANSWERED for every structure measured at 8 or more sizes: the predicted peak equals the traced peak to the
-  byte, with one exception explained below** (`prove.py qc`; groups under 5 sizes are not judged, because a
-  held-out fit then has 4 points or fewer).
-  - SDXL denoise, 12 sizes (4 with latents that are not multiples of 8): **12 of 12 to the byte**, 62,676
-    allocations. (With 8 sizes, all multiples of 64, 1000x1304 was 27 MiB under: from those sizes a ceiling
+  byte, with one exception explained below** (`prove.py qc`; groups under 5 sizes are not judged, and 5-7
+  sizes are printed as indicative only). Library workspaces (1-D byte `aten::empty` buffers) are taken from
+  the trace, as the evaluator takes them from the prepared operator (§5.5); the tool counts them separately.
+  Since 2026-12-16 (e46643aa) `qc` compares the pool as well as the peak, with zero tolerance (one byte under
+  is "under"), and groups by card.
+  - SDXL denoise, 12 sizes (4 with latents that are not multiples of 8): **12 of 12 to the byte, peak and
+    pool** (rerun with e46643aa, cuda1), 62,676 allocations of which 7,944 are workspaces from the trace. (With 8 sizes, all multiples of 64, 1000x1304 was 27 MiB under: from those sizes a ceiling
     and a floor division give the same numbers. Sizes that separate them fixed it. The design takes its
     roundings from the operator rules, not from a fit, and R3 traces the first job with a new value.)
   - H3 DiT fl2va nvfp4, 11 sizes at 121 frames: **11 of 11 to the byte** (152,592 allocations); ref2va, 8 sizes:
     7 of 8 to the byte, the 8th 10.4 MiB over (inside the bar).
   - LTX DiT: **1,176 of 1,176 held-out predictions to the byte** (every structure seen at 24 sizes). LTX
     connect 50 of 50; LTX VAE decode's main structure 23 of 23; LTX text encode's even traces 23 of 23.
+  - These H3 and LTX results were measured on the peak only, before e46643aa; their rerun with the pool and
+    the card split is Remaining work 8.
   - **Small groups (5-7 sizes):** LTX VAE decode's later traces gave two predictions over the bar (+40.8 and
     +98.4 MiB, over, so safe, but outside 32 MiB). H3 audio decode (5 sizes) gave one prediction 146.3 MiB
     UNDER after the symbols were widened (it was 5 of 5 exact before): with more candidate symbols and only 4
@@ -84,14 +94,17 @@ work" at the end of this section.
     never fits:** its formulas come from the operator rules (§6), checked by R1/R2 on every trace, and R3/R4
     compare a template with a full trace before it is used. For the tool, a verdict needs 8 or more sizes,
     and any "under" is checked by hand.
-  - Not yet measured: across video LENGTHS at one size (241 and 481 frames were traced at 4 and 3 sizes),
-    MOSS and Anima DiT with per-prompt token counts, tiled decodes. See Remaining work.
+  - Not yet measured: across video LENGTHS at one size (241 and 481 frames were traced at 4 and 3 sizes, 361
+    never), across text lengths (every H3 and LTX DiT trace has the same short prompt: 14 H3 text tokens),
+    across step counts (the sets run 1-2 steps; prod runs 8 for video and 20-50 for pictures), MOSS and Anima
+    DiT with per-prompt token counts, tiled decodes. See Remaining work.
 - **Q-D Loops.** Are the repeated stretches balanced, as `plan_repeat` requires (§5.2a)?
   **ANSWERED: three kinds exist, and §5.2a holds the first two.** Balanced (every pass leaves live bytes
   unchanged); growing by the same bytes every pass (tile results, saved hidden states, per-block caches:
   e.g. SDXL VAE decode 280 growing against 435 balanced); and structural repeats whose passes allocate
   different sizes (different blocks of one shape, streamed weights), which are not loops and are replayed.
-  The 12-step SDXL denoise repeats one stretch of 26,696 events 11 times; its 12th step differs.
+  The 12-step SDXL denoise repeats one stretch of 26,696 parser events (operator starts and ends,
+  allocations, frees: 320,862 in the whole trace) 11 times; its 12th step differs.
   - **The exact loop shortcut:** the allocator's state at a pass boundary (live bytes, peak, pool, the
     free-slot multiset, the live allocations' sizes) stops changing after 1 to 3 passes; from there every
     pass is the same transition, so evaluation replays passes until the state repeats and skips the rest.
@@ -101,8 +114,9 @@ work" at the end of this section.
     passes back; the first check's 2 failures were it lining them up from the start).
 - **Q-E Branches.** Is each local branch's condition a formula of the sizes?
   **ANSWERED: yes, for every branch the traces show** (read in the code each split leads to):
-  - **NVFP4 row padding** (nvfp4_native.cpp: pads when `rows != ceil(rows/128) x 128`), the commonest branch in
-    the LTX and H3 DiT traces (§1: 1,151 `zeros` stretches): `rows mod 128 != 0`, a modular fact (§5.1).
+  - **NVFP4 padding** (nvfp4_native.cpp:101: pads when `rows != padded_rows || cols != padded_cols`), the
+    commonest branch in the LTX and H3 DiT traces (§1: 1,151 `zeros` stretches): `rows mod 128 != 0`, a
+    modular fact (§5.1); `cols` is a weight's width, a per-model constant, so its test is constant per key.
   - **H3 row chunks** (minimax_h3_dit.cpp, `kH3RowChunk = 8192`): `rows <= 8192` runs whole, otherwise
     `ceil(rows / 8192)` passes with a shorter last one (`rows mod 8192`, Q-B).
   - **The MOSS DiT's split at 1536x1024 and 2048x2048**: the first-block cache's chunked mean (fbcache.cpp
@@ -126,8 +140,9 @@ work" at the end of this section.
     not exist and a scalar argument never sets a shape (§6 takes sizes only from shape arguments); a scalar
     read that reached a shape is caught by R1/R2.
 - **Q-F Evaluation time.** Does evaluating a template and replaying its simulation take at most 2 ms (§12)?
-  **Measured** (tools/testset/plan_paths/evalbench.cpp, Glucose, -O2, median of 20; every allocation's size
-  from a formula, then the engine's allocator replayed over the WHOLE event list, no loop skipped):
+  **Measured, as a bound on the replay's cost, not yet the evaluator's** (tools/testset/plan_paths/evalbench.cpp,
+  Glucose, -O2, median of 20; every allocation's size from a synthetic formula of the same shape,
+  `K x ceil(h/8) x ceil(w/8)`, then the allocator replayed over the WHOLE event list, no loop skipped):
 
   | Largest trace of | Allocations | Engine's linear slot scan | Ordered multiset of slots |
   |---|---|---|---|
@@ -140,10 +155,14 @@ work" at the end of this section.
   | H3 VAE decode | 668,838 | 42.5 ms | 30.1 ms |
 
   With the exact loop shortcut (Q-D), the share of events still replayed is 41% (SDXL, 12 steps), 5.6% (H3
-  DiT), 11.7% (LTX DiT) and 11.5% (H3 VAE decode): about **0.7, 0.5, 1.4 and 3.5 ms**. Every op but the H3
-  VAE decode meets the bar; against today's 0.3-6 s full trace every row is 20x to 4,000x faster. The H3 VAE
-  decode's tile grid is Q-H; with equal-stride tiles its interior tiles become one repeated body, and its
-  time is to be measured again then (Remaining work).
+  DiT), 11.7% (LTX DiT) and 11.5% (H3 VAE decode). Scaled by that share, with the ordered multiset: about
+  **0.9, 0.5, 1.6 and 3.5 ms** (with the linear scan the H3 DiT would be 2.7 ms). **The design's one
+  simulation uses the ordered multiset** (§5.3): best fit picks the smallest free slot that fits, and slots of
+  equal size are interchangeable, so both give the same peak and pool. Against today's 0.3-6 s full trace every
+  row is 20x to 4,000x faster. **What this does not yet show:** the bar in §12 is the 99th percentile of the
+  real evaluator (guards, arms, the operator cache, building the plans) with loop skipping in the replay;
+  scaling by the share of events assumes the cost per event is unchanged, which slot-scan cost need not be.
+  Both are Remaining work 2.
 - **Q-G Coverage.** Every model and op in its common shapes.
   - **Coverage run** (`tools/testset/plan_paths/coverage.jsonl`, run e09c9c3c): **16 of 16 jobs passed, 53
     traces.** SDXL at 776x1048, 1008x1296, 880x1168 and 1040x720 (latents not multiples of 8); MOSS and Anima
@@ -154,8 +173,12 @@ work" at the end of this section.
     prod in the shape snapshot: H3 3,026 videos, LTX 1,401, lengths mostly 121, 241 and 481 frames): **41 of
     41 jobs passed.** H3 fl2va nvfp4 at 10 prod sizes at 121 frames, 4 of them at 241 and 3 at 481; LTX nvfp4
     at 10 prod sizes at 121, 3 at 241 and 3 at 481; ref2va at 8 sizes.
-  - **Never traced:** tagger, embedder, Z-Image, training (training is on the exact tier, §7, so it needs no
-    template; the other three do).
+  - **Never traced, and why:** Z-Image (every Glucose card denies it: `deny_capabilities` includes `zimage`,
+    so the plan-paths test's 14 Z-Image jobs were refused, "lane denies op zimage_init_latent"); the embedder
+    (Glucose has no vision encoder configured: "this burrow has no vision encoder"); the tagger (its 4 jobs
+    ran, but its plans are built by the seat sizing, outside the plan builds that write trace files:
+    scheduler_driver.cpp:1375 and h3_resource_plan.cpp:700 open the trace scope). Training is on the exact
+    tier (§7) and needs no template; the other three do (Remaining work 6).
 - **Q-H The H3 VAE decode's tiles (found 2026-12-16 while testing H3).** §5.8 first modelled only tiled loops
   whose tiles are all alike. The H3 video VAE (minimax_h3_vae.cpp) tiled differently:
   - `decode_tiles` runs a 2-D grid whose tile body **depends on the tile's position**: it blends with the row
@@ -173,14 +196,20 @@ work" at the end of this section.
   (equal stride, the last tile moved back to end on the edge), which changes decoded pixels near seams.
   **OWNER DECISION 2026-12-16: way 2, "acceptable if visual testing shows no quality loss".** If the A/B
   shows a loss, way 1 is used instead. Status: the shared `tile_starts` (include/foxburrow/tile_starts.hpp,
-  used by tiled_vae.cpp and the H3 VAE) and the H3 change are committed (04269546) for the A/B; the A/B is in
-  progress (Remaining work). With equal stride, every interior tile does the same work on the same shapes;
-  the first and last tiles of each axis remain their own bodies (§5.2a: first, repeated middle, last).
+  used by tiled_vae.cpp and the H3 VAE) and the H3 change are committed (04269546, 6716034f); the baseline
+  half of the A/B is done and the equal-stride half is running (Remaining work 1). **With equal stride a tile
+  axis has four kinds, not three:** the first tile; the repeated middle (every seam 64 px); the tile before
+  the last, whose stashed tail and trim use the LAST seam's overlap, which is wider (`extent - tile` is not a
+  multiple of the stride in general, so the last start is moved back and that seam overlaps 64 to
+  `tile - 16` px); and the last. A 2-D grid is the product of the two axes' kinds (§5.2a). The wider last
+  seam also makes the last tail clone larger, so the A/B records each decode's planned peak and time as well
+  as its pixels.
 
 **Remaining work before the design is complete** (each item is recorded here when it is done):
 1. **Q-H visual A/B** (tools/testset/plan_paths/h3_tiling_ab.jsonl: tenErosMaxCompact, prod's H3 model, 8
-   steps, 121 frames, 5 prod sizes including 1008x1008). Today's build twice (proves generation is
-   deterministic, so only tiling differs), then the equal-stride build at the same seeds; frame-by-frame
+   steps, 121 frames, 5 prod sizes including 1008x1008). The running build, which predates 04269546, twice
+   (proves generation is deterministic, so only tiling differs), then the equal-stride build at the same
+   seeds; the planned peak and the decode time of each H3 VAE decode compared too; frame-by-frame
    difference over the whole frame and in the seam strips, and still frames side by side for the owner.
    *Determinism: DONE.* Runs a5aa59b7 and 3853071e: all 5 videos' decoded frames identical (PSNR infinite on
    Y, U and V); 3 of the 5 files differ only in the container, not the pixels. The equal-stride build is
@@ -195,16 +224,28 @@ work" at the end of this section.
    last gap), and 864x480 (h3_tiling_ab_short_seam.jsonl) at 864 x 480, a 32 px last gap on both axes. If the
    seam shows there, the fix is in `split_tiles`, not `tile_starts` (the canvas decodes have no such cut).
    Minor findings fixed in 6716034f.
-2. **H3 VAE decode evaluation time** with equal-stride tiles (Q-F), against the 2 ms bar.
+2. **Evaluation time, measured properly** (Q-F): evalbench extended with loop skipping, real formula
+   trees from a trace, guards and arm selection, reported at the 99th percentile; the H3 VAE decode with
+   equal-stride tiles included. The bar is 2 ms at p99 (§12).
 3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN
    are predicted at held-out sizes.
-4. **Video lengths:** trace H3 and LTX at 5 or more lengths per size and predict a held-out length.
-5. **MOSS and Anima DiT prediction** with per-prompt token counts as symbols (the tool must take them from
-   the job), and LTX text encode's odd traces with the prompt's token count.
-6. **Q-G:** trace the tagger, embedder and Z-Image and run every question on them.
-7. **Code audit** of commit 04269546 (shared `tile_starts`, H3 equal-stride tiles), with the build for the
-   A/B.
+4. **Video lengths:** prod uses four length classes (121, 241, 361, 481 frames; 361 is never traced yet).
+   Trace H3 and LTX at all four at 8 or more sizes each, plus four more lengths of the model's `8k + 1` form
+   (e.g. 49, 81, 161, 201) so a held-out length has 8 lengths behind it; predict each held-out length.
+5. **Token counts:** MOSS and Anima DiT with per-prompt token counts as symbols (the tool must take them from
+   the job); LTX text encode's odd traces with the prompt's token count; H3 and LTX DiT across prod's text
+   lengths (H3 280-760 tokens: the row count, and so `rows mod 8192` and the NVFP4 padding, depend on it).
+6. **Q-G:** the embedder and Z-Image need a burrow whose config serves them (Glucose's does not), or a
+   Glucose test config that allows them; the tagger's seat sizing must open the trace scope. Then every
+   question on them. Whether any burrow serves Z-Image decides whether it needs a template at all.
+7. **Code audit** of commit 04269546: DONE (see item 1); its minor findings fixed in 6716034f.
+8. **Reruns with the corrected tools:** `qc` on H3 and LTX with the pool compared and the card split
+   (e46643aa); `qa`, `qsim`, `qdet` and `qfix` over all 610 traces; H3 audio decode and LTX VAE decode's
+   later traces (5-7 sizes today: one 146 MiB under, two over the bar) traced at 8 or more sizes and settled.
+9. **Step counts and samplers:** the sets run 1-2 steps; trace SDXL, Anima and MOSS at prod's 20/30/40/50
+   steps with each sampler class and cache interval, and video at 8, and confirm loop skipping (Q-D) and
+   prediction at each.
 
 Owner's orders, 2026-12-16:
 - "Re-assess the entire plan system as it exists now across all families."
@@ -263,12 +304,14 @@ Every resource-plan site in src/ was read on 2026-12-16
 kernels and the tiled loops beside them.
 
 **Two caches doing one job.**
-- The burrow-wide `ResourcePlanCache` (`shared_resource_plans`, `shared_model_plans`) has 10 sites:
+- The burrow-wide `ResourcePlanCache` (`shared_resource_plans`, `shared_model_plans`) has 11 sites (grep of
+  2026-12-16):
   - sdxl_resource_plan.cpp:787 (denoise template), stage_decomposers.cpp:1245 (VAE template);
-  - h3_resource_plan.cpp:340, ltx_resource_plan.cpp:387;
-  - image_family_resource_plan.cpp:279 and :350 (Anima/MOSS, only when the job exists);
-  - bgremover, embedder, text_embedder, tagger, upscaler.
-- The per-attempt `Stage::resource_cache_` (`cached_resource_plans`), thrown away with the attempt, has 19 sites:
+  - h3_resource_plan.cpp:292, ltx_resource_plan.cpp:365;
+  - image_family_resource_plan.cpp:279 and :350 (Anima/MOSS, :350 only when the job has an owner);
+  - bgremover_resource_plan.cpp:17, embedder_cache.cpp:162, text_embedder.cpp:417, tagger_cache.cpp:730,
+    upscaler_cache.cpp:410.
+- The per-attempt `Stage::resource_cache_` (`cached_resource_plans`), thrown away with the attempt, has 16 sites:
   - stage_decomposers.cpp:828 (SDXL CLIP), :952 (the SDXL denoise wrapper around the shared template),
     :1213 (the SDXL VAE path not shared);
   - image_family_resource_plan.cpp:350 (Anima/MOSS with no job);
@@ -282,15 +325,15 @@ kernels and the tiled loops beside them.
   by hand.
 
 **Two tracers doing one job, each with its own copy of the simulation.**
-- `MetaAllocationTraceScope` (lora.cpp:55): runs the real model code on meta tensors and counts allocations at
+- `MetaAllocationTraceScope` (lora.cpp:1165; its state at :58): runs the real model code on meta tensors and counts allocations at
   the Meta allocator. 17 files use it.
 - `ResourceLiveness` (resource_liveness.hpp): shape arithmetic written by hand beside the model code. 7 files
   use it (SDXL CLIP, qwen3, Sage, MOSS, tagger, text embedder, image family text).
-- The live/peak count and the best-fit graph-pool simulation exist twice (lora.cpp:87-106 and
-  resource_liveness.hpp:54-60).
+- The live/peak count and the best-fit graph-pool simulation exist twice (lora.cpp's Meta allocator,
+  :100-165, and resource_liveness.hpp:54-60).
 
 **Two "trace one tile group, skip the identical rest" mechanisms, and one loop with neither.**
-- tiled_vae.cpp:202-210 and :418-426 (the `replay` skip in the SDXL-class tiled decode and encode).
+- tiled_vae.cpp:149-181 and :368-397 (the `replay` skip in the SDXL-class tiled decode and encode).
 - ltx_vae's `decode_tiled` has no such skip: its plan traces every tile of every candidate (§1).
 
 **Three post-lookup "attach the owners" copies.**
@@ -318,7 +361,7 @@ All of the above become the components of section 5. Section 9 lists what is del
 | SDXL denoise (sdxl_denoise_template_key) | prompt text, negative prompt, CFG value, denoise strength, hires settings, steps | latent shape, encoded text shapes, UNet layout, sampler class, forward count |
 | LTX, every op (ltx_resource_plans) | `generate_plan_signature` (model name, steps, CFG, sampler…), LoRA contents, every bundle source | that op's inputs and weights layout |
 | Anima/MOSS, every op (:279/:350) | `generate_plan_signature` | the same |
-| Every family | steps (they set only `forward_count`: ltx:279, h3:595, sdxl:183/231, image:182) | — |
+| H3, LTX, MOSS, Anima | steps (the H3, LTX and image-family builders trace one forward and set `forward_count` from the steps) | — (the SDXL denoise builder, unlike them, traces every step: item 1 below; in this design steps are a loop count, §5.2a) |
 | Every family | the card's index or UUID | the card model and workspace grant |
 
 ### Measured cost
@@ -341,13 +384,14 @@ that includes preparing every convolution of the VAE on first sight. A candidate
 2.3-3.7 s. Build time follows the number of operators traced. Preparing a whole model's library operators
 costs at most ~0.1 s, once per geometry per process.
 
-### How many code paths a plan takes (measured, and being measured)
+### How many code paths a plan takes (measured)
 A formula set (§3) covers one code path, so the number of paths per op decides how the design must hold them.
 - **Measured from Glucose's log, 2026-12-16:** SDXL-class VAE decode, 17 sizes, 6 different whole-plan
   structures (9, 11, 12, 13, 14 or 15 tiling candidates). LTX VAE decode, 6 shapes, 4 structures (1, 3, 4 or 20
   candidates). A plan's number of tiling candidates changes with the picture size.
 - **The plan-paths test, run 2026-12-16 on Glucose** (tools/testset/plan_paths; 142 jobs, 25 models, every
-  architecture and weight format on the burrow; 8 minutes; whole traces with every operator's shapes and every
+  architecture and weight format on the burrow except those Glucose does not serve (Z-Image, the embedder;
+  Q-G); 8 minutes; whole traces with every operator's shapes and every
   allocation, analysed by analyse.py, diff.py and converge.sh). (A first claim here, that replaying each
   trace's allocations gave its traced peak exactly, was checked with the frees numbered wrongly; the replay
   is now verified exact on every trace, peak and pool, by `prove.py qsim`: Q-A.)
@@ -364,7 +408,7 @@ A formula set (§3) covers one code path, so the number of paths per op decides 
 
   What the splits are, read from the traces:
   1. **Loops whose count is a size or a setting.** The SDXL denoise plan traces EVERY sampling step (32,174
-     events at 2 steps, 191,604 at 12), so today's plan cost grows with the step count. The H3 DiT runs its
+     events at 2 steps, 191,604 at 12, counting operator starts, allocations and frees), so today's plan cost grows with the step count. The H3 DiT runs its
      row-wise operations in 8,192-row chunks when the sequence is longer (`kH3RowChunk`; 536x536 does four
      `narrow`s of 8,192 rows, 416x512 none). Both are repeat loops (§5.2a).
   2. **Local branches that recur in every block.** Aligned with GNU diff, the LTX DiT at two sizes differs in
@@ -452,11 +496,11 @@ A run-time hook for size reads on ordinary tensors exists only through the Pytho
 code are controlled at build time (§4 S1).
 
 ### Read in our code
-- **The Meta allocator hook** (lora.cpp:70-117) returns a `DataPtr` whose context is its own `Allocation`
+- **The Meta allocator hook** (lora.cpp:100-165) returns a `DataPtr` whose context is its own `Allocation`
   object. A tensor's storage therefore identifies exactly which allocation backs it.
 - **The engine installs its own Meta kernels** (meta_operator_plan.cpp:324-335: resize_, convolution,
-  index_select, reflection_pad2d, flip, native_layer_norm, native_group_norm, relu, abs.out, pow.Scalar,
-  nan_to_num.out) so a Meta trace allocates in the same order as CUDA, temporaries included.
+  index_select, reflection_pad2d, flip, native_layer_norm, native_group_norm, relu, relu_, abs.out,
+  pow.Scalar, nan_to_num.out) so a Meta trace allocates in the same order as CUDA, temporaries included.
 - **Execution requires each operator's plan to match its exact geometry** (convolution_plan.cpp:844,
   attention_plan.cpp:533/:569, nvfp4_native.cpp:229).
 - **Training plans replay complete optimizer steps** (forward, loss, backward, update) on Meta with autograd
@@ -495,11 +539,12 @@ just symbols.
 
 ---
 
-## 4. Soundness: why a wrong plan cannot be used
+## 4. Soundness: how a wrong plan is kept from being used
 
 A template is wrong in exactly two ways: a size that should be a formula was recorded as a constant, or a
 decision that depends on a size was taken without a guard. S1-S4 stop both where they would arise. S5-S7
-validate every template against real traces anyway.
+validate every template against real traces anyway. What remains after S7 is stated at its end: the checks
+before use are strong, the periodic checks afterwards only detect.
 
 **S1. Model code cannot read a size as a plain number without it being recorded.** ("Model code" means the
 engine's C++ sources that implement the models, not the safetensors files, which this design never touches.)
@@ -537,13 +582,27 @@ must equal the layout LibTorch actually produced. A mismatch is an error: no tem
 exactly its bytes at the trace's numbers. An unexplained allocation means no template is made.
 
 **S7. Every template is validated against full traces (R3, R4).**
-- **R3.** A template is never used along a dimension it has not been verified along. The first time a job
-  brings a new value for a symbol, that job is ALSO traced in full before the template's answer is used, and
-  the two are compared. After a symbol has varied and passed, checks are deferred and periodic (every 64th
-  use, through the existing DeferredPlanChecks).
+- **R3.** A template is never used along a dimension it has not been verified along. **Verification is per
+  value, until a symbol has enough of them:** every job that brings a value of a symbol not yet verified is
+  ALSO traced in full before the template's answer is used, and the two are compared, until that symbol has
+  passed at **8 distinct values** that include, for every divisor `d` appearing in a floor, ceiling or modulo
+  of that symbol's formulas, values in at least two residue classes mod `d` (two values that a floor and a
+  ceiling map alike prove nothing: Q-C's SDXL 27 MiB lesson). Only then do its checks become deferred and
+  periodic (every 64th use).
 - **R4.** The comparison is one-sided: the template must never be under the full trace, and at most
-  **32 MiB** over, for every byte field of every alternative; the numbers of events and of alternatives must
-  be equal.
+  **32 MiB** over, for every byte field of every alternative (peak, pool, slots, durable, workspace); the
+  numbers of events and of alternatives must be equal. The periodic checks use the same one-sided comparison.
+  Today's `DeferredPlanChecks` (stage_resource_plan.hpp:240-318) compares for equality, keeps plans unchecked
+  when its replay throws, and runs after the cached plan has been used; it is reused for scheduling the
+  checks, with its comparison replaced by R4's and a throwing replay treated as a failure (R5).
+- **What remains, stated plainly.** Between periodic checks a template is used unchecked at values it has not
+  been traced at. A wrong answer there needs a formula that matched the full trace at 8 or more values,
+  across residue classes, and is wrong elsewhere. Formulas are not fitted: each comes from an operator's shape
+  rule (§6), which R1 checks against LibTorch's own result on every trace and §12's differential test checks
+  over random shapes, so such a formula means a rule that is right at every tested shape and wrong at an
+  untested one. A periodic check that fails (R5) sends the key to the exact tier; the exposure is bounded by
+  the 63 uses since the last check. A constant computed outside `Dim` (plain integer code in model files) is
+  impossible by S1's build check.
 
 **S8. Any failure is loud and safe (R5).** The template is discarded, an error names the first differing
 event and its operator, and that key is served by exact traces from then on (§5.6).
@@ -613,8 +672,13 @@ The research is plain that a template per code path is the weak form (§2). A te
   - Decisions inside a region produce variants of THAT region only. Two regions with two variants each are
     four combinations served by four stored variants, not four templates.
 - **Branches.** A shape-dependent decision (S1's recorded comparisons, S4's alias-or-copy) inside a region
-  is a branch point. A branch point is identified by its code site (the accessor's or rule's caller), so a
-  branch that recurs in every block of a model (the NVFP4 row padding, §1) is one decision, not one per block.
+  is a branch point. A branch point is identified by its code site (the accessor's or rule's caller) AND its
+  condition expression (hash-consed, §5.1). So a branch that recurs in every block of a model with the same
+  condition (the NVFP4 padding on the same row count, §1) is one decision, not one per block; the same site
+  met with a different condition (the padding on video rows and on audio rows, or on each UNet level's
+  rows) is a separate branch point. Each branch point has at most two arms, and the 8-arm limit of §5.6
+  counts the arms of a region, so a region with more than three independent branch points that all take
+  both sides goes to the exact tier and the log names them.
   - The traced side is stored as one arm with its condition. A job whose numbers take the other side is
     traced, and the new arm is attached at the branch point (a trace tree). The stretch before the branch is
     shared.
@@ -625,7 +689,7 @@ The research is plain that a template per code path is the weak form (§2). A te
   up as its own region with the tile size and batch as bindings. A size with 9 candidates and a size with 15
   use the same stored regions.
 - These replace the two `replay` skips in tiled_vae.cpp, and give LTX's `decode_tiled` and the upscaler the
-  same.
+  same (each its own tiling scheme, §5.8).
 
 ### 5.3 `PlanTrace`: the one tracer
 One scope that owns the Meta allocator hook, the operator observer, the shadow-layout table, the event list,
@@ -654,7 +718,9 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
   operator prepared for the evaluated geometry (§5.5), not from a formula: those sizes follow the kernel's
   own choices (occupancy, SM count), which are made in floating point and per card.
 - **The simulation** (live, peak, best-fit graph pool, slot sizes) runs online during the trace, as today, and
-  again per job on the evaluated event list. It is the same function.
+  again per job on the evaluated event list. It is the same function, with the free slots in an ordered
+  multiset (today's is a linear scan; best fit over slots of equal size is interchangeable, so the peak and
+  pool are the same, and Q-F measured the multiset 5x faster on the H3 DiT).
 - `MetaAllocationTraceScope` and `ResourceLiveness` both become thin uses of `PlanTrace`. The hand-written
   plans (`ResourceLiveness::tensor(shape, dtype)`) record events directly with `Dim` shapes.
 
@@ -682,7 +748,9 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
 - `prepare_convolution`, `prepare_attention`, `prepare_linear` and `prepare_sage_attention` already cache per
   exact geometry, through weak references kept alive by the plans that use them.
 - They get one process-wide strong LRU (4,096 entries per kind) in front, so a prepared operator outlives the
-  plans that used it.
+  plans that used it. A prepared operator holds a library plan and descriptors and its workspace SIZE, not a
+  workspace (convolution_plan.hpp: `workspace_bytes()`; the workspace is allocated at execution from the
+  arena), so the LRU holds host memory only, bounded by its entry count.
 - An evaluated geometry not yet in the cache is prepared on the plan worker that evaluated it, once per
   process. Preparing a whole VAE's convolutions measured at most ~0.1 s (§1).
 - Execution is unchanged: the committed plan carries operators for the job's exact geometry.
@@ -696,6 +764,14 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
   which code runs, and the job's structure (how many prompts, references and keyframes; which sizes are 1).
 - Sizes are not in the key; they are the bindings. There is no free-text setter. `generate_plan_signature`
   is deleted.
+- **Its guarantee is kept, enforced:** today's signature takes every `GenerateParams` field except a named few
+  (stage_resource_plan.hpp:296-302), so a new field cannot be forgotten. Its replacement is a registry, one
+  list per family, that names every request field (`GenerateParams` and the stage inputs) as exactly one of:
+  a key field, a symbol, or irrelevant to the plan (with the reason in a comment). C++20 cannot list a
+  struct's members, so the build check is a `static_assert` on `sizeof(GenerateParams)` against the size
+  recorded beside the registries: any change to the struct fails the build until the registries are revisited
+  and the recorded size updated. (A change that keeps the size, one field swapped for another of equal size,
+  escapes it; the code audit at every change is the second line.)
 
 **`PlanCache`** is one burrow-wide cache with two tiers.
 - **Template tier:** key → one template. Each of its regions holds at most 8 arms (PyTorch's own limit for
@@ -728,27 +804,31 @@ std::vector<StageResourcePlan> plan_stage(const PlanFamily&, const Stage&, const
 ---
 
 ### 5.8 The memory model of a tiled decode (ours; none is published)
-Four loops tile today: the SDXL-class decode and encode (tiled_vae.cpp), LTX's `decode_tiled`
-(ltx_vae.cpp:342), the upscaler (upscaler_cache.cpp:433) and the H3 video VAE's spatial tiles
-(minimax_h3_vae.cpp `decode_tiles`). The first three keep every tile the same shape, edges included, and
-blend through a canvas. The H3 VAE blends each tile with its neighbours' stashed tails, so its first and
-last tiles per axis do different work from the interior ones; with equal stride (Q-H) its interior tiles
-are alike, and it is held as first, repeated middle, last per axis (§5.2a). All four move onto one model.
-
-- **One tile-start function, `tile_starts(extent, tile, overlap, minimum stride)`,** used by all four. It
-  exists (include/foxburrow/tile_starts.hpp, commit 04269546) and serves tiled_vae.cpp and the H3 VAE; LTX's
-  `decode_tiled` and the upscaler move onto it with this design.
-  It returns the starts and their count as a formula:
-  `1` when the tile covers the extent, otherwise `1 + ceil((extent − tile) / stride)` with
-  `stride = max(minimum stride, tile − overlap)`. The trace checks the formula against the list it built.
+Four loops tile today, in three schemes. Each keeps its own scheme: moving one onto another changes its
+output (as Q-H does for the H3 VAE, by owner decision), so no other move is part of this design.
+- **Overlap and blend, `tile_starts`** (include/foxburrow/tile_starts.hpp): the SDXL-class decode and encode
+  (tiled_vae.cpp: every tile the same shape, blended through a canvas) and the H3 video VAE's spatial tiles
+  (minimax_h3_vae.cpp `decode_tiles`: each tile blended with its neighbours' stashed tails, so a tile axis
+  has four kinds, first, repeated middle, the one before the last, last: Q-H, §5.2a). Count: `1` when the
+  tile covers the extent, otherwise `1 + ceil((extent − tile) / stride)` with
+  `stride = max(1, minimum stride, tile − overlap)`. The starts stay on the latent lattice when `extent`,
+  `tile` and `overlap` are multiples of the minimum stride (H3: 64 and 256 are multiples of 16).
+- **Core and halo, copied** (ltx_vae.cpp:342 `decode_tiled`): cores of `spatial_step` latents, each decoded in
+  a window of `min(extent, step + 2 x halo)` moved inside the picture at the edges, so every window has the
+  same shape; the core is copied into the result, nothing is blended. Count `ceil(H / step) x ceil(W / step)`;
+  one repeated body (the copies are views and `copy_`, which allocate nothing).
+- **Equal padded tiles** (upscaler_cache.cpp:433): tiles of `th x tw` (the whole side when it is at most
+  `tile + pad`), padded by `min(pad, side − 1)`; count `ceil(h / th) x ceil(w / tw)`; one repeated body.
+The trace checks each count formula against the list the code built.
 - **A tiled decode is four parts**, each a region:
   1. the canvas (the accumulator and the blend weights, or the result tensor), sized by the whole picture;
   2. the full tile groups: one body of `tile batch` tiles, repeated `floor(tiles / tile batch)` times;
   3. the last, smaller group when `tiles mod tile batch` is not zero: one more body;
   4. the finish (the division by the weights, the crop).
-- **A tile group's body depends on the tile size and the batch, never on the picture size**, because every
-  tile has the same shape. So one stored body serves every picture that uses that tile size, and its
-  convolutions are the same prepared operators.
+- **A tile group's body depends on the tile size and the batch, not on the picture size**, because every
+  tile has the same shape, except on an axis the tile covers: there the tile is clamped to the picture
+  (`tile_h = min(tile_size, Hl)`, tiled_vae.cpp:97) and that side is a symbol of the body. So one stored body
+  serves every picture that uses that tile size, and its convolutions are the same prepared operators.
 - **The peak** is the replay of those parts in order: the canvas stays live under the tile body's own peak.
 - **LTX's windows in time** (ltx_vae.cpp, `decode_window_frames`) are a second loop inside each layer: the
   window length is `max(2^30 bytes / bytes of one frame, 4 × halo)`, a formula of the shape, and "the clip
@@ -815,6 +895,7 @@ the key's structure (S3). "Structure" below means typed key fields.
 | **LTX** DiT | `LT`, `LH`, `LW`; context tokens `T`; audio length; steps `S` | negative-prompt flag, I2V flag, DiT layout, Sage/eta/fbcache/schedule settings, resident and stream lists, LoRA factor layout | |
 | **LTX** VAE decode/encode, image encode | `LT`, `LH`, `LW` | VAE layout | spatial and temporal tiles through `plan_repeat`: the 5.8 s op of §1 |
 | **LTX / H3** video encode (NVENC) | — | — | not a cached plan today (it reads the live NVENC pool); unchanged |
+| **Z-Image** text encode, DiT, VAE | latent `LH`, `LW`; text tokens; steps `S` | DiT layout, weight format (bf16, fp8, MXFP8) | not served by Glucose's cards (Q-G); needs tracing on a burrow that serves it before it is templated |
 | **Tagger** | grid `GH`, `GW` | JTP-3 layout | the seat sizing evaluates the template per grid in place of ~5,000 traces |
 | **Embedder** (Gemma vision) | patch grid `PH`, `PW` | layout | |
 | **Text embedder** (Qwen3) | batch `B`, tokens `T` | layout | |
@@ -830,8 +911,10 @@ correct key reuses every plan after its first build. Today every segment rebuild
 ---
 
 ## 8. Kept on disk
-- **Where:** `<cache dir>/plans/<build hash>/`. At startup every other directory under `<cache dir>/plans/` is
-  removed.
+- **Where:** `<cache dir>/plans/<build hash>/`. A running process holds an advisory lock (`flock`) on its
+  directory's lock file for its lifetime. At startup every other directory under `<cache dir>/plans/` whose
+  lock can be taken is removed, so a second process sharing the cache directory (a dev build beside the
+  service) never loses its files.
 - **The build hash** is ONE SHA-256 over the burrow binary, every file mapped into the process (from
   /proc/self/maps: path, size, modification time, inode) and the CUDA runtime, cuDNN, cuBLASLt and driver
   versions. It is computed once at startup and kept for the whole run.
@@ -862,12 +945,12 @@ correct key reuses every plan after its first build. Today every segment rebuild
 - `MetaAllocationTraceScope`'s and `ResourceLiveness`' own simulations: one copy in `PlanTrace`.
 - The per-builder `finish_trace` arithmetic: one in `PlanTrace`.
 - The two `replay` skips in tiled_vae.cpp: `plan_repeat`.
-- The copies of tile-start arithmetic: one `tile_starts` (§5.8). Done for tiled_vae.cpp's
-  `compute_tile_starts` and the H3 VAE's slack-spreading `split_tiles` (04269546); ltx_vae.cpp `decode_tiled`
-  and upscaler_cache.cpp remain.
+- The copies of overlap-and-blend tile-start arithmetic: one `tile_starts` (§5.8). Done: tiled_vae.cpp's
+  `compute_tile_starts` and the H3 VAE's slack-spreading `split_tiles` (04269546). LTX's core-and-halo and the
+  upscaler's padded tiles are different schemes and stay (§5.8).
 - `prewarm_h3_dit_resource_plan` and its std::async: the DiT's plan is an evaluation.
-- Commit 85ad69c6's bucket logic (`kH3DitTextBucket`, `kLtxDitContextBucket`, the padded inputs). Its
-  `h3_build_pack` de-duplication stays.
+- Commit 85ad69c6's bucket logic (`kH3DitTextBucket`, `kLtxDitContextBucket`, the padded inputs): already
+  removed (555f60dc). Its `h3_build_pack` de-duplication stays.
 - Commit 93ed4f6c's `plan_cache_store.hpp` (a header with no implementation): replaced by the store of §8,
   which keeps its definition of the build hash. The `ConvolutionPlan::workspace_limit()` / `tuned()` and
   `LinearPlan::workspace_limit` fields it added are removed: operators are prepared from evaluated
@@ -944,6 +1027,9 @@ family is added or a family's model code changes, before that family is template
 
 ### 13.1 Capturing traces (Glucose)
 
+Run from the repository root (`~/dev/foxburrow-cpp`). Restarting a burrow is allowed on Glucose (the dev
+host) only; never capture on Sucrose, Maltose or Carbohydrate without the owner's order.
+
 1. Turn tracing on: add `plan_trace_dir = /home/makefoxbot/dev/foxburrow-cpp/logs/plan_traces` under
    `[scheduler]` in `conf/foxburrow.ini`. With it set, every plan build writes its whole trace there
    (`PlanStructureScope`, lora.cpp). It is off in normal service: remove the line afterwards.
@@ -952,19 +1038,25 @@ family is added or a family's model code changes, before that family is template
    (2026-12-16, run 4f97b4a2).
 3. Run the job set: `python3 tools/testset/run_testset.py --config <ini>`. The config is passed with
    `--config`, not as a bare argument. `plan_paths.ini` runs `fb_plan_paths.jsonl`; copy it and change `set =`
-   to run another job set (e.g. `coverage.jsonl`). `run_deadline_s` must cover the set.
+   to run another job set (e.g. `coverage.jsonl`). `run_deadline_s` must cover the set. Relative paths in the
+   ini (`set`, `output_dir`, `daemon_log`) resolve against the ini's own directory (run_testset.py:557-572):
+   keep a copy beside `plan_paths.ini`, or make those paths absolute.
 4. Remove the `plan_trace_dir` line and restart again.
 
-One background command does all four steps (the wait is the `curl` loop):
+One background command does all four steps (the wait is the `curl` loop; it stops with an error if the
+daemon never answers, and the tracing line is removed whatever the run's outcome):
 ```
+cd ~/dev/foxburrow-cpp &&
 sed -i '/^\[scheduler\]$/a plan_trace_dir = /home/makefoxbot/dev/foxburrow-cpp/logs/plan_traces' conf/foxburrow.ini &&
-sudo -n systemctl restart foxburrow.service &&
-for i in $(seq 1 120); do curl -s -o /dev/null -m 2 http://127.0.0.1:15888/ && break; sleep 5; done;
-python3 tools/testset/run_testset.py --config <ini>;
+sudo -n systemctl restart foxburrow.service && ok=0 &&
+for i in $(seq 1 120); do curl -s -o /dev/null -m 2 http://127.0.0.1:15888/ && { ok=1; break; }; sleep 5; done;
+[ $ok = 1 ] && python3 tools/testset/run_testset.py --config <ini> || echo "daemon never answered";
 sed -i '/^plan_trace_dir = /d' conf/foxburrow.ini && sudo -n systemctl restart foxburrow.service
 ```
 
-A trace file is named `testset-<run>-<job index>~<stage>.<op>.cuda<N>.trace`. The tools find each trace's
+A trace file is named `testset-<run>-<job index>~<stage>.<op>.cuda<N>[.ahead].trace` (`.ahead`: a plan
+built ahead of its stage, e.g. the H3 DiT's while its text encodes; its first trace can be empty). On
+Glucose `cuda0` is the RTX 5080 and `cuda1` the RTX 5090. The tools find each trace's
 job (model, width, height, frames, steps) in `logs/testset/<run>/selected_jobs.jsonl`, which the runner
 writes, so traces from any number of runs and job sets can share one directory. The file format (`T`, `E`,
 `D`, operator ids, `a<asked>/<charged>`, `f<n>`, `r`/`q`, `g<t>.<n>`) is documented in
@@ -978,11 +1070,14 @@ writes, so traces from any number of runs and job sets can share one directory. 
   **Bump `PARSER_VERSION` on any parser change**, or the old parse is served.
 - A trace's structure signature is a blake2b digest: Python's `hash()` of strings changes between processes.
 - Traces differ between card models (5080 vs 5090: workspace sizes and LTX streaming). Compare traces of one
-  card model only; the card model is in the key.
+  card model only; the card model is in the key. `qb` and `qc` group by card (since e46643aa); for the
+  other questions pick a card with the substring (`cuda0.` or `cuda1.`).
 
-### 13.2 The questions (`prove.py <trace dir> <question> [file-name substring]`)
+### 13.2 The questions (`prove.py <trace dir> <question> [file-name substring] [--why]`)
 
-The substring picks an op or a model (e.g. `sdxl_denoise_base.cuda`, `ltx_dit_sample`). Python buffers the
+The substring picks an op, a model or a card (e.g. `sdxl_denoise_base.cuda1`, `ltx_dit_sample`); it is the
+first argument after the question that does not start with `--`, and flags may go anywhere. `dump` takes
+trace file PATHS instead (`prove.py <dir> dump <path> [...]`). Python buffers the
 output when it is redirected to a file, so a long run prints nothing until it finishes. Runs over every op
 take up to about 50 minutes: run them in the background.
 
@@ -992,7 +1087,7 @@ take up to about 50 minutes: run them in the background.
 | `qsim` | The replica of the engine's Meta allocator (512 alignment, best-fit graph-pool slots) reproduces each trace's peak and pool | equal to the byte on every trace | 420 of 420 |
 | `qdet` | The same stage at the same sizes gives the same trace | identical within one card model | 61 of 86 pairs identical; all 25 differences are 5080 vs 5090 |
 | `qb` | Within one structure seen at 4 or more sizes, every dimension of every allocated tensor is a formula in §5.1's language | everything fits except library byte workspaces (§5.5) | 100% for SDXL denoise, H3 DiT, LTX DiT/connect/VAE, H3 audio, MOSS VAE/text (Q-B); tiled decodes not yet measurable |
-| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peaks. Groups under 5 sizes and empty traces are not judged. `--why` lists mispredicted allocations | never under, at most 32 MiB over | to the byte: SDXL denoise 12 of 12, H3 DiT 11 of 11, LTX DiT 1,176 of 1,176 (Q-C) |
+| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peak AND pool (zero tolerance). Groups by card; groups under 5 sizes and empty traces are not judged, 5-7 sizes are printed "indicative". Library byte workspaces are taken from the trace and counted. `--why` lists mispredicted allocations | never under, at most 32 MiB over, at 8 or more sizes | SDXL denoise 12 of 12 to the byte, peak and pool; H3 DiT 11 of 11 and LTX DiT 1,176 of 1,176 on the peak (pool rerun: Remaining work 8) |
 | `qfix` | Exact loop skipping: the allocator state settles after 1-3 passes, and skipping the rest gives the same peak and pool | 0 "SKIP CHANGED THE RESULT" | 0 failures on every op; prints the share of events still replayed |
 | `qd`, `ql` | Earlier loop reports | (superseded by `qfix`: `ql`'s two-pass column cut passes by age and is invalid) | |
 | `dump` | Writes the largest trace of each named file as events for `evalbench` | | |
@@ -1018,7 +1113,8 @@ is missing before concluding the formula does not exist.
 
 **The fit can be fooled, so the tool is evidence, not proof:** more candidate symbols with few sizes let a
 wrong formula fit the training sizes (H3 audio decode, 5 sizes: exact, then 146 MiB under once the symbols
-were widened). A `qc` verdict needs 8 or more sizes, and any "under" is examined by hand (`--why`). The design
+were widened). A `qc` verdict needs 8 or more sizes (the tool labels fewer "indicative"), and any "under" is
+examined by hand (`--why`). The design
 itself never fits: its formulas come from the operator rules, checked by R1-R4.
 
 **What the fit needs from the job set:** two sizes fit too many formulas, so `qc` needs **at least 8 sizes**
@@ -1055,7 +1151,9 @@ with 4 such sizes added, it was predicted to the byte.
 
 **Then** capture traces (13.1) and run, for the family's ops: `qa` (0 unexplained), `qsim` (every trace exact),
 `qdet` (identical within a card model), `qb` (everything but workspaces fits), `qc` (never under, at most 32
-MiB over, on every held-out size), `qfix` (0 failures), and `evalbench` (under 2 ms with the loops skipped).
+MiB over, on every held-out size, at 8 or more sizes), `qfix` (0 failures), and `evalbench` (its whole-trace
+time times `qfix`'s share of events still replayed, under 2 ms; the bar itself is §12's p99 of the real
+evaluator).
 Record each result in "Open questions" when it is measured. An op that fails any of them stays on the exact
 tier until the failure is understood and fixed.
 

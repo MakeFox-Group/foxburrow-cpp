@@ -184,6 +184,7 @@ This design replaces section 1 of plan-builds-loader-2026-12-16.md.
 10. Decisions and their reasons
 11. Order of writing
 12. Tests and acceptance
+13. How to run the proofs, and what a new family needs
 
 ## What the plan system is for
 For one stage on one card, a plan lists the ways the stage can run (weights resident, streamed, tiled) and
@@ -861,6 +862,115 @@ Every family is correct at every step: a family not yet moved is served by the e
   directory.
 - **End to end:** the canonical testset unchanged; no OOM; no stage reserves more than 32 MiB over what the
   current build reserves for the same job.
+
+## 13. How to run the proofs, and what a new family needs
+
+Every answer in "Open questions" was measured with the tools below. They must be rerun, and pass, whenever a
+family is added or a family's model code changes, before that family is templated. The tools live in
+`tools/testset/plan_paths/`.
+
+### 13.1 Capturing traces (Glucose)
+
+1. Turn tracing on: add `plan_trace_dir = /home/makefoxbot/dev/foxburrow-cpp/logs/plan_traces` under
+   `[scheduler]` in `conf/foxburrow.ini`. With it set, every plan build writes its whole trace there
+   (`PlanStructureScope`, lora.cpp). It is off in normal service: remove the line afterwards.
+2. `sudo -n systemctl restart foxburrow.service`, then **wait until `http://127.0.0.1:15888/` answers**
+   (about 20 s) before sending jobs. Started too early, every job fails with "connection refused"
+   (2026-12-16, run 4f97b4a2).
+3. Run the job set: `python3 tools/testset/run_testset.py --config <ini>`. The config is passed with
+   `--config`, not as a bare argument. `plan_paths.ini` runs `fb_plan_paths.jsonl`; copy it and change `set =`
+   to run another job set (e.g. `coverage.jsonl`). `run_deadline_s` must cover the set.
+4. Remove the `plan_trace_dir` line and restart again.
+
+One background command does all four steps (the wait is the `curl` loop):
+```
+sed -i '/^\[scheduler\]$/a plan_trace_dir = /home/makefoxbot/dev/foxburrow-cpp/logs/plan_traces' conf/foxburrow.ini &&
+sudo -n systemctl restart foxburrow.service &&
+for i in $(seq 1 120); do curl -s -o /dev/null -m 2 http://127.0.0.1:15888/ && break; sleep 5; done;
+python3 tools/testset/run_testset.py --config <ini>;
+sed -i '/^plan_trace_dir = /d' conf/foxburrow.ini && sudo -n systemctl restart foxburrow.service
+```
+
+A trace file is named `testset-<run>-<job index>~<stage>.<op>.cuda<N>.trace`. The tools find each trace's
+job (model, width, height, frames, steps) in `logs/testset/<run>/selected_jobs.jsonl`, which the runner
+writes, so traces from any number of runs and job sets can share one directory. The file format (`T`, `E`,
+`D`, operator ids, `a<asked>/<charged>`, `f<n>`, `r`/`q`, `g<t>.<n>`) is documented in
+`include/foxburrow/meta_allocation_trace.hpp`.
+
+**Traps found while building the tools** (each once gave a wrong answer):
+- Meta allocations are numbered **from 1** (`++trace.allocations` runs before the index is taken);
+  ResourceLiveness allocations (`r`/`q`) from 0.
+- The `asked` bytes are already rounded up to 512. A tensor's bytes are `align512(numel x itemsize)`.
+- `traces.py` caches parsed traces in the temp directory keyed by `PARSER_VERSION`, path, size and mtime.
+  **Bump `PARSER_VERSION` on any parser change**, or the old parse is served.
+- A trace's structure signature is a blake2b digest: Python's `hash()` of strings changes between processes.
+- Traces differ between card models (5080 vs 5090: workspace sizes and LTX streaming). Compare traces of one
+  card model only; the card model is in the key.
+
+### 13.2 The questions (`prove.py <trace dir> <question> [file-name substring]`)
+
+The substring picks an op or a model (e.g. `sdxl_denoise_base.cuda`, `ltx_dit_sample`). Python buffers the
+output when it is redirected to a file, so a long run prints nothing until it finishes. Runs over every op
+take up to about 50 minutes: run them in the background.
+
+| Question | What it checks | Passes when | Result 2026-12-16 |
+|---|---|---|---|
+| `qa` | Every allocation is the storage of a tensor that its operator, or an operator enclosing it, returns | 0 unexplained | 7.33 M allocations, 31 ops: 0 unexplained |
+| `qsim` | The replica of the engine's Meta allocator (512 alignment, best-fit graph-pool slots) reproduces each trace's peak and pool | equal to the byte on every trace | 420 of 420 |
+| `qdet` | The same stage at the same sizes gives the same trace | identical within one card model | 61 of 86 pairs identical; all 25 differences are 5080 vs 5090 |
+| `qb` | Within one structure seen at 4 or more sizes, every dimension of every allocated tensor is a formula in §5.1's language | everything fits except library byte workspaces (§5.5) | SDXL denoise: 5,187 of 5,223, the other 36 workspaces; every op: being run |
+| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peaks. `--why` lists mispredicted allocations | never under, at most 32 MiB over | SDXL denoise: 12 of 12 to the byte |
+| `qfix` | Exact loop skipping: the allocator state settles after 1-3 passes, and skipping the rest gives the same peak and pool | 0 "SKIP CHANGED THE RESULT" | 0 failures on every op; prints the share of events still replayed |
+| `qd`, `ql` | Earlier loop reports | (superseded by `qfix`: `ql`'s two-pass column cut passes by age and is invalid) | |
+| `dump` | Writes the largest trace of each named file as events for `evalbench` | | |
+
+Evaluation time: `prove.py <dir> dump <trace files>` writes `<name>.events` to the temp directory; build
+`g++ -O2 -std=c++20 tools/testset/plan_paths/evalbench.cpp -o evalbench` and run `evalbench <events
+files>`. It times formula evaluation plus allocator replay on the whole event list (no loop skipped, the
+worst case), with the engine's linear slot scan and with an ordered multiset. Multiply by the share of events
+`qfix` says are still replayed. The bar is 2 ms (§12).
+
+Other tools: `analyse.py` (live answers while a run is going), `report.py` (code paths per op from the
+daemon's `[plan-structure]` lines), `diff.py` and `converge.py`/`converge.sh` (where two traces split, and
+whether the split is local).
+
+**What the fit needs from the job set:** two sizes fit too many formulas, so `qc` needs **at least 8 sizes**
+per model and op. Rounding is only visible at sizes that separate it: include sizes whose latents are **not
+multiples of 8** (in pixels, not multiples of 64), or a ceiling and a floor division give the same numbers and
+the fit may pick the wrong one. With 8 sizes all multiples of 64, SDXL's 1000x1304 was predicted 27 MiB under;
+with 4 such sizes added, it was predicted to the byte.
+
+### 13.3 Adding a new model family
+
+**In the code** (§5 and §6):
+1. The family's model code reads sizes only through `Dim` (S1). A raw `Tensor::size` in a model file fails the
+   build. A size used only as an operator's scalar argument or a tensor's contents (RoPE coordinates,
+   frequencies, timestep tables, scales) is read with `Dim::scalar()`, which records no guard. Every other
+   read records its guard.
+2. Every operator it calls has a shape rule in §6, checked by the differential unit tool. An operator with no
+   rule sends the family's keys to the exact tier.
+3. Library operators (kernels, cuBLASLt, attention, NVFP4, convolution) record an operator use, and their
+   allocations come from the operator prepared for the evaluated geometry (§5.5). Never write a formula for a
+   library workspace.
+4. Every branch on a size is a condition the analyzer holds: a comparison, a modular fact, or a loop count
+   (Q-E). **Any shape decision made in floating point** (a `log`, `sqrt`, `round` or occupancy ratio that
+   chooses a shape) cannot be a formula: rewrite it in integer arithmetic, or the family's keys go to the
+   exact tier, as Veda's do.
+5. `spec()` declares its symbols with bounds and moduli, and its structure fields (§7). Add its row to §7.
+
+**In the job set** (add to `make_set.py`'s output, or a set like `coverage.jsonl`):
+- at least 8 sizes per op, from the smallest prod size to the largest, both orientations, including sizes
+  whose latents are not multiples of 8, and every size the family snaps to (multiples of 16, of 32 and so on);
+- every weight format it ships in (bf16, fp8, NVFP4, int8 and so on);
+- every setting that changes which code runs: prompt length (chunks), negative prompt, CFG 1, LoRA, cache
+  interval, img2img or reference inputs, hires; for video, each length class and the largest prod shape;
+- run on both card models (the trace differs per card model; each must pass on its own).
+
+**Then** capture traces (13.1) and run, for the family's ops: `qa` (0 unexplained), `qsim` (every trace exact),
+`qdet` (identical within a card model), `qb` (everything but workspaces fits), `qc` (never under, at most 32
+MiB over, on every held-out size), `qfix` (0 failures), and `evalbench` (under 2 ms with the loops skipped).
+Record each result in "Open questions" when it is measured. An op that fails any of them stays on the exact
+tier until the failure is understood and fixed.
 
 ## Sources
 1. PyTorch dynamic shapes (ShapeEnv, guards, ValueRanges, 0/1 specialisation):

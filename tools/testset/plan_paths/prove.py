@@ -25,6 +25,13 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
        bytes and the same peak rise every pass (growing), after which the rest can be skipped or
        extrapolated exactly. Prints the share of events an evaluation would still replay.
   qdet Determinism: builds of one op at identical sizes must give identical traces.
+  qsim The allocator replica: simulate() on each trace's own sizes must give its recorded peak and pool.
+  qb   Formulas: within one structure at >= 4 sizes, is every dimension of every allocated tensor a formula
+       of the sizes in the design's language (§5.1)? Library byte workspaces are counted separately.
+  dump Writes the largest trace of each named file as events for evalbench.cpp.
+  (qc --why lists the allocations each held-out size mispredicts. ql's two-pass column is invalid: use qfix.)
+
+How to capture traces and what a new family needs: §13 of the design.
 
 Usage: prove.py <trace dir> <question> [op substring]"""
 import collections, hashlib, math, pathlib, sys

@@ -85,8 +85,13 @@ std::int64_t get_plan_field(const StageResourcePlan& plan, PlanField field) {
 void set_plan_field(StageResourcePlan& plan, PlanField field, std::int64_t value) {
     if (value < 0) throw std::range_error(std::string("plan: field ") + plan_field_name(field) + " evaluated negative");
     switch (field) {
-#define FB_PLAN_FIELD_SET(name, bytes) \
-        case PlanField::name: plan.name = static_cast<decltype(plan.name)>(value); return;
+#define FB_PLAN_FIELD_SET(name, bytes)                                                                      \
+        case PlanField::name:                                                                               \
+            if (static_cast<std::uint64_t>(value) >                                                           \
+                static_cast<std::uint64_t>(std::numeric_limits<decltype(plan.name)>::max()))                  \
+                throw std::range_error(std::string("plan: field ") + #name + " evaluated past its type");     \
+            plan.name = static_cast<decltype(plan.name)>(value);                                              \
+            return;
         FB_PLAN_FIELDS(FB_PLAN_FIELD_SET)
 #undef FB_PLAN_FIELD_SET
         case PlanField::count_: break;
@@ -734,6 +739,20 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
         const auto op = v->pool_.node(id).op;
         if ((op == ExprOp::FloorDiv || op == ExprOp::Mod) && !v->pool_.node(id).has_atom) v->divisions_.push_back(id);
     }
+    // What the replay and the guards consume is evaluated before the replay: no trace-result atom in it.
+    const auto atom_free = [&](ExprId e, const char* what) {
+        if (e != kNoExpr && v->pool_.node(e).has_atom)
+            throw TemplateUnsupported(std::string(what) + " depends on a trace result (" + v->pool_.to_string(e) + ")");
+    };
+    for (const auto& site : v->program_.sites)
+        if (site.use == kNoIndex) atom_free(site.bytes, "an allocation's size");
+    for (const auto& loop : v->program_.loops) atom_free(loop.count, "a repeat count");
+    for (const auto& g : v->guards_) {
+        atom_free(g.lhs, "a guard");
+        atom_free(g.rhs, "a guard");
+    }
+    for (const auto& u : v->program_.uses)
+        for (const auto e : u.geometry) atom_free(e, "an operator's geometry");
     return v;
 }
 
@@ -1133,7 +1152,15 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         return result;
     }
     std::vector<std::int64_t> values;
-    pool_.evaluate(bindings, values);
+    try {
+        pool_.evaluate(bindings, values);
+    } catch (const std::domain_error& e) {   // (a division a guard protects, at a binding past the guard)
+        result.reason = e.what();
+        return result;
+    } catch (const std::overflow_error& e) {
+        result.reason = e.what();
+        return result;
+    }
     for (std::size_t g = 0; g < guards_.size(); ++g) {
         if (!ExprPool::holds(guards_[g], values)) {
             result.reason = "guard " + pool_.to_string(guards_[g].lhs) + " " + relation_name(guards_[g].rel) + " " +

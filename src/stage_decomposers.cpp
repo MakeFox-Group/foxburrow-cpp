@@ -1157,18 +1157,7 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
     const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
     if (!prepared || !prepared->metadata_ready)
         throw std::logic_error("VAE resource planning preceded prepared component metadata");
-    auto* dispatcher = dispatcher_for_generate();
-    if (!dispatcher) throw std::logic_error("VAE planner has no dispatcher configuration");
-    int max_batch = req.vae_tile_batch;
-    if (max_batch <= 0) {
-        max_batch = dispatcher->defaults().vae_tile_batch;
-        for (const auto* lane : Gpus::instance().all_lanes()) {
-            if (lane->card().cuda_index() != card.cuda_index()) continue;
-            max_batch = eff_vae_tile_batch(dispatcher->gpu_config(lane->index()), dispatcher->defaults());
-            break;
-        }
-    }
-    if (encode && req.vae_enc_tile_batch > 0) max_batch = req.vae_enc_tile_batch;
+    const int max_batch = vae_tile_batch_limit(req, card, encode);
     if (!encode && (inputs.size() != 1 || !inputs.front().defined()))
         throw std::logic_error("VAE decode planning requires one retained latent");
     // (plan_stage keys every candidate by the VAE's layout, the source's structure and the settings, and
@@ -2961,8 +2950,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const bool hires   = g.params().hires_upscale > 1.001f;
     const bool enhance = hires && !g.params().init_image.empty()
                                &&  g.params().init_mask.empty();
-    const int hr_w = static_cast<int>(std::lround(w * g.params().hires_upscale / 16.0) * 16);
-    const int hr_h = static_cast<int>(std::lround(h * g.params().hires_upscale / 16.0) * 16);
+    const auto [hr_w, hr_h] = AnimaPipeline::hires_size(g.params());
 
     // text_encode conditioning is consumed by the base dit_sample AND, in txt2img-hires,
     // the hires dit_sample (2 consumers); enhance has no base pass (1).

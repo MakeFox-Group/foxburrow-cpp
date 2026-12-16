@@ -43,6 +43,7 @@ std::size_t weight_bytes(const at::Tensor& t);
 std::size_t weight_storage_bytes(const at::Tensor& t);   // its whole storage's (a view may use less)
 std::int64_t weight_numel(const at::Tensor& t);
 std::vector<std::int64_t> weight_strides(const at::Tensor& t);
+bool weight_dense(const at::Tensor& t);   // non-overlapping and dense (any dimension order)
 // Whether the tensor is contiguous (in `format`). Contiguity ignores size-1 dimensions' strides, so inside a
 // trace each symbolic size's "is it 1" is guarded (a plain symbol never is, S3: no guard).
 bool is_contiguous(const at::Tensor& t, at::MemoryFormat format = at::MemoryFormat::Contiguous);

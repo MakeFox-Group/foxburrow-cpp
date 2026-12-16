@@ -267,10 +267,6 @@ static const PreparedAnimaImage& anima_image_inputs(const GenerateParams& req, i
         throw std::logic_error("Anima prepared image geometry differs from its GPU stage");
     return prepared;
 }
-static AnimaImageBox anima_inpaint_box(const GenerateParams& req, int width, int height) {
-    if (req.init_image.empty() || req.init_mask.empty() || !req.inpaint_full_res || req.hires_upscale > 1.001f) return {};
-    return anima_image_inputs(req,width,height).box;
-}
 
 // inpaint_fill=0 ("fill"): bleed the surrounding (keep) colours inward across the masked region so
 // the init isn't anchored to the original masked content. Push-pull pyramid (avg-pool down until the
@@ -335,8 +331,63 @@ struct AnimaPipeline::Impl {
     // Shared host-RAM baked-checkpoint pool (SDXL's Cache<Checkpoint>); null = no host cache
     // (bake every time, legacy behaviour). Set by the dispatcher right after construction.
 
+    // AnimaStageSizes: a plan's (resource_plans sets its trace's symbols), else the request's own. Every size
+    // a stage takes from its request or prepared prompt is read through it.
+    std::optional<AnimaStageSizes> plan_sizes;
+    AnimaStageSizes sizes(const GenerateParams& req) const {
+        return plan_sizes ? *plan_sizes : AnimaPipeline::request_sizes(req);
+    }
+
     Impl(torch::Device d, c10::ScalarType dt) : device(d), dtype(dt) {}
 };
+
+plan::Dim AnimaStageSizes::qwen_offset(std::size_t prompt) const {
+    plan::Dim offset = 0;   // (packed in order: PreparedAnimaPrompt::qwen_offset)
+    for (std::size_t i = 0; i < prompt; ++i) offset += qwen_tokens.at(i);
+    return offset;
+}
+
+plan::Dim AnimaStageSizes::t5_offset(std::size_t prompt) const {
+    plan::Dim offset = 0;   // (PreparedAnimaPrompt::t5_offset)
+    for (std::size_t i = 0; i < prompt; ++i) offset += t5_tokens.at(i);
+    return offset;
+}
+
+std::pair<int, int> AnimaPipeline::latent_size(const GenerateParams& req) {
+    // Cosmos DiT patchifies the latent by patch_spatial=2, so BOTH latent dims must be even (⇒ pixel dims a
+    // multiple of 16, not just /8): an odd latent is snapped UP to the next even value, and the VAE then
+    // decodes it to the /16 grid (stage_init_latent).
+    int w = req.width / 8, h = req.height / 8;
+    if (w & 1) ++w;
+    if (h & 1) ++h;
+    return {w, h};
+}
+
+std::pair<int, int> AnimaPipeline::hires_size(const GenerateParams& req) {
+    // Even latent ⇒ pixels a multiple of 16 (patch_spatial=2).
+    return {static_cast<int>(std::lround(req.width * req.hires_upscale / 16.0) * 16),
+            static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16)};
+}
+
+bool AnimaPipeline::decode_pastes_inpaint(const GenerateParams& req) {
+    return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f;
+}
+
+AnimaStageSizes AnimaPipeline::request_sizes(const GenerateParams& req) {
+    AnimaStageSizes sizes;
+    const auto [latent_w, latent_h] = latent_size(req);
+    sizes.grid_w = latent_w / 2;
+    sizes.grid_h = latent_h / 2;
+    const auto [hires_w, hires_h] = hires_size(req);
+    sizes.hires_grid_w = hires_w / 16;
+    sizes.hires_grid_h = hires_h / 16;
+    if (req.prepared_host && req.prepared_host->anima_text)
+        for (const auto& prompt : req.prepared_host->anima_text->prompts) {
+            sizes.qwen_tokens.emplace_back(static_cast<std::int64_t>(prompt.qwen_ids.size()));
+            sizes.t5_tokens.emplace_back(static_cast<std::int64_t>(prompt.t5_ids.size()));
+        }
+    return sizes;
+}
 
 AnimaPipeline::AnimaPipeline(torch::Device device, c10::ScalarType inference_dtype)
     : impl_(std::make_unique<Impl>(device, inference_dtype)) {}
@@ -642,7 +693,7 @@ AnimaDiT& AnimaPipeline::load_dit(
             throw std::logic_error("Anima streamed DiT requires a complete block layout");
         for (const auto& key : prepared->weights.keys())
             if (key.starts_with("blocks."))
-                total_blocks = checked_resource_add(total_blocks, prepared->weights.get(key)->nbytes());
+                total_blocks = checked_resource_add(total_blocks, fb::weight_bytes(*prepared->weights.get(key)));
     }
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
     auto loaded = anima_dit_cache().get(payload, impl_->device, impl_->dtype, "anima_dit",
@@ -662,13 +713,13 @@ AnimaDiT& AnimaPipeline::load_dit(
                 for (const auto& parameter : named) {
                     const auto* source = weights->get(parameter.key());
                     auto target = parameter.value();
-                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != dtype ||
-                        !source->is_contiguous() || !source->device().is_cpu())
+                    if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target) || source->scalar_type() != dtype ||
+                        !fb::is_contiguous(*source) || !source->device().is_cpu())
                         throw std::logic_error("Anima streamed source differs from representation: " + parameter.key());
                     if (parameter.key().starts_with("blocks.")) continue;
-                    bind_inference_tensor(target, at::empty(source->sizes(), source->options().device(dev)));
+                    bind_inference_tensor(target, at::empty(fb::weight_sizes(*source), source->options().device(dev)));
                     PinnedStagingRing::instance().copy_h2d(target.data_ptr(), source->const_data_ptr(),
-                        source->nbytes(), at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
+                        fb::weight_bytes(*source), at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
                 }
             };
             upload(model->named_parameters());
@@ -748,7 +799,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                 model->to(torch::kMeta, dtype);
                 for (const auto& parameter : model->named_parameters()) {
                     const auto* source = weights->get(parameter.key());
-                    if (!source || source->sizes() != parameter.value().sizes() || source->scalar_type() != dtype)
+                    if (!source || fb::weight_sizes(*source) != fb::weight_sizes(parameter.value()) || source->scalar_type() != dtype)
                         throw std::logic_error("Anima VAE prepared representation differs: " + parameter.key());
                 }
                 model->stream_host = weights;
@@ -952,7 +1003,7 @@ std::vector<LoraPreparationTarget> anima_text_lora_targets(
             const auto global = metadata_only ? torch::empty(global_entry->shape,
                 torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32))
                 : resident->materialize_ready(global_key, torch::kFloat32);
-            if (global.numel() != 1) throw std::runtime_error("Anima NVFP4 global scale is not scalar");
+            if (fb::weight_numel(global) != 1) throw std::runtime_error("Anima NVFP4 global scale is not scalar");
             const auto strength = metadata_only ? 1.0f : transfer_prepared_scalar<float>(global);
             const auto input = target.shape[1];
             target.clean_weight = [weight, scale, strength, input](torch::Device device, c10::ScalarType dt) {
@@ -964,7 +1015,7 @@ std::vector<LoraPreparationTarget> anima_text_lora_targets(
             const auto scale = metadata_only ? torch::empty(scale_entry->shape,
                 torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32))
                 : resident->materialize_ready(scale_key, torch::kFloat32);
-            if (scale.numel() != 1) throw std::runtime_error("Anima FP8 scale is not scalar");
+            if (fb::weight_numel(scale) != 1) throw std::runtime_error("Anima FP8 scale is not scalar");
             const auto strength = metadata_only ? 1.0f : transfer_prepared_scalar<float>(scale);
             target.clean_weight = [weight, strength](torch::Device device, c10::ScalarType dt) {
                 return lora_preparation_view(weight, device, torch::kFloat32).mul_(strength).to(dt);
@@ -1033,9 +1084,8 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
     // even latent to width/height rounded up to the /16 grid. Every downstream
     // stage (dit_sample, vae_decode, pack) derives its size from THIS tensor's
     // shape, so snapping here alone keeps the whole pipeline self-consistent.
-    int Hlat = req.height / 8, Wlat = req.width / 8;
-    if (Hlat & 1) ++Hlat;
-    if (Wlat & 1) ++Wlat;
+    // (the snap: AnimaPipeline::latent_size; the sides as the grid's: AnimaStageSizes)
+    const auto sizes = impl_->sizes(req);
     // Seed: per feedback, ONLY -1 means random; every other value is a valid seed.
     int64_t seed = req.seed;
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
@@ -1051,7 +1101,7 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
     // At subseed_strength = 0 it is a single randn off `gen`, identical to what
     // was here, so a non-variation job is unchanged.
     auto noise = foxburrow::build_init_noise_for(
-        gen, req.subseed, req.subseed_strength, {1, 16, Hlat, Wlat}, impl_->device);
+        gen, req.subseed, req.subseed_strength, {1, 16, sizes.grid_h * 2, sizes.grid_w * 2}, impl_->device);
 
     // txt2img: pure noise (the sampler scales it by sigmas[0] ≈ 1). img2img/hires: VAE-encode the
     // input image into the DiT latent space and mix it with the noise per the rectified-flow
@@ -1062,6 +1112,9 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
     // stage is identical, which is why the img2img base needs no new stage or DAG branch.
     if (req.init_image.empty())
         return {noise, {}};
+    // (the source picture is CPU-prepared at the job's own size: its plan is the exact tier's)
+    fb::exact_only("an Anima init latent from a source picture");
+    const auto [Wlat, Hlat] = latent_size(req);
     InpaintConditioning inpaint_conditioning;
     if (!req.init_mask.empty())
         inpaint_conditioning = stage_inpaint_encode(req, Wlat * 8, Hlat * 8);
@@ -1100,7 +1153,7 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
                             .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(z0.dtype());
         // Latent noise from the JOB's generator, not the process-global one:
         // randn_like raced concurrent jobs and broke seed reproducibility.
-        auto seed = (req.inpaint_fill == 2) ? at::randn(z0.sizes(), gen, z0.options())   // latent noise
+        auto seed = (req.inpaint_fill == 2) ? fb::randn(fb::shape(z0), gen, z0.options())   // latent noise
                                             : torch::zeros_like(z0);                        // latent nothing
         z0 = z0 * (1.0 - latm) + seed * latm;
     }
@@ -1143,8 +1196,7 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     const int steps = req.steps > 0 ? req.steps : 30;
     // Base pass: full schedule for txt2img, denoising_strength-truncated for img2img.
     // Activation sized by the base request dims.
-    auto out = run_dit_sampler(req, cond, x_init, inpaint, build_anima_schedule(req, steps),
-                               req.width, req.height);
+    auto out = run_dit_sampler(req, cond, x_init, inpaint, build_anima_schedule(req, steps));
     // Sampling is done with the DiT; let go so the card can evict it if the next
     // stage or job needs the room. hires re-acquires it as a cache hit.
     release_dit_handle();
@@ -1158,7 +1210,6 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                                              const TextCond& cond,
                                              const torch::Tensor& x_init, const InpaintConditioning& inpaint,
                                              const std::vector<double>& sig,
-                                             int /*act_w*/, int /*act_h*/,
                                              bool deterministic_refine) {
     torch::NoGradGuard ng;
     // LoRA is BAKED into a per-stack DiT variant (W+=Δ merged once), so the sampling forwards
@@ -1184,15 +1235,19 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     const auto& prepared = *req.prepared_host->anima_text;
     const auto& schedule = deterministic_refine ? prepared.hires : prepared.base;
     const int nsteps = std::max(1, static_cast<int>(sig.size()) - 1);
-    if (schedule.steps != nsteps || cond.qh.dim() != 3 ||
-        cond.qh.size(1) != prepared.qwen_tokens || cond.t5.dim() != 2 ||
-        cond.t5.size(1) != prepared.t5_tokens || cond.t5w.sizes() != cond.t5.sizes())
+    // (the preparation's invariants: plain exceptions, sizes as traced, no guard)
+    if (schedule.steps != nsteps || fb::rank(cond.qh) != 3 ||
+        fb::dim(cond.qh, 1).traced_value() != prepared.qwen_tokens || fb::rank(cond.t5) != 2 ||
+        fb::dim(cond.t5, 1).traced_value() != prepared.t5_tokens
+        || plan::traced_values(fb::shape(cond.t5w)) != plan::traced_values(fb::shape(cond.t5)))
         throw std::logic_error("Anima prepared text layout or schedule disagrees with execution");
+    const auto sizes = impl_->sizes(req);
     const auto select = [&](std::size_t index) -> SingleCond {
-        const auto& prompt = prepared.prompts.at(index);
-        return {cond.qh.narrow(1, prompt.qwen_offset, prompt.qwen_ids.size()),
-                cond.t5.narrow(1, prompt.t5_offset, prompt.t5_ids.size()),
-                cond.t5w.narrow(1, prompt.t5_offset, prompt.t5_ids.size())};
+        const auto& q = sizes.qwen_tokens.at(index);
+        const auto& t = sizes.t5_tokens.at(index);
+        return {fb::narrow(cond.qh, 1, sizes.qwen_offset(index), q),
+                fb::narrow(cond.t5, 1, sizes.t5_offset(index), t),
+                fb::narrow(cond.t5w, 1, sizes.t5_offset(index), t)};
     };
     std::vector<torch::Tensor> contexts(prepared.prompts.size());
     const auto context = [&](std::size_t index) -> const torch::Tensor& {
@@ -1216,6 +1271,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     foxburrow::RegionalAttnState rstate;
     // `regional` is computed above, with the other re-encode predicates.
     if (regional) {
+        // (the region masks are host tensors at the job's own grid: the exact tier's)
+        fb::exact_only("Anima regional prompting");
         const auto& rp = prepared.regions;
         std::vector<torch::Tensor> ctxs;
         ctxs.reserve(prepared.region_prompts.size());
@@ -1229,7 +1286,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         }
         // Masks at the DiT query grid (patch_spatial=2 → latent/2); mask_for_seq_len resizes
         // to the exact per-layer token count.
-        const int Hlat = static_cast<int>(x_init.size(2)), Wlat = static_cast<int>(x_init.size(3));
+        const int Hlat = static_cast<int>(fb::raw_size(x_init, 2)), Wlat = static_cast<int>(fb::raw_size(x_init, 3));
         rstate.region_masks = foxburrow::build_region_masks(
             rp.regions, std::max(1, Hlat / 2), std::max(1, Wlat / 2),
             impl_->device, rstate.region_embeds.scalar_type());
@@ -1400,7 +1457,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // xt (ref-count only, no copy, no behaviour change).
         torch::Tensor x_eff = xt;
         if (inpaint_active) {
-            auto noise  = at::randn(inpaint_z0.sizes(), inpaint_gen, inpaint_z0.options());
+            auto noise  = fb::randn(fb::shape(inpaint_z0), inpaint_gen, inpaint_z0.options());
             auto noised = inpaint_z0 * (1.0 - sigma) + noise * sigma;
             x_eff = xt * (1.0 - inpaint_keep) + noised * inpaint_keep;
         }
@@ -1486,9 +1543,7 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
                                                   const torch::Tensor& base_pm1) {
     torch::NoGradGuard ng;
     const auto dev = impl_->device;
-    // Hires target: even latent ⇒ pixels a multiple of 16 (patch_spatial=2).
-    const int hr_w = static_cast<int>(std::lround(req.width  * req.hires_upscale / 16.0) * 16);
-    const int hr_h = static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16);
+    const auto [hr_w, hr_h] = hires_size(req);
 
     // [-1,1] → [0,1] for the RRDBNet.
     auto img01 = ((base_pm1.to(dev, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
@@ -1505,7 +1560,7 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     torch::Tensor up01 = up_res.img01;
 
     // Resize the ESRGAN result (scale·in) to the exact hires target, then back to [-1,1].
-    if (static_cast<int>(up01.size(2)) != hr_h || static_cast<int>(up01.size(3)) != hr_w) {
+    if (fb::dim(up01, 2) != hr_h || fb::dim(up01, 3) != hr_w) {
         namespace F = torch::nn::functional;
         up01 = F::interpolate(up01,
                    F::InterpolateFuncOptions()
@@ -1532,7 +1587,7 @@ torch::Tensor AnimaPipeline::stage_hires_encode(const GenerateParams& req,
     int64_t seed = req.seed;
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
     auto gen = make_job_generator(dev, static_cast<uint64_t>(seed) ^ 0x9E3779B97F4A7C15ULL);
-    auto noise = torch::randn(z_hr.sizes(), gen, opt);
+    auto noise = fb::randn(fb::shape(z_hr), gen, opt);
 
     const double sigma_start = build_anima_hires_schedule(req).front();
     return static_cast<float>(sigma_start) * noise
@@ -1542,11 +1597,8 @@ torch::Tensor AnimaPipeline::stage_hires_encode(const GenerateParams& req,
 torch::Tensor AnimaPipeline::stage_dit_sample_hires(const GenerateParams& req,
                                                     const TextCond& cond,
                                                     const torch::Tensor& x_hr_init, const InpaintConditioning& inpaint) {
-    // Activation sized by the hires latent dims (x_hr_init is /8 latent → *8 pixels).
-    const int act_w = static_cast<int>(x_hr_init.size(3)) * 8;
-    const int act_h = static_cast<int>(x_hr_init.size(2)) * 8;
     auto out = run_dit_sampler(req, cond, x_hr_init, inpaint, build_anima_hires_schedule(req),
-                           act_w, act_h, /*deterministic_refine=*/true);
+                               /*deterministic_refine=*/true);
     // Same release as the base pass. This path returns run_dit_sampler's
     // result directly, so it does NOT reach the release at the end of
     // stage_dit_sample -- a hires job would otherwise finish still holding
@@ -1574,16 +1626,9 @@ torch::Tensor AnimaPipeline::stage_decode_init_pixels(const GenerateParams& req)
 torch::Tensor AnimaPipeline::stage_hires_init(const GenerateParams& req,
                                               const torch::Tensor& x_base) {
     torch::NoGradGuard ng;
-    const int hr_w = static_cast<int>(std::lround(req.width  * req.hires_upscale / 16.0) * 16);
-    const int hr_h = static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16);
-    const int Hlat_hr = hr_h / 8, Wlat_hr = hr_w / 8;
-
-    namespace F = torch::nn::functional;
-    auto x_up = F::interpolate(
-        x_base.to(torch::kFloat32),
-        F::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{Hlat_hr, Wlat_hr})
-            .mode(torch::kBilinear).align_corners(false));   // [1,16,Hlat_hr,Wlat_hr]
+    const auto sizes = impl_->sizes(req);
+    const auto Hlat_hr = sizes.hires_grid_h * 2, Wlat_hr = sizes.hires_grid_w * 2;
+    auto x_up = fb::interpolate(x_base.to(torch::kFloat32), {Hlat_hr, Wlat_hr}, "bilinear");   // [1,16,Hlat_hr,Wlat_hr]
 
     // Re-noise at the hires start sigma; seed distinct from the base pass so the added
     // detail isn't a correlated re-draw; -1 → random like the base init.
@@ -1591,8 +1636,8 @@ torch::Tensor AnimaPipeline::stage_hires_init(const GenerateParams& req,
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
     auto gen = make_job_generator(impl_->device,
                                   static_cast<uint64_t>(seed) ^ 0x9E3779B97F4A7C15ULL);
-    auto noise = torch::randn({1, 16, Hlat_hr, Wlat_hr}, gen,
-                              torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
+    auto noise = fb::randn({1, 16, Hlat_hr, Wlat_hr}, gen,
+                           torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
 
     const double sigma_start = build_anima_hires_schedule(req).front();
     return static_cast<float>(sigma_start) * noise
@@ -1606,9 +1651,7 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     torch::NoGradGuard ng;
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
-    int Hlat = req.height / 8, Wlat = req.width / 8;
-    if (Hlat & 1) ++Hlat;
-    if (Wlat & 1) ++Wlat;
+    const auto [Wlat, Hlat] = latent_size(req);
     const auto& pixels = anima_image_inputs(req,Wlat * 8,Hlat * 8);
     auto img_pm1 = transfer_prepared_tensor(pixels.original,impl_->device);
     return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]
@@ -1672,8 +1715,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     });
     if (vae->stream_host) vae->begin_stream_session(false, impl_->device);
     else record_module_stream(*vae, impl_->device);
-    const int Hlat = static_cast<int>(x_final.size(2));
-    const int Wlat = static_cast<int>(x_final.size(3));
+    const auto Hlat = fb::dim(x_final, 2), Wlat = fb::dim(x_final, 3);
     const auto selected = selected_vae_tiles();
     const int tile = selected.tile_size;
     const int dec_tile_batch = selected.tile_batch;
@@ -1687,7 +1729,8 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     // called it, so every tiled decode was logged as a plain VAE_DECODE and one
     // analytics dimension in queue_stages was silently wrong for two families.
     // A tile wider than the latent means one tile, i.e. not tiled.
-    foxburrow::set_stage_kind((tile > 0 && (tile < Hlat || tile < Wlat))
+    // (guards: the tile against the latent decides the tiling, as the tile list the key holds does)
+    foxburrow::set_stage_kind((tile > 0 && (plan::Dim(tile) < Hlat || plan::Dim(tile) < Wlat))
                                   ? foxburrow::StageKind::VAE_DECODE_TILED
                                   : foxburrow::StageKind::VAE_DECODE);
     auto decoded = tiled_vae_decode(vae, z_vae, tile, /*overlap=*/8, dec_tile_batch);  // [1,3,H,W] ~[-1,1]
@@ -1696,8 +1739,12 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     // composites in the latent, but full_res processed just the mask box upscaled to the canvas —
     // use the prepared crop coordinates to feather-composite into the original so the unmasked
     // region stays byte-exact original. No-op for whole-frame / non-inpaint (box.full_res == false).
-    const int Himg = Hlat * 8, Wimg = Wlat * 8;
-    if (auto box = anima_inpaint_box(req, Wimg, Himg); box.full_res) {
+    if (decode_pastes_inpaint(req)) fb::exact_only("the Anima decode's inpaint paste");
+    if (const auto box = decode_pastes_inpaint(req)
+            ? anima_image_inputs(req, static_cast<int>(Wlat.value()) * 8, static_cast<int>(Hlat.value()) * 8).box
+            : AnimaImageBox{};
+        box.full_res) {
+        const int Himg = static_cast<int>(Hlat.value()) * 8, Wimg = static_cast<int>(Wlat.value()) * 8;
         namespace F = torch::nn::functional;
         auto dev = impl_->device;
         const auto& pixels = anima_image_inputs(req,Wimg,Himg);
@@ -1726,16 +1773,18 @@ GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
     auto t = transfer_prepared_tensor(normalized.to(torch::kByte), torch::kCPU);
     t = t.squeeze(0).permute({1, 2, 0}).contiguous();   // [H, W, 3]
     GeneratedImage out;
-    out.height = static_cast<int>(t.size(0));
-    out.width  = static_cast<int>(t.size(1));
-    out.rgb.assign(t.data_ptr<uint8_t>(), t.data_ptr<uint8_t>() + t.numel());
+    const auto sizes = fb::weight_sizes(t);   // (the host picture's)
+    out.height = static_cast<int>(sizes.at(0));
+    out.width  = static_cast<int>(sizes.at(1));
+    out.rgb.assign(t.data_ptr<uint8_t>(), t.data_ptr<uint8_t>() + fb::weight_numel(t));
     return out;
 }
 
 
 
-std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage, const Gpu& card,
-    const std::vector<torch::Tensor>& inputs, const GenerateParams& request, int width, int height) {
+std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, const Gpu& card,
+    const std::vector<torch::Tensor>& metadata, const AnimaStageSizes* sizes, const GenerateParams& request,
+    int width, int height, std::deque<StageResourcePlan>& traced) {
     const auto op = stage.op_tag();
     ComponentPlanRequest components;
     components.label = op;
@@ -1743,9 +1792,6 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
     components.vae_decode = op.find("vae_decode") != std::string::npos;
     components.vae_encode = op.find("encode") != std::string::npos ||
                             (op == "anima_init_latent" && !request.init_image.empty());
-    std::vector<torch::Tensor> metadata;
-    for (const auto& value : inputs)
-        metadata.push_back(fb::meta_like(value));
     const bool denoise = components.dit;
     components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, InpaintConditioning& inpaint_output) {
         if (denoise) {
@@ -1773,11 +1819,21 @@ std::vector<StageResourcePlan> AnimaPipeline::resource_plans(const Stage& stage,
         else if (op == "anima_enhance_source") output = pipeline.stage_decode_init_pixels(request);
         else throw std::logic_error("Anima operation has no resource implementation: " + op);
     };
-    return component_plans(stage, card, request, width, height, components);
+    return component_drafts(stage, card, request, width, height, components, sizes, traced);
 }
 
 std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage, const Gpu& card,
     const GenerateParams& request, int width, int height, const ComponentPlanRequest& components) {
+    std::deque<StageResourcePlan> traced;
+    std::vector<StageResourcePlan> plans;
+    for (auto& draft : component_drafts(stage, card, request, width, height, components, nullptr, traced))
+        plans.push_back(std::move(draft.plan));
+    return plans;
+}
+
+std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage, const Gpu& card,
+    const GenerateParams& request, int width, int height, const ComponentPlanRequest& components,
+    const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced) {
     if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto compute_dtype = c10::kBFloat16;
@@ -1788,22 +1844,15 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
     const bool vae_needed = decode || encode;
     auto weights = prepared.anima_dit_weights ? prepared.anima_dit_weights->snapshot() : nullptr;
     if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
-    const auto latent_width = std::max(1, (width > 0 ? width : request.width) / 8);
-    const auto latent_height = std::max(1, (height > 0 ? height : request.height) / 8);
-    std::vector<int> tiles{0};
-    if (vae_needed && request.vae_tile_size > 0) tiles = {request.vae_tile_size};
-    else if (vae_needed) {
-        const int extent = std::max(latent_width, latent_height);
-        for (int tile = extent / 2; tile >= (encode ? 8 : 1); tile /= 2) tiles.push_back(tile);
-    }
+    const std::vector<int> tiles = vae_needed ? vae_tile_halvings(request, width, height, min_vae_tile(encode))
+                                              : std::vector<int>{0};
     const auto* dispatcher = dispatcher_for_generate();
-    int maximum_batch = request.vae_tile_batch > 0 ? request.vae_tile_batch
-        : (dispatcher ? std::max(1, dispatcher->defaults().vae_tile_batch) : 1);
-    if (encode && request.vae_enc_tile_batch > 0) maximum_batch = request.vae_enc_tile_batch;
-    std::vector<StageResourcePlan> alternatives;
+    const int maximum_batch = vae_tile_batch_limit(request, card, encode);
+    std::vector<plan::PlanDraft> alternatives;
     for (const auto tile : tiles) {
       for (int batch = tile ? maximum_batch : 1;; batch = std::max(1, batch / 2)) {
-        auto plan = std::make_shared<StageResourcePlan>();
+        auto& traced_plan = traced.emplace_back();
+        auto* plan = &traced_plan;
         plan->representation = "anima:" + op + ":" + std::to_string(tile);
         plan->tile_width = plan->tile_height = tile;
         plan->tile_batch = batch;
@@ -1814,7 +1863,12 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
         std::size_t vae_maximum_block = 0, vae_branch_upload = 0;
         AnimaPipeline pipeline(torch::Device(torch::kMeta), compute_dtype);
         pipeline.set_bundle(prepared.bundle);
+        pipeline.impl_->plan_sizes = sizes ? std::optional<AnimaStageSizes>(*sizes) : std::nullopt;
         {
+            // The components the replay runs, shape-only, bound to Meta storage: constant work of the key's
+            // layouts (paused: never the stage's trace or pool).
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
             ShapeModuleConstructionScope shape;
             if (denoise) {
                 pipeline.impl_->dit = AnimaDiT(2048, anima_dit_block_count(weights->weights));
@@ -1823,14 +1877,14 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
                 pipeline.impl_->dit_lora_sig = resolved_stack_sig(request.resolved_loras);
                 for (const auto& parameter : pipeline.impl_->dit->named_parameters()) {
                     const auto* source = weights->weights.get(parameter.key());
-                    if (!source || source->sizes() != parameter.value().sizes() || source->scalar_type() != compute_dtype ||
-                        !source->is_contiguous() || !source->device().is_cpu())
+                    if (!source || fb::weight_sizes(*source) != fb::weight_sizes(parameter.value())
+                        || source->scalar_type() != compute_dtype || !fb::is_contiguous(*source) || !source->device().is_cpu())
                         throw std::logic_error("Anima prepared DiT differs from module: " + parameter.key());
                     if (parameter.key().starts_with("blocks."))
-                        block_upload = checked_resource_add(block_upload, source->nbytes());
+                        block_upload = checked_resource_add(block_upload, fb::weight_bytes(*source));
                     plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
-                        aligned_device_tensor_bytes(source->nbytes()));
-                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, source->nbytes());
+                        aligned_device_tensor_bytes(fb::weight_bytes(*source)));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, fb::weight_bytes(*source));
                 }
                 // restore_module_from_host materialises buffers as well as
                 // parameters. The DiT's position/frequency state is an 8 MiB
@@ -1838,15 +1892,15 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
                 // plan exactly 8 MiB smaller than the load it authorized.
                 for (const auto& buffer : pipeline.impl_->dit->named_buffers()) {
                     const auto* source = weights->weights.get(buffer.key());
-                    if (!source || source->sizes() != buffer.value().sizes()
+                    if (!source || fb::weight_sizes(*source) != fb::weight_sizes(buffer.value())
                         || source->scalar_type() != buffer.value().scalar_type()
-                        || !source->is_non_overlapping_and_dense() || !source->device().is_cpu())
+                        || !fb::weight_dense(*source) || !source->device().is_cpu())
                         throw std::logic_error("Anima prepared DiT buffer differs from module: " + buffer.key());
                     if (buffer.key().starts_with("blocks."))
-                        block_upload = checked_resource_add(block_upload, source->nbytes());
+                        block_upload = checked_resource_add(block_upload, fb::weight_bytes(*source));
                     plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
-                        aligned_device_tensor_bytes(source->nbytes()));
-                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, source->nbytes());
+                        aligned_device_tensor_bytes(fb::weight_bytes(*source)));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, fb::weight_bytes(*source));
                 }
                 for (std::size_t index = 0; index < pipeline.impl_->dit->blocks->size(); ++index) {
                     auto& block = *pipeline.impl_->dit->blocks[index];
@@ -1865,26 +1919,26 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
                 pipeline.impl_->vae_loaded = true;
                 for (const auto& parameter : pipeline.impl_->vae->named_parameters()) {
                     const auto source = prepared.bundle.vae.get(parameter.key());
-                    if (!source || source->shape != parameter.value().sizes().vec())
+                    if (!source || source->shape != fb::weight_sizes(parameter.value()))
                         throw std::logic_error("Anima VAE source differs from module: " + parameter.key());
                     plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
-                        aligned_device_tensor_bytes(parameter.value().nbytes()));
-                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, parameter.value().nbytes());
+                        aligned_device_tensor_bytes(fb::weight_bytes(parameter.value())));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, fb::weight_bytes(parameter.value()));
                 }
                 for (const auto& [prefix, module] : pipeline.impl_->vae->stream_blocks(encode)) {
                     (void)prefix;
                     vae_maximum_block = std::max(vae_maximum_block, module_layout(*module, torch::kFloat32).bytes);
                     for (const auto& parameter : module->parameters())
-                        vae_branch_upload = checked_resource_add(vae_branch_upload, parameter.nbytes());
+                        vae_branch_upload = checked_resource_add(vae_branch_upload, fb::weight_bytes(parameter));
                     for (const auto& buffer : module->buffers())
-                        vae_branch_upload = checked_resource_add(vae_branch_upload, buffer.nbytes());
+                        vae_branch_upload = checked_resource_add(vae_branch_upload, fb::weight_bytes(buffer));
                 }
                 auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaVae;
                 plan->retained_components.push_back({reference, component_representation_hash(
                     payload_hash_of(prepared.bundle.vae.content_tag() + ":vae"), torch::kFloat32, "anima_vae")});
             }
         }
-        StageResourcePlanScope selection(plan);
+        StageResourcePlanScope selection(std::make_shared<StageResourcePlan>(*plan));
         MetaOperatorPlanningScope operators(card.cuda_index(), *plan, card.total_vram_bytes());
         // Generation replays without gradients; a training step's replay
         // records them, exactly as its execution does.
@@ -1893,14 +1947,12 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
         torch::Tensor output;
         InpaintConditioning inpaint_output;
         components.body(pipeline, output, inpaint_output);
-        {
-            // (the one output / pool / activation arithmetic; each storage once)
-            auto draft = fb::draft_of(*plan);
-            fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
-            draft.plan.complete = plan->complete;
-            *plan = std::move(draft.plan);
-        }
+        // (the one output / pool / activation arithmetic; each storage once)
+        auto draft = fb::draft_of(*plan);
+        fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
+        plan = &draft.plan;   // (from here on the draft's plan: plain fields only)
         if (denoise) {
+            // (the replay walks every step: its forwards are the run's; the steps are keyed)
             plan->forward_count = pipeline.impl_->dit->metadata_forward_count;
             if (!plan->forward_count && components.requires_forward)
                 throw std::logic_error("Anima metadata sampling executed no forwards");
@@ -1913,7 +1965,7 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
         const bool force_streamed = components.resident_only ? false
             : (denoise && runtime_tuning().stream_always("anima_dit")) ||
               (vae_needed && runtime_tuning().stream_always("anima_vae"));
-        if (!force_streamed) alternatives.push_back(*plan);
+        if (!force_streamed) alternatives.push_back(draft);
         // Streamed alternatives only when the INI opts in (always_stream):
         // offered freely, the selector took them whenever the resident plan's
         // eviction was priced infinite by peers' pins (owner: image families
@@ -1931,7 +1983,8 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
             const auto layout = tensor_layout({{"anima-vae-block", c10::kByte,
                 {static_cast<std::int64_t>(vae_maximum_block)}}});
             for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
-                auto streamed = *plan;
+                auto streamed_draft = draft;
+                auto& streamed = streamed_draft.plan;
                 streamed.representation += ":vae-streamed:" + std::to_string(depth);
                 streamed.streamed = true;
                 streamed.prefetch_depth = depth;
@@ -1945,7 +1998,7 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
                 const auto payload = payload_hash_of(prepared.bundle.vae.content_tag() + ":vae");
                 streamed.retained_components = {{reference, component_representation_hash(
                     payload_hash_of(payload.digest.hex() + ":streamed"), torch::kFloat32, "anima_vae")}};
-                alternatives.push_back(std::move(streamed));
+                alternatives.push_back(std::move(streamed_draft));
             }
         }
         if (denoise && plan->complete) {
@@ -1956,7 +2009,8 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
             if (block_storage > plan->resident_weights_bytes || block_upload > plan->initial_h2d_bytes)
                 throw std::logic_error("Anima streaming blocks exceed full representation");
             for (int depth = 1; depth <= max_depth; ++depth) {
-                auto streamed = *plan;
+                auto streamed_draft = draft;
+                auto& streamed = streamed_draft.plan;
                 streamed.representation += ":streamed:" + std::to_string(depth);
                 streamed.streamed = true;
                 streamed.prefetch_depth = depth;
@@ -1973,7 +2027,7 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
                 auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaDit;
                 streamed.retained_components = {{reference, component_representation_hash(
                     anima_dit_payload(weights->key().hash, true, depth), compute_dtype, "anima_dit")}};
-                alternatives.push_back(std::move(streamed));
+                alternatives.push_back(std::move(streamed_draft));
             }
         }
         if (batch == 1) break;

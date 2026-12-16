@@ -341,10 +341,10 @@ public:
     static MossStageSizes request_sizes(const GenerateParams& req);
     // Whether the decode pastes its picture into the source (inpaint "only masked"; stage_vae_decode).
     static bool decode_pastes_inpaint(const GenerateParams& req);
-    // The VAE tile sizes a decode or encode of a picture width x height tries (0: whole), in order, and the
-    // largest tile batch (resource_plans; keyed by the planner).
-    static std::vector<int> vae_tiles(const GenerateParams& request, int width, int height);
-    static int vae_tile_batch(const GenerateParams& request, bool encode);
+    // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_halvings), in /8 latent units
+    // (256 px): every tile still has its own GroupNorm statistics and middle block, so many small tiles
+    // show more seams.
+    static constexpr int kMinVaeTile = 32;
 
     torch::Device device() const;
 

@@ -135,6 +135,7 @@ std::size_t weight_bytes(const at::Tensor& t) { return t.nbytes(); }
 std::size_t weight_storage_bytes(const at::Tensor& t) { return t.storage().nbytes(); }
 std::int64_t weight_numel(const at::Tensor& t) { return t.numel(); }
 std::vector<std::int64_t> weight_strides(const at::Tensor& t) { return t.strides().vec(); }
+bool weight_dense(const at::Tensor& t) { return t.is_non_overlapping_and_dense(); }
 
 // ---- shape-taking operators ---------------------------------------------------------------------------------
 // Each hands its Dims to the rule of every operator the call may reach (the stash matches by value and is

@@ -2198,16 +2198,7 @@ public:
         auto request = train_request(*job);
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         if (!prepared || !prepared->metadata_ready) return {};
-        auto* dispatcher = dispatcher_for_generate();
-        int max_batch = request.vae_enc_tile_batch > 0 ? request.vae_enc_tile_batch : request.vae_tile_batch;
-        if (max_batch <= 0) {
-            max_batch = dispatcher->defaults().vae_tile_batch;
-            for (const auto* lane : Gpus::instance().all_lanes()) {
-                if (lane->card().cuda_index() != card.cuda_index()) continue;
-                max_batch = eff_vae_tile_batch(dispatcher->gpu_config(lane->index()), dispatcher->defaults());
-                break;
-            }
-        }
+        const int max_batch = vae_tile_batch_limit(request, card, true);
         return train_plans(*this, card, [&](plan::PlanKey& key) {
             key.digest("sdxl", request.prepared_sdxl->commitment()).count("width", width_).count("height", height_)
                .count("max_batch", max_batch).count("vae_tile_size", request.vae_tile_size)

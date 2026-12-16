@@ -19,6 +19,7 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/dispatcher.hpp"
 #include "foxburrow/measurement_table.hpp"
 #include "foxburrow/size_class.hpp"
 #include <c10/cuda/CUDAGuard.h>
@@ -337,6 +338,30 @@ void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool size
        .count("hires_cache_interval", r.hires_cache_interval);
     key.count("prediction", static_cast<std::int64_t>(r.prediction)).count("zsnr", r.zsnr);
     key.choice("sampler", r.sampler).choice("scheduler", r.scheduler).count("scheduler_requested", r.scheduler_requested);
+}
+
+int card_vae_tile_batch(const Gpu& card) {
+    auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher) throw std::logic_error("VAE planning has no dispatcher configuration");
+    for (const auto* lane : Gpus::instance().all_lanes())
+        if (lane->card().cuda_index() == card.cuda_index())
+            return eff_vae_tile_batch(dispatcher->gpu_config(lane->index()), dispatcher->defaults());
+    return std::max(1, dispatcher->defaults().vae_tile_batch);
+}
+
+int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool encode) {
+    if (encode && request.vae_enc_tile_batch > 0) return request.vae_enc_tile_batch;
+    if (request.vae_tile_batch > 0) return request.vae_tile_batch;
+    return card_vae_tile_batch(card);
+}
+
+std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum) {
+    if (request.vae_tile_size > 0) return {request.vae_tile_size};
+    const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);
+    const int latent_h = std::max(1, (height > 0 ? height : request.height) / 8);
+    std::vector<int> tiles{0};
+    for (int tile = std::max(latent_w, latent_h) / 2; tile >= std::max(1, minimum); tile /= 2) tiles.push_back(tile);
+    return tiles;
 }
 
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(

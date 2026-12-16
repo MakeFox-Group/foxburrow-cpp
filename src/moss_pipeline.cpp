@@ -81,7 +81,6 @@ std::mutex g_settings_mu;
 MossSettings g_settings;
 constexpr std::int64_t kMaxPromptTokens = 4096;
 constexpr int kLatentStride = 16;        // pixels per latent cell (VAE /8, then the 2x2 patch)
-constexpr int kMossMinVaeTile = 32;      // smallest VAE tile, in /8 latent units (256 px)
 // The overlap of two VAE tiles, in /8 latent units: a quarter of the tile (at
 // least 8). Tiles are now the fallback only (the streamed VAE fits a whole
 // picture most of the time); when they run, a wider overlap gives the cosine
@@ -2540,26 +2539,6 @@ bool MossPipeline::decode_pastes_inpaint(const GenerateParams& req) {
     return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f;
 }
 
-std::vector<int> MossPipeline::vae_tiles(const GenerateParams& request, int width, int height) {
-    if (request.vae_tile_size > 0) return {request.vae_tile_size};
-    const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);
-    const int latent_h = std::max(1, (height > 0 ? height : request.height) / 8);
-    // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
-    // fits most of the time and gives the untiled result. Tiles are the fallback, never below 32 latent units
-    // (256 px): every tile still has its own GroupNorm statistics and middle block, so many small tiles show
-    // more seams.
-    std::vector<int> tiles{0};
-    for (int tile = std::max(latent_w, latent_h) / 2; tile >= kMossMinVaeTile; tile /= 2) tiles.push_back(tile);
-    return tiles;
-}
-
-int MossPipeline::vae_tile_batch(const GenerateParams& request, bool encode) {
-    if (encode && request.vae_enc_tile_batch > 0) return request.vae_enc_tile_batch;
-    if (request.vae_tile_batch > 0) return request.vae_tile_batch;
-    const auto* dispatcher = dispatcher_for_generate();
-    return dispatcher ? std::max(1, dispatcher->defaults().vae_tile_batch) : 1;
-}
-
 void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request,
                                        bool hires) {
     const auto forwards = denoise_forwards(request, hires);
@@ -2613,8 +2592,10 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     const auto dit_identity = !denoise ? ContentKey{} : merging ? pending_bake->plan.key : dit_master->key();
     if (text && !text_master) throw std::logic_error("MOSS text planning preceded weight preparation");
 
-    const std::vector<int> tiles = vae ? vae_tiles(request, width, height) : std::vector<int>{0};
-    const int maximum_batch = vae_tile_batch(request, encode);
+    // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
+    // fits most of the time and gives the untiled result; tiles are the fallback.
+    const std::vector<int> tiles = vae ? vae_tile_halvings(request, width, height, kMinVaeTile) : std::vector<int>{0};
+    const int maximum_batch = vae_tile_batch_limit(request, card, encode);
     const auto* dispatcher = dispatcher_for_generate();
 
     // Weights are the same for every tile candidate: measured once on Meta, constant work of the key's layouts

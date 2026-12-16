@@ -5,11 +5,13 @@
 #include "foxburrow/lora.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/plan_template.hpp"
 
 #include "foxburrow/pipeline.hpp"
 
 #include <torch/torch.h>
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -79,14 +81,40 @@ AnimaDiT make_anima_dit_shape(const PreparedGenerateHost& prepared);
 // runs the text encoder both call this, so the two cannot drift apart.
 torch::Tensor anima_text_hidden(Qwen3Model& qwen, const torch::Tensor& ids);
 
+// The sizes an Anima stage reads from its request and prepared prompt rather than from its inputs: the patch
+// grid (latent / 2: the latent is snapped even, AnimaPipeline::latent_size) of the request and of its hires
+// target (hires pixels / 16), and each prepared prompt's Qwen3 and T5 token counts (PreparedAnimaText::prompts
+// order; offsets are their prefix sums). The request's at run time (request_sizes); a plan's trace hands its
+// symbols to resource_plans (design §11, Anima).
+struct AnimaStageSizes {
+    plan::Dim grid_h, grid_w, hires_grid_h, hires_grid_w;
+    std::vector<plan::Dim> qwen_tokens, t5_tokens;
+    plan::Dim qwen_offset(std::size_t prompt) const;   // (qwen_tokens.size(): the packed length)
+    plan::Dim t5_offset(std::size_t prompt) const;
+};
+
 class AnimaPipeline : public Pipeline {
 public:
     AnimaPipeline(torch::Device device,
                   c10::ScalarType inference_dtype);
     ~AnimaPipeline() override;
 
-    static std::vector<StageResourcePlan> resource_plans(const Stage& stage, const Gpu& card,
-        const std::vector<torch::Tensor>& inputs, const GenerateParams& req, int width, int height);
+    // One draft per alternative. `inputs`: the stage's inputs on Meta (fb::meta_input at the template's sizes,
+    // or fb::meta_like); `sizes`: the trace's AnimaStageSizes (null: the request's own). `traced`: the plans
+    // the drafts were traced into, alive until plan_stage returns (draft_of).
+    static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
+        const std::vector<torch::Tensor>& inputs, const AnimaStageSizes* sizes, const GenerateParams& req,
+        int width, int height, std::deque<StageResourcePlan>& traced);
+    // The request's AnimaStageSizes (its prompts: the prepared host's Anima text; none without one).
+    static AnimaStageSizes request_sizes(const GenerateParams& req);
+    // The request's latent sides (width, height; /8, each snapped up to even for the 2x2 patch) and its
+    // hires target in pixels (width, height; /16: width·hires_upscale on the 16-pixel grid).
+    static std::pair<int, int> latent_size(const GenerateParams& req);
+    static std::pair<int, int> hires_size(const GenerateParams& req);
+    // Whether the decode pastes its picture into the source (inpaint "only masked"; stage_vae_decode).
+    static bool decode_pastes_inpaint(const GenerateParams& req);
+    // The smallest VAE tile edge an Anima decode or encode tries (vae_tile_halvings), /8 latent units.
+    static constexpr int min_vae_tile(bool encode) { return encode ? 8 : 1; }
 
     struct InpaintConditioning { torch::Tensor clean, keep; };
     // The component bookkeeping and Meta replay behind resource_plans, for any
@@ -101,6 +129,11 @@ public:
         bool resident_only = false;        // never offer streamed alternatives
         std::function<void(AnimaPipeline&, torch::Tensor& output, InpaintConditioning& inpaint)> body;
     };
+    // The drafts (traced into `traced`, alive until plan_stage returns), and for a caller that takes plans
+    // as they are (training: the exact tier) the drafts' plans. `sizes`: as resource_plans.
+    static std::vector<plan::PlanDraft> component_drafts(const Stage& stage, const Gpu& card,
+        const GenerateParams& req, int width, int height, const ComponentPlanRequest& components,
+        const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced);
     static std::vector<StageResourcePlan> component_plans(const Stage& stage, const Gpu& card,
         const GenerateParams& req, int width, int height, const ComponentPlanRequest& components);
 
@@ -222,7 +255,7 @@ public:
 
 private:
     // Shared flow-match sampling core for the base + hires denoise passes: load the
-    // DiT, reserve its working set (sized by act_w×act_h), and run the selected
+    // DiT, reserve its working set, and run the selected
     // sampler over the supplied sigma schedule. Returns the final normalized latent.
     // deterministic_refine: the HIRES/enhance pass sets this true so the stochastic samplers
     // (er_sde/euler_a) run with s_noise=0 & eta=0 — a deterministic refinement that ADDS the model's
@@ -233,7 +266,6 @@ private:
     torch::Tensor run_dit_sampler(const GenerateParams& req, const TextCond& cond,
                                   const torch::Tensor& x_init, const InpaintConditioning& inpaint,
                                   const std::vector<double>& sig,
-                                  int act_w, int act_h,
                                   bool deterministic_refine = false);
 
     // TILED VAE-encode of a [-1,1] image → normalized DiT latent z0=(encode-mean)/std,

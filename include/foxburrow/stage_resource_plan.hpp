@@ -262,6 +262,17 @@ namespace plan { class PlanKey; }
 void key_generate_request(plan::PlanKey& key, const GenerateParams& request, bool sizes = true);
 
 class Gpu;
+// The most VAE tiles one forward batches on `card` when the request names none: its lane's setting
+// (eff_vae_tile_batch), else the dispatcher's default. A planner keys it (the request's own are in
+// key_generate_request).
+int card_vae_tile_batch(const Gpu& card);
+// The most VAE tiles a stage batches: an encode's vae_enc_tile_batch, else the request's vae_tile_batch, else
+// the card's (card_vae_tile_batch). One rule for every family's VAE planner.
+int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool encode);
+// The VAE tile edges (latent units, /8 pixels) a picture of width x height tries, in order: the request's
+// own vae_tile_size, else the whole picture (0) then the longer latent side halved down to `minimum`
+// (MOSS, Anima; SDXL's ladder is its own).
+std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum);
 class ModelBase;
 // A standalone model's plans (tagger, upscaler, background remover, vision and text embedders), through
 // plan_stage (exact tier): keyed by the model's content, the named counts `shape` (everything else the builder

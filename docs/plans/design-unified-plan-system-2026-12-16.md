@@ -691,6 +691,20 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   * component_drafts returns drafts into the caller's deque (each tile candidate its own scope, loads
     paused); component_plans keeps its signature for training (exact tier: the drafts' plans).
   * The Anima text stage stays on diffusion_text_resource_plans (ResourceLiveness, exact): out of this item.
+- DONE (12-16) Anima templated (the 12-16 Anima design): AnimaStageSizes and request_sizes; latent_size,
+  hires_size (also the decomposer's: one formula) and decode_pastes_inpaint as one definition each; the stages
+  read sizes(req) (init latent from noise, the sampler's per-prompt narrows, hires latent); the source-picture,
+  inpaint-paste and regional paths call exact_only; run_dit_sampler lost its unused act sizes; load and plan
+  bookkeeping read weights through the weight readers (fb::weight_dense added for the buffers' density test).
+  component_drafts returns drafts (each candidate's plan in the caller's deque, the component builds paused);
+  component_plans keeps training's signature. The family planner's ImageTemplate is the one template routine:
+  moss_template and anima_template give each op's sizes, whether it reads them, its inputs' shapes, its counts
+  and its VAE tile list; the shared code checks the shapes against the real inputs, declares the symbols, keys
+  the rest and makes the trace's Meta inputs. key_anima_text leaves the lengths out for a template.
+  Duplication found and converted (every site): the VAE tile batch limit (SDXL decomposer, SDXL training,
+  MOSS, Anima) is vae_tile_batch_limit, its per-card part card_vae_tile_batch (keyed); the MOSS and Anima tile
+  candidates are vae_tile_halvings (SDXL's ladder is a different algorithm). MOSS and Anima now take the
+  card's lane setting (eff_vae_tile_batch) for their default batch, as SDXL always did.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -2259,7 +2259,7 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
                 spdlog::warn("[fp8-conv] an fp8 convolution ({}->{}, k{} s{}) ran outside forward_fp8 on input "
                              "{} {}; its weight is expanded per call (LoRA at output, training, or an ineligible "
                              "input)", in_channels_, out_channels_, kernel_size_, stride_, fb::sizes_text(input),
-                             input.is_contiguous(at::MemoryFormat::ChannelsLast) ? "channels-last" : "not channels-last");
+                             fb::is_contiguous(input, at::MemoryFormat::ChannelsLast) ? "channels-last" : "not channels-last");
         }
         const auto base_weight = fp8_ready() ? fp8_dense_weight(input.scalar_type()) : weight;
         const auto conv_weight = channels_last

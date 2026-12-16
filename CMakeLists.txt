@@ -677,7 +677,7 @@ set(FB_PLAN_CHECKED_SOURCES
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (a regex of their paths for clang-query's isExpansionInFileMatching).
-set(FB_PLAN_CHECKED_HEADERS "")
+set(FB_PLAN_CHECKED_HEADERS "include/foxburrow/no_init_layers\\.hpp")
 # AUTO: runs where clang-query is installed, warns where it is not. ON: a host without it fails to configure
 # (the dev host's builds set ON, so the check can never be silently off there).
 set(FB_PLAN_SIZE_CHECK AUTO CACHE STRING "S1 plan size check: ON, OFF or AUTO")

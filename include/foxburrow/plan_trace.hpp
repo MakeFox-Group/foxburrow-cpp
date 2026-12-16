@@ -64,8 +64,17 @@ struct TraceEvent {
     std::uint32_t a;
 };
 
+// One MetaAllocationTraceScope open during the trace (the PlanTrace's own is body 0): its allocations are
+// simulated on their own, as the scope counts them today (a nested scope's allocations are not its parent's).
+struct TraceBody {
+    std::uint64_t serial = 0;     // MetaAllocationTraceScope::serial
+    std::size_t alignment = 1;
+    bool capture = false;         // a best-fit graph pool
+};
+
 struct TraceAllocation {
     std::int64_t asked = 0;       // bytes asked of the allocator (aligned), at the trace's sizes
+    std::uint32_t body = 0;       // which TraceBody counts it
     ExprId formula = kNoExpr;     // its expression once explained (a constant has a Const node)
     std::int32_t use = -1;        // >= 0: a workspace of this operator use (§5.5)
     std::uint32_t maker = 0;      // the innermost operator open when it was made (name id)
@@ -146,6 +155,10 @@ public:
     const std::vector<RepeatRecord>& repeats() const noexcept;
     const std::vector<RegionRecord>& regions() const noexcept;
     const std::vector<std::string>& names() const noexcept;
+    const std::vector<TraceBody>& bodies() const noexcept;
+    // The body of a scope (created when the scope has made no allocation yet).
+    std::uint32_t body_of(const MetaAllocationTraceScope& scope);
+    std::uint32_t body_of_serial(std::uint64_t serial, std::size_t alignment, bool capture);
     const std::vector<std::int64_t>& symbol_values() const noexcept;
     std::size_t peak_bytes() const noexcept;
     std::size_t pool_bytes() const noexcept;
@@ -177,7 +190,7 @@ struct AllocationLink {
     bool linked = false;
 };
 // Called by the Meta allocator for every allocation while a PlanTrace records (asked: aligned bytes).
-AllocationLink on_meta_allocate(std::size_t asked);
+AllocationLink on_meta_allocate(std::size_t asked, std::uint64_t body_serial, std::size_t alignment, bool capture);
 void on_meta_free(const AllocationLink& link) noexcept;
 // Whether `state` is the trace recording on this thread now (an allocation of an ended or another thread's
 // trace is not this trace's).

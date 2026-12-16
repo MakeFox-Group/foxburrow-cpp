@@ -99,6 +99,13 @@ struct PlanTrace::State {
     std::unordered_map<const c10::TensorImpl*, LayoutEntry> layouts;
     std::vector<Frame> frames;
     std::vector<std::uint32_t> loose;        // allocations made outside every operator
+    std::vector<TraceBody> bodies;
+    std::unordered_map<std::uint64_t, std::uint32_t> body_ids;
+    std::uint32_t body(std::uint64_t serial, std::size_t alignment, bool capture) {
+        const auto [it, added] = body_ids.try_emplace(serial, static_cast<std::uint32_t>(bodies.size()));
+        if (added) bodies.push_back(TraceBody{serial, alignment, capture});
+        return it->second;
+    }
     bool in_rule = false;
 
     std::uint32_t name_id(std::string_view name) {
@@ -198,7 +205,7 @@ void set_entry(PlanTrace::State& state, const at::Tensor& tensor, Layout layout)
 // Ties an explained allocation to its formula (R2's numeric check included).
 void explain(PlanTrace::State& state, ExprPool& pool, std::uint32_t id, const Dim& bytes) {
     auto& a = state.allocations.at(id);
-    const auto aligned = align_up(bytes, static_cast<std::int64_t>(state.alignment));
+    const auto aligned = align_up(bytes, static_cast<std::int64_t>(state.bodies.at(a.body).alignment));
     if (aligned.traced_value() != a.asked) {
         state.fail("R2: allocation " + std::to_string(id) + " made by " + state.names.at(a.maker) + " asked " +
                    std::to_string(a.asked) + " bytes, its tensor's layout spans " +
@@ -340,6 +347,7 @@ PlanTrace::PlanTrace(std::string label, std::size_t alignment, bool graph_pool)
     active_trace = this;
     context_scope_ = std::make_unique<ExprContextScope>(this);
     meta_ = std::make_unique<MetaAllocationTraceScope>(alignment, graph_pool);
+    state_->body(meta_->serial(), alignment, graph_pool);   // body 0
     recording_state = state_;
     auto callback = at::RecordFunctionCallback(on_begin, on_end)
                         .scopes({at::RecordScope::FUNCTION})
@@ -490,6 +498,16 @@ const std::vector<GuardRecord>& PlanTrace::guards() const noexcept { return stat
 const std::vector<RepeatRecord>& PlanTrace::repeats() const noexcept { return state_->repeats; }
 const std::vector<RegionRecord>& PlanTrace::regions() const noexcept { return state_->regions; }
 const std::vector<std::string>& PlanTrace::names() const noexcept { return state_->names; }
+const std::vector<TraceBody>& PlanTrace::bodies() const noexcept { return state_->bodies; }
+std::uint32_t PlanTrace::body_of(const MetaAllocationTraceScope& scope) {
+    // (a scope that has allocated nothing yet: its alignment and pool never matter, it has no events)
+    const auto it = state_->body_ids.find(scope.serial());
+    if (it != state_->body_ids.end()) return it->second;
+    return state_->body(scope.serial(), 1, false);
+}
+std::uint32_t PlanTrace::body_of_serial(std::uint64_t serial, std::size_t alignment, bool capture) {
+    return state_->body(serial, alignment, capture);
+}
 const std::vector<std::int64_t>& PlanTrace::symbol_values() const noexcept { return state_->symbol_values; }
 std::size_t PlanTrace::peak_bytes() const noexcept { return meta_ ? meta_->peak_bytes() : 0; }
 std::size_t PlanTrace::pool_bytes() const noexcept { return meta_ ? meta_->graph_pool_bytes() : 0; }
@@ -498,13 +516,14 @@ const std::string& PlanTrace::label() const noexcept { return state_->label; }
 
 namespace detail {
 
-AllocationLink on_meta_allocate(std::size_t asked) {
+AllocationLink on_meta_allocate(std::size_t asked, std::uint64_t body_serial, std::size_t alignment, bool capture) {
     AllocationLink link;
     auto state = recording_state;
     if (!state || !state->recording || state->in_rule) return link;
     const auto id = static_cast<std::uint32_t>(state->allocations.size());
     TraceAllocation a;
     a.asked = static_cast<std::int64_t>(asked);
+    a.body = state->body(body_serial, alignment, capture);
     a.maker = state->frames.empty() ? state->name_id("<none>") : state->frames.back().name;
     state->allocations.push_back(a);
     state->push(EventKind::Alloc, id);

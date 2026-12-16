@@ -57,6 +57,7 @@
 
 namespace foxburrow {
 struct MetaAllocationTraceState {
+    std::uint64_t serial = 0;   // MetaAllocationTraceScope::serial
     std::size_t live = 0, peak = 0, alignment = 1, allocations = 0, allocated = 0;
     std::size_t graph_pool = 0, graph_slots = 0;
     bool capture = false;
@@ -155,7 +156,7 @@ public:
             PlanStructureScope::raw("a" + std::to_string(requested) + "/" + std::to_string(bytes));
         if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
         auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
-        allocation->plan_link = plan::detail::on_meta_allocate(requested);
+        allocation->plan_link = plan::detail::on_meta_allocate(requested, trace.serial, trace.alignment, trace.capture);
         trace.live += bytes;
         trace.peak = std::max(trace.peak, trace.live);
         return {nullptr, allocation.release(), &delete_allocation, c10::Device(c10::DeviceType::Meta)};
@@ -1187,6 +1188,8 @@ MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool g
         throw std::invalid_argument("Meta trace alignment must be a power of two");
     if (!preparation_meta_allocator_installed)
         throw std::logic_error("Meta allocator tracing was not initialized before planning");
+    static std::atomic<std::uint64_t> next_serial{1};
+    state_->serial = next_serial.fetch_add(1, std::memory_order_relaxed);
     state_->alignment = alignment;
     state_->capture = graph_pool;
     active_meta_trace = state_;
@@ -1355,6 +1358,7 @@ std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return
 std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return state_->allocated; }
 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->graph_pool; }
+std::uint64_t MetaAllocationTraceScope::serial() const noexcept { return state_->serial; }
 MetaPoolState current_meta_pool_state() {
     if (!active_meta_trace || !active_meta_trace->capture)
         throw std::logic_error("tile replay requires a managed Meta workspace pool");

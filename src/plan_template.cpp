@@ -582,6 +582,7 @@ private:
             use.geometry.push_back(d.is_symbolic() ? d.expr() : out_.pool_.constant(d.traced_value()));
         use.flags = u.flags;
         use.workspace_count = static_cast<std::uint32_t>(u.workspaces.size());
+        use.choice = u.choice;
         for (std::size_t k = 0; k < out_.drafts_.size(); ++k)
             if (out_.drafts_[k].traced_plan && out_.drafts_[k].traced_plan == u.plan)
                 use.draft = static_cast<std::uint32_t>(k);
@@ -1063,6 +1064,11 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         // (a zero-byte workspace makes no allocation, so the trace never recorded one)
         for (const auto bytes : prepared[u]->workspaces)
             if (bytes) workspaces[u].push_back(bytes);
+        if (prepared[u]->choice != use.choice) {
+            result.reason = "operator " + use.kind + " chooses kernel " + std::to_string(prepared[u]->choice) +
+                            " at this geometry, " + std::to_string(use.choice) + " at the trace";
+            return result;
+        }
         if (workspaces[u].size() != use.workspace_count) {
             result.reason = "operator " + use.kind + " makes " + std::to_string(workspaces[u].size()) +
                             " workspaces at this geometry, " + std::to_string(use.workspace_count) + " at the trace";

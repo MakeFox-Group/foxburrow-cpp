@@ -27,6 +27,9 @@ struct PreparedUse {
     std::vector<std::size_t> workspaces;       // bytes as the operator asks them (aligned by the caller)
     double compute_operations = 0.0;           // one execution's
     std::uint64_t invocations = 1;             // kernel launches one execution counts
+    // Which kernel the operator chose for this geometry, as a number that changes whenever what it
+    // allocates or how its output is laid out changes (0 for an operator with one way to run).
+    std::int64_t choice = 0;
     // Adds the prepared operator to a plan (once: a plan lists each prepared operator one time).
     std::function<void(StageResourcePlan&)> attach;
     // The prepared operator itself (ConvolutionPlan, AttentionPlan, ...), for the caller that executes on
@@ -50,6 +53,23 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
 // PlanTrace (if any), prepares the operator, attaches it to the scope's plan, makes its workspaces through
 // the scope (so the trace counts them as the use's), and adds its invocations and compute to the plan.
 // Returns the prepared use and its workspace tensors (keep them alive for the workspace's real scope).
+// The general form: the use stays open while the operator's own Meta execution runs, so the workspaces it
+// makes through MetaOperatorPlanningScope (in the native order, between its outputs) are the use's. The
+// preparer must report exactly those workspaces. Totals and the plan attachment happen at construction.
+class OperatorUseScope {
+public:
+    OperatorUseScope(const std::string& kind, const Shape& geometry, std::vector<std::int64_t> flags);
+    ~OperatorUseScope();
+    OperatorUseScope(const OperatorUseScope&) = delete;
+    OperatorUseScope& operator=(const OperatorUseScope&) = delete;
+    const PreparedUse& prepared() const noexcept { return *prepared_; }
+    const std::shared_ptr<const PreparedUse>& shared() const noexcept { return prepared_; }
+private:
+    std::shared_ptr<const PreparedUse> prepared_;
+    std::uint32_t use_ = 0;
+    bool recorded_ = false;
+};
+
 struct TracedUse {
     std::shared_ptr<const PreparedUse> prepared;
     std::vector<at::Tensor> workspaces;

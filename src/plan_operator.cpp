@@ -99,27 +99,36 @@ std::size_t operator_cache_entries() {
     return n;
 }
 
-TracedUse trace_use(const std::string& kind, const Shape& geometry, std::vector<std::int64_t> flags) {
+OperatorUseScope::OperatorUseScope(const std::string& kind, const Shape& geometry, std::vector<std::int64_t> flags) {
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("plan: a library operator planned outside MetaOperatorPlanningScope");
     auto* trace = PlanTrace::active();
-    std::uint32_t use = 0;
-    if (trace) use = trace->begin_use(kind, geometry, flags, &scope->plan());
-    TracedUse out;
     const auto values = traced_values(geometry);
     {
         MetaAllocationTracePause descriptors;   // (descriptor queries allocate no plan storage)
-        out.prepared = prepare_use(kind, scope->cuda_index(), values, flags);
+        prepared_ = prepare_use(kind, scope->cuda_index(), values, flags);
+    }
+    if (trace) {
+        use_ = trace->begin_use(kind, geometry, std::move(flags), &scope->plan());
+        recorded_ = true;
+        trace->note_use_totals(use_, prepared_->invocations, prepared_->compute_operations, prepared_->choice);
     }
     auto& plan = scope->plan();
-    if (out.prepared->attach) out.prepared->attach(plan);
-    out.workspaces = scope->workspaces(out.prepared->workspaces);
-    plan.operator_invocations += out.prepared->invocations;
-    plan.compute_operations += out.prepared->compute_operations;
-    if (trace) {
-        trace->note_use_totals(use, out.prepared->invocations, out.prepared->compute_operations);
-        trace->end_use(use);
-    }
+    if (prepared_->attach) prepared_->attach(plan);
+    plan.operator_invocations += prepared_->invocations;
+    plan.compute_operations += prepared_->compute_operations;
+}
+
+OperatorUseScope::~OperatorUseScope() {
+    if (!recorded_) return;
+    if (auto* trace = PlanTrace::active()) trace->end_use(use_);
+}
+
+TracedUse trace_use(const std::string& kind, const Shape& geometry, std::vector<std::int64_t> flags) {
+    OperatorUseScope use(kind, geometry, std::move(flags));
+    TracedUse out;
+    out.prepared = use.shared();
+    out.workspaces = MetaOperatorPlanningScope::current()->workspaces(out.prepared->workspaces);
     return out;
 }
 

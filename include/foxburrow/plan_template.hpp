@@ -144,6 +144,9 @@ struct ProgramUse {
     // The workspaces the operator made at the trace. A geometry whose prepared operator makes another
     // number (a kernel choice: split-KV buffers, a cuBLASLt algorithm) is not served by this variant.
     std::uint32_t workspace_count = 0;
+    // The prepared operator's kernel choice at the trace (backend, input copies, ...): a geometry whose
+    // operator chooses otherwise allocates otherwise, and is not served by this variant.
+    std::int64_t choice = 0;
 };
 
 struct Program {

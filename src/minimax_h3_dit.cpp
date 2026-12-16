@@ -4,6 +4,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
+#include "foxburrow/model_source.hpp"
 #include "foxburrow/lora_linear_attach.hpp"   // LyCORIS / full-delta adapters
 #include "foxburrow/fused_norm.hpp"
 
@@ -916,6 +917,14 @@ std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
         vdn_extra = std::max({2 * T * E + 3 * T, 5 * T * E, 2 * T * E + 4 * bank});
     }
     return block_peak + fbcache_hist + vdn_extra + (256ull << 20);
+}
+
+MinimaxH3Config MinimaxH3DiTImpl::config_from_source(const ModelSource& source) {
+    static const std::string blob = "blocks.0.mlp.fc2.comfy_quant";
+    if (!source.header().get(blob)) return config_from_file(source.header());
+    // (the whole index, and the blob's bytes alone: a few hundred bytes of data)
+    const auto file = SafetensorsFile::open_selected(source.path(), {blob}, std::nullopt, {});
+    return config_from_file(WeightSource(*file));
 }
 
 MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {

@@ -929,7 +929,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const auto source = bundle.text_encoder ? bundle.text_encoder : ModelSource(h3_text_path());
     if (const auto hit = h3_text_embedding_lookup(h3_text_embedding_key(req, source)))
         result->cached_text = H3TextEmbeddingSnapshot{hit->states, hit->tags};
-    const auto config = MinimaxH3DiTImpl::config_from_file(bundle.primary.header());
+    const auto config = MinimaxH3DiTImpl::config_from_source(bundle.primary);
     // The pictures of the request, decoded once. A two-pass request sizes them
     // twice, once per pass.
     std::vector<torch::Tensor> key_images, ref_images;

@@ -431,7 +431,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             plan.resident_weights_bytes = layout.bytes;
             plan.resident_load_layouts.push_back({"h3-video-vae", layout.hash, layout.bytes});
             std::vector<torch::Tensor> rows;
-            const auto config = MinimaxH3DiTImpl::config_from_file(prepared->bundle.primary.header());
+            const auto config = MinimaxH3DiTImpl::config_from_source(prepared->bundle.primary);
             // Each pass's keyframes, then its ref2va references, as
             // stage_image_encode runs them.
             const auto encode_pass = [&](const PreparedH3Inputs& pass) {

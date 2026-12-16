@@ -64,6 +64,7 @@
 namespace foxburrow {
 
 class Weights;
+class ModelSource;
 
 // Frame-count geometry. H3 accepts 17n+5 latent-domain frames; the VAE is 4x
 // temporally causal, so this is the constraint the caller must satisfy.
@@ -319,6 +320,12 @@ public:
     // pruned/curve form differs from the reference defaults in time_embed_dim
     // (8, not 2688) and carries adaln_t_table instead of a time embedder.
     static MinimaxH3Config config_from_file(const WeightSource& f);
+    // The same, for a file named by a source, WITHOUT reading its weights: the
+    // header gives every shape, and the one tensor whose bytes the config needs
+    // (layer 0's fc2 comfy_quant blob, on grouped-int8 files that carry one) is
+    // read alone. For the callers that hold only the header (planning, request
+    // preparation): config_from_file on a header-only open throws on that blob.
+    static MinimaxH3Config config_from_source(const ModelSource& source);
     static MinimaxH3Config config_from_file(const SafetensorsFile& f) {
         return config_from_file(WeightSource(const_cast<SafetensorsFile&>(f)));
     }

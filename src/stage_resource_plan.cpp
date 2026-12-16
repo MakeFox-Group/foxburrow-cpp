@@ -357,7 +357,7 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
         if (input.device() == card.device()) {
             const auto storage = input.storage();
             if (retained.insert(storage.unsafeGetStorageImpl()).second)
-                retained_bytes = checked_resource_add(retained_bytes, storage.nbytes());
+                retained_bytes = checked_resource_add(retained_bytes, aligned_device_tensor_bytes(storage.nbytes()));
         } else if (input_device(card, index) == card.device()) {
             // Distinct bus inputs may be separate views of one source. Each
             // migration produces its own contiguous destination tensor.

@@ -255,8 +255,20 @@ std::string moss_full_precision_identity(const MossFullPrecision& full) {
 bool moss_edit_available() {
     const auto& settings = moss_settings();
     if (settings.dir.empty() || settings.edit_adapter.empty()) return false;
-    std::error_code error;   // (an unreadable path is an absent adapter, never a throw: plan keys ask too)
-    return std::filesystem::exists(settings.dir / settings.edit_adapter, error);
+    // (an unreadable path is an absent adapter, never a throw: plan keys ask too; but never silently: each
+    // distinct fault is logged once)
+    std::error_code error;
+    const auto path = settings.dir / settings.edit_adapter;
+    const bool found = std::filesystem::exists(path, error);
+    if (error && error != std::errc::no_such_file_or_directory) {
+        static std::mutex mutex;
+        static std::set<std::string> logged;
+        const auto message = path.string() + ": " + error.message();
+        std::lock_guard lock(mutex);
+        if (logged.insert(message).second)
+            spdlog::error("[moss] the edit adapter cannot be read, so MOSS /edit is unavailable: {}", message);
+    }
+    return found;
 }
 
 int moss_baked_steps(const ModelSource& dit) {
@@ -2204,7 +2216,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
             negative_bytes += (block.keys.defined() ? block.keys.nbytes() : 0) + (block.values.defined() ? block.values.nbytes() : 0);
         }
         spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward: {} MiB of keys and values ({}){}",
-                     references.size(), refs->tokens, bytes >> 20,
+                     references.size(), refs->tokens.scalar().as_scalar_argument(), bytes >> 20,
                      reference_cache.blocks.empty() || !reference_cache.blocks.front().keys.defined()
                          ? "-" : c10::toString(reference_cache.blocks.front().keys.scalar_type()),
                      negative_bytes ? ", and " + std::to_string(negative_bytes >> 20) + " MiB for the negative branch" : "");

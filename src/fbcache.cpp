@@ -33,11 +33,14 @@ torch::Tensor mean_abs(const torch::Tensor& a, const torch::Tensor& b) {
     if (per_row <= 0) return whole(a, b);
     const auto step = plan::max(Dim(1), plan::floordiv(Dim(kMeanAbsElements), per_row));
     if (rows <= step) return whole(a, b);
+    // (accumulated in place into the first piece's result: every later piece frees only its own, so the
+    // middle pieces are alike and a template serves every piece count)
     torch::Tensor total;
     fb::plan_chunks("fbcache_mean_abs", rows, step, [&](const Dim& at, const Dim& count) {
         const auto part = whole(fb::narrow(a, 0, at, count), b.defined() ? fb::narrow(b, 0, at, count) : b)
                         * (count.scalar().as_double() / rows.scalar().as_double());
-        total = total.defined() ? total + part : part;
+        if (total.defined()) total.add_(part);
+        else total = part;
     });
     return total;
 }

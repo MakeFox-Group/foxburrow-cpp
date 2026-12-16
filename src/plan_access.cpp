@@ -400,7 +400,7 @@ Dim output_bytes(const std::vector<at::Tensor>& outputs) {
 }
 
 void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
-                  const std::vector<at::Tensor>& outputs, const Dim& retained_input) {
+                  const std::vector<at::Tensor>& outputs) {
     auto* trace = PlanTrace::active();
     const auto output = output_bytes(outputs);
     Dim pool(static_cast<std::int64_t>(scope.graph_pool_bytes()));
@@ -433,8 +433,6 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
             }
         }
     }
-    if (retained_input.is_symbolic() || retained_input.traced_value() != 0)
-        draft.set(PlanField::retained_input_bytes, draft.get(PlanField::retained_input_bytes) + retained_input);
     draft.set(PlanField::output_bytes, output);
     draft.set(PlanField::workspace_reuse_bytes, pool);
     draft.set(PlanField::library_workspace_bytes, library);

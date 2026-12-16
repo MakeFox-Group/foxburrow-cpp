@@ -1096,7 +1096,8 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
             // with noise mixed back in.
             ax = fb::randn(fb::shape(ax), gen, audio_options) * sig.front() + ax * (1.0 - sig.front());
             spdlog::info("[ltx] second stage: latent {}x{} -> {}x{}, {} steps from sigma {}",
-                         geo.blh, geo.blw, sh, sw, steps, sig.front());
+                         geo.blh, geo.blw, sh.scalar().as_scalar_argument(), sw.scalar().as_scalar_argument(),
+                         steps, sig.front());
         } else {
             // Audio latents are denoised alongside the video and then thrown away.
             // This model is an AV transformer: every block feeds an audio-to-video

@@ -607,6 +607,13 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   of a plan's Meta stand-ins are clones (transfer_prepared_tensor is the identity on Meta: the copies were
   uncharged); the streamed projection's Meta tiles are one plan_chunks repeat (96 unrolled passes); the
   negative join decides each prompt's padding once; the mask's contiguity is keyed; one real-token check.
+- DONE (12-16) audit of the LTX DiT templating (319977ee, bcc687c4), every finding fixed: a Dim handed to spdlog
+  (no formatter: ltx_pipeline.cpp did not compile; Dims are logged as `.scalar().as_scalar_argument()`, the MOSS
+  reference log too); the generic retained-input term aligns each storage as the removed LTX term did; the MOSS
+  edit-adapter probe logs each distinct read fault once (it still answers "absent", which the plan keys read);
+  fbcache's chunked mean accumulates in place (each middle piece frees only its own: the template serves every
+  piece count); an LTX trace that reads the CUDA-graph capture layout is the exact tier's; finish_trace's
+  unused retained-input parameter and the unused interleaved rotary removed.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

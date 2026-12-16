@@ -70,19 +70,6 @@ torch::Tensor rms_norm_plain(const torch::Tensor& x, double eps) {
     return rms_norm_w(x, torch::Tensor{}, eps);
 }
 
-// Interleaved rotary: view the last dim as pairs, rotate each pair.
-//   t1,t2 = unbind(pairs);  rot = [-t2, t1];  out = x*cos + rot*sin
-// This is model.py's DEFAULT (apply_interleaved_rotary_emb); a split variant
-// exists behind freqs_cis[2] and is not what this checkpoint uses.
-torch::Tensor apply_rope_interleaved(const torch::Tensor& x,
-                                     const torch::Tensor& cos_f,
-                                     const torch::Tensor& sin_f) {
-    auto pairs = fb::reshape(x, {fb::dim(x, 0), fb::dim(x, 1), plan::floordiv(fb::dim(x, 2), 2), 2});
-    auto t1 = pairs.select(-1, 0), t2 = pairs.select(-1, 1);
-    auto rot = fb::reshape(torch::stack({-t2, t1}, -1), fb::shape(x));
-    return x * cos_f + rot * sin_f;
-}
-
 // The feed-forward, out(gelu(in(y))) for y [B, N, D], kFeedForwardTokens
 // tokens at a time.
 //
@@ -1758,11 +1745,11 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     // A plan's trace (Meta) needs the capture layout only for the graph
     // alternative (the planner serves a key with it from the exact tier): the
     // plain sizes below pin a template to the job's, so a trace that cannot be
-    // captured skips them. (With the toggle on, a two-stage request's trace still
-    // reads them: the toggle is off in production.)
+    // captured skips them, and one that reads them is the exact tier's.
     if (x_in.is_meta() && (!ltx_cuda_graph_enabled() || cfg_.stream_blocks
                            || (foxburrow::current_fbcache() && foxburrow::current_fbcache()->active)))
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate, cond_tokens_dim, cond_sigma);
+    if (x_in.is_meta()) fb::exact_only("the LTX CUDA-graph capture layout (plain sizes)");
     // (the capture's layout: plain numbers)
     const auto plain = [](const torch::Tensor& t) {
         std::vector<int64_t> sizes;

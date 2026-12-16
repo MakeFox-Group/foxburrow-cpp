@@ -83,8 +83,8 @@ LtxVaeShape ltx_vae_shape(const ModelSource& source, c10::ScalarType dtype);
 struct LtxVaeTiling { int tile = 0, frames = 0; };
 std::vector<LtxVaeTiling> ltx_vae_tilings(const torch::Tensor& latent);
 // One alternative, filling `plan` (which outlives the plan_stage call: draft_of). `input`: the trace's Meta
-// input (fb::meta_input with the template's sizes, or fb::meta_like). An encode (`base_guide`: also the half-size guide of a two-stage request, ltx_encode_guide) takes
-// no tiling and no crop; a decode's frames are cropped to out_height x out_width (ltx_crop_frames; 0: not).
+// input (fb::meta_input with the template's sizes, or fb::meta_like). An encode (`base_guide`: also the
+// half-size guide of a two-stage request, ltx_encode_guide) takes no tiling and no crop; a decode's frames are cropped to out_height x out_width (ltx_crop_frames; 0: not).
 plan::PlanDraft ltx_vae_plan_draft(const LtxVaeShape& shape, const Gpu& card, const torch::Tensor& input,
     bool encode, bool base_guide, const plan::Dim& out_height, const plan::Dim& out_width,
     LtxVaeTiling tiling, StageResourcePlan& plan);

@@ -415,6 +415,28 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   `tconv_act2` requires CUDA, so planning H3 with the VDN INI switch on throws. VDN is off in prod.
 - OWED (§11 step 1): the size-read AST check (S1) was not written yet: a clang-query CMake target over the
   traced files, failing on `.size(`/`.sizes()` reads outside fb:: and validity-only TORCH_CHECKs.
+- DONE (12-16) shared key helpers: `LayoutHash::add(header)` / `add(Weights)` (every tensor's name, shape,
+  dtype, in name order); `PlanRequest::size` (S3 as one rule: 0 and 1 are key counts, anything else a symbol)
+  and `PlanRequest::tensor` (dtype, rank, contiguity in the key; each size through `size`), read back in the
+  trace with `PlanSize::in` / `dims_of`.
+- DONE (12-16) H3 on plan_stage (h3_resource_plan.cpp): typed keys (layouts of the DiT, LoRAs, adaLN grid,
+  upscaler, Veda predictor, VDN files; the settings that pick code; sampler class, step count, which sigmas
+  are zero). The DiT is templated: its inputs are `meta_input`s at the symbols, its pack is built on Meta from
+  the symbols (text run ends, LT/LH/LW, audio length, reference grids), the weights load under
+  PlanTracePause + MetaAllocationTracePause (constant work, never in the stage's pool, as before). The video
+  VAE decode, image encode, audio decode and text encode keep their traces and are on the exact tier with
+  complete keys (every size a binding) until their model code is on Dims. `prewarm_h3_dit_resource_plan` and
+  its stage wiring are deleted. `h3_keyframe_frames` is the one copy of the keyframe rule.
+- DECISION (12-16): the short-video "stay resident when it fits" rule and the retained-component identity
+  are per job and run in `finish`; `placeable_vram` (a live card figure) left the key. The trace always
+  returns the resident alternative first and the streamed ones after it.
+- DECISION (12-16): H3's step count is a key field, not a symbol. FBCache's warmup and final-step rails and
+  the samplers' first/last-step branches make the passes differ, so the step loop is not one repeated body;
+  the step counts a burrow sees are few. Revisit when the samplers' loops are `plan_repeat`.
+- RULE (12-16): a plan object handed to `draft_of` must stay alive until the family's trace callback returns,
+  and two alternatives' plan objects must be alive at the same time (their addresses identify their uses).
+- TO MEASURE in testing: `key_layout` hashes a whole header per planning call (the 20B DiT has thousands of
+  tensors); memoise by the source's identity if it shows in the placement path's time.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

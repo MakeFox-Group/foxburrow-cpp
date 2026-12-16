@@ -724,47 +724,15 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
         throw std::logic_error("tagger planning requires its prepared source and valid image geometry");
     const auto grid = jtp3_grid_for_image(static_cast<int>(image_height), static_cast<int>(image_width),
         kJTP3PatchSize, kJTP3MaxSeqLen);
-    const auto workspace_limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(grid.first) +
-        ":" + std::to_string(grid.second) + ":" + std::to_string(workspace_limit) + ":" +
-        std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
-        std::to_string(at::globalContext().allowTF32CuDNN());
-    // Per device, by key: a plan for each token grid asked for. (It held one
-    // plan a device, so a caller that asks for several grids left only its
-    // last one behind and the next ordinary tag job replayed its own again.)
-    //
-    // A grid that is not here is planned by the caller, which for a tag job
-    // is the scheduler's thread (SchedulerDriver::place_tag_stage). That is
-    // affordable, and measured: the seat's sizing plans every grid there is
-    // (tagger_seat_budget, about 5,000 of them) in about 640 ms on glucose,
-    // 0.13 ms a grid. It is why the sizing does not fill this cache, and why
-    // the cache may be emptied when it is full.
-    using Cached = std::map<std::string, StageResourcePlan>;
-    static constexpr std::size_t kCachedPlans = 64;   // a bound on the map, far above the grids in use
-    static std::mutex cache_mutex;
-    static std::map<int, Cached> device_cache;
-    {
-        std::lock_guard lock(cache_mutex);
-        const auto device = device_cache.find(card.cuda_index());
-        const auto found = device == device_cache.end() ? Cached::iterator{} : device->second.find(cache_key);
-        if (device != device_cache.end() && found != device->second.end()) {
-            auto result = found->second;
-            result.retained_components = {prepared->key()};
-            result.prepared_models = {prepared};
-            return result;
-        }
-    }
-    auto plan = plan_tagger_grid(model, prepared, card, grid);
-    auto cached = plan;
-    cached.prepared_models.clear();
-    Cached retired;   // (destroyed outside the lock)
-    {
-        std::lock_guard lock(cache_mutex);
-        auto& entries = device_cache[card.cuda_index()];
-        if (entries.size() >= kCachedPlans) retired.swap(entries);
-        entries.insert_or_assign(cache_key, std::move(cached));
-    }
-    return plan;
+    // A plan for each token grid asked for, from the burrow-wide cache. A grid not yet there is planned by
+    // the caller, which for a tag job is the scheduler's thread (SchedulerDriver::place_tag_stage). That is
+    // affordable, and measured: the seat's sizing plans every grid there is (tagger_seat_budget, about 5,000
+    // of them) in about 640 ms on glucose, 0.13 ms a grid; it is why the sizing does not fill the cache.
+    auto plans = shared_model_plans("tag", "tagger", prepared, card,
+        "grid=" + std::to_string(grid.first) + "x" + std::to_string(grid.second), [&] {
+            return std::vector<StageResourcePlan>{plan_tagger_grid(model, prepared, card, grid)};
+        });
+    return std::move(plans.front());
 }
 
 namespace {

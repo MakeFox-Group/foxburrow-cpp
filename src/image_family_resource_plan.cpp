@@ -1,6 +1,7 @@
 #include "foxburrow/image_family_resource_plan.hpp"
 
 #include "foxburrow/component_id.hpp"
+#include "foxburrow/anima_image.hpp"
 #include "foxburrow/anima_text.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/moss_pipeline.hpp"
@@ -21,6 +22,51 @@
 
 namespace foxburrow {
 namespace {
+
+// What a shared image plan's key adds for the parts of a job the builders read beyond its settings
+// (generate_plan_signature): a tensor's layout, the prepared Anima prompt layout (every prompt's lengths,
+// the schedules, the regions), the prepared source picture (its size, crop box and tensors), the stage's
+// model reference (named in the plans' component keys).
+void key_layout(std::ostream& key, const torch::Tensor& tensor) {
+    key << ":t" << tensor.defined();
+    if (!tensor.defined()) return;
+    key << ':' << static_cast<int>(tensor.scalar_type());
+    for (const auto extent : tensor.sizes()) key << ',' << extent;
+    for (const auto stride : tensor.strides()) key << '/' << stride;
+}
+void key_anima_text(std::ostream& key, const PreparedAnimaText& text) {
+    key << ":anima-text:" << text.prompts.size() << ':' << text.positive << ':' << text.negative
+        << ':' << text.qwen_tokens << ':' << text.t5_tokens << ':' << text.regional << ':' << text.composable;
+    for (const auto& prompt : text.prompts)
+        key << ",p" << prompt.qwen_ids.size() << '/' << prompt.t5_ids.size() << '/' << prompt.t5_weights.size()
+            << '@' << prompt.qwen_offset << '/' << prompt.t5_offset;
+    for (const auto* schedule : {&text.base, &text.hires}) {
+        key << '|' << schedule->steps;
+        for (const auto& [end, index] : schedule->positive) key << ",+" << end << '/' << index;
+        for (const auto& [end, index] : schedule->negative) key << ",-" << end << '/' << index;
+    }
+    key << ":regions:" << text.regions.regions.size() << ':' << text.regions.has_per_region_neg
+        << ':' << !text.regions.base_prompt.empty() << ':' << text.regions.base_ratio;
+    for (const auto& region : text.regions.regions)
+        key << ",r" << region.x0 << '/' << region.y0 << '/' << region.x1 << '/' << region.y1
+            << '/' << !region.negative.empty();
+    for (const auto index : text.region_prompts) key << ",i" << index;
+    key << ":base:" << (text.base_prompt ? static_cast<long long>(*text.base_prompt) : -1LL);
+    for (const auto& [weight, index] : text.composable_prompts) key << ",c" << weight << '/' << index;
+}
+void key_anima_image(std::ostream& key, const PreparedAnimaImage* image) {
+    key << ":anima-image:" << (image != nullptr);
+    if (!image) return;
+    key << ':' << image->width << 'x' << image->height << ':' << image->box.full_res << ':' << image->box.x1
+        << ',' << image->box.y1 << ',' << image->box.x2 << ',' << image->box.y2;
+    for (const auto* tensor : {&image->original, &image->cropped, &image->mask_original, &image->mask_cropped})
+        key_layout(key, *tensor);
+}
+void key_reference(std::ostream& key, const Stage& stage) {
+    const auto reference = stage.model_ref();
+    key << ":ref:" << static_cast<int>(reference.family) << ':' << static_cast<int>(reference.subkind)
+        << ':' << std::quoted(reference.label);
+}
 using Shape = std::vector<std::int64_t>;
 
 std::vector<SlotTensor> text_layer_layout(const Qwen3Geometry& geometry, c10::ScalarType dtype) {
@@ -215,14 +261,18 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     const auto factors = prepared.text_lora_factors ? prepared.text_lora_factors->snapshot() : nullptr;
     // The replay is cached per card and prompt layout; prepared host owners
     // are attached to the returned copies, never retained by the cache.
+    // A shared key (2026-12-16): text_plans reads the family, the text encoder's contents, the prompt
+    // lengths (every Anima prompt's, or the one prompt's tokens), the LoRA factors and the stage's model
+    // reference.
     std::ostringstream key;
+    key << std::setprecision(17);
     key << card.cuda_index() << ":explicit-text:" << static_cast<int>(dtype) << ':' << max_depth
-        << ':' << prepared.bundle.text_encoder.content_tag();
-    if (prepared.anima_text)
-        key << ':' << prepared.anima_text->prompts.size() << ':' << prepared.anima_text->qwen_tokens
-            << ':' << prepared.anima_text->t5_tokens;
+        << ':' << static_cast<int>(prepared.family) << ':' << prepared.bundle.text_encoder.content_tag()
+        << ":tokens:" << prepared.text_tokens.size();
+    key_reference(key, stage);
+    if (prepared.anima_text) key_anima_text(key, *prepared.anima_text);
     if (factors) key << ':' << factors->key().hash.digest.hex();
-    auto plans = stage.cached_resource_plans(key.str(), [&] {
+    auto plans = shared_resource_plans({"image", stage.op_tag(), card.cuda_index(), ""}, key.str(), [&] {
         return text_plans(stage, card, prepared, dtype, max_depth, factors.get());
     });
     if (factors)
@@ -255,10 +305,19 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         if (source) key << ':' << source.content_tag();
     key << ':' << prepared->text_tokens.size();
     if (factors) key << ':' << factors->key().hash.digest.hex();
-    for (const auto& tensor : inputs) {
-        key << ':' << static_cast<int>(tensor.scalar_type());
-        for (const auto extent : tensor.sizes()) key << ',' << extent;
-    }
+    // A shared key (2026-12-16): besides the above, the builders read the job's settings, the prepared
+    // prompt layout and source picture, the stage's inputs and its model reference.
+    key << std::setprecision(17);
+    for (const auto& tensor : inputs) key_layout(key, tensor);
+    key_reference(key, stage);
+    const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
+    if (!owner) throw std::logic_error("image resource planning lost its owning job");
+    key << ":request:" << generate_plan_signature(owner->params());
+    if (prepared->anima_text) key_anima_text(key, *prepared->anima_text);
+    const auto storage = stage.retain_host_preparation();
+    key_anima_image(key, storage ? storage->anima_image.get() : nullptr);
+    const SharedPlanName name{"image", stage.op_tag(), card.cuda_index(),
+                              "width=" + std::to_string(width) + " height=" + std::to_string(height)};
     if (prepared->family == ModelFamily::Moss) {
         // The prepared masters and factors identify the representation; the
         // geometry, prompt layout and inputs are in the key above.
@@ -298,14 +357,11 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             for (const auto& [weight, index] : text.composable_prompts) key << ",c" << weight << '/' << index;
             for (const auto& prompt : text.prompts) key << ",t" << prompt.ids.size() << (prompt.bias.empty() ? "" : "b");
         }
-        auto moss_plans = stage.cached_resource_plans(key.str(), [&] {
-            const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
-            if (!owner) throw std::logic_error("MOSS resource planning lost its owning job");
+        auto moss_plans = shared_resource_plans(name, key.str(), [&] {
             auto request = owner->params();
             request.prepared_host = prepared;
             request.resolved_loras = prepared->loras;
-            if (const auto storage = stage.retain_host_preparation())
-                request.prepared_anima_image = storage->anima_image;
+            if (storage) request.prepared_anima_image = storage->anima_image;
             return MossPipeline::resource_plans(stage, card, inputs, request, width, height);
         });
         // The prepared masters (and the DiT's LoRA factors) ride each attempt's
@@ -323,15 +379,13 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             if (factors_moss) owners.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors_moss));
         }
         for (auto& plan : moss_plans)
-            for (const auto& owner : owners) plan.prepared_models.push_back(owner);
+            for (const auto& held : owners) plan.prepared_models.push_back(held);
         return moss_plans;
     }
-    auto plans = stage.cached_resource_plans(key.str(), [&] {
+    auto plans = shared_resource_plans(name, key.str(), [&] {
         if (stage.op_tag().find("text_encode") != std::string::npos)
             return text_plans(stage, card, *prepared, dtype, max_depth, factors.get());
         if (prepared->family == ModelFamily::Anima) {
-            const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
-            if (!owner) throw std::logic_error("Anima resource planning lost its owning job");
             auto request = owner->params();
             request.prepared_host = prepared;
             request.resolved_loras = prepared->loras;
@@ -340,8 +394,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             // Planning without them threw "Anima image GPU stage has no
             // CPU-prepared inputs" for EVERY Anima img2img: 0 of 29 finished
             // across the fleet on 2026-09-22.
-            if (const auto storage = stage.retain_host_preparation())
-                request.prepared_anima_image = storage->anima_image;
+            if (storage) request.prepared_anima_image = storage->anima_image;
             return AnimaPipeline::resource_plans(stage, card, inputs, request, width, height);
         }
         StageResourcePlan pending;

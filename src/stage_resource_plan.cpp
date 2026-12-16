@@ -1,4 +1,9 @@
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/content_digest.hpp"
+#include "foxburrow/model_base.hpp"
+#include <ATen/Context.h>
+#include "foxburrow/pipeline.hpp"
+#include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/cuda_thread.hpp"
 
@@ -18,6 +23,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -107,7 +113,7 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
     bool listed = false;
     {
         std::unique_lock lock(mu_);
-        if (unshared_.count(key)) {
+        if (unshared_.count(std::hash<std::string>{}(key))) {
             // (a key that does not determine its plans: built for this call alone)
             lock.unlock();
             auto plans = builder();
@@ -120,6 +126,7 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
             entry->used = ++clock_;
             found_as.reused = entry->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
             if (found_as.reused) found_as.reuses = ++entry->reuses;
+            found_as.checked = entry->checked;
         } else {
             producer = std::make_shared<std::promise<std::shared_ptr<const Plans>>>();
             entry = std::make_shared<Entry>();
@@ -161,10 +168,21 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
     return *entry->ready.get();
 }
 
+void ResourcePlanCache::checked(const std::string& key) {
+    std::lock_guard lock(mu_);
+    if (const auto found = entries_.find(key); found != entries_.end()) found->second->checked = true;
+}
+
 void ResourcePlanCache::unshare(const std::string& key) {
     std::lock_guard lock(mu_);
     entries_.erase(key);
-    unshared_.insert(key);
+    const auto hash = std::hash<std::string>{}(key);
+    if (!unshared_.insert(hash).second) return;
+    unshared_order_.push_back(hash);
+    if (maximum_ && unshared_order_.size() > maximum_) {
+        unshared_.erase(unshared_order_.front());
+        unshared_order_.erase(unshared_order_.begin());
+    }
 }
 
 std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
@@ -176,11 +194,13 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
     const auto cache_key = std::string(name.family) + ':' + name.op + ':' + key;
     ResourcePlanCache::Lookup lookup;
     auto plans = cache.get(cache_key, builder, &lookup);
-    // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan; its first
-    // reuse and every 64th after it rebuild and compare the byte figures the
-    // allocator will enforce. A mismatch means the key is too loose: log it
-    // loudly, use the fresh build, and never share that key again.
-    const bool verify = lookup.reused && (lookup.reuses == 1 || lookup.reuses % 64 == 0);
+    // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan; its reuses
+    // until one rebuild has matched, and every 64th after, rebuild and compare
+    // the byte figures the allocator will enforce. A mismatch means the key is
+    // too loose: log it loudly, use the fresh build, never share that key again.
+    // (A builder whose plan follows live state -- the video encoder's NVENC
+    // pool -- is never a shared plan: it would mismatch with a correct key.)
+    const bool verify = lookup.reused && (!lookup.checked || lookup.reuses % 64 == 0);
     std::string_view outcome = lookup.built ? "build" : "reuse";
     if (verify) {
         std::optional<std::vector<StageResourcePlan>> fresh;
@@ -201,7 +221,7 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
                     && a.retained_input_bytes == b.retained_input_bytes && a.external_bytes == b.external_bytes;
             };
             bool equal = fresh->size() == plans.size();
-            std::string diff;
+            std::string diff = equal ? std::string() : "the alternatives differ in number";
             for (std::size_t i = 0; equal && i < plans.size(); ++i) {
                 equal = same_bytes(plans[i], (*fresh)[i]);
                 if (!equal) {
@@ -222,6 +242,8 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
                 cache.unshare(cache_key);
                 plans = std::move(*fresh);
                 outcome = "reuse+mismatch";
+            } else {
+                cache.checked(cache_key);
             }
         }
     }
@@ -229,6 +251,66 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
         name.family, name.op, name.cuda_index, name.detail.empty() ? "" : " ", name.detail, plans.size(),
         outcome, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
     return plans;
+}
+
+std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const std::string& shape_key,
+    const std::function<std::vector<StageResourcePlan>()>& builder) {
+    if (!prepared) throw std::logic_error("a standalone model's plan requires its prepared model");
+    const auto key = prepared->key();
+    const auto full_key = key.hash.digest.hex() + ':' + shape_key
+        + ":cuda=" + std::to_string(card.cuda_index())
+        + ":workspace=" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+        + ":det=" + std::to_string(at::globalContext().deterministicCuDNN())
+        + ":tf32=" + std::to_string(at::globalContext().allowTF32CuDNN());
+    auto plans = shared_resource_plans({family, op, card.cuda_index(), shape_key}, full_key, [&] {
+        auto built = builder();
+        for (auto& plan : built) {
+            plan.prepared_models.clear();
+            plan.retained_components.clear();
+        }
+        return built;
+    });
+    for (auto& plan : plans) {
+        plan.prepared_models = {prepared};
+        plan.retained_components = {key};
+    }
+    return plans;
+}
+
+std::string generate_plan_signature(const GenerateParams& r) {
+    ContentDigest d;
+    d.field("foxburrow-generate-plan-v1");
+    const auto text = [&](const std::string& value) { d.field(value); };
+    const auto whole = [&](std::int64_t value) { d.integer(static_cast<std::uint64_t>(value)); };
+    const auto real = [&](float value) { d.integer(std::bit_cast<std::uint32_t>(value)); };
+    const auto picture = [&](const EncodedImageBytes& image) { whole(image.empty() ? 0 : 1); };
+    text(r.model); text(r.model_sha256); text(r.vae_override); text(r.vae_dtype); text(r.text_encoder_override);
+    whole(r.fbcache_override);
+    d.field(lora_request_identity(r.loras));
+    whole(static_cast<std::int64_t>(r.embeddings.size()));
+    for (const auto& name : r.embeddings) text(name);
+    whole(r.width); whole(r.height); whole(r.frames); whole(r.fps); whole(r.video_cq);
+    real(r.flow_shift); whole(r.passes); whole(r.refine_steps); real(r.refine_sigma);
+    whole(r.steps); real(r.cfg_scale); real(r.subseed_strength);
+    text(r.regional_mode); real(r.regional_base_ratio);
+    picture(r.init_image); picture(r.end_image);
+    whole(static_cast<std::int64_t>(r.ref_images.size()));
+    for (const auto& image : r.ref_images) picture(image);
+    whole(r.ref_max_edge); real(r.denoising_strength);
+    picture(r.init_mask); whole(r.inpaint_fill); whole(r.mask_blur); whole(r.inpaint_full_res);
+    whole(r.inpaint_full_res_padding); whole(r.mask_invert);
+    whole(r.soft_inpainting); real(r.soft_mask_blend_power); real(r.soft_mask_blend_scale);
+    real(r.soft_inpaint_detail_preservation); real(r.soft_composite_mask_influence);
+    real(r.soft_composite_difference_threshold); real(r.soft_composite_difference_contrast);
+    whole(r.vae_tile_size); whole(r.vae_tile_overlap); whole(r.vae_tile_batch); whole(r.vae_enc_tile_batch);
+    whole(r.upscale_tile_batch);
+    real(r.hires_upscale); whole(r.hires_width); whole(r.hires_height); whole(r.hires_steps);
+    real(r.hires_denoise); text(r.hires_upscaler);
+    whole(r.cache_interval); whole(r.cache_branch_id); whole(r.hires_cache_interval);
+    whole(static_cast<std::int64_t>(r.prediction)); whole(r.zsnr);
+    text(r.sampler); text(r.scheduler); whole(r.scheduler_requested);
+    return d.finish();
 }
 
 std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& key,

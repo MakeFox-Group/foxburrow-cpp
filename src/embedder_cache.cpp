@@ -18,11 +18,8 @@
 #include "foxburrow/text_embedder.hpp"   // is_qwen3_dir: those directories are not towers
 #include "foxburrow/weights.hpp"
 
-#include <ATen/Context.h>
 #include <spdlog/spdlog.h>
 
-#include <map>
-#include <mutex>
 #include <set>
 
 namespace foxburrow {
@@ -163,53 +160,25 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
         throw std::logic_error("embed planning requires a grid of whole 3x3 patch blocks");
     const auto source = model->master();
     const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(patches_high) + "x" +
-        std::to_string(patches_wide) + ":" + std::to_string(limit) + ":" +
-        std::to_string(at::globalContext().deterministicCuDNN()) + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
-    // Per device, by grid: a handful of grids are in use (aspect ratios at
-    // the fixed token budget), so the bound is never reached in practice.
-    using Cached = std::map<std::string, StageResourcePlan>;
-    static constexpr std::size_t kCachedPlans = 64;
-    static std::mutex cache_mutex;
-    static std::map<int, Cached> device_cache;
-    {
-        std::lock_guard lock(cache_mutex);
-        const auto device = device_cache.find(card.cuda_index());
-        if (device != device_cache.end()) {
-            const auto found = device->second.find(cache_key);
-            if (found != device->second.end()) {
-                auto result = found->second;
-                result.prepared_models = {prepared};
-                result.retained_components = {prepared->key()};
-                return result;
+    auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,
+        "grid=" + std::to_string(patches_high) + "x" + std::to_string(patches_wide), [&] {
+            torch::NoGradGuard no_grad;
+            StageResourcePlan plan;
+            plan.representation = "gemma4-vision-bf16";
+            auto tower = shape_tower();
+            {
+                MetaAllocationTraceScope weights(512);
+                const auto loaded = restore_module_from_host(*tower, *source, torch::kMeta, c10::kBFloat16);
+                TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
+                            "vision tower prepared source does not match its module");
+                plan.resident_weights_bytes = weights.live_bytes();
             }
-        }
-    }
-    torch::NoGradGuard no_grad;
-    StageResourcePlan plan;
-    plan.representation = "gemma4-vision-bf16";
-    plan.prepared_models = {prepared};
-    plan.retained_components = {prepared->key()};
-    auto tower = shape_tower();
-    {
-        MetaAllocationTraceScope weights(512);
-        const auto loaded = restore_module_from_host(*tower, *source, torch::kMeta, c10::kBFloat16);
-        TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
-                    "vision tower prepared source does not match its module");
-        plan.resident_weights_bytes = weights.live_bytes();
-    }
-    plan.initial_h2d_bytes = source->bytes();
-    gemma4::plan_vision_encode(plan, tower->weights(), card.cuda_index(), patches_high, patches_wide, limit);
-    plan.complete = true;
-    auto stored = plan;
-    stored.prepared_models.clear();
-    {
-        std::lock_guard lock(cache_mutex);
-        auto& device = device_cache[card.cuda_index()];
-        if (device.size() >= kCachedPlans) device.clear();
-        device[cache_key] = std::move(stored);
-    }
-    return plan;
+            plan.initial_h2d_bytes = source->bytes();
+            gemma4::plan_vision_encode(plan, tower->weights(), card.cuda_index(), patches_high, patches_wide, limit);
+            plan.complete = true;
+            return std::vector<StageResourcePlan>{std::move(plan)};
+        });
+    return std::move(plans.front());
 }
 
 void EmbedderCache::set_dirs(std::vector<std::filesystem::path> dirs) {

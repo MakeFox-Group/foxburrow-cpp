@@ -21,13 +21,11 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/weights.hpp"
 
-#include <ATen/Context.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -418,125 +416,89 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     const auto source = model->master();
     // (keyed as the vision tower's: what the attention plan may depend on included)
     const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    const auto cache_key = prepared->key().hash.digest.hex() + ":" + std::to_string(batch) + "x" +
-        std::to_string(tokens) + ":" +
-        std::to_string(limit) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
-        std::to_string(at::globalContext().allowTF32CuDNN());
-    // Per device, by shape. Bounded: past it the oldest plan goes.
-    struct Cached {
-        std::map<std::string, StageResourcePlan> plans;
-        std::deque<std::string> order;   // (oldest first)
-    };
-    static constexpr std::size_t kCachedPlans = 256;
-    static std::mutex cache_mutex;
-    static std::map<int, Cached> device_cache;
-    {
-        std::lock_guard lock(cache_mutex);
-        const auto device = device_cache.find(card.cuda_index());
-        if (device != device_cache.end()) {
-            const auto found = device->second.plans.find(cache_key);
-            if (found != device->second.plans.end()) {
-                auto result = found->second;
-                result.prepared_models = {prepared};
-                result.retained_components = {prepared->key()};
-                return result;
+    auto plans = shared_model_plans("embed", "qwen3_text", prepared, card,
+        "shape=" + std::to_string(batch) + "x" + std::to_string(tokens), [&] {
+            torch::NoGradGuard no_grad;
+            StageResourcePlan plan;
+            plan.representation = model->shape().int8 ? "qwen3-text-embedder-int8-convrot" : "qwen3-text-embedder-bf16";
+            {
+                auto shape = shape_model(model->shape());
+                MetaAllocationTraceScope weights(512);
+                const auto loaded = restore_module_from_host(*shape, *source, torch::kMeta, c10::kBFloat16);
+                TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
+                            "text embedder prepared source does not match its module");
+                // (held as materialise holds them: an INT8 weight transposed and padded)
+                if (model->shape().int8)
+                    for (auto& [name, linear] : decoder_linears(shape)) linear->hold_int8_transposed();
+                plan.resident_weights_bytes = weights.live_bytes();
             }
-        }
-    }
-    torch::NoGradGuard no_grad;
-    StageResourcePlan plan;
-    plan.representation = model->shape().int8 ? "qwen3-text-embedder-int8-convrot" : "qwen3-text-embedder-bf16";
-    plan.prepared_models = {prepared};
-    plan.retained_components = {prepared->key()};
-    {
-        auto shape = shape_model(model->shape());
-        MetaAllocationTraceScope weights(512);
-        const auto loaded = restore_module_from_host(*shape, *source, torch::kMeta, c10::kBFloat16);
-        TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
-                    "text embedder prepared source does not match its module");
-        // (held as materialise holds them: an INT8 weight transposed and padded)
-        if (model->shape().int8)
-            for (auto& [name, linear] : decoder_linears(shape)) linear->hold_int8_transposed();
-        plan.resident_weights_bytes = weights.live_bytes();
-    }
-    plan.initial_h2d_bytes = source->bytes();
-    if (model->shape().int8) {
-        // (the load's own transient: hold_int8_transposed builds a linear's
-        // held form before its [N, K] form is freed, the largest linear's
-        // weight twice for that moment)
-        const auto& g = model->shape().geometry;
-        const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
-        plan.transient_load_bytes = std::max(plan.transient_load_bytes, aligned_device_tensor_bytes(
-            static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
-    }
-    // The forward (every layer and the final norm, as plan_qwen3_text_forward
-    // replays Qwen3Model), then each row's last-token vector (gathered, then in
-    // fp32), its length, and the unit vectors: the stage's output.
-    ResourceLiveness memory(true);
-    const auto ids = memory.tensor({batch, tokens}, c10::kLong);
-    const auto last_index = memory.tensor({batch}, c10::kLong);
-    std::size_t output = 0;
-    {
-        const auto hidden = plan_qwen3_text_forward(memory, plan, card.cuda_index(), model->shape().geometry, batch,
-                                                    tokens, c10::kBFloat16, {}, /*final_norm=*/true);
-        const auto rows = memory.tensor({batch}, c10::kLong);
-        const auto gathered = memory.tensor({batch, model->shape().geometry.hidden}, c10::kBFloat16);
-        const auto last = memory.tensor({batch, model->shape().geometry.hidden}, c10::kFloat);
-        const auto length = memory.tensor({batch, 1}, c10::kFloat);
-        const auto clamped = memory.like(length);
-        const auto unit = memory.like(last);
-        output = unit.bytes();
-    }
-    plan.output_bytes = output;
-    plan.activation_bytes = memory.peak_bytes() > output ? memory.peak_bytes() - output : 0;
-    if (model->shape().int8) {
-        // An INT8 linear's own temporaries beside what the trace counts (its
-        // output), int8_convrot_linear's with its weight held transposed: the
-        // activation's int8 rows (rotated and quantised in one pass: the rotated
-        // bf16 is never written) and their scales, the rows padded to the
-        // GEMM's multiples, and the int32 product, padded and then its narrowed
-        // copy; and a bf16 copy of the input, should it come as a view the
-        // linear makes contiguous (counted for every linear: the trace's
-        // reshapes do not say which). Added at the largest linear's, one
-        // linear's live at a time.
-        const auto& g = model->shape().geometry;
-        const std::int64_t rows = batch * tokens, padded = (rows + 31) / 32 * 32;
-        const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
-        const std::vector<std::pair<std::int64_t, std::int64_t>> linears{
-            {g.hidden, g.heads * g.head_width}, {g.hidden, g.kv_heads * g.head_width}, {g.hidden, g.intermediate},
-            {g.intermediate, g.hidden}, {g.heads * g.head_width, g.hidden}};
-        std::size_t extra = 0;
-        for (const auto& [k, n] : linears) {
-            const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k * 2)) +
-                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
-                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * 4)) +
-                aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(k))) +
-                aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(n) * 4)) +
-                aligned_device_tensor_bytes(static_cast<std::size_t>(rows * n * 4));
-            extra = std::max(extra, bytes);
-        }
-        plan.activation_bytes = checked_resource_add(plan.activation_bytes, extra);
-    }
-    plan.workspace_reuse_bytes = memory.graph_pool_bytes();
-    plan.complete = true;
-    spdlog::info("[text-embed-plan] {} cuda={} {}x{} tokens: activations {:.1f} MiB, output {:.1f} MiB, "
-                 "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), batch, tokens,
-                 plan.activation_bytes / 1048576.0, plan.output_bytes / 1048576.0,
-                 plan.workspace_reuse_bytes / 1048576.0);
-    auto stored = plan;
-    stored.prepared_models.clear();
-    {
-        std::lock_guard lock(cache_mutex);
-        auto& device = device_cache[card.cuda_index()];
-        if (device.plans.emplace(cache_key, std::move(stored)).second) {
-            device.order.push_back(cache_key);
-            if (device.order.size() > kCachedPlans) {
-                device.plans.erase(device.order.front());
-                device.order.pop_front();
+            plan.initial_h2d_bytes = source->bytes();
+            if (model->shape().int8) {
+                // (the load's own transient: hold_int8_transposed builds a linear's
+                // held form before its [N, K] form is freed, the largest linear's
+                // weight twice for that moment)
+                const auto& g = model->shape().geometry;
+                const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
+                plan.transient_load_bytes = std::max(plan.transient_load_bytes, aligned_device_tensor_bytes(
+                    static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
             }
-        }
-    }
-    return plan;
+            // The forward (every layer and the final norm, as plan_qwen3_text_forward
+            // replays Qwen3Model), then each row's last-token vector (gathered, then in
+            // fp32), its length, and the unit vectors: the stage's output.
+            ResourceLiveness memory(true);
+            const auto ids = memory.tensor({batch, tokens}, c10::kLong);
+            const auto last_index = memory.tensor({batch}, c10::kLong);
+            std::size_t output = 0;
+            {
+                const auto hidden = plan_qwen3_text_forward(memory, plan, card.cuda_index(), model->shape().geometry, batch,
+                                                            tokens, c10::kBFloat16, {}, /*final_norm=*/true);
+                const auto rows = memory.tensor({batch}, c10::kLong);
+                const auto gathered = memory.tensor({batch, model->shape().geometry.hidden}, c10::kBFloat16);
+                const auto last = memory.tensor({batch, model->shape().geometry.hidden}, c10::kFloat);
+                const auto length = memory.tensor({batch, 1}, c10::kFloat);
+                const auto clamped = memory.like(length);
+                const auto unit = memory.like(last);
+                output = unit.bytes();
+            }
+            plan.output_bytes = output;
+            plan.activation_bytes = memory.peak_bytes() > output ? memory.peak_bytes() - output : 0;
+            if (model->shape().int8) {
+                // An INT8 linear's own temporaries beside what the trace counts (its
+                // output), int8_convrot_linear's with its weight held transposed: the
+                // activation's int8 rows (rotated and quantised in one pass: the rotated
+                // bf16 is never written) and their scales, the rows padded to the
+                // GEMM's multiples, and the int32 product, padded and then its narrowed
+                // copy; and a bf16 copy of the input, should it come as a view the
+                // linear makes contiguous (counted for every linear: the trace's
+                // reshapes do not say which). Added at the largest linear's, one
+                // linear's live at a time.
+                const auto& g = model->shape().geometry;
+                const std::int64_t rows = batch * tokens, padded = (rows + 31) / 32 * 32;
+                const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
+                const std::vector<std::pair<std::int64_t, std::int64_t>> linears{
+                    {g.hidden, g.heads * g.head_width}, {g.hidden, g.kv_heads * g.head_width}, {g.hidden, g.intermediate},
+                    {g.intermediate, g.hidden}, {g.heads * g.head_width, g.hidden}};
+                std::size_t extra = 0;
+                for (const auto& [k, n] : linears) {
+                    const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k * 2)) +
+                        aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
+                        aligned_device_tensor_bytes(static_cast<std::size_t>(rows * 4)) +
+                        aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(k))) +
+                        aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(n) * 4)) +
+                        aligned_device_tensor_bytes(static_cast<std::size_t>(rows * n * 4));
+                    extra = std::max(extra, bytes);
+                }
+                plan.activation_bytes = checked_resource_add(plan.activation_bytes, extra);
+            }
+            plan.workspace_reuse_bytes = memory.graph_pool_bytes();
+            plan.complete = true;
+            spdlog::info("[text-embed-plan] {} cuda={} {}x{} tokens: activations {:.1f} MiB, output {:.1f} MiB, "
+                         "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), batch, tokens,
+                         plan.activation_bytes / 1048576.0, plan.output_bytes / 1048576.0,
+                         plan.workspace_reuse_bytes / 1048576.0);
+            return std::vector<StageResourcePlan>{std::move(plan)};
+        });
+    return std::move(plans.front());
 }
 
 void TextEmbedderCache::set_dirs(std::vector<std::filesystem::path> dirs) {

@@ -9,7 +9,6 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/size_class.hpp"
-#include <ATen/Context.h>
 #include <climits>
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
@@ -405,150 +404,124 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     const int scale = 4 / unshuffle;
     const auto b = shape[0], h = shape[2], w = shape[3];
     const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    struct CachedPlans { std::string key; std::vector<StageResourcePlan> plans; };
-    static std::mutex cache_mutex;
-    static std::map<int, CachedPlans> device_cache;
-    std::string cache_key = prepared->key().hash.digest.hex();
+    std::string shape_key;
     for (const auto value : {b, h, w, std::int64_t(caller_dtype), std::int64_t(tile_pad),
-            std::int64_t(max_tile_batch), std::int64_t(tile_override), std::int64_t(channels_last),
-            std::int64_t(at::globalContext().deterministicCuDNN()),
-            std::int64_t(at::globalContext().allowTF32CuDNN()), std::int64_t(limit)})
-        cache_key += ":" + std::to_string(value);
-    {
-        std::lock_guard lock(cache_mutex);
-        const auto found = device_cache.find(card.cuda_index());
-        if (found != device_cache.end() && found->second.key == cache_key) {
-            auto result = found->second.plans;
-            for (auto& plan : result) {
+            std::int64_t(max_tile_batch), std::int64_t(tile_override), std::int64_t(channels_last)})
+        shape_key += (shape_key.empty() ? "" : ":") + std::to_string(value);
+    return shared_model_plans("upscale", "rrdb", prepared, card, shape_key, [&] {
+        torch::NoGradGuard no_grad;
+        int blocks = 0;
+        while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;
+        if (!blocks) throw std::logic_error("RRDB host master has no dense blocks");
+        RRDBNet shape_model{nullptr};
+        {
+            ShapeModuleConstructionScope construction;
+            shape_model = RRDBNet(scale, 3, 3, static_cast<int>(f), blocks, static_cast<int>(g));
+            for (auto& parameter : shape_model->named_parameters()) {
+                const auto* source = weights->get(parameter.key());
+                if (!source || source->sizes() != parameter.value().sizes())
+                    throw std::logic_error("RRDB prepared shape mismatch: " + parameter.key());
+                bind_inference_tensor(parameter.value(), at::empty_strided(source->sizes(), source->strides(),
+                    source->options().device(at::kMeta)));
+            }
+            shape_model->eval();
+        }
+        // The caller retains/transfers its input separately from this pool.
+        const auto input = at::empty(shape, at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
+        std::vector<int> tiles;
+        if (tile_override <= 0) {
+            tiles.push_back(0);
+            for (int tile = static_cast<int>(std::max(h, w) / 2); tile > 0; tile /= 2)
+                tiles.push_back(tile);
+        } else {
+            tiles.push_back(tile_override);
+        }
+        std::vector<StageResourcePlan> alternatives;
+        for (const int tile : tiles) {
+            const bool tiled = tile > 0 && (h > tile || w > tile);
+            const auto th = !tiled || h <= tile + std::int64_t(tile_pad) ? h : std::int64_t(tile);
+            const auto tw = !tiled || w <= tile + std::int64_t(tile_pad) ? w : std::int64_t(tile);
+            const auto ty = (h + th - 1) / th, tx = (w + tw - 1) / tw;
+            const auto tile_count = checked_resource_mul(static_cast<std::size_t>(ty), static_cast<std::size_t>(tx));
+            const auto pmy = tiled ? std::min<std::int64_t>(tile_pad, h - 1) : 0;
+            const auto pmx = tiled ? std::min<std::int64_t>(tile_pad, w - 1) : 0;
+            const auto tile_h = th + 2 * pmy, tile_w = tw + 2 * pmx;
+            for (int tile_batch = static_cast<int>(std::min<std::size_t>(max_tile_batch, tile_count));;
+                 tile_batch = std::max(1, tile_batch / 2)) {
+                StageResourcePlan plan;
+                plan.representation = "rrdb-fp16";
                 plan.retained_components = {prepared->key()};
                 plan.prepared_models = {prepared};
-            }
-            return result;
-        }
-    }
-    torch::NoGradGuard no_grad;
-    int blocks = 0;
-    while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;
-    if (!blocks) throw std::logic_error("RRDB host master has no dense blocks");
-    RRDBNet shape_model{nullptr};
-    {
-        ShapeModuleConstructionScope construction;
-        shape_model = RRDBNet(scale, 3, 3, static_cast<int>(f), blocks, static_cast<int>(g));
-        for (auto& parameter : shape_model->named_parameters()) {
-            const auto* source = weights->get(parameter.key());
-            if (!source || source->sizes() != parameter.value().sizes())
-                throw std::logic_error("RRDB prepared shape mismatch: " + parameter.key());
-            bind_inference_tensor(parameter.value(), at::empty_strided(source->sizes(), source->strides(),
-                source->options().device(at::kMeta)));
-        }
-        shape_model->eval();
-    }
-    // The caller retains/transfers its input separately from this pool.
-    const auto input = at::empty(shape, at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
-    std::vector<int> tiles;
-    if (tile_override <= 0) {
-        tiles.push_back(0);
-        for (int tile = static_cast<int>(std::max(h, w) / 2); tile > 0; tile /= 2)
-            tiles.push_back(tile);
-    } else {
-        tiles.push_back(tile_override);
-    }
-    std::vector<StageResourcePlan> alternatives;
-    for (const int tile : tiles) {
-        const bool tiled = tile > 0 && (h > tile || w > tile);
-        const auto th = !tiled || h <= tile + std::int64_t(tile_pad) ? h : std::int64_t(tile);
-        const auto tw = !tiled || w <= tile + std::int64_t(tile_pad) ? w : std::int64_t(tile);
-        const auto ty = (h + th - 1) / th, tx = (w + tw - 1) / tw;
-        const auto tile_count = checked_resource_mul(static_cast<std::size_t>(ty), static_cast<std::size_t>(tx));
-        const auto pmy = tiled ? std::min<std::int64_t>(tile_pad, h - 1) : 0;
-        const auto pmx = tiled ? std::min<std::int64_t>(tile_pad, w - 1) : 0;
-        const auto tile_h = th + 2 * pmy, tile_w = tw + 2 * pmx;
-        for (int tile_batch = static_cast<int>(std::min<std::size_t>(max_tile_batch, tile_count));;
-             tile_batch = std::max(1, tile_batch / 2)) {
-            StageResourcePlan plan;
-            plan.representation = "rrdb-fp16";
-            plan.retained_components = {prepared->key()};
-            plan.prepared_models = {prepared};
-            plan.resident_weights_bytes = 0;
-            for (const auto& name : weights->keys())
-                plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
-                    aligned_device_tensor_bytes(weights->get(name)->nbytes()));
-            plan.initial_h2d_bytes = weights->bytes();
-            plan.tile_width = tiled ? tile : 0;
-            plan.tile_height = tiled ? tile : 0;
-            plan.tile_batch = tile_batch;
-            plan.forward_count = (tile_count + tile_batch - 1) / tile_batch;
-            MetaAllocationTraceScope trace(512, true);
-            MetaOperatorPlanningScope operators(card.cuda_index(), plan, limit);
-            const auto format = channels_last ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
-            const auto to_compute = [&](const at::Tensor& value) {
-                return value.to(weights->dtype()).contiguous(format);
-            };
-            auto output = [&]() -> at::Tensor {
-                if (!tiled) return shape_model->forward(to_compute(input)).to(caller_dtype);
-                namespace F = torch::nn::functional;
-                const auto padded = F::pad(input, F::PadFuncOptions({pmx, tx * tw - w + pmx,
-                    pmy, ty * th - h + pmy}).mode(torch::kReflect));
-                auto canvas = at::empty({b, 3, ty * th * scale, tx * tw * scale},
-                    input.options().dtype(weights->dtype()).memory_format(format));
-                const auto group_forward = [&](std::size_t count) {
-                    // All tile positions have this same strided slice geometry.
-                    // cat allocates the batch; scatter copies into the existing
-                    // canvas, so positions do not change device allocations.
-                    std::vector<at::Tensor> slices(count,
-                        padded.slice(2, 0, tile_h).slice(3, 0, tile_w));
-                    const auto stacked = to_compute(at::cat(slices, 0));
-                    const auto result = shape_model->forward(stacked);
-                    (void)result;
+                plan.resident_weights_bytes = 0;
+                for (const auto& name : weights->keys())
+                    plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
+                        aligned_device_tensor_bytes(weights->get(name)->nbytes()));
+                plan.initial_h2d_bytes = weights->bytes();
+                plan.tile_width = tiled ? tile : 0;
+                plan.tile_height = tiled ? tile : 0;
+                plan.tile_batch = tile_batch;
+                plan.forward_count = (tile_count + tile_batch - 1) / tile_batch;
+                MetaAllocationTraceScope trace(512, true);
+                MetaOperatorPlanningScope operators(card.cuda_index(), plan, limit);
+                const auto format = channels_last ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
+                const auto to_compute = [&](const at::Tensor& value) {
+                    return value.to(weights->dtype()).contiguous(format);
                 };
-                const auto full_groups = tile_count / static_cast<std::size_t>(tile_batch);
-                const auto before_work = plan.compute_operations;
-                const auto before_calls = plan.operator_invocations;
-                for (std::size_t group = 0; group < full_groups; ++group) {
-                    const auto before_pool = trace.graph_pool_bytes();
-                    group_forward(static_cast<std::size_t>(tile_batch));
-                    if (before_pool == trace.graph_pool_bytes()) {
-                        // All group temporaries have died. No new slot means
-                        // the complete free-size multiset repeats thereafter.
-                        const auto remaining = full_groups - group - 1;
-                        plan.compute_operations += (plan.compute_operations - before_work)
-                            / static_cast<double>(group + 1) * static_cast<double>(remaining);
-                        plan.operator_invocations += (plan.operator_invocations - before_calls)
-                            / (group + 1) * remaining;
-                        break;
+                auto output = [&]() -> at::Tensor {
+                    if (!tiled) return shape_model->forward(to_compute(input)).to(caller_dtype);
+                    namespace F = torch::nn::functional;
+                    const auto padded = F::pad(input, F::PadFuncOptions({pmx, tx * tw - w + pmx,
+                        pmy, ty * th - h + pmy}).mode(torch::kReflect));
+                    auto canvas = at::empty({b, 3, ty * th * scale, tx * tw * scale},
+                        input.options().dtype(weights->dtype()).memory_format(format));
+                    const auto group_forward = [&](std::size_t count) {
+                        // All tile positions have this same strided slice geometry.
+                        // cat allocates the batch; scatter copies into the existing
+                        // canvas, so positions do not change device allocations.
+                        std::vector<at::Tensor> slices(count,
+                            padded.slice(2, 0, tile_h).slice(3, 0, tile_w));
+                        const auto stacked = to_compute(at::cat(slices, 0));
+                        const auto result = shape_model->forward(stacked);
+                        (void)result;
+                    };
+                    const auto full_groups = tile_count / static_cast<std::size_t>(tile_batch);
+                    const auto before_work = plan.compute_operations;
+                    const auto before_calls = plan.operator_invocations;
+                    for (std::size_t group = 0; group < full_groups; ++group) {
+                        const auto before_pool = trace.graph_pool_bytes();
+                        group_forward(static_cast<std::size_t>(tile_batch));
+                        if (before_pool == trace.graph_pool_bytes()) {
+                            // All group temporaries have died. No new slot means
+                            // the complete free-size multiset repeats thereafter.
+                            const auto remaining = full_groups - group - 1;
+                            plan.compute_operations += (plan.compute_operations - before_work)
+                                / static_cast<double>(group + 1) * static_cast<double>(remaining);
+                            plan.operator_invocations += (plan.operator_invocations - before_calls)
+                                / (group + 1) * remaining;
+                            break;
+                        }
                     }
+                    if (const auto remainder = tile_count % static_cast<std::size_t>(tile_batch))
+                        group_forward(remainder);
+                    return canvas.slice(2, 0, h * scale).slice(3, 0, w * scale)
+                        .contiguous().to(caller_dtype);
+                }();
+                output = output.clamp(0.0f, 1.0f);
+                {
+                    const auto flag = at::empty({1}, input.options().dtype(at::kInt));
+                    const auto contiguous = output.contiguous();
+                    (void)flag; (void)contiguous;
                 }
-                if (const auto remainder = tile_count % static_cast<std::size_t>(tile_batch))
-                    group_forward(remainder);
-                return canvas.slice(2, 0, h * scale).slice(3, 0, w * scale)
-                    .contiguous().to(caller_dtype);
-            }();
-            output = output.clamp(0.0f, 1.0f);
-            {
-                const auto flag = at::empty({1}, input.options().dtype(at::kInt));
-                const auto contiguous = output.contiguous();
-                (void)flag; (void)contiguous;
+                plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
+                plan.activation_bytes = trace.peak_bytes();
+                plan.workspace_reuse_bytes = trace.graph_pool_bytes();
+                plan.complete = true;
+                alternatives.push_back(std::move(plan));
+                if (!tiled || tile_batch == 1) break;
             }
-            plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
-            plan.activation_bytes = trace.peak_bytes();
-            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
-            plan.complete = true;
-            alternatives.push_back(std::move(plan));
-            if (!tiled || tile_batch == 1) break;
         }
-    }
-    // Keep the latest exact geometry per physical card. Replacing it drops
-    // metadata outside the mutex; active stages retain their own selected plans.
-    CachedPlans retired;
-    CachedPlans cached{std::move(cache_key), alternatives};
-    for (auto& plan : cached.plans) plan.prepared_models.clear();
-    {
-        std::lock_guard lock(cache_mutex);
-        auto& slot = device_cache[card.cuda_index()];
-        retired = std::move(slot);
-        slot = std::move(cached);
-    }
-    return alternatives;
+        return alternatives;
+    });
 }
 
 }  // namespace foxburrow

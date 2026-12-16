@@ -218,22 +218,37 @@ public:
         bool built = false;          // this call ran the builder
         bool reused = false;         // the plans were already built when this call found them
         std::uint64_t reuses = 0;    // which reuse of the key this is (1 = the first)
+        bool checked = false;        // a rebuild has been found to equal the cached plans (checked())
     };
     Plans get(const std::string& key, const std::function<Plans()>& builder, Lookup* lookup = nullptr);
-    // The key does not determine its plans: forgotten, and never cached again.
+    // A rebuild equalled the key's cached plans.
+    void checked(const std::string& key);
+    // The key does not determine its plans: forgotten, and never cached again (until as many other keys
+    // have been unshared as the cache holds entries: then the oldest is forgotten, and found again).
     void unshare(const std::string& key);
 private:
     struct Entry {
         std::shared_future<std::shared_ptr<const Plans>> ready;
         std::uint64_t used = 0;
         std::uint64_t reuses = 0;
+        bool checked = false;
     };
     std::mutex mu_;
     std::unordered_map<std::string, std::shared_ptr<Entry>> entries_;
-    std::unordered_set<std::string> unshared_;
+    // (key hashes, oldest first; bounded like entries_)
+    std::unordered_set<std::size_t> unshared_;
+    std::vector<std::size_t> unshared_order_;
     std::uint64_t clock_ = 0;
     std::size_t maximum_;
 };
+
+struct GenerateParams;
+// The part of a generation request a resource plan can depend on, as a digest for a shared plan key: every
+// setting EXCEPT the prompt text, the seeds and the pictures' bytes (their presence and count are in). A
+// plan whose shape follows the prompt or a picture keys that through its own inputs (token counts, tensor
+// layouts). A new GenerateParams field must be added here: left out, two jobs differing only in it would
+// share a plan.
+std::string generate_plan_signature(const GenerateParams& request);
 
 // Names a burrow-wide plan for its log line: "[resource-template] family=ltx op=ltx_vae_decode cuda=1 ...".
 struct SharedPlanName {
@@ -250,6 +265,17 @@ struct SharedPlanName {
 // plan is used, and the key is unshared: never cached again, each later call building its own. The reuses
 // before the check that finds it still had the cached plan; only a complete key makes sharing exact.
 std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
+    const std::function<std::vector<StageResourcePlan>()>& builder);
+
+class Gpu;
+class ModelBase;
+// A standalone model's plans (tagger, upscaler, background remover, vision and text embedders), from the
+// burrow-wide cache: keyed by the model's content, the shape `shape_key` names (everything else the builder
+// reads that varies by job), the card, its workspace grant and the cuDNN settings. The model and its content
+// key are attached to the returned copies as prepared_models and retained_components; the shared plans hold
+// neither. Each of the five kept a per-card cache of its own until 2026-12-16.
+std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const std::string& shape_key,
     const std::function<std::vector<StageResourcePlan>()>& builder);
 
 struct StagePlanSelection {

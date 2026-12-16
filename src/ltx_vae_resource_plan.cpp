@@ -6,10 +6,6 @@
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/weights.hpp"
-#include <ATen/Context.h>
-#include <map>
-#include <mutex>
-#include <sstream>
 #include <spdlog/spdlog.h>
 
 namespace foxburrow {
@@ -21,25 +17,9 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
     if (!source || input.dim() != 5 || shape[0] <= 0 || shape[1] <= 0 || shape[3] <= 0 || shape[4] <= 0 ||
         shape[2] != (encode ? 3 : LtxVideoVAEImpl::kLatentChannels) || input.scalar_type() != dtype)
         throw std::invalid_argument("invalid LTX VAE input declaration");
+    // (cached by its one caller, ltx_resource_plans, in the burrow-wide plan cache. This kept one plan per
+    // card of its own until 2026-12-16: any other size's decode on the card threw it away.)
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    std::ostringstream key;
-    key << source.content_tag() << ':' << static_cast<int>(dtype) << ':' << encode << base_guide << ':'
-        << out_height << 'x' << out_width << ':' << workspace << ':' <<
-        at::globalContext().deterministicCuDNN() << ':' << at::globalContext().allowTF32CuDNN();
-    for (const auto value : shape) key << ':' << value;
-    for (const auto value : input.strides()) key << '/' << value;
-    struct Cached { std::string key; std::vector<StageResourcePlan> plans; };
-    static std::mutex mutex;
-    static std::map<int, Cached> cache;
-    {
-        std::lock_guard lock(mutex);
-        const auto found = cache.find(card.cuda_index());
-        if (found != cache.end() && found->second.key == key.str()) {
-            auto plans = found->second.plans;
-            for (auto& plan : plans) plan.retained_components = components;
-            return plans;
-        }
-    }
     torch::NoGradGuard no_grad;
     const auto weights = ltx_vae_host_weights(source, dtype);
     LtxVideoVAE model{nullptr};
@@ -102,12 +82,6 @@ std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
             trace.peak_bytes() / 1048576.0, plan.output_bytes / 1048576.0,
             plan.library_workspace_bytes / 1048576.0);
         plans.push_back(std::move(plan));
-    }
-    Cached stored{key.str(), plans}, retired;
-    for (auto& plan : stored.plans) plan.retained_components.clear();
-    {
-        std::lock_guard lock(mutex);
-        auto& entry = cache[card.cuda_index()]; retired = std::move(entry); entry = std::move(stored);
     }
     return plans;
 }

@@ -1,10 +1,12 @@
 #include "foxburrow/ltx_resource_plan.hpp"
+#include <ATen/Context.h>
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/ltx_text.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -18,6 +20,8 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace foxburrow {
@@ -292,20 +296,71 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     auto request = job->params(); request.resolved_loras = prepared->loras;
     const auto dtype = torch::kBFloat16;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
+    // so it is never a shared plan; it costs nothing to make)
+    if (stage.op_tag() == "ltx_encode_video")
+        return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
+    // A SHARED key (2026-12-16): the plans are the burrow's, reused by every job whose key matches, so the key
+    // names everything the builders below read. Before, the cache was the stage's own and its key could leave
+    // out what one job never changes (the step count, the output size): every job replanned, 13-16 s for a
+    // large LTX decode. What they read: the job's settings (generate_plan_signature: all but prompt, seeds,
+    // picture bytes); the prompt only through its prepared shapes (text) or the stage's inputs (the rest);
+    // the model contents and the stage's model reference (named in the plans' component keys); the card,
+    // its workspace grant and its per-card stage lists; the LTX runtime settings.
     std::ostringstream key;
+    key << std::setprecision(std::numeric_limits<double>::max_digits10);
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype)
-        << ':' << prepared->request_signature << ':' << workspace;
+        << ':' << prepared->request_signature << ':' << workspace
+        << ":request:" << generate_plan_signature(request);
+    const auto reference = stage.model_ref();
+    key << ":ref:" << static_cast<int>(reference.family) << ':' << static_cast<int>(reference.subkind)
+        << ':' << std::quoted(reference.label);
     for (const auto& source : {prepared->bundle.primary, prepared->bundle.text_encoder,
                               prepared->bundle.text_projection, prepared->bundle.text_connectors,
-                              prepared->bundle.vae})
-        if (source) key << ':' << source.content_tag();
-    for (const auto& input : inputs) {
-        if (!input.defined()) { key << ":undefined"; continue; }
+                              prepared->bundle.vae, prepared->bundle.audio_vae})
+        key << ':' << (source ? source.content_tag() : std::string("-"));
+    if (!card.lane_indices().empty()) {
+        const auto& gpu_config = dispatcher->gpu_config(card.lane_indices().front());
+        key << ":resident:" << gpu_config.resident_stages.count(stage.op_tag())
+            << ":stream-best:" << gpu_config.stream_when_best.count(stage.op_tag());
+    }
+    const auto& tuning = runtime_tuning();
+    key << ":runtime:" << ltx_cuda_graph_enabled() << ':' << tuning.ltx_sage << ':' << tuning.ltx_eta
+        << ':' << tuning.ltx_audio << ':' << tuning.ltx_upsampler << ':' << tuning.ltx_fbcache
+        << ':' << tuning.ltx_fbcache_threshold << ':' << tuning.ltx_fbcache_warmup
+        << ':' << tuning.ltx_fbcache_max_consec_skips << ':' << tuning.ltx_fbcache_taylor_order
+        << ':' << tuning.ltx_sched_base_shift << ':' << tuning.ltx_sched_max_shift
+        << ':' << tuning.ltx_sched_terminal << ':' << tuning.ltx_sched_stretch
+        << ":cudnn:" << at::globalContext().deterministicCuDNN() << ':' << at::globalContext().allowTF32CuDNN()
+        << ':' << at::globalContext().allowTF32CuBLAS();
+    const auto layout = [&](const torch::Tensor& input) {
+        if (!input.defined()) { key << ":undefined"; return; }
         key << ':' << static_cast<int>(input.scalar_type());
         for (const auto extent : input.sizes()) key << ',' << extent;
         for (const auto stride : input.strides()) key << '/' << stride;
+    };
+    for (const auto& input : inputs) layout(input);
+    if (stage.op_tag() == "ltx_text_encode") {
+        // (the text plan's shapes follow the prompt: its prepared embeddings, positive and negative)
+        const auto storage = stage.retain_host_preparation();
+        TORCH_CHECK(storage && storage->prepared_inputs.size() == 1,
+                    "LTX text plan requires CPU-prepared embeddings");
+        const auto prompt = std::static_pointer_cast<const PreparedLtxText>(storage->prepared_inputs.front());
+        key << ":positive:" << prompt->positive.real_tokens;
+        layout(prompt->positive.embedding); layout(prompt->positive.mask);
+        key << ":negative:" << prompt->negative.has_value();
+        if (prompt->negative) {
+            key << ':' << prompt->negative->real_tokens;
+            layout(prompt->negative->embedding); layout(prompt->negative->mask);
+        }
     }
-    return stage.cached_resource_plans(key.str(), [&] {
+    const auto geometry_detail = [&] {
+        const auto geometry = LtxPipeline::geometry_for(request);
+        return "width=" + std::to_string(geometry.out_width) + " height=" + std::to_string(geometry.out_height)
+            + " frames=" + std::to_string(request.frames);
+    }();
+    return shared_resource_plans({"ltx", stage.op_tag(), card.cuda_index(), geometry_detail},
+                                 key.str(), [&] {
         torch::NoGradGuard no_grad;
         if (stage.op_tag() == "ltx_text_encode") return text_plans(stage, card, *prepared, dtype, workspace);
         if (stage.op_tag() == "ltx_connect") {
@@ -324,8 +379,6 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                                           encode && geometry.two_stage(),
                                           encode ? 0 : geometry.out_height, encode ? 0 : geometry.out_width);
         }
-        if (stage.op_tag() == "ltx_encode_video")
-            return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
         throw std::logic_error("unknown LTX stage resource plan: " + stage.op_tag());
     });
 }

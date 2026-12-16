@@ -1,3 +1,4 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/model_source.hpp"
@@ -726,8 +727,8 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
     // affordable, and measured: the seat's sizing plans every grid there is (tagger_seat_budget, about 5,000
     // of them) in about 640 ms on glucose, 0.13 ms a grid; it is why the sizing does not fill the cache.
     auto plans = shared_model_plans("tag", "tagger", prepared, card,
-        {{"grid_high", grid.first}, {"grid_wide", grid.second}}, [&](std::size_t workspace) {
-            return std::vector<StageResourcePlan>{plan_tagger_grid(model, prepared, card, grid, workspace)};
+        {{"grid_high", grid.first}, {"grid_wide", grid.second}}, [&](std::size_t workspace, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
+            return plan::drafts_of(std::vector<StageResourcePlan>{plan_tagger_grid(model, prepared, card, grid, workspace)});
         });
     return std::move(plans.front());
 }

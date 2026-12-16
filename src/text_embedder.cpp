@@ -1,3 +1,4 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/text_embedder.hpp"
 #include "foxburrow/config.hpp"   // DefaultsConfig::kTextEmbedBatchTokensMin
 
@@ -415,7 +416,7 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
         throw std::logic_error("text embed planning requires 1 to kTextEmbedMaxTokens tokens and a batch");
     const auto source = model->master();
     auto plans = shared_model_plans("embed", "qwen3_text", prepared, card,
-        {{"batch", batch}, {"tokens", tokens}}, [&](std::size_t) {
+        {{"batch", batch}, {"tokens", tokens}}, [&](std::size_t, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
             torch::NoGradGuard no_grad;
             StageResourcePlan plan;
             plan.representation = model->shape().int8 ? "qwen3-text-embedder-int8-convrot" : "qwen3-text-embedder-bf16";
@@ -492,7 +493,7 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                          "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), batch, tokens,
                          plan.activation_bytes / 1048576.0, plan.output_bytes / 1048576.0,
                          plan.workspace_reuse_bytes / 1048576.0);
-            return std::vector<StageResourcePlan>{std::move(plan)};
+            return plan::drafts_of(std::vector<StageResourcePlan>{std::move(plan)});
         });
     return std::move(plans.front());
 }

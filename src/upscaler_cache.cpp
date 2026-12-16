@@ -60,7 +60,7 @@ public:
         std::size_t destination_bytes = 0;
         const auto measure = [&](const auto& named) {
             for (const auto& kv : named) {
-                const auto elements = static_cast<std::size_t>(kv.value().numel());
+                const auto elements = static_cast<std::size_t>(fb::weight_numel(kv.value()));
                 if (elements > SIZE_MAX / sizeof(std::uint16_t))
                     throw std::overflow_error("upscaler master geometry overflow");
                 const auto bytes = HostWeightSlab::aligned_bytes(elements * sizeof(std::uint16_t));
@@ -87,7 +87,7 @@ public:
                 // followed by a view produces channels-last without a second
                 // fp16 tensor or an unfunded temporary layout conversion.
                 const auto& tensor = kv.value();
-                auto stored = tensor.dim() == 4
+                auto stored = fb::weight_sizes(tensor).size() == 4
                     ? weights->stage_host(tensor.permute({0, 2, 3, 1}), torch::kHalf)
                         .permute({0, 3, 1, 2})
                     : weights->stage_host(tensor, torch::kHalf);
@@ -144,7 +144,7 @@ protected:
             for (auto& parameter : (*net)->named_parameters()) {
                 const auto* tensor = source->get(parameter.key());
                 TORCH_CHECK(tensor, "upscaler host source missing ", parameter.key());
-                bind_inference_tensor(parameter.value(), at::empty_strided(tensor->sizes(), tensor->strides(),
+                bind_inference_tensor(parameter.value(), at::empty_strided(fb::weight_sizes(*tensor), fb::weight_strides(*tensor),
                     tensor->options().device(dev)));
             }
             const auto st = source->load_into(**net, dev, torch::kHalf);
@@ -397,103 +397,103 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             throw std::invalid_argument("RRDB dimension outside native geometry range");
     const auto* first = weights->get("conv_first.weight");
     const auto* growth = weights->get("body.0.rdb1.conv1.weight");
-    if (!first || !growth || first->dim() != 4 || growth->dim() != 4)
+    const auto first_sizes = first ? fb::weight_sizes(*first) : std::vector<std::int64_t>{};
+    const auto growth_sizes = growth ? fb::weight_sizes(*growth) : std::vector<std::int64_t>{};
+    if (first_sizes.size() != 4 || growth_sizes.size() != 4)
         throw std::logic_error("RRDB host master is missing architecture tensors");
-    const auto f = first->size(0), g = growth->size(0);
-    const int unshuffle = first->size(1) == 3 ? 1 : first->size(1) == 12 ? 2 : first->size(1) == 48 ? 4 : 0;
+    const auto f = first_sizes[0], g = growth_sizes[0];
+    const int unshuffle = first_sizes[1] == 3 ? 1 : first_sizes[1] == 12 ? 2 : first_sizes[1] == 48 ? 4 : 0;
     if (!unshuffle) throw std::invalid_argument("unsupported RRDB input channel geometry");
     const int scale = 4 / unshuffle;
     const auto b = shape[0], h = shape[2], w = shape[3];
-    return shared_model_plans("upscale", "rrdb", prepared, card,
-        {{"batch", b}, {"height", h}, {"width", w}, {"dtype", static_cast<std::int64_t>(caller_dtype)},
-         {"tile_pad", tile_pad}, {"max_tile_batch", max_tile_batch}, {"tile_override", tile_override},
-         {"channels_last", channels_last}}, [&](std::size_t limit) {
+    // The alternatives: each tile candidate (the override, else untiled then the longer side halved) with its
+    // tile-batch halvings. Structure, from the request's sizes: keyed as a list (design §11, upscaler).
+    std::vector<std::pair<int, int>> candidates;   // (tile, tile batch)
+    {
+        std::vector<int> tiles;
+        if (tile_override <= 0) {
+            tiles.push_back(0);
+            for (int tile = static_cast<int>(std::max(h, w) / 2); tile > 0; tile /= 2) tiles.push_back(tile);
+        } else {
+            tiles.push_back(tile_override);
+        }
+        for (const int tile : tiles) {
+            const auto grid = rrdb_tile_grid(plan::Dim(h), plan::Dim(w), tile, tile_pad);
+            const auto tile_count = (grid.y.tiles.count * grid.x.tiles.count).traced_value();
+            for (int batch = static_cast<int>(std::min<std::int64_t>(max_tile_batch, tile_count));;
+                 batch = std::max(1, batch / 2)) {
+                candidates.emplace_back(tile, batch);
+                if (!grid.tiled || batch == 1) break;
+            }
+        }
+    }
+    // The picture's sides are the template's symbols (their residue mod the unshuffle factor fixed: the
+    // net pads to it); the rest are key counts.
+    ModelPlanShape sizes{{"batch", b}, {"height", h, unshuffle}, {"width", w, unshuffle},
+                         {"dtype", static_cast<std::int64_t>(caller_dtype)}, {"tile_pad", tile_pad},
+                         {"max_tile_batch", max_tile_batch}, {"tile_override", tile_override},
+                         {"channels_last", channels_last},
+                         {"alternatives", static_cast<std::int64_t>(candidates.size())}};
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        sizes.push_back({"alternative." + std::to_string(i) + ".tile", candidates[i].first});
+        sizes.push_back({"alternative." + std::to_string(i) + ".batch", candidates[i].second});
+    }
+    return shared_model_plans("upscale", "rrdb", prepared, card, sizes,
+        [&](std::size_t limit, std::span<const plan::Dim> dims, std::deque<StageResourcePlan>& traced) {
         torch::NoGradGuard no_grad;
-        int blocks = 0;
-        while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;
-        if (!blocks) throw std::logic_error("RRDB host master has no dense blocks");
         RRDBNet shape_model{nullptr};
+        std::size_t resident = 0;
         {
+            // (the model's layout: constant work of the key's weights, never the trace or its pool)
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
+            int blocks = 0;
+            while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;
+            if (!blocks) throw std::logic_error("RRDB host master has no dense blocks");
             ShapeModuleConstructionScope construction;
             shape_model = RRDBNet(scale, 3, 3, static_cast<int>(f), blocks, static_cast<int>(g));
             for (auto& parameter : shape_model->named_parameters()) {
                 const auto* source = weights->get(parameter.key());
-                if (!source || source->sizes() != parameter.value().sizes())
+                if (!source || fb::weight_sizes(*source) != fb::weight_sizes(parameter.value()))
                     throw std::logic_error("RRDB prepared shape mismatch: " + parameter.key());
                 bind_inference_tensor(parameter.value(), fb::meta_like(*source));
             }
             shape_model->eval();
+            for (const auto& name : weights->keys())
+                resident = checked_resource_add(resident, aligned_device_tensor_bytes(fb::weight_bytes(*weights->get(name))));
         }
         // The caller retains/transfers its input separately from this pool.
-        const auto input = at::empty(shape, at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
-        std::vector<int> tiles;
-        if (tile_override <= 0) {
-            tiles.push_back(0);
-            for (int tile = static_cast<int>(std::max(h, w) / 2); tile > 0; tile /= 2)
-                tiles.push_back(tile);
-        } else {
-            tiles.push_back(tile_override);
-        }
-        std::vector<StageResourcePlan> alternatives;
-        for (const int tile : tiles) {
-            const auto grid = rrdb_tile_grid(h, w, tile, tile_pad);
-            const bool tiled = grid.tiled;
-            const auto th = grid.y.extent, tw = grid.x.extent, ty = grid.y.count, tx = grid.x.count;
-            const auto tile_count = checked_resource_mul(static_cast<std::size_t>(ty), static_cast<std::size_t>(tx));
-            const auto pmy = grid.y.margin, pmx = grid.x.margin;
-            const auto tile_h = th + 2 * pmy, tile_w = tw + 2 * pmx;
-            for (int tile_batch = static_cast<int>(std::min<std::size_t>(max_tile_batch, tile_count));;
-                 tile_batch = std::max(1, tile_batch / 2)) {
-                StageResourcePlan plan;
-                plan.representation = "rrdb-fp16";
-                plan.resident_weights_bytes = 0;
-                for (const auto& name : weights->keys())
-                    plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
-                        aligned_device_tensor_bytes(weights->get(name)->nbytes()));
-                plan.initial_h2d_bytes = weights->bytes();
-                plan.tile_width = tiled ? tile : 0;
-                plan.tile_height = tiled ? tile : 0;
-                plan.tile_batch = tile_batch;
-                plan.forward_count = (tile_count + tile_batch - 1) / tile_batch;
-                MetaAllocationTraceScope trace(512, true);
-                MetaOperatorPlanningScope operators(card.cuda_index(), plan, limit);
-                const auto format = channels_last ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
-                const auto to_compute = [&](const at::Tensor& value) {
-                    return value.to(weights->dtype()).contiguous(format);
-                };
-                auto output = [&]() -> at::Tensor {
-                    if (!tiled) return shape_model->forward(to_compute(input)).to(caller_dtype);
-                    namespace F = torch::nn::functional;
-                    const auto padded = F::pad(input, F::PadFuncOptions({pmx, tx * tw - w + pmx,
-                        pmy, ty * th - h + pmy}).mode(torch::kReflect));
-                    auto canvas = at::empty({b, 3, ty * th * scale, tx * tw * scale},
-                        input.options().dtype(weights->dtype()).memory_format(format));
-                    // All tile positions have this same strided slice geometry. cat allocates the
-                    // group; the forward scatters into the existing canvas, so positions do not change
-                    // device allocations (in-place passes: an exact plan counts the repeats).
-                    fb::plan_chunks("rrdb_tile_groups", fb::Dim(static_cast<std::int64_t>(tile_count)),
-                                    fb::Dim(tile_batch), [&](const fb::Dim&, const fb::Dim& count) {
-                        std::vector<at::Tensor> slices(static_cast<std::size_t>(count.traced_value()),
-                            padded.slice(2, 0, tile_h).slice(3, 0, tile_w));
-                        const auto stacked = to_compute(at::cat(slices, 0));
-                        (void)shape_model->forward(stacked);
-                    }, fb::RepeatPasses::InPlace);
-                    return canvas.slice(2, 0, h * scale).slice(3, 0, w * scale)
-                        .contiguous().to(caller_dtype);
-                }();
-                output = output.clamp(0.0f, 1.0f);
-                {
-                    const auto flag = at::empty({1}, input.options().dtype(at::kInt));
-                    const auto contiguous = output.contiguous();
-                    (void)flag; (void)contiguous;
-                }
-                // (the one output / pool / activation arithmetic: this builder counted the output inside the
-                // activation as well, twice)
-                auto draft = fb::draft_of(plan);
-                fb::finish_trace(draft, trace, {output});
-                alternatives.push_back(std::move(draft.plan));
-                if (!tiled || tile_batch == 1) break;
+        const auto input = fb::empty({dims[0], 3, dims[1], dims[2]},
+                                     at::TensorOptions().dtype(caller_dtype).device(at::kMeta));
+        std::vector<plan::PlanDraft> alternatives;
+        for (const auto& [tile, tile_batch] : candidates) {
+            auto& plan = traced.emplace_back();
+            plan.representation = "rrdb-fp16";
+            plan.resident_weights_bytes = resident;
+            plan.initial_h2d_bytes = weights->bytes();
+            const bool tiled = rrdb_tile_grid(dims[1], dims[2], tile, tile_pad).tiled;
+            plan.tile_width = tiled ? tile : 0;
+            plan.tile_height = tiled ? tile : 0;
+            plan.tile_batch = tile_batch;
+            plan.forward_count = 0;   // (the forward counts its own: fb::count_forwards)
+            MetaAllocationTraceScope trace(512, true);
+            MetaOperatorPlanningScope operators(card.cuda_index(), plan, limit);
+            // The forward itself (its tile groups a repeat; its forwards counted), then esrgan_tiled_upscale's
+            // clamp, its non-finite flag and the encoder's contiguous copy.
+            RrdbnetTiledOptions options;
+            options.tile_size = tile;
+            options.tile_pad = tile_pad;
+            options.tile_batch = tile_batch;
+            options.channels_last = channels_last;
+            auto output = rrdbnet_tiled_forward(shape_model, input, options).clamp(0.0f, 1.0f);
+            {
+                const auto flag = fb::empty({1}, input.options().dtype(at::kInt));
+                const auto contiguous = output.contiguous();
+                (void)flag; (void)contiguous;
             }
+            auto draft = fb::draft_of(plan);
+            fb::finish_trace(draft, trace, {output});
+            alternatives.push_back(std::move(draft));
         }
         return alternatives;
     });

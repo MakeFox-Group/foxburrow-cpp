@@ -1,4 +1,5 @@
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpu.hpp"
@@ -16,7 +17,7 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
     if (!model || !model->master()) throw std::logic_error("BiRefNet planning requires its prepared source");
     const auto source = model->master();
     auto plans = shared_model_plans("bgremove", "birefnet", prepared, card, {{"height", 1024}, {"width", 1024}},
-                                    [&](std::size_t limit) {
+                                    [&](std::size_t limit, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
         torch::NoGradGuard no_grad;
         StageResourcePlan plan;
         plan.representation = "birefnet-fp16";
@@ -46,7 +47,7 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
         (void)nonfinite;
         auto draft = fb::draft_of(plan);
         fb::finish_trace(draft, trace, {output});
-        return std::vector<StageResourcePlan>{std::move(draft.plan)};
+        return plan::drafts_of(std::vector<StageResourcePlan>{std::move(draft.plan)});
     });
     return std::move(plans.front());
 }

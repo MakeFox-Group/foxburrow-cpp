@@ -1,15 +1,18 @@
 #pragma once
 
 #include "foxburrow/content_key.hpp"
+#include "foxburrow/plan_dim.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string_view>
 #include <optional>
 #include <stdexcept>
@@ -274,15 +277,29 @@ int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool en
 // (MOSS, Anima; SDXL's ladder is its own).
 std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum);
 class ModelBase;
+namespace plan { struct PlanDraft; }
+// A standalone model's size: a template's symbol when `modulus` > 0 (PlanRequest::size: its residue mod
+// `modulus` fixed, for the guards a model takes on it), else a key count (structure, or a size the model's code
+// is not on Dims for).
+struct ModelPlanSize {
+    std::string name;
+    std::int64_t value = 0;
+    std::int64_t modulus = 0;
+};
+using ModelPlanShape = std::vector<ModelPlanSize>;
+// The builder: given the card's workspace grant (the one in the key), the sizes as Dims in `shape`'s order (a
+// symbol's, or a constant), and the deque its drafts' plans live in until plan_stage returns (draft_of); it
+// returns one draft per alternative (an exact builder: plan::drafts_of of its plans).
+using ModelPlanBuilder = std::function<std::vector<plan::PlanDraft>(
+    std::size_t workspace, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced)>;
 // A standalone model's plans (tagger, upscaler, background remover, vision and text embedders), through
-// plan_stage (exact tier): keyed by the model's content, the named counts `shape` (everything else the builder
-// reads that varies by job), the card, its workspace grant and the library settings (PlanKey). The model and
-// its content key are attached to the returned copies as prepared_models and retained_components; the cached
-// plans hold neither. The builder is given the card's workspace grant, the one in the key.
-using ModelPlanShape = std::initializer_list<std::pair<std::string_view, std::int64_t>>;
+// plan_stage: keyed by the model's content, `shape` (everything else the builder reads that varies by job),
+// the card, its workspace grant and the library settings (PlanKey); a template when any size is a symbol. The
+// model and its content key are attached to the returned copies as prepared_models and retained_components; the
+// cached plans hold neither.
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
-    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, ModelPlanShape shape,
-    const std::function<std::vector<StageResourcePlan>(std::size_t workspace)>& builder);
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
+    const ModelPlanBuilder& builder);
 
 struct StagePlanSelection {
     StageResourcePlan plan;

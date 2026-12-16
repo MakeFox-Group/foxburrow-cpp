@@ -1,3 +1,4 @@
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/embedder_cache.hpp"
 
 #include "foxburrow/content_digest.hpp"
@@ -160,7 +161,7 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
         throw std::logic_error("embed planning requires a grid of whole 3x3 patch blocks");
     const auto source = model->master();
     auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,
-        {{"patches_high", patches_high}, {"patches_wide", patches_wide}}, [&](std::size_t limit) {
+        {{"patches_high", patches_high}, {"patches_wide", patches_wide}}, [&](std::size_t limit, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
             torch::NoGradGuard no_grad;
             StageResourcePlan plan;
             plan.representation = "gemma4-vision-bf16";
@@ -175,7 +176,7 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
             plan.initial_h2d_bytes = source->bytes();
             gemma4::plan_vision_encode(plan, tower->weights(), card.cuda_index(), patches_high, patches_wide, limit);
             plan.complete = true;
-            return std::vector<StageResourcePlan>{std::move(plan)};
+            return plan::drafts_of(std::vector<StageResourcePlan>{std::move(plan)});
         });
     return std::move(plans.front());
 }

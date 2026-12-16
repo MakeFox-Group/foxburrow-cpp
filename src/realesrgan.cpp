@@ -158,9 +158,10 @@ RRDBNet build_rrdbnet_from_state_dict(
     if (it == sd.end()) {
         throw std::runtime_error("rrdbnet: missing conv_first.weight in " + label);
     }
-    if (it->second.dim() != 4)
+    const auto first = fb::weight_sizes(it->second);
+    if (first.size() != 4)
         throw std::runtime_error("rrdbnet: conv_first.weight must have rank four");
-    const int64_t in_ch = it->second.size(1);
+    const int64_t in_ch = first[1];
     int scale = 0;
     if      (in_ch == 3)  scale = 4;
     else if (in_ch == 12) scale = 2;
@@ -172,7 +173,7 @@ RRDBNet build_rrdbnet_from_state_dict(
     // compact/anime RRDBNet variants use a different width — read it from the
     // weights so the VRAM estimate budgets the real channel count (audit: the
     // tile picker used to assume 64 unconditionally).
-    const int num_feat = static_cast<int>(it->second.size(0));
+    const int num_feat = static_cast<int>(first[0]);
 
     // num_block from highest body.N
     int num_block = 0;
@@ -185,9 +186,10 @@ RRDBNet build_rrdbnet_from_state_dict(
     }
     if (num_block == 0) throw std::runtime_error("RRDB source has no residual blocks");
     const auto growth = sd.find("body.0.rdb1.conv1.weight");
-    if (growth == sd.end() || growth->second.dim() != 4)
+    const auto growth_sizes = growth == sd.end() ? std::vector<int64_t>{} : fb::weight_sizes(growth->second);
+    if (growth_sizes.size() != 4)
         throw std::runtime_error("RRDB source has no growth-channel geometry");
-    const auto num_grow_ch = static_cast<int>(growth->second.size(0));
+    const auto num_grow_ch = static_cast<int>(growth_sizes[0]);
 
     spdlog::info("RRDBNet: loading {} (scale={}, num_feat={}, num_block={}, params={})",
                  label, scale, num_feat, num_block, sd.size());
@@ -205,7 +207,7 @@ RRDBNet build_rrdbnet_from_state_dict(
         if (sit == sd.end()) { ++missing; continue; }
         if (!sit->second.is_floating_point())
             throw std::runtime_error("rrdbnet: non-floating parameter " + kv.key());
-        if (sit->second.sizes() != kv.value().sizes()) {
+        if (fb::weight_sizes(sit->second) != fb::weight_sizes(kv.value())) {
             throw std::runtime_error("rrdbnet: shape mismatch on " + kv.key());
         }
         bind_inference_tensor(kv.value(), sit->second);

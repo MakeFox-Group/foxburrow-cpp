@@ -258,25 +258,37 @@ void DeferredPlanChecks::run(const std::function<void()>& replay) {
 }
 
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
-    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, ModelPlanShape shape,
-    const std::function<std::vector<StageResourcePlan>(std::size_t workspace)>& builder) {
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const ModelPlanShape& shape,
+    const ModelPlanBuilder& builder) {
     if (!prepared) throw std::logic_error("a standalone model's plan requires its prepared model");
     const auto key = prepared->key();
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     plan::PlanRequest request{plan::PlanKey(family, op, card.cuda_index(), workspace)};
-    request.templated = false;   // (the standalone models are not on Dims yet: the exact tier)
     request.key.digest("model", key.hash.digest.hex());
-    for (const auto& [name, value] : shape) {
-        request.key.count(name, value);
-        request.detail += (request.detail.empty() ? "" : " ") + std::string(name) + "=" + std::to_string(value);
-    }
-    request.trace = [&](std::span<const plan::Dim>) {
-        auto built = builder(workspace);
-        for (auto& plan : built) {
-            plan.prepared_models.clear();
-            plan.retained_components.clear();
+    std::vector<plan::PlanSize> sizes;
+    bool symbols = false;
+    for (const auto& size : shape) {
+        if (size.modulus > 0) {
+            sizes.push_back(request.size(size.name, size.value, size.modulus));
+            symbols = true;
+        } else {
+            request.key.count(size.name, size.value);
+            sizes.push_back({-1, size.value});
         }
-        return plan::drafts_of(std::move(built));
+        request.detail += (request.detail.empty() ? "" : " ") + size.name + "=" + std::to_string(size.value);
+    }
+    request.templated = symbols;
+    request.key.flag("sized_by_symbols", symbols);
+    std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
+    request.trace = [&](std::span<const plan::Dim> values) {
+        std::vector<plan::Dim> dims;
+        for (const auto& size : sizes) dims.push_back(size.in(values));
+        auto built = builder(workspace, dims, traced);
+        for (auto& draft : built) {
+            draft.plan.prepared_models.clear();
+            draft.plan.retained_components.clear();
+        }
+        return built;
     };
     request.finish = [&](std::vector<StageResourcePlan>& plans) {
         for (auto& plan : plans) {

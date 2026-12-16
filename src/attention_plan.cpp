@@ -729,13 +729,15 @@ ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const Attent
     // the seed and offset, the mask's conversions).
     auto rest = native->storage_allocations();
     for (const auto bytes : use.prepared().workspaces) {
-        const auto it = std::find(rest.begin(), rest.end(), aligned_device_tensor_bytes(bytes));
+        const auto it = std::find_if(rest.begin(), rest.end(), [&](std::size_t held) {
+            return aligned_device_tensor_bytes(held) == aligned_device_tensor_bytes(bytes);
+        });
         if (it == rest.end()) throw std::logic_error("an attention workspace is missing from its storage");
         rest.erase(it);
     }
     std::vector<ResourceLiveness::Value> held;
     for (const auto bytes : rest) held.push_back(live.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
-    const auto workspaces = live.workspaces(use.prepared());
+    const auto workspaces = live.workspaces(use.prepared().workspaces);
     return output;
 }
 

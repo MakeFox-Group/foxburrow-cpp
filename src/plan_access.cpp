@@ -404,15 +404,16 @@ Dim output_bytes(const std::vector<at::Tensor>& outputs) {
     return total;
 }
 
-void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
-                  const std::vector<at::Tensor>& outputs) {
+namespace {
+// The one finish: `body` is the simulation's body in the recording trace (read only when one records).
+void finish_body(foxburrow::plan::PlanDraft& draft, const std::function<std::uint32_t(PlanTrace&)>& body_of,
+                 std::size_t peak_bytes, std::size_t pool_bytes, const Dim& output) {
     auto* trace = PlanTrace::active();
-    const auto output = output_bytes(outputs);
-    Dim pool(static_cast<std::int64_t>(scope.graph_pool_bytes()));
-    Dim peak(static_cast<std::int64_t>(scope.peak_bytes()));
+    Dim pool(static_cast<std::int64_t>(pool_bytes));
+    Dim peak(static_cast<std::int64_t>(peak_bytes));
     Dim library(static_cast<std::int64_t>(draft.plan.library_workspace_bytes));
     if (trace) {
-        const auto body = trace->body_of(scope);
+        const auto body = body_of(*trace);
         pool = atom_dim(trace, pool.traced_value(), AtomRef{AtomKind::Pool, body, 0});
         peak = atom_dim(trace, peak.traced_value(), AtomRef{AtomKind::Peak, body, 0});
         if (draft.traced_plan) {
@@ -451,6 +452,19 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
         }
     }
     draft.plan.complete = true;
+}
+}  // namespace
+
+void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
+                  const std::vector<at::Tensor>& outputs) {
+    finish_body(draft, [&](PlanTrace& trace) { return trace.body_of(scope); }, scope.peak_bytes(),
+                scope.graph_pool_bytes(), output_bytes(outputs));
+}
+
+void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_serial, std::size_t alignment,
+                       bool capture, std::size_t peak, std::size_t pool, const Dim& output) {
+    finish_body(draft, [&](PlanTrace& trace) { return trace.body_of_serial(body_serial, alignment, capture); },
+                peak, pool, output);
 }
 
 namespace {
@@ -508,31 +522,28 @@ foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan) {
 // ---- the hand-written plans' simulation on PlanTrace (resource_liveness.hpp) ---------------------------------
 namespace foxburrow {
 
-std::vector<ResourceLiveness::Value> ResourceLiveness::workspaces(const plan::PreparedUse& use) {
+std::vector<ResourceLiveness::Value> ResourceLiveness::workspaces(std::span<const std::size_t> sizes) {
+    // (as MetaOperatorPlanningScope::workspaces charges them: held in the simulation, and their sum the plan's
+    // library workspace at least; the one finish subtracts it from the peak once)
+    auto* scope = MetaOperatorPlanningScope::current();
+    if (!scope) throw std::logic_error("a simulated operator's workspaces outside MetaOperatorPlanningScope");
     std::vector<Value> made;
-    made.reserve(use.workspaces.size());
+    made.reserve(sizes.size());
     auto* trace = plan::PlanTrace::active();
-    for (const auto bytes : use.workspaces) {
+    std::size_t total = 0;
+    for (const auto bytes : sizes) {
+        total = checked_resource_add(total, aligned_device_tensor_bytes(bytes));
         made.push_back(tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
         const auto& link = made.back().storage->link;
         if (trace && link.linked) trace->note_workspace(link.id);
     }
+    scope->plan().library_workspace_bytes = std::max(scope->plan().library_workspace_bytes, total);
     return made;
 }
 
 void ResourceLiveness::finish(plan::PlanDraft& draft, const plan::Dim& output) const {
-    auto* trace = plan::PlanTrace::active();
-    plan::Dim pool(static_cast<std::int64_t>(state_->pool.pool()));
-    plan::Dim peak(static_cast<std::int64_t>(state_->pool.peak()));
-    if (trace) {
-        const auto body = trace->body_of_serial(state_->serial, kAlignment, state_->pool.capture());
-        pool = fb::atom_dim(trace, pool.traced_value(), plan::AtomRef{plan::AtomKind::Pool, body, 0});
-        peak = fb::atom_dim(trace, peak.traced_value(), plan::AtomRef{plan::AtomKind::Peak, body, 0});
-    }
-    draft.set(plan::PlanField::output_bytes, output);
-    draft.set(plan::PlanField::workspace_reuse_bytes, pool);
-    draft.set(plan::PlanField::activation_bytes, plan::max(peak - output, plan::Dim(0)));
-    draft.plan.complete = true;
+    fb::finish_simulation(draft, state_->serial, kAlignment, state_->pool.capture(), state_->pool.peak(),
+                          state_->pool.pool(), output);
 }
 
 }  // namespace foxburrow

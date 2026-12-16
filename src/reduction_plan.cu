@@ -191,20 +191,36 @@ std::size_t fp32_reduction_workspace(int cuda_index,
     return reduction_workspace(cuda_index, shape, axis, at::kFloat);
 }
 
-void trace_reduction_storage(ResourceLiveness& memory, int cuda_index,
-    const std::vector<std::int64_t>& shape, int axis, c10::ScalarType dtype) {
-    MetaAllocationTracePause descriptor_trace;
-    const c10::cuda::CUDAGuard guard(cuda_index);
-    const auto options = at::TensorOptions().device(at::kMeta).dtype(dtype);
-    const auto input = at::empty(shape, options);
-    auto output = at::empty(output_shape(shape, axis), options);
-    auto iter = at::TensorIterator::reduce_op(output, input);
-    const auto ok = walk_reduction_storage(iter, dtype, [&](const std::vector<std::size_t>& bytes) -> Held {
-        auto values = std::make_shared<std::vector<ResourceLiveness::Value>>();
-        for (const auto b : bytes) values->push_back(memory.tensor({static_cast<std::int64_t>(b)}, c10::kByte));
-        return values;
-    });
-    if (!ok) throw std::invalid_argument("planned reduction dtype is unsupported");
+void simulated_reduction(ResourceLiveness& memory, const std::vector<plan::Dim>& shape, int axis,
+                         c10::ScalarType dtype) {
+    auto* scope = MetaOperatorPlanningScope::current();
+    if (!scope) throw std::logic_error("a simulated reduction outside MetaOperatorPlanningScope");
+    // (reduce_tensor's use: geometry [rank, sizes, dense strides], flags [form 0, dtype in, out, keepdim, axis])
+    plan::Shape geometry{plan::Dim(static_cast<std::int64_t>(shape.size()))};
+    geometry.insert(geometry.end(), shape.begin(), shape.end());
+    const auto strides = plan::contiguous_strides(shape);
+    geometry.insert(geometry.end(), strides.begin(), strides.end());
+    plan::OperatorUseScope use("reduction", geometry,
+                               {0, static_cast<std::int64_t>(dtype), static_cast<std::int64_t>(dtype), 0, axis});
+    // The kernel's steps, from Meta descriptors (never the plan's tensors: paused).
+    std::vector<std::vector<std::size_t>> steps;
+    {
+        const plan::PlanTracePause untraced;
+        const MetaAllocationTracePause descriptors;
+        const c10::cuda::CUDAGuard guard(scope->cuda_index());
+        const auto sizes = plan::traced_values(shape);
+        const auto options = at::TensorOptions().device(at::kMeta).dtype(dtype);
+        const auto input = at::empty(sizes, options);
+        auto output = at::empty(output_shape(sizes, axis), options);
+        auto iter = at::TensorIterator::reduce_op(output, input);
+        const auto ok = walk_reduction_storage(iter, dtype, [&](const std::vector<std::size_t>& bytes) -> Held {
+            steps.push_back(bytes);
+            return {};
+        });
+        if (!ok) throw std::invalid_argument("planned reduction dtype is unsupported");
+    }
+    for (const auto& step : steps) (void)memory.workspaces(step);
+    scope->plan().library_workspace_bytes = std::max(scope->plan().library_workspace_bytes, use.prepared().funding);
 }
 
 at::Tensor reduce_tensor(const at::Tensor& input, int axis,

@@ -169,6 +169,10 @@ void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, co
 // never smaller. Give each alternative its own scope where that matters.
 void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
                   const std::vector<at::Tensor>& outputs);
+// The same finish for a simulation that is not a Meta allocator scope (a hand-written plan's ResourceLiveness):
+// its body's serial, alignment and capture, its peak and pool, the output as a Dim.
+void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_serial, std::size_t alignment,
+                       bool capture, std::size_t peak, std::size_t pool, const Dim& output);
 // The same output bytes, as a Dim (for builders that need them apart).
 Dim output_bytes(const std::vector<at::Tensor>& outputs);
 // A draft for a plan the family fills through MetaOperatorPlanningScope: remembers the plan object, whose

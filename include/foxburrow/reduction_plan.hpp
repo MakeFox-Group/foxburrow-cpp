@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/plan_dim.hpp"
 #include <torch/types.h>
 #include <cstddef>
 #include <vector>
@@ -16,8 +17,12 @@ std::size_t fp32_reduction_workspace(int cuda_index,
     const std::vector<std::int64_t>& shape, int axis);
 std::size_t reduction_workspace(int cuda_index,
     const std::vector<std::int64_t>& shape, int axis, c10::ScalarType dtype);
-void trace_reduction_storage(ResourceLiveness& memory, int cuda_index,
-    const std::vector<std::int64_t>& shape, int axis, c10::ScalarType dtype);
+// A hand-written plan's reduce_tensor over `axis` of a contiguous tensor of `shape` and `dtype`, under the
+// MetaOperatorPlanningScope of its plan: the "reduction" operator use (its operator's invocations and compute
+// added), its staging buffers held in the simulation step by step as the kernel holds them (each step's freed
+// before the next), noted as the use's workspaces, and the accumulator funded. The output is the caller's.
+void simulated_reduction(ResourceLiveness& memory, const std::vector<plan::Dim>& shape, int axis,
+                         c10::ScalarType dtype);
 at::Tensor reduce_tensor(const at::Tensor& input, int axis,
                         Fp32Reduction operation, bool keepdim = false);
 at::Tensor reduce_fp32(const at::Tensor& input, int axis,

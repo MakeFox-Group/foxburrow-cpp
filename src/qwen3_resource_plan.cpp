@@ -1,6 +1,8 @@
 #include "foxburrow/qwen3_resource_plan.hpp"
 
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/lora.hpp"
 
@@ -25,15 +27,15 @@ Qwen3Geometry diffusion_qwen3_geometry(ModelFamily family) {
 }
 namespace {
 using Value = ResourceLiveness::Value;
-using Shape = std::vector<std::int64_t>;
+using Dim = plan::Dim;
 
 class TextTrace {
 public:
     TextTrace(ResourceLiveness& memory, StageResourcePlan& plan, int device,
               const Qwen3Geometry& model, std::int64_t batch, std::int64_t tokens,
               c10::ScalarType dtype, std::int64_t query_tile, const PreparedLoraFactors* factors)
-        : memory(memory), plan(plan), device(device), model(model), batch(batch), tokens(tokens), dtype(dtype) {
-        AttentionGeometry geometry;
+        : memory(memory), plan(plan), device(device), model(model), batch(batch), tokens(tokens), dtype(dtype),
+          query_tile(query_tile) {
         geometry.batch = batch;
         geometry.heads = model.heads;
         geometry.kv_heads = model.kv_heads;
@@ -42,41 +44,36 @@ public:
         geometry.dtype = dtype;
         geometry.causal = true;
         geometry.gqa = model.heads != model.kv_heads;
-        attention = prepare_attention(device, geometry, query_tile);
-        plan.attention_plans.push_back(attention);
-        plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, attention->workspace_bytes());
         if (factors)
             for (const auto& factor : factors->records) adapters[factor.module_name].push_back(&factor);
     }
 
+    // (the work counted as operator uses, fb::count_work: a formula of the shape in a template)
     Value linear(const Value& input, std::int64_t output_width, const std::string& name) {
         auto shape = input.shape;
         const auto input_width = shape.back();
-        shape.back() = output_width;
-        const auto output_elements = ResourceLiveness::bytes(shape, c10::kByte);
-        plan.compute_operations += 2.0 * output_elements * input_width;
-        ++plan.operator_invocations;
+        shape.back() = Dim(output_width);
+        fb::count_work(plan::product(shape) * input_width * 2, 1);
         auto output = memory.tensor(shape, input.dtype);
         if (const auto found = adapters.find(name); found != adapters.end()) {
             for (const auto* record : found->second) {
                 auto delta_shape = shape;
-                if (record->row_size) delta_shape.back() = record->row_size;
+                if (record->row_size) delta_shape.back() = Dim(record->row_size);
                 if (record->A.defined() && record->B.defined()) {
                     auto rank_shape = input.shape;
-                    rank_shape.back() = record->A.size(0);
+                    rank_shape.back() = Dim(record->A.size(0));
                     const auto low_rank = memory.tensor(rank_shape, input.dtype);
-                    const auto rows = ResourceLiveness::bytes(input.shape, c10::kByte) / input_width;
-                    plan.compute_operations += 2.0 * rows * rank_shape.back() * (input_width + delta_shape.back());
-                    plan.operator_invocations += 2;
+                    const auto rows = plan::floordiv(plan::product(input.shape), input_width);
+                    fb::count_work(rows * rank_shape.back() * (input_width + delta_shape.back()) * 2, 2);
                     if (record->row_size) { const auto delta = memory.tensor(delta_shape, input.dtype); }
                 } else if (record->D.defined()) {
                     const auto delta = memory.tensor(delta_shape, input.dtype);
-                    plan.compute_operations += 2.0 * ResourceLiveness::bytes(delta_shape, c10::kByte) * input_width;
-                    ++plan.operator_invocations;
+                    fb::count_work(plan::product(delta_shape) * input_width * 2, 1);
                 }
                 if (record->bias_delta.defined() && record->scale != 1.0f) {
-                    const auto bias = memory.tensor(record->bias_delta.sizes().vec(), record->bias_delta.scalar_type());
-                    ++plan.operator_invocations;
+                    const auto bias = memory.tensor(plan::constant_shape(record->bias_delta.sizes().vec()),
+                                                    record->bias_delta.scalar_type());
+                    fb::count_work(Dim(0), 1);
                 }
             }
         }
@@ -84,24 +81,19 @@ public:
     }
 
     Value pointwise(const Value& input) {
-        plan.compute_operations += ResourceLiveness::bytes(input.shape, c10::kByte);
-        ++plan.operator_invocations;
+        fb::count_work(plan::product(input.shape), 1);
         return memory.like(input);
     }
 
     Value rms(const Value& input) {
         auto fp32 = memory.cast(input, c10::kFloat);
         auto reduced_shape = input.shape;
-        reduced_shape.back() = 1;
+        reduced_shape.back() = Dim(1);
         Value inverse;
         {
             auto square = pointwise(fp32);
             auto mean = memory.tensor(reduced_shape, c10::kFloat);
-            const auto workspace = fp32_reduction_workspace(device, input.shape,
-                static_cast<int>(input.shape.size()) - 1);
-            plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, workspace);
-            trace_reduction_storage(memory, device, input.shape,
-                static_cast<int>(input.shape.size() - 1), c10::kFloat);
+            simulated_reduction(memory, input.shape, static_cast<int>(input.shape.size()) - 1, c10::kFloat);
             auto shifted = pointwise(mean);
             inverse = pointwise(shifted);
         }
@@ -135,7 +127,7 @@ public:
         Value rotated;
         {
             auto half_shape = input.shape;
-            half_shape.back() /= 2;
+            half_shape.back() = plan::floordiv(half_shape.back(), Dim(2));
             auto negative_half = memory.tensor(std::move(half_shape), input.dtype);
             rotated = pointwise(input);
         }
@@ -155,16 +147,10 @@ public:
         k = rms(k);
         q = rotate(q);
         k = rotate(k);
-        auto attended = memory.tensor({batch, model.heads, tokens, model.head_width}, dtype);
-        {
-            std::vector<Value> scratch;
-            for (const auto bytes : attention->storage_allocations())
-                scratch.push_back(memory.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
-        }
-        plan.compute_operations += 4.0 * batch * model.heads * tokens * tokens * model.head_width;
-        plan.operator_invocations += attention->backend() == AttentionBackend::Math
-            ? 6 * static_cast<std::uint64_t>((tokens + attention->query_tile() - 1) / attention->query_tile())
-            : 1;
+        // (the "attention" use: its invocations and compute, its storage held through the call)
+        auto attended = simulated_attention(memory, geometry, {batch, model.heads, tokens, model.head_width},
+                                            {batch, model.kv_heads, tokens, model.head_width},
+                                            {batch, model.kv_heads, tokens, model.head_width}, {}, query_tile);
         attended = pointwise(attended);  // transpose(1, 2).contiguous()
         attended = memory.reshape(attended, {batch, tokens, model.heads * model.head_width});
         return linear(attended, model.hidden, prefix + "self_attn.o_proj");
@@ -199,7 +185,8 @@ public:
     const Qwen3Geometry& model;
     std::int64_t batch, tokens;
     c10::ScalarType dtype;
-    std::shared_ptr<const AttentionPlan> attention;
+    std::int64_t query_tile;
+    AttentionGeometry geometry;
     std::string prefix;
     std::unordered_map<std::string, std::vector<const PreparedLoraFactor*>> adapters;
 };
@@ -217,6 +204,8 @@ ResourceLiveness::Value plan_qwen3_text_forward(
     for (const auto index : capture_layers)
         if (index < 0 || index >= model.layers)
             throw std::invalid_argument("diffusion text capture is outside the encoder");
+    // (its library operators and work as operator uses of `plan`: a hand-written plan's, §5.3)
+    MetaOperatorPlanningScope operators(cuda_index, plan, static_cast<std::size_t>(INT64_MAX));
     TextTrace trace(memory, plan, cuda_index, model, batch, tokens, dtype, attention_query_tile, factors);
     auto hidden = memory.tensor({batch, tokens, model.hidden}, dtype);
     auto [cosine, sine] = trace.rope_tables();

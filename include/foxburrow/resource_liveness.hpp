@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <span>
 #include <climits>
 #include <cstdint>
 #include <memory>
@@ -18,7 +19,7 @@
 
 namespace foxburrow {
 
-namespace plan { struct PlanDraft; struct PreparedUse; }
+namespace plan { struct PlanDraft; }
 
 // Metadata-only execution of tensor ownership. Copies of Value alias the same
 // storage; replacing/destroying the last value releases it. Module planners
@@ -68,6 +69,9 @@ public:
         }
         return checked_resource_mul(elements, c10::elementSize(dtype));
     }
+    static std::size_t bytes(const plan::Shape& shape, c10::ScalarType dtype) {
+        return bytes(plan::traced_values(shape), dtype);
+    }
     // The same, as a formula of the shape's Dims (its traced value checked as above).
     static plan::Dim shape_bytes(const plan::Shape& shape, c10::ScalarType dtype) {
         (void)bytes(plan::traced_values(shape), dtype);
@@ -116,9 +120,10 @@ public:
         if (count > static_cast<std::size_t>(INT64_MAX)) throw std::overflow_error("graph scratch extent overflow");
         (void)tensor({static_cast<std::int64_t>(count)}, c10::kByte);
     }
-    // A library operator's workspaces (its prepared use's, in order) as tensors of this simulation, noted as the
-    // open operator use's when a trace records (defined in plan_access.cpp).
-    std::vector<Value> workspaces(const plan::PreparedUse& use);
+    // A library operator's workspaces held at once (its prepared use's, in order: all of them, or the group of
+    // one step) as tensors of this simulation, noted as the open operator use's when a trace records, their sum
+    // the plan's library workspace at least, as MetaOperatorPlanningScope::workspaces (plan_access.cpp).
+    std::vector<Value> workspaces(std::span<const std::size_t> bytes);
     std::size_t graph_pool_bytes() const noexcept { return state_->pool.pool(); }
     // The one finish of a simulated plan (fb::finish_trace's for a traced one): `output` bytes of the peak are
     // the stage's output, the rest its activation; the pool is the plan's reuse workspace. Library workspace is

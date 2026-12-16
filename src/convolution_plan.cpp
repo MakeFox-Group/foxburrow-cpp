@@ -395,6 +395,8 @@ struct ConvolutionPlan::Impl : fb::VmmSpace::DeferredRelease {
     const std::vector<std::string> serialized;
     // Device-independent geometry + limit, the key a measured choice persists under.
     const std::string tuning_key;
+    const std::size_t limit;   // the workspace limit it was prepared under
+    const bool tuned;          // prepared inside a measuring kernel_tuning::Scope
     // Index of the candidate executions use; -1 until measured (they use [0] meanwhile).
     mutable std::atomic<int> chosen;
     mutable std::atomic<bool> measuring{false};
@@ -402,11 +404,12 @@ struct ConvolutionPlan::Impl : fb::VmmSpace::DeferredRelease {
     // Per thread, one lazily deserialized executable per candidate.
     mutable std::map<std::thread::id, std::vector<std::shared_ptr<Descriptor>>> executions;
     Impl(fb::Arena& physical, int index, ConvolutionGeometry shape,
-         std::vector<std::int64_t> result, const std::vector<Descriptor>& selected, std::string key, int choice)
+         std::vector<std::int64_t> result, const std::vector<Descriptor>& selected, std::string key, int choice,
+         std::size_t workspace_limit, bool measured)
         : arena(physical), device(index), geometry(std::move(shape)),
           output(std::move(result)), workspaces(workspaces_of(selected)),
           workspace(workspaces.at(0)), serialized(serialize_all(selected)),
-          tuning_key(std::move(key)), chosen(choice) {
+          tuning_key(std::move(key)), limit(workspace_limit), tuned(measured), chosen(choice) {
         dispose = [](fb::VmmSpace::DeferredRelease* node) noexcept {
             auto* state = static_cast<Impl*>(node);
             try {
@@ -431,6 +434,8 @@ ConvolutionPlan::~ConvolutionPlan() { if (auto* state = impl_.release()) state->
 std::size_t ConvolutionPlan::workspace_bytes() const noexcept { return aligned_device_tensor_bytes(impl_->workspace); }
 const std::vector<std::int64_t>& ConvolutionPlan::output_shape() const noexcept { return impl_->output; }
 const ConvolutionGeometry& ConvolutionPlan::geometry() const noexcept { return impl_->geometry; }
+std::size_t ConvolutionPlan::workspace_limit() const noexcept { return impl_->limit; }
+bool ConvolutionPlan::tuned() const noexcept { return impl_->tuned; }
 bool ConvolutionPlan::matches(int device, const ConvolutionGeometry& geometry) const {
     const auto& state = *impl_;
     const auto& expected = state.geometry;
@@ -660,7 +665,8 @@ std::shared_ptr<const ConvolutionPlan> prepare_convolution(
             }
         }
         auto state = std::make_unique<ConvolutionPlan::Impl>(*arena, device, geometry, output, selected,
-                                                             std::move(tuning_key), choice);
+                                                             std::move(tuning_key), choice, limit,
+                                                             key.back() == 'm');
         const std::shared_ptr<const ConvolutionPlan> answer(new ConvolutionPlan(std::move(state)));
         {
             std::lock_guard lock(cache_mutex);

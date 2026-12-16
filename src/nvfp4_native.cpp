@@ -153,6 +153,7 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
     auto plan = std::make_shared<LinearPlan>();
     plan->cuda_index = device; plan->m = m; plan->n = n; plan->k = k;
     plan->with_bias = with_bias; plan->workspace_bytes = aligned_device_tensor_bytes(selected.workspaceSize);
+    plan->workspace_limit = limit;
     plan->algorithm = std::make_shared<cublasLtMatmulAlgo_t>(selected.algo);
     {
         std::lock_guard lock(mutex);

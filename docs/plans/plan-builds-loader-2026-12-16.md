@@ -13,48 +13,19 @@ correct every case found, not only the files being edited. Duplicates found so f
 - The H3 DiT plan prewarm, a one-off std::async in H3TextEncodeStage::run: it must use the same
   bucketed key as the stage (item 1a).
 
-## 1. Plan builds (owner: "focus on minimizing those")
+## 1. Plan builds: ONE plan system for every family
+Owner, 2026-12-16: re-assess the whole plan system; buckets all the way through (common step values, common
+image/video shapes); the plan system becomes one set of classes usable by every family.
+**The design is docs/plans/design-unified-plan-system-2026-12-16.md** (duplication search, measured costs,
+prod traffic, research, the classes, run-time operator binding, the fits check). It replaces the old 1a/1b.
+
 Already written and audited:
-- e71b1dee, 9f9f687b: a shared plan's guard check runs after the stage has its plan. It used to
-  rebuild before the stage could start, 330-560 ms per H3 DiT key on first reuse.
-
-### 1a. Token buckets in the DiT plan keys
-Measured on Glucose on 2026-12-16 with testset runs. The prompts were exact token counts from
-the model tokenizers; everything else was fixed.
-
-| Prompt tokens | H3 DiT peak (480x608, 25f) | LTX DiT peak (640x768, 25f) |
-|---|---|---|
-| 60 | 1,713 MiB | 315.1 MiB |
-| 600 | 1,897 MiB | 315.1 MiB (same plan; LTX pads to ~1,024) |
-| 1,500 | 2,386 MiB | 321.1 MiB |
-| 3,000 | 3,284 MiB | 348.1 MiB |
-| 6,000 | 4,395 MiB | 484.4 MiB |
-
-- **H3 DiT** (text tokens are part of the joint sequence, ~0.35-0.6 MiB per token): the key uses
-  the token count rounded up to a multiple of **128**. The builder pads the text inputs (states,
-  tags) to that length before tracing. Worst case over-reserves ~64 MiB, about 32 MiB on average.
-- **LTX DiT** (the text is cross-attention context, ~0.034 MiB per token above the padding): the
-  key uses the context length rounded up to a multiple of **1,024**, with the builder padding to
-  match.
-- **Text-encoder plans keep exact keys.** They are cheap: H3 builds in ~15 ms, max 49 ms; SDXL is
-  already chunked to 77 tokens; LTX and MOSS each have a handful of builds over 250 ms.
-- The step itself always runs at its real length. Only the plan, and so admission, uses the bucket.
-- The H3 prewarm uses the same rounding. The guard check rebuilds with the same bucket, so a
-  correct key always matches.
-- Prod sample (5.4k VIDEO rows, estimated at 4 characters per token): about 90% of prompts are
-  ~280-760 tokens. The real counts are likely higher because tag syntax and the chat template add
-  tokens.
-
-### 1b. Plan cache kept on disk
-- The cache is memory-only today (ResourcePlanCache in stage_resource_plan.cpp). That breaks the
-  "never memory-only storage" rule, and every restart rebuilds every plan.
-- Persist each entry's plans, keyed, with every field written, component identities included.
-  Also persist the unshared ("never share") key list.
-- **One hash per cache file:** a single digest over the burrow binary, every shared library it
-  loaded (from /proc/self/maps), and the driver version. It is computed ONCE at startup and kept
-  for the whole run. A file whose hash differs is ignored and rebuilt.
-- Writes go to a temp file and are then renamed, so a crash can't leave a half-written cache.
-  Loaded entries still go through the guard check on first reuse.
+- e71b1dee, 9f9f687b: deferred guard checks (kept; they become PlanCache's).
+Written, NOT correct as it stands:
+- 85ad69c6 (H3 128 / LTX 1,024 token buckets): the bucket plan's attention geometry does not match the job's
+  real geometry, and execution requires exact operator geometry. Reworked by the design's run-time binding (3.4).
+- The plan_cache_store header and the ConvolutionPlan/LinearPlan "prepared with" fields (uncommitted at the
+  time of the redesign) become PlanCache's persistence.
 
 ### 1c. Audit; fix every in-scope finding
 

@@ -1,7 +1,26 @@
 # One plan system for every family (design, 2026-12-16, third version: complete)
 
-**Status: the complete design. Nothing here is built. No code is written until the owner signs off.**
-Every decision is made in this file. There are no open questions and no pending research.
+**Status: INCOMPLETE. The questions in "Open questions" below are not yet answered by measurement; the
+design is not presented to the owner until every one is. Nothing here is built. No code is written until
+the owner signs off.** Every discovery is written into this file the moment it is made (owner, 2026-12-16).
+
+## Open questions (each answered here, with its measurement, as it is settled)
+Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-16) unless a run is named.
+- **Q-A Attribution.** Is every allocation the storage of a tensor the allocating operator returns, so its
+  formula can come from that tensor's layout (§5.3)? Which allocations are not, and from which operators?
+- **Q-B Formulas for every op.** Is every allocation of every op (not only SDXL denoise) a formula in the
+  §5.1 language of the job's sizes?
+- **Q-C Prediction at an unseen size.** Formulas taken from some sizes, evaluated at a held-out size, and the
+  simulation replayed on them: is the peak never under the traced peak and at most 32 MiB over?
+- **Q-D Loops.** Are the repeated stretches (sampling steps, tile groups, row chunks, time windows) balanced
+  (live bytes equal at each repetition's start and end), as `plan_repeat` requires (§5.2a)?
+- **Q-E Branches.** Is each local branch's condition a formula of the sizes (e.g. a row count modulo the
+  kernel tile)?
+- **Q-F Evaluation time.** Does evaluating the largest template and replaying its simulation take at most
+  2 ms (§12)?
+- **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
+  1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
+
 
 Owner's orders, 2026-12-16:
 - "Re-assess the entire plan system as it exists now across all families."

@@ -1169,93 +1169,13 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
         }
     }
     if (encode && req.vae_enc_tile_batch > 0) max_batch = req.vae_enc_tile_batch;
-    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    std::string input_key = ":encode=" + std::to_string(encode)
-        + ":prepared-pixels=" + std::to_string(source_prepared_pixels);
-    const auto append_input_layout = [&](const torch::Tensor& input) {
-        input_key += ":dtype=" + std::to_string(static_cast<int>(input.scalar_type()))
-            + ":layout=" + std::to_string(static_cast<int>(input.layout()))
-            + ":device=" + input.device().str()
-            + ":local=" + std::to_string(input.device() == card.device())
-            + ":offset=" + std::to_string(input.storage_offset());
-        for (const auto size : input.sizes()) input_key += ":d" + std::to_string(size);
-        for (const auto stride : input.strides()) input_key += ":s" + std::to_string(stride);
-    };
-    if (encode && source_prepared_pixels) {
-        if (!req.prepared_inpaint || !req.prepared_inpaint->encode_image.defined())
-            throw std::logic_error("VAE encode planning preceded CPU image preparation");
-        append_input_layout(req.prepared_inpaint->encode_image);
-    } else if (!encode) {
-        if (inputs.size() != 1 || !inputs.front().defined())
-            throw std::logic_error("VAE decode planning requires one retained latent");
-        append_input_layout(inputs.front());
-    }
-    const auto stream_key = ":stream=" + std::to_string(runtime_tuning().stream_always("sdxl_vae"))
-        + ":depth=" + std::to_string(runtime_tuning().prefetch_depth_override)
-        + ":default-depth=" + std::to_string(dispatcher_for_generate() ? dispatcher_for_generate()->defaults().prefetch_depth : 1);
-    const auto key = card.uuid() + input_key + stream_key + ":" + req.prepared_sdxl->commitment() + ":" +
-        std::to_string(width) + ":" + std::to_string(height) + ":" + std::to_string(max_batch) + ":" +
-        std::to_string(req.vae_tile_size) + ":" + std::to_string(req.vae_tile_overlap) + ":" +
-        std::to_string(workspace) + ":" + std::to_string(at::globalContext().deterministicCuDNN()) + ":" +
-        std::to_string(at::globalContext().allowTF32CuDNN());
-    return stage.cached_resource_plans(key, [&] {
-        // Metadata replay constructs the complete VAE and exercises every
-        // candidate tile through Meta. Four identical large-image jobs used to
-        // repeat that CPU-heavy work serially on the scheduler thread, leaving
-        // an already-idle card unused for several seconds. The allocation and
-        // native-operator plan is immutable for this exact device, VAE contents,
-        // geometry, input layout and library configuration. Content ownership
-        // is deliberately absent from the shared template and attached below
-        // for this exact attempt.
-        // Plain encode replay consumes only encode_image's layout (initial
-        // img2img) or a fixed HWC byte source of width/height (hires). Resize
-        // and image preparation have already happened on the CPU; pixel
-        // values cannot change the VAE operator graph. Masked/cropped requests
-        // retain per-attempt replay, including decode overlay allocations.
-        const bool plain_request = req.init_mask.empty()
-            && (!req.prepared_inpaint ||
-                (!req.prepared_inpaint->active && !req.prepared_inpaint->full_res));
-        const bool share_template = plain_request &&
-            (!encode || !source_prepared_pixels || req.prepared_inpaint->encode_image.device().is_cpu());
-        const auto template_key = card.uuid() + input_key + stream_key + ":vae=" + prepared->vae_commitment
-            + ":encode=" + std::to_string(encode)
-            + ":prepared-pixels=" + std::to_string(source_prepared_pixels)
-            + ":dtype=" + std::to_string(static_cast<int>(prepared->vae_dtype))
-            + ":infer=" + std::to_string(static_cast<int>(prepared->inference_dtype))
-            + ":w=" + std::to_string(width) + ":h=" + std::to_string(height)
-            + ":batch=" + std::to_string(max_batch) + ":tile=" + std::to_string(req.vae_tile_size)
-            + ":overlap=" + std::to_string(req.vae_tile_overlap)
-            + ":workspace=" + std::to_string(workspace)
-            + ":det=" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":tf32=" + std::to_string(at::globalContext().allowTF32CuDNN());
-        std::vector<StageResourcePlan> plans;
-        if (share_template) {
-            plans = shared_resource_plans({"sdxl", encode ? "vae_encode" : "vae_decode", card.cuda_index(),
-                    "width=" + std::to_string(width) + " height=" + std::to_string(height)},
-                template_key, [&] {
-                    auto built = sdxl_vae_resource_plans(*prepared, card, {}, width, height,
-                        encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,
-                        source_prepared_pixels, encode ? torch::Tensor{} : inputs.front());
-                    for (const auto& plan : built) {
-                        if (!plan.retained_components.empty() || !plan.prepared_models.empty()
-                            || plan.retained_input_bytes || plan.input_copy_bytes)
-                            throw std::logic_error("shared VAE plan template captured request ownership");
-                    }
-                    return built;
-                });
-        } else {
-            plans = sdxl_vae_resource_plans(*prepared, card, {}, width, height,
-                encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,
-                source_prepared_pixels, encode ? torch::Tensor{} : inputs.front());
-        }
-        const auto components = stage.keep_set(card);
-        for (auto& plan : plans) {
-            plan.retained_components = components;
-            if (plan.streamed)
-                for (auto& key : plan.retained_components) key = sdxl_vae_streamed_key(key);
-        }
-        return plans;
-    });
+    if (!encode && (inputs.size() != 1 || !inputs.front().defined()))
+        throw std::logic_error("VAE decode planning requires one retained latent");
+    // (plan_stage keys every candidate by the VAE's layout, the source's structure and the settings, and
+    // remembers it: plan_cache.hpp)
+    return sdxl_vae_resource_plans(*prepared, card, stage.keep_set(card), width, height,
+        encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,
+        source_prepared_pixels, encode ? torch::Tensor{} : inputs.front());
 }
 
 class SdxlInitialVaeEncodeStage final : public Stage {

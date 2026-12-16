@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <optional>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -103,6 +104,40 @@ SdxlVaeTransferBytes sdxl_vae_transfer_bytes(
     return {shape.upload, shape.streamed_forward};
 }
 
+namespace {
+void key_prepared_inpaint(plan::PlanKey& key, const GenerateParams& request) {
+    // A full-resolution inpaint's crop follows the mask's content (its box), not the settings: the prepared
+    // pictures' box and sizes are structure of every plan that pastes or crops them.
+    const auto& inpaint = request.prepared_inpaint;
+    key.flag("inpaint", inpaint != nullptr);
+    if (!inpaint) return;
+    key.flag("inpaint.active", inpaint->active).flag("inpaint.full_res", inpaint->full_res)
+       .count("inpaint.x1", inpaint->x1).count("inpaint.y1", inpaint->y1)
+       .count("inpaint.x2", inpaint->x2).count("inpaint.y2", inpaint->y2);
+    const std::pair<const char*, const torch::Tensor*> pictures[] = {
+        {"orig_img", &inpaint->orig_img}, {"overlay_mask", &inpaint->overlay_mask},
+        {"img_proc_hwc", &inpaint->img_proc_hwc}, {"mask_proc", &inpaint->mask_proc},
+        {"encode_image", &inpaint->encode_image}};
+    for (const auto& [name, t] : pictures) {
+        const std::string n = std::string("inpaint.") + name;
+        key.flag(n, t->defined());
+        if (!t->defined()) continue;
+        const auto sizes = fb::weight_sizes(*t);
+        for (std::size_t d = 0; d < sizes.size(); ++d) key.count(n + "." + std::to_string(d), sizes[d]);
+    }
+}
+
+// The SDXL VAE's layout: the names, shapes and dtype of the tensors the module binds (never the contents).
+std::uint64_t sdxl_vae_layout(const PreparedSdxlWeights& prepared) {
+    plan::LayoutHash h;
+    if (!prepared.embedded_vae && prepared.verified_vae_source) h.add(prepared.verified_vae_source.header());
+    else if (prepared.checkpoint && prepared.checkpoint->vae) h.add(*prepared.checkpoint->vae);
+    else throw std::logic_error("VAE planning preceded prepared source metadata");
+    h.add("dtype", static_cast<std::uint64_t>(prepared.vae_dtype));
+    return h.value();
+}
+}
+
 std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const PreparedSdxlWeights& prepared, const Gpu& card,
     const std::vector<ContentKey>& components, int width, int height,
@@ -110,8 +145,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     const GenerateParams& request, bool source_prepared_pixels, const torch::Tensor& latent) {
     if (width <= 0 || height <= 0 || width % 8 || height % 8)
         throw std::invalid_argument("VAE resource plan requires positive pixel dimensions divisible by eight");
-    const auto replay_started = std::chrono::steady_clock::now();
     max_tile_batch = std::max(1, max_tile_batch);
+    // The candidates: plain arithmetic per job (§5.2a). Each (tile, batch) is looked up on its own below, the
+    // tile and batch as bindings, so a size with 9 candidates and one with 15 share their stored plans.
     std::vector<int> tiles;
     if (requested_tile > 0) tiles.push_back(encode ? std::max(8, requested_tile) : requested_tile);
     else {
@@ -150,102 +186,136 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
         tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
     }
     torch::NoGradGuard no_grad;
-    auto shape = make_sdxl_vae_shape(prepared, encode);
-    auto model = std::move(shape.model);
-    const auto resident = shape.resident;
-    const auto upload = shape.upload;
-    const auto branch_upload = shape.streamed_forward;
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    const bool streamed = runtime_tuning().stream_always("sdxl_vae");
+    const auto* dispatcher = dispatcher_for_generate();
+    const int forced_depth = runtime_tuning().prefetch_depth_override;
+    const int maximum_depth = forced_depth > 0 ? forced_depth
+        : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
+    const auto layout_hash = sdxl_vae_layout(prepared);
+    if (!encode && (!latent.defined() || fb::weight_sizes(latent) != Shape{1, 4, height / 8, width / 8}))
+        throw std::logic_error("VAE decode planning requires the actual latent geometry");
+    // The VAE module and its constants, made once per call and only when some candidate is traced.
+    std::optional<SdxlVaeShape> shape;
     std::size_t maximum_block = 0;
-    for (const auto& [prefix, block] : model->stream_blocks(encode)) {
-        (void)prefix;
-        const auto layout = module_layout(*block, prepared.vae_dtype);
-        maximum_block = std::max(maximum_block, layout.bytes);
-    }
-    // Bus latents are already physically charged; CPU image sources have no
-    // device storage until the exact upload expression below executes.
-    torch::Tensor external;
-    if (encode) external = at::empty({height, width, 3},
-        at::TensorOptions().device(at::kMeta).dtype(at::kByte));
-    else {
-        if (!latent.defined() || latent.sizes().vec() != Shape{1, 4, height / 8, width / 8})
-            throw std::logic_error("VAE decode planning requires the actual latent geometry");
-        // A same-card bus take preserves strides. Cross-card transport makes
-        // the source contiguous before its peer copy.
-        external = latent.device() == card.device()
-            ? at::empty_strided(latent.sizes(), latent.strides(), latent.options().device(at::kMeta))
-            : at::empty(latent.sizes(), latent.options().device(at::kMeta));
-    }
+    const auto model_shape = [&]() -> SdxlVaeShape& {
+        if (!shape) {
+            shape.emplace(make_sdxl_vae_shape(prepared, encode));
+            for (const auto& [prefix, block] : shape->model->stream_blocks(encode)) {
+                (void)prefix;
+                maximum_block = std::max(maximum_block, module_layout(*block, prepared.vae_dtype).bytes);
+            }
+        }
+        return *shape;
+    };
     std::vector<StageResourcePlan> alternatives;
     for (const int tile : tiles) {
         for (int batch = tile ? max_tile_batch : 1;; batch = std::max(1, batch / 2)) {
-            StageResourcePlan plan;
-            plan.representation = std::string("sdxl-vae-") + (encode ? "encode-" : "decode-")
-                + std::to_string(static_cast<int>(prepared.vae_dtype));
-            plan.retained_components = components;
-            plan.tile_width = plan.tile_height = tile;
-            plan.tile_batch = batch;
-            plan.resident_weights_bytes = resident;
-            plan.initial_h2d_bytes = upload;
-            plan.forward_count = 0;
-            MetaAllocationTraceScope trace(512, true);
-            MetaOperatorPlanningScope operators(card.cuda_index(), plan,
-                fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
-            torch::Tensor output;
-            if (encode) {
-                torch::Tensor input;
-                if (source_prepared_pixels) {
-                    if (!request.prepared_inpaint || !request.prepared_inpaint->encode_image.defined())
-                        throw std::logic_error("VAE encode planning preceded CPU image preparation");
-                    input = request.prepared_inpaint->encode_image.to(at::kMeta, prepared.inference_dtype);
-                } else input = sdxl_hires_encode_pixels(external, at::kMeta, prepared.inference_dtype);
-                output = sdxl_vae_encode_tensor(model, input, prepared.inference_dtype, tile, overlap, batch);
-            } else {
-                const auto placed = external.to(prepared.inference_dtype);
-                const auto image = sdxl_vae_decode_tensor(model, placed, tile, overlap, batch);
-                output = sdxl_vae_decode_pixels(image, request);
+            plan::PlanRequest plan_request{plan::PlanKey("sdxl", encode ? "vae_encode" : "vae_decode",
+                                                          card.cuda_index(), workspace)};
+            auto& key = plan_request.key;
+            plan_request.detail = "width=" + std::to_string(width) + " height=" + std::to_string(height) +
+                                  " tile=" + std::to_string(tile) + " batch=" + std::to_string(batch);
+            key.layout("vae", layout_hash).count("inference_dtype", static_cast<std::int64_t>(prepared.inference_dtype));
+            key.flag("prepared_pixels", source_prepared_pixels).count("overlap", overlap);
+            key.flag("stream_always", streamed).count("prefetch_depth", maximum_depth).flag("prefetch_forced", forced_depth > 0);
+            // The decode's paste-back (hires off) and the crop follow the prepared inpaint.
+            key.flag("hires", request.hires_upscale > 1.001f);
+            key_prepared_inpaint(key, request);
+            (void)plan_request.size("width", width);
+            (void)plan_request.size("height", height);
+            (void)plan_request.size("tile", tile);
+            (void)plan_request.size("batch", batch);
+            // The source: a bus latent keeps its strides on the same card (cross-card transport makes it
+            // contiguous); a prepared CPU picture; or the hires pass's HWC bytes of width x height.
+            torch::Tensor source;
+            if (encode && source_prepared_pixels) {
+                if (!request.prepared_inpaint || !request.prepared_inpaint->encode_image.defined())
+                    throw std::logic_error("VAE encode planning preceded CPU image preparation");
+                source = request.prepared_inpaint->encode_image;
+            } else if (!encode) source = latent;
+            const bool local = source.defined() && source.device() == card.device();
+            key.flag("local", local);
+            if (source.defined()) {
+                (void)plan_request.tensor("source", source);
+                if (local && !source.is_contiguous())
+                    for (std::int64_t d = 0; d < source.dim(); ++d)
+                        key.count("source.stride." + std::to_string(d), fb::stride(source, d).value());
             }
-            plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
-            plan.activation_bytes = trace.peak_bytes();
-            plan.workspace_reuse_bytes = trace.graph_pool_bytes();
-            plan.complete = true;
-            // SDXL runs RESIDENT. A streamed plan (block-by-block from host
-            // RAM every step) is offered only when the INI opts in with
-            // always_stream: left as a free alternative, value() picked it for
-            // a 4.9 GB UNet on a 32 GB card whenever peers held another UNet
-            // (sucrose 2026-09-21 23:07, 47 s denoise vs ~5 s). Owner: SDXL
-            // must not even be capable of streaming by default.
-            if (!runtime_tuning().stream_always("sdxl_vae")) { alternatives.push_back(plan); if (batch == 1) break; continue; }
-            const auto* dispatcher = dispatcher_for_generate();
-            const int forced_depth = runtime_tuning().prefetch_depth_override;
-            const int maximum_depth = forced_depth > 0 ? forced_depth
-                : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
-            const auto layout = tensor_layout({{"sdxl-vae-block", c10::kByte,
-                {static_cast<std::int64_t>(maximum_block)}}});
-            for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
-                auto streamed = plan;
-                streamed.compute_reference = plan.representation;
-                streamed.streamed = true;
-                streamed.prefetch_depth = depth;
-                streamed.representation += ":stream=" + std::to_string(depth);
-                for (auto& key : streamed.retained_components) key = sdxl_vae_streamed_key(key);
-                streamed.resident_weights_bytes = 0;
-                streamed.initial_h2d_bytes = 0;
-                streamed.h2d_bytes_per_forward = branch_upload;
-                // Tiled replay compresses identical allocation cycles. Its
-                // plan count describes actual execution groups; counting the
-                // model calls made during replay would underprice streaming.
-                streamed.forward_count = plan.forward_count;
-                streamed.streaming_layouts = {{"sdxl-vae-block", layout.hash, maximum_block}};
-                streamed.streaming_ring_bytes = checked_resource_mul(maximum_block,
-                    static_cast<std::size_t>(depth + 1));
-                alternatives.push_back(std::move(streamed));
-            }
+            // (the tiled VAE's code is not on Dims yet: the exact tier, with this complete key)
+            plan_request.templated = false;
+            plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
+                for (auto& plan : plans) {
+                    plan.retained_components = components;
+                    if (plan.streamed) for (auto& k : plan.retained_components) k = sdxl_vae_streamed_key(k);
+                }
+            };
+            StageResourcePlan plan;   // (alive until the trace returns: draft_of)
+            plan_request.trace = [&](std::span<const plan::Dim>) {
+                auto& vae = model_shape();
+                plan.representation = std::string("sdxl-vae-") + (encode ? "encode-" : "decode-")
+                    + std::to_string(static_cast<int>(prepared.vae_dtype));
+                plan.tile_width = plan.tile_height = tile;
+                plan.tile_batch = batch;
+                plan.resident_weights_bytes = vae.resident;
+                plan.initial_h2d_bytes = vae.upload;
+                plan.forward_count = 0;
+                MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
+                MetaAllocationTraceScope trace(512, true);
+                torch::Tensor output;
+                if (encode) {
+                    const auto input = source_prepared_pixels
+                        ? source.to(at::kMeta, prepared.inference_dtype)
+                        : sdxl_hires_encode_pixels(at::empty({height, width, 3},
+                              at::TensorOptions().device(at::kMeta).dtype(at::kByte)), at::kMeta, prepared.inference_dtype);
+                    output = sdxl_vae_encode_tensor(vae.model, input, prepared.inference_dtype, tile, overlap, batch);
+                } else {
+                    const auto external = local
+                        ? at::empty_strided(source.sizes(), source.strides(), source.options().device(at::kMeta))
+                        : at::empty(source.sizes(), source.options().device(at::kMeta));
+                    const auto image = sdxl_vae_decode_tensor(vae.model, external.to(prepared.inference_dtype),
+                                                              tile, overlap, batch);
+                    output = sdxl_vae_decode_pixels(image, request);
+                }
+                auto draft = fb::draft_of(plan);
+                // (the one output / pool / activation arithmetic: the old builder counted the output inside the
+                // activation as well, twice)
+                fb::finish_trace(draft, trace, {output});
+                std::vector<plan::PlanDraft> drafts;
+                // SDXL runs RESIDENT. A streamed plan (block-by-block from host
+                // RAM every step) is offered only when the INI opts in with
+                // always_stream: left as a free alternative, value() picked it for
+                // a 4.9 GB UNet on a 32 GB card whenever peers held another UNet
+                // (sucrose 2026-09-21 23:07, 47 s denoise vs ~5 s). Owner: SDXL
+                // must not even be capable of streaming by default.
+                if (!streamed) { drafts.push_back(std::move(draft)); return drafts; }
+                const auto block_layout = tensor_layout({{"sdxl-vae-block", c10::kByte,
+                    {static_cast<std::int64_t>(maximum_block)}}});
+                for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+                    auto copy = draft;
+                    auto& p = copy.plan;
+                    p.compute_reference = plan.representation;
+                    p.streamed = true;
+                    p.prefetch_depth = depth;
+                    p.representation += ":stream=" + std::to_string(depth);
+                    p.resident_weights_bytes = 0;
+                    p.initial_h2d_bytes = 0;
+                    p.h2d_bytes_per_forward = vae.streamed_forward;
+                    // Tiled replay compresses identical allocation cycles. Its
+                    // plan count describes actual execution groups; counting the
+                    // model calls made during replay would underprice streaming.
+                    p.streaming_layouts = {{"sdxl-vae-block", block_layout.hash, maximum_block}};
+                    p.streaming_ring_bytes = checked_resource_mul(maximum_block, static_cast<std::size_t>(depth + 1));
+                    drafts.push_back(std::move(copy));
+                }
+                return drafts;
+            };
+            auto plans = plan::plan_stage(plan_request);
+            alternatives.insert(alternatives.end(), std::make_move_iterator(plans.begin()),
+                                std::make_move_iterator(plans.end()));
             if (batch == 1) break;
         }
     }
-    spdlog::info("[resource-replay] family=sdxl op=vae_{} cuda={} width={} height={} tile_candidates={} plans={} elapsed_ms={:.3f}",
-        encode ? "encode" : "decode", card.cuda_index(), width, height, tiles.size(), alternatives.size(),
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - replay_started).count());
     return alternatives;
 }
 
@@ -675,19 +745,6 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         digest.field(generate_plan_signature(request));
         digest.field(request.positive_prompt);
         digest.field(request.negative_prompt);
-        // A full-resolution inpaint's crop follows the mask's content (its box), not the settings: the prepared
-        // pictures' box and sizes.
-        digest.integer(request.prepared_inpaint != nullptr);
-        if (const auto& inpaint = request.prepared_inpaint) {
-            for (const auto value : {int(inpaint->active), int(inpaint->full_res), inpaint->x1, inpaint->y1,
-                                     inpaint->x2, inpaint->y2})
-                digest.integer(static_cast<std::uint64_t>(static_cast<std::int64_t>(value)));
-            for (const auto* t : {&inpaint->orig_img, &inpaint->overlay_mask, &inpaint->img_proc_hwc,
-                                  &inpaint->mask_proc, &inpaint->encode_image}) {
-                digest.integer(t->defined());
-                if (t->defined()) for (const auto d : fb::weight_sizes(*t)) digest.integer(static_cast<std::uint64_t>(d));
-            }
-        }
         std::vector<std::string> texts;
         for (const auto& [text, encoded] : conditioning.by_text) texts.push_back(text);
         std::sort(texts.begin(), texts.end());
@@ -701,6 +758,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             }
         }
         key.digest("request", digest.finish());
+        key_prepared_inpaint(key, request);
     }
     // (the UNet's forward code is not on Dims yet: the exact tier, with this complete key)
     plan_request.templated = false;

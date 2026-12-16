@@ -1098,26 +1098,33 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                           const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason) {
     if (copy_lane < 0 || copy_lane >= static_cast<int>(lane_indices_.size()))
         throw std::logic_error("stage admission has an invalid physical-card lane");
-    // A finished video's encode refused here, for whatever reason, has had its
-    // try: this card keeps no lane for it any more (see "A LANE FOR A FINISHED
-    // VIDEO'S ENCODE" below). It is still placed first in every pass
-    // (SchedulerDriver), so it has the first claim on any room that comes back.
-    // Noted on the way out, after the claim lock is let go.
-    bool claimed_here = false;
+    // A finished video's encode that tried for room here and was refused has
+    // had its try: this card keeps no lane for it any more, for the rest of the
+    // reservation (see "A LANE FOR A FINISHED VIDEO'S ENCODE" below). It is
+    // still placed first in every pass (SchedulerDriver), so it has the first
+    // claim on any room that comes back. A refusal before it asked for room
+    // (card offline, plans not ready, a duplicate claim) leaves the keep. Noted
+    // on the way out, after the claim lock is let go.
+    bool claimed_here = false, tried_for_room = false;
     struct EncodeRefusalNote {
         Gpu& card;
         const Stage& stage;
         const bool& claimed;
+        const bool& tried;
         ~EncodeRefusalNote() {
-            if (claimed || stage.uses_model_weights()) return;
+            if (claimed || !tried || stage.uses_model_weights()) return;
             try {
                 for (const auto& member : stage.execution_members())
                     if (const auto owner = WorkQueue::instance().get_job_for_stage(member.stage);
                         owner && owner->weights_done())
                         card.note_encode_refused(member.job, member.attempt);
-            } catch (...) {}   // (the keep then lasts until the encode is claimed or the job ends)
+            } catch (const std::exception& error) {
+                // (the keep then lasts until the encode is claimed or the job ends)
+                spdlog::debug("[job-reservation] encode refusal on cuda:{} not noted: {}",
+                              card.cuda_index(), error.what());
+            } catch (...) {}
         }
-    } encode_refusal_note{*this, stage, claimed_here};
+    } encode_refusal_note{*this, stage, claimed_here, tried_for_room};
     if (!gpu_stage_allowed(lane_indices_[copy_lane], stage)) {
         reason = "stage is forbidden by GPU policy";
         return false;
@@ -1392,6 +1399,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // Provisional metadata closes duplicate dispatch and parallelism races.
     // Physical admission may evict idle residents and must not hold this lock.
     lk.unlock();
+    tried_for_room = true;
     try {
         // Re-select against current residency after each unsuccessful claim.
         // Every alternative is attempted at most once; a stale resident plan

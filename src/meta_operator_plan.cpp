@@ -58,6 +58,10 @@ at::Tensor pow_scalar_meta(const at::Scalar& base, const at::Tensor& exponent) {
         // redispatches to Tensor_Tensor. The stock Meta kernel stops after
         // the output; even that missing scalar changes later best-fit reuse.
         const auto scalar = at::native::wrapped_scalar_tensor(base, exponent.device());
+        // (one element whatever the job: explained as the constant it is, no output's storage)
+        if (auto* trace = plan::PlanTrace::active())
+            trace->explain_internal(scalar, plan::Layout{plan::constant_shape(scalar.sizes().vec()),
+                                                         plan::constant_shape(scalar.strides().vec()), plan::Dim(0)});
         at::pow_out(output, scalar, exponent);
     }
     return output;

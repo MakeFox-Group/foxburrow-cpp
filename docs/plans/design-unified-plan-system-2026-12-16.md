@@ -142,6 +142,13 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     Every op: being run.
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
+  - **2026-12-16, coverage run** (`tools/testset/plan_paths/coverage.jsonl`, run e09c9c3c, Glucose, tracing
+    on): **16 of 16 jobs passed, 53 traces.** It covered SDXL at 776x1048, 1008x1296, 880x1168 and 1040x720
+    (latents that are not multiples of 8, where ceiling and floor divisions differ); MOSS and Anima at
+    1008x1296, 880x1168 and 1040x720 (they serve them; the earlier 1000x1304 failure was that size not being
+    a multiple of 16, the test's request, not the plan); ref2va text, video and image-to-video at 416x512,
+    536x536 and 640x352 (0a304c2e confirmed on Glucose); LTX at 640x352 and 768x448. Still not traced:
+    tagger, embedder, Z-Image, training.
 
 
 Owner's orders, 2026-12-16:

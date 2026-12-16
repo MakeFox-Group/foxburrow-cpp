@@ -3,6 +3,7 @@
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_vae.hpp"
+#include "foxburrow/tile_starts.hpp"
 #include "foxburrow/h3_vae_load.hpp"
 #include "foxburrow/int8_convrot.hpp"
 
@@ -614,6 +615,13 @@ int64_t MinimaxH3VideoVAEImpl::temporal_frame_plan(int64_t z_len, int64_t num_ch
 
 static torch::Tensor h3_blend(const torch::Tensor&, const torch::Tensor&, int64_t, int64_t);
 
+// The spatial tiles follow the one tiling rule of every tiled decode (tile_starts.hpp): every tile
+// `tile_size_pixels` long, a stride of `tile - tile_overlap_min`, the last tile moved back to end on
+// the edge. overlap[i] is how far tile i+1 reaches back into tile i: `tile_overlap_min` at every
+// seam but the last, which overlaps more. Every tile but the edge ones is then the same work, which
+// a plan can hold as one repeated body (design Q-H, accepted 2026-12-16 subject to a visual A/B).
+// It replaced a split that spread the slack over the seams (unequal overlaps, every tile's tails a
+// different size).
 MinimaxH3VideoVAEImpl::TileSplit
 MinimaxH3VideoVAEImpl::split_tiles(int64_t input_len, int64_t tile_size_pixels) const {
     TileSplit s;
@@ -625,26 +633,10 @@ MinimaxH3VideoVAEImpl::split_tiles(int64_t input_len, int64_t tile_size_pixels) 
         s.len   = {input_len};
         return s;                       // single tile, no overlaps
     }
-    int64_t N = (input_len + ts - 1) / ts;
-    std::vector<int64_t> ov;
-    for (;;) {
-        ov.assign(static_cast<std::size_t>(N - 1), cfg_.tile_overlap_min);
-        int64_t sum = 0;
-        for (int64_t o : ov) sum += o;
-        const int64_t remaining = ts * N - sum - input_len;
-        if (remaining < 0) { ++N; continue; }
-        // Spread the slack over the seams in whole latent cells, so every tile
-        // boundary still lands on a cell edge.
-        const int64_t units = remaining / cfg_.vae_ratio;
-        for (int64_t i = 0; i < units; ++i)
-            ov[static_cast<std::size_t>(i % (N - 1))] += cfg_.vae_ratio;
-        break;
-    }
-    s.start.push_back(0);
-    for (int64_t i = 0; i < N - 1; ++i)
-        s.start.push_back(s.start.back() + ts - ov[static_cast<std::size_t>(i)]);
-    s.len.assign(static_cast<std::size_t>(N), ts);
-    s.overlap = std::move(ov);
+    s.start = tile_starts(input_len, ts, cfg_.tile_overlap_min, cfg_.vae_ratio);
+    s.len.assign(s.start.size(), ts);
+    for (std::size_t i = 0; i + 1 < s.start.size(); ++i)
+        s.overlap.push_back(s.start[i] + ts - s.start[i + 1]);
     return s;
 }
 

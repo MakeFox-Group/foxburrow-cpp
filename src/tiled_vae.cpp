@@ -1,6 +1,7 @@
 #include "foxburrow/tiled_vae.hpp"
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/tile_starts.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -57,28 +58,6 @@ struct AxisFeathers {
     }
 };
 
-// Per-axis tile starts, shared by the decode and encode cores (which had identical copies
-// differing only in the stride floor: decode works on the LATENT lattice so its floor is 1,
-// encode slices in PIXELS so its floor is 8 — the same one-latent-unit minimum expressed in
-// each core's units). Each axis uses its own clamped tile length, so a short axis yields a
-// single full-extent tile (no split, no overlap). The last start is shifted back to fit, so
-// every emitted tile is exactly `tile` long — which is what keeps the feather the same shape
-// as the tile.
-static std::vector<int> compute_tile_starts(int extent, int tile, int overlap, int min_stride) {
-    std::vector<int> starts;
-    const int stride = std::max(min_stride, tile - overlap);
-    for (int s = 0; s < extent; s += stride) {
-        if (s + tile >= extent) {
-            starts.push_back(std::max(0, extent - tile));
-            break;
-        }
-        starts.push_back(s);
-    }
-    if (starts.size() >= 2 && starts[starts.size() - 1] == starts[starts.size() - 2]) {
-        starts.pop_back();
-    }
-    return starts;
-}
 
 // Generic tiled decode core, parameterized on the VAE decode call.
 //   tile_batch > 1: pack multiple tiles into the batch dim and call decode_fn
@@ -132,8 +111,8 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
     if (overlap >= min_tile_axis) overlap = min_tile_axis / 4;
 
     // Per-axis tile starts (latent lattice → one-latent-unit stride floor).
-    auto starts_h = compute_tile_starts(Hl, tile_h, overlap, /*min_stride=*/1);
-    auto starts_w = compute_tile_starts(Wl, tile_w, overlap, /*min_stride=*/1);
+    auto starts_h = tile_starts(Hl, tile_h, overlap, /*min_stride=*/1);
+    auto starts_w = tile_starts(Wl, tile_w, overlap, /*min_stride=*/1);
 
     const int image_scale = 8;
     const int Hi = Hl * image_scale;
@@ -153,9 +132,9 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
     struct TilePos { int sh, sw; };
     std::vector<TilePos> tiles;
     tiles.reserve(starts_h.size() * starts_w.size());
-    for (int sh : starts_h)
-        for (int sw : starts_w)
-            tiles.push_back({sh, sw});
+    for (const std::int64_t sh : starts_h)
+        for (const std::int64_t sw : starts_w)
+            tiles.push_back({static_cast<int>(sh), static_cast<int>(sw)});
 
     const int64_t tile_img_h = static_cast<int64_t>(tile_h) * image_scale;
     const int64_t tile_img_w = static_cast<int64_t>(tile_w) * image_scale;
@@ -357,8 +336,8 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
 
     // Per-axis tile starts. This core slices in PIXELS, so the stride floor is 8 — the same
     // one-latent-unit minimum the decode core spells as 1 on its latent lattice.
-    auto starts_h = compute_tile_starts(Hi, tile_h, overlap, /*min_stride=*/8);
-    auto starts_w = compute_tile_starts(Wi, tile_w, overlap, /*min_stride=*/8);
+    auto starts_h = tile_starts(Hi, tile_h, overlap, /*min_stride=*/8);
+    auto starts_w = tile_starts(Wi, tile_w, overlap, /*min_stride=*/8);
 
     const int Hl = Hi / 8, Wl = Wi / 8;
     auto accum   = torch::zeros({B, latent_channels, Hl, Wl},
@@ -372,9 +351,9 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
     struct TilePos { int sh, sw; };
     std::vector<TilePos> tiles;
     tiles.reserve(starts_h.size() * starts_w.size());
-    for (int sh : starts_h)
-        for (int sw : starts_w)
-            tiles.push_back({sh, sw});
+    for (const std::int64_t sh : starts_h)
+        for (const std::int64_t sw : starts_w)
+            tiles.push_back({static_cast<int>(sh), static_cast<int>(sw)});
 
     const int tile_lat_h = tile_h / 8;
     const int tile_lat_w = tile_w / 8;

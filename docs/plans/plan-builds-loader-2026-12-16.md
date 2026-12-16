@@ -113,6 +113,22 @@ The T2/T3 tests answered "off". Remove the switch and its config handling.
 4. Too-small video refusal, tested through Arden.
 5. Report the results to the owner.
 
+## Settled earlier today (kept here; the scratch plan files are deleted)
+- Prefetch, three audit passes:
+  - VRAM loading ahead of the claim is ruled out: free VRAM on prod is ~0 and the device identity
+    depends on the plan chosen at the claim.
+  - Loading as a separately scheduled stage is ruled out: no overlap, it costs a placement pass,
+    and it breaks SDXL cohort fusion.
+  - Disk to host is already its own stage (GenerateStageStoragePrep).
+  - Lookahead prep is NOT built: ~0.04 s per H3 DiT on Glucose, and it needs four new mechanisms.
+- Co-tenancy tests T2/T3 (Glucose 5090):
+  - SDXL beside H3: video +40%, capacity +10%, under the 20% rule, so OFF.
+  - Two H3 videos at once: -6%, so OFF.
+  - VMM 2 MiB pages solve physical fragmentation.
+- Planning from header meta weights was tried and reverted: meta sources change what the meta
+  trace measures (transfer_prepared_tensor passes a meta source through; casts allocate meta
+  temporaries).
+
 ## Owner only
 - Prod bot pull and restart.
 - Sucrose and maltose engine rollout.

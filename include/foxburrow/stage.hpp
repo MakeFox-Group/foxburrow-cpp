@@ -187,13 +187,6 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans_for_inputs(
         const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
-    // Cache only immutable operator/representation metadata. Attach prepared
-    // host owners to the returned copy; device residency is always priced live.
-    // Scoped to this stage's attempt: for a key that is complete only within
-    // it. A key complete across jobs uses shared_resource_plans instead.
-    std::vector<StageResourcePlan> cached_resource_plans(
-        const std::string& key,
-        const std::function<std::vector<StageResourcePlan>()>& builder) const;
     void commit_resource_plan(int cuda_index, StageResourcePlan plan) const {
         auto owned = std::make_shared<const StageResourcePlan>(std::move(plan));
         std::lock_guard lk(plan_mu_);
@@ -433,7 +426,6 @@ private:
     std::atomic<bool> restarted_{false};                           // (restart_wait)
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
-    mutable ResourcePlanCache resource_cache_{0};   // this attempt's plans (cached_resource_plans)
     mutable std::mutex plan_mu_;
     mutable std::shared_ptr<const StageResourcePlan> committed_plan_;
     mutable int committed_plan_device_ = -1;

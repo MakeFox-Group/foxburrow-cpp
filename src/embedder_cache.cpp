@@ -160,7 +160,7 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
         throw std::logic_error("embed planning requires a grid of whole 3x3 patch blocks");
     const auto source = model->master();
     auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,
-        "grid=" + std::to_string(patches_high) + "x" + std::to_string(patches_wide), [&](std::size_t limit) {
+        {{"patches_high", patches_high}, {"patches_wide", patches_wide}}, [&](std::size_t limit) {
             torch::NoGradGuard no_grad;
             StageResourcePlan plan;
             plan.representation = "gemma4-vision-bf16";

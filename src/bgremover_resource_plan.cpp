@@ -14,7 +14,8 @@ StageResourcePlan bgremover_resource_plan(const std::shared_ptr<ModelBase>& prep
     const auto model = std::dynamic_pointer_cast<Model<LoadedBiRefNet>>(prepared);
     if (!model || !model->master()) throw std::logic_error("BiRefNet planning requires its prepared source");
     const auto source = model->master();
-    auto plans = shared_model_plans("bgremove", "birefnet", prepared, card, "image=1024x1024", [&](std::size_t limit) {
+    auto plans = shared_model_plans("bgremove", "birefnet", prepared, card, {{"height", 1024}, {"width", 1024}},
+                                    [&](std::size_t limit) {
         torch::NoGradGuard no_grad;
         StageResourcePlan plan;
         plan.representation = "birefnet-fp16";

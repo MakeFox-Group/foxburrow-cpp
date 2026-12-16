@@ -519,6 +519,16 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   The CFG scale is not keyed: it only multiplies; the negative branch follows the context's rows.
 - NOTE for templating the LTX DiT: the graph alternative's capture-layout hash is the job's sizes, so a
   templated key must call fb::exact_only when `choices.graph`, or the hash must become a formula.
+- DONE (12-16) every remaining site onto plan_stage, exact tier: the image family (Anima, MOSS, the diffusion
+  text encoders; typed prompt layouts, schedules, regions, source picture, masters; the job's settings only for
+  the replays that read it), the standalone models (`shared_model_plans` takes named counts, ModelPlanShape),
+  training (`train_plans`: keyed by the stage id and the card's identity, which keeps the per-stage scope its
+  own cache had, plus each site's fields typed). `generate_plan_signature` became the typed
+  `key_generate_request`. Shared: `plan::key_content`, `plan::drafts_of`, `PlanRequest::strided_tensor`,
+  `fb::meta_like` (nine copies). Training's AnimaEncoderResidencyMemo (a cache over a cached plan) removed.
+- DONE (12-16) §9 deletions: `ResourcePlanCache`, `shared_resource_plans`, `SharedPlanName`,
+  `Stage::cached_resource_plans`, `Stage::resource_cache_`, `generate_plan_signature`, the LTX and LTX VAE
+  `finish_trace` copies. PlanWorkerScope and DeferredPlanChecks stay: plan_cache's periodic checks use them.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

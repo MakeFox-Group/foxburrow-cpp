@@ -488,17 +488,34 @@ void log_text_cache(const TrainJob& job, const char* what, const std::vector<std
     spdlog::info("[train] job={} cached {} rows={} digest={}", job.id(), what, cached.size(), tensor_digest(cached));
 }
 
-// What of a retained input a plan replay depends on, for the plan's cache key:
-// its type, shape, strides and offset, and whether it is on the card already.
-std::string input_layout_key(const Gpu& card, const torch::Tensor& input) {
-    std::string key = ":dtype=" + std::to_string(static_cast<int>(input.scalar_type()))
-        + ":layout=" + std::to_string(static_cast<int>(input.layout()))
-        + ":device=" + input.device().str()
-        + ":local=" + std::to_string(input.device() == card.device())
-        + ":offset=" + std::to_string(input.storage_offset());
-    for (const auto size : input.sizes()) key += ":d" + std::to_string(size);
-    for (const auto stride : input.strides()) key += ":s" + std::to_string(stride);
-    return key;
+// What of a retained input a plan replay depends on, in the plan's key: its
+// type, shape, strides and offset, and whether it is on the card already.
+void key_input_layout(plan::PlanKey& key, const Gpu& card, const torch::Tensor& input) {
+    key.count("input.dtype", static_cast<int>(input.scalar_type()))
+       .count("input.layout", static_cast<int>(input.layout()))
+       .choice("input.device", input.device().str())
+       .flag("input.local", input.device() == card.device())
+       .count("input.offset", input.storage_offset())
+       .count("input.rank", input.dim());
+    for (std::int64_t d = 0; d < input.dim(); ++d)
+        key.count("input." + std::to_string(d), input.size(d))
+           .count("input.stride." + std::to_string(d), input.stride(d));
+}
+
+// A training stage's plans through plan_stage (exact tier). Keyed by the
+// stage (the attempt's run state -- adapters, dataset, prompts -- which the
+// builders read and no typed field names yet) and the card's identity (what
+// it keeps), as the stage's own cache was, with the fields `fields` adds.
+std::vector<StageResourcePlan> train_plans(const Stage& stage, const Gpu& card,
+    const std::function<void(plan::PlanKey&)>& fields,
+    const std::function<std::vector<StageResourcePlan>()>& build) {
+    plan::PlanRequest request{plan::PlanKey("train", stage.op_tag(), card.cuda_index(),
+        fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))};
+    request.templated = false;
+    request.key.digest("stage", stage.id()).digest("card", card.uuid());
+    fields(request.key);
+    request.trace = [&](std::span<const plan::Dim>) { return plan::drafts_of(build()); };
+    return plan::plan_stage(request);
 }
 
 // A segment's plan alternatives differ in which blocks are checkpointed
@@ -2190,14 +2207,11 @@ public:
                 break;
             }
         }
-        const auto key = card.uuid() + ":train-latents:" + request.prepared_sdxl->commitment()
-            + ":" + std::to_string(width_) + "x" + std::to_string(height_)
-            + ":" + std::to_string(max_batch) + ":" + std::to_string(request.vae_tile_size)
-            + ":" + std::to_string(request.vae_tile_overlap)
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
-            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
-        return cached_resource_plans(key, [&] {
+        return train_plans(*this, card, [&](plan::PlanKey& key) {
+            key.digest("sdxl", request.prepared_sdxl->commitment()).count("width", width_).count("height", height_)
+               .count("max_batch", max_batch).count("vae_tile_size", request.vae_tile_size)
+               .count("vae_tile_overlap", request.vae_tile_overlap);
+        }, [&] {
             // The encode replay reads only this tensor's layout: one image of
             // this bucket, as the host prepares it for upload.
             auto pixels = std::make_shared<PreparedInpaint>();
@@ -2289,7 +2303,9 @@ public:
             prompts = job->run()->sdxl_prompts;
         }
         if (!prepared || !prompts) return {};
-        return cached_resource_plans(card.uuid() + ":train-text:" + request.prepared_sdxl->commitment(), [&] {
+        return train_plans(*this, card, [&](plan::PlanKey& key) {
+            key.digest("sdxl", request.prepared_sdxl->commitment());
+        }, [&] {
             return sdxl_text_resource_plans(*prepared, *prompts, card, keep_set(card));
         });
     }
@@ -2704,17 +2720,18 @@ StepObjective sdxl_text_objective(SDXLUNet& unet, CLIPLEncoder& clip_l, CLIPGEnc
 // The batch shapes of steps [begin, end) in schedule order, run-length coded.
 // A segment's plan depends on the order (see replay_segment_schedule), so this
 // is what identifies it in the plan cache.
-std::string train_segment_shape_key(const TrainDataset& dataset, int begin, int end) {
-    std::string key;
-    for (int index = begin; index < end;) {
+void key_segment_shapes(plan::PlanKey& key, const TrainDataset& dataset, int begin, int end) {
+    std::int64_t runs = 0;
+    for (int index = begin; index < end; ++runs) {
         const auto shape = train_step_shape(dataset, index);
         int run = 1;
         while (index + run < end && train_step_shape(dataset, index + run) == shape) ++run;
-        key += ":" + std::to_string(shape.width) + "x" + std::to_string(shape.height)
-            + "x" + std::to_string(shape.batch) + "*" + std::to_string(run);
+        const auto name = "segment." + std::to_string(runs);
+        key.count(name + ".width", shape.width).count(name + ".height", shape.height)
+           .count(name + ".batch", shape.batch).count(name + ".steps", run);
         index += run;
     }
-    return key;
+    key.count("segment.runs", runs);
 }
 
 // A segment's working memory is one best-fit block pool that lives for the
@@ -3132,18 +3149,16 @@ public:
         const auto request = train_request(*job);
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         if (!prepared || (!prepared->unet_representation && !prepared->unet_blocks)) return {};
-        const auto shapes = train_segment_shape_key(*job->run()->dataset, begin_, end_);
+
         bool weighted = false;
         if (text_encoders_) {
             std::lock_guard lock(job->run()->mu);
             weighted = job->run()->sdxl_prompts && sdxl_prompts_weighted(*job->run()->sdxl_prompts);
         }
-        const auto key = card.uuid() + ":train-segment:" + request.prepared_sdxl->commitment() + shapes
-            + ":" + std::to_string(weighted)
-            + ":"+ std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
-            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
-        return without_outgrown_plans(job->train(), card, cached_resource_plans(key, [&] {
+        return without_outgrown_plans(job->train(), card, train_plans(*this, card, [&](plan::PlanKey& key) {
+            key.digest("sdxl", request.prepared_sdxl->commitment()).flag("weighted", weighted);
+            key_segment_shapes(key, *job->run()->dataset, begin_, end_);
+        }, [&] {
             return sdxl_train_segment_plans(*prepared, *job, card, begin_, end_, sdxl_clip_keys(*this));
         }));
     }
@@ -3369,14 +3384,11 @@ public:
             layout.adapters = run.state.adapters;
             layout.numel = run.state.numel;
         }
-        const auto key = card.uuid() + ":train-preview:" + request.prepared_sdxl->commitment()
-            + ":" + std::to_string(sample.width) + "x" + std::to_string(sample.height)
-            + ":" + std::to_string(tokens) + ":" + std::to_string(baseline_)
-            + ":" + std::to_string(text_encoders_) + ":" + std::to_string(weighted)
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
-            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
-        return cached_resource_plans(key, [&] {
+        return train_plans(*this, card, [&](plan::PlanKey& key) {
+            key.digest("sdxl", request.prepared_sdxl->commitment()).count("width", sample.width)
+               .count("height", sample.height).count("tokens", tokens).flag("baseline", baseline_)
+               .flag("text_encoders", text_encoders_).flag("weighted", weighted);
+        }, [&] {
             StageResourcePlan plan;
             auto model = sdxl_unet_plan_model(*prepared, card, plan);
             plan.representation = "sdxl-train-preview:" + plan.representation;
@@ -3662,12 +3674,13 @@ void replay_validation_levels(ValidationReplay& tally, std::size_t levels, const
 
 // What of a request decides a validation stage's plan besides its
 // geometries: the adapters bound and the operators the request runs with.
-std::string validation_plan_key(const TrainParams& params) {
-    std::string key = params.adapter.type + ":" + std::to_string(params.adapter.rank)
-        + ":" + std::to_string(params.adapter.conv_rank) + ":" + std::to_string(params.adapter.dora)
-        + ":" + std::to_string(params.adapter.lokr_factor) + ":" + std::to_string(params.deterministic);
-    for (const auto& target : params.adapter.targets) key += ":" + target;
-    return key;
+void key_validation(plan::PlanKey& key, const TrainParams& params) {
+    key.choice("adapter", params.adapter.type).count("rank", params.adapter.rank)
+       .count("conv_rank", params.adapter.conv_rank).flag("dora", params.adapter.dora)
+       .count("lokr_factor", params.adapter.lokr_factor).flag("deterministic", params.deterministic)
+       .count("targets", static_cast<std::int64_t>(params.adapter.targets.size()));
+    for (std::size_t i = 0; i < params.adapter.targets.size(); ++i)
+        key.choice("target." + std::to_string(i), params.adapter.targets[i]);
 }
 
 // The seed of one held-out entry's noise at one level: the same in every
@@ -3782,23 +3795,23 @@ public:
         // in the order the stage takes them.
         using Shape = std::pair<int, int>;   // width, height
         std::vector<Shape> sequence;
-        std::string shape_key;
         for (const int entry : dataset.validation) {
             const auto& bucket = dataset.buckets[static_cast<std::size_t>(
                 dataset.images[static_cast<std::size_t>(entry)].bucket)];
             sequence.emplace_back(bucket.width, bucket.height);
-            shape_key += ":" + std::to_string(bucket.width) + "x" + std::to_string(bucket.height);
         }
         const std::size_t levels = params.validation_levels.size();
         const std::int64_t tokens = kClipTokens * params.max_chunks;
-        const auto key = card.uuid() + ":train-validate:" + request.prepared_sdxl->commitment() + shape_key
-            + ":levels=" + std::to_string(levels) + ":" + std::to_string(tokens) + ":" + std::to_string(baseline_)
-            + ":" + validation_plan_key(params)
-            + ":" + std::to_string(text_encoders_) + ":" + std::to_string(weighted)
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
-            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
-        return cached_resource_plans(key, [&] {
+        return train_plans(*this, card, [&](plan::PlanKey& key) {
+            key.digest("sdxl", request.prepared_sdxl->commitment());
+            key.count("geometries", static_cast<std::int64_t>(sequence.size()));
+            for (std::size_t i = 0; i < sequence.size(); ++i)
+                key.count("geometry." + std::to_string(i) + ".width", sequence[i].first)
+                   .count("geometry." + std::to_string(i) + ".height", sequence[i].second);
+            key.count("levels", static_cast<std::int64_t>(levels)).count("tokens", tokens).flag("baseline", baseline_)
+               .flag("text_encoders", text_encoders_).flag("weighted", weighted);
+            key_validation(key, params);
+        }, [&] {
             StageResourcePlan plan;
             auto model = sdxl_unet_plan_model(*prepared, card, plan);
             plan.representation = "sdxl-train-validate:" + plan.representation;
@@ -4036,14 +4049,12 @@ public:
         // second with nothing else placed.)
         request.width = sample.width;
         request.height = sample.height;
-        const auto key = card.uuid() + ":train-preview-decode:" + request.prepared_sdxl->commitment()
-            + ":" + std::to_string(sample.width) + "x" + std::to_string(sample.height)
-            + ":" + std::to_string(max_batch) + ":" + std::to_string(request.vae_tile_size)
-            + ":" + std::to_string(request.vae_tile_overlap) + input_layout_key(card, inputs.front())
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
-            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN());
-        return cached_resource_plans(key, [&] {
+        return train_plans(*this, card, [&](plan::PlanKey& key) {
+            key.digest("sdxl", request.prepared_sdxl->commitment()).count("width", sample.width)
+               .count("height", sample.height).count("max_batch", max_batch)
+               .count("vae_tile_size", request.vae_tile_size).count("vae_tile_overlap", request.vae_tile_overlap);
+            key_input_layout(key, card, inputs.front());
+        }, [&] {
             return sdxl_vae_resource_plans(*prepared, card, keep_set(card), sample.width, sample.height,
                 /*encode=*/false, request.vae_tile_overlap, max_batch, request.vae_tile_size, request,
                 /*source_prepared_pixels=*/false, inputs.front());
@@ -4104,33 +4115,15 @@ std::vector<StageResourcePlan> with_anima_dit_weights(std::vector<StageResourceP
 // the DiT: the encoder's resident bytes and upload, as its own text plan
 // declares them for the same source (from the source's header, like every
 // text plan), and the adapter stack its load reads (the request's: none).
-// Empty until the base model's preparation has published that stack.
-//
-// Kept per stage by the adapter stack it was made for (`memo`), without the
-// stack itself, which is attached to every copy returned: a placement asks
-// for a stage's plans once a lane, and the residency is the same each time.
-struct AnimaEncoderResidencyMemo {
-    std::mutex mu;
-    std::string key;
-    StageResourcePlan plan;
-};
-
+// Empty until the base model's preparation has published that stack. (The
+// text plan is plan_stage's, remembered there; the stack is attached to every
+// copy returned.)
 std::optional<StageResourcePlan> anima_text_encoder_residency(const Stage& stage, const Gpu& card,
-    const PreparedGenerateHost& host, AnimaEncoderResidencyMemo& memo) {
+    const PreparedGenerateHost& host) {
     // One snapshot: the stack is published by whichever storage preparation
     // ran last and held weakly, so a second look may find it gone.
     const auto factors = host.text_lora_factors ? host.text_lora_factors->snapshot() : nullptr;
     if (!factors) return std::nullopt;
-    const auto key = card.uuid() + ":" + host.bundle.text_encoder.content_tag() + ":"
-        + factors->key().hash.digest.hex();
-    const auto owned = [&](StageResourcePlan plan) {
-        plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
-        return plan;
-    };
-    {
-        std::lock_guard lock(memo.mu);
-        if (memo.key == key) return owned(memo.plan);
-    }
     // (a text plan wants a prompt layout; the residency does not depend on it)
     auto layout = std::make_shared<PreparedAnimaText>();
     layout->prompts.push_back(PreparedAnimaPrompt{{}, {0}, {0}, {1.0f}});
@@ -4151,14 +4144,8 @@ std::optional<StageResourcePlan> anima_text_encoder_residency(const Stage& stage
     // prompts: nothing uploaded per forward, nothing streamed.
     if (resident->h2d_bytes_per_forward || !resident->streaming_layouts.empty())
         throw std::logic_error("Anima text-encoder residency depends on its prompt layout");
-    auto plan = *resident;
-    plan.prepared_models.clear();
-    {
-        std::lock_guard lock(memo.mu);
-        memo.key = key;
-        memo.plan = plan;
-    }
-    return owned(std::move(plan));
+    // (the text plan carries the stack it was made with: diffusion_text_resource_plans' finish)
+    return *resident;
 }
 
 // The components a stage that runs the DiT keeps on its card.
@@ -4184,11 +4171,11 @@ std::vector<StageResourcePlan> with_anima_text_encoder(std::vector<StageResource
     return plans;
 }
 
-std::string anima_plan_key(const Gpu& card, const PreparedGenerateHost& host, const std::string& what) {
-    std::string key = card.uuid() + ":" + what;
-    for (const auto& source : {host.bundle.primary, host.bundle.text_encoder, host.bundle.vae})
-        if (source) key += ":" + source.content_tag();
-    return key;
+// The base model's files in a training plan's key.
+void key_anima_host(plan::PlanKey& key, const PreparedGenerateHost& host) {
+    plan::key_content(key, "primary", host.bundle.primary);
+    plan::key_content(key, "text_encoder", host.bundle.text_encoder);
+    plan::key_content(key, "vae", host.bundle.vae);
 }
 
 class AnimaTrainCacheTextStage final : public Stage {
@@ -4277,9 +4264,11 @@ public:
                             static_cast<std::int64_t>(prompt.t5_ids.size()));
         const auto request = train_request(*job, this);
         // (The plan cache holds no host owners; they are attached per call.)
-        return with_anima_dit_weights(cached_resource_plans(anima_plan_key(card, *host, "train-context:"
-            + std::to_string(prompts->prompts.size()) + ":" + std::to_string(prompts->qwen_tokens)
-            + ":" + std::to_string(prompts->t5_tokens)), [&] {
+        return with_anima_dit_weights(train_plans(*this, card, [&](plan::PlanKey& key) {
+            key_anima_host(key, *host);
+            key.count("prompts", static_cast<std::int64_t>(prompts->prompts.size()))
+               .count("qwen_tokens", prompts->qwen_tokens).count("t5_tokens", prompts->t5_tokens);
+        }, [&] {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag();
             components.dit = true;
@@ -4367,9 +4356,11 @@ public:
         const auto host = anima_host(*this);
         if (!host) return {};
         const auto request = train_request(*job, this);
-        return cached_resource_plans(anima_plan_key(card, *host, "train-latents:"
-            + std::to_string(width_) + "x" + std::to_string(height_)
-            + ":" + std::to_string(request.vae_tile_size) + ":" + std::to_string(request.vae_tile_batch)), [&] {
+        return train_plans(*this, card, [&](plan::PlanKey& key) {
+            key_anima_host(key, *host);
+            key.count("width", width_).count("height", height_).count("vae_tile_size", request.vae_tile_size)
+               .count("vae_tile_batch", request.vae_tile_batch);
+        }, [&] {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag();
             components.vae_encode = true;
@@ -4575,7 +4566,6 @@ public:
             layout.numel = run.state.numel;
         }
         const auto& dataset = *job->run()->dataset;
-        const auto shape_key = train_segment_shape_key(dataset, begin_, end_);
         const auto request = train_request(*job, this);
         const auto& params = job->train();
         // With the context computed in the step (the text encoder or the LLM
@@ -4589,7 +4579,7 @@ public:
         // The text encoder's residency, added to the cached plans per call.
         std::optional<StageResourcePlan> encoder;
         if (te) {
-            encoder = anima_text_encoder_residency(*this, card, *host, encoder_residency_);
+            encoder = anima_text_encoder_residency(*this, card, *host);
             if (!encoder) return {};
         }
         std::set<AnimaTextLengths> lengths;
@@ -4611,9 +4601,11 @@ public:
             }
             most_padded.first = longest.first;
         }
-        auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-segment" + shape_key
-            + ":" + params.adapter.type + ":" + std::to_string(params.adapter.rank) + ":llm=" + std::to_string(llm)
-            + ":te=" + std::to_string(te)), [&] {
+        auto cached = train_plans(*this, card, [&](plan::PlanKey& key) {
+            key_anima_host(key, *host);
+            key_segment_shapes(key, dataset, begin_, end_);
+            key.choice("adapter", params.adapter.type).count("rank", params.adapter.rank).flag("llm", llm).flag("te", te);
+        }, [&] {
             std::vector<StageResourcePlan> alternatives;
             // The text encoder's shape twin, made outside the replay so that
             // its weights are not counted as the stage's activations (the
@@ -4814,7 +4806,6 @@ public:
 private:
     int begin_, end_;
     bool text_encoder_;
-    mutable AnimaEncoderResidencyMemo encoder_residency_;
 };
 
 // Preview: Euler steps of the rectified flow over the model's shifted schedule.
@@ -4844,7 +4835,7 @@ public:
         const bool te = text_encoder_;
         std::optional<StageResourcePlan> encoder;
         if (te) {
-            encoder = anima_text_encoder_residency(*this, card, *host, encoder_residency_);
+            encoder = anima_text_encoder_residency(*this, card, *host);
             if (!encoder) return {};
         }
         AnimaTextLengths positive{0, 0}, negative{0, 0};
@@ -4865,11 +4856,13 @@ public:
             }
         }
         const auto request = train_request(*job, this);
-        auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-preview:"
-            + std::to_string(sample.width) + "x" + std::to_string(sample.height)
-            + ":" + std::to_string(baseline_) + ":llm=" + std::to_string(llm) + ":te=" + std::to_string(te)
-            + ":" + std::to_string(positive.first) + "," + std::to_string(positive.second)
-            + ":" + std::to_string(negative.first) + "," + std::to_string(negative.second)), [&] {
+        auto cached = train_plans(*this, card, [&](plan::PlanKey& key) {
+            key_anima_host(key, *host);
+            key.count("width", sample.width).count("height", sample.height).flag("baseline", baseline_)
+               .flag("llm", llm).flag("te", te).count("positive.qwen", positive.first)
+               .count("positive.t5", positive.second).count("negative.qwen", negative.first)
+               .count("negative.t5", negative.second);
+        }, [&] {
             // (the text encoder's shape twin: outside the replay, as in the
             // segment's plan)
             Qwen3Model qwen{nullptr};
@@ -4989,7 +4982,6 @@ private:
     int sample_;
     bool baseline_;
     bool text_encoder_;
-    mutable AnimaEncoderResidencyMemo encoder_residency_;
 };
 
 // Held-out validation (see SdxlTrainValidateStage): a level is the noise
@@ -5017,7 +5009,7 @@ public:
         const bool te = text_encoder_;
         std::optional<StageResourcePlan> encoder;
         if (te) {
-            encoder = anima_text_encoder_residency(*this, card, *host, encoder_residency_);
+            encoder = anima_text_encoder_residency(*this, card, *host);
             if (!encoder) return {};
         }
         // One forward of one image at a time: the held-out images' geometries
@@ -5057,16 +5049,20 @@ public:
                 sequence.push_back(geometry);
             }
         }
-        std::string geometry_key;
-        for (const auto& geometry : sequence)
-            geometry_key += ":" + std::to_string(geometry.width) + "x" + std::to_string(geometry.height)
-                + "," + std::to_string(geometry.lengths.first) + "," + std::to_string(geometry.lengths.second);
         const std::size_t levels = params.validation_levels.size();
         const auto request = train_request(*job, this);
-        auto cached = cached_resource_plans(anima_plan_key(card, *host, "train-validate" + geometry_key
-            + ":levels=" + std::to_string(levels) + ":" + std::to_string(baseline_)
-            + ":" + validation_plan_key(params)
-            + ":llm=" + std::to_string(llm) + ":te=" + std::to_string(te)), [&] {
+        auto cached = train_plans(*this, card, [&](plan::PlanKey& key) {
+            key_anima_host(key, *host);
+            key.count("geometries", static_cast<std::int64_t>(sequence.size()));
+            for (std::size_t i = 0; i < sequence.size(); ++i) {
+                const auto name = "geometry." + std::to_string(i);
+                key.count(name + ".width", sequence[i].width).count(name + ".height", sequence[i].height)
+                   .count(name + ".qwen", sequence[i].lengths.first).count(name + ".t5", sequence[i].lengths.second);
+            }
+            key.count("levels", static_cast<std::int64_t>(levels)).flag("baseline", baseline_);
+            key_validation(key, params);
+            key.flag("llm", llm).flag("te", te);
+        }, [&] {
             // (the text encoder's shape twin: outside the replay, as in the
             // segment's plan)
             Qwen3Model qwen{nullptr};
@@ -5226,7 +5222,6 @@ private:
     std::string tag_;
     bool baseline_;
     bool text_encoder_;
-    mutable AnimaEncoderResidencyMemo encoder_residency_;
 };
 
 class AnimaTrainSampleDecodeStage final : public Stage {
@@ -5252,13 +5247,11 @@ public:
         request.height = sample.height;
         // (cached by the latent's layout, like the SDXL preview decode: an
         // uncached replay is run again by placement on the scheduler's thread)
-        const auto key = anima_plan_key(card, *host, "train-preview-decode:"
-            + std::to_string(sample.width) + "x" + std::to_string(sample.height)
-            + input_layout_key(card, inputs.front())
-            + ":" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
-            + ":" + std::to_string(at::globalContext().deterministicCuDNN())
-            + ":" + std::to_string(at::globalContext().allowTF32CuDNN()));
-        return cached_resource_plans(key, [&] {
+        return train_plans(*this, card, [&](plan::PlanKey& key) {
+            key_anima_host(key, *host);
+            key.count("width", sample.width).count("height", sample.height);
+            key_input_layout(key, card, inputs.front());
+        }, [&] {
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag();
             components.vae_decode = true;

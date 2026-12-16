@@ -201,56 +201,8 @@ struct StageResourcePlan {
     }
 };
 
-// THE cache of resource-plan metadata. A plan is a pure function of its key: built once per key (a caller
-// asking for a key another is building waits for that build and shares its plans, or its error), and never
-// carrying an attempt's host owners (prepared_models), which callers attach to the returned copy. Bounded
-// by count (0: unbounded); the least recently used finished entry makes room, and with every entry still
-// being built the caller builds uncached. A key found not to determine its plans (unshare) is never cached
-// again: every later call builds its own. One burrow-wide instance serves keys complete across jobs
-// (shared_resource_plans); each Stage has its own, for keys complete only within its attempt
-// (Stage::cached_resource_plans). H3, SDXL denoise and SDXL VAE each kept a copy of this until 2026-12-16.
-class ResourcePlanCache {
-public:
-    using Plans = std::vector<StageResourcePlan>;
-    explicit ResourcePlanCache(std::size_t maximum_entries) : maximum_(maximum_entries) {}
-    ResourcePlanCache(const ResourcePlanCache&) = delete;
-    ResourcePlanCache& operator=(const ResourcePlanCache&) = delete;
-    struct Lookup {
-        bool built = false;          // this call ran the builder
-        bool check = false;          // this call is to check the plans against a rebuild (finish_check after)
-        std::uint64_t generation = 0;   // which entry of the key this call found
-    };
-    // `may_check`: this caller can afford a rebuild (a plan-build worker). One check at a time per key:
-    // at its first reuse by such a caller when its build took under a second, else at its 64th reuse;
-    // then 64 reuses after each check ends.
-    // `counted`: this call is a use of the plan (not a deferred check's repeat of one already counted).
-    Plans get(const std::string& key, const std::function<Plans()>& builder, Lookup* lookup = nullptr,
-              bool may_check = false, bool counted = true);
-    // A check ended, whatever its result (a failed rebuild too): the next is due 64 reuses on.
-    void finish_check(const std::string& key, std::uint64_t generation);
-    // The key does not determine its plans: forgotten, and never cached again (until as many other keys
-    // have been unshared as the cache holds entries: then the oldest is forgotten, and found again).
-    void unshare(const std::string& key);
-private:
-    struct Entry {
-        std::shared_future<std::shared_ptr<const Plans>> ready;
-        std::uint64_t used = 0;
-        std::uint64_t generation = 0;
-        std::uint64_t reuses = 0;
-        std::uint64_t next_check = 1;   // the reuse at which a check is next due
-        bool checking = false;
-    };
-    std::mutex mu_;
-    std::unordered_map<std::string, std::shared_ptr<Entry>> entries_;
-    // (key hashes, oldest first; bounded like entries_)
-    std::unordered_set<std::size_t> unshared_;
-    std::vector<std::size_t> unshared_order_;
-    std::uint64_t clock_ = 0;
-    std::size_t maximum_;
-};
-
 // Marks the calling thread as a plan-build worker (SchedulerDriver's), which may spend a rebuild checking
-// a shared plan. Every other thread, the scheduler's above all, never does.
+// a cached plan (plan_cache's periodic checks). Every other thread, the scheduler's above all, never does.
 class PlanWorkerScope {
 public:
     PlanWorkerScope();
@@ -283,8 +235,8 @@ public:
     // Inside run(): the replay that makes the checks.
     bool running() const noexcept { return running_; }
     // A check fell due: noted for run() (true), or, inside run(), to be made now (false). `abandon` is
-    // called for a noted check that never ran (the plan cache's own entries; empty: ResourcePlanCache's).
-    bool note(const std::string& key, std::uint64_t generation, std::function<void()> abandon = {});
+    // called for a noted check that never ran.
+    bool note(const std::string& key, std::uint64_t generation, std::function<void()> abandon);
     // The thread's current scope, if any.
     static DeferredPlanChecks* current() noexcept;
     // Inside run(): whether this key's entry `generation` was noted (and no longer is).
@@ -308,35 +260,16 @@ namespace plan { class PlanKey; }
 // would share a plan.
 void key_generate_request(plan::PlanKey& key, const GenerateParams& request);
 
-// Names a burrow-wide plan for its log line: "[resource-template] family=ltx op=ltx_vae_decode cuda=1 ...".
-struct SharedPlanName {
-    std::string_view family;
-    std::string op;
-    int cuda_index = -1;
-    std::string detail;   // appended to the log line, e.g. "width=1280 height=720"
-};
-
-// The burrow-wide plan cache. `key` MUST name everything the builder reads: the job's shapes and settings,
-// the model contents, the card, the workspace, the runtime settings. A key that leaves something out hands
-// one job another's plan. The guard against that: on a plan-build worker (PlanWorkerScope), never the
-// scheduler's thread, a key's first reuse and every 64th after its last check rebuild the plan and compare
-// what the allocator and placement use (bytes, component identities, forwards, streaming). A difference is
-// logged as an error, the fresh plan is used, and the key is unshared: never cached again, each later call
-// building its own. Reuses before the check that finds it had the cached plan; only a complete key makes
-// sharing exact.
-std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
-    const std::function<std::vector<StageResourcePlan>()>& builder);
-
 class Gpu;
 class ModelBase;
-// A standalone model's plans (tagger, upscaler, background remover, vision and text embedders), from the
-// burrow-wide cache: keyed by the model's content, the shape `shape_key` names (everything else the builder
-// reads that varies by job), the card, its workspace grant and the cuDNN settings. The model and its content
-// key are attached to the returned copies as prepared_models and retained_components; the shared plans hold
-// neither. Each of the five kept a per-card cache of its own until 2026-12-16.
-// The builder is given the card's workspace grant, the one in the key.
+// A standalone model's plans (tagger, upscaler, background remover, vision and text embedders), through
+// plan_stage (exact tier): keyed by the model's content, the named counts `shape` (everything else the builder
+// reads that varies by job), the card, its workspace grant and the library settings (PlanKey). The model and
+// its content key are attached to the returned copies as prepared_models and retained_components; the cached
+// plans hold neither. The builder is given the card's workspace grant, the one in the key.
+using ModelPlanShape = std::initializer_list<std::pair<std::string_view, std::int64_t>>;
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
-    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const std::string& shape_key,
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, ModelPlanShape shape,
     const std::function<std::vector<StageResourcePlan>(std::size_t workspace)>& builder);
 
 struct StagePlanSelection {

@@ -192,6 +192,17 @@ void key_loras(PlanKey& key, const std::vector<std::pair<std::shared_ptr<const W
     }
 }
 
+void key_content(PlanKey& key, std::string_view name, const ModelSource& source) {
+    key_source(key, name, source);
+    key.digest(std::string(name) + ".content", source ? source.content_tag() : std::string());
+}
+
+std::vector<PlanDraft> drafts_of(std::vector<StageResourcePlan> plans) {
+    std::vector<PlanDraft> drafts(plans.size());
+    for (std::size_t i = 0; i < plans.size(); ++i) drafts[i].plan = std::move(plans[i]);
+    return drafts;
+}
+
 std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights) {
     // (host weights change while built -- inserted, renamed, retyped: their revision is in the memo's key, so a
     // hash made before the last change is never reused after it)

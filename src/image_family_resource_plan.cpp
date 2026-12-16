@@ -117,18 +117,6 @@ void key_reference(plan::PlanKey& key, const Stage& stage) {
     key.count("ref.family", static_cast<int>(reference.family)).count("ref.subkind", static_cast<int>(reference.subkind))
        .digest("ref.label", label.finish());
 }
-// A weights source's contents, which the builders name in their component keys (until those move to finish,
-// with the family's model code onto Dims): over-specific for the plan's numbers, never wrong.
-void key_content(plan::PlanKey& key, std::string_view name, const ModelSource& source) {
-    plan::key_source(key, name, source);
-    key.digest(std::string(name) + ".content", source ? source.content_tag() : std::string());
-}
-// The builders' own results as the drafts of an exact trace.
-std::vector<plan::PlanDraft> as_drafts(std::vector<StageResourcePlan> plans) {
-    std::vector<plan::PlanDraft> drafts(plans.size());
-    for (std::size_t i = 0; i < plans.size(); ++i) drafts[i].plan = std::move(plans[i]);
-    return drafts;
-}
 using Shape = std::vector<std::int64_t>;
 
 std::vector<SlotTensor> text_layer_layout(const Qwen3Geometry& geometry, c10::ScalarType dtype) {
@@ -330,13 +318,13 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", max_depth)
        .count("family", static_cast<std::int64_t>(prepared.family))
        .count("tokens", static_cast<std::int64_t>(prepared.text_tokens.size()));
-    key_content(key, "text_encoder", prepared.bundle.text_encoder);
+    plan::key_content(key, "text_encoder", prepared.bundle.text_encoder);
     key_reference(key, stage);
     key.flag("anima_text", prepared.anima_text != nullptr);
     if (prepared.anima_text) key_anima_text(key, *prepared.anima_text);
     key.digest("text_lora_factors", factors ? factors->key().hash.digest.hex() : std::string());
     request.trace = [&](std::span<const plan::Dim>) {
-        return as_drafts(text_plans(stage, card, prepared, dtype, max_depth, factors.get()));
+        return plan::drafts_of(text_plans(stage, card, prepared, dtype, max_depth, factors.get()));
     };
     request.finish = [&](std::vector<StageResourcePlan>& plans) {
         if (factors)
@@ -376,9 +364,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
        .count("prefetch_override", runtime_tuning().prefetch_depth_override)
        .count("vae_tile_batch_default", dispatcher->defaults().vae_tile_batch)
        .flag("anima_fp8", runtime_tuning().anima.fp8_enabled);
-    key_content(key, "primary", prepared->bundle.primary);
-    key_content(key, "text_encoder", prepared->bundle.text_encoder);
-    key_content(key, "vae", prepared->bundle.vae);
+    plan::key_content(key, "primary", prepared->bundle.primary);
+    plan::key_content(key, "text_encoder", prepared->bundle.text_encoder);
+    plan::key_content(key, "vae", prepared->bundle.vae);
     key.count("tokens", static_cast<std::int64_t>(prepared->text_tokens.size()));
     key.digest("text_lora_factors", factors ? factors->key().hash.digest.hex() : std::string());
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
@@ -412,7 +400,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const auto storage = stage.retain_host_preparation();
     key_anima_image(plan_request, storage ? storage->anima_image.get() : nullptr);
     const auto plans_for = [&](const std::function<std::vector<StageResourcePlan>()>& build) {
-        plan_request.trace = [&](std::span<const plan::Dim>) { return as_drafts(build()); };
+        plan_request.trace = [&](std::span<const plan::Dim>) { return plan::drafts_of(build()); };
         return plan::plan_stage(plan_request);
     };
     if (prepared->family == ModelFamily::Moss) {
@@ -440,7 +428,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         };
         key_layers("moss_skip", settings.uncond_skip_layers);
         key_layers("moss_edit_skip", settings.edit_uncond_skip_layers);
-        key_content(key, "moss_distill", prepared->bundle.moss_distill_time);
+        plan::key_content(key, "moss_distill", prepared->bundle.moss_distill_time);
         auto moss_plans = plans_for([&] {
             auto request = owner->params();
             request.prepared_host = prepared;

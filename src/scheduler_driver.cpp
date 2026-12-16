@@ -1392,7 +1392,7 @@ void SchedulerDriver::plan_worker() {
             // (a replay made ahead decides nothing that lasts: see
             // set_ahead_plan_replay)
             set_ahead_plan_replay(task.ahead);
-            // (this thread may spend a rebuild checking a shared plan: see shared_resource_plans)
+            // (this thread may spend a rebuild checking a cached plan: see plan_cache.hpp)
             const PlanWorkerScope worker;
             try {
                 const auto plans = task.stage->resource_plans_for_inputs(

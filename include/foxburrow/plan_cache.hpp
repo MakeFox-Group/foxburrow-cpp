@@ -87,6 +87,11 @@ void key_source(PlanKey& key, std::string_view name, const ModelSource& source);
 // A LoRA stack in the key: its count, each file's layout, and whether its scale is zero (compact_loras and the
 // bakes drop those).
 void key_loras(PlanKey& key, const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras);
+// A weights source's layout and its contents, for exact-tier builders that name the contents in their
+// component keys (the image families, training): over-specific for the plan's numbers, never wrong.
+void key_content(PlanKey& key, std::string_view name, const ModelSource& source);
+// A builder's finished plans as the drafts of an exact trace (no expressions).
+std::vector<PlanDraft> drafts_of(std::vector<StageResourcePlan> plans);
 
 // A job size as the trace reads it back (PlanRequest::size).
 struct PlanSize {

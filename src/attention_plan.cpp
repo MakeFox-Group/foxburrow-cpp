@@ -5,6 +5,9 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_operator.hpp"
+#include "foxburrow/plan_trace.hpp"
 #include "foxburrow/train_autograd.hpp"
 
 #include <ATen/Functions.h>
@@ -16,7 +19,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <span>
 #include <limits>
 #include <stdexcept>
 
@@ -52,6 +57,43 @@ std::vector<std::int64_t> mask_shape(const AttentionGeometry& g) {
         if (result[i] != 1 && result[i] != target[i])
             throw std::invalid_argument("attention mask cannot broadcast to the requested geometry");
     return result;
+}
+
+// Whether execute copies an input before its kernel (one definition: execute decides with it, and the
+// operator use's choice records it, so a template never serves a geometry that copies otherwise).
+// `lse_entry`: managed_flash_attention_lse's rule (a copy only when the last stride is not 1).
+bool needs_copy(AttentionBackend backend, bool lse_entry, at::IntArrayRef sizes, at::IntArrayRef strides,
+                std::int64_t offset, std::size_t item) {
+    if (sizes.size() != 4 || strides.size() != 4) throw std::invalid_argument("attention input rank");
+    if (lse_entry) return strides[3] != 1;
+    bool contiguous = true, empty = false;
+    for (const auto s : sizes) empty = empty || s == 0;
+    if (!empty) {
+        std::int64_t expected = 1;
+        for (int d = 3; d >= 0; --d) {
+            if (sizes[static_cast<std::size_t>(d)] == 1) continue;
+            if (strides[static_cast<std::size_t>(d)] != expected) { contiguous = false; break; }
+            expected *= sizes[static_cast<std::size_t>(d)];
+        }
+    }
+    const auto elem = static_cast<std::int64_t>(item);
+    const bool math_copy = backend == AttentionBackend::Math && !contiguous;
+    // Flash accepts strided heads and sequence slices. Preserve KV-cache views: making the complete prefix
+    // contiguous on every token adds work proportional to all previous tokens to every decoder layer.
+    const bool fused_copy = strides[3] != 1 ||
+        (backend == AttentionBackend::Efficient && ((strides[1] * elem) % 16 != 0 || (offset * elem) % 16 != 0));
+    return math_copy || fused_copy;
+}
+bool needs_copy(AttentionBackend backend, bool lse_entry, const at::Tensor& t) {
+    return needs_copy(backend, lse_entry, t.sizes(), t.strides(), t.storage_offset(), t.element_size());
+}
+
+// The sizes of q, k, v as Dims (formulas inside a PlanTrace).
+struct DimGeometry {
+    plan::Dim batch, heads, query_tokens, query_width, key_tokens, value_width;
+};
+DimGeometry dim_geometry(const at::Tensor& q, const at::Tensor& v) {
+    return {fb::dim(q, 0), fb::dim(q, 1), fb::dim(q, 2), fb::dim(q, 3), fb::dim(v, 2), fb::dim(v, 3)};
 }
 
 // Only the native capability predicates see these metadata-only tensors.
@@ -113,27 +155,27 @@ std::pair<at::Tensor, at::Tensor> flash_metadata(
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("metadata Flash attention requires native planning");
     auto native_query = query.transpose(1, 2);
-    auto heads = geometry.heads;
-    auto tokens = geometry.query_tokens;
-    const bool swapped = tokens == 1 && heads > geometry.kv_heads;
+    const auto batch = fb::dim(query, 0), width = fb::dim(query, 3);
+    auto heads = fb::dim(query, 1);
+    auto tokens = fb::dim(query, 2);
+    // (a kernel choice: the operator use's choice records it)
+    const bool swapped = geometry.query_tokens == 1 && geometry.heads > geometry.kv_heads;
     if (swapped) {
-        tokens = heads / geometry.kv_heads;
-        heads = geometry.kv_heads;
-        native_query = native_query.reshape(
-            {geometry.batch, heads, tokens, geometry.query_width}).transpose(1, 2);
+        tokens = plan::Dim(geometry.heads / geometry.kv_heads);
+        heads = plan::Dim(geometry.kv_heads);
+        native_query = fb::reshape(native_query, {batch, heads, tokens, width}).transpose(1, 2);
     }
     // Native Flash uses empty_like on its B,T,H,D input, preserving dense
     // strides. Returning a fabricated contiguous B,H,T,D tensor changes the
     // caller's subsequent view/copy decisions and the pool reuse timeline.
     auto output = at::empty_like(native_query);
-    auto lse = at::empty({geometry.batch, heads, tokens}, query.options().dtype(at::kFloat));
+    auto lse = fb::empty({batch, heads, tokens}, query.options().dtype(at::kFloat));
     auto allocations = flash_allocations(geometry, device);
     allocations.erase(allocations.begin()); // LSE is retained independently.
     auto temporary = scope->workspaces(allocations);
     if (swapped) {
-        output = output.transpose(1, 2).reshape(
-            {geometry.batch, 1, geometry.heads, geometry.query_width});
-        lse = lse.reshape({geometry.batch, geometry.heads, 1});
+        output = fb::reshape(output.transpose(1, 2), {batch, 1, plan::Dim(geometry.heads), width});
+        lse = fb::reshape(lse, {batch, plan::Dim(geometry.heads), 1});
     }
     return {output.transpose(1, 2), std::move(lse)};
 }
@@ -343,15 +385,7 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     if (backend_ == AttentionBackend::Empty)
         return at::zeros({g.batch, g.heads, g.query_tokens, g.value_width}, query.options());
     const auto normalize = [&](const at::Tensor& input) {
-        const bool math_copy = backend_ == AttentionBackend::Math && !input.is_contiguous();
-        // Flash accepts strided heads and sequence slices. Preserve KV-cache
-        // views: making the complete prefix contiguous on every token adds
-        // work proportional to all previous tokens to every decoder layer.
-        const bool fused_copy = input.stride(-1) != 1 ||
-            (backend_ == AttentionBackend::Efficient &&
-             ((input.stride(1) * input.element_size()) % 16 != 0 ||
-              (input.storage_offset() * input.element_size()) % 16 != 0));
-        if (!math_copy && !fused_copy) return input;
+        if (!needs_copy(backend_, false, input)) return input;
         if (!g.normalize_inputs) throw std::logic_error("attention input normalization is not funded");
         return input.contiguous();
     };
@@ -374,18 +408,21 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     }
     std::optional<at::Tensor> bias;
     if (g.has_mask) {
-        auto shape = mask_shape(g);
-        const auto original = mask->reshape(shape);
-        shape[3] = rounded(g.key_tokens, 8);
-        auto storage = at::empty(shape, q.options());
-        auto selected = storage.narrow(3, 0, g.key_tokens);
+        (void)mask_shape(g);   // (checks the mask broadcasts)
+        const auto d = dim_geometry(query, value);
+        plan::Shape shape(4 - mask->dim(), plan::Dim(1));
+        for (const auto& extent : fb::shape(*mask)) shape.push_back(extent);
+        const auto original = fb::reshape(*mask, shape);
+        shape[3] = plan::align_up(d.key_tokens, 8);
+        auto storage = fb::empty(shape, q.options());
+        auto selected = fb::narrow(storage, 3, 0, d.key_tokens);
         if (g.boolean_mask) {
             selected.zero_();
             selected.masked_fill_(original.logical_not(), -std::numeric_limits<double>::infinity());
         } else {
             selected.copy_(original);
         }
-        bias = selected.expand({g.batch, g.heads, g.query_tokens, g.key_tokens});
+        bias = fb::expand(selected, {d.batch, d.heads, d.query_tokens, d.key_tokens});
     }
     if (backend_ == AttentionBackend::Efficient && train::needs_grad({q, k, v})) {
         // The native backward reads the forward's log-sum-exp, so the
@@ -401,10 +438,10 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
                 if (saved->q.is_meta()) {
                     auto* scope = MetaOperatorPlanningScope::current();
                     if (!scope) throw std::logic_error("metadata efficient attention requires native planning");
-                    auto output = at::empty({geometry.batch, geometry.query_tokens, geometry.heads,
-                        geometry.value_width}, saved->q.options());
-                    saved->lse = at::empty({geometry.batch, geometry.heads,
-                        rounded(geometry.query_tokens, 32)}, saved->q.options().dtype(at::kFloat));
+                    const auto d = dim_geometry(saved->q, saved->v);
+                    auto output = fb::empty({d.batch, d.query_tokens, d.heads, d.value_width}, saved->q.options());
+                    saved->lse = fb::empty({d.batch, d.heads, plan::align_up(d.query_tokens, 32)},
+                                           saved->q.options().dtype(at::kFloat));
                     const auto storage = efficient_attention_storage(device, geometry.dtype,
                         geometry.query_width, geometry.value_width, geometry.query_tokens,
                         geometry.key_tokens, geometry.has_mask);
@@ -470,7 +507,8 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
         return outputs.at(0);
     }
     if (backend_ == AttentionBackend::Efficient && query.is_meta()) {
-        auto output = at::empty({g.batch, g.query_tokens, g.heads, g.value_width}, query.options());
+        const auto d = dim_geometry(query, value);
+        auto output = fb::empty({d.batch, d.query_tokens, d.heads, d.value_width}, query.options());
         auto* scope = MetaOperatorPlanningScope::current();
         if (!scope) throw std::logic_error("metadata efficient attention requires native planning");
         const auto storage = efficient_attention_storage(device_, g.dtype,
@@ -505,6 +543,111 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     return output;
 }
 
+namespace {
+// The "attention" operator use (§5.3): geometry [batch, heads, kv heads, query tokens, key tokens, query
+// width, value width, then strides (4) and offset of q, k and v, then the mask's rank and sizes]; flags
+// [entry (0 managed, 1 flash with log-sum-exp), dtype, causal, mask, boolean mask, gqa, requires_lse,
+// deterministic, query tile].
+plan::Shape attention_use_geometry(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                                   const std::optional<at::Tensor>& mask) {
+    auto* trace = plan::PlanTrace::active();
+    plan::Shape g{fb::dim(q, 0), fb::dim(q, 1), fb::dim(k, 1), fb::dim(q, 2), fb::dim(k, 2), fb::dim(q, 3),
+                  fb::dim(v, 3)};
+    for (const auto* t : {&q, &k, &v}) {
+        if (trace) {
+            const auto layout = trace->layout_of(*t);
+            g.insert(g.end(), layout.strides.begin(), layout.strides.end());
+            g.push_back(layout.offset);
+        } else {
+            for (const auto s : t->strides()) g.emplace_back(s);
+            g.emplace_back(t->storage_offset());
+        }
+    }
+    if (mask && mask->defined()) {
+        g.emplace_back(mask->dim());
+        for (const auto& extent : fb::shape(*mask)) g.push_back(extent);
+    } else {
+        g.emplace_back(0);
+    }
+    return g;
+}
+
+std::vector<std::int64_t> attention_use_flags(const AttentionGeometry& g, std::int64_t entry, std::int64_t query_tile) {
+    return {entry, static_cast<std::int64_t>(g.dtype), g.causal, g.has_mask, g.boolean_mask, g.gqa,
+            g.requires_lse, g.deterministic, query_tile};
+}
+
+// The Math and Empty backends plan with plain sizes (a query-tile loop, zero tokens): a recording trace is
+// failed with the reason, and the key is served by exact traces.
+void check_templatable(const AttentionPlan& native) {
+    auto* trace = plan::PlanTrace::active();
+    if (!trace) return;
+    if (native.backend() == AttentionBackend::Math)
+        trace->fail("plan: the math attention backend is planned with plain sizes");
+    else if (native.backend() == AttentionBackend::Empty)
+        trace->fail("plan: empty attention is planned with plain sizes");
+}
+
+plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int64_t> geo,
+                                        std::span<const std::int64_t> f) {
+    if (geo.size() < 7 + 15 + 1 || f.size() != 9) throw std::invalid_argument("attention use: malformed geometry");
+    const auto mask_rank = static_cast<std::size_t>(geo[22]);
+    if (geo.size() != 23 + mask_rank) throw std::invalid_argument("attention use: malformed mask geometry");
+    AttentionGeometry g;
+    g.batch = geo[0]; g.heads = geo[1]; g.kv_heads = geo[2];
+    g.query_tokens = geo[3]; g.key_tokens = geo[4]; g.query_width = geo[5]; g.value_width = geo[6];
+    const bool lse_entry = f[0] == 1;
+    g.dtype = static_cast<c10::ScalarType>(f[1]);
+    g.causal = f[2] != 0; g.has_mask = f[3] != 0; g.boolean_mask = f[4] != 0; g.gqa = f[5] != 0;
+    g.requires_lse = f[6] != 0; g.deterministic = f[7] != 0;
+    g.mask_shape.assign(geo.begin() + 23, geo.end());
+    const auto native = prepare_attention(cuda_index, g, f[8]);
+    const auto item = c10::elementSize(g.dtype);
+    plan::PreparedUse use;
+    use.invocations = 1;
+    use.compute_operations = 4.0 * static_cast<double>(g.batch) * static_cast<double>(g.heads) *
+                             static_cast<double>(g.query_tokens) * static_cast<double>(g.key_tokens) *
+                             static_cast<double>(g.query_width);
+    // What the Meta execution makes through MetaOperatorPlanningScope, in its order.
+    if (native->backend() == AttentionBackend::Flash) {
+        auto buffers = flash_allocations(g, cuda_index);
+        buffers.erase(buffers.begin());   // (the log-sum-exp is a tensor of its own)
+        use.workspaces = std::move(buffers);
+    } else if (native->backend() == AttentionBackend::Efficient) {
+        const auto storage = efficient_attention_storage(cuda_index, g.dtype, g.query_width, g.value_width,
+                                                         g.query_tokens, g.key_tokens, g.has_mask);
+        if (storage.accumulator)
+            use.workspaces = {bytes({g.batch, g.query_tokens, g.heads, g.value_width}, sizeof(float))};
+    }
+    // The choice: the backend, the swapped single-token Flash layout, and which inputs execute copies.
+    const std::array<std::int64_t, 3> rows{g.heads, g.kv_heads, g.kv_heads};
+    const std::array<std::int64_t, 3> tokens{g.query_tokens, g.key_tokens, g.key_tokens};
+    const std::array<std::int64_t, 3> widths{g.query_width, g.query_width, g.value_width};
+    std::int64_t choice = static_cast<std::int64_t>(native->backend());
+    if (native->backend() == AttentionBackend::Flash && g.query_tokens == 1 && g.heads > g.kv_heads) choice |= 1 << 3;
+    for (std::size_t t = 0; t < 3; ++t) {
+        const std::array<std::int64_t, 4> sizes{g.batch, rows[t], tokens[t], widths[t]};
+        const auto strides = geo.subspan(7 + 5 * t, 4);
+        const bool copies = lse_entry ? strides[3] != 1
+                                      : needs_copy(native->backend(), false, sizes, at::IntArrayRef(strides.data(), 4),
+                                                   geo[7 + 5 * t + 4], item);
+        if (copies) choice |= std::int64_t{1} << (4 + t);
+    }
+    use.choice = choice;
+    use.attach = [native, cuda_index](StageResourcePlan& plan) {
+        for (const auto& existing : plan.attention_plans)
+            if (existing == native || (existing->backend() == native->backend() &&
+                                       existing->matches(cuda_index, native->geometry())))
+                return;
+        plan.attention_plans.push_back(native);
+    };
+    use.handle = native;
+    return use;
+}
+}  // namespace
+
+void register_attention_use() { plan::register_operator_kind("attention", prepare_attention_use); }
+
 at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
     const at::Tensor& v, const std::optional<at::Tensor>& mask,
     double dropout, bool causal, std::optional<double> scale, bool gqa) {
@@ -513,20 +656,11 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
     if (q.is_meta()) {
         auto* scope = MetaOperatorPlanningScope::current();
         if (!scope) throw std::logic_error("metadata attention requires native operator planning");
-        std::shared_ptr<const AttentionPlan> native;
-        for (const auto& existing : scope->plan().attention_plans)
-            if (existing->matches(scope->cuda_index(), geometry)) { native = existing; break; }
-        if (!native) {
-            MetaAllocationTracePause descriptors;
-            native = prepare_attention(scope->cuda_index(), geometry, scope->plan().attention_query_tile);
-        }
-        auto& plan = scope->plan();
-        if (std::find(plan.attention_plans.begin(), plan.attention_plans.end(), native) == plan.attention_plans.end())
-            plan.attention_plans.push_back(native);
-        auto output = native->execute(q, k, v, mask, scale);
-        ++plan.operator_invocations;
-        plan.compute_operations += 4.0 * geometry.batch * geometry.heads * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
-        return output;
+        plan::OperatorUseScope use("attention", attention_use_geometry(q, k, v, mask),
+                                   attention_use_flags(geometry, 0, scope->plan().attention_query_tile));
+        const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
+        check_templatable(*native);
+        return native->execute(q, k, v, mask, scale);
     }
     const auto stage = StageResourcePlanScope::current();
     if (!stage) throw std::logic_error("attention has no committed stage resource plan");
@@ -542,26 +676,16 @@ std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(const at::Tensor& 
     if (q.is_meta()) {
         auto* scope = MetaOperatorPlanningScope::current();
         if (!scope) throw std::logic_error("partial attention metadata requires native planning");
-        std::shared_ptr<const AttentionPlan> native;
-        for (const auto& candidate : scope->plan().attention_plans)
-            if (candidate->backend() == AttentionBackend::Flash && candidate->matches(scope->cuda_index(), geometry)) {
-                native = candidate;
-                break;
-            }
-        if (!native) {
-            MetaAllocationTracePause descriptors;
-            native = prepare_attention(scope->cuda_index(), geometry);
-            if (native->backend() != AttentionBackend::Flash)
-                throw std::logic_error("partial attention requires a supported Flash kernel");
-            scope->plan().attention_plans.push_back(native);
-        }
+        plan::OperatorUseScope use("attention", attention_use_geometry(q, k, v, {}), attention_use_flags(geometry, 1, 0));
+        const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
+        if (native->backend() != AttentionBackend::Flash)
+            throw std::logic_error("partial attention requires a supported Flash kernel");
         const auto normalized_q = q.stride(-1) == 1 ? q : q.contiguous();
-        const auto normalized_k = k.stride(-1) == 1 ? k : k.contiguous();
+        const auto normalized_k = k.stride(-1) == 1 ? k : k.contiguous();   // (alive as in the real run)
         const auto normalized_v = v.stride(-1) == 1 ? v : v.contiguous();
         auto result = flash_metadata(normalized_q, geometry, scope->cuda_index());
+        // (the native operator's whole storage is funded, as before: its normalising copies included)
         scope->plan().library_workspace_bytes = std::max(scope->plan().library_workspace_bytes, native->workspace_bytes());
-        ++scope->plan().operator_invocations;
-        scope->plan().compute_operations += 4.0 * geometry.batch * geometry.heads * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
         return result;
     }
     const auto stage = StageResourcePlanScope::current();

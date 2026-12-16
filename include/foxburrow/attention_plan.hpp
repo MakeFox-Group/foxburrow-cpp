@@ -62,6 +62,9 @@ at::Tensor managed_attention(const at::Tensor& query, const at::Tensor& key,
     double dropout = 0.0, bool causal = false,
     std::optional<double> scale = {}, bool gqa = false);
 
+// Registers the "attention" operator use (plan_operator.hpp): called once by install_meta_operator_planning.
+void register_attention_use();
+
 std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(
     const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
     bool causal, std::optional<double> scale = {});

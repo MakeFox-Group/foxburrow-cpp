@@ -308,14 +308,16 @@ def symbols_of(header, job, trace=None, entry_ops=24):
     import re as _re
     out = own + [int(v) for v in _re.findall(r"\d+", header.get("inputs", ""))]
     if trace is not None:
-        seen, n = set(out), 0
+        # every value in position, duplicates kept: within one structure the entry shapes have the same
+        # ranks at every size, so position k is the same symbol in every sample (dropping a repeated value
+        # -- a square grid's two equal sides -- would shift every later position at some sizes only)
+        n = 0
         for e in trace.events:
             if e[0] != "op": continue
             n += 1
             if n > entry_ops: break
             for shape in _re.findall(r"(\d+(?:x\d+)*):\d", e[2]):
-                for v in map(int, shape.split("x")):
-                    if v > 1 and v not in seen: seen.add(v); out.append(v)
+                out.extend(map(int, shape.split("x")))
     return out
 
 _runs = {}

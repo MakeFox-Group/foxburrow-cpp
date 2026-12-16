@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/plan_dim.hpp"
 #include "foxburrow/cuda_arena.hpp"      // WeightTenantScope — names the layer rings
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -213,7 +214,7 @@ struct Qwen3ModelImpl : torch::nn::Module {
     // Sequence-owned tables do not mutate a shared encoder and retain no
     // stage workspace on a cached model between requests.
     std::pair<torch::Tensor, torch::Tensor> build_freqs_(
-        int seq_len, torch::Device device, c10::ScalarType dtype) const;
+        const plan::Dim& seq_len, torch::Device device, c10::ScalarType dtype) const;
 
     // If set, decoder layers stream their weights from pinned host RAM on
     // demand (one layer resident at a time, ~200 MiB instead of 7.3 GiB).

@@ -36,6 +36,10 @@ Dim stride(const at::Tensor& t, std::int64_t i);
 // A plain number; inside a trace it pins the template to this value (records the equality guard). For a
 // weight's or a layout's size this is a constant of the key, and the guard always holds.
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i);
+// A weight's or a host tensor's sizes and bytes, read plainly: constants of the key's weights layout (loaders,
+// host-side preparation). Never for an activation: that is what fb::dim / fb::shape are for.
+std::vector<std::int64_t> weight_sizes(const at::Tensor& t);
+std::size_t weight_bytes(const at::Tensor& t);
 // The rank: structure, never a symbol (an input's rank is in its key, PlanRequest::tensor), so no guard.
 std::int64_t rank(const at::Tensor& t);
 

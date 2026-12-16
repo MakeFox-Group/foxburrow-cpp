@@ -1,4 +1,5 @@
 #include "foxburrow/rope_ops.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -74,10 +75,10 @@ static SrcTensor src_fetch(const Qwen3StreamingSource& src, const std::string& k
     SrcTensor o;
     if (src.host) {
         if (const torch::Tensor* t = src.host->get(key)) {
-            if (t->defined() && t->numel()) {
+            if (t->defined() && fb::weight_bytes(*t) != 0) {
                 o.data  = t->data_ptr();
-                o.bytes = static_cast<std::size_t>(t->nbytes());
-                o.shape.assign(t->sizes().begin(), t->sizes().end());
+                o.bytes = static_cast<std::size_t>(fb::weight_bytes(*t));
+                { const auto sizes = fb::weight_sizes(*t); o.shape.assign(sizes.begin(), sizes.end()); }
                 o.dtype = st_dtype_of(t->scalar_type());
                 return o;
             }
@@ -237,7 +238,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
 
     for (auto& kv : layer.named_parameters(/*recurse=*/true)) {
         auto& dst = kv.value();
-        if (!dst.defined() || dst.numel() == 0) continue;
+        if (!dst.defined() || fb::weight_bytes(dst) == 0) continue;
         const std::string file_key = prefix + kv.key();
 
         auto entry = src_fetch(src, file_key);
@@ -249,7 +250,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         // FP8 weights take a separate path below — for the Parameter
         // slot we still allocate bf16 storage so set_data doesn't
         // reject a fp8 transition.
-        const auto dst_sizes = dst.sizes().vec();
+        const auto dst_sizes = fb::weight_sizes(dst);
         auto tdt = at::isFloatingType(dst.scalar_type()) ? src.dtype : dst.scalar_type();
         bind_inference_tensor(dst, at::empty(dst_sizes,
                                at::TensorOptions().device(src.device).dtype(tdt)));
@@ -322,10 +323,10 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             // generated cleanly and ignored the prompt entirely.
             auto bf16_gpu = dequant_nvfp4_to_bf16(u8_gpu, scale_gpu, gscale, dst_sizes[1],
                                                   /*blocked_scale=*/true);
-            if (bf16_gpu.sizes().vec() != dst_sizes) {
+            if (fb::weight_sizes(bf16_gpu) != dst_sizes) {
                 std::string ds, bs;
                 for (auto d : dst_sizes)        { ds += std::to_string(d) + "x"; }
-                for (auto d : bf16_gpu.sizes()) { bs += std::to_string(d) + "x"; }
+                for (auto d : fb::weight_sizes(bf16_gpu)) { bs += std::to_string(d) + "x"; }
                 spdlog::error("Qwen3 stream layer {}: NVFP4 dequant size mismatch '{}' dst=[{}] bf16=[{}]",
                               layer_idx, kv.key(), ds, bs);
                 throw std::runtime_error("qwen3 nvfp4 dequant size mismatch on " + file_key);
@@ -342,10 +343,10 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         if (entry.dtype == "F8_E4M3" && scale_entry && src.is_fp8_mixed) {
             fb::LifetimeScope conversion_storage(fb::Lifetime::Workspace);
             auto fp8_cpu = src_cpu(src, file_key);
-            if (fp8_cpu.sizes().vec() != dst_sizes) {
+            if (fb::weight_sizes(fp8_cpu) != dst_sizes) {
                 std::string ds, fs;
                 for (auto d : dst_sizes)       { ds += std::to_string(d) + "x"; }
-                for (auto d : fp8_cpu.sizes()) { fs += std::to_string(d) + "x"; }
+                for (auto d : fb::weight_sizes(fp8_cpu)) { fs += std::to_string(d) + "x"; }
                 spdlog::error("Qwen3 stream layer {}: FP8 shape mismatch '{}' dst=[{}] file=[{}]",
                               layer_idx, kv.key(), ds, fs);
                 throw std::runtime_error("qwen3 fp8 shape mismatch on " + file_key);
@@ -363,10 +364,10 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
 
         // ---- Direct load (BF16, F32, norms, etc.) — must match dst shape.
         auto cpu = src_cpu(src, file_key);
-        if (cpu.sizes().vec() != dst_sizes) {
+        if (fb::weight_sizes(cpu) != dst_sizes) {
             std::string ds, cs;
             for (auto d : dst_sizes)   { ds += std::to_string(d) + "x"; }
-            for (auto d : cpu.sizes()) { cs += std::to_string(d) + "x"; }
+            for (auto d : fb::weight_sizes(cpu)) { cs += std::to_string(d) + "x"; }
             spdlog::error("Qwen3 stream layer {}: DIRECT shape mismatch '{}' dst=[{}] file=[{}] dtype={}",
                           layer_idx, kv.key(), ds, cs, entry.dtype);
             throw std::runtime_error("qwen3 direct-load shape mismatch on " + file_key);
@@ -375,7 +376,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                     (src.device.is_cuda() || src.device.is_meta()),
                     "Qwen3 direct weight was not prepared in its execution representation: ", file_key);
         if (src.device.is_cuda())
-            stage_h2d(dst.data_ptr(), cpu.const_data_ptr(), cpu.nbytes(), raw_stream, dev_idx);
+            stage_h2d(dst.data_ptr(), cpu.const_data_ptr(), fb::weight_bytes(cpu), raw_stream, dev_idx);
         else dst.copy_(cpu);
     }
 
@@ -405,12 +406,12 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
     torch::NoGradGuard ng;
     for (auto& kv : layer.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
+        if (!t.defined() || fb::weight_bytes(t) == 0) continue;
         // Pin the GPU storage to the compute stream before dropping it, so the
         // allocator won't recycle it under an in-flight forward read.
         record_compute_stream_(t);
         // Retain only shape metadata until the next admitted streamed upload.
-        bind_inference_tensor(t, at::empty(t.sizes(),
+        bind_inference_tensor(t, at::empty(fb::weight_sizes(t),
                              at::TensorOptions().device(torch::kMeta).dtype(t.scalar_type())));
     }
     // Drop fp8-native scratch tensors held outside the Module's
@@ -493,12 +494,12 @@ torch::Tensor Qwen3AttentionImpl::forward(const torch::Tensor& x,
                                           const torch::Tensor& cos,
                                           const torch::Tensor& sin)
 {
-    const auto B = x.size(0);
-    const auto T = x.size(1);
+    const auto B = fb::dim(x, 0);
+    const auto T = fb::dim(x, 1);
 
-    auto q = q_proj->forward(x).view({B, T, num_heads_, head_dim_});       // [B, T, Hq, D]
-    auto k = k_proj->forward(x).view({B, T, num_kv_heads_, head_dim_});    // [B, T, Hkv, D]
-    auto v = v_proj->forward(x).view({B, T, num_kv_heads_, head_dim_});
+    auto q = fb::view(q_proj->forward(x), {B, T, num_heads_, head_dim_});       // [B, T, Hq, D]
+    auto k = fb::view(k_proj->forward(x), {B, T, num_kv_heads_, head_dim_});    // [B, T, Hkv, D]
+    auto v = fb::view(v_proj->forward(x), {B, T, num_kv_heads_, head_dim_});
 
     // Per-head RMSNorm on q/k (applied on last dim D before RoPE).
     q = q_norm->forward(q);
@@ -521,7 +522,7 @@ torch::Tensor Qwen3AttentionImpl::forward(const torch::Tensor& x,
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/true,
         /*scale=*/{}, /*enable_gqa=*/num_heads_ != num_kv_heads_);
 
-    attn = attn.transpose(1, 2).contiguous().view({B, T, num_heads_ * head_dim_});
+    attn = fb::view(attn.transpose(1, 2).contiguous(), {B, T, num_heads_ * head_dim_});
     return o_proj->forward(attn);
 }
 
@@ -598,14 +599,14 @@ Qwen3ModelImpl::Qwen3ModelImpl(int vocab_size, int hidden_size, int num_layers,
 }
 
 std::pair<torch::Tensor, torch::Tensor> Qwen3ModelImpl::build_freqs_(
-    int seq_len, torch::Device device, c10::ScalarType dtype) const {
+    const plan::Dim& seq_len, torch::Device device, c10::ScalarType dtype) const {
     // Standard RoPE: theta^-(2i/D) for i in [0, D/2).
     const int D = head_dim_;
     auto inv_freq = torch::arange(0, D, 2, torch::TensorOptions().dtype(torch::kFloat32).device(device))
                         .div(static_cast<float>(D));
     inv_freq = torch::pow(static_cast<float>(rope_theta_), -inv_freq);
     // positions: [seq_len]
-    auto pos = torch::arange(seq_len, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+    auto pos = fb::arange(seq_len, torch::TensorOptions().dtype(torch::kFloat32).device(device));
     auto freqs = pos.unsqueeze(1) * inv_freq.unsqueeze(0);   // [T, D/2]
     // HF Qwen does cat([freqs, freqs], dim=-1) to match the rotate_half layout.
     auto emb = torch::cat({freqs, freqs}, /*dim=*/-1);       // [T, D]
@@ -613,18 +614,17 @@ std::pair<torch::Tensor, torch::Tensor> Qwen3ModelImpl::build_freqs_(
 }
 
 torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids) {
-    if (input_ids.dim() != 2) {
+    if (fb::rank(input_ids) != 2) {
         throw std::invalid_argument("Qwen3: input_ids must be [B, T]");
     }
-    const auto B = input_ids.size(0);
-    const auto T = input_ids.size(1);
+    const auto T = fb::dim(input_ids, 1);
     auto device = input_ids.device();
 
     // Embeddings.
     auto h = embed_tokens->forward(input_ids);  // [B, T, hidden]
 
     // RoPE freqs (in the embedding's dtype, on the embedding's device).
-    const auto [cos, sin] = build_freqs_(static_cast<int>(T), device, h.scalar_type());
+    const auto [cos, sin] = build_freqs_(T, device, h.scalar_type());
 
     // Modern HF transformers' output_hidden_states is
     //   (embed, layer0_out, ..., layerN-1_out, final_norm_out)
@@ -726,14 +726,14 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
     // GPU memory accumulates and OOMs on Qwen3-8B.
     torch::NoGradGuard ng;
 
-    if (input_ids.dim() != 2) {
+    if (fb::rank(input_ids) != 2) {
         throw std::invalid_argument("Qwen3: input_ids must be [B, T]");
     }
-    const auto T = input_ids.size(1);
+    const auto T = fb::dim(input_ids, 1);
     auto device = input_ids.device();
     auto h = embed_tokens->forward(input_ids);
 
-    const auto [cos, sin] = build_freqs_(static_cast<int>(T), device, h.scalar_type());
+    const auto [cos, sin] = build_freqs_(T, device, h.scalar_type());
 
     const auto N = layers->size();
 
@@ -827,7 +827,7 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
         if (i >= deepstack.size() || !deepstack[i].defined()) return;
         TORCH_CHECK(visual_mask.defined(),
                     "encode_embeds_mrope: deepstack features without a visual mask");
-        auto flattened = h.view({-1, h.size(-1)});
+        auto flattened = fb::view(h, {fb::dim(h, 0) * fb::dim(h, 1), fb::dim(h, 2)});
         auto rows = flattened.index_select(0, visual_mask);
         flattened.index_copy_(0, visual_mask, rows + deepstack[i].to(rows.options()));
     };

@@ -6,14 +6,19 @@
 #include <ATen/Context.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <future>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <span>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace foxburrow::plan {
 
@@ -176,8 +181,10 @@ struct Traced {
 };
 
 struct Memo {
-    std::uint64_t generation = 0;
+    std::uint64_t generation = 0;        // 0: the exact tier's
     std::vector<StageResourcePlan> plans;
+    std::size_t nonzero = 0;             // the answer's nonzero allocations (R4 compares them)
+    bool traced = false;                 // a full trace's answer (exact whatever the generation)
 };
 
 class Cache {
@@ -250,12 +257,19 @@ public:
     PlanCacheStats stats_;
     std::mutex mu_;
 
+    // (entry locks are taken after mu_ is released: everywhere else an entry's lock is taken first)
     PlanCacheStats stats() {
-        std::lock_guard lock(mu_);
-        auto s = stats_;
-        s.keys = templates_.size();
-        s.memo_entries = memo_order_.size();
-        for (const auto& [k, e] : templates_) {
+        PlanCacheStats s;
+        std::vector<std::shared_ptr<TemplateEntry>> entries;
+        {
+            std::lock_guard lock(mu_);
+            s = stats_;
+            s.keys = templates_.size();
+            s.memo_entries = memo_order_.size();
+            entries.reserve(templates_.size());
+            for (const auto& [k, e] : templates_) entries.push_back(e);
+        }
+        for (const auto& e : entries) {
             std::lock_guard el(e->mu);
             s.variants += e->variants.size();
             s.exact_keys += e->exact_only ? 1 : 0;
@@ -390,63 +404,75 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     }
     if (exact) {
         auto plans = cache.once<std::vector<StageResourcePlan>>(cache.exact_flights, memo_key, [&] {
-            if (auto memo = cache.memo(memo_key)) return memo->plans;
+            // (a templated answer of the same bindings is not exact; a full trace's is)
+            if (auto memo = cache.memo(memo_key); memo && (memo->generation == 0 || memo->traced)) return memo->plans;
             auto built = exact_trace(request);
-            cache.remember(memo_key, Memo{0, built});
+            cache.remember(memo_key, Memo{0, built, 0, true});
             return built;
         });
         log("exact");
         return finished(request, std::move(plans));
     }
 
-    // The memo, then the periodic check every 64th use (memo hits included).
+    // The periodic check every 64th use (memo hits included). On a plan worker inside a deferral scope it
+    // is noted and run when the scope replays (DeferredPlanChecks); a replay's use is not counted again.
     std::uint64_t generation;
     bool check_due = false;
     {
         std::lock_guard lock(entry->mu);
         generation = entry->generation;
-        ++entry->uses;
-        if (!entry->checking && entry->uses >= entry->next_check) {
-            auto* deferred = DeferredPlanChecks::current();
-            const bool replaying = deferred && deferred->running();
-            if (replaying && deferred->take(memo_key, generation)) {
-                check_due = true;
-            } else if (!replaying && PlanWorkerScope::active()) {
+        auto* deferred = DeferredPlanChecks::current();
+        if (deferred && deferred->running()) {
+            check_due = deferred->take(memo_key, generation);
+        } else {
+            ++entry->uses;
+            if (!entry->checking && entry->uses >= entry->next_check && PlanWorkerScope::active()) {
                 const std::weak_ptr<TemplateEntry> weak = entry;
-                if (deferred && deferred->note(memo_key, generation, [weak] {
-                        if (const auto e = weak.lock()) {
-                            std::lock_guard l(e->mu);
-                            e->checking = false;
-                        }
-                    }))
-                    entry->checking = true;
-                else
-                    check_due = true;   // (no deferral scope: checked now, on this plan worker)
+                const bool noted = deferred && deferred->note(memo_key, generation, [weak] {
+                    if (const auto e = weak.lock()) {
+                        std::lock_guard l(e->mu);
+                        e->checking = false;
+                    }
+                });
+                entry->checking = true;
+                check_due = !noted;   // (no deferral scope: checked now, on this plan worker)
             }
-            if (check_due) entry->checking = true;
         }
     }
+    const auto end_check = [&] {   // (with the entry locked)
+        if (!check_due) return;
+        entry->checking = false;
+        entry->next_check = entry->uses + kCheckInterval;
+    };
+
     std::optional<std::vector<StageResourcePlan>> answer;
     std::size_t answer_nonzero = 0;
     std::shared_ptr<const PlanVariant> used;
     std::size_t used_index = 0;
     Signature used_signature;
-    if (auto memo = cache.memo(memo_key); memo && memo->generation == generation) answer = std::move(memo->plans);
+    // (a due check skips the memo: it checks what a variant answers now)
+    if (auto memo = check_due ? std::nullopt : cache.memo(memo_key); memo && memo->generation == generation) {
+        answer = std::move(memo->plans);
+        answer_nonzero = memo->nonzero;
+    }
 
-    std::vector<VariantState> variants;
+    std::size_t variants_seen = 0;
     if (!answer) {
+        std::vector<VariantState> variants;
         {
             std::lock_guard lock(entry->mu);
             variants = entry->variants;
         }
+        variants_seen = variants.size();
         for (std::size_t i = 0; i < variants.size() && !answer; ++i) {
             EvaluationResult r;
             try {
                 r = variants[i].variant->evaluate(request.bindings, request.key.cuda_index());
             } catch (const std::exception& e) {
-                std::lock_guard lock(entry->mu);
-                discard_template(*entry, request, std::string("evaluation threw: ") + e.what());
-                break;
+                // (this job only: a full trace answers it; a variant is discarded by R4, never by a throw)
+                spdlog::warn("[plan] family={} op={} cuda={} {}: variant {} not used: {}", request.key.family(),
+                             request.key.op(), request.key.cuda_index(), request.detail, i, e.what());
+                continue;
             }
             if (!r.applies) continue;
             {
@@ -471,12 +497,55 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             verify_reason = "variant replaced";
     }
     if (!answer || !verify_reason.empty() || check_due) {
-        const auto traced = cache.once<Traced>(cache.trace_flights, memo_key, [&] { return template_trace(request); });
-        std::lock_guard lock(entry->mu);
-        if (check_due) {
-            entry->checking = false;
-            entry->next_check = entry->uses + kCheckInterval;
+        std::shared_ptr<const Traced> traced_ptr;
+        try {
+            traced_ptr = std::make_shared<const Traced>(
+                cache.once<Traced>(cache.trace_flights, memo_key, [&] { return template_trace(request); }));
+        } catch (const std::exception& e) {
+            {
+                std::lock_guard lock(entry->mu);
+                end_check();
+            }
+            if (!answer) throw;
+            // (a check or verification that could not trace leaves the job its template answer)
+            spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
+                         request.key.op(), request.key.cuda_index(), request.detail,
+                         check_due ? "the periodic check" : "verification", e.what());
+            return finished(request, std::move(*answer));
         }
+        const auto& traced = *traced_ptr;
+
+        // A new variant's self-check, evaluated before the entry is locked (operator preparation is slow).
+        EvaluationResult fresh;
+        std::string fresh_diff;
+        if (!answer && traced.variant) {
+            try {
+                fresh = traced.variant->evaluate(request.bindings, request.key.cuda_index());
+                fresh_diff = !fresh.applies ? "the new variant does not apply to its own job: " + fresh.reason
+                                            : compare_plans(fresh.plans, traced.plans, fresh.nonzero_allocations, traced.nonzero);
+            } catch (const std::exception& e) {
+                fresh_diff = std::string("the new variant's evaluation threw: ") + e.what();
+            }
+        }
+        // Variants another job added meanwhile: when one serves these bindings, no new variant is added.
+        bool served_meanwhile = false;
+        if (!answer && traced.variant && fresh_diff.empty()) {
+            std::vector<VariantState> added;
+            {
+                std::lock_guard lock(entry->mu);
+                if (entry->variants.size() > variants_seen)
+                    added.assign(entry->variants.begin() + static_cast<std::ptrdiff_t>(variants_seen), entry->variants.end());
+            }
+            for (const auto& v : added) {
+                try {
+                    if (v.variant->evaluate(request.bindings, request.key.cuda_index()).applies) served_meanwhile = true;
+                } catch (const std::exception&) {
+                }
+            }
+        }
+
+        std::lock_guard lock(entry->mu);
+        end_check();
         if (entry->generation != generation || entry->exact_only) {
             // (discarded meanwhile)
         } else if (answer) {
@@ -490,36 +559,25 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
         } else if (!traced.variant) {
             discard_template(*entry, request, "no template: " + traced.reason);
+        } else if (served_meanwhile) {
+            // (the variant another job added serves these bindings; its verification follows on later jobs)
+        } else if (!fresh_diff.empty()) {
+            discard_template(*entry, request, "self-check: " + fresh_diff);
         } else if (entry->variants.size() >= kMaxVariants) {
             discard_template(*entry, request, "a ninth variant (the limit is " + std::to_string(kMaxVariants) +
                                                   "): a size is pinned to a value");
         } else {
-            // A new variant, checked against the trace that made it.
-            EvaluationResult r;
-            std::string diff;
-            try {
-                r = traced.variant->evaluate(request.bindings, request.key.cuda_index());
-                diff = !r.applies ? "the new variant does not apply to its own job: " + r.reason
-                                  : compare_plans(r.plans, traced.plans, r.nonzero_allocations, traced.nonzero);
-            } catch (const std::exception& e) {
-                diff = std::string("the new variant's evaluation threw: ") + e.what();
-            }
-            if (!diff.empty()) {
-                discard_template(*entry, request, "self-check: " + diff);
-            } else {
-                VariantState state;
-                state.variant = traced.variant;
-                r3_pass(state, r.signature, request.bindings);
-                entry->variants.push_back(std::move(state));
-                persist(*entry, key);
-            }
+            VariantState state;
+            state.variant = traced.variant;
+            r3_pass(state, fresh.signature, request.bindings);
+            entry->variants.push_back(std::move(state));
+            persist(*entry, key);
         }
-        const auto current = entry->generation;
-        cache.remember(memo_key, Memo{current, traced.plans});
+        cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
         log(answer ? (check_due ? "template+check" : "template+verify") : "trace");
         return finished(request, traced.plans);
     }
-    cache.remember(memo_key, Memo{generation, *answer});
+    if (used) cache.remember(memo_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");
     return finished(request, std::move(*answer));
 }

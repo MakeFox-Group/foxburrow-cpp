@@ -330,7 +330,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     // prices several lanes or alternatives; null works them out here (this stage excluded).
     const UpcomingComponentUses* upcoming = nullptr);
 
-// A stage's measured compute on its card, learned per card type (model and memory size) and representation and kept in
+// A stage's measured compute on its card, learned per card type (architecture, SMs, memory size, bus width) and representation and kept in
 // the compute-fits table (configure_compute_fits) across restarts.
 void observe_stage_resource_cost(int cuda_index, const StageResourcePlan& plan,
                                  double elapsed_compute_ms);

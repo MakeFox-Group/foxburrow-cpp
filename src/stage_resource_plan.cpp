@@ -18,7 +18,6 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/gpus.hpp"
-#include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/measurement_table.hpp"
 #include "foxburrow/size_class.hpp"
 #include <c10/cuda/CUDAGuard.h>
@@ -43,10 +42,12 @@
 namespace foxburrow {
 namespace {
 thread_local std::shared_ptr<const StageResourcePlan> current_plan;
-// A stage representation's measured compute on one card TYPE: its model
-// (name, architecture, SM count: kernel_tuning::card_model) and its memory
-// size, as one name is sold with several sizes and memory buses (an RTX 3060
-// of 8 or 12 GB). Every card of a type shares it, kept across restarts in
+// A stage representation's measured compute on one card TYPE, by the hardware
+// that sets its speed (owner, 2026-12-16): architecture, SM count, memory size
+// and memory bus width -- never the name. Cards of one architecture differ in
+// SMs (an RTX 5090 has 170, a 5080 84) and one name is sold with several
+// memories (an RTX 3060 of 8 or 12 GB); cards alike in all four share their
+// measurements, whatever they are called. Kept across restarts in
 // compute_fits.tsv (configure_compute_fits).
 struct ComputeFit {
     std::uint64_t n = 0;   // observations
@@ -64,7 +65,10 @@ std::map<std::string, double> operator_priors;
 std::filesystem::path compute_fits_file;   // (compute_fit_mu) empty: kept in memory only
 std::string card_type(int device) {
     const auto* properties = at::cuda::getDeviceProperties(static_cast<c10::DeviceIndex>(device));
-    return kernel_tuning::card_model(device) + ' ' + std::to_string(properties->totalGlobalMem >> 20) + "MiB";
+    return "sm" + std::to_string(properties->major) + std::to_string(properties->minor)
+        + " x" + std::to_string(properties->multiProcessorCount)
+        + ' ' + std::to_string(properties->totalGlobalMem >> 20) + "MiB"
+        + ' ' + std::to_string(properties->memoryBusWidth) + "bit";
 }
 ComputeFitKey compute_fit_key(int device, const std::string& representation) {
     return {card_type(device), representation};

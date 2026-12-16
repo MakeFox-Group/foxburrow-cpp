@@ -544,10 +544,11 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
 namespace {
 // The "attention" operator use (§5.3): geometry [batch, heads, kv heads, query tokens, key tokens, query
 // width, value width, then strides (4) and offset of q, k and v, then the mask's rank and sizes]; flags
-// [entry (0 managed, 1 flash with log-sum-exp), dtype, causal, mask, boolean mask, gqa, requires_lse,
-// deterministic, query tile].
-// The "attention" use's geometry, the one layout: the sizes, each operand's strides and offset, the mask's rank
-// and sizes (empty: none).
+// [entry (0 managed, 1 flash with log-sum-exp, 2 a hand-written plan's: simulated_attention), dtype, causal,
+// mask, boolean mask, gqa, requires_lse, deterministic, query tile].
+//
+// The geometry's one layout: the sizes, each operand's strides and offset, the mask's rank and sizes (empty:
+// none).
 plan::Shape attention_use_geometry_of(const plan::Layout& q, const plan::Layout& k, const plan::Layout& v,
                                       const plan::Shape& mask) {
     plan::Shape g{q.sizes.at(0), q.sizes.at(1), k.sizes.at(1), q.sizes.at(2), k.sizes.at(2), q.sizes.at(3),
@@ -588,13 +589,13 @@ void check_templatable(const AttentionPlan& native) {
 plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int64_t> geo,
                                         std::span<const std::int64_t> f) {
     if (geo.size() < 7 + 15 + 1 || f.size() != 9) throw std::invalid_argument("attention use: malformed geometry");
+    if (f[0] < 0 || f[0] > 2) throw std::invalid_argument("attention use: unknown entry");
     const auto mask_rank = static_cast<std::size_t>(geo[22]);
     if (geo.size() != 23 + mask_rank) throw std::invalid_argument("attention use: malformed mask geometry");
     AttentionGeometry g;
     g.batch = geo[0]; g.heads = geo[1]; g.kv_heads = geo[2];
     g.query_tokens = geo[3]; g.key_tokens = geo[4]; g.query_width = geo[5]; g.value_width = geo[6];
     const bool lse_entry = f[0] == 1;
-    if (f[0] < 0 || f[0] > 2) throw std::invalid_argument("attention use: unknown entry");
     g.dtype = static_cast<c10::ScalarType>(f[1]);
     g.causal = f[2] != 0; g.has_mask = f[3] != 0; g.boolean_mask = f[4] != 0; g.gqa = f[5] != 0;
     g.requires_lse = f[6] != 0; g.deterministic = f[7] != 0;
@@ -612,9 +613,13 @@ plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int
     // Math backend's query-tile loop counted (it is never executed in the simulation).
     if (f[0] == 2) {
         use.workspaces = native->storage_allocations();
-        if (native->backend() == AttentionBackend::Math)
-            use.invocations = 6 * static_cast<std::uint64_t>((g.query_tokens + native->query_tile() - 1) /
-                                                            native->query_tile());
+        if (native->backend() == AttentionBackend::Math) {
+            // (execute's tile loop: matmul, scale, softmax, nan_to_num, matmul, copy per tile; the bias add with
+            // a mask; the causal rows' arange, comparison and fill per tile, and the columns' arange once)
+            const auto tiles = static_cast<std::uint64_t>((g.query_tokens + native->query_tile() - 1) /
+                                                          native->query_tile());
+            use.invocations = tiles * (6 + (g.has_mask ? 1 : 0) + (g.causal ? 3 : 0)) + (g.causal ? 1 : 0);
+        }
     } else if (native->backend() == AttentionBackend::Flash) {
         auto buffers = flash_allocations(g, cuda_index);
         buffers.erase(buffers.begin());   // (the log-sum-exp is a tensor of its own)
@@ -729,9 +734,10 @@ ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const Attent
     plan::OperatorUseScope use("attention", geometry, attention_use_flags(g, 2, query_tile));
     const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
     check_templatable(*native);
-    auto output = live.tensor({q[0], q[1], q[2], v[3]}, g.dtype);
-    // (the native execution's whole storage, held through the call: the use's workspaces, entry 2)
+    // (the native execution's whole storage, held through the call: the use's workspaces, entry 2; made first,
+    // as execute normalises its inputs before it makes the output)
     const auto storage = live.workspaces(use.prepared().workspaces);
+    auto output = live.tensor({q[0], q[1], q[2], v[3]}, g.dtype);
     return output;
 }
 

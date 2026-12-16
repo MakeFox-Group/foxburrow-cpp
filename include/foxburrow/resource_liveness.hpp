@@ -137,12 +137,12 @@ private:
     std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
-// A hand-written plan's attention, under the MetaOperatorPlanningScope of its plan: the "attention" operator use
-// (prepared as the Meta path prepares it, for contiguous operands of these shapes; its operator attached to the
-// plan, its invocations and compute added), its output [B, H, Tq, Dv], and the storage the native execution
-// makes, held until the call returns: the use's workspaces through the simulation (noted as the use's), the rest
-// as tensors of their traced sizes. `mask`: the mask's own shape (empty: none); `query_tile`: the plan's
-// attention_query_tile, as the run's use is flagged. (attention_plan.cpp)
+// A hand-written plan's attention, under the MetaOperatorPlanningScope of its plan: the "attention" operator use's
+// entry 2, for contiguous operands of these shapes (its operator attached to the plan, its invocations and
+// compute added), the storage the native execution makes, every buffer of it one of the use's workspaces (so
+// each follows the evaluated geometry in a template), held until the call returns, and its output
+// [B, H, Tq, Dv]. `mask`: the mask's own shape (empty: none); `query_tile`: the plan's attention_query_tile, as
+// the run's use is flagged. (attention_plan.cpp)
 struct AttentionGeometry;
 ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const AttentionGeometry& geometry,
                                             const plan::Shape& q, const plan::Shape& k, const plan::Shape& v,

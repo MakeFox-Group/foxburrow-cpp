@@ -1,3 +1,4 @@
+#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/ltx_host_weights.hpp"
 #include "foxburrow/block_prefetcher.hpp"
@@ -960,22 +961,8 @@ namespace {
 // (its own stages do), and a first two-stage job after a start found none
 // ("model source reached execution before host preparation"). One read per
 // file version.
-std::pair<torch::Tensor, torch::Tensor> ltx_latent_statistics(const std::filesystem::path& path) {
-    struct Cached {
-        std::uintmax_t size = 0;
-        std::filesystem::file_time_type written;
-        torch::Tensor mean, std;
-    };
-    static std::mutex mutex;
-    static std::map<std::string, Cached> cache;
-    std::lock_guard lock(mutex);
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    if (error) throw std::runtime_error("ltx: cannot read " + path.string() + " (" + error.message() + ")");
-    const auto written = std::filesystem::last_write_time(path, error);
-    if (error) throw std::runtime_error("ltx: cannot read " + path.string() + " (" + error.message() + ")");
-    auto& slot = cache[path.string()];
-    if (slot.mean.defined() && slot.size == size && slot.written == written) return {slot.mean, slot.std};
+struct LtxLatentStatistics { torch::Tensor mean, std; };
+LtxLatentStatistics read_ltx_latent_statistics(const std::filesystem::path& path) {
     const auto header = SafetensorsFile::open_header(path);
     std::ifstream file(path, std::ios::binary);
     std::uint64_t header_bytes = 0;
@@ -994,11 +981,19 @@ std::pair<torch::Tensor, torch::Tensor> ltx_latent_statistics(const std::filesys
             throw std::runtime_error("ltx: '" + key + "' in " + path.string() + " is not one value per latent channel");
         return value;
     };
-    slot.mean = row("per_channel_statistics.mean-of-means");
-    slot.std = row("per_channel_statistics.std-of-means");
-    slot.size = size;
-    slot.written = written;
-    return {slot.mean, slot.std};
+    LtxLatentStatistics statistics;
+    statistics.mean = row("per_channel_statistics.mean-of-means");
+    statistics.std = row("per_channel_statistics.std-of-means");
+    return statistics;
+}
+std::pair<torch::Tensor, torch::Tensor> ltx_latent_statistics(const std::filesystem::path& path) {
+    static VersionedFileCache<LtxLatentStatistics> cache;
+    const auto statistics = cache.get(path, [](const std::filesystem::path& file) {
+        return VersionedFileCache<LtxLatentStatistics>::Loaded{
+            std::make_shared<const LtxLatentStatistics>(read_ltx_latent_statistics(file)), 0};
+    });
+    if (!statistics) throw std::runtime_error("ltx: cannot read " + path.string());
+    return {statistics->mean, statistics->std};
 }
 }  // namespace
 

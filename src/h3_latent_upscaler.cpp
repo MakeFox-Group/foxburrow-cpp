@@ -1,3 +1,4 @@
+#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/h3_latent_upscaler.hpp"
 
 #include "foxburrow/safetensors.hpp"
@@ -184,29 +185,14 @@ std::size_t H3LatentUpscaler::bytes() const {
 
 std::shared_ptr<const H3LatentUpscaler> H3LatentUpscaler::load(const std::filesystem::path& path,
                                                                torch::Device device) {
-    struct Cached {
-        std::uintmax_t size = 0;
-        std::filesystem::file_time_type written;
-        std::shared_ptr<const H3LatentUpscaler> host;
-    };
-    static std::mutex mutex;
-    static std::map<std::string, Cached> cache;
-    std::shared_ptr<const H3LatentUpscaler> host;
-    {
-        std::lock_guard lock(mutex);
-        std::error_code error;
-        const auto size = std::filesystem::file_size(path, error);
-        if (error) throw file_error(path, "cannot be read (" + error.message() + ")");
-        const auto written = std::filesystem::last_write_time(path, error);
-        if (error) throw file_error(path, "cannot be read (" + error.message() + ")");
-        auto& slot = cache[path.string()];
-        if (!slot.host || slot.size != size || slot.written != written) {
-            slot.host = read_host(path);
-            slot.size = size;
-            slot.written = written;
-        }
-        host = slot.host;
-    }
+    // One host copy per file version, shared by every load.
+    static VersionedFileCache<H3LatentUpscaler> cache;
+    const auto host = cache.get(path, [](const std::filesystem::path& file) {
+        auto host = read_host(file);
+        const auto bytes = host->bytes();
+        return VersionedFileCache<H3LatentUpscaler>::Loaded{std::move(host), bytes};
+    });
+    if (!host) throw file_error(path, "cannot be read");
     auto model = std::make_shared<H3LatentUpscaler>(*host);
     for (auto& [key, tensor] : model->weights) tensor = tensor.to(device);
     return model;

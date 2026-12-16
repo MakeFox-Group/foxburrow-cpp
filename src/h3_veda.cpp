@@ -1,6 +1,7 @@
 // h3_veda.cpp — Veda learned sparse attention for the MiniMax-H3 DiT.
 // See h3_veda.hpp for the rules; every function here names the reference
 // routine it mirrors (veda-sparse/Veda-on-ComfyUI, veda_comfy/core/*.py).
+#include "foxburrow/versioned_file_cache.hpp"
 #include "foxburrow/h3_veda.hpp"
 
 #include "foxburrow/safetensors.hpp"
@@ -386,28 +387,11 @@ std::shared_ptr<const VedaBundle> read_host_bundle(const std::filesystem::path& 
 
 std::shared_ptr<VedaBundle> VedaBundle::load(const std::filesystem::path& path, torch::Device device) {
     // One host copy per file version, shared by every load.
-    struct Cached {
-        std::uintmax_t size = 0;
-        std::filesystem::file_time_type written;
-        std::shared_ptr<const VedaBundle> host;
-    };
-    static std::mutex mutex;
-    static std::map<std::string, Cached> cache;
-    std::shared_ptr<const VedaBundle> host;
-    {
-        std::lock_guard lock(mutex);
-        std::error_code error;
-        const auto size = std::filesystem::file_size(path, error);
-        if (error) throw bundle_error(path, "cannot be read (" + error.message() + ")");
-        const auto written = std::filesystem::last_write_time(path, error);
-        if (error) throw bundle_error(path, "cannot be read (" + error.message() + ")");
-        auto& slot = cache[path.string()];
-        if (!slot.host || slot.size != size || slot.written != written) {
-            slot.host = read_host_bundle(path);
-            slot.size = size; slot.written = written;
-        }
-        host = slot.host;
-    }
+    static VersionedFileCache<VedaBundle> cache;
+    const auto host = cache.get(path, [](const std::filesystem::path& file) {
+        return VersionedFileCache<VedaBundle>::Loaded{read_host_bundle(file), 0};
+    });
+    if (!host) throw bundle_error(path, "cannot be read");
     auto bundle = std::make_shared<VedaBundle>(*host);
     for (auto& tensor : bundle->proj_q) tensor = tensor.to(device);
     for (auto& tensor : bundle->proj_k) tensor = tensor.to(device);

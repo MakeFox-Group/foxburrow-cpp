@@ -343,14 +343,20 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - DONE `plan_dim.hpp/.cpp` (§5.2): ExprContext (thread-local, per-trace generation), Dim (guards at the
   caller's code site via `__builtin_return_address`, `value()` pins, `scalar()` -> ScalarValue,
   `traced_value()` for the plan system's own checks), Quantity.
-- NEXT `plan_trace.hpp/.cpp` (§5.3): PlanTrace = ExprContext + shadow layouts (TensorImpl -> sizes, strides,
-  offset as Dims, weak-ref validated) + RecordFunction observer (outermost ruled operator owns the call) +
-  allocation attribution through the Meta allocator's Allocation (lora.cpp gets a PlanTrace hook: an id per
-  allocation, free events through a weak state) + R1/R2 + operator uses (library ops: kind, geometry, flags;
-  workspaces from MetaOperatorPlanningScope::workspace marked as Workspace atoms) + repeat/region markers.
-- then `plan_rules.cpp` (§6), `plan_template.hpp/.cpp` (§5.4, evaluation, loop skip, arms), operator cache
-  (§5.5), `plan_cache.hpp/.cpp` (§5.6, R3 signatures, memo, periodic checks, §8 store), `plan_family.hpp`
-  (§5.7), then the families (§11 step 6) and the deletions (§9).
+- DONE `plan_trace.hpp/.cpp` (§5.3): PlanTrace = ExprContext + shadow layouts (TensorImpl -> Layout of Dims,
+  weak-ref validated) + RecordFunction observer (outermost ruled operator owns the call; only operators that
+  touch a Meta tensor are ruled, so CPU sigma tables beside a trace are not the plan's) + R1 + R2 attribution
+  through the Meta allocator's Allocation (lora.cpp: `plan_link`, `delete_allocation`, `traced_allocation_id`)
+  + operator uses with Workspace atoms (meta_operator_plan.cpp `workspace` calls `note_workspace`) + repeat,
+  region and guard events.
+- DONE `plan_rules.hpp/.cpp` (§6): rules for the 135 operators the 2026-12-16 traces ran. Finding: a
+  composite that computes shape integers from sizes (linear, matmul, flatten, expand_as, meshgrid, repeat,
+  narrow) needs its own rule, or its nested view would pin the product (S2); the design's transparent list
+  named linear/matmul/meshgrid/expand_as transparent, and they are ruled. Dim wrappers hand their Dims to
+  the next rule through a stash (`stash_shape`, `stash_dim`), cleared after each ruled operator.
+- NEXT `plan_template.hpp/.cpp` (§5.4, evaluation, loop skip, arms), operator cache (§5.5),
+  `plan_cache.hpp/.cpp` (§5.6, R3 signatures, memo, periodic checks, §8 store), `plan_family.hpp` (§5.7), then
+  the families (§11 step 6) and the deletions (§9).
 Testing starts only when all code is written (owner).
 
 ## What the plan system is for

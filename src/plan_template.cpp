@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -145,9 +146,18 @@ public:
 
     void run() {
         parse();
+        {
+            Chain c;
+            record_loop_chains(root_, c, {});
+        }
         // Loop decisions bottom-up, in the order loops ended (every loop a pass can refer to has ended first).
         decisions_.resize(loops_.size());
         for (const auto loop : end_order_) decide(loop);
+        // Then every free, once: which counts each loop's compiled bodies serve.
+        {
+            Chain c;
+            bound_list(root_, c);
+        }
         p_.sims = trace_.bodies();
         p_.trace_use_site.assign(trace_.uses().size(), kNoIndex);
         p_.bodies.emplace_back();
@@ -267,9 +277,8 @@ private:
             if (level.pass < d.head || !d.middle) {
                 ref.levels.push_back({LevelRef::Kind::FromStart, level.pass, 0, level.ordinal});
             } else {
-                const auto from_end = n - 1 - level.pass;
-                if (from_end >= d.tail) decisions_[level.loop].pinned = true;   // a middle pass named from outside
-                ref.levels.push_back({LevelRef::Kind::FromEnd, from_end, 0, level.ordinal});
+                // (a middle pass named from outside pins the loop: bound_free)
+                ref.levels.push_back({LevelRef::Kind::FromEnd, n - 1 - level.pass, 0, level.ordinal});
             }
         }
         return ref;
@@ -339,26 +348,101 @@ private:
     }
     std::unordered_map<std::uint32_t, Chain> loop_chains_;
 
-    void record_loop_chains(const RawList& list, Chain& chain) {
+    // Each raw loop's chain, and its structural position: the loop ordinals from the root, pass indices
+    // left out. Every raw loop at one position (the same loop in another pass of an enclosing loop) shares
+    // one compiled body, so the bounds below are kept per position (conservative for the others).
+    void record_loop_chains(const RawList& list, Chain& chain, const std::vector<std::uint32_t>& position) {
         std::uint32_t ordinal = 0;
         for (const auto& item : list) {
             if (item.kind != RawItem::Kind::Loop) continue;
             loop_chains_[item.id] = chain;
+            auto own = position;
+            own.push_back(ordinal);
             const auto& loop = loops_[item.id];
             for (std::size_t p = 0; p < loop.passes.size(); ++p) {
                 chain.push_back({item.id, static_cast<std::int64_t>(p), ordinal});
-                record_loop_chains(loop.passes[p], chain);
+                record_loop_chains(loop.passes[p], chain, own);
                 chain.pop_back();
             }
+            loop_position_[item.id] = std::move(own);
             ++ordinal;
+        }
+    }
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> loop_position_;
+
+    struct Bounds {
+        bool pinned = false;     // its traced count only
+        std::int64_t lo = 0;     // the least count its bodies serve
+    };
+    std::map<std::vector<std::uint32_t>, Bounds> bounds_;
+    Bounds& bounds_of(std::uint32_t loop) { return bounds_[loop_position_.at(loop)]; }
+
+    // Every free of the trace (every raw pass, not only the compiled ones), as compile_list will emit it.
+    void bound_list(const RawList& list, Chain& chain) {
+        std::uint32_t loop_ordinal = 0;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            const auto& item = list[i];
+            if (item.kind == RawItem::Kind::Free) {
+                std::size_t run_end = i;
+                if (free_range(list, i, chain, run_end)) {   // (a range names no single middle pass)
+                    i = run_end;
+                    continue;
+                }
+                bound_free(item.id, chain);
+            } else if (item.kind == RawItem::Kind::Loop) {
+                const auto& loop = loops_[item.id];
+                for (std::size_t p = 0; p < loop.passes.size(); ++p) {
+                    chain.push_back({item.id, static_cast<std::int64_t>(p), loop_ordinal});
+                    bound_list(loop.passes[p], chain);
+                    chain.pop_back();
+                }
+                ++loop_ordinal;
+            }
+        }
+    }
+
+    // Where a free at count n' lands must be where it landed in the trace:
+    // - a Rel reference (the free k passes after the allocation, in loop L): from a tail pass into the
+    //   middle, L's middle must reach back that far (a least count); from a tail pass into the head, the
+    //   target moves with the count (pinned); from a middle pass into the head, the trace must also have
+    //   had middle passes freeing middle passes at that distance, or a longer middle would free a middle
+    //   allocation the trace never freed this way (pinned);
+    // - a pass of a loop the free is not inside, named from outside: a head or tail pass is fixed; a
+    //   middle pass is a different allocation at another count (pinned).
+    void bound_free(std::uint32_t a, const Chain& chain) {
+        const auto& pos = positions_.at(a);
+        if (!pos.seen) return;   // (make_ref refuses it)
+        std::size_t i = 0;
+        for (; i < pos.chain.size() && i < chain.size(); ++i) {
+            if (pos.chain[i].loop != chain[i].loop) break;
+            const auto back = chain[i].pass - pos.chain[i].pass;
+            if (back == 0) continue;
+            const auto loop = chain[i].loop;
+            const auto& d = decisions_.at(loop);
+            if (d.middle) {
+                const auto n = static_cast<std::int64_t>(loops_[loop].passes.size());
+                const auto h = static_cast<std::int64_t>(d.head), t = static_cast<std::int64_t>(d.tail);
+                const auto q = chain[i].pass, target = pos.chain[i].pass;
+                if (q >= n - t) {
+                    const auto m = q - (n - t);
+                    if (target < h) bounds_of(loop).pinned = true;
+                    else if (target < n - t) bounds_of(loop).lo = std::max(bounds_of(loop).lo, h + t + back - m);
+                } else if (q >= h && target < h && n - t - h <= back) {
+                    bounds_of(loop).pinned = true;
+                }
+            }
+            ++i;
+            break;
+        }
+        for (; i < pos.chain.size(); ++i) {
+            const auto& level = pos.chain[i];
+            const auto& d = decisions_.at(level.loop);
+            const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
+            if (d.middle && level.pass >= d.head && n - 1 - level.pass >= d.tail) bounds_of(level.loop).pinned = true;
         }
     }
 
     void decide(std::uint32_t loop_id) {
-        if (loop_chains_.empty()) {
-            Chain c;
-            record_loop_chains(root_, c);
-        }
         const auto& loop = loops_[loop_id];
         const auto n = static_cast<std::int64_t>(loop.passes.size());
         std::vector<std::vector<std::int64_t>> tokens(static_cast<std::size_t>(n));
@@ -390,35 +474,13 @@ private:
                 bool same = true;
                 for (auto p = h + 1; p < n - t && same; ++p) same = tokens[p] == tokens[h];
                 if (!same) continue;
-                best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false, 0};
-                // the least count the bodies serve: every Rel reference of a middle or tail pass must land
-                // where it landed in the trace (in the middle, or in the same head pass)
-                std::int64_t reach = 1;
-                for (auto p = h; p < n; ++p)
-                    reach = std::max(reach, max_rel(loop.passes[static_cast<std::size_t>(p)], loop_id));
-                best.lo = h + t + std::max<std::int64_t>(2, reach);
+                // (at least two middle passes, as the trace had; bound_free raises it for the references)
+                best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false, h + t + 2};
                 found = true;
             }
         }
         decisions_[loop_id] = best;
     }
-
-    std::int64_t max_rel(const RawList& list, std::uint32_t loop_id) {
-        std::int64_t r = 0;
-        for (const auto& item : list) {
-            if (item.kind != RawItem::Kind::Free) continue;
-            const auto& pos = positions_.at(item.id);
-            for (const auto& level : pos.chain) {
-                if (level.loop != loop_id) continue;
-                // the free's own pass is not known here; the encoding compared Rel values exactly, so the
-                // largest distance back from any pass of the loop bounds them all
-                r = std::max<std::int64_t>(r, 0);
-            }
-        }
-        (void)loop_id;
-        return std::max<std::int64_t>(r, rel_reach_.count(loop_id) ? rel_reach_[loop_id] : 1);
-    }
-    std::unordered_map<std::uint32_t, std::int64_t> rel_reach_;
 
     // Emits a body for `list` at `chain` into body index `body`.
     void compile_list(const RawList& list, Chain chain, std::uint32_t body) {
@@ -455,11 +517,6 @@ private:
                         i = run_end;
                         break;
                     }
-                    for (const auto& l : ref.levels)
-                        if (l.kind == LevelRef::Kind::Rel) {
-                            auto& reach = rel_reach_[chain.at(ref.shared - 1).loop];
-                            reach = std::max(reach, l.k);
-                        }
                     p_.refs.push_back(std::move(ref));
                     p_.bodies[body].push_back({ProgramOp::Kind::Free, static_cast<std::uint32_t>(p_.refs.size() - 1)});
                     break;
@@ -525,12 +582,9 @@ private:
         l.kind = ascending ? LevelRef::Kind::RangeAsc : LevelRef::Kind::RangeDesc;
         l.k = lo;
         l.k2 = n - 1 - hi;
-        // (the run's own pinning by make_ref is undone: a range names no single middle pass)
-        decisions_[loop_id].pinned = pinned_before_[loop_id];
         run_end = j - 1;
         return ref;
     }
-    std::unordered_map<std::uint32_t, bool> pinned_before_;
 
     void compile_loop(std::uint32_t loop_id, const Chain& chain, std::uint32_t ordinal, std::uint32_t node) {
         const auto& loop = loops_[loop_id];
@@ -563,8 +617,10 @@ private:
             compile_list(loop.passes[static_cast<std::size_t>(represented[b])], c, p_.loops[node].bodies[b]);
         }
         auto& done = p_.loops[node];
-        done.count_lo = d.middle && !d.pinned ? d.lo : n;
-        done.count_hi = d.middle && !d.pinned ? std::numeric_limits<std::int64_t>::max() : n;
+        const auto& bounds = bounds_of(loop_id);
+        const bool exact = !d.middle || d.pinned || bounds.pinned;
+        done.count_lo = exact ? n : std::max(d.lo, bounds.lo);
+        done.count_hi = exact ? n : std::numeric_limits<std::int64_t>::max();
         if (d.middle) {
             // the middle body's allocations never freed inside the loop (a growing body's kept results)
             const auto mid = static_cast<std::size_t>(d.head);

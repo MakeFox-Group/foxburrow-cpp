@@ -1,4 +1,5 @@
 #include "foxburrow/noise_blend.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/reduction_plan.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
@@ -48,7 +49,7 @@ torch::Tensor slerp_noise(float val,
 torch::Tensor build_init_noise_for(at::Generator&   gen,
                                    int64_t          subseed,
                                    float            subseed_strength,
-                                   c10::IntArrayRef shape,
+                                   const plan::Shape& shape,
                                    c10::Device      device)
 {
     auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
@@ -57,7 +58,7 @@ torch::Tensor build_init_noise_for(at::Generator&   gen,
     // blending. Callers reuse `gen` for ancestral noise in the sampler
     // loop; if `gen` isn't advanced here, ancestral noise correlates
     // with the init noise and produces visible artifacts.
-    auto noise = torch::randn(shape, gen, opts);
+    auto noise = fb::randn(shape, gen, opts);
     // A1111/Forge accepts ANY int seed (positive or negative — it just
     // feeds it into the RNG). We previously rejected `subseed < 0` which
     // broke the bot's re-roll path: makefoxsrv calls GetRandomInt32()
@@ -65,7 +66,7 @@ torch::Tensor build_init_noise_for(at::Generator&   gen,
     // strength gate matters.
     if (subseed_strength > 0.0f) {
         auto sub_gen = make_job_generator(device, static_cast<uint64_t>(subseed));
-        auto subnoise = torch::randn(shape, sub_gen, opts);
+        auto subnoise = fb::randn(shape, sub_gen, opts);
         noise = slerp_noise(std::clamp(subseed_strength, 0.0f, 1.0f),
                             noise, subnoise);
     }

@@ -674,6 +674,13 @@ set(FB_PLAN_CHECKED_SOURCES
     src/h3_latent_upscaler.cpp
     src/minimax_h3_text.cpp
     src/qwen3_encoder.cpp
+    src/unet.cpp
+    src/sdxl_components.cpp
+    src/pipeline.cpp
+    src/sampler.cpp
+    src/sdxl_helpers.cpp
+    src/tiled_vae.cpp
+    src/vae.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).

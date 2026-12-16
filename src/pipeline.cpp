@@ -671,7 +671,8 @@ static GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                          const SdxlHiresLatentResume* hires_resume = nullptr,
                                          const torch::Tensor& initial_latent_input = {},
                                          SDXLUNet* metadata_unet = nullptr,
-                                         int metadata_batch_width = 1);
+                                         int metadata_batch_width = 1,
+                                         const plan::Shape* metadata_latent_hw = nullptr);
 
 }  // anonymous namespace
 
@@ -682,7 +683,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                   const SdxlPreEncodedIn* pre,
                                   const SdxlHiresLatentResume* hires_resume,
                                   const torch::Tensor& initial_latent_input, SDXLUNet* metadata_unet,
-                                  int metadata_batch_width) {
+                                  int metadata_batch_width, const plan::Shape* metadata_latent_hw) {
     // Handles released on EVERY exit, throws included (D2). The staged
     // mid-function releases stay — they free bytes earlier on success; this
     // guarantees the floor.
@@ -1161,8 +1162,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                            req.steps, schedule, torch::Device(torch::kCPU))
                       .to(torch::kFloat32);
 
-    const int64_t H_latent = req.height / 8;
-    const int64_t W_latent = req.width  / 8;
+    // The latent's sizes: a plan's trace hands them in as formulas of its symbols (metadata_latent_hw).
+    const plan::Dim H_latent = metadata_latent_hw ? (*metadata_latent_hw)[0] : plan::Dim(req.height / 8);
+    const plan::Dim W_latent = metadata_latent_hw ? (*metadata_latent_hw)[1] : plan::Dim(req.width / 8);
 
     // ---------- img2img: encode init image, truncate sigma schedule ----------
     // Runs BEFORE the UNet stage so it can borrow the VAE and let the UNet
@@ -1242,7 +1244,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             auto latmask = torch::nn::functional::interpolate(
                                mask_proc.to(device, torch::kFloat32),
                                torch::nn::functional::InterpolateFuncOptions()
-                                   .size(std::vector<int64_t>{H_latent, W_latent})
+                                   .size(std::vector<int64_t>{H_latent.value(), W_latent.value()})   // (inpaint: exact tier)
                                    .mode(torch::kBicubic).align_corners(false))
                                .clamp(0.0f, 1.0f);
             inpaint_nmask  = (1.0 - latmask).to(device, dtype).contiguous();
@@ -1254,7 +1256,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                 static_cast<double>(req.soft_inpaint_detail_preservation));
             spdlog::info("inpaint: mask→latent {}×{}, mode={} fill={} full_res={} "
                          "(soft.power={:.2f} scale={:.2f} detail={:.2f})",
-                         H_latent, W_latent, inpaint_soft ? "soft" : "binary",
+                         H_latent.value(), W_latent.value(), inpaint_soft ? "soft" : "binary",
                          req.inpaint_fill, inpaint_full_res_active,
                          soft_power, soft_scale, soft_detail);
         }
@@ -1666,7 +1668,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                ? req.regional_base_ratio : 0.2f;
         }
         rstate.region_masks = build_region_masks(
-            rp_parsed.regions, H_latent, W_latent, device, dtype);
+            rp_parsed.regions, H_latent.value(), W_latent.value(), device, dtype);   // (regional: exact tier)
         spdlog::info("regional/attn: state ready — region_embeds={}, masks={}, uncond={}",
                      fb::sizes_text(rstate.region_embeds), fb::sizes_text(rstate.region_masks),
                      rstate.uncond_region_embeds.defined() ? "per-region" : "shared");
@@ -1972,7 +1974,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
     SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input,
-    const ClipBPE& tokenizer, int batch_width) {
+    const ClipBPE& tokenizer, int batch_width, const plan::Shape& latent_hw) {
     SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, tokenizer);
     if (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred)
         request.prediction = PredictionType::VPrediction;
@@ -1984,7 +1986,7 @@ torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
         request.hires_upscale = 1.0f;
     }
     (void)sdxl_generate_impl(pipeline, request, &output, &conditioning,
-        hires ? &resume : nullptr, hires ? torch::Tensor{} : input, &unet, batch_width);
+        hires ? &resume : nullptr, hires ? torch::Tensor{} : input, &unet, batch_width, &latent_hw);
     return output.x_final;
 }
 

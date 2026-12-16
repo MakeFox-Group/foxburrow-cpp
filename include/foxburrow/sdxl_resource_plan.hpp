@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/plan_dim.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 
@@ -30,7 +31,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
 torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
     SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input,
-    const ClipBPE& tokenizer, int batch_width = 1);
+    const ClipBPE& tokenizer, int batch_width, const plan::Shape& latent_hw);
 // The requests whose denoise structure is read from their encoded prompts and sizes alone (no source, mask,
 // variation, LoRA re-encode, regional or scheduled prompt): their plans key on that structure.
 bool sdxl_denoise_is_plain(const GenerateParams& request);

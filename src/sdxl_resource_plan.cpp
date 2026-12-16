@@ -756,13 +756,14 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
        .count("cache_branch_id", std::clamp(request.cache_branch_id, 0, 2))
        .count("hires_cache_interval", request.hires_cache_interval);
     // The job's sizes.
-    (void)plan_request.size("width", width);
-    (void)plan_request.size("height", height);
+    const auto width_size = plan_request.size("width", width, 8);
+    const auto height_size = plan_request.size("height", height, 8);
     (void)plan_request.size("request_width", request.width);
     (void)plan_request.size("request_height", request.height);
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
     std::vector<plan::PlanSize> input_sizes;
-    if (!inputs.empty()) input_sizes = plan_request.tensor("input", inputs.front());
+    // ([B, 4, h, w]: the batch and the channels are structure)
+    if (!inputs.empty()) input_sizes = plan_request.tensor("input", inputs.front(), {0, 1});
     // The prompts: plain ones by their encoded structure (chunks, tensors), never their text. Regional,
     // scheduled and composable prompts, masks, sources and variation re-derive structure from the text and
     // the pictures inside the forward: their key is a digest of all of it (exact tier, over-specific).
@@ -775,8 +776,10 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             const std::string role = text == &request.positive_prompt ? "positive" : "negative";
             key.count(role + ".chunks", found == conditioning.by_text.end() ? -1 : found->second.num_chunks);
             if (found == conditioning.by_text.end()) continue;
-            (void)plan_request.tensor(role + ".sequence", found->second.sequence);
-            (void)plan_request.tensor(role + ".pooled", found->second.pooled);
+            // (the trace feeds the job's own encoded tensors: their sizes are structure, all key counts; the
+            // chunk count above fixes them)
+            (void)plan_request.tensor(role + ".sequence", found->second.sequence, {0, 1, 2});
+            (void)plan_request.tensor(role + ".pooled", found->second.pooled, {0, 1});
         }
         key.count("prompts", static_cast<std::int64_t>(conditioning.by_text.size()));
     } else {
@@ -799,8 +802,11 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         key.digest("request", digest.finish());
         key_prepared_inpaint(key, request);
     }
-    // (the UNet's forward code is not on Dims yet: the exact tier, with this complete key)
-    plan_request.templated = false;
+    // Plain requests are templated (the UNet, sampler and pipeline are on Dims; the latent follows the width
+    // and height symbols). The others are keyed by a digest of their text: the exact tier.
+    plan_request.templated = plain;
+    plan_request.alignment = 512;
+    plan_request.graph_pool = true;
 
     plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
         for (auto& plan : plans)
@@ -872,7 +878,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
             MetaAllocationTraceScope trace(512, true);
             const auto output = sdxl_denoise_metadata_forward(prepared, request, conditioning,
-                model, hires, width, height, input, tokenizer, batch_width);
+                model, hires, width, height, input, tokenizer, batch_width,
+                plan::Shape{plan::floordiv(height_size.in(symbols), 8), plan::floordiv(width_size.in(symbols), 8)});
             auto draft = fb::draft_of(plan);
             fb::finish_trace(draft, trace, {output});
             if (force_streamed && unsupported_stream_representation)

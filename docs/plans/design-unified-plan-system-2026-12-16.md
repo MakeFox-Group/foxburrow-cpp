@@ -500,6 +500,15 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   `fb::plan_tile_groups` (row-major groups of a two-axis grid) and `fb::count_forwards` (forward_count as a
   formula); its Meta replay skips are deleted (§9). One `StreamedBlockSequence::exact_tensors` replaces three
   copies of the exact-representation block binding (UNet, SDXL VAE, Qwen VAE).
+- DONE (12-16) SDXL templated: the VAE (tile and batch are KEY fields, not bindings as §5.2a first said:
+  TileAxis takes them as constants; width and height are symbols of modulus 8; the source a meta_input) and
+  the plain denoise (the latent's sizes come from the width/height symbols through `metadata_latent_hw`; the
+  encoded conditioning is the job's own tensors, so its sizes are key counts beside the chunk counts). Non-plain
+  denoise stays exact (digest key). `build_init_noise_for` takes a Shape. The SDXL sources (unet, sdxl_components,
+  pipeline, sampler, sdxl_helpers, tiled_vae, vae) are S1-checked.
+- DECISION (12-16): §5.2a's "tile and batch as bindings" is amended: a value the model code uses as a constant
+  of its loop structure (a tile edge, a group size) is a key field; each (tile, batch) candidate is still its
+  own lookup, so a size with 9 candidates and one with 15 share their stored plans.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

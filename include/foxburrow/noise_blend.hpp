@@ -14,6 +14,8 @@
 // from forge so reproducing a prompt+seed+subseed combination across
 // implementations gives the same image.
 
+#include "foxburrow/plan_dim.hpp"
+
 #include <c10/core/Device.h>
 #include <c10/util/ArrayRef.h>
 #include <torch/torch.h>
@@ -49,10 +51,11 @@ torch::Tensor slerp_noise(float val,
 //                                `subseed` can be ANY int (incl. negative —
 //                                bot's GetRandomInt32() returns signed
 //                                int32 and 50% of those are negative).
+// `shape` as Dims: formulas inside a plan trace (a latent sized by the job's symbols).
 torch::Tensor build_init_noise_for(at::Generator&   gen,
                                    int64_t          subseed,
                                    float            subseed_strength,
-                                   c10::IntArrayRef shape,
+                                   const plan::Shape& shape,
                                    c10::Device      device);
 
 }  // namespace foxburrow

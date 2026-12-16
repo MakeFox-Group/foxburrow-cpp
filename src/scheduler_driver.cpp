@@ -622,6 +622,8 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             || state == JobState::Cancelled) continue;
         const auto* job = dynamic_cast<const GenerateJob*>(base.get());
         if (!job || !family_is_video(job->family())) continue;
+        // (a video in its encode needs no card drained or kept: Job::weights_done)
+        if (job->weights_done()) continue;
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
         live.insert(key);
         // Once execution has established a durable reservation, it is the

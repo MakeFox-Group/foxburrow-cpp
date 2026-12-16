@@ -8,6 +8,7 @@
 #include "foxburrow/gpus.hpp"          // an assigned stage's card, for upcoming_component_uses
 #include "foxburrow/model_cache.hpp"
 
+#include <algorithm>
 #include <unordered_set>
 #include <stdexcept>
 
@@ -674,6 +675,10 @@ int WorkQueue::job_running_exec_gpu(const JobId& job) const {
 }
 
 void WorkQueue::on_stage_complete(const StageId& id) {
+    // (a video job's stages still to finish, and the card the finished one ran
+    // on: weighed below, outside the lock, for Job::weights_done)
+    std::vector<std::shared_ptr<Stage>> unfinished;
+    int finished_lane = -1;
     std::vector<std::pair<StageId, JobId>> newly_ready;
     JobId done_job_id;
     std::shared_ptr<Job> completed_owner;
@@ -728,6 +733,39 @@ void WorkQueue::on_stage_complete(const StageId& id) {
             }
         }
         storage_consumers_complete = storage_consumers_complete && has_storage_consumer;
+        if (const auto* generate = dynamic_cast<const GenerateJob*>(owner.get());
+            generate && family_is_video(generate->family()) && !owner->weights_done()) {
+            finished_lane = it->second.exec_gpu;
+            if (auto admitted = stages_by_job_.find(done_job_id); admitted != stages_by_job_.end())
+                for (const auto& stage_id : admitted->second) {
+                    const auto found = stages_.find(stage_id);
+                    if (found == stages_.end()) continue;
+                    const auto state = found->second.stage->state();
+                    if (state != StageState::Done && state != StageState::Failed && state != StageState::Cancelled)
+                        unfinished.push_back(found->second.stage);
+                }
+        }
+    }
+    // The video's last weighted stage is done: what is left (its encode) uses
+    // the card's encoder and no model, so the job lets go of the card's lane
+    // and video slot (Gpu::JobReservation::weights_done) and of its main-lane
+    // slot here, and the next job starts during the encode.
+    if (!unfinished.empty() && finished_lane >= 0 && Gpus::initialised()) {
+        try {
+            const auto& card = Gpus::instance().lane(finished_lane).card();
+            const bool weightless = std::ranges::all_of(unfinished, [&](const auto& stage) {
+                return stage->role() != StageRole::Prep && stage->keep_set(card).empty();
+            });
+            if (weightless) {
+                completed_owner->mark_weights_done();
+                Gpus::instance().mark_job_reservations_weights_done(completed_owner->id(),
+                                                                    completed_owner->attempt_id());
+            }
+        } catch (const std::exception& error) {
+            // (the job keeps the card until it ends, as before)
+            spdlog::warn("[workqueue] job {}: whether its weights are done could not be told: {}",
+                         done_job_id, error.what());
+        }
     }
     // Every declared encoded-input consumer has returned and published its
     // derived storage. Retire the receive allocations and their ledger claims
@@ -1550,6 +1588,8 @@ std::size_t WorkQueue::main_lane_in_flight() const {
         // Tag runs on the separate tagger thread — off the shared main GPU lane — so it doesn't count;
         // nor does a text embed (Job::counts_toward_main_lane).
         if (!job->counts_toward_main_lane()) continue;
+        // (a video in its encode holds no slot: Job::weights_done)
+        if (job->weights_done()) continue;
         const JobState st = job->state();
         if (st != JobState::Done && st != JobState::Failed && st != JobState::Cancelled)
             ++n;   // Queued / Assigned / Running on the main GPU pool
@@ -1601,6 +1641,9 @@ WorkQueue::live_lane_counts() const {
         // Tag runs on the tagger thread, off the shared GPU pool, and keeps its
         // own inline admit/release -- same exclusion main_lane_in_flight makes.
         if (job->sched_class() == SchedulingClass::Tag) continue;
+        // A video in its encode holds no slot either (Job::weights_done): the
+        // next job is offered and starts during it.
+        if (job->weights_done()) continue;
 
         // Queued = admitted but not yet placed. That IS the overcommit holding
         // area, so it is reported as backlog rather than as an occupied slot.

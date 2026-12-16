@@ -185,6 +185,14 @@ public:
     // texts are funded from the host pool: neither holds a slot.
     virtual bool     counts_toward_main_lane() const { return sched_class() != SchedulingClass::Tag; }
 
+    // Every stage of the job still to finish needs no model weights (a video's
+    // NVENC encode: its keep_set is empty). The job then holds no card's lane,
+    // video slot or main-lane slot, so the next job starts while it encodes
+    // (owner, 2026-12-16: start the next job once the weights are no longer in
+    // use). Set once by WorkQueue::on_stage_complete; never cleared.
+    bool             weights_done() const noexcept { return weights_done_.load(std::memory_order_acquire); }
+    void             mark_weights_done() noexcept { weights_done_.store(true, std::memory_order_release); }
+
     // §U.7 per-job forcing budget (ms of wait before this job force-places), sent by the bot as
     // urgency_budget_ms. How long a user may be left queued is a service promise the BOT owns, so
     // it travels with the job rather than being compiled in or set per-host in foxburrow.ini —
@@ -291,6 +299,7 @@ private:
     ServiceTier           service_tier_ = ServiceTier::Premium;
     std::optional<double> urgency_budget_ms_{};   // §U.7 bot-supplied SLA ceiling
     std::atomic<bool>     priority_{false};       // (priority())
+    std::atomic<bool>     weights_done_{false};   // (weights_done())
     int                   home_gpu_ = -1;
     JobTimings            timings_{};
     std::string           error_;

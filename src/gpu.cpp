@@ -1174,6 +1174,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     };
     const bool all_reserved = std::all_of(reservation_keys.begin(), reservation_keys.end(),
         [&](const auto& key) { return job_reservations_.count(key); });
+    // Every member is a job in its encode (Job::weights_done): it gave up its
+    // lane and slot so the next job could start, and is admitted whatever that
+    // job is -- refusing it would leave the finished video unencoded.
+    const bool encoding_only = all_reserved && std::all_of(reservation_keys.begin(), reservation_keys.end(),
+        [&](const auto& key) { return job_reservations_.at(key).weights_done; });
     // Training owns its card (see set_training_owner). A training stage is
     // admitted only on its designated card and only while no other job holds
     // a reservation there; on a designated card every other job is admitted
@@ -1187,7 +1192,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             return false;
         }
         for (const auto& [key, held] : job_reservations_)
-            if (!is_member_reservation(key)) {
+            if (!is_member_reservation(key) && !held.weights_done) {
                 reason = "training waits for the jobs already on its card to finish";
                 return false;
             }
@@ -1228,12 +1233,13 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             + " work and starts no new " + family + " job";
         return false;
     }
-    if (family_is_image(incoming_family)) {
+    if (family_is_image(incoming_family) && !encoding_only) {
         const auto limit = max_parallel_.find("image_families");
         if (limit != max_parallel_.end()) {
             std::set<std::string> families{family};
             for (const auto& [key, held] : job_reservations_)
-                if (!is_member_reservation(key) && family_is_image(family_from_string(held.family)))
+                if (!is_member_reservation(key) && !held.weights_done
+                    && family_is_image(family_from_string(held.family)))
                     families.insert(held.family);
             if (families.size() > static_cast<std::size_t>(limit->second)) {
                 reason = "configured concurrent image-family limit";
@@ -1242,7 +1248,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         }
     }
     for (const auto& [key, held] : job_reservations_) {
-        if (is_member_reservation(key)) continue;
+        if (encoding_only) break;
+        if (is_member_reservation(key) || held.weights_done) continue;
         const auto held_family = family_from_string(held.family);
         const bool held_video = family_is_video(held_family);
         if ((incoming_video && family_is_image(held_family))
@@ -1254,8 +1261,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     auto at_limit = [&](const std::string& type, bool grouped) {
         auto limit = max_parallel_.find(type);
         if (limit == max_parallel_.end() || limit->second < 0) return false;
+        if (encoding_only) return false;
         std::size_t jobs = 0;
         for (const auto& [key, held] : job_reservations_) {
+            if (held.weights_done) continue;
             const bool matches = grouped
                 ? family_group_key(family_from_string(held.family)) == type
                 : held.family == type;
@@ -1677,7 +1686,7 @@ std::size_t Gpu::occupied_lanes_locked_() const {
     // job that holds no lane (a text embed) takes none.
     std::size_t occupied = 0;
     for (const auto& [key, held] : job_reservations_)
-        if (held.takes_lane) ++occupied;
+        if (held.takes_lane && !held.weights_done) ++occupied;
     std::unordered_map<std::string, std::size_t> claims_by_attempt;
     for (const auto& [id, claim] : stage_claims_) {
         std::set<std::string> jobs;
@@ -1687,7 +1696,7 @@ std::size_t Gpu::occupied_lanes_locked_() const {
     }
     for (const auto& [attempt, claims] : claims_by_attempt) {
         const auto held = job_reservations_.find(attempt);
-        if (held != job_reservations_.end() && !held->second.takes_lane) continue;
+        if (held != job_reservations_.end() && (!held->second.takes_lane || held->second.weights_done)) continue;
         const std::size_t covered = held != job_reservations_.end() ? 1 : 0;
         occupied += claims > covered ? claims - covered : 0;
     }
@@ -1773,15 +1782,22 @@ bool Gpu::has_job_reservation(const std::string& job, std::uint64_t attempt) con
 }
 bool Gpu::video_stages_active() const {
     std::lock_guard lk(stage_claim_mu_);
-    for (const auto& [id, claim] : stage_claims_)
-        if (family_is_video(family_from_string(claim.family))) return true;
+    // (a job in its encode -- Job::weights_done -- no longer makes the card a video card)
+    for (const auto& [id, claim] : stage_claims_) {
+        if (!family_is_video(family_from_string(claim.family))) continue;
+        const bool encoding = std::all_of(claim.members.begin(), claim.members.end(), [&](const auto& member) {
+            const auto held = job_reservations_.find(member.job + "@" + std::to_string(member.attempt));
+            return held != job_reservations_.end() && held->second.weights_done;
+        });
+        if (!encoding) return true;
+    }
     return false;
 }
 std::size_t Gpu::family_active_jobs(const std::string& family) const {
     std::lock_guard lk(stage_claim_mu_);
     std::size_t jobs = 0;
     for (const auto& [id, reservation] : job_reservations_)
-        if (reservation.family == family) ++jobs;
+        if (reservation.family == family && !reservation.weights_done) ++jobs;
     return jobs;
 }
 
@@ -2336,8 +2352,9 @@ bool Gpu::accepts_training_job(const std::string& job, std::uint64_t attempt) co
     if (training_owner_ != own) return false;
     // (the tagger first: see try_claim_stage)
     if (tagger_seat_due_locked_()) return false;
+    // (a job in its encode -- Job::weights_done -- does not keep the run off the card)
     for (const auto& [key, held] : job_reservations_)
-        if (key != own) return false;
+        if (key != own && !held.weights_done) return false;
     return true;
 }
 
@@ -2427,6 +2444,10 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
         && (own.empty() || !job_reservations_.count(own))) return false;
     // (the tagger first: see try_claim_stage)
     if (tagger_seat_due_locked_()) return false;
+    // A job in its encode (Job::weights_done) holds its reservation for its
+    // own stages, whatever has started here since (see try_claim_stage).
+    if (const auto held = own.empty() ? job_reservations_.end() : job_reservations_.find(own);
+        held != job_reservations_.end() && held->second.weights_done) return true;
     // EMBED, upscale and background removal share the Unknown family: `embed`
     // says which, when the caller knows (placement does). try_claim_stage tells
     // them apart by their stage family in any case.
@@ -2471,7 +2492,7 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
         if (limit != max_parallel_.end()) {
             std::set<std::string> families{family_name};
             for (const auto& [key, held] : job_reservations_)
-                if (key != own && family_is_image(family_from_string(held.family)))
+                if (key != own && !held.weights_done && family_is_image(family_from_string(held.family)))
                     families.insert(held.family);
             if (families.size() > static_cast<std::size_t>(limit->second)) return false;
         }
@@ -2479,7 +2500,7 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     std::size_t same_family = 0;
     std::size_t same_group = 0;
     for (const auto& [key, held] : job_reservations_) {
-        if (!own.empty() && key == own) continue;
+        if ((!own.empty() && key == own) || held.weights_done) continue;
         const auto held_family = family_from_string(held.family);
         if ((family_is_video(family) && family_is_image(held_family))
             || (family_is_image(family) && family_is_video(held_family)))
@@ -2544,6 +2565,15 @@ void Gpu::mark_job_reservation_terminal(const std::string& job, std::uint64_t at
         spdlog::info("[job-reservation] action=release job={} attempt={} family={} cuda={} reason=terminal",
                      job, attempt, family, cuda_index_);
     }
+}
+
+void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_t attempt) {
+    std::lock_guard lk(stage_claim_mu_);
+    const auto reservation = job_reservations_.find(job + "@" + std::to_string(attempt));
+    if (reservation == job_reservations_.end() || reservation->second.weights_done) return;
+    reservation->second.weights_done = true;
+    spdlog::info("[job-reservation] action=weights-done job={} attempt={} family={} cuda={} "
+                 "(its encode holds no lane or slot)", job, attempt, reservation->second.family, cuda_index_);
 }
 
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {

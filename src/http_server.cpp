@@ -6295,6 +6295,8 @@ void handle_one_request(
                                                     : (st == foxburrow::JobState::Assigned)
                                                         ? "assigned" : "queued";
                                     e["progress"] = j->progress_pct();
+                                    // (in its encode: holds no slot, as on its job_state frames)
+                                    if (j->weights_done()) e["weights_done"] = true;
                                     inflight.push_back(std::move(e));
                                 }
                             }
@@ -8494,10 +8496,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const std::string& op = ev.op_tag;
         // Wire the canonical StageKind (ALL_CAPS) as the live stage label; stage_progress_pct still
         // keys off the raw op tag. The bot/web format the enum for display.
+        // A video in its encode (Job::weights_done) holds no slot here any more:
+        // the client stops counting it against this burrow, and sends the next job.
+        nlohmann::json extra;
+        if (j->weights_done()) extra["weights_done"] = true;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "running", "assigned", ev.gpu_index,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(op)),
-                      stage_progress_pct(op)));
+                      stage_progress_pct(op), -1.0, -1.0, extra));
         StatusBroadcaster::get().notify_dirty();
     });
     // StageProgress → a `running` job_event that moves the bar WITHIN a sampling

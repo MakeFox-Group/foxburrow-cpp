@@ -522,6 +522,7 @@ public:
         return embed_exclusive_.load(std::memory_order_acquire);
     }
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
+    void mark_job_reservation_weights_done(const std::string& job, std::uint64_t attempt);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
     // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
@@ -1043,6 +1044,10 @@ private:
         // The job holds one of the card's lanes (Job::counts_toward_main_lane:
         // a text embed does not, so it never waits for a lane or takes one).
         bool takes_lane = true;
+        // Job::weights_done: only weightless stages (a video's encode) are
+        // left. The reservation still admits the job's own stages, but holds
+        // no lane and counts in no exclusion or max_parallel limit.
+        bool weights_done = false;
     };
     // Per-card job ownership outlives individual stage claims. In particular,
     // video:1 must remain held while a video job moves from text encode through

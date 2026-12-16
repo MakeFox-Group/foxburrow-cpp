@@ -92,6 +92,8 @@ public:
     // card's final asynchronous stage claim has retired. The destination may
     // hold its reservation concurrently during the handoff.
     void mark_job_reservations_terminal(const std::string& job, std::uint64_t attempt);
+    // (Job::weights_done: the job's reservations stop holding lanes and slots)
+    void mark_job_reservations_weights_done(const std::string& job, std::uint64_t attempt);
     void move_job_reservation(const std::string& job, std::uint64_t attempt, int cuda_index);
 
 private:

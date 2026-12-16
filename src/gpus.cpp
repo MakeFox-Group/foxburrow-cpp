@@ -135,6 +135,11 @@ void Gpus::mark_job_reservations_terminal(const std::string& job, std::uint64_t 
         if (card) card->mark_job_reservation_terminal(job, attempt);
 }
 
+void Gpus::mark_job_reservations_weights_done(const std::string& job, std::uint64_t attempt) {
+    for (auto& card : cards_)
+        if (card) card->mark_job_reservation_weights_done(job, attempt);
+}
+
 void Gpus::move_job_reservation(const std::string& job, std::uint64_t attempt, int cuda_index) {
     for (auto& card : cards_)
         if (card && card->cuda_index() != cuda_index)

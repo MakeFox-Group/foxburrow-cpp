@@ -1,0 +1,883 @@
+// Shape rules for every operator the engine's traced code runs on Meta tensors (design §6). The operator set
+// is the one the plan traces of 2026-12-16 recorded (135 names over every family); an operator not here
+// makes its trace produce no template (RuleKind::Unknown, §4 S8).
+//
+// Principle (found writing these): a composite whose decomposition computes shape INTEGERS from sizes
+// (matmul folding [B, N, K] to [B*N, K], linear, flatten, expand_as, meshgrid, repeat, narrow) must have its
+// own rule, or its nested view/reshape would receive B*N as a plain integer and pin it (S2). Transparent
+// composites pass only ranks, dtypes, user constants or dims to their nested operators.
+
+#include "foxburrow/plan_rules.hpp"
+
+#include <ATen/ATen.h>
+
+#include <algorithm>
+#include <functional>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <unordered_map>
+
+namespace foxburrow::plan {
+
+namespace {
+
+using RuleFn = std::function<void(RuleCall&)>;
+
+std::int64_t wrap_dim(std::int64_t d, std::size_t rank) {
+    const auto r = static_cast<std::int64_t>(std::max<std::size_t>(rank, 1));
+    if (d < -r || d >= r) throw RuleUnsupported("dimension " + std::to_string(d) + " out of range for rank " +
+                                                std::to_string(rank));
+    return d < 0 ? d + r : d;
+}
+
+// The dimension order of an actual dense tensor (innermost first), ties (size-1 dimensions) broken innermost
+// first, as TensorIterator's permutation and the memory-format kernels lay out fresh outputs.
+std::vector<std::size_t> order_of(const at::Tensor& t) {
+    std::vector<std::size_t> order(static_cast<std::size_t>(t.dim()));
+    std::iota(order.begin(), order.end(), 0);
+    const auto strides = t.strides();
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        if (strides[a] != strides[b]) return strides[a] < strides[b];
+        return a > b;
+    });
+    return order;
+}
+
+// A fresh output with `sizes`, laid out the way LibTorch laid out `actual` (R1 checks the result).
+Layout fresh(const Shape& sizes, const at::Tensor& actual) {
+    if (static_cast<std::int64_t>(sizes.size()) != actual.dim())
+        throw RuleUnsupported("fresh output rank differs from LibTorch's");
+    Layout l;
+    l.sizes = sizes;
+    l.strides = dense_strides_in_order(sizes, order_of(actual));
+    l.offset = Dim(0);
+    return l;
+}
+
+Layout contiguous_layout(const Shape& sizes) { return Layout{sizes, contiguous_strides(sizes), Dim(0)}; }
+
+const at::Tensor& out_tensor(const RuleCall& call, std::size_t j = 0) {
+    static thread_local std::vector<at::Tensor> cache;
+    cache = call.output_tensors();
+    if (j >= cache.size()) throw RuleUnsupported("missing output " + std::to_string(j));
+    return cache[j];
+}
+
+// Broadcasting (§6): right-aligned; a constant 1 takes the other side; two different non-constant
+// expressions record an equality guard (S3: a symbol is never 1, so "is it 1" is never a question).
+Shape broadcast(RuleCall& call, const std::vector<const Shape*>& shapes) {
+    std::size_t rank = 0;
+    for (const auto* s : shapes) rank = std::max(rank, s->size());
+    Shape out(rank, Dim(1));
+    for (std::size_t k = 0; k < rank; ++k) {
+        std::optional<Dim> chosen;
+        for (const auto* s : shapes) {
+            if (s->size() + k < rank) continue;
+            const Dim& d = (*s)[s->size() - rank + k];
+            if (!d.is_symbolic() && d.traced_value() == 1) continue;
+            if (!chosen) { chosen = d; continue; }
+            if (chosen->is_symbolic() || d.is_symbolic()) {
+                if (chosen->expr() != d.expr() || (!chosen->is_symbolic() || !d.is_symbolic()))
+                    call.require(*chosen, Relation::EQ, d, "broadcast sizes must agree");
+                if (!chosen->is_symbolic()) chosen = d;   // keep the symbolic side
+            } else if (chosen->traced_value() != d.traced_value()) {
+                throw RuleUnsupported("broadcast of unequal constant sizes");
+            }
+        }
+        out[k] = chosen ? *chosen : Dim(1);
+    }
+    return out;
+}
+
+std::vector<const Shape*> tensor_shapes(const RuleCall& call) {
+    std::vector<const Shape*> shapes;
+    for (std::size_t i = 0; i < call.input_count(); ++i)
+        if (call.is_tensor(i) && call.tensor(i).defined()) shapes.push_back(&call.layout(i).sizes);
+    return shapes;
+}
+
+bool inplace_name(std::string_view op) { return !op.empty() && op.back() == '_'; }
+
+// ---- rule bodies ------------------------------------------------------------------------------------------
+
+void alias_self(RuleCall& call) { call.result = {call.layout(0)}; }
+
+void no_tensor_output(RuleCall& call) {
+    if (!call.output_tensors().empty()) throw RuleUnsupported("expected no tensor output");
+    call.result.clear();
+}
+
+void scalar_reader(RuleCall&) {
+    throw RuleUnsupported("a scalar read of a Meta tensor's contents (never in a traced path, §6)");
+}
+
+void elementwise(RuleCall& call) {
+    if (inplace_name(call.op)) {
+        const auto shapes = tensor_shapes(call);
+        if (shapes.size() > 1) {
+            const auto b = broadcast(call, shapes);
+            // the result keeps self's shape: every other operand broadcasts into it
+            const auto& self = call.layout(0).sizes;
+            if (b.size() != self.size()) throw RuleUnsupported("in-place broadcast changes the rank");
+            for (std::size_t k = 0; k < b.size(); ++k)
+                if (b[k].traced_value() != self[k].traced_value())
+                    throw RuleUnsupported("in-place broadcast grows self");
+        }
+        alias_self(call);
+        return;
+    }
+    const auto sizes = broadcast(call, tensor_shapes(call));
+    call.result = {fresh(sizes, out_tensor(call))};
+}
+
+void reduction(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    std::vector<std::int64_t> dims;
+    bool keepdim = false;
+    if (call.input_count() > 1 && (call.inputs[1].isIntList() || call.inputs[1].isList())) {
+        dims = call.integers(1);
+        if (call.input_count() > 2 && call.inputs[2].isBool()) keepdim = call.inputs[2].toBool();
+    } else if (call.input_count() > 1 && call.inputs[1].isInt()) {
+        dims = {call.integer(1)};
+        if (call.input_count() > 2 && call.inputs[2].isBool()) keepdim = call.inputs[2].toBool();
+    }
+    std::vector<bool> reduced(in.size(), dims.empty());
+    for (const auto d : dims) reduced.at(static_cast<std::size_t>(wrap_dim(d, in.size()))) = true;
+    Shape out;
+    for (std::size_t k = 0; k < in.size(); ++k) {
+        if (!reduced[k]) out.push_back(in[k]);
+        else if (keepdim) out.push_back(Dim(1));
+    }
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void same_shape_fresh(RuleCall& call) { call.result = {fresh(call.layout(0).sizes, out_tensor(call))}; }
+
+void mm(RuleCall& call) {
+    const auto& a = call.layout(0).sizes;
+    const auto& b = call.layout(1).sizes;
+    if (a.size() != 2 || b.size() != 2) throw RuleUnsupported("mm needs matrices");
+    call.require(a[1], Relation::EQ, b[0], "mm inner sizes");
+    call.result = {fresh({a[0], b[1]}, out_tensor(call))};
+}
+
+void bmm(RuleCall& call) {
+    const auto& a = call.layout(0).sizes;
+    const auto& b = call.layout(1).sizes;
+    if (a.size() != 3 || b.size() != 3) throw RuleUnsupported("bmm needs batches of matrices");
+    call.require(a[0], Relation::EQ, b[0], "bmm batch sizes");
+    call.require(a[2], Relation::EQ, b[1], "bmm inner sizes");
+    call.result = {fresh({a[0], a[1], b[2]}, out_tensor(call))};
+}
+
+void addmm(RuleCall& call) {
+    const auto& m1 = call.layout(1).sizes;
+    const auto& m2 = call.layout(2).sizes;
+    if (m1.size() != 2 || m2.size() != 2) throw RuleUnsupported("addmm needs matrices");
+    call.require(m1[1], Relation::EQ, m2[0], "addmm inner sizes");
+    call.result = {fresh({m1[0], m2[1]}, out_tensor(call))};
+}
+
+void outer(RuleCall& call) {
+    call.result = {fresh({call.layout(0).sizes.at(0), call.layout(1).sizes.at(0)}, out_tensor(call))};
+}
+
+void linear(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    const auto& w = call.layout(1).sizes;
+    if (in.empty() || w.size() != 2) throw RuleUnsupported("linear shapes");
+    call.require(in.back(), Relation::EQ, w[1], "linear inner sizes");
+    Shape out(in.begin(), in.end() - 1);
+    out.push_back(w[0]);
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void matmul(RuleCall& call) {
+    const auto& a = call.layout(0).sizes;
+    const auto& b = call.layout(1).sizes;
+    if (a.empty() || b.empty()) throw RuleUnsupported("matmul of a scalar");
+    Shape out;
+    if (a.size() == 1 && b.size() == 1) {
+        call.require(a[0], Relation::EQ, b[0], "dot sizes");
+    } else if (b.size() == 1) {
+        call.require(a.back(), Relation::EQ, b[0], "matmul inner sizes");
+        out.assign(a.begin(), a.end() - 1);
+    } else if (a.size() == 1) {
+        call.require(a[0], Relation::EQ, b[b.size() - 2], "matmul inner sizes");
+        out.assign(b.begin(), b.end() - 2);
+        out.push_back(b.back());
+    } else {
+        call.require(a.back(), Relation::EQ, b[b.size() - 2], "matmul inner sizes");
+        const Shape ab(a.begin(), a.end() - 2), bb(b.begin(), b.end() - 2);
+        out = broadcast(call, {&ab, &bb});
+        out.push_back(a[a.size() - 2]);
+        out.push_back(b.back());
+    }
+    const auto& actual = out_tensor(call);
+    call.result = {fresh(out, actual)};
+}
+
+// ATen's computeStride (TensorUtils.cpp) on Dims: every comparison is a guard. nullopt: not viewable.
+std::optional<Shape> view_strides(RuleCall& call, const Shape& old_sizes, const Shape& old_strides,
+                                  const Shape& new_sizes) {
+    Shape new_strides(new_sizes.size(), Dim(1));
+    if (old_sizes.empty()) return Shape(new_sizes.size(), Dim(1));
+    auto view_d = static_cast<std::int64_t>(new_sizes.size()) - 1;
+    Dim chunk_base_stride = old_strides.back();
+    Dim tensor_numel(1), view_numel(1);
+    for (auto tensor_d = static_cast<std::int64_t>(old_sizes.size()) - 1; tensor_d >= 0; --tensor_d) {
+        tensor_numel = tensor_numel * old_sizes[static_cast<std::size_t>(tensor_d)];
+        const bool chunk_ends =
+            tensor_d == 0 ||
+            (call.decide(old_sizes[static_cast<std::size_t>(tensor_d - 1)], Relation::NE, Dim(1)) &&
+             call.decide(old_strides[static_cast<std::size_t>(tensor_d - 1)], Relation::NE,
+                         tensor_numel * chunk_base_stride));
+        if (!chunk_ends) continue;
+        while (view_d >= 0 && (call.decide(view_numel, Relation::LT, tensor_numel) ||
+                               call.decide(new_sizes[static_cast<std::size_t>(view_d)], Relation::EQ, Dim(1)))) {
+            new_strides[static_cast<std::size_t>(view_d)] = view_numel * chunk_base_stride;
+            view_numel = view_numel * new_sizes[static_cast<std::size_t>(view_d)];
+            --view_d;
+        }
+        if (call.decide(view_numel, Relation::NE, tensor_numel)) return std::nullopt;
+        if (tensor_d > 0) {
+            chunk_base_stride = old_strides[static_cast<std::size_t>(tensor_d - 1)];
+            tensor_numel = Dim(1);
+            view_numel = Dim(1);
+        }
+    }
+    if (view_d != -1) return std::nullopt;
+    return new_strides;
+}
+
+// A shape argument with at most one -1, inferred from the input's element count (with the divisibility
+// recorded as a guard).
+Shape infer_shape(RuleCall& call, Shape shape, const Shape& input_sizes) {
+    const auto numel = product(input_sizes);
+    std::optional<std::size_t> infer;
+    Dim known(1);
+    for (std::size_t k = 0; k < shape.size(); ++k) {
+        if (!shape[k].is_symbolic() && shape[k].traced_value() == -1) {
+            if (infer) throw RuleUnsupported("two inferred sizes");
+            infer = k;
+        } else {
+            known = known * shape[k];
+        }
+    }
+    if (infer) {
+        call.require(mod(numel, known), Relation::EQ, Dim(0), "inferred size divides");
+        shape[*infer] = floordiv(numel, known);
+    } else {
+        call.require(numel, Relation::EQ, known, "a view keeps the element count");
+    }
+    return shape;
+}
+
+void view(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto shape = infer_shape(call, call.shape_argument(1), in.sizes);
+    const auto strides = view_strides(call, in.sizes, in.strides, shape);
+    if (!strides) throw RuleUnsupported("view of a non-viewable layout");
+    call.result = {Layout{shape, *strides, in.offset}};
+}
+
+void unsafe_view(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto shape = infer_shape(call, call.shape_argument(1), in.sizes);
+    call.result = {Layout{shape, contiguous_strides(shape), in.offset}};
+}
+
+// reshape / flatten: a view when computeStride succeeds, else a contiguous copy (decided on Dims).
+void reshape_to(RuleCall& call, const Shape& shape) {
+    const auto& in = call.layout(0);
+    const auto& actual = out_tensor(call);
+    const bool aliases = actual.defined() && call.tensor(0).defined() && actual.is_alias_of(call.tensor(0));
+    const auto strides = view_strides(call, in.sizes, in.strides, shape);
+    if (strides.has_value() != aliases)
+        throw RuleUnsupported("reshape's alias-or-copy decision differs from LibTorch's");
+    if (strides) call.result = {Layout{shape, *strides, in.offset}};
+    else call.result = {contiguous_layout(shape)};
+}
+
+void reshape(RuleCall& call) {
+    const auto& in = call.layout(0);
+    reshape_to(call, infer_shape(call, call.shape_argument(1), in.sizes));
+}
+
+void flatten(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    if (in.empty()) { reshape_to(call, {Dim(1)}); return; }
+    const auto start = wrap_dim(call.has_integer(1) ? call.integer(1) : 0, in.size());
+    const auto end = wrap_dim(call.has_integer(2) ? call.integer(2) : -1, in.size());
+    if (start > end) throw RuleUnsupported("flatten start after end");
+    if (start == end) { alias_self(call); return; }
+    Shape shape(in.begin(), in.begin() + start);
+    Dim merged(1);
+    for (auto k = start; k <= end; ++k) merged = merged * in[static_cast<std::size_t>(k)];
+    shape.push_back(merged);
+    shape.insert(shape.end(), in.begin() + end + 1, in.end());
+    reshape_to(call, shape);
+}
+
+void squeeze(RuleCall& call) {
+    const auto& in = call.layout(0);
+    std::vector<bool> drop(in.sizes.size(), false);
+    const auto is_one = [&](std::size_t k) { return !in.sizes[k].is_symbolic() && in.sizes[k].traced_value() == 1; };
+    if (call.input_count() == 1) {
+        for (std::size_t k = 0; k < drop.size(); ++k) drop[k] = is_one(k);
+    } else {
+        for (const auto d : call.integers(1)) {
+            const auto k = static_cast<std::size_t>(wrap_dim(d, in.sizes.size()));
+            drop[k] = is_one(k);
+        }
+    }
+    Layout out;
+    out.offset = in.offset;
+    for (std::size_t k = 0; k < drop.size(); ++k) {
+        if (drop[k]) continue;
+        out.sizes.push_back(in.sizes[k]);
+        out.strides.push_back(in.strides[k]);
+    }
+    call.result = {out};
+}
+
+void unsqueeze(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto d = static_cast<std::size_t>(wrap_dim(call.integer(1), in.sizes.size() + 1));
+    Layout out = in;
+    const Dim stride = d >= in.sizes.size() ? Dim(1) : in.sizes[d] * in.strides[d];
+    out.sizes.insert(out.sizes.begin() + static_cast<std::ptrdiff_t>(d), Dim(1));
+    out.strides.insert(out.strides.begin() + static_cast<std::ptrdiff_t>(d), stride);
+    call.result = {out};
+}
+
+void transpose(RuleCall& call) {
+    Layout out = call.layout(0);
+    const auto rank = out.sizes.size();
+    if (rank < 2 && call.op == "aten::t") { call.result = {out}; return; }
+    const auto a = static_cast<std::size_t>(wrap_dim(call.op == "aten::t" ? 0 : call.integer(1), rank));
+    const auto b = static_cast<std::size_t>(wrap_dim(call.op == "aten::t" ? 1 : call.integer(2), rank));
+    std::swap(out.sizes[a], out.sizes[b]);
+    std::swap(out.strides[a], out.strides[b]);
+    call.result = {out};
+}
+
+void permute(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto dims = call.integers(1);
+    if (dims.size() != in.sizes.size()) throw RuleUnsupported("permute rank");
+    Layout out;
+    out.offset = in.offset;
+    for (const auto d : dims) {
+        const auto k = static_cast<std::size_t>(wrap_dim(d, in.sizes.size()));
+        out.sizes.push_back(in.sizes[k]);
+        out.strides.push_back(in.strides[k]);
+    }
+    call.result = {out};
+}
+
+void expand_to(RuleCall& call, const Shape& target) {
+    const auto& in = call.layout(0);
+    if (target.size() < in.sizes.size()) throw RuleUnsupported("expand to a lower rank");
+    Layout out;
+    out.offset = in.offset;
+    const auto lead = target.size() - in.sizes.size();
+    for (std::size_t k = 0; k < target.size(); ++k) {
+        const bool fresh_dim = k < lead;
+        const Dim& want = target[k];
+        if (fresh_dim) {
+            out.sizes.push_back(want);
+            out.strides.push_back(Dim(0));
+            continue;
+        }
+        const Dim& have = in.sizes[k - lead];
+        if (!want.is_symbolic() && want.traced_value() == -1) {
+            out.sizes.push_back(have);
+            out.strides.push_back(in.strides[k - lead]);
+        } else if (!have.is_symbolic() && have.traced_value() == 1) {
+            out.sizes.push_back(want);
+            out.strides.push_back(Dim(0));
+        } else {
+            call.require(have, Relation::EQ, want, "expand keeps a non-1 size");
+            out.sizes.push_back(have.is_symbolic() ? have : want);
+            out.strides.push_back(in.strides[k - lead]);
+        }
+    }
+    call.result = {out};
+}
+
+void expand(RuleCall& call) { expand_to(call, call.shape_argument(1)); }
+void expand_as(RuleCall& call) { expand_to(call, call.layout(1).sizes); }
+
+// slice / narrow / select: start and end clamped like ATen, on Dims.
+Layout slice_layout(RuleCall& call, const Layout& in, std::size_t d, Dim start, Dim end, std::int64_t step) {
+    if (step <= 0) throw RuleUnsupported("slice step must be positive");
+    const Dim size = in.sizes.at(d);
+    if (!start.is_symbolic() && start.traced_value() < 0) start = start + size;
+    if (!end.is_symbolic() && end.traced_value() < 0) end = end + size;
+    start = max(Dim(0), min(start, size));
+    end = max(start, min(end, size));
+    Layout out = in;
+    out.sizes[d] = ceildiv(end - start, Dim(step));
+    out.strides[d] = in.strides[d] * Dim(step);
+    out.offset = in.offset + start * in.strides[d];
+    return out;
+}
+
+void slice(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto d = static_cast<std::size_t>(wrap_dim(call.has_integer(1) ? call.integer(1) : 0, in.sizes.size()));
+    Dim start = call.has_integer(2) ? call.dim_argument(2) : Dim(0);
+    Dim end = call.has_integer(3) ? call.dim_argument(3) : in.sizes[d];
+    if (!end.is_symbolic() && end.traced_value() >= INT64_C(1) << 62) end = in.sizes[d];
+    const auto step = call.has_integer(4) ? call.integer(4) : 1;
+    call.result = {slice_layout(call, in, d, start, end, step)};
+}
+
+void narrow(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto d = static_cast<std::size_t>(wrap_dim(call.integer(1), in.sizes.size()));
+    Dim start = call.dim_argument(2);
+    const Dim length = call.dim_argument(3);
+    if (!start.is_symbolic() && start.traced_value() < 0) start = start + in.sizes[d];
+    call.require(start + length, Relation::LE, in.sizes[d], "narrow stays inside the dimension");
+    Layout out = in;
+    out.sizes[d] = length;
+    out.offset = in.offset + start * in.strides[d];
+    call.result = {out};
+}
+
+void select(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto d = static_cast<std::size_t>(wrap_dim(call.integer(1), in.sizes.size()));
+    Dim index = call.dim_argument(2);
+    if (!index.is_symbolic() && index.traced_value() < 0) index = index + in.sizes[d];
+    Layout out;
+    out.offset = in.offset + index * in.strides[d];
+    for (std::size_t k = 0; k < in.sizes.size(); ++k) {
+        if (k == d) continue;
+        out.sizes.push_back(in.sizes[k]);
+        out.strides.push_back(in.strides[k]);
+    }
+    call.result = {out};
+}
+
+void as_strided(RuleCall& call) {
+    Layout out;
+    out.sizes = call.shape_argument(1);
+    out.strides = call.shape_argument(2);
+    out.offset = call.input_count() > 3 && call.has_integer(3) ? call.dim_argument(3) : call.layout(0).offset;
+    call.result = {out};
+}
+
+void unfold(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto d = static_cast<std::size_t>(wrap_dim(call.integer(1), in.sizes.size()));
+    const Dim size = call.dim_argument(2);
+    const auto step = call.integer(3);
+    Layout out = in;
+    out.sizes[d] = floordiv(in.sizes[d] - size, Dim(step)) + Dim(1);
+    out.strides[d] = in.strides[d] * Dim(step);
+    out.sizes.push_back(size);
+    out.strides.push_back(in.strides[d]);
+    call.result = {out};
+}
+
+void split_pieces(RuleCall& call, std::size_t d, const Dim& piece) {
+    const auto& in = call.layout(0);
+    const Dim n = in.sizes.at(d);
+    const auto outputs = call.output_tensors();
+    const Dim count = max(Dim(1), ceildiv(n, piece));
+    call.require(count, Relation::EQ, Dim(static_cast<std::int64_t>(outputs.size())), "split piece count");
+    call.result.clear();
+    for (std::size_t k = 0; k < outputs.size(); ++k) {
+        Layout l = in;
+        const Dim start = piece * Dim(static_cast<std::int64_t>(k));
+        l.sizes[d] = k + 1 == outputs.size() ? n - start : piece;
+        l.offset = in.offset + start * in.strides[d];
+        call.result.push_back(l);
+    }
+}
+
+void split(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto d = static_cast<std::size_t>(wrap_dim(call.has_integer(2) ? call.integer(2) : 0, in.sizes.size()));
+    split_pieces(call, d, call.dim_argument(1));
+}
+
+void chunk(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto d = static_cast<std::size_t>(wrap_dim(call.has_integer(2) ? call.integer(2) : 0, in.sizes.size()));
+    const auto chunks = call.integer(1);
+    split_pieces(call, d, ceildiv(in.sizes[d], Dim(chunks)));
+}
+
+void cat(RuleCall& call) {
+    const auto d_arg = call.has_integer(1) ? call.integer(1) : 0;
+    const auto& layouts = call.input_layouts.at(0);
+    std::optional<Shape> base;
+    Dim joined(0);
+    std::size_t d = 0;
+    for (const auto& l : layouts) {
+        // (a legacy empty [0] input is skipped, as ATen does)
+        if (l.sizes.size() == 1 && !l.sizes[0].is_symbolic() && l.sizes[0].traced_value() == 0) continue;
+        if (!base) {
+            base = l.sizes;
+            d = static_cast<std::size_t>(wrap_dim(d_arg, l.sizes.size()));
+        } else {
+            if (l.sizes.size() != base->size()) throw RuleUnsupported("cat ranks differ");
+            for (std::size_t k = 0; k < base->size(); ++k)
+                if (k != d) call.require((*base)[k], Relation::EQ, l.sizes[k], "cat sizes agree off the joined dim");
+        }
+        joined = joined + l.sizes[d];
+    }
+    if (!base) throw RuleUnsupported("cat of nothing");
+    Shape out = *base;
+    out[d] = joined;
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+// contiguous: an alias when the layout is already contiguous (decided on Dims), else a copy.
+bool symbolic_contiguous(RuleCall& call, const Layout& l) {
+    Dim expected(1);
+    for (std::size_t k = l.sizes.size(); k-- > 0;) {
+        if (!l.sizes[k].is_symbolic() && l.sizes[k].traced_value() == 1) continue;
+        if (call.decide(l.strides[k], Relation::NE, expected)) return false;
+        expected = expected * l.sizes[k];
+    }
+    return true;
+}
+
+void contiguous(RuleCall& call) {
+    const auto& in = call.layout(0);
+    const auto& actual = out_tensor(call);
+    const bool aliases = actual.unsafeGetTensorImpl() == call.tensor(0).unsafeGetTensorImpl();
+    const auto format = call.input_count() > 1 && call.inputs[1].isInt()
+                            ? static_cast<c10::MemoryFormat>(call.integer(1)) : c10::MemoryFormat::Contiguous;
+    if (format != c10::MemoryFormat::Contiguous) {
+        // channels-last and preserve: the result's order is LibTorch's; whether it copied is read from it
+        // and must agree with the layouts' order (R1 then checks every stride).
+        call.result = {aliases ? in : fresh(in.sizes, actual)};
+        return;
+    }
+    const bool is_contiguous = symbolic_contiguous(call, in);
+    if (is_contiguous != aliases) throw RuleUnsupported("contiguous's copy decision differs from LibTorch's");
+    call.result = {aliases ? in : contiguous_layout(in.sizes)};
+}
+
+void clone_like(RuleCall& call) { call.result = {fresh(call.layout(0).sizes, out_tensor(call))}; }
+
+void copy_into(RuleCall& call) {
+    const auto& self = call.layout(0).sizes;
+    const auto& src = call.layout(1).sizes;
+    const auto b = broadcast(call, {&self, &src});
+    if (b.size() != self.size()) throw RuleUnsupported("copy_ source of higher rank");
+    alias_self(call);
+}
+
+void factory_sized(RuleCall& call) {
+    const auto sizes = call.shape_argument(0);
+    call.result = {fresh(sizes, out_tensor(call))};
+}
+
+void empty_strided(RuleCall& call) {
+    Layout l;
+    l.sizes = call.shape_argument(0);
+    l.strides = call.shape_argument(1);
+    l.offset = Dim(0);
+    call.result = {l};
+}
+
+void like_factory(RuleCall& call) { call.result = {fresh(call.layout(0).sizes, out_tensor(call))}; }
+
+void scalar_tensor(RuleCall& call) {  // a 0-dimensional fresh tensor call.result = {Layout{{}, {}, Dim(0)}}; }
+
+void arange(RuleCall& call) {
+    // arange(end) | arange(start, end) | arange(start, end, step): sizes ceil((end - start) / step)
+    std::vector<std::size_t> numbers;
+    for (std::size_t i = 0; i < call.input_count() && numbers.size() < 3; ++i) {
+        if (call.inputs[i].isInt() || call.inputs[i].isDouble()) numbers.push_back(i);
+        else break;
+    }
+    if (numbers.empty()) throw RuleUnsupported("arange without bounds");
+    for (const auto i : numbers)
+        if (!call.inputs[i].isInt()) throw RuleUnsupported("arange with floating-point bounds");
+    Dim start(0), end(0), step(1);
+    if (numbers.size() == 1) end = call.dim_argument(numbers[0]);
+    else {
+        start = call.dim_argument(numbers[0]);
+        end = call.dim_argument(numbers[1]);
+        if (numbers.size() == 3) step = call.dim_argument(numbers[2]);
+    }
+    if (step.traced_value() <= 0) throw RuleUnsupported("arange with a non-positive step");
+    call.result = {contiguous_layout({max(Dim(0), ceildiv(end - start, step))})};
+}
+
+void linspace(RuleCall& call) {
+    // linspace(start, end, steps, ...)
+    for (std::size_t i = 2; i < call.input_count(); ++i) {
+        if (call.inputs[i].isInt()) { call.result = {contiguous_layout({call.dim_argument(i)})}; return; }
+    }
+    throw RuleUnsupported("linspace without a step count");
+}
+
+void pad_sides(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    const auto pads = call.shape_argument(1);
+    if (pads.size() % 2 != 0 || pads.size() / 2 > in.size()) throw RuleUnsupported("pad list");
+    Shape out = in;
+    for (std::size_t p = 0; p < pads.size() / 2; ++p) {
+        const auto d = in.size() - 1 - p;
+        out[d] = in[d] + pads[2 * p] + pads[2 * p + 1];
+    }
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void upsample(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    const auto spatial = call.op.find("1d") != std::string_view::npos ? 1u
+                       : call.op.find("3d") != std::string_view::npos ? 3u : 2u;
+    if (in.size() < spatial) throw RuleUnsupported("upsample rank");
+    Shape out = in;
+    const auto& size_arg = call.inputs.at(1);
+    if (!size_arg.isNone()) {
+        const auto size = call.shape_argument(1);
+        if (size.size() != spatial) throw RuleUnsupported("upsample output size rank");
+        for (std::size_t k = 0; k < spatial; ++k) out[in.size() - spatial + k] = size[k];
+    } else {
+        // scale factors: exact integer scales only (a real scale would decide a shape in floating point)
+        std::optional<std::size_t> scales_at;
+        for (std::size_t i = 2; i < call.input_count(); ++i)
+            if (call.inputs[i].isDoubleList() || call.inputs[i].isList()) { scales_at = i; break; }
+        if (!scales_at) throw RuleUnsupported("upsample without a size or scales");
+        const auto scales = call.inputs[*scales_at].toDoubleVector();
+        if (scales.size() != spatial) throw RuleUnsupported("upsample scale rank");
+        for (std::size_t k = 0; k < spatial; ++k) {
+            const auto s = scales[k];
+            const auto integral = static_cast<std::int64_t>(s);
+            if (static_cast<double>(integral) != s || integral < 1)
+                throw RuleUnsupported("upsample by a non-integer scale");
+            out[in.size() - spatial + k] = in[in.size() - spatial + k] * Dim(integral);
+        }
+    }
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void pixel_shuffle(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    const auto r = call.integer(1);
+    if (in.size() < 3) throw RuleUnsupported("pixel_shuffle rank");
+    const auto c = in.size() - 3;
+    call.require(mod(in[c], Dim(r * r)), Relation::EQ, Dim(0), "pixel_shuffle channels divide by r^2");
+    Shape out = in;
+    out[c] = floordiv(in[c], Dim(r * r));
+    out[c + 1] = in[c + 1] * Dim(r);
+    out[c + 2] = in[c + 2] * Dim(r);
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void repeat(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    const auto reps = call.shape_argument(1);
+    if (reps.size() < in.size()) throw RuleUnsupported("repeat with fewer repeats than dimensions");
+    Shape out(reps.size(), Dim(1));
+    const auto lead = reps.size() - in.size();
+    for (std::size_t k = 0; k < reps.size(); ++k)
+        out[k] = k < lead ? reps[k] : in[k - lead] * reps[k];
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void index_select(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    const auto d = static_cast<std::size_t>(wrap_dim(call.integer(1), in.size()));
+    const auto& index = call.layout(2).sizes;
+    Shape out = in;
+    out[d] = product(index);
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void embedding(RuleCall& call) {
+    const auto& weight = call.layout(0).sizes;
+    Shape out = call.layout(1).sizes;
+    if (weight.size() != 2) throw RuleUnsupported("embedding weight rank");
+    out.push_back(weight[1]);
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void convolution(RuleCall& call) {
+    // convolution(input, weight, bias, stride, padding, dilation, transposed, output_padding, groups)
+    const auto& in = call.layout(0).sizes;
+    const auto& w = call.layout(1).sizes;
+    const auto stride = call.integers(3), padding = call.integers(4), dilation = call.integers(5);
+    const bool transposed = call.inputs.at(6).toBool();
+    const auto output_padding = call.integers(7);
+    const auto groups = call.integer(8);
+    const auto spatial = in.size() - 2;
+    if (w.size() != in.size()) throw RuleUnsupported("convolution weight rank");
+    const auto at = [](const std::vector<std::int64_t>& v, std::size_t k) { return v.size() == 1 ? v[0] : v.at(k); };
+    Shape out{in[0], transposed ? w[1] * Dim(groups) : w[0]};
+    for (std::size_t k = 0; k < spatial; ++k) {
+        const Dim x = in[2 + k];
+        const Dim kernel = w[2 + k];
+        const auto s = at(stride, k), p = at(padding, k), dl = at(dilation, k);
+        if (transposed) {
+            out.push_back((x - Dim(1)) * Dim(s) - Dim(2 * p) + Dim(dl) * (kernel - Dim(1)) +
+                          Dim(at(output_padding, k)) + Dim(1));
+        } else {
+            out.push_back(floordiv(x + Dim(2 * p) - Dim(dl) * (kernel - Dim(1)) - Dim(1), Dim(s)) + Dim(1));
+        }
+    }
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+void native_layer_norm(RuleCall& call) {
+    // (input, normalized_shape, weight, bias, eps) -> (out, mean, rstd)
+    const auto& in = call.layout(0).sizes;
+    const auto normalized = call.integers(1).size();
+    if (normalized > in.size()) throw RuleUnsupported("layer_norm normalized rank");
+    Shape stat(in.begin(), in.end() - static_cast<std::ptrdiff_t>(normalized));
+    for (std::size_t k = 0; k < normalized; ++k) stat.push_back(Dim(1));
+    const auto outs = call.output_tensors();
+    call.result = {fresh(in, outs.at(0)), fresh(stat, outs.at(1)), fresh(stat, outs.at(2))};
+}
+
+void native_group_norm(RuleCall& call) {
+    // (input, weight, bias, N, C, HxW, group, eps) -> (out, mean [N, group], rstd [N, group]); N from the
+    // input's layout (the composite passes it as a plain integer computed from the size)
+    const auto& in = call.layout(0).sizes;
+    const auto group = call.integer(6);
+    const auto outs = call.output_tensors();
+    const Shape stat{in.at(0), Dim(group)};
+    call.result = {fresh(in, outs.at(0)), fresh(stat, outs.at(1)), fresh(stat, outs.at(2))};
+}
+
+void meshgrid(RuleCall& call) {
+    const auto& layouts = call.input_layouts.at(0);
+    Shape sizes;
+    for (const auto& l : layouts) sizes.push_back(product(l.sizes));
+    const auto outs = call.output_tensors();
+    if (outs.size() != layouts.size()) throw RuleUnsupported("meshgrid outputs");
+    bool xy = false;
+    if (call.input_count() > 1 && call.inputs[1].isString()) xy = call.inputs[1].toStringRef() == "xy";
+    Shape grid = sizes;
+    if (xy && grid.size() >= 2) std::swap(grid[0], grid[1]);
+    call.result.clear();
+    for (std::size_t i = 0; i < layouts.size(); ++i) {
+        Layout l;
+        l.sizes = grid;
+        l.strides.assign(grid.size(), Dim(0));
+        auto axis = i;
+        if (xy && grid.size() >= 2 && i < 2) axis = 1 - i;
+        l.strides[axis] = layouts[i].strides.empty() ? Dim(1) : layouts[i].strides.back();
+        l.offset = layouts[i].offset;
+        call.result.push_back(l);
+    }
+}
+
+// ---- the table ---------------------------------------------------------------------------------------------
+
+struct Entry {
+    RuleKind kind;
+    RuleFn fn;
+};
+
+const std::unordered_map<std::string, Entry>& table() {
+    static const auto t = [] {
+        std::unordered_map<std::string, Entry> m;
+        const auto ruled = [&](std::initializer_list<const char*> names, RuleFn fn) {
+            for (const auto* n : names) m[n] = Entry{RuleKind::Ruled, fn};
+        };
+        const auto transparent = [&](std::initializer_list<const char*> names) {
+            for (const auto* n : names) m[n] = Entry{RuleKind::Transparent, nullptr};
+        };
+        ruled({"aten::silu", "aten::gelu", "aten::sigmoid", "aten::tanh", "aten::sin", "aten::cos", "aten::exp",
+               "aten::log", "aten::sqrt", "aten::rsqrt", "aten::abs", "aten::neg", "aten::floor", "aten::round",
+               "aten::reciprocal", "aten::square", "aten::relu", "aten::leaky_relu", "aten::nan_to_num",
+               "aten::clamp", "aten::clamp_min", "aten::clamp_max", "aten::pow", "aten::add", "aten::sub",
+               "aten::mul", "aten::div", "aten::where", "aten::addcmul", "aten::masked_fill", "aten::ne",
+               "aten::eq", "aten::gt",
+               "aten::silu_", "aten::gelu_", "aten::cos_", "aten::rsqrt_", "aten::reciprocal_", "aten::square_",
+               "aten::pow_", "aten::add_", "aten::sub_", "aten::mul_", "aten::div_", "aten::clamp_",
+               "aten::clamp_min_", "aten::leaky_relu_", "aten::relu_", "aten::addcmul_", "aten::masked_fill_",
+               "aten::fill_", "aten::zero_", "aten::normal_", "aten::triu_", "aten::index_copy_"},
+              elementwise);
+        ruled({"aten::sum", "aten::mean"}, reduction);
+        ruled({"aten::cumprod", "aten::_softmax", "aten::flip"}, same_shape_fresh);
+        ruled({"aten::mm"}, mm);
+        ruled({"aten::bmm"}, bmm);
+        ruled({"aten::addmm"}, addmm);
+        ruled({"aten::outer"}, outer);
+        ruled({"aten::linear"}, linear);
+        ruled({"aten::matmul"}, matmul);
+        ruled({"aten::view"}, view);
+        ruled({"aten::_unsafe_view"}, unsafe_view);
+        ruled({"aten::reshape"}, reshape);
+        ruled({"aten::flatten"}, flatten);
+        ruled({"aten::squeeze"}, squeeze);
+        ruled({"aten::unsqueeze"}, unsqueeze);
+        ruled({"aten::transpose", "aten::t"}, transpose);
+        ruled({"aten::permute"}, permute);
+        ruled({"aten::expand"}, expand);
+        ruled({"aten::expand_as"}, expand_as);
+        ruled({"aten::slice"}, slice);
+        ruled({"aten::narrow"}, narrow);
+        ruled({"aten::select"}, select);
+        ruled({"aten::as_strided"}, as_strided);
+        ruled({"aten::unfold"}, unfold);
+        ruled({"aten::split"}, split);
+        ruled({"aten::chunk"}, chunk);
+        ruled({"aten::cat"}, cat);
+        ruled({"aten::contiguous"}, contiguous);
+        ruled({"aten::clone", "aten::_to_copy"}, clone_like);
+        ruled({"aten::copy_"}, copy_into);
+        ruled({"aten::empty", "aten::zeros", "aten::ones", "aten::randn", "aten::full"}, factory_sized);
+        ruled({"aten::empty_strided"}, empty_strided);
+        ruled({"aten::empty_like", "aten::zeros_like", "aten::ones_like"}, like_factory);
+        ruled({"aten::scalar_tensor"}, scalar_tensor);
+        ruled({"aten::arange"}, arange);
+        ruled({"aten::linspace"}, linspace);
+        ruled({"aten::constant_pad_nd", "aten::reflection_pad2d", "aten::reflection_pad3d",
+               "aten::replication_pad1d", "aten::replication_pad2d"}, pad_sides);
+        ruled({"aten::upsample_nearest2d", "aten::upsample_bilinear2d"}, upsample);
+        ruled({"aten::pixel_shuffle"}, pixel_shuffle);
+        ruled({"aten::repeat"}, repeat);
+        ruled({"aten::index_select"}, index_select);
+        ruled({"aten::embedding"}, embedding);
+        ruled({"aten::convolution"}, convolution);
+        ruled({"aten::native_layer_norm"}, native_layer_norm);
+        ruled({"aten::native_group_norm"}, native_group_norm);
+        ruled({"aten::meshgrid"}, meshgrid);
+        ruled({"aten::detach", "detach"}, alias_self);
+        ruled({"aten::resize_"}, [](RuleCall& call) {
+            // the grown storage is a fresh allocation spanning the new contiguous layout
+            const auto sizes = call.shape_argument(1);
+            call.result = {fresh(sizes, out_tensor(call))};
+        });
+        ruled({"aten::_has_compatible_shallow_copy_type", "aten::result_type"}, no_tensor_output);
+        ruled({"aten::item", "aten::_local_scalar_dense", "aten::searchsorted"}, scalar_reader);
+        transparent({"aten::to", "aten::conv1d", "aten::conv2d", "aten::conv3d", "aten::conv_transpose1d",
+                     "aten::layer_norm", "aten::group_norm", "aten::softmax", "aten::stack", "aten::movedim",
+                     "aten::pad", "aten::_pad_enum"});
+        return m;
+    }();
+    return t;
+}
+
+}  // namespace
+
+RuleKind rule_kind(std::string_view op) {
+    const auto& t = table();
+    const auto it = t.find(std::string(op));
+    return it == t.end() ? RuleKind::Unknown : it->second.kind;
+}
+
+void apply_rule(RuleCall& call) {
+    const auto& t = table();
+    const auto it = t.find(std::string(call.op));
+    if (it == t.end() || it->second.kind != RuleKind::Ruled || !it->second.fn)
+        throw RuleUnsupported("no rule");
+    it->second.fn(call);
+}
+
+}  // namespace foxburrow::plan

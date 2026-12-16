@@ -376,6 +376,7 @@ add_library(foxburrow_core STATIC
     src/plan_expr.cpp
     src/plan_dim.cpp
     src/plan_trace.cpp
+    src/plan_rules.cpp
     src/image_family_resource_plan.cpp
     src/bgremover_resource_plan.cpp
     src/attention_plan.cpp

@@ -2,6 +2,7 @@
 // First-Block-Cache — see include/foxburrow/fbcache.hpp.
 
 #include "foxburrow/fbcache.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/weights.hpp"
 #include <spdlog/spdlog.h>
@@ -25,17 +26,19 @@ torch::Tensor mean_abs(const torch::Tensor& a, const torch::Tensor& b) {
         const auto magnitude = y.defined() ? (x - y).abs() : x.abs();
         return reduce_fp32(magnitude.to(at::kFloat).contiguous(), -1, Fp32Reduction::Mean);
     };
-    const int64_t rows = a.dim() > 0 ? a.size(0) : 1;
-    const int64_t per_row = rows > 0 ? a.numel() / rows : 0;
-    const int64_t step = per_row > 0 ? std::max<int64_t>(1, kMeanAbsElements / per_row) : rows;
+    using plan::Dim;
+    const auto rows = fb::rank(a) > 0 ? fb::dim(a, 0) : Dim(1);
+    if (rows <= 0) return whole(a, b);
+    const auto per_row = plan::floordiv(fb::numel(a), rows);
+    if (per_row <= 0) return whole(a, b);
+    const auto step = plan::max(Dim(1), plan::floordiv(Dim(kMeanAbsElements), per_row));
     if (rows <= step) return whole(a, b);
     torch::Tensor total;
-    for (int64_t at = 0; at < rows; at += step) {
-        const int64_t count = std::min(step, rows - at);
-        const auto part = whole(a.narrow(0, at, count), b.defined() ? b.narrow(0, at, count) : b)
-                        * (static_cast<double>(count) / static_cast<double>(rows));
+    fb::plan_chunks("fbcache_mean_abs", rows, step, [&](const Dim& at, const Dim& count) {
+        const auto part = whole(fb::narrow(a, 0, at, count), b.defined() ? fb::narrow(b, 0, at, count) : b)
+                        * (count.scalar().as_double() / rows.scalar().as_double());
         total = total.defined() ? total + part : part;
-    }
+    });
     return total;
 }
 

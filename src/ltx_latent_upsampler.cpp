@@ -1,5 +1,6 @@
 #include "foxburrow/ltx_latent_upsampler.hpp"
 
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/versioned_file_cache.hpp"
 
@@ -81,7 +82,7 @@ torch::Tensor res_block(const Reader& w, const torch::Tensor& x, const std::stri
 
 std::size_t LtxLatentUpsampler::bytes() const {
     std::size_t total = 0;
-    for (const auto& [key, tensor] : weights) total += tensor.nbytes();
+    for (const auto& [key, tensor] : weights) total += fb::weight_bytes(tensor);
     return total;
 }
 
@@ -102,19 +103,19 @@ std::shared_ptr<const LtxLatentUpsampler> LtxLatentUpsampler::load(const std::fi
 }
 
 torch::Tensor LtxLatentUpsampler::forward(const torch::Tensor& latent) const {
-    if (latent.dim() != 5 || latent.size(1) != in_channels)
+    if (fb::rank(latent) != 5 || fb::raw_size(latent, 1) != in_channels)
         throw std::logic_error("ltx latent upsampler: expected a [B, 128, T, H, W] latent");
     const Reader w{*this};
-    const auto b = latent.size(0), frames = latent.size(2), h = latent.size(3), wd = latent.size(4);
+    const auto b = fb::dim(latent, 0), frames = fb::dim(latent, 2), h = fb::dim(latent, 3), wd = fb::dim(latent, 4);
     auto x = torch::silu(group_norm(w, conv3d(w, latent, "initial_conv"), "initial_norm"));
     for (int64_t i = 0; i < blocks_per_stage; ++i) x = res_block(w, x, "res_blocks." + std::to_string(i));
     // Each frame on its own: into four times the channels, shuffled to twice
     // the height and width.
-    x = x.permute({0, 2, 1, 3, 4}).reshape({b * frames, mid_channels, h, wd});
+    x = fb::reshape(x.permute({0, 2, 1, 3, 4}), {b * frames, mid_channels, h, wd});
     x = torch::conv2d(x, w("upsampler.0.weight"), w("upsampler.0.bias"), std::vector<int64_t>{1, 1},
                       std::vector<int64_t>{1, 1});
     x = torch::pixel_shuffle(x, 2);
-    x = x.view({b, frames, mid_channels, h * 2, wd * 2}).permute({0, 2, 1, 3, 4});
+    x = fb::view(x, {b, frames, mid_channels, h * 2, wd * 2}).permute({0, 2, 1, 3, 4});
     for (int64_t i = 0; i < blocks_per_stage; ++i)
         x = res_block(w, x, "post_upsample_res_blocks." + std::to_string(i));
     return conv3d(w, x, "final_conv");

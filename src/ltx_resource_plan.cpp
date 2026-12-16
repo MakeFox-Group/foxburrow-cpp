@@ -109,24 +109,32 @@ std::vector<plan::PlanDraft> text_drafts(const Gpu& card, const PreparedGenerate
     return drafts;
 }
 
+// `context`: the trace's Meta input (fb::meta_input at the template's sizes).
 std::vector<plan::PlanDraft> connector_drafts(const Gpu& card, const PreparedGenerateHost& prepared,
-    const torch::Tensor& input, c10::ScalarType dtype, std::size_t workspace, StageResourcePlan& plan) {
+    const torch::Tensor& context, c10::ScalarType dtype, std::size_t workspace, StageResourcePlan& plan) {
     plan.representation = "ltx-connectors";
     const auto file = prepared.bundle.text_connectors.read();
-    ShapeModuleConstructionScope shapes;
-    auto config = LtxDiTImpl::config_from(WeightSource(*file));
-    LtxConnector video_model(config), audio_model(config, 2048, true);
+    // (before the load, as ever: the load's library work is the plan's constant, untraced under the pause)
     MetaOperatorPlanningScope operations(card.cuda_index(), plan, workspace);
-    measure_load(plan, [&] {
-        video_model->load(WeightSource(*file), meta_device, dtype);
-        audio_model->load(WeightSource(*file), meta_device, dtype);
-    });
-    const auto context = fb::meta_like(input);
+    std::optional<LtxConnector> video_model, audio_model;
+    {
+        // (the weights: constant work of the key's layouts, never the stage's trace or pool)
+        const plan::PlanTracePause untraced;
+        const MetaAllocationTracePause unpooled;
+        ShapeModuleConstructionScope shapes;
+        const auto config = LtxDiTImpl::config_from(WeightSource(*file));
+        video_model.emplace(config);
+        audio_model.emplace(config, 2048, true);
+        measure_load(plan, [&] {
+            (*video_model)->load(WeightSource(*file), meta_device, dtype);
+            (*audio_model)->load(WeightSource(*file), meta_device, dtype);
+        });
+    }
     MetaAllocationTraceScope trace(512, true);
     auto video = context.narrow(2, 0, 4096).contiguous();
     auto audio = context.narrow(2, 4096, 2048).contiguous();
-    video = video_model->forward(video);
-    audio = audio_model->forward(audio);
+    video = (*video_model)->forward(video);
+    audio = (*audio_model)->forward(audio);
     const auto output = torch::cat({video, audio}, 2).contiguous();
     const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
     auto draft = fb::draft_of(plan);
@@ -140,28 +148,39 @@ struct DitChoices {
     bool stream_gated = false;
 };
 
+// `context`, `guide`: the trace's Meta inputs (fb::meta_input at the template's sizes; the guide undefined
+// without one); `dims`: the latent's sizes (the template's symbols).
 std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateHost& prepared,
-    const GenerateParams& request, const std::vector<torch::Tensor>& inputs, c10::ScalarType dtype,
+    const GenerateParams& request, const LtxPipeline::Geometry& geometry, const LtxPipeline::LatentDims& dims,
+    const torch::Tensor& context, const torch::Tensor& guide, c10::ScalarType dtype,
     std::size_t workspace, const DitChoices& choices, StageResourcePlan& plan) {
     plan.representation = "ltx-dit";
+    // The graph alternative names its captured pool by the capture layout, the job's plain sizes.
+    if (choices.graph) fb::exact_only("LTX CUDA graph: the capture layout is the job's sizes");
     const auto source = prepared.bundle.primary;
     const auto file = source.read();
-    ShapeModuleConstructionScope shapes;
+    // (before the load: its NVFP4 residency choice asks the planning scope for the card; the load's library
+    // work is the plan's constant, untraced under the pause)
     MetaOperatorPlanningScope operations(card.cuda_index(), plan, workspace);
-    auto config = LtxDiTImpl::config_from(WeightSource(*file));
-    config.stream_blocks = false;
-    LtxDiT model(config);
-    measure_load(plan, [&] {
-        model->load(WeightSource(*file), source.path(), meta_device, dtype);
-        for (const auto& [lora, scale] : prepared.loras)
-            model->apply_lora(WeightSource(*lora), scale, meta_device, dtype);
-        if (prepared.loras.size() > 1)
-            for (const auto& module : model->modules(false))
-                if (auto* linear = dynamic_cast<nn::LinearImpl*>(module.get())) linear->compact_loras();
-    });
-    std::vector<torch::Tensor> meta_inputs;
-    for (const auto& input : inputs) meta_inputs.push_back(fb::meta_like(input));
-    const auto geometry = LtxPipeline::geometry_for(request);
+    LtxDiTConfig config;
+    LtxDiT model{nullptr};
+    {
+        // (the weights and LoRAs: constant work of the key's layouts, never the stage's trace or pool)
+        const plan::PlanTracePause untraced;
+        const MetaAllocationTracePause unpooled;
+        ShapeModuleConstructionScope shapes;
+        config = LtxDiTImpl::config_from(WeightSource(*file));
+        config.stream_blocks = false;
+        model = LtxDiT(config);
+        measure_load(plan, [&] {
+            model->load(WeightSource(*file), source.path(), meta_device, dtype);
+            for (const auto& [lora, scale] : prepared.loras)
+                model->apply_lora(WeightSource(*lora), scale, meta_device, dtype);
+            if (prepared.loras.size() > 1)
+                for (const auto& module : model->modules(false))
+                    if (auto* linear = dynamic_cast<nn::LinearImpl*>(module.get())) linear->compact_loras();
+        });
+    }
     std::optional<plan::PlanDraft> traced;
     {
         MetaAllocationTraceScope trace(512, true);
@@ -169,9 +188,8 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         // statistics are loaded inside the stage and are part of its trace.
         std::optional<LtxPipeline::Refine> refine;
         if (geometry.two_stage()) refine = LtxPipeline::load_refine(prepared.bundle.vae, meta_device, dtype);
-        const auto output = LtxPipeline::sample_dit(request, geometry,
-            meta_inputs.front(), meta_inputs.size() > 1 ? meta_inputs[1] : torch::Tensor{}, model, meta_device, dtype,
-            refine ? &*refine : nullptr);
+        const auto output = LtxPipeline::sample_dit(request, geometry, dims, context, guide, model, meta_device,
+            dtype, refine ? &*refine : nullptr);
         const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
         traced = fb::draft_of(plan);
         fb::finish_trace(*traced, trace, {output});
@@ -220,6 +238,9 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
     if (choices.resident_only) return drafts;
     // Replay each actual block loader once to measure its bump allocation
     // sequence. A ring retains temporary load storage until that block retires.
+    // (constant work of the key's layouts, as the load)
+    const plan::PlanTracePause untraced;
+    const MetaAllocationTracePause unpooled;
     std::size_t maximum_entry = 0, block_live = 0, block_h2d = 0;
     for (int index = 0; index < config.num_layers; ++index) {
         model->free_block(index);
@@ -278,8 +299,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                           std::to_string(geometry.out_height) + " frames=" + std::to_string(request.frames);
     key.count("dtype", static_cast<std::int64_t>(dtype));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
-    // (the VAE ops key their input themselves: the decode's spatial sizes are the template's symbols)
-    if (op != "ltx_vae_decode" && op != "ltx_image_encode")
+    // (the templated ops and the image encode key their inputs themselves: their sizes are the symbols)
+    if (op != "ltx_vae_decode" && op != "ltx_image_encode" && op != "ltx_connect" && op != "ltx_dit_sample")
         for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
 
@@ -314,8 +335,14 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         TORCH_CHECK(inputs.size() == 1, "LTX connectors require one context");
         plan::key_source(key, "text_connectors", prepared->bundle.text_connectors);
         key.flag("sage", runtime_tuning().ltx_sage);   // (LtxAttention: long self-attention)
-        plan_request.trace = [&](std::span<const plan::Dim>) {
-            return connector_drafts(card, *prepared, inputs.front(), dtype, workspace, traced.emplace_back());
+        // Templated on the context's length ([B, T, 6144]: the rows and the width are structure).
+        const auto& input = inputs.front();
+        const auto sizes = plan_request.strided_tensor("input.0", input, {0, 2});
+        plan_request.templated = input.is_contiguous();
+        plan_request.trace = [&](std::span<const plan::Dim> symbols) {
+            const auto context = input.is_contiguous() ? fb::meta_input(input, plan::dims_of(sizes, symbols))
+                                                       : fb::meta_like(input);
+            return connector_drafts(card, *prepared, context, dtype, workspace, traced.emplace_back());
         };
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
             const auto& source = prepared->bundle.text_connectors;
@@ -325,15 +352,43 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                     component_key(stage, source.content_tag() + ":ltx_aconn", dtype, ModelSubkind::LtxConnector, "ltx_audio_connector")};
         };
     } else if (op == "ltx_dit_sample") {
-        TORCH_CHECK(!inputs.empty(), "LTX DiT plan has no context input");
+        TORCH_CHECK(!inputs.empty() && inputs.size() <= 2, "LTX DiT plan takes a context and an optional guide");
         const auto& tuning = runtime_tuning();
         plan::key_source(key, "dit", prepared->bundle.primary);
         plan::key_loras(key, prepared->loras);
-        // The geometry (LtxPipeline::geometry_for reads these), the schedule and the settings sample_dit reads.
-        // (The CFG scale is a multiplier only: whether a negative branch runs is the context's row count.)
-        key.count("width", request.width).count("height", request.height).count("frames", request.frames)
-           .count("passes", request.passes).count("fps", request.fps);
+        // Templated: the latent's sizes, the audio latents and the context's length are the symbols (the
+        // model code and sample_dit are on Dims); the guide's packed length is their formula. The frame rate
+        // only scales the rotary's values. The schedule's values follow the token count (arithmetic); the
+        // branches it takes on them are the key's (schedule_branches). (The CFG scale is a multiplier only:
+        // whether a negative branch runs is the context's row count, a key count.)
+        const auto& context = inputs.front();
+        const auto context_sizes = plan_request.strided_tensor("input.0", context, {0, 2});
+        const bool has_guide = inputs.size() > 1 && inputs[1].defined() && inputs[1].numel() > 0;
+        key.flag("guide", has_guide);
+        if (has_guide) {
+            key.count("guide.rank", inputs[1].dim()).count("guide.dtype", static_cast<std::int64_t>(inputs[1].scalar_type()))
+               .flag("guide.contiguous", inputs[1].is_contiguous());
+            // (a strided guide: the exact tier, its whole layout in the key)
+            if (!inputs[1].is_contiguous()) (void)plan_request.strided_tensor("input.1", inputs[1], {0, 1, 2, 3, 4});
+        }
+        const auto lt = plan_request.size("lt", geometry.lt), lh = plan_request.size("lh", geometry.lh),
+                   lw = plan_request.size("lw", geometry.lw), blh = plan_request.size("blh", geometry.blh),
+                   blw = plan_request.size("blw", geometry.blw),
+                   audio = plan_request.size("audio", LtxAudioGeom::num_latents(geometry.frames, geometry.fps));
+        key.count("passes", request.passes);
         key.count("steps", request.steps).flag("scheduler_ltxv", ltx_scheduler_is_ltxv(request.scheduler));
+        {
+            // (which steps end at sigma 0, and which add ancestral noise: sample_dit's branches)
+            std::string branches;
+            for (int stage = 0; stage < (geometry.two_stage() ? 2 : 1); ++stage) {
+                const auto sig = LtxPipeline::stage_sigmas(request, geometry, stage == 1);
+                for (std::size_t i = 0; i + 1 < sig.size(); ++i)
+                    branches += sig[i + 1] <= 0.0 ? '0'
+                        : ltx_ancestral_step(sig[i], sig[i + 1], ltx_eta_for(request)).sigma_up > 0.0 ? 'n' : 's';
+                branches += '|';
+            }
+            key.choice("schedule_branches", branches);
+        }
         key.flag("variation", request.subseed_strength > 0.0f);
         key.flag("two_stage", geometry.two_stage());
         if (geometry.two_stage()) {
@@ -361,8 +416,26 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         }
         key.flag("graph", choices.graph).flag("resident_only", choices.resident_only)
            .flag("stream_gated", choices.stream_gated);
-        plan_request.trace = [&](std::span<const plan::Dim>) {
-            return dit_drafts(card, *prepared, request, inputs, dtype, workspace, choices, traced.emplace_back());
+        // (a strided input is traced with its own layout: plain sizes, the exact tier)
+        plan_request.templated = context.is_contiguous() && (!has_guide || inputs[1].is_contiguous());
+        plan_request.trace = [&](std::span<const plan::Dim> symbols) {
+            const LtxPipeline::LatentDims dims{lt.in(symbols), lh.in(symbols), lw.in(symbols), blh.in(symbols),
+                                               blw.in(symbols), audio.in(symbols)};
+            if (!plan_request.templated)
+                return dit_drafts(card, *prepared, request, geometry, dims, fb::meta_like(context),
+                                  has_guide ? fb::meta_like(inputs[1]) : torch::Tensor{}, dtype, workspace, choices,
+                                  traced.emplace_back());
+            const auto meta_context = fb::meta_input(context, plan::dims_of(context_sizes, symbols));
+            torch::Tensor meta_guide;
+            if (has_guide) {
+                // (stage_image_encode's packing: the base guide, then the full-size one of a two-stage request)
+                const int64_t C = LtxVideoVAEImpl::kLatentChannels;
+                const auto packed = dims.blh * dims.blw * C
+                                  + (geometry.two_stage() ? dims.lh * dims.lw * C : plan::Dim(0));
+                meta_guide = fb::meta_input(inputs[1], {packed});
+            }
+            return dit_drafts(card, *prepared, request, geometry, dims, meta_context, meta_guide, dtype, workspace,
+                              choices, traced.emplace_back());
         };
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
             const auto stack = resolved_stack_sig(prepared->loras);

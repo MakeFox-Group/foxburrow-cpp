@@ -579,6 +579,22 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   image encode's input is keyed once; RepeatPasses::InPlace allows a result made by the first pass (that pass
   always runs and changes the pool); PixelNorm's Meta branch reads no plain sizes; moss_edit_available never
   throws (error_code); key_file's message without strerror.
+- DONE (12-16) LTX DiT and connectors on Dims and templated (§11): ltx_dit.cpp, ltx_pipeline.cpp,
+  ltx_latent_upsampler.cpp and fbcache.cpp are checked sources (S1). sample_dit makes every tensor at
+  LtxPipeline::LatentDims (lt, lh, lw, blh, blw, audio: the job's Geometry at run time, the symbols in a
+  trace); the conditioning token count is a Dim through the blocks. One TokenRows replaces the I2V split's
+  four copies (the blocks' adaLN, the AV block's, the cross-modal modulation, the output modulation, now one
+  output_modulation); one expand_batch the batch broadcast's six. The feed-forward's token slices are
+  plan_chunks; the first-block cache's mean (fbcache.cpp mean_abs, every family's) is plan_chunks, so the
+  H3/MOSS/Anima templates follow its split too. The DiT key: the latent sizes, audio latents and context length
+  are symbols, the guide's packed length their formula; width, height, frames and fps leave the key (the frame
+  rate only scales the rotary's values); the schedule's branches (which steps end at sigma 0, which add
+  ancestral noise) are a choice, the ladder's values arithmetic (LtxPipeline::stage_sigmas, now the sampler's
+  one copy). The graph alternative calls fb::exact_only (its pool is named by the capture layout, the job's
+  plain sizes); an uncapturable Meta trace skips the layout reads. The connectors are templated on the
+  context's length. Weights load under PlanTracePause + MetaAllocationTracePause after the planning scope is
+  up (the NVFP4 residency choice asks it for the card); the streaming block measurement likewise.
+  LtxConnectorImpl::forward_av (declared, never defined) is removed.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

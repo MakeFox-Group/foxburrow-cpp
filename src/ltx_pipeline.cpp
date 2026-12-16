@@ -31,6 +31,7 @@
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/image_ops.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/Parallel.h>
@@ -263,27 +264,31 @@ std::vector<double> ltx_sigmas(int steps, int64_t tokens,
 
 LtxTokens ltx_patchify(const torch::Tensor& latent) {
     TORCH_CHECK(latent.dim() == 5, "ltx_patchify expects [B,T,C,h,w]; got dim=", latent.dim());
-    const int64_t B = latent.size(0), T = latent.size(1), C = latent.size(2),
-                  h = latent.size(3), w = latent.size(4);
+    const auto B = fb::dim(latent, 0), T = fb::dim(latent, 1), C = fb::dim(latent, 2),
+               h = fb::dim(latent, 3), w = fb::dim(latent, 4);
+    const auto L = T * h * w;
 
     // LTX's patch size is 1 in every axis — the 4x pixel patching already happened
     // inside the TAE — so this is a reshape, not a fold. Token order is
     // t-major, then h, then w, which is what the position grid below must match.
-    auto tok = latent.permute({0, 1, 3, 4, 2}).reshape({B, T * h * w, C}).contiguous();
+    auto tok = fb::reshape(latent.permute({0, 1, 3, 4, 2}), {B, L, C}).contiguous();
 
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(latent.device());
-    auto ti = torch::arange(T, opt).view({T, 1, 1}).expand({T, h, w}).reshape({-1});
-    auto hi = torch::arange(h, opt).view({1, h, 1}).expand({T, h, w}).reshape({-1});
-    auto wi = torch::arange(w, opt).view({1, 1, w}).expand({T, h, w}).reshape({-1});
+    const auto axis = [&](const plan::Dim& n, const plan::Shape& at) {
+        return fb::reshape(fb::expand(fb::view(fb::arange(n, opt), at), {T, h, w}), {L});
+    };
+    auto ti = axis(T, {T, 1, 1});
+    auto hi = axis(h, {1, h, 1});
+    auto wi = axis(w, {1, 1, w});
     return {tok, torch::stack({ti, hi, wi}, 0)};
 }
 
-torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, int64_t T, int64_t h, int64_t w) {
+torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, const plan::Dim& T, const plan::Dim& h, const plan::Dim& w) {
     TORCH_CHECK(tokens.dim() == 3, "ltx_unpatchify expects [B,L,C]");
-    const int64_t B = tokens.size(0), C = tokens.size(2);
-    TORCH_CHECK(tokens.size(1) == T * h * w,
-                "ltx_unpatchify: token count ", tokens.size(1), " != T*h*w = ", T * h * w);
-    return tokens.view({B, T, h, w, C}).permute({0, 1, 4, 2, 3}).contiguous();
+    const auto B = fb::dim(tokens, 0), C = fb::dim(tokens, 2);
+    TORCH_CHECK(fb::dim(tokens, 1) == T * h * w, "ltx_unpatchify: tokens ", fb::sizes_text(tokens),
+                " are not T*h*w");
+    return fb::view(tokens, {B, T, h, w, C}).permute({0, 1, 4, 2, 3}).contiguous();
 }
 
 
@@ -478,6 +483,23 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
     return g;
 }
 
+std::vector<double> LtxPipeline::stage_sigmas(const GenerateParams& req, const Geometry& geo, bool refining) {
+    if (refining) return ltx_refine_sigmas();
+    // Ladder parameters come from [ltx] now rather than being hardcoded to
+    // the distilled checkpoint's values -- the Sulphur-2 dev model wants
+    // base_shift 0.8 / max_shift 2.72 / terminal 0.0 against the distill's
+    // 0.95 / 2.05 / 0.1, and using one set for the other is a real quality
+    // change, not a rounding difference. See config.hpp.
+    const auto& lt = runtime_tuning();
+    return ltx_sigmas(req.steps, geo.base_tokens(), lt.ltx_sched_base_shift, lt.ltx_sched_max_shift,
+                      lt.ltx_sched_stretch, lt.ltx_sched_terminal,
+                      /*manual_8step_ladder=*/!ltx_scheduler_is_ltxv(req.scheduler));
+}
+
+LtxPipeline::LatentDims LtxPipeline::LatentDims::of(const Geometry& geo) {
+    return {geo.lt, geo.lh, geo.lw, geo.blh, geo.blw, LtxAudioGeom::num_latents(geo.frames, geo.fps)};
+}
+
 // ---- component residency -------------------------------------------------
 
 // Guard a SHARED per-card module across a forward, on the GPU as well as the
@@ -512,13 +534,6 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
 // the components every lane SHARES.
 // Now foxburrow::record_module_stream in shared_module_guard.hpp.
 
-static std::string shape_str(const torch::Tensor& t) {
-    std::string s = "[";
-    for (int64_t i = 0; i < t.dim(); ++i)
-        s += (i ? "," : "") + std::to_string(t.size(i));
-    return s + "]";
-}
-
 // STAGE FINGERPRINT — the diagnostic this pipeline did not have.
 //
 // Every corruption hunt so far has been run off stage DURATIONS, which is
@@ -529,13 +544,13 @@ static std::string shape_str(const torch::Tensor& t) {
 // Boundary validation is one fixed-size flag; no whole-clip casts, masks or
 // variable reductions may add undeclared storage to a completed stage.
 void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& tensor, TenantId token) const {
-    if (!tensor.defined() || tensor.numel() == 0)
+    if (!tensor.defined() || fb::numel(tensor) == 0)
         throw std::runtime_error(std::string("LTX stage produced no tensor: ") + stage);
     auto flag = torch::full({1}, INT_MAX, tensor.options().dtype(torch::kInt32));
     fp8::nan_flag_first(tensor, 0, flag);
     if (transfer_prepared_scalar<int>(flag) != INT_MAX)
         throw std::runtime_error(std::string("LTX stage produced non-finite values: ") + stage);
-    spdlog::info("[ltx-output] lane={} stage={} shape={} token={}", lane_slot(), stage, shape_str(tensor), token);
+    spdlog::info("[ltx-output] lane={} stage={} shape={} token={}", lane_slot(), stage, fb::sizes_text(tensor), token);
 }
 
 // SharedModuleGuard is now foxburrow::SharedModuleGuard (shared_module_guard.cpp).
@@ -768,10 +783,9 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req,
             negative_video = std::move(context);
             negative_audio = encoder->encode_audio(hidden, dtype_, &projections);
         }
-        const auto tokens = std::max(video.size(1), negative_video.size(1));
-        const auto pad = [tokens](const torch::Tensor& tensor) {
-            return tensor.size(1) == tokens ? tensor
-                : torch::constant_pad_nd(tensor, {0, 0, 0, tokens - tensor.size(1)}, 0.0);
+        const auto tokens = plan::max(fb::dim(video, 1), fb::dim(negative_video, 1));
+        const auto pad = [&tokens](const torch::Tensor& tensor) {
+            return fb::dim(tensor, 1) == tokens ? tensor : fb::pad(tensor, {0, 0, 0, tokens - fb::dim(tensor, 1)});
         };
         video = torch::cat({pad(video), pad(negative_video)}, 0);
         audio = torch::cat({pad(audio), pad(negative_audio)}, 0);
@@ -808,7 +822,9 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
 // reference exactly (round((old - old*(new_aspect/old_aspect))/2), symmetric),
 // because an off-by-one here shifts the framing of every generated clip.
 torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, int64_t out_w) {
-    const int64_t old_h = src.size(0), old_w = src.size(1);
+    // (the host picture's sizes, before any stage: plain numbers)
+    const auto src_sizes = fb::weight_sizes(src);
+    const int64_t old_h = src_sizes.at(0), old_w = src_sizes.at(1);
     const double old_aspect = static_cast<double>(old_w) / static_cast<double>(old_h);
     const double new_aspect = static_cast<double>(out_w) / static_cast<double>(out_h);
 
@@ -819,7 +835,7 @@ torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, in
         y = std::llround((old_h - old_h * (old_aspect / new_aspect)) / 2.0);
 
     auto cropped = src.narrow(0, y, old_h - y * 2).narrow(1, x, old_w - x * 2).contiguous();
-    if (cropped.size(0) == out_h && cropped.size(1) == out_w) return cropped;
+    if (const auto sizes = fb::weight_sizes(cropped); sizes.at(0) == out_h && sizes.at(1) == out_w) return cropped;
 
     // Bilinear, matching the reference's upscale_method. Not lanczos: a sharper
     // kernel leaves ringing the model reads as detail and animates.
@@ -846,7 +862,8 @@ torch::Tensor ltx_prepare_pixels(torch::Tensor decoded, const LtxImagePreparatio
     ImagePreparationGraph& graph) {
     auto image = to_rgb_hwc(std::move(decoded));
     image = ltx_center_crop_resize(image, plan.height, plan.width);
-    if (image.size(0) != plan.final_height || image.size(1) != plan.final_width) {
+    if (const auto sizes = fb::weight_sizes(image);   // (the host picture's)
+        sizes.at(0) != plan.final_height || sizes.at(1) != plan.final_width) {
         image = graph.resize(image, plan.final_height, plan.final_width);
     }
     auto normalized = image.permute({2, 0, 1}).to(torch::kFloat32);
@@ -885,7 +902,7 @@ LtxImagePreparationPlan LtxPipeline::plan_image(const GenerateParams& req, const
     ImagePreparationGraph graph(trace);
     const auto decoded = graph.decode(req.init_image, plan.decode);
     auto output = ltx_prepare_pixels(decoded, plan, graph);
-    plan.destination_bytes = HostWeightSlab::aligned_bytes(output.nbytes());
+    plan.destination_bytes = HostWeightSlab::aligned_bytes(fb::weight_bytes(output));
     plan.peak_bytes = graph.peak_bytes();
     return plan;
 }
@@ -923,9 +940,9 @@ std::shared_ptr<const PreparedLtxImage> LtxPipeline::prepare_image(
 torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams&, const Geometry& geo,
                                               const torch::Tensor& image) {
     torch::NoGradGuard no_grad;
-    if (image.device() != device_ || image.scalar_type() != dtype_ ||
-        image.sizes() != torch::IntArrayRef({1, 1, 3, geo.lh * 32, geo.lw * 32}))
-        throw std::logic_error("LTX image encode requires its prepared stage input");
+    TORCH_CHECK(image.device() == device_ && image.scalar_type() == dtype_ &&
+                image.sizes() == torch::IntArrayRef({1, 1, 3, geo.lh * 32, geo.lw * 32}),
+                "LTX image encode requires its prepared stage input");
     set_stage_model(ltx_vae_path().filename().string());
     struct Release { LtxPipeline& pipeline; ~Release() { pipeline.unload_tae(); } } release{*this};
     auto vae = load_tae();
@@ -945,7 +962,7 @@ torch::Tensor ltx_guidance_std_ratio(const torch::Tensor& conditional, const tor
         auto centered = dense - mean;
         centered.square_();
         return (reduce_fp32(centered, -1, Fp32Reduction::Sum) /
-            static_cast<double>(std::max<std::int64_t>(1, input.numel() - 1))).sqrt();
+            plan::max(plan::Dim(1), fb::numel(input) - plan::Dim(1)).scalar().as_double()).sqrt();
     };
     const auto predicted_std = standard_deviation(predicted);
     const auto conditional_std = standard_deviation(conditional);
@@ -977,7 +994,7 @@ LtxLatentStatistics read_ltx_latent_statistics(const std::filesystem::path& path
         file.read(static_cast<char*>(raw.data_ptr()), static_cast<std::streamsize>(entry->bytes));
         if (!file) throw std::runtime_error("ltx: short read of '" + key + "' in " + path.string());
         auto value = raw.to(torch::kFloat32);
-        if (value.numel() != LtxVideoVAEImpl::kLatentChannels)
+        if (fb::weight_numel(value) != LtxVideoVAEImpl::kLatentChannels)
             throw std::runtime_error("ltx: '" + key + "' in " + path.string() + " is not one value per latent channel");
         return value;
     };
@@ -991,7 +1008,7 @@ std::pair<torch::Tensor, torch::Tensor> ltx_latent_statistics(const std::filesys
     std::error_code error;
     const auto statistics = cache.get(path, [](const std::filesystem::path& file) {
         auto read = std::make_shared<const LtxLatentStatistics>(read_ltx_latent_statistics(file));
-        const auto bytes = read->mean.nbytes() + read->std.nbytes();
+        const auto bytes = fb::weight_bytes(read->mean) + fb::weight_bytes(read->std);
         return VersionedFileCache<LtxLatentStatistics>::Loaded{std::move(read), bytes};
     }, &error);
     if (!statistics) throw std::runtime_error("ltx: cannot read " + path.string() + " (" + error.message() + ")");
@@ -1009,28 +1026,30 @@ LtxPipeline::Refine LtxPipeline::load_refine(const ModelSource& vae, torch::Devi
     return refine;
 }
 
-torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry& geo,
+torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry& geo, const LatentDims& dims,
     const torch::Tensor& ctx, const torch::Tensor& cond, LtxDiT& dit,
     torch::Device device, c10::ScalarType dtype, const Refine* refine) {
     torch::NoGradGuard no_grad;
     const int64_t C = LtxVideoVAEImpl::kLatentChannels;
+    using plan::Dim;
     const bool two_stage = geo.two_stage();
     if (two_stage && (!refine || !refine->upsampler))
         throw std::logic_error("ltx: a two-stage request reached the sampler without its upsampler");
 
     // Unpack the guide (see stage_image_encode): the base stage's, and for a
     // two-stage request the full-size one after it.
-    const auto unpack_guide = [&](int64_t offset, int64_t h, int64_t w) {
-        const int64_t n = h * w;
-        return cond.narrow(0, offset, C * n).view({1, 1, C, h, w})
-                   .permute({0, 1, 3, 4, 2}).reshape({1, n, C}).to(torch::kFloat32);
+    const auto unpack_guide = [&](const Dim& offset, const Dim& h, const Dim& w) {
+        const auto n = h * w;
+        return fb::reshape(fb::view(fb::narrow(cond, 0, offset, n * C), {1, 1, C, h, w})
+                   .permute({0, 1, 3, 4, 2}), {1, n, C}).to(torch::kFloat32);
     };
     torch::Tensor base_guide, full_guide;
-    if (cond.defined() && cond.numel() > 0) {
-        const int64_t nb = C * geo.blh * geo.blw, nf = two_stage ? C * geo.lh * geo.lw : 0;
-        TORCH_CHECK(cond.numel() == nb + nf, "ltx: packed guide size mismatch");
-        base_guide = unpack_guide(0, geo.blh, geo.blw);
-        if (two_stage) full_guide = unpack_guide(nb, geo.lh, geo.lw);
+    if (cond.defined() && fb::numel(cond) > 0) {
+        const auto nb = dims.blh * dims.blw * C;
+        const auto nf = two_stage ? dims.lh * dims.lw * C : Dim(0);
+        TORCH_CHECK(fb::numel(cond) == nb + nf, "ltx: packed guide size mismatch");
+        base_guide = unpack_guide(0, dims.blh, dims.blw);
+        if (two_stage) full_guide = unpack_guide(nb, dims.lh, dims.lw);
     }
 
     int64_t seed = req.seed;
@@ -1047,7 +1066,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
     auto c  = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();
     auto ac = packed.narrow(2, LtxTextEncoderImpl::kContextDim, kLtxAudioDim).contiguous();
     // Two context rows means stage_text_encode built a negative branch for us.
-    const bool  do_cfg    = (c.size(0) > 1);
+    const bool  do_cfg    = fb::raw_size(c, 0) > 1;   // (the context's rows: the key's)
     const double cfg_scale = static_cast<double>(req.cfg_scale);
     torch::Tensor latent, ax;
 
@@ -1056,8 +1075,8 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
     // the full size (Lightricks' two-stage blueprint).
     for (int stage = 0; stage < (two_stage ? 2 : 1); ++stage) {
         const bool refining = stage == 1;
-        const int64_t sh = refining ? geo.lh : geo.blh, sw = refining ? geo.lw : geo.blw;
-        const int64_t n_base = geo.lt > 0 ? sh * sw : 0;
+        const auto sh = refining ? dims.lh : dims.blh, sw = refining ? dims.lw : dims.blw;
+        const auto n_base = geo.lt > 0 ? sh * sw : Dim(0);
         const auto& g_base = refining ? full_guide : base_guide;
         const auto audio_options = torch::TensorOptions().device(device).dtype(torch::kFloat32);
         // Variation seed via the shared helper, as every other family does.
@@ -1067,25 +1086,16 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
         // latent is blended: the audio latents below are denoised alongside and
         // then discarded, so a variation on them would change nothing visible.
         auto x5 = refining
-            ? torch::randn({1, geo.lt, C, sh, sw}, gen, audio_options)
+            ? fb::randn({1, dims.lt, C, sh, sw}, gen, audio_options)
             : foxburrow::build_init_noise_for(
-                  gen, req.subseed, req.subseed_strength, {1, geo.lt, C, sh, sw}, device);
+                  gen, req.subseed, req.subseed_strength, {1, dims.lt, C, sh, sw}, device);
         auto tok = ltx_patchify(x5.to(dtype));
         auto x = tok.tokens.to(torch::kFloat32);
 
         const auto& lt = runtime_tuning();
         const bool use_ltxv = ltx_scheduler_is_ltxv(req.scheduler);
-        // Ladder parameters come from [ltx] now rather than being hardcoded to
-        // the distilled checkpoint's values -- the Sulphur-2 dev model wants
-        // base_shift 0.8 / max_shift 2.72 / terminal 0.0 against the distill's
-        // 0.95 / 2.05 / 0.1, and using one set for the other is a real quality
-        // change, not a rounding difference. See config.hpp.
         // The refinement runs the blueprint's own three steps from 0.85.
-        const auto sig = refining ? ltx_refine_sigmas()
-                                  : ltx_sigmas(req.steps, geo.base_tokens(),
-                                               lt.ltx_sched_base_shift, lt.ltx_sched_max_shift,
-                                               lt.ltx_sched_stretch, lt.ltx_sched_terminal,
-                                               /*manual_8step_ladder=*/!use_ltxv);
+        const auto sig = stage_sigmas(req, geo, refining);
         const int steps = static_cast<int>(sig.size()) - 1;
 
         if (refining) {
@@ -1101,7 +1111,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
             x = x * sig.front() + up * (1.0 - sig.front());
             // The sound latents are carried the same way: the base stage's,
             // with noise mixed back in.
-            ax = torch::randn(ax.sizes(), gen, audio_options) * sig.front() + ax * (1.0 - sig.front());
+            ax = fb::randn(fb::shape(ax), gen, audio_options) * sig.front() + ax * (1.0 - sig.front());
             spdlog::info("[ltx] second stage: latent {}x{} -> {}x{}, {} steps from sigma {}",
                          geo.blh, geo.blw, sh, sw, steps, sig.front());
         } else {
@@ -1110,8 +1120,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
             // cross-attention residual into the video stream, and running it with a
             // dead audio input costs the video its per-frame temporal anchor —
             // which is what made subjects twitch in place instead of moving.
-            ax = torch::randn({1, LtxAudioGeom::num_latents(geo.frames, geo.fps),
-                               LtxAudioGeom::kFeatures}, gen, audio_options);
+            ax = fb::randn({1, dims.audio, LtxAudioGeom::kFeatures}, gen, audio_options);
         }
 
         const double gm = 1.0 - kGuideStrength;
@@ -1161,7 +1170,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
             auto x_in = x;
             if (g_base.defined()) {
                 x_in = x.clone();
-                x_in.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
+                fb::narrow(x_in, 1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             }
             // [ltx] audio = false runs the video-only forward, for isolating
             // whether the audio stream is what destabilises long clips.
@@ -1172,7 +1181,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
                 auto xb0 = do_cfg ? torch::cat({x_in, x_in}, 0) : x_in;
                 auto v0 = dit->forward(xb0.to(dtype), c, s_i, tok.pos,
                                        static_cast<double>(geo.fps),
-                                       g_base.defined() ? n_base : 0,
+                                       g_base.defined() ? n_base : Dim(0),
                                        (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
                 if (do_cfg) {
                     auto v_c = v0.narrow(0, 0, 1), v_u = v0.narrow(0, 1, 1);
@@ -1185,7 +1194,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
                 }
                 auto den0 = x_in - v0 * s_i;
                 if (g_base.defined())
-                    den0.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
+                    fb::narrow(den0, 1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
                 if (s_n <= 0.0) { x = den0; }
                 else {
                     const auto a0 = ltx_ancestral_step(s_i, s_n, ltx_eta_for(req));
@@ -1200,7 +1209,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
             auto axb = do_cfg ? torch::cat({ax, ax}, 0)     : ax;
             auto r = dit->forward_av_graphed(xb.to(dtype), axb.to(dtype), c, ac, s_i, tok.pos,
                                              static_cast<double>(geo.fps),
-                                             g_base.defined() ? n_base : 0,
+                                             g_base.defined() ? n_base : Dim(0),
                                              (1.0 - kGuideStrength) * s_i);
             auto v = r.first.to(torch::kFloat32);
             if (do_cfg) {
@@ -1237,7 +1246,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
             }
             auto den = x_in - v * s_i;
             if (g_base.defined())
-                den.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
+                fb::narrow(den, 1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             if (s_n <= 0.0) { x = den; }
             else {
                 const auto a = ltx_ancestral_step(s_i, s_n, ltx_eta_for(req));
@@ -1250,7 +1259,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
             spdlog::info("[ltx] fbcache: skipped {}/{} steps ({}% of the stack avoided)",
                          fbcache_.skipped, steps,
                          steps > 0 ? fbcache_.skipped * 100 / steps : 0);
-        latent = ltx_unpatchify(x.to(dtype), geo.lt, sh, sw);
+        latent = ltx_unpatchify(x.to(dtype), dims.lt, sh, sw);
     }
 
     return latent;
@@ -1273,7 +1282,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     std::optional<Refine> refine;
     if (geo.two_stage())
         refine = load_refine(bundle_.vae ? bundle_.vae : ModelSource(ltx_vae_path()), device_, dtype_);
-    auto latent = sample_dit(req, geo, ctx, cond, dit, device_, dtype_, refine ? &*refine : nullptr);
+    auto latent = sample_dit(req, geo, LatentDims::of(geo), ctx, cond, dit, device_, dtype_, refine ? &*refine : nullptr);
     dit->publish_graph_residency();
     fingerprint("dit_sample/latent", latent, dit_token_);
     return latent;

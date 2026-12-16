@@ -142,7 +142,7 @@ struct LtxTokens {
 LtxTokens ltx_patchify(const torch::Tensor& latent);
 
 // Inverse: [B, L, C] -> [B,T,C,h,w].
-torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, int64_t T, int64_t h, int64_t w);
+torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, const plan::Dim& T, const plan::Dim& h, const plan::Dim& w);
 
 // Directory holding the four LTX files ([dirs].ltx). Set once from main().
 void set_ltx_dir(const std::filesystem::path& p);
@@ -201,6 +201,15 @@ public:
         bool two_stage() const { return blh != lh || blw != lw; }
     };
     static Geometry geometry_for(const GenerateParams& req);
+    // The sampler's sizes as Dims (sample_dit): the job's Geometry at run time (of), a plan's symbols inside its
+    // trace. lt, lh, lw: the latent; blh, blw: the base pass's; audio: the audio latents.
+    struct LatentDims {
+        plan::Dim lt, lh, lw, blh, blw, audio;
+        static LatentDims of(const Geometry& geo);
+    };
+    // One stage's sigma ladder (sample_dit's): the base stage's from [ltx] and the base token count, the
+    // refinement's fixed.
+    static std::vector<double> stage_sigmas(const GenerateParams& req, const Geometry& geo, bool refining);
 
     // ──────────────────────── stage entry points ────────────────────────
     torch::Tensor stage_text_encode(const GenerateParams& req,
@@ -246,7 +255,8 @@ public:
     };
     static Refine load_refine(const ModelSource& vae, torch::Device device, c10::ScalarType dtype);
     // `refine`: required for a two-stage geometry, unused otherwise.
-    static torch::Tensor sample_dit(const GenerateParams& req, const Geometry& geo,
+    // `dims`: the sizes every tensor is made at (geo's numbers decide only the schedule and the logs).
+    static torch::Tensor sample_dit(const GenerateParams& req, const Geometry& geo, const LatentDims& dims,
         const torch::Tensor& ctx, const torch::Tensor& cond, LtxDiT& dit,
         torch::Device device, c10::ScalarType dtype, const Refine* refine = nullptr);
     torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,

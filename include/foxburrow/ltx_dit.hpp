@@ -3,6 +3,7 @@
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/content_key.hpp"
+#include "foxburrow/plan_dim.hpp"
 #include <atomic>
 #include <shared_mutex>
 
@@ -148,7 +149,7 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
                           const torch::Tensor& ts, const torch::Tensor& prompt_ts,
                           const std::vector<torch::Tensor>& pe,
-                          int64_t cond_tokens);
+                          const plan::Dim& cond_tokens);
 
     // Joint audio+video step. Returns {vx, ax}. `av` carries the cross-modal
     // adaLN vectors and rotaries.
@@ -164,7 +165,7 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
                const torch::Tensor& v_context, const torch::Tensor& a_context,
                const torch::Tensor& ts, const torch::Tensor& prompt_ts,
                const std::vector<torch::Tensor>& pe, const AVArgs& av,
-               int64_t cond_tokens);
+               const plan::Dim& cond_tokens);
 
     LtxAttention attn1{nullptr}, attn2{nullptr};
     nn::Linear   ff_in{nullptr}, ff_out{nullptr};
@@ -225,15 +226,6 @@ public:
 
     // [B, T, dim] -> [B, max(T, 1024), dim]
     torch::Tensor forward(const torch::Tensor& context);
-    // Joint audio+video forward. `ax` is [B, La, 128] patchified audio latent
-    // and `a_context` the 2048-wide audio text context. Returns {v_out, a_out}
-    // in latent space. Audio is discarded by the caller, but running it is what
-    // gives the video stream its per-frame temporal anchor via a2v.
-    std::pair<torch::Tensor, torch::Tensor>
-    forward_av(const torch::Tensor& x, const torch::Tensor& ax,
-               const torch::Tensor& v_context, const torch::Tensor& a_context,
-               double sigma, const torch::Tensor& pos, double frame_rate,
-               int64_t cond_tokens = 0, double cond_sigma = 0.0);
 
     // Cold-path loader (the connector has a builder, so restores never run
     // this): reads the transient file the pipeline opened for this call.
@@ -281,7 +273,7 @@ public:
     // whole clip with it.
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
                           double sigma, const torch::Tensor& pos, double frame_rate = 25.0,
-                          int64_t cond_tokens = 0, double cond_sigma = 0.0);
+                          const plan::Dim& cond_tokens = 0, double cond_sigma = 0.0);
 
     // Joint audio+video forward. `ax` is [B, La, 128] patchified audio latent
     // and `a_context` the 2048-wide audio text context. Returns {v_out, a_out}
@@ -291,7 +283,7 @@ public:
     forward_av(const torch::Tensor& x, const torch::Tensor& ax,
                const torch::Tensor& v_context, const torch::Tensor& a_context,
                double sigma, const torch::Tensor& pos, double frame_rate,
-               int64_t cond_tokens = 0, double cond_sigma = 0.0,
+               const plan::Dim& cond_tokens = 0, double cond_sigma = 0.0,
                // When defined, a [2] f32 GPU tensor {cond_sigma*1000, sigma*1000}
                // is read INSTEAD of materialising the timesteps from the scalar
                // args — the one op that made the forward un-capturable. Set only
@@ -309,7 +301,7 @@ public:
     forward_av_graphed(const torch::Tensor& x, const torch::Tensor& ax,
                        const torch::Tensor& v_context, const torch::Tensor& a_context,
                        double sigma, const torch::Tensor& pos, double frame_rate,
-                       int64_t cond_tokens, double cond_sigma);
+                       const plan::Dim& cond_tokens, double cond_sigma);
 
     // Resident (non-block) parameters from `f` -- the file on the cold load,
     // the host master on every re-materialise (same code either way). `path`

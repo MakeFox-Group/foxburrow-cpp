@@ -10,6 +10,7 @@
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/module_load.hpp"  // begin_weight_fill -- contiguous DiT slot
 #include "foxburrow/nvfp4.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/sage_attention.hpp"   // SageAttention2++ for video self-attn
 #include "foxburrow/fbcache.hpp"          // First-Block-Cache (dev schedule only)
@@ -45,6 +46,8 @@
 
 namespace foxburrow {
 
+using plan::Dim;
+
 namespace {
 
 // RMS norm with a learned gain, no bias — comfy.ldm.common_dit.rms_norm plus the
@@ -74,9 +77,9 @@ torch::Tensor rms_norm_plain(const torch::Tensor& x, double eps) {
 torch::Tensor apply_rope_interleaved(const torch::Tensor& x,
                                      const torch::Tensor& cos_f,
                                      const torch::Tensor& sin_f) {
-    auto pairs = x.reshape({x.size(0), x.size(1), x.size(2) / 2, 2});
+    auto pairs = fb::reshape(x, {fb::dim(x, 0), fb::dim(x, 1), plan::floordiv(fb::dim(x, 2), 2), 2});
     auto t1 = pairs.select(-1, 0), t2 = pairs.select(-1, 1);
-    auto rot = torch::stack({-t2, t1}, -1).reshape(x.sizes());
+    auto rot = fb::reshape(torch::stack({-t2, t1}, -1), fb::shape(x));
     return x * cos_f + rot * sin_f;
 }
 
@@ -98,16 +101,69 @@ torch::Tensor feed_forward_by_tokens(nn::Linear& in, nn::Linear& out, const torc
         torch::gelu_(h, "tanh");
         return out->forward(h);
     };
-    if (y.dim() != 3 || y.size(1) <= kFeedForwardTokens) return whole(y);
-    const int64_t tokens = y.size(1);
+    if (fb::rank(y) != 3 || fb::dim(y, 1) <= kFeedForwardTokens) return whole(y);
+    const auto tokens = fb::dim(y, 1);
     torch::Tensor result;
-    for (int64_t at = 0; at < tokens; at += kFeedForwardTokens) {
-        const int64_t count = std::min(kFeedForwardTokens, tokens - at);
-        const auto part = whole(y.narrow(1, at, count).contiguous());
-        if (!result.defined()) result = torch::empty({y.size(0), tokens, part.size(2)}, part.options());
-        result.narrow(1, at, count).copy_(part);
-    }
+    fb::plan_chunks("ltx_feed_forward_tokens", tokens, kFeedForwardTokens, [&](const plan::Dim& at, const plan::Dim& count) {
+        const auto part = whole(fb::narrow(y, 1, at, count).contiguous());
+        if (!result.defined()) result = fb::empty({fb::dim(y, 0), tokens, fb::dim(part, 2)}, part.options());
+        fb::narrow(result, 1, at, count).copy_(part);
+    });
     return result;
+}
+
+// [rows, K] -> [B, rows, K], materialised: the adaLN vectors are the same for every row of the batch (CFG
+// batches cond and uncond), but the blocks reshape by B, so the rows have to exist.
+torch::Tensor expand_batch(const torch::Tensor& t, const Dim& B) {
+    const auto u = t.unsqueeze(0);
+    return fb::expand(u, {B, fb::dim(u, 1), fb::dim(u, 2)}).contiguous();
+}
+
+// The I2V token split. LTX conditions by masking the timestep: a modulation [B, rows, ...] has one row, or two
+// (row 0 the clean guide tokens', at the conditioning timestep; row 1 the live sigma's). With two, the leading
+// `n0` tokens of the video stream take row 0 and the rest row 1 (the guide is latent frame 0, a contiguous
+// prefix in the t-major token order, so slicing is exact). Two rows rather than the reference's per-token
+// table: at 720p that tensor is 389 MiB. One copy for the blocks' adaLN, the cross-modal modulation and the
+// output modulation.
+struct TokenRows {
+    Dim n0{0};
+    bool split = false;
+    // `whole_row`: the row an unsplit stream takes (the blocks' 0, the output modulation's last).
+    std::int64_t whole_row = 0;
+    TokenRows(std::int64_t rows, const Dim& cond_tokens, const Dim& tokens, std::int64_t whole = 0)
+        : n0(plan::min(cond_tokens, tokens)), whole_row(whole) {
+        split = rows > 1 && n0 > 0 && n0 < tokens;
+    }
+    // Parameter k of t4 [B, rows, K, D] at row r (the last row when t4 has fewer), shaped [B, 1, D].
+    static torch::Tensor row(const torch::Tensor& t4, int k, std::int64_t r) {
+        return t4.select(2, k).narrow(1, std::min(r, fb::raw_size(t4, 1) - 1), 1);
+    }
+    // f(part, row) over the stream's two parts, joined along the tokens; the whole stream at whole_row when
+    // not split.
+    template <class F> torch::Tensor apply(const torch::Tensor& y, F&& f) const {
+        if (!split) return f(y, whole_row);
+        return torch::cat({f(fb::narrow(y, 1, 0, n0), std::int64_t{0}),
+                           f(fb::narrow(y, 1, n0, fb::dim(y, 1) - n0), std::int64_t{1})}, 1);
+    }
+    // y * (1 + scale) + shift and y * gate, with parameters k of the modulation m [B, rows, K, D].
+    torch::Tensor affine(const torch::Tensor& y, const torch::Tensor& m, int kscale, int kshift) const {
+        return apply(y, [&](const torch::Tensor& part, std::int64_t r) {
+            return part * (1 + row(m, kscale, r)) + row(m, kshift, r);
+        });
+    }
+    torch::Tensor gate(const torch::Tensor& y, const torch::Tensor& m, int kgate) const {
+        return apply(y, [&](const torch::Tensor& part, std::int64_t r) { return part * row(m, kgate, r); });
+    }
+};
+
+// The DiT's output modulation (forward and forward_av): scale_shift_table[None, None] + the raw timestep
+// embedding (NOT the adaLN output, and NOT the table alone: without it the final projection is unmodulated),
+// split as the blocks are, an unsplit stream at the live sigma's row.
+torch::Tensor output_modulation(const torch::Tensor& xn, const torch::Tensor& table, const torch::Tensor& emb_ts,
+                                const Dim& cond_tokens) {
+    const auto ssv = table.to(xn.scalar_type()).unsqueeze(0).unsqueeze(0) + emb_ts.unsqueeze(2);   // [B,rows,2,dim]
+    const auto rows = fb::raw_size(ssv, 1);
+    return TokenRows(rows, cond_tokens, fb::dim(xn, 1), rows - 1).affine(xn, ssv, 1, 0);
 }
 
 }  // namespace
@@ -150,11 +206,11 @@ torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Ten
         k = apply_split_rope(k, pe[0], pe[1], heads_);
     }
 
-    const int64_t B = x.size(0), Lq = q.size(1), Lk = k.size(1);
+    const auto B = fb::dim(x, 0), Lq = fb::dim(q, 1), Lk = fb::dim(k, 1);
     const int64_t hd = dim_ / heads_;
-    auto qh = q.view({B, Lq, heads_, hd}).transpose(1, 2);
-    auto kh = k.view({B, Lk, heads_, hd}).transpose(1, 2);
-    auto vh = v.view({B, Lk, heads_, hd}).transpose(1, 2);
+    auto qh = fb::view(q, {B, Lq, heads_, hd}).transpose(1, 2);
+    auto kh = fb::view(k, {B, Lk, heads_, hd}).transpose(1, 2);
+    auto vh = fb::view(v, {B, Lk, heads_, hd}).transpose(1, 2);
     // SageAttention2++ (INT8-QK / FP8-PV) for SELF-attention only. That is the
     // long, unmasked half — the video stream against itself — where attention is
     // quadratic and dominates. Cross-attention here has a short text kv and is
@@ -186,7 +242,7 @@ torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Ten
     auto gates = 2.0 * torch::sigmoid(to_gate_logits->forward(x));   // [B,Lq,H]
     o = o * gates.unsqueeze(-1);
 
-    return to_out0->forward(o.reshape({B, Lq, dim_}));
+    return to_out0->forward(fb::reshape(o, {B, Lq, dim_}));
 }
 
 
@@ -205,16 +261,17 @@ torch::Tensor LtxAttentionImpl::forward_cross(const torch::Tensor& x,
     if (q_pe.size() == 2 && q_pe[0].defined()) q = apply_split_rope(q, q_pe[0], q_pe[1], heads_);
     if (k_pe.size() == 2 && k_pe[0].defined()) k = apply_split_rope(k, k_pe[0], k_pe[1], heads_);
 
-    const int64_t B = x.size(0), Lq = q.size(1), Lk = k.size(1);
-    const int64_t hd = q.size(2) / heads_;
-    auto qh = q.view({B, Lq, heads_, hd}).transpose(1, 2);
-    auto kh = k.view({B, Lk, heads_, hd}).transpose(1, 2);
-    auto vh = v.view({B, Lk, heads_, hd}).transpose(1, 2);
+    const auto B = fb::dim(x, 0), Lq = fb::dim(q, 1), Lk = fb::dim(k, 1);
+    const int64_t width = fb::raw_size(q, 2);   // (to_q's output width: the model's)
+    const int64_t hd = width / heads_;
+    auto qh = fb::view(q, {B, Lq, heads_, hd}).transpose(1, 2);
+    auto kh = fb::view(k, {B, Lk, heads_, hd}).transpose(1, 2);
+    auto vh = fb::view(v, {B, Lk, heads_, hd}).transpose(1, 2);
     auto o  = foxburrow::managed_attention(qh, kh, vh).transpose(1, 2);
 
     auto gates = 2.0 * torch::sigmoid(to_gate_logits->forward(x));
     o = o * gates.unsqueeze(-1);
-    return to_out0->forward(o.reshape({B, Lq, q.size(2)}));
+    return to_out0->forward(fb::reshape(o, {B, Lq, width}));
 }
 
 // ---------------------------------------------------------------------------
@@ -281,42 +338,19 @@ void LtxBlockImpl::reset() {
 torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                     const torch::Tensor& ts, const torch::Tensor& prompt_ts,
                                     const std::vector<torch::Tensor>& pe,
-                                    int64_t cond_tokens) {
+                                    const Dim& cond_tokens) {
     auto x = x_in;
-    const int64_t B = x.size(0), D = cfg_.dim;
+    const auto B = fb::dim(x, 0);
+    const int64_t D = cfg_.dim;
     const auto dt = x.scalar_type();
 
-    // ts is [B, Tt, 9*D]. Tt == 1 is the plain case (one timestep for the whole
-    // clip). Tt == 2 is I2V: row 0 is the CONDITIONING timestep (sigma 0) and
-    // row 1 the current sigma, and `cond_tokens` leading tokens take row 0.
-    //
-    // Two rows rather than a full per-token [B, L, 9*D] table, which is what the
-    // reference materialises: at 720p that tensor is 389 MiB and the DiT already
-    // peaks at 15.3 of 15.4 GiB. Only two distinct timesteps ever exist, and the
-    // conditioning tokens are a contiguous PREFIX (token order is t-major, so
-    // latent frame 0 is the first lh*lw tokens), so slicing is exact.
-    auto tsr = ts.view({B, ts.size(1), 9, D});
+    // ts is [B, Tt, 9*D]: one row, or the I2V pair (TokenRows).
+    auto tsr = fb::view(ts, {B, fb::dim(ts, 1), 9, D});
     auto sst = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);   // [1,1,9,D]
     auto m   = (sst + tsr.to(dt));
-    const int64_t Tt = m.size(1);
-    const int64_t n0 = std::min<int64_t>(cond_tokens, x.size(1));
-    const bool split = (Tt > 1 && n0 > 0 && n0 < x.size(1));
-
-    // param k for row r, shaped [B,1,D] so it broadcasts over a token slice.
-    auto P = [&](int k, int64_t r) { return m.select(2, k).narrow(1, std::min(r, Tt - 1), 1); };
-    // y*(1+scale)+shift, per-slice when the two halves carry different timesteps.
-    auto affine = [&](const torch::Tensor& y, int kscale, int kshift) {
-        if (!split) return y * (1 + P(kscale, 0)) + P(kshift, 0);
-        auto a = y.narrow(1, 0, n0) * (1 + P(kscale, 0)) + P(kshift, 0);
-        auto b = y.narrow(1, n0, y.size(1) - n0) * (1 + P(kscale, 1)) + P(kshift, 1);
-        return torch::cat({a, b}, 1);
-    };
-    auto gate = [&](const torch::Tensor& y, int kgate) {
-        if (!split) return y * P(kgate, 0);
-        auto a = y.narrow(1, 0, n0) * P(kgate, 0);
-        auto b = y.narrow(1, n0, y.size(1) - n0) * P(kgate, 1);
-        return torch::cat({a, b}, 1);
-    };
+    const TokenRows rows(fb::raw_size(m, 1), cond_tokens, fb::dim(x, 1));
+    const auto affine = [&](const torch::Tensor& y, int kscale, int kshift) { return rows.affine(y, m, kscale, kshift); };
+    const auto gate = [&](const torch::Tensor& y, int kgate) { return rows.gate(y, m, kgate); };
 
     // Self-attention with RoPE.
     x = x + gate(attn1->forward(affine(rms_norm_plain(x, cfg_.eps), 1, 0),
@@ -325,7 +359,7 @@ torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tens
     // Cross-attention with adaLN on BOTH sides: the query stream and the text
     // key/value stream are each modulated (apply_cross_attention_adaln).
     auto pst = prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);   // [1,1,2,D]
-    auto pm  = pst + prompt_ts.view({B, prompt_ts.size(1), 2, D}).to(dt);
+    auto pm  = pst + fb::view(prompt_ts, {B, fb::dim(prompt_ts, 1), 2, D}).to(dt);
     auto shift_kv = pm.select(2, 0), scale_kv = pm.select(2, 1);
     auto ctx_mod  = context * (1 + scale_kv) + shift_kv;
     x = x + gate(attn2->forward(affine(rms_norm_plain(x, cfg_.eps), 7, 6), ctx_mod, {}), 8);
@@ -346,9 +380,10 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
                          const torch::Tensor& v_context, const torch::Tensor& a_context,
                          const torch::Tensor& ts, const torch::Tensor& prompt_ts,
                          const std::vector<torch::Tensor>& pe, const AVArgs& av,
-                         int64_t cond_tokens) {
+                         const Dim& cond_tokens) {
     auto vx = vx_in, ax = ax_in;
-    const int64_t B = vx.size(0), D = cfg_.dim, AD = cfg_.audio_dim;
+    const auto B = fb::dim(vx, 0);
+    const int64_t D = cfg_.dim, AD = cfg_.audio_dim;
     const auto dt = vx.scalar_type();
 
     // ---- video self-attention + text cross-attention ------------------------
@@ -358,29 +393,16 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     // modulation straight onto [B,L,D] tokens is a shape error, not a silent
     // one -- I2V crashed outright until this used the same slicing.
     auto m = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)
-           + ts.view({B, ts.size(1), 9, D}).to(dt);
-    const int64_t Tt = m.size(1);
-    const int64_t n0 = std::min<int64_t>(cond_tokens, vx.size(1));
-    const bool split = (Tt > 1 && n0 > 0 && n0 < vx.size(1));
-    auto P = [&](int k, int64_t r) { return m.select(2, k).narrow(1, std::min(r, Tt - 1), 1); };
-    auto affine = [&](const torch::Tensor& y, int kscale, int kshift) {
-        if (!split) return y * (1 + P(kscale, 0)) + P(kshift, 0);
-        auto a = y.narrow(1, 0, n0) * (1 + P(kscale, 0)) + P(kshift, 0);
-        auto b = y.narrow(1, n0, y.size(1) - n0) * (1 + P(kscale, 1)) + P(kshift, 1);
-        return torch::cat({a, b}, 1);
-    };
-    auto gate = [&](const torch::Tensor& y, int kgate) {
-        if (!split) return y * P(kgate, 0);
-        auto a = y.narrow(1, 0, n0) * P(kgate, 0);
-        auto b = y.narrow(1, n0, y.size(1) - n0) * P(kgate, 1);
-        return torch::cat({a, b}, 1);
-    };
+           + fb::view(ts, {B, fb::dim(ts, 1), 9, D}).to(dt);
+    const TokenRows rows(fb::raw_size(m, 1), cond_tokens, fb::dim(vx, 1));
+    const auto affine = [&](const torch::Tensor& y, int kscale, int kshift) { return rows.affine(y, m, kscale, kshift); };
+    const auto gate = [&](const torch::Tensor& y, int kgate) { return rows.gate(y, m, kgate); };
 
     vx = vx + gate(attn1->forward(affine(rms_norm_plain(vx, cfg_.eps), 1, 0),
                                   torch::Tensor{}, pe), 2);
     {
         auto pst = prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);
-        auto pm  = pst + prompt_ts.view({B, prompt_ts.size(1), 2, D}).to(dt);
+        auto pm  = pst + fb::view(prompt_ts, {B, fb::dim(prompt_ts, 1), 2, D}).to(dt);
         auto ctx_mod = v_context * (1 + pm.select(2,1)) + pm.select(2,0);
         vx = vx + gate(attn2->forward(affine(rms_norm_plain(vx, cfg_.eps), 7, 6),
                                       ctx_mod, {}), 8);
@@ -388,9 +410,10 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
 
     // ---- audio self-attention + text cross-attention -----------------------
     torch::Tensor a_gate_mlp, a_scale_mlp, a_shift_mlp;
-    if (ax.numel() > 0) {
+    const bool audio = fb::numel(ax) > 0;
+    if (audio) {
         auto am = audio_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)
-                + av.a_ts.view({B, av.a_ts.size(1), 9, AD}).to(dt);
+                + fb::view(av.a_ts, {B, fb::dim(av.a_ts, 1), 9, AD}).to(dt);
         auto a_shift_msa = am.select(2,0), a_scale_msa = am.select(2,1), a_gate_msa = am.select(2,2);
         a_shift_mlp = am.select(2,3); a_scale_mlp = am.select(2,4); a_gate_mlp = am.select(2,5);
         auto a_shift_q = am.select(2,6), a_scale_q = am.select(2,7), a_gate_q = am.select(2,8);
@@ -399,7 +422,7 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
                       rms_norm_plain(ax, cfg_.eps) * (1 + a_scale_msa) + a_shift_msa,
                       torch::Tensor{}, av.a_pe) * a_gate_msa;
         auto apst = audio_prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);
-        auto apm  = apst + av.a_prompt_ts.view({B, av.a_prompt_ts.size(1), 2, AD}).to(dt);
+        auto apm  = apst + fb::view(av.a_prompt_ts, {B, fb::dim(av.a_prompt_ts, 1), 2, AD}).to(dt);
         auto actx = a_context * (1 + apm.select(2,1)) + apm.select(2,0);
         ax = ax + audio_attn2->forward(
                       rms_norm_plain(ax, cfg_.eps) * (1 + a_scale_q) + a_shift_q,
@@ -407,40 +430,29 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     }
 
     // ---- cross-modal: a2v feeds the VIDEO stream ---------------------------
-    if (ax.numel() > 0) {
+    if (audio) {
         auto vn = rms_norm_plain(vx, cfg_.eps);
-        // v_cross_ss/gate follow the video stream, so they carry the same row
-        // structure and need the same prefix slicing when a guide frame exists.
-        const int64_t Tv = av.v_cross_ss.size(1);
-        auto Pv = [&](const torch::Tensor& t4, int k, int64_t r) {
-            return t4.select(2, k).narrow(1, std::min(r, t4.size(1) - 1), 1);
-        };
-        (void)Tv;
+        // v_cross_ss/gate follow the video stream, so they take the same token
+        // split when a guide frame exists (their rows: TokenRows::row's clamp).
         auto an = rms_norm_plain(ax, cfg_.eps);
 
         auto vcs = sst_a2v_ca_video.narrow(0,0,4).to(dt).unsqueeze(0).unsqueeze(0)
-                 + av.v_cross_ss.view({B, av.v_cross_ss.size(1), 4, D}).to(dt);
+                 + fb::view(av.v_cross_ss, {B, fb::dim(av.v_cross_ss, 1), 4, D}).to(dt);
         auto acs = sst_a2v_ca_audio.narrow(0,0,4).to(dt).unsqueeze(0).unsqueeze(0)
-                 + av.a_cross_ss.view({B, av.a_cross_ss.size(1), 4, AD}).to(dt);
+                 + fb::view(av.a_cross_ss, {B, fb::dim(av.a_cross_ss, 1), 4, AD}).to(dt);
         // get_ada_values(...)[:2] is (scale, shift) — scale first.
-        auto v_scaled = split
-            ? torch::cat({vn.narrow(1, 0, n0) * (1 + Pv(vcs,0,0)) + Pv(vcs,1,0),
-                          vn.narrow(1, n0, vn.size(1) - n0) * (1 + Pv(vcs,0,1)) + Pv(vcs,1,1)}, 1)
-            : vn * (1 + Pv(vcs,0,0)) + Pv(vcs,1,0);
+        auto v_scaled = rows.affine(vn, vcs, 0, 1);
         auto a_scaled = an * (1 + acs.select(2,0)) + acs.select(2,1);
 
         auto a2v_out = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
         auto vgate4 = sst_a2v_ca_video.narrow(0,4,1).to(dt).unsqueeze(0).unsqueeze(0)
-                    + av.v_cross_gate.view({B, av.v_cross_gate.size(1), 1, D}).to(dt);
-        vx = vx + (split
-            ? torch::cat({a2v_out.narrow(1, 0, n0) * Pv(vgate4,0,0),
-                          a2v_out.narrow(1, n0, a2v_out.size(1) - n0) * Pv(vgate4,0,1)}, 1)
-            : a2v_out * Pv(vgate4,0,0));
+                    + fb::view(av.v_cross_gate, {B, fb::dim(av.v_cross_gate, 1), 1, D}).to(dt);
+        vx = vx + rows.gate(a2v_out, vgate4, 0);
 
         // v2a keeps the audio stream informed by the video.
         auto v2a_out = v2a_attn->forward_cross(a_scaled, v_scaled, av.a_cross_pe, av.v_cross_pe);
         auto agate = sst_a2v_ca_audio.narrow(0,4,1).to(dt).unsqueeze(0)
-                   + av.a_cross_gate.view({B, av.a_cross_gate.size(1), 1, AD}).to(dt).select(2,0);
+                   + fb::view(av.a_cross_gate, {B, fb::dim(av.a_cross_gate, 1), 1, AD}).to(dt).select(2,0);
         ax = ax + v2a_out * agate;
     }
 
@@ -450,7 +462,7 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
         // The video FF at ff inner 16384, the widest tensor in the block.
         vx = vx + gate(feed_forward_by_tokens(ff_in, ff_out, y), 5);
     }
-    if (ax.numel() > 0) {
+    if (audio) {
         auto y = rms_norm_plain(ax, cfg_.eps);
         y = y * (1 + a_scale_mlp) + a_shift_mlp;
         auto h = audio_ff_in->forward(y);
@@ -496,7 +508,7 @@ LtxConnectorImpl::LtxConnectorImpl(const LtxDiTConfig& cfg, int64_t dim, bool au
 
 torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
     torch::NoGradGuard ng;
-    const int64_t B = context.size(0), T = context.size(1);
+    const auto B = fb::dim(context, 0), T = fb::dim(context, 1);
     const auto dt = context.scalar_type();
     auto x = context;
 
@@ -504,19 +516,19 @@ torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
     // own min_length of 1024 this appends nothing — but a shorter context would
     // silently change sequence length without it, so the rule is implemented
     // rather than assumed away.
-    if (learnable_registers.defined() && learnable_registers.numel() > 0) {
-        const int64_t nreg = learnable_registers.size(0);
-        const int64_t target = std::max<int64_t>(1024, T);
-        const int64_t dup = (target + nreg - 1) / nreg;
+    if (learnable_registers.defined() && fb::weight_numel(learnable_registers) > 0) {
+        const auto nreg = fb::weight_sizes(learnable_registers).at(0);
+        const auto target = plan::max(Dim(1024), T);
+        const auto dup = plan::ceildiv(target, nreg);
         if (dup * nreg > T) {
-            auto tiled = learnable_registers.to(dt).repeat({dup, 1});
-            auto tail  = tiled.narrow(0, T, tiled.size(0) - T).unsqueeze(0).repeat({B, 1, 1});
+            auto tiled = fb::repeat(learnable_registers.to(dt), {dup, 1});
+            auto tail  = fb::repeat(fb::narrow(tiled, 0, T, dup * nreg - T).unsqueeze(0), {B, 1, 1});
             x = torch::cat({x, tail}, 1);
         }
     }
 
     // 1D rotary over the token index, max_pos 4096.
-    auto frac = (torch::arange(x.size(1),
+    auto frac = (fb::arange(fb::dim(x, 1),
                      torch::TensorOptions().dtype(torch::kFloat64).device(x.device())) / 4096.0)
                     .unsqueeze(1);
     auto pe = ltx_split_rope(frac, dim_, audio_ ? cfg_.audio_heads : cfg_.num_heads,
@@ -538,7 +550,7 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         bind_inference_tensor(dst, at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
         const auto& source = f.materialize_ready(key, dtype);
-        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), source.nbytes(),
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), source.data_ptr(), fb::weight_bytes(source),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
@@ -546,7 +558,7 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
     auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
         const torch::Tensor& ready = f.materialize_ready(key, dt);
         if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(
-            dst.data_ptr(), ready.data_ptr(), ready.nbytes(),
+            dst.data_ptr(), ready.data_ptr(), fb::weight_bytes(ready),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -634,7 +646,7 @@ void LtxConnectorImpl::load(const WeightSource& f, torch::Device device, c10::Sc
         } else {
             put(l->weight, wk);
         }
-        if (l->bias.defined() && l->bias.numel() > 0) put(l->bias, P + base + ".bias");
+        if (l->bias.defined() && fb::weight_numel(l->bias) > 0) put(l->bias, P + base + ".bias");
     };
 
     put(learnable_registers, P + "learnable_registers");
@@ -744,8 +756,8 @@ LtxDiTConfig LtxDiTImpl::config_from(const WeightSource& f) {
 std::vector<torch::Tensor> ltx_split_rope(const torch::Tensor& fractional, int64_t inner_dim,
                                           int heads, double theta, torch::Device dev,
                                           c10::ScalarType dt) {
-    const int64_t n_dims = fractional.size(1);
-    const int64_t L      = fractional.size(0);
+    const int64_t n_dims = fb::raw_size(fractional, 1);   // (the rotary's axes: 3 for video, 1 for time)
+    const auto L         = fb::dim(fractional, 0);
     const int64_t n_freq = inner_dim / (2 * n_dims);
 
     auto f64 = torch::TensorOptions().dtype(torch::kFloat64).device(dev);
@@ -755,28 +767,29 @@ std::vector<torch::Tensor> ltx_split_rope(const torch::Tensor& fractional, int64
     // freqs[l, f, d] = indices[f] * (fractional[l,d]*2 - 1)
     auto frac = (fractional.to(f64) * 2.0 - 1.0).unsqueeze(-1);        // [L,n_dims,1]
     auto freqs = (frac * indices.view({1, 1, n_freq}))                 // [L,n_dims,n_freq]
-                     .transpose(-1, -2)                                 // [L,n_freq,n_dims]
-                     .reshape({L, n_freq * n_dims});
+                     .transpose(-1, -2);                                // [L,n_freq,n_dims]
+    freqs = fb::reshape(freqs, {L, n_freq * n_dims});
 
     auto cosf = torch::cos(freqs), sinf = torch::sin(freqs);
     const int64_t want = inner_dim / 2;
-    const int64_t pad  = want - freqs.size(1);
+    const int64_t pad  = want - n_freq * n_dims;
     if (pad > 0) {
-        cosf = torch::cat({torch::ones({L, pad}, f64), cosf}, -1);
-        sinf = torch::cat({torch::zeros({L, pad}, f64), sinf}, -1);
+        cosf = torch::cat({fb::ones({L, pad}, f64), cosf}, -1);
+        sinf = torch::cat({fb::zeros({L, pad}, f64), sinf}, -1);
     }
     const int64_t half_hd = want / heads;
-    return {cosf.reshape({L, heads, half_hd}).transpose(0, 1).to(dt).contiguous(),
-            sinf.reshape({L, heads, half_hd}).transpose(0, 1).to(dt).contiguous()};
+    return {fb::reshape(cosf, {L, heads, half_hd}).transpose(0, 1).to(dt).contiguous(),
+            fb::reshape(sinf, {L, heads, half_hd}).transpose(0, 1).to(dt).contiguous()};
 }
 
 // Rotate-half over each head's two halves (apply_split_rotary_emb).
 // x is [B, L, dim]; cos/sin are [heads, L, head_dim/2].
 torch::Tensor apply_split_rope(const torch::Tensor& x, const torch::Tensor& cos,
                                const torch::Tensor& sin, int heads) {
-    const int64_t B = x.size(0), L = x.size(1), dim = x.size(2);
+    const auto B = fb::dim(x, 0), L = fb::dim(x, 1);
+    const int64_t dim = fb::raw_size(x, 2);   // (the attention's width: the model's)
     const int64_t hd = dim / heads;
-    auto xh = x.view({B, L, heads, hd}).transpose(1, 2);               // [B,H,L,hd]
+    auto xh = fb::view(x, {B, L, heads, hd}).transpose(1, 2);          // [B,H,L,hd]
     auto c = cos.unsqueeze(0), s = sin.unsqueeze(0);                   // [1,H,L,hd/2]
     auto x1 = xh.narrow(-1, 0, hd / 2), x2 = xh.narrow(-1, hd / 2, hd / 2);
     // Write both halves straight into the destination with fused multiply-adds.
@@ -796,7 +809,7 @@ torch::Tensor apply_split_rope(const torch::Tensor& x, const torch::Tensor& cos,
     o1.addcmul_(x2, s, -1.0);                                          // x1*c - x2*s
     torch::mul_out(o2, x2, c);
     o2.addcmul_(x1, s, 1.0);                                           // x2*c + x1*s
-    return oh.transpose(1, 2).reshape({B, L, dim});
+    return fb::reshape(oh.transpose(1, 2), {B, L, dim});
 }
 
 // (t,h,w) latent indices -> the fractional coordinates the rotary consumes.
@@ -842,9 +855,9 @@ static int ltx_prefetch_depth(int cfg) { return cfg; }
 
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                   double sigma, const torch::Tensor& pos, double frame_rate,
-                                  int64_t cond_tokens, double cond_sigma) {
+                                  const Dim& cond_tokens, double cond_sigma) {
     const auto dt = x_in.scalar_type();
-    const int64_t B = x_in.size(0);
+    const auto B = fb::dim(x_in, 0);
 
     auto x = patchify_proj->forward(x_in);                        // [B,L,dim]
 
@@ -863,9 +876,8 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
     // is pulled over PCIe ONCE per step instead of once per branch. The timestep
     // is identical across the batch, so this is a broadcast -- but the blocks
     // reshape by B, so the rows have to actually be there.
-    auto ts = adaln_lin->forward(torch::silu(emb)).unsqueeze(0)
-                  .expand({B, -1, -1}).contiguous();               // [B,rows,9*dim]
-    auto emb_ts = emb.unsqueeze(0).expand({B, -1, -1}).contiguous();  // [B,rows,dim]
+    auto ts = expand_batch(adaln_lin->forward(torch::silu(emb)), B);   // [B,rows,9*dim]
+    auto emb_ts = expand_batch(emb, B);                               // [B,rows,dim]
     // The prompt stream runs its OWN adaLN (prompt_adaln_single) from the same
     // global timestep — compute_prompt_timestep takes a max over tokens, which
     // with one timestep for the whole clip is that value. Slicing the main adaLN
@@ -873,8 +885,8 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
     // compute_prompt_timestep takes the MAX over tokens; with the I2V pair
     // {0, sigma} that is sigma, so the prompt stream stays single-valued even
     // when the video stream is masked.
-    auto tmax = torch::full({B}, static_cast<float>(sigma * 1000.0),
-                            torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+    auto tmax = fb::full({B}, static_cast<float>(sigma * 1000.0),
+                         torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
     auto pemb = pts_lin2->forward(torch::silu(pts_lin1->forward(
                     sinusoidal_timestep_embedding(tmax, 256).to(dt))));
     auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
@@ -900,25 +912,7 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
     }
 
     // Final modulation then project back to latent channels.
-    // scale_shift_table[None,None] + embedded_timestep[:,:,None] — the raw
-    // timestep embedding, NOT the adaLN output, and NOT the table alone.
-    // Omitting embedded_timestep here leaves the final projection unmodulated.
-    auto ssv = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)      // [1,1,2,dim]
-             + emb_ts.unsqueeze(2);                                    // [1,rows,1,dim]
-    auto shift_o = ssv.select(2, 0), scale_o = ssv.select(2, 1);       // [1,rows,dim]
-    auto xn = rms_norm_plain(x, cfg_.eps);
-    if (cond_tokens > 0 && cond_tokens < xn.size(1)) {
-        auto a = xn.narrow(1, 0, cond_tokens) * (1 + scale_o.narrow(1, 0, 1))
-               + shift_o.narrow(1, 0, 1);
-        auto b = xn.narrow(1, cond_tokens, xn.size(1) - cond_tokens)
-                   * (1 + scale_o.narrow(1, ssv.size(1) - 1, 1))
-               + shift_o.narrow(1, ssv.size(1) - 1, 1);
-        xn = torch::cat({a, b}, 1);
-    } else {
-        xn = xn * (1 + scale_o.narrow(1, ssv.size(1) - 1, 1))
-                + shift_o.narrow(1, ssv.size(1) - 1, 1);
-    }
-    return proj_out->forward(xn);
+    return proj_out->forward(output_modulation(rms_norm_plain(x, cfg_.eps), scale_shift_table, emb_ts, cond_tokens));
 }
 
 // ---------------------------------------------------------------------------
@@ -990,7 +984,7 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
     auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
         const torch::Tensor& ready = S.ready(key, dt);
         if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(
-            dst.data_ptr(), ready.data_ptr(), ready.nbytes(),
+            dst.data_ptr(), ready.data_ptr(), fb::weight_bytes(ready),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
     };
     auto put = [&](torch::Tensor dst, const std::string& key) {
@@ -1176,7 +1170,7 @@ int LtxDiTImpl::prime_prefetch_() {
 // H->D overwrites memory an in-flight forward is still reading. Recording the
 // compute stream defers reuse until it has passed the last enqueued read.
 static inline void ltx_record_compute_stream(const torch::Tensor& t) {
-    if (!t.defined() || !t.is_cuda() || t.numel() == 0) return;
+    if (!t.defined() || !t.is_cuda() || fb::weight_numel(t) == 0) return;
     c10::cuda::CUDACachingAllocator::recordStream(
         t.storage().data_ptr(), at::cuda::getCurrentCUDAStream(t.device().index()));
 }
@@ -1271,7 +1265,7 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
         const auto cpu = f.materialize_ready(key, tdt);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         bind_inference_tensor(dst, at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
-        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), fb::weight_bytes(cpu),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
@@ -1290,7 +1284,7 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
             const auto source = f.materialize(wk);
-            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
+            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), fb::weight_bytes(source),
                 at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
@@ -1303,7 +1297,7 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
         } else {
             put(l->weight, wk);
         }
-        if (l->bias.defined() && l->bias.numel() > 0) put(l->bias, P + base + ".bias");
+        if (l->bias.defined() && fb::weight_numel(l->bias) > 0) put(l->bias, P + base + ".bias");
     };
 
     put_lin(patchify_proj, "patchify_proj");
@@ -1372,14 +1366,14 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
 torch::Tensor LtxDiTImpl::block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
                                          const torch::Tensor& ts, const torch::Tensor& pts,
                                          const std::vector<torch::Tensor>& pe) {
-    return blocks_[0]->forward(x, ctx, ts, pts, pe, /*cond_tokens=*/0);
+    return blocks_[0]->forward(x, ctx, ts, pts, pe, /*cond_tokens=*/Dim(0));
 }
 
 torch::Tensor LtxDiTImpl::block0_forward_cond(const torch::Tensor& x, const torch::Tensor& ctx,
                                               const torch::Tensor& ts, const torch::Tensor& pts,
                                               const std::vector<torch::Tensor>& pe,
                                               int64_t cond_tokens) {
-    return blocks_[0]->forward(x, ctx, ts, pts, pe, cond_tokens);
+    return blocks_[0]->forward(x, ctx, ts, pts, pe, Dim(cond_tokens));
 }
 
 
@@ -1390,10 +1384,10 @@ std::pair<torch::Tensor, torch::Tensor>
 LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
                        const torch::Tensor& v_context, const torch::Tensor& a_context,
                        double sigma, const torch::Tensor& pos, double frame_rate,
-                       int64_t cond_tokens, double cond_sigma,
+                       const Dim& cond_tokens, double cond_sigma,
                        const torch::Tensor& sigma_override) {
     const auto dt = x_in.scalar_type();
-    const int64_t B = x_in.size(0);
+    const auto B = fb::dim(x_in, 0);
 
     auto x  = patchify_proj->forward(x_in);
     auto ax = a_patchify->forward(ax_in.to(dt));
@@ -1411,13 +1405,13 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         const auto& so = sigma_override;                 // [2]
         tvals = i2v ? so : so.narrow(0, 1, 1);
         t1    = so.narrow(0, 1, 1);
-        tmax  = so.narrow(0, 1, 1).expand({B}).contiguous();
+        tmax  = fb::expand(so.narrow(0, 1, 1), {B}).contiguous();
     } else {
         tvals = i2v ? torch::tensor({static_cast<float>(cond_sigma * 1000.0),
                                      static_cast<float>(sigma * 1000.0)}, topts)
                     : torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
         t1    = torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
-        tmax  = torch::full({B}, static_cast<float>(sigma * 1000.0), topts);
+        tmax  = fb::full({B}, static_cast<float>(sigma * 1000.0), topts);
     }
 
     auto emb = ts_lin2->forward(torch::silu(ts_lin1->forward(
@@ -1426,9 +1420,8 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     // streamed block crosses PCIe once per step rather than once per branch.
     // The timestep is the same for both, so this is a broadcast -- but the
     // blocks reshape by B, so the rows must exist.
-    auto ts      = adaln_lin->forward(torch::silu(emb)).unsqueeze(0)
-                       .expand({B, -1, -1}).contiguous();
-    auto emb_ts  = emb.unsqueeze(0).expand({B, -1, -1}).contiguous();
+    auto ts      = expand_batch(adaln_lin->forward(torch::silu(emb)), B);
+    auto emb_ts  = expand_batch(emb, B);
 
     auto pemb = pts_lin2->forward(torch::silu(pts_lin1->forward(
                     sinusoidal_timestep_embedding(tmax, 256).to(dt))));
@@ -1439,8 +1432,7 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     auto mk = [&](nn::Linear& l1, nn::Linear& l2, nn::Linear& out) {
         auto e = l2->forward(torch::silu(l1->forward(
                      sinusoidal_timestep_embedding(t1, 256).to(dt))));
-        return out->forward(torch::silu(e)).unsqueeze(0)
-                   .expand({B, -1, -1}).contiguous();             // [B,1,*]
+        return expand_batch(out->forward(torch::silu(e)), B);     // [B,1,*]
     };
     LtxBlockImpl::AVArgs av;
     av.a_ts         = mk(a_ts1,  a_ts2,  a_adaln);
@@ -1454,7 +1446,7 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
 
     // Audio rotary: 1D over latent index, max_pos 20 like the video time axis,
     // expressed in SECONDS (index / latents_per_second).
-    auto afrac = (torch::arange(ax.size(1),
+    auto afrac = (fb::arange(fb::dim(ax, 1),
                       torch::TensorOptions().dtype(torch::kFloat64).device(x.device()))
                       / LtxAudioGeom::kLatentsPerSecond / 20.0).unsqueeze(1);
     av.a_pe = ltx_split_rope(afrac, cfg_.audio_dim, cfg_.audio_heads, 10000.0, x.device(), dt);
@@ -1511,9 +1503,9 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         if (fb_skipped) {
             auto fc = fbc->cur().forecast(fbc->step, fbc->taylor_order)
                           .to(x.scalar_type());
-            const auto nv = x.numel();
-            x  = x  + fc.narrow(0, 0, nv).view_as(x);
-            ax = ax + fc.narrow(0, nv, ax.numel()).view_as(ax);
+            const auto nv = fb::numel(x);
+            x  = x  + fb::narrow(fc, 0, 0, nv).view_as(x);
+            ax = ax + fb::narrow(fc, 0, nv, fb::numel(ax)).view_as(ax);
         } else {
             fbc->cur().push_computed(
                 at::cat({(x - after0_x).flatten(), (ax - after0_ax).flatten()}, 0),
@@ -1521,20 +1513,8 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         }
     }
 
-    // Output modulation (video), same form as forward().
-    auto ssv = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0) + emb_ts.unsqueeze(2);
-    auto sh = ssv.select(2, 0), sc = ssv.select(2, 1);
-    auto xn = rms_norm_plain(x, cfg_.eps);
-    const int64_t rows = ssv.size(1);
-    if (cond_tokens > 0 && cond_tokens < xn.size(1)) {
-        auto a = xn.narrow(1, 0, cond_tokens) * (1 + sc.narrow(1, 0, 1)) + sh.narrow(1, 0, 1);
-        auto bb = xn.narrow(1, cond_tokens, xn.size(1) - cond_tokens)
-                    * (1 + sc.narrow(1, rows - 1, 1)) + sh.narrow(1, rows - 1, 1);
-        xn = torch::cat({a, bb}, 1);
-    } else {
-        xn = xn * (1 + sc.narrow(1, rows - 1, 1)) + sh.narrow(1, rows - 1, 1);
-    }
-    auto v_out = proj_out->forward(xn);
+    // Output modulation (video), as forward().
+    auto v_out = proj_out->forward(output_modulation(rms_norm_plain(x, cfg_.eps), scale_shift_table, emb_ts, cond_tokens));
 
     // Audio output modulation + projection (discarded downstream, but it must
     // be produced so the branch is a real denoiser rather than a dead limb).
@@ -1587,7 +1567,7 @@ void LtxDiTImpl::publish_graph_residency() {
     const auto tenant = "ltx-graph:" + key.hash.digest.hex();
     std::vector<std::uintptr_t> io;
     for (const auto* tensor : {&g_x_, &g_ax_, &g_sig_, &g_ctx_, &g_actx_, &g_pos_, &g_v_out_, &g_a_out_})
-        if (tensor->defined() && tensor->numel())
+        if (tensor->defined() && fb::numel(*tensor) > 0)
             io.push_back(reinterpret_cast<std::uintptr_t>(tensor->storage().data_ptr().get()));
     const auto bytes = graph_->publish_storage(tenant, io);
     if (!bytes) throw std::logic_error("captured graph has no funded storage");
@@ -1742,7 +1722,7 @@ LtxDiTImpl::GraphCaptureResult LtxDiTImpl::ltx_graph_try_capture_(
             TORCH_CHECK(reference.sizes() == actual.sizes() &&
                         reference.scalar_type() == actual.scalar_type() &&
                         reference.device() == actual.device(), "LTX graph ", output, " representation mismatch");
-            if (reference.numel() == 0) return 0.0;
+            if (fb::numel(reference) == 0) return 0.0;
             auto expected = reference.to(torch::kFloat32);
             auto observed = actual.to(torch::kFloat32);
             const double difference = transfer_prepared_scalar<double>((observed - expected).abs().max());
@@ -1768,21 +1748,37 @@ std::pair<torch::Tensor, torch::Tensor>
 LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& ax_in,
                                const torch::Tensor& v_context, const torch::Tensor& a_context,
                                double sigma, const torch::Tensor& pos, double frame_rate,
-                               int64_t cond_tokens, double cond_sigma) {
+                               const Dim& cond_tokens_dim, double cond_sigma) {
     // Streaming does per-step H2D + alloc/free → never capturable. Also bail if the
     // toggle is off, or when a
     // First-Block-Cache is active: a captured graph replays ALL blocks and cannot
     // skip, and the cache's ~40% step-skip is worth far more than the graph's
     // launch-overhead savings.
+    //
+    // A plan's trace (Meta) needs the capture layout only for the graph
+    // alternative (the planner serves a key with it from the exact tier): the
+    // plain sizes below pin a template to the job's, so a trace that cannot be
+    // captured skips them. (With the toggle on, a two-stage request's trace still
+    // reads them: the toggle is off in production.)
+    if (x_in.is_meta() && (!ltx_cuda_graph_enabled() || cfg_.stream_blocks
+                           || (foxburrow::current_fbcache() && foxburrow::current_fbcache()->active)))
+        return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate, cond_tokens_dim, cond_sigma);
+    // (the capture's layout: plain numbers)
+    const auto plain = [](const torch::Tensor& t) {
+        std::vector<int64_t> sizes;
+        for (const auto& size : fb::shape(t)) sizes.push_back(size.value());
+        return sizes;
+    };
+    const int64_t cond_tokens = cond_tokens_dim.value();
     ContentDigest geometry;
     geometry.field("ltx-cuda-graph-layout-v1");
     for (const auto* tensor : {&x_in, &ax_in, &v_context, &a_context, &pos}) {
         geometry.integer(tensor->defined());
         if (!tensor->defined()) continue;
         geometry.integer(static_cast<std::uint64_t>(tensor->scalar_type()));
-        geometry.integer(tensor->dim());
-        for (const auto size : tensor->sizes()) geometry.integer(size);
-        for (const auto stride : tensor->strides()) geometry.integer(stride);
+        geometry.integer(fb::rank(*tensor));
+        for (const auto size : plain(*tensor)) geometry.integer(size);
+        for (int64_t d = 0; d < fb::rank(*tensor); ++d) geometry.integer(fb::stride(*tensor, d).value());
     }
     geometry.integer(std::bit_cast<std::uint64_t>(frame_rate));
     geometry.integer(cond_tokens);
@@ -1798,15 +1794,15 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
                           cond_tokens, cond_sigma);
 
-    const auto xs   = x_in.sizes().vec();
-    const auto axs  = ax_in.sizes().vec();
+    const auto xs   = plain(x_in);
+    const auto axs  = plain(ax_in);
     // Conditioning shapes are part of the capture identity: the replay copy_()s the
     // caller's context/RoPE into the captured buffers, which requires identical shapes.
     // A different prompt LENGTH (same latent shape) previously slipped through this
     // check entirely.
-    const auto ctxs  = v_context.defined() ? v_context.sizes().vec() : std::vector<int64_t>{};
-    const auto actxs = a_context.defined() ? a_context.sizes().vec() : std::vector<int64_t>{};
-    const auto poss  = pos.defined()       ? pos.sizes().vec()       : std::vector<int64_t>{};
+    const auto ctxs  = v_context.defined() ? plain(v_context) : std::vector<int64_t>{};
+    const auto actxs = a_context.defined() ? plain(a_context) : std::vector<int64_t>{};
+    const auto poss  = pos.defined()       ? plain(pos)       : std::vector<int64_t>{};
     if (graph_ && (xs != graph_x_shape_ || axs != graph_ax_shape_
                          || ctxs != graph_ctx_shape_ || actxs != graph_actx_shape_
                          || poss != graph_pos_shape_
@@ -1934,14 +1930,14 @@ int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device dev
         auto B = transfer_prepared_tensor(f.materialize(*up), device).to(dtype);        // [out, r]
         // Factors that do not fit the low-rank form are NOT marked plain: the
         // full-delta pass reconstructs them (and names them if it cannot).
-        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) continue;
+        if (fb::rank(A) != 2 || fb::rank(B) != 2 || fb::weight_sizes(A)[0] != fb::weight_sizes(B)[1]) continue;
         plain_stems.insert(base);
 
         // alpha/rank is the conventional extra factor; absent means 1.
         float s = scale;
         if (auto ae = f.get(base + ".alpha")) {
             const float alpha = f.materialize(base + ".alpha").to(torch::kFloat32).item<float>();
-            s *= alpha / static_cast<float>(A.size(0));
+            s *= alpha / static_cast<float>(fb::weight_sizes(A)[0]);
         }
 
         nn::Linear& lin = *it->second;

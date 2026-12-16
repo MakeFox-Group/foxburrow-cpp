@@ -862,6 +862,26 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   allocation freed inside its operator is explained as constant 0 (explain_zero, shared with note_workspace).
   (c) The tagger seat sweep verified every grid on the first boot (ascending grids leave R3's verified range
   each time: 2168 x 0.7 ms = 2.0 s); persisted, the next boot evaluates. Its per-grid lines are debug now.
+- 12-16 testset 2 (build after testset 1's fixes), found while it ran:
+  (a) audit: "0 bytes and freed" was wider than the arange case (a symbol-derived size that is 0 at the trace
+  would be a constant 0 in the template, and R3 never verifies a crossing of 0). Now structural: resize_meta
+  calls plan::detail::on_meta_storage_replaced when it replaces an EMPTY storage; only that allocation is
+  explained as constant 0. Any other unexplained allocation, zero-byte or not, still fails R2.
+  (b) H3 DiT plan threw "NVFP4 metadata hardware query requires a native planning scope": its load moved
+  ahead of the forward's MetaOperatorPlanningScope. The load gets a scope over a dropped plan of its own (its
+  operators stay out of the forward's plan, as the comment there intends). LTX loads inside its scope: fine.
+  (c) R2 "allocation (512 bytes) made by aten::empty is no output's storage" on H3 text, LTX connect and DiT,
+  Anima DiT: pow.Scalar's Meta kernel makes the wrapped one-element scalar CUDA makes (RoPE frequencies:
+  pow(theta, x)). Explained as an internal constant (explain_internal), as convolution's copies are.
+  (d) SDXL VAE decode "two integer arguments with the value of one stashed size": narrow's start equal to its
+  length (tile offsets) or dim. Stashes now carry an optional argument position; fb::narrow/slice stash their
+  bounds at 2 and 3 and the rule reads only those.
+  (e) OPEN: SDXL VAE decode tile=0 at 1024x680, verification: workspace_reuse_bytes template 1343572992,
+  trace 1854753792 (R4 discarded it; jobs got the trace). The pool replay's event sequence differs at the
+  larger size: suspect the attention use's backend/query tile choice (a native decision not guarded in the
+  template; the Meta path's entry 0 records the traced backend's own tensors). To investigate on glucose.
+  (f) traced_plan pointers of H3 and SDXL CLIP drafts pointed at lambda locals compared after the trace
+  returned: their plans now live in a deque until plan_stage returns.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

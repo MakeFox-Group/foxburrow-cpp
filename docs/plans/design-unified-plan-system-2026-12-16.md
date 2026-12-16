@@ -159,6 +159,15 @@ A formula set (§3) covers one code path, so the number of paths per op decides 
      taken the same way in every block (§5.2a, branches keyed by site).
   3. **The number of alternatives** (tiling candidates) changes with the size (§5.2a: the list is computed by
      plain code per job, and each candidate is its own region).
+  Checked further: the MOSS DiT's branch at 1536x1024 is 132 of 22,000 events in 6 short `narrow`/`slice`
+  stretches (a chunked operation above a size: a loop count); the H3 DiT at 121 against 241 frames differs by
+  the same two per-block patterns as item 2 plus the row chunks; the MOSS and LTX VAE candidates at two sizes
+  differ only by repeated stretches that each begin with a tile or time-window cut (`narrow`), and the LTX
+  trace doubles from 121 to 241 frames: tile and window loop counts, as §5.8 has them.
+  **Every allocation is a formula of the sizes.** SDXL denoise, 8 sizes, 5,223 allocations: 1,214 constant;
+  3,881 are `K x product(level size^e)` with the latent's per-level sizes (`ceil(h/8/2^k)`); the other 128
+  are all `align512(1.875 x roundup(h x w, 128))`, NVFP4's scale buffer with its rows padded to 128 (the same
+  padding as item 2). All are in the expression language of §5.1 (floor division gives ceil and round-up).
   Settings: CFG 1 and a short negative prompt leave the SDXL denoise structure unchanged; longer prompts,
   BREAK and AND change it (more text chunks or conditionings: symbols and counts in the key).
 - **What the design does with it:** every split found is one of the three kinds §5.2a holds inside one

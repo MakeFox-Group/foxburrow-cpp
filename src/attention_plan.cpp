@@ -614,11 +614,15 @@ plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int
     if (f[0] == 2) {
         use.workspaces = native->storage_allocations();
         if (native->backend() == AttentionBackend::Math) {
-            // (execute's tile loop: matmul, scale, softmax, nan_to_num, matmul, copy per tile; the bias add with
-            // a mask; the causal rows' arange, comparison and fill per tile, and the columns' arange once)
+            // (execute's Math path: before the loop, the casts to the accumulator type, the GQA expansions and
+            // the mask's bias; per tile, matmul, scale, softmax, nan_to_num, matmul and copy, the bias add with a
+            // mask, the causal rows' arange, comparison and fill; the causal columns' arange once)
             const auto tiles = static_cast<std::uint64_t>((g.query_tokens + native->query_tile() - 1) /
                                                           native->query_tile());
-            use.invocations = tiles * (6 + (g.has_mask ? 1 : 0) + (g.causal ? 3 : 0)) + (g.causal ? 1 : 0);
+            const auto acc = g.dtype == c10::ScalarType::Double ? sizeof(double) : sizeof(float);
+            const std::uint64_t before = (item != acc ? 3 : 0) + (g.heads != g.kv_heads ? 2 : 0) +
+                                         (g.has_mask ? (g.boolean_mask ? 3 : 1) : 0) + (g.causal ? 1 : 0);
+            use.invocations = before + tiles * (6 + (g.has_mask ? 1 : 0) + (g.causal ? 3 : 0));
         }
     } else if (native->backend() == AttentionBackend::Flash) {
         auto buffers = flash_allocations(g, cuda_index);
@@ -734,8 +738,9 @@ ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const Attent
     plan::OperatorUseScope use("attention", geometry, attention_use_flags(g, 2, query_tile));
     const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
     check_templatable(*native);
-    // (the native execution's whole storage, held through the call: the use's workspaces, entry 2; made first,
-    // as execute normalises its inputs before it makes the output)
+    // (the native execution's whole storage, held through the call: the use's workspaces, entry 2. Its order
+    // within the call is not modelled: everything is live at its end. The input copies stay funded though these
+    // operands are dense: the run may match this plan with strided inputs, which execute copies)
     const auto storage = live.workspaces(use.prepared().workspaces);
     auto output = live.tensor({q[0], q[1], q[2], v[3]}, g.dtype);
     return output;

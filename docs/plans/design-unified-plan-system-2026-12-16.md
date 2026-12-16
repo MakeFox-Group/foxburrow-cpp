@@ -838,8 +838,12 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     tokens' sizes (under a full trace at other sizes). Now the "attention" use's entry 2 (a hand plan's): its
     workspaces are the native's whole storage in its order, each a Workspace atom re-prepared at the evaluated
     geometry; the library is their sum (the native's workspace_bytes, as the hand plans funded it before).
-  - Entry 2 counts the Math backend's query-tile loop (6 per tile: the simulation never executes it), as the
-    hand plans did; the Meta path's entries 0/1 are unchanged (its tile loop's operators are traced).
+  - Entry 2 counts the Math backend's kernels (the casts, GQA expansions and mask bias before the loop; per
+    tile matmul, scale, softmax, nan_to_num, matmul, copy, the bias add, the causal arange/compare/fill; the
+    causal columns' arange): the simulation never executes them. Entries 0/1 keep 1 (the Meta path runs the
+    loop on Meta tensors; a Math use is exact-only either way, check_templatable). The order of the storage
+    within simulated_attention is not modelled (all of it is live at the call's end); the input copies stay
+    funded for dense operands (the run may match the plan with strided inputs, which execute copies).
   - simulated_reduction replays the walk's lifetimes (each step's buffers made and released when the walk
     releases them: an accumulator spans the sub-iterators' steps), as replay_meta_storage holds them.
   - One use-geometry builder per kind, called by the Meta path and the simulation: attention_use_geometry_of

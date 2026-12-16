@@ -1,6 +1,7 @@
 #include "foxburrow/plan_cache.hpp"
 
 #include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/model_source.hpp"
 #include "foxburrow/lru_map.hpp"
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -11,6 +12,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <future>
@@ -51,6 +53,10 @@ void PlanKey::field(std::string_view name, std::string_view value) {
 
 PlanKey& PlanKey::flag(std::string_view name, bool value) { field(name, value ? "1" : "0"); return *this; }
 PlanKey& PlanKey::count(std::string_view name, std::int64_t value) { field(name, std::to_string(value)); return *this; }
+PlanKey& PlanKey::real(std::string_view name, double value) {
+    field(name, std::to_string(std::bit_cast<std::uint64_t>(value)));
+    return *this;
+}
 PlanKey& PlanKey::choice(std::string_view name, std::string_view value) { field(name, value); return *this; }
 PlanKey& PlanKey::layout(std::string_view name, std::uint64_t layout_hash) {
     field(name, std::to_string(layout_hash));
@@ -163,6 +169,18 @@ std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header) {
         if (header) h.add(*header);
         return h.value();
     });
+}
+
+void key_source(PlanKey& key, std::string_view name, const ModelSource& source) {
+    key.layout(name, source ? layout_of(source.header_handle()) : LayoutHash{}.value());
+}
+
+void key_loras(PlanKey& key, const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras) {
+    key.count("loras", static_cast<std::int64_t>(loras.size()));
+    for (std::size_t i = 0; i < loras.size(); ++i) {
+        key.layout("lora." + std::to_string(i), layout_of(loras[i].first));
+        key.flag("lora." + std::to_string(i) + ".zero", loras[i].second == 0.0f);
+    }
 }
 
 std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights) {

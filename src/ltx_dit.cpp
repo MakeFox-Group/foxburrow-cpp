@@ -1552,11 +1552,14 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
 // ---- CUDA-graph capture for the resident forward_av (opt-in, self-verifying) --
 // The toggle (ltx_cuda_graph_enabled) comes from the [ltx] cuda_graph INI knob via
 // ltx_pipeline.hpp, set at startup — NOT an env var.
-ContentKey ltx_graph_content_key(const ContentKey& weights, const std::string& geometry) {
+ContentKey ltx_graph_content_key(const ContentKey& weights, const ComponentPayloadHash& geometry) {
     ContentKey key = weights;
     key.ref.label += ":graph";
-    key.hash = payload_hash_of(weights.hash.digest.hex() + ":cuda-graph:" + geometry);
+    key.hash = payload_hash_of(weights.hash.digest.hex() + ":cuda-graph:" + geometry.digest.hex());
     return key;
+}
+ContentKey ltx_graph_content_key(const ContentKey& weights, const std::string& geometry) {
+    return ltx_graph_content_key(weights, payload_hash_of(geometry));
 }
 
 void LtxDiTImpl::begin_graph_stage(std::weak_ptr<LtxDiTImpl> owner,

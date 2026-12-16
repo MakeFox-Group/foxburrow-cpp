@@ -39,12 +39,14 @@
 //    skipping it yields a washed-out clip, not an error.
 
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/plan_template.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 
 #include <torch/torch.h>
 
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -70,11 +72,11 @@ torch::Tensor ltx_crop_frames(const torch::Tensor& frames, int64_t out_height, i
 
 // `base_guide`: an encode that also makes the half-size guide of a two-stage
 // request (ltx_encode_guide). out_height / out_width: a decode whose frames
-// are cropped (ltx_crop_frames); 0 = not.
-std::vector<StageResourcePlan> ltx_vae_resource_plans(const ModelSource& source,
-    const Gpu& card, const std::vector<ContentKey>& components,
-    const torch::Tensor& input, c10::ScalarType dtype, bool encode, bool base_guide = false,
-    int64_t out_height = 0, int64_t out_width = 0);
+// are cropped (ltx_crop_frames); 0 = not. One draft per tiling candidate, each
+// filling its own plan in `traced` (which outlives the plan_stage call: draft_of).
+std::vector<plan::PlanDraft> ltx_vae_plan_drafts(const ModelSource& source, const Gpu& card,
+    const torch::Tensor& input, c10::ScalarType dtype, bool encode, bool base_guide,
+    int64_t out_height, int64_t out_width, std::deque<StageResourcePlan>& traced);
 
 
 // act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,

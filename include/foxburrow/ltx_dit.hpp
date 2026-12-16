@@ -477,6 +477,8 @@ private:
 };
 TORCH_MODULE(LtxDiT);
 ContentKey ltx_graph_content_key(const ContentKey& weights, const std::string& geometry);
+// The same from the capture layout's hash (payload_hash_of(geometry)): what a cached plan carries.
+ContentKey ltx_graph_content_key(const ContentKey& weights, const ComponentPayloadHash& geometry);
 
 
 inline int ltx_apply_lora(LtxDiTImpl& dit, const WeightSource& f, float scale,

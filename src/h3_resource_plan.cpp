@@ -140,11 +140,6 @@ std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind compon
     return alternatives;
 }
 
-// A weights file's layout in the key (names, shapes, dtypes: never its contents or label).
-void key_layout(plan::PlanKey& key, std::string_view name, const ModelSource& source) {
-    key.layout(name, source ? plan::layout_of(source.header_handle()) : plan::LayoutHash{}.value());
-}
-
 // A templated input: a Meta tensor sized by the declared sizes (checked against the job's tensor).
 torch::Tensor plan_input(const torch::Tensor& like, const std::vector<plan::PlanSize>& sizes,
                          std::span<const plan::Dim> symbols) {
@@ -222,7 +217,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         // Decode graphs depend on their latent and the VAE's layout, not the prompt, sampler or DiT factors
         // which produced that latent.
         if (inputs.size() != 1) throw std::logic_error("H3 video decode input geometry missing");
-        key_layout(key, "video_vae", prepared->bundle.vae);
+        plan::key_source(key, "video_vae", prepared->bundle.vae);
         // (the latent's frames are structure: the decoder's temporal windows loop over them in plain numbers)
         const auto latent_sizes = request.tensor("latent", inputs.front(), {2});
         const auto output_frames = request.size("output_frames", geometry.output_frames);
@@ -274,7 +269,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
 
     if (op == "h3_audio_decode") {
         if (inputs.size() != 1) throw std::logic_error("H3 audio decode input geometry missing");
-        key_layout(key, "audio_vae", prepared->bundle.audio_vae);
+        plan::key_source(key, "audio_vae", prepared->bundle.audio_vae);
         const auto latent_sizes = request.tensor("latent", inputs.front());
         request.alignment = 512;
         request.graph_pool = true;
@@ -306,8 +301,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
 
     if (op == "h3_image_encode") {
         // Each pass's keyframes, then its ref2va references, as stage_image_encode runs them.
-        key_layout(key, "video_vae", prepared->bundle.vae);
-        key_layout(key, "dit", prepared->bundle.primary);
+        plan::key_source(key, "video_vae", prepared->bundle.vae);
+        plan::key_source(key, "dit", prepared->bundle.primary);
         key.flag("two_pass", static_cast<bool>(cpu.refine));
         struct PassSizes {
             std::vector<std::vector<plan::PlanSize>> keyframes, references, reference_noise;
@@ -376,7 +371,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
 
     if (op == "h3_text_encode") {
         const auto& text = *cpu.text;
-        key_layout(key, "text_encoder", prepared->bundle.text_encoder);
+        plan::key_source(key, "text_encoder", prepared->bundle.text_encoder);
         key.flag("stream_text_encoder", tuning.h3_stream_text_encoder);
         key.count("text_prefetch_depth", std::max(1, tuning.h3_text_prefetch_depth));
         // Equal token counts do not imply equal vision or embedding graphs: the prepared structure. A shown
@@ -482,13 +477,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto config = MinimaxH3DiTImpl::config_from_source(prepared->bundle.primary);
 
     // Structure: the weights' layouts, the code the settings select, the sampler.
-    key_layout(key, "dit", prepared->bundle.primary);
-    key.count("loras", static_cast<std::int64_t>(prepared->loras.size()));
-    for (std::size_t i = 0; i < prepared->loras.size(); ++i) {
-        key.layout("lora." + std::to_string(i), plan::layout_of(prepared->loras[i].first));
-        key.flag("lora." + std::to_string(i) + ".zero", prepared->loras[i].second == 0.0f);
-    }
-    key_layout(key, "adaln_curve_grid", prepared->bundle.h3_adaln_curve_grid);
+    plan::key_source(key, "dit", prepared->bundle.primary);
+    plan::key_loras(key, prepared->loras);
+    plan::key_source(key, "adaln_curve_grid", prepared->bundle.h3_adaln_curve_grid);
     if (refining) {
         plan::LayoutHash h;
         h.add(*SafetensorsFile::open_header(h3_dir() / tuning.h3_upscaler));
@@ -507,8 +498,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     if (tuning.h3_attn_profile) key.count("attn_profile_block", tuning.h3_attn_profile_block);
     key.flag("vdn", tuning.h3_vdn);
     if (tuning.h3_vdn) {
-        key_layout(key, "vdn_branch", prepared->bundle.h3_vdn_branch);
-        key_layout(key, "vdn_adapter", prepared->bundle.h3_vdn_adapter);
+        plan::key_source(key, "vdn_branch", prepared->bundle.h3_vdn_branch);
+        plan::key_source(key, "vdn_adapter", prepared->bundle.h3_vdn_adapter);
         key.flag("vdn_fp8_out", tuning.h3_vdn_fp8_out).flag("vdn_split_window", tuning.h3_vdn_split_window)
            .flag("vdn_fused_window", tuning.h3_vdn_fused_window).count("vdn_min_frames", tuning.h3_vdn_min_frames);
     }

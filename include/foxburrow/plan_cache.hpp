@@ -24,6 +24,7 @@ namespace at { class Tensor; }
 namespace foxburrow {
 class SafetensorsFile;
 class Weights;
+class ModelSource;
 }
 
 namespace foxburrow::plan {
@@ -37,6 +38,8 @@ public:
     PlanKey(std::string_view family, std::string_view op, int cuda_index, std::size_t workspace_grant);
     PlanKey& flag(std::string_view name, bool value);
     PlanKey& count(std::string_view name, std::int64_t value);
+    // A real setting (its exact bits): a schedule shift, a threshold.
+    PlanKey& real(std::string_view name, double value);
     // One of a fixed set of named choices (a representation, a sampler class): never free text from a request.
     PlanKey& choice(std::string_view name, std::string_view value);
     // A weights' layout (names, shapes, dtypes; never contents or labels) as its hash.
@@ -78,6 +81,12 @@ std::uint64_t memo_layout(const std::shared_ptr<const void>& owner, std::string_
 // A weights file's (header) or host weights' layout, through memo_layout. An empty handle: the empty hash.
 std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header);
 std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights);
+// A weights file's layout in the key (names, shapes, dtypes: never its contents or label); an empty source has
+// the empty hash.
+void key_source(PlanKey& key, std::string_view name, const ModelSource& source);
+// A LoRA stack in the key: its count, each file's layout, and whether its scale is zero (compact_loras and the
+// bakes drop those).
+void key_loras(PlanKey& key, const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras);
 
 // A job size as the trace reads it back (PlanRequest::size).
 struct PlanSize {

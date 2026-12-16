@@ -509,6 +509,16 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - DECISION (12-16): §5.2a's "tile and batch as bindings" is amended: a value the model code uses as a constant
   of its loop structure (a tile edge, a group size) is a key field; each (tile, batch) candidate is still its
   own lookup, so a size with 9 candidates and one with 15 share their stored plans.
+- DONE (12-16) LTX onto plan_stage, exact tier: one typed PlanKey per op (the weights' layouts through the
+  shared `plan::key_source`, the LoRAs through `plan::key_loras` (H3's loop, now shared), the stage inputs'
+  sizes, dtypes and strides, the request fields `geometry_for` and `sample_dit` read, the LTX settings). The
+  component keys (contents, the stage's model reference) moved to `finish`, per job; the graph alternative
+  carries its capture layout's hash to finish (`ltx_graph_content_key(weights, ComponentPayloadHash)`; the
+  string form hashes the layout first, so the runtime and the plan name the same component). LTX's own
+  `finish_trace` copy and the VAE builder's arithmetic copy are gone (fb::finish_trace). `PlanKey::real`.
+  The CFG scale is not keyed: it only multiplies; the negative branch follows the context's rows.
+- NOTE for templating the LTX DiT: the graph alternative's capture-layout hash is the job's sizes, so a
+  templated key must call fb::exact_only when `choices.graph`, or the hash must become a formula.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

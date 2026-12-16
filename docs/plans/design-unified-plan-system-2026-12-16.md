@@ -1,4 +1,4 @@
-# One plan system for every family (design, 2026-12-16, third version: complete)
+# One plan system for every family (design, 2026-12-16, third version: INCOMPLETE, see Q-H)
 
 **Status: INCOMPLETE. The questions in "Open questions" below are not yet answered by measurement; the
 design is not presented to the owner until every one is. Nothing here is built. No code is written until
@@ -169,6 +169,35 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     unpredicted): given sizes that separate them, the fit picks the right rounding, confirming the miss
     above was missing evidence, not a formula the language cannot hold.
     Every op: being run.
+- **Q-H The H3 VAE decode is not covered by §5.8 (found 2026-12-16 while testing H3; OPEN).** §5.8 models
+  the three tiled loops that keep every tile identical and blend through a canvas (tiled_vae.cpp, LTX's
+  `decode_tiled`, the upscaler). The H3 video VAE (minimax_h3_vae.cpp) tiles differently:
+  - `decode_tiles` runs a 2-D grid whose tile body **depends on the tile's position**: a tile blends with
+    the row above only when `i > 0` and with its left neighbour only when `j > 0`, and stashes tails (clones)
+    for the next row and next tile only when it is not the last row or column. That is up to 9 position
+    kinds (corner, edge, interior), branches on loop indices.
+  - `split_tiles` makes **unequal overlaps**: it spreads the slack over the seams in whole latent cells, so
+    the first `units mod (N - 1)` seams are one cell (8 pixels) wider than the rest. The stashed tails and
+    the blends therefore differ in size from seam to seam, and passes of the "interior" body are NOT
+    identical in shape: `plan_repeat`'s requirement fails.
+  - Row tails stay live across the whole next row (a set that is rebuilt each row), and `decode_temporal`
+    wraps the grid in a temporal chunk loop (with two splits per chunk when `token_drop > 0`).
+  - It is the op with the most allocations (2.1 M over the test) and the one over the 2 ms evaluation bar
+    (about 3.5 ms with loops skipped, Q-F).
+  Measured: folding nested exact repeats merges lengths and same-shaped sizes (536x536 at 121, 241 frames;
+  664x440 with 720x400) but leaves 14,000-129,000 events unfolded per trace, growing with the picture: the
+  position kinds and unequal seams.
+  **Two ways to close it, to be decided with the owner:**
+  1. *Model it as it is:* the grid as nested loops of position kinds (first, middle, last; per row and per
+     column), each a body, with the seam overlap as a per-pass binding taking two values (`ov` and
+     `ov + 8`), i.e. two loop runs per axis (the wider seams, then the narrower). §5.2a then needs "a body
+     whose shapes take a per-pass binding from a short list", and the evaluator replays each run. Output
+     pixels unchanged.
+  2. *Move it onto §5.8's one `tile_starts` model* (equal stride, every tile identical). Simpler template
+     and faster evaluation, but the seams move: decoded pixels change near seams, so it needs a visual A/B
+     against today's output before it could be accepted.
+  Until it is closed, the H3 VAE decode would be served by the exact tier (a full trace per new key), which
+  is what happens today.
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
   - **2026-12-16, coverage run** (`tools/testset/plan_paths/coverage.jsonl`, run e09c9c3c, Glucose, tracing

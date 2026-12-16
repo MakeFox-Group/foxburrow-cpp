@@ -206,17 +206,17 @@ void exact_only(const std::string& why) {
     if (auto* trace = PlanTrace::active()) trace->fail("plan: " + why);
 }
 
-void plan_chunks(const std::string& name, const Dim& total, std::int64_t chunk,
+void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body) {
-    if (chunk <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");
-    const auto count = foxburrow::plan::ceildiv(total, Dim(chunk));
+    if (chunk.traced_value() <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");
+    const auto count = foxburrow::plan::ceildiv(total, chunk);
     const auto passes = count.traced_value();
     plan_repeat(name, count, [&](std::int64_t pass) {
         if (pass + 1 == passes) {
-            const auto start = (count - Dim(1)) * Dim(chunk);
+            const auto start = (count - Dim(1)) * chunk;
             body(start, total - start);
         } else {
-            body(Dim(pass * chunk), Dim(chunk));
+            body(Dim(pass) * chunk, chunk);
         }
     });
 }

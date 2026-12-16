@@ -12,6 +12,7 @@
 // and last denoise steps, FP4 for the rest. The H3 wiring does exactly that
 // (see minimax_h3_dit.cpp), gated by [minimax_h3] sage3 in the tuning ini.
 
+#include "foxburrow/plan_dim.hpp"
 #include <torch/torch.h>
 
 namespace foxburrow::sage3 {
@@ -31,6 +32,6 @@ torch::Tensor attention(const torch::Tensor& q, const torch::Tensor& k,
 // RESET: Q and V once quantised, K at the end. Returns [B, H, L, D]; rows from
 // `tokens` on mean nothing.
 torch::Tensor attention_owned(torch::Tensor& q, torch::Tensor& k,
-                              torch::Tensor& v, int64_t tokens);
+                              torch::Tensor& v, const plan::Dim& tokens);
 
 }  // namespace foxburrow::sage3

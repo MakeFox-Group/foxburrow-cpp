@@ -70,7 +70,8 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
 void plan_region(const std::string& name, const std::function<void()>& body);
 // Runs body(start, length) over [0, total) in pieces of `chunk` (the last piece the remainder), as a repeat:
 // the middle pieces are identical, the last piece's start and length are formulas in the piece count.
-void plan_chunks(const std::string& name, const Dim& total, std::int64_t chunk,
+// `chunk` may itself be a formula (a piece size that follows the job's sizes).
+void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body);
 
 // ---- the one finish_trace (§5.4) -----------------------------------------------------------------------------

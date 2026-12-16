@@ -84,6 +84,9 @@ public:
     std::size_t graph_pool_bytes() const noexcept;
     // A number no other scope of this process has: the scope's body in a PlanTrace (plan_trace.hpp).
     std::uint64_t serial() const noexcept;
+    // The next such number (every simulation a PlanTrace counts as a body takes one: this scope, a
+    // ResourceLiveness).
+    static std::uint64_t new_serial() noexcept;
     std::size_t alignment() const noexcept;
     bool graph_pool() const noexcept;
 private:

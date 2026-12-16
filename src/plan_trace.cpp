@@ -491,7 +491,11 @@ void PlanTrace::note_use_totals(std::uint32_t use, std::uint64_t invocations, do
 void PlanTrace::note_workspace(const at::Tensor& workspace) {
     const auto id = detail::traced_allocation_id(workspace);
     if (!id) return;   // made while the trace was paused
-    auto& a = state_->allocations.at(*id);
+    note_workspace(*id);
+}
+
+void PlanTrace::note_workspace(std::uint32_t id) {
+    auto& a = state_->allocations.at(id);
     // A zero-byte workspace is an allocation of 0 bytes (the Meta allocator records it) but no workspace of
     // the use: the evaluator counts and indexes a use's NONZERO workspaces (plan_template.cpp evaluate), so
     // it is explained as a constant 0 and left out of the list.
@@ -509,7 +513,7 @@ void PlanTrace::note_workspace(const at::Tensor& workspace) {
     a.explained = true;
     a.formula = pool_.atom(AtomRef{AtomKind::Workspace, use,
                                    static_cast<std::uint32_t>(state_->uses[use].workspaces.size())});
-    state_->uses[use].workspaces.push_back(*id);
+    state_->uses[use].workspaces.push_back(id);
 }
 
 std::uint32_t PlanTrace::begin_repeat(std::string name, const Dim& count) {
@@ -611,6 +615,26 @@ AllocationLink on_meta_allocate(std::size_t asked, std::uint64_t body_serial, st
     state->push(EventKind::Alloc, id);
     if (state->frames.empty()) state->loose.push_back(id);
     else state->frames.back().pending.push_back(id);
+    link.state = state;
+    link.id = id;
+    link.linked = true;
+    return link;
+}
+
+AllocationLink on_planned_allocate(const Dim& aligned, std::uint64_t body_serial, std::size_t alignment, bool capture) {
+    AllocationLink link;
+    auto state = recording_state;
+    if (!state || !state->recording || state->in_rule || !state->owner) return link;
+    const auto id = static_cast<std::uint32_t>(state->allocations.size());
+    TraceAllocation a;
+    a.asked = aligned.traced_value();
+    a.body = state->body(body_serial, alignment, capture);
+    a.maker = state->name_id("<planned>");
+    // (its size is the plan's own formula: explained as made, never by an operator's output)
+    a.formula = aligned.is_symbolic() ? aligned.expr() : state->owner->pool().constant(aligned.traced_value());
+    a.explained = true;
+    state->allocations.push_back(a);
+    state->push(EventKind::Alloc, id);
     link.state = state;
     link.id = id;
     link.linked = true;

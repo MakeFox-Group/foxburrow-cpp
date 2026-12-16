@@ -148,8 +148,10 @@ public:
     void end_use(std::uint32_t use);
     void note_use_totals(std::uint32_t use, std::uint64_t invocations, double compute_operations,
                          std::int64_t choice = 0, std::size_t funding = 0, bool funding_is_peak = false);
-    // MetaOperatorPlanningScope::workspace calls this with the tensor it made.
+    // MetaOperatorPlanningScope::workspace calls this with the tensor it made; a hand-written plan's
+    // simulation (ResourceLiveness::workspaces) with the allocation it recorded (on_planned_allocate's id).
     void note_workspace(const at::Tensor& workspace);
+    void note_workspace(std::uint32_t allocation);
 
     // Repeats and regions (§5.2a), opened by fb::plan_repeat / fb::plan_region.
     std::uint32_t begin_repeat(std::string name, const Dim& count);
@@ -222,6 +224,9 @@ struct AllocationLink {
 };
 // Called by the Meta allocator for every allocation while a PlanTrace records (asked: aligned bytes).
 AllocationLink on_meta_allocate(std::size_t asked, std::uint64_t body_serial, std::size_t alignment, bool capture);
+// Called by a hand-written plan's simulation (ResourceLiveness) for every tensor it makes while a trace
+// records: its aligned bytes as a Dim (explained by construction), counted in the body `body_serial` names.
+AllocationLink on_planned_allocate(const Dim& aligned, std::uint64_t body_serial, std::size_t alignment, bool capture);
 void on_meta_free(const AllocationLink& link) noexcept;
 // Whether `state` is the trace recording on this thread now (an allocation of an ended or another thread's
 // trace is not this trace's).

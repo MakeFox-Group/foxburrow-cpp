@@ -1181,8 +1181,7 @@ MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool g
         throw std::invalid_argument("Meta trace alignment must be a power of two");
     if (!preparation_meta_allocator_installed)
         throw std::logic_error("Meta allocator tracing was not initialized before planning");
-    static std::atomic<std::uint64_t> next_serial{1};
-    state_->serial = next_serial.fetch_add(1, std::memory_order_relaxed);
+    state_->serial = new_serial();
     state_->alignment = alignment;
     state_->pool = plan::PoolSimulation(graph_pool);
     active_meta_trace = state_;
@@ -1352,6 +1351,10 @@ std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return 
 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->pool.pool(); }
 std::uint64_t MetaAllocationTraceScope::serial() const noexcept { return state_->serial; }
+std::uint64_t MetaAllocationTraceScope::new_serial() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 std::size_t MetaAllocationTraceScope::alignment() const noexcept { return state_->alignment; }
 bool MetaAllocationTraceScope::graph_pool() const noexcept { return state_->pool.capture(); }
 MetaPoolState current_meta_pool_state() {

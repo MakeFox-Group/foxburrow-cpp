@@ -1,4 +1,6 @@
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_operator.hpp"
+#include "foxburrow/resource_liveness.hpp"
 
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_pool_state.hpp"
@@ -502,3 +504,35 @@ foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan) {
 }
 
 }  // namespace fb
+
+// ---- the hand-written plans' simulation on PlanTrace (resource_liveness.hpp) ---------------------------------
+namespace foxburrow {
+
+std::vector<ResourceLiveness::Value> ResourceLiveness::workspaces(const plan::PreparedUse& use) {
+    std::vector<Value> made;
+    made.reserve(use.workspaces.size());
+    auto* trace = plan::PlanTrace::active();
+    for (const auto bytes : use.workspaces) {
+        made.push_back(tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
+        const auto& link = made.back().storage->link;
+        if (trace && link.linked) trace->note_workspace(link.id);
+    }
+    return made;
+}
+
+void ResourceLiveness::finish(plan::PlanDraft& draft, const plan::Dim& output) const {
+    auto* trace = plan::PlanTrace::active();
+    plan::Dim pool(static_cast<std::int64_t>(state_->pool.pool()));
+    plan::Dim peak(static_cast<std::int64_t>(state_->pool.peak()));
+    if (trace) {
+        const auto body = trace->body_of_serial(state_->serial, kAlignment, state_->pool.capture());
+        pool = fb::atom_dim(trace, pool.traced_value(), plan::AtomRef{plan::AtomKind::Pool, body, 0});
+        peak = fb::atom_dim(trace, peak.traced_value(), plan::AtomRef{plan::AtomKind::Peak, body, 0});
+    }
+    draft.set(plan::PlanField::output_bytes, output);
+    draft.set(plan::PlanField::workspace_reuse_bytes, pool);
+    draft.set(plan::PlanField::activation_bytes, plan::max(peak - output, plan::Dim(0)));
+    draft.plan.complete = true;
+}
+
+}  // namespace foxburrow

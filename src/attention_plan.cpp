@@ -8,6 +8,7 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_trace.hpp"
+#include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/train_autograd.hpp"
 
 #include <ATen/Functions.h>
@@ -705,4 +706,37 @@ std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(const at::Tensor& 
     }
     throw std::logic_error("partial attention flash geometry was not declared before stage admission");
 }
+ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const AttentionGeometry& g,
+                                            const plan::Shape& q, const plan::Shape& k, const plan::Shape& v,
+                                            const plan::Shape& mask, std::int64_t query_tile) {
+    if (q.size() != 4 || k.size() != 4 || v.size() != 4)
+        throw std::invalid_argument("simulated attention requires rank-four operands");
+    if (g.has_mask != !mask.empty()) throw std::invalid_argument("simulated attention mask disagrees with its geometry");
+    // (attention_use_geometry's layout: the sizes, each operand's dense strides and offset, the mask's shape)
+    plan::Shape geometry{q[0], q[1], k[1], q[2], k[2], q[3], v[3]};
+    for (const auto* shape : {&q, &k, &v}) {
+        const auto strides = plan::contiguous_strides(*shape);
+        geometry.insert(geometry.end(), strides.begin(), strides.end());
+        geometry.emplace_back(0);
+    }
+    geometry.emplace_back(static_cast<std::int64_t>(mask.size()));
+    geometry.insert(geometry.end(), mask.begin(), mask.end());
+    plan::OperatorUseScope use("attention", geometry, attention_use_flags(g, 0, query_tile));
+    const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
+    check_templatable(*native);
+    auto output = live.tensor({q[0], q[1], q[2], v[3]}, g.dtype);
+    // The native execution's storage: the use's workspaces, and the rest (its input copies, the log-sum-exp,
+    // the seed and offset, the mask's conversions).
+    auto rest = native->storage_allocations();
+    for (const auto bytes : use.prepared().workspaces) {
+        const auto it = std::find(rest.begin(), rest.end(), aligned_device_tensor_bytes(bytes));
+        if (it == rest.end()) throw std::logic_error("an attention workspace is missing from its storage");
+        rest.erase(it);
+    }
+    std::vector<ResourceLiveness::Value> held;
+    for (const auto bytes : rest) held.push_back(live.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
+    const auto workspaces = live.workspaces(use.prepared());
+    return output;
+}
+
 }  // namespace foxburrow

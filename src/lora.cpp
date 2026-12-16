@@ -1204,7 +1204,8 @@ void describe(std::string& text, const c10::IValue& value) {
     } else if (value.isTensorList()) {
         text += "{";
         bool first = true;
-        for (const at::Tensor& tensor : value.toTensorList()) {
+        const auto tensors = value.toTensorVector();
+        for (const auto& tensor : tensors) {
             if (!first) text += ",";
             first = false;
             describe(text, c10::IValue(tensor));

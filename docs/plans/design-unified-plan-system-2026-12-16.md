@@ -207,6 +207,11 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     a multiple of 16, the test's request, not the plan); ref2va text, video and image-to-video at 416x512,
     536x536 and 640x352 (0a304c2e confirmed on Glucose); LTX at 640x352 and 768x448. Still not traced:
     tagger, embedder, Z-Image, training.
+  - **2026-12-16, video coverage run** (`tools/testset/plan_paths/coverage_video.jsonl`, run 6ea2e3a1, from
+    prod's shapes): **41 of 41 jobs passed.** H3 fl2va nvfp4 at 10 prod sizes (416x704 to 1008x1008 and
+    936x1096) at 121 frames, 4 of them at 241 and 3 at 481; LTX nvfp4 at 10 prod sizes (488x592 to 1280x720
+    and 944x1280) at 121, 3 at 241 and 3 at 481; ref2va at 8 sizes. Q-B and Q-C on every H3 and LTX op:
+    being run.
 
 
 Owner's orders, 2026-12-16:

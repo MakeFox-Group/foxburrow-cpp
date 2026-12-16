@@ -1144,6 +1144,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // Keep the same input owners used by placement until execution completion.
     // Cancellation may remove their bus entries while dispatch is committing.
     claim.inputs = inputs;
+    // Every member is a job in its encode (Job::weights_done): it gave up its
+    // lane and slot so the next job could start, and is admitted whatever that
+    // job is, and before a tagger waiting for its seat -- refusing it would
+    // leave a finished video unencoded. (On any card: one that has no
+    // reservation for it yet makes one that holds no lane either.)
+    const bool encoding_only = !member_lanes.empty()
+        && std::all_of(member_lanes.begin(), member_lanes.end(),
+                       [](const auto& member) { return member.weights_done; });
     std::unique_lock lk(stage_claim_mu_);
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
     // THE TAGGER COMES FIRST. A tagging card whose tagger is to be seated (at
@@ -1151,7 +1159,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // stage of any job until the seat's reservation is held: what is running
     // finishes, and the tagger has its memory before anything else is given
     // the card. Bounded: see claim_tagger_seat.
-    if (tagger_seat_due_locked_()) {
+    if (tagger_seat_due_locked_() && !encoding_only) {
         reason = "card is seating its tagger first";
         return false;
     }
@@ -1174,11 +1182,6 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     };
     const bool all_reserved = std::all_of(reservation_keys.begin(), reservation_keys.end(),
         [&](const auto& key) { return job_reservations_.count(key); });
-    // Every member is a job in its encode (Job::weights_done): it gave up its
-    // lane and slot so the next job could start, and is admitted whatever that
-    // job is -- refusing it would leave the finished video unencoded.
-    const bool encoding_only = all_reserved && std::all_of(reservation_keys.begin(), reservation_keys.end(),
-        [&](const auto& key) { return job_reservations_.at(key).weights_done; });
     // Training owns its card (see set_training_owner). A training stage is
     // admitted only on its designated card and only while no other job holds
     // a reservation there; on a designated card every other job is admitted
@@ -1279,6 +1282,36 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         reason = "configured parallelism limit";
         return false;
     }
+    // A LANE FOR A FINISHED VIDEO'S ENCODE. A video in its encode holds no lane
+    // (Job::weights_done), but its encode still runs on one of this card's lane
+    // threads: until it has been claimed, nothing else takes the card's last
+    // idle lane, so the encode (tenths of a second) never waits behind another
+    // job's whole stage. The other job's host work goes on meanwhile.
+    if (!encoding_only) {
+        const bool encode_pending = std::any_of(job_reservations_.begin(), job_reservations_.end(),
+            [&](const auto& item) {
+                if (!item.second.weights_done || is_member_reservation(item.first)) return false;
+                return std::none_of(stage_claims_.begin(), stage_claims_.end(), [&](const auto& claimed) {
+                    return std::any_of(claimed.second.members.begin(), claimed.second.members.end(),
+                        [&](const auto& member) {
+                            return member.job + "@" + std::to_string(member.attempt) == item.first;
+                        });
+                });
+            });
+        if (encode_pending && Gpus::initialised()) {
+            auto& gpus = Gpus::instance();
+            std::size_t idle_other = 0;
+            for (std::size_t lane = 0; lane < lane_indices_.size(); ++lane) {
+                if (static_cast<int>(lane) == copy_lane) continue;
+                const auto& other = gpus.lane(lane_indices_[lane]);
+                if (other.busy_status() != Busy::Busy && other.pending_work() == 0) ++idle_other;
+            }
+            if (idle_other == 0) {
+                reason = "a lane is kept for a finished video's encode";
+                return false;
+            }
+        }
+    }
     // ONE JOB PER LANE (lanes_admit_locked_).
     if (!all_reserved && !lanes_admit_locked_(member_lanes)) {
         reason = "every lane of this card is held by another job";
@@ -1289,7 +1322,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         const auto key = member.job + "@" + std::to_string(member.attempt);
         JobReservation reservation{member.job, member.attempt, family, false, false, false};
         for (const auto& entry : member_lanes)
-            if (entry.key == key) reservation.takes_lane = entry.takes_lane;
+            if (entry.key == key) {
+                reservation.takes_lane = entry.takes_lane;
+                reservation.weights_done = entry.weights_done;
+            }
         if (job_reservations_.try_emplace(key, std::move(reservation)).second)
             inserted_reservations.push_back(key);
     }
@@ -1673,7 +1709,9 @@ std::size_t Gpu::active_stage_count() const {
 }
 std::size_t Gpu::job_reservation_count() const {
     std::lock_guard lk(stage_claim_mu_);
-    return job_reservations_.size();
+    // (a video in its encode -- Job::weights_done -- no longer occupies the card)
+    return static_cast<std::size_t>(std::count_if(job_reservations_.begin(), job_reservations_.end(),
+        [](const auto& item) { return !item.second.weights_done; }));
 }
 std::size_t Gpu::occupied_lane_count() const {
     std::lock_guard lk(stage_claim_mu_);
@@ -1686,7 +1724,7 @@ std::size_t Gpu::occupied_lanes_locked_() const {
     // job that holds no lane (a text embed) takes none.
     std::size_t occupied = 0;
     for (const auto& [key, held] : job_reservations_)
-        if (held.takes_lane && !held.weights_done) ++occupied;
+        if (held.takes_lane) ++occupied;
     std::unordered_map<std::string, std::size_t> claims_by_attempt;
     for (const auto& [id, claim] : stage_claims_) {
         std::set<std::string> jobs;
@@ -1696,7 +1734,7 @@ std::size_t Gpu::occupied_lanes_locked_() const {
     }
     for (const auto& [attempt, claims] : claims_by_attempt) {
         const auto held = job_reservations_.find(attempt);
-        if (held != job_reservations_.end() && (!held->second.takes_lane || held->second.weights_done)) continue;
+        if (held != job_reservations_.end() && !held->second.takes_lane) continue;
         const std::size_t covered = held != job_reservations_.end() ? 1 : 0;
         occupied += claims > covered ? claims - covered : 0;
     }
@@ -1714,6 +1752,7 @@ std::vector<Gpu::MemberLane> Gpu::member_lanes_(const Stage& stage) const {
         if (!seen.insert(entry.key).second) continue;
         const auto job = WorkQueue::instance().get_job_for_stage(member.stage);
         entry.takes_lane = !job || job->counts_toward_main_lane();
+        entry.weights_done = job && job->weights_done();
         // A FORCED MOVE. A job holding another card that cannot run this stage
         // has to move, and when no card that could take it would, refusing it
         // everywhere could hold two cards against each other for good (each
@@ -2442,12 +2481,13 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     // not asked: they run on the card's tagger, see claim_tag_stage.)
     if (!training_owner_.empty() && training_owner_ != own
         && (own.empty() || !job_reservations_.count(own))) return false;
-    // (the tagger first: see try_claim_stage)
-    if (tagger_seat_due_locked_()) return false;
     // A job in its encode (Job::weights_done) holds its reservation for its
-    // own stages, whatever has started here since (see try_claim_stage).
+    // own stages, whatever has started here since, and before the tagger (see
+    // try_claim_stage).
     if (const auto held = own.empty() ? job_reservations_.end() : job_reservations_.find(own);
         held != job_reservations_.end() && held->second.weights_done) return true;
+    // (the tagger first: see try_claim_stage)
+    if (tagger_seat_due_locked_()) return false;
     // EMBED, upscale and background removal share the Unknown family: `embed`
     // says which, when the caller knows (placement does). try_claim_stage tells
     // them apart by their stage family in any case.
@@ -2572,6 +2612,7 @@ void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_
     const auto reservation = job_reservations_.find(job + "@" + std::to_string(attempt));
     if (reservation == job_reservations_.end() || reservation->second.weights_done) return;
     reservation->second.weights_done = true;
+    reservation->second.takes_lane = false;   // (Job::counts_toward_main_lane, from now on)
     spdlog::info("[job-reservation] action=weights-done job={} attempt={} family={} cuda={} "
                  "(its encode holds no lane or slot)", job, attempt, reservation->second.family, cuda_index_);
 }

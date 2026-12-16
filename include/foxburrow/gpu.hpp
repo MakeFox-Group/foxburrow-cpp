@@ -1025,6 +1025,7 @@ private:
         std::string key;            // job@attempt
         bool takes_lane = true;     // Job::counts_toward_main_lane
         bool forced_move = false;   // held on another card that cannot run this stage
+        bool weights_done = false;  // Job::weights_done: a video in its encode
     };
     [[nodiscard]] std::vector<MemberLane> member_lanes_(const Stage& stage) const;
     // Whether the members new to this card find lanes for themselves here.

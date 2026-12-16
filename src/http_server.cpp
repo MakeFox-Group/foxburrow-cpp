@@ -8496,14 +8496,26 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const std::string& op = ev.op_tag;
         // Wire the canonical StageKind (ALL_CAPS) as the live stage label; stage_progress_pct still
         // keys off the raw op tag. The bot/web format the enum for display.
-        // A video in its encode (Job::weights_done) holds no slot here any more:
-        // the client stops counting it against this burrow, and sends the next job.
-        nlohmann::json extra;
-        if (j->weights_done()) extra["weights_done"] = true;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "running", "assigned", ev.gpu_index,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(op)),
-                      stage_progress_pct(op), -1.0, -1.0, extra));
+                      stage_progress_pct(op)));
+        StatusBroadcaster::get().notify_dirty();
+    });
+    // JobWeightsDone -> a `running` job_event carrying only weights_done: the
+    // video is in its encode and holds no slot here any more (Job::weights_done),
+    // so the client stops counting it against this burrow and sends the next
+    // job. No GPU, stage or progress: those are the stages' own frames'. The
+    // status push that follows carries the freed slot.
+    bus.subscribe<JobWeightsDone>([frame_for](const JobWeightsDone& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
+        nlohmann::json extra;
+        extra["weights_done"] = true;
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "",
+                      -1, "", -1, -1.0, -1.0, extra));
         StatusBroadcaster::get().notify_dirty();
     });
     // StageProgress → a `running` job_event that moves the bar WITHIN a sampling

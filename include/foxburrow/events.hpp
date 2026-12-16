@@ -614,6 +614,14 @@ struct StageTimingRecord {
     std::string cpu_meter_key{};   // composite members share their execution's CPU key
 };
 
+// A video job's stages still to run need no model weights (its NVENC encode):
+// it holds no lane or slot from here (Job::weights_done). Published once, by
+// WorkQueue::on_stage_complete, so the client stops counting it at once.
+struct JobWeightsDone {
+    std::string   job_id;
+    std::uint64_t attempt_id = 0;
+};
+
 struct StageDone {
     std::string stage_id;
     std::string job_id;

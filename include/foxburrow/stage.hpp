@@ -141,6 +141,13 @@ public:
     // declare no keep-set and be admitted without its own weights protected,
     // which is the silent-default class of bug this codebase keeps paying for.
     virtual std::vector<ContentKey> keep_set(const Gpu& g) const = 0;
+    // Whether the stage runs a model at all. False only for a stage that SAYS
+    // so (a video's NVENC encode); an empty keep_set is not enough, since a
+    // stage that could not name its model returns {} too. Defaulted true: a
+    // stage that forgets to answer is taken to need its weights, the safe side.
+    // (WorkQueue::on_stage_complete: a video whose stages still to run need no
+    // weights gives up its card's lane -- Job::weights_done.)
+    virtual bool uses_model_weights() const { return true; }
 
     // keep_set() resolved against the card this stage actually landed on. THE
     // JOIN: keep_set() was implemented on all 43 stages and Gpu::tokens_for()

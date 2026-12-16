@@ -3804,6 +3804,7 @@ public:
         : LtxStage(std::move(jid), std::move(op), sc, std::move(model)), geometry_(geometry) { declare_input(clip); }
     StageRole role() const override { return StageRole::TailDrain; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    bool uses_model_weights() const override { return false; }   // NVENC only
     void run(Lane& lane, StageBus& bus) override {
         auto request = params_copy_for(*generate_job_for(*this), this);
         auto* pipeline = ensure_ltx_pipeline_for(lane, request);
@@ -4206,6 +4207,7 @@ private:
 class H3EncodeVideoStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    bool uses_model_weights() const override { return false; }   // NVENC only
     H3EncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                        OutputRef clip, OutputRef wave,
                        foxburrow::MinimaxH3Pipeline::Geometry geo)

@@ -512,6 +512,7 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     // id (Gpu::set_video_awaited_by; publish_video_keeps adds the verdicts').
     std::unordered_map<int, std::vector<std::string>> awaited;
     std::unordered_map<int, std::vector<std::pair<int, int>>> video_needs;   // videos by drain card
+    std::unordered_set<int> encoding_cards;   // cards a video in its encode holds (Job::weights_done)
 
     auto eligible = [&](Gpu& card, const GenerateJob& job) {
         if (card.power_status() != Gpu::Power::Online || card.defragging()) return false;
@@ -622,8 +623,18 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
             || state == JobState::Cancelled) continue;
         const auto* job = dynamic_cast<const GenerateJob*>(base.get());
         if (!job || !family_is_video(job->family())) continue;
-        // (a video in its encode needs no card drained or kept: Job::weights_done)
-        if (job->weights_done()) continue;
+        // A video in its encode (Job::weights_done) needs no card drained or
+        // kept, but its card's idle NVENC session at its size is the one its
+        // encode borrows and was priced on: kept open until the job ends.
+        if (job->weights_done()) {
+            for (auto* card : gpus.all())
+                if (card->has_job_reservation(job->id(), job->attempt_id())) {
+                    encoding_cards.insert(card->cuda_index());
+                    video_needs[card->cuda_index()].emplace_back(job->params().width / 2 * 2,
+                                                                 job->params().height / 2 * 2);
+                }
+            continue;
+        }
         const auto key = job->id() + "@" + std::to_string(job->attempt_id());
         live.insert(key);
         // Once execution has established a durable reservation, it is the
@@ -808,7 +819,8 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
     // going to work on jobs of a different type"): the card runs stages, none of
     // them video, and no video wants it. Its memory goes back to the arena.
     for (auto* card : gpus.all())
-        if (!card->video_demanded() && !card->video_stages_active() && card->active_stage_count() > 0)
+        if (!card->video_demanded() && !card->video_stages_active() && card->active_stage_count() > 0
+            && !encoding_cards.count(card->cuda_index()))
             (void)close_idle_video_encoders(card->cuda_index());
     // Videos to run on a card close its idle sessions that fit none of them
     // now: each would be replaced at an encode, and its memory is the videos'

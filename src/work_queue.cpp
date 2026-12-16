@@ -675,10 +675,8 @@ int WorkQueue::job_running_exec_gpu(const JobId& job) const {
 }
 
 void WorkQueue::on_stage_complete(const StageId& id) {
-    // (a video job's stages still to finish, and the card the finished one ran
-    // on: weighed below, outside the lock, for Job::weights_done)
+    // (a video job's stages still to finish: weighed below, for Job::weights_done)
     std::vector<std::shared_ptr<Stage>> unfinished;
-    int finished_lane = -1;
     std::vector<std::pair<StageId, JobId>> newly_ready;
     JobId done_job_id;
     std::shared_ptr<Job> completed_owner;
@@ -735,7 +733,6 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         storage_consumers_complete = storage_consumers_complete && has_storage_consumer;
         if (const auto* generate = dynamic_cast<const GenerateJob*>(owner.get());
             generate && family_is_video(generate->family()) && !owner->weights_done()) {
-            finished_lane = it->second.exec_gpu;
             if (auto admitted = stages_by_job_.find(done_job_id); admitted != stages_by_job_.end())
                 for (const auto& stage_id : admitted->second) {
                     const auto found = stages_.find(stage_id);
@@ -747,24 +744,24 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         }
     }
     // The video's last weighted stage is done: what is left (its encode) uses
-    // the card's encoder and no model, so the job lets go of the card's lane
-    // and video slot (Gpu::JobReservation::weights_done) and of its main-lane
-    // slot here, and the next job starts during the encode.
-    if (!unfinished.empty() && finished_lane >= 0 && Gpus::initialised()) {
-        try {
-            const auto& card = Gpus::instance().lane(finished_lane).card();
-            const bool weightless = std::ranges::all_of(unfinished, [&](const auto& stage) {
-                return stage->role() != StageRole::Prep && stage->keep_set(card).empty();
-            });
-            if (weightless) {
-                completed_owner->mark_weights_done();
-                Gpus::instance().mark_job_reservations_weights_done(completed_owner->id(),
-                                                                    completed_owner->attempt_id());
-            }
-        } catch (const std::exception& error) {
-            // (the job keeps the card until it ends, as before)
-            spdlog::warn("[workqueue] job {}: whether its weights are done could not be told: {}",
-                         done_job_id, error.what());
+    // the card's encoder and no model (Stage::uses_model_weights), so the job
+    // lets go of the card's lane and video slot (Gpu::JobReservation::
+    // weights_done) and of its main-lane slot (Job::counts_toward_main_lane),
+    // and the next job starts during the encode. Prep stages are not weighed:
+    // they run off the cards, on no lane (the encode's host-storage prep waits
+    // for the decodes, so it is still to run when the last of them completes).
+    const auto runs_on_card = [](const auto& stage) { return stage->role() != StageRole::Prep; };
+    if (std::ranges::any_of(unfinished, runs_on_card)
+        && std::ranges::none_of(unfinished, [&](const auto& stage) {
+               return runs_on_card(stage) && stage->uses_model_weights();
+           })) {
+        completed_owner->mark_weights_done();
+        if (Gpus::initialised())
+            Gpus::instance().mark_job_reservations_weights_done(completed_owner->id(),
+                                                                completed_owner->attempt_id());
+        if (bus_) {
+            try { bus_->publish(JobWeightsDone{completed_owner->id(), completed_owner->attempt_id()}); }
+            catch (...) {}
         }
     }
     // Every declared encoded-input consumer has returned and published its
@@ -1586,10 +1583,8 @@ std::size_t WorkQueue::main_lane_in_flight() const {
     for (const auto& [id, job] : jobs_) {
         if (!job) continue;
         // Tag runs on the separate tagger thread — off the shared main GPU lane — so it doesn't count;
-        // nor does a text embed (Job::counts_toward_main_lane).
+        // nor does a text embed, nor a video in its encode (Job::counts_toward_main_lane).
         if (!job->counts_toward_main_lane()) continue;
-        // (a video in its encode holds no slot: Job::weights_done)
-        if (job->weights_done()) continue;
         const JobState st = job->state();
         if (st != JobState::Done && st != JobState::Failed && st != JobState::Cancelled)
             ++n;   // Queued / Assigned / Running on the main GPU pool

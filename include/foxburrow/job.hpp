@@ -182,11 +182,14 @@ public:
     // Whether the job holds one of the burrow's main-lane slots (its hard cap,
     // main_lane_in_flight). A tag runs on the tagger's own thread; a text embed
     // is milliseconds of shared forwards, fused with its peers, whose waiting
-    // texts are funded from the host pool: neither holds a slot.
-    virtual bool     counts_toward_main_lane() const { return sched_class() != SchedulingClass::Tag; }
+    // texts are funded from the host pool: neither holds a slot. Nor does a
+    // video in its encode (weights_done below).
+    virtual bool     counts_toward_main_lane() const {
+        return sched_class() != SchedulingClass::Tag && !weights_done();
+    }
 
     // Every stage of the job still to finish needs no model weights (a video's
-    // NVENC encode: its keep_set is empty). The job then holds no card's lane,
+    // NVENC encode: Stage::uses_model_weights). The job then holds no card's lane,
     // video slot or main-lane slot, so the next job starts while it encodes
     // (owner, 2026-12-16: start the next job once the weights are no longer in
     // use). Set once by WorkQueue::on_stage_complete; never cleared.

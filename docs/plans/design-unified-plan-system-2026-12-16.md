@@ -63,8 +63,10 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     the free-slot multiset and the live allocations' sizes) stops changing after 1 to 3 passes of a
     balanced loop. From there every further pass is the same transition, so the evaluator replays passes
     until the state repeats and skips the rest, freeing a skipped pass's allocations as the last pass that
-    ran. Verified to give the whole trace's peak and pool EXACTLY on the largest SDXL (12 steps), H3 DiT and
-    H3 VAE decode traces (all ops: being run). It leaves 41% (SDXL 12 steps), 5.6% (H3 DiT), 11.7% (LTX DiT)
+    ran, the passes lined up from the loop's end (a pass may free the allocation of one or more passes
+    back: LTX DiT's loops free two passes back). **Verified EXACT (peak and pool to the byte against the
+    whole trace) on every trace of every op where a loop settles: 0 failures** (`prove.py qfix`, all 420
+    traces; the first run's 2 LTX failures were the check mapping a two-passes-back free to the wrong pass). It leaves 41% (SDXL 12 steps), 5.6% (H3 DiT), 11.7% (LTX DiT)
     and 11.5% (H3 VAE decode) of the events to replay: from the timings above, about 0.7, 0.5, 1.4 and 3.5 ms.
   - **Q-F first measurement: evaluation time with NO loop shortcut** (tools/testset/plan_paths/evalbench.cpp,
     Glucose, -O2; every allocation's size from a three-node formula, then the engine's allocator replayed
@@ -491,7 +493,8 @@ The research is plain that a template per code path is the weak form (§2). A te
     reuse makes the first passes differ (a balanced pass can take different slots than the one before it),
     so replaying one pass and multiplying is NOT exact; the traces show the state settles after 1 to 3
     passes, after which every pass is the same transition. A free of an allocation made in a skipped pass
-    frees the same allocation of the last pass replayed. For a growing body the per-pass rise of live,
+    frees the corresponding allocation of the replayed passes, lined up from the loop's end (the last
+    skipped pass is the last replayed pass, the one before it the replayed pass before that). For a growing body the per-pass rise of live,
     peak and pool is measured once settled and extrapolated over the remaining passes (live and pool rise
     by the kept bytes per pass). Operator invocations and compute are multiplied by `count`. Verified exact
     on the largest SDXL, H3 DiT and H3 VAE decode traces (Q-F).

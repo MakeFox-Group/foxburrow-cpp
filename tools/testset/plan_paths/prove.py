@@ -292,6 +292,11 @@ def qc():
             sizes, predicted = {}, 0
             for k in numbers:
                 xs = [list(items[i][0]) for i in train]
+                if k in tied[h] and len(tied[h][k][0]) == 1 and tied[h][k][1] == 1 and \
+                        t_h.allocs[numbers.index(k)][1] == "aten::empty":
+                    # a library operator's byte workspace: the evaluator takes it from the operator
+                    # prepared for the job's geometry (§5.5), as execution does -- the traced value
+                    sizes[k] = nbytes(tied[h][k]); predicted += 1; continue
                 if all(k in tied[i] for i in train) and len({len(tied[i][k][0]) for i in train}) == 1:
                     dims = []
                     for d in range(len(tied[train[0]][k][0])):
@@ -498,14 +503,21 @@ def skip_and_replay(trace, cuts):
     """The allocator replayed with the passes in cuts [(from, to) event positions, each a whole number of
     passes of period L ending where the loop ends] left out, as an evaluator would: allocations are named
     by number, and a free of an allocation made in a skipped pass frees the same allocation of the last
-    pass that ran (the state at the cut equals the state at the loop's end, pass for pass)."""
+    pass that ran, lined up from the loop's end (the state at the cut equals the state at the loop's end,
+    pass for pass)."""
     events, numbers = trace.events, [e[3] if e[0] == "a" else None for e in trace.events]
     alias, skip = {}, set()
-    for a, b, L in cuts:
-        last = [n for n in numbers[a - L:a] if n is not None]           # the last pass that runs
-        for j in range(a, b, L):
-            for k, n in enumerate(n for n in numbers[j:j + L] if n is not None):
-                alias[n] = last[k]
+    for a, b, L, first in cuts:
+        # Passes line up from the loop's end: the last skipped pass is the last pass that ran, the one
+        # before it the pass before that (a pass may free the allocation of one or more passes back).
+        skipped = (b - a) // L
+        for j in range(skipped):
+            src = a + j * L
+            dst = a - (skipped - j) * L
+            if dst < first: continue        # (further back than the loop: freed inside the window)
+            mine = [n for n in numbers[src:src + L] if n is not None]
+            ran = [n for n in numbers[dst:dst + L] if n is not None]
+            for k, n in enumerate(mine): alias[n] = ran[k]
         skip.update(range(a, b))
     capture = bool(trace.pool)
     free_slots, pool, live, peak, held = [], 0, 0, 0, {}
@@ -549,7 +561,7 @@ def qfix():
                     if fixed is not None:
                         rows[op][f"balanced: fixed after pass {min(fixed, 4)}{'+' if fixed >= 4 else ''}"] += 1
                         kept -= (c - fixed - 1) * L
-                        cuts.append((start + (fixed + 1) * L, start + c * L, L)); continue
+                        cuts.append((start + (fixed + 1) * L, start + c * L, L, start)); continue
                     d = [tuple(seq[j + 1][k] - seq[j][k] for k in (0, 1, 2)) + (seq[j + 1][3] == seq[j][3],) for j in range(c)]
                     lin = next((j for j in range(1, c - 1) if all(d[i] == d[j] for i in range(j, c))), None)
                     if lin is not None and d[lin][3]:

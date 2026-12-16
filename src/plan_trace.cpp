@@ -6,22 +6,33 @@
 #include <ATen/ATen.h>
 #include <ATen/record_function.h>
 #include <c10/core/TensorImpl.h>
+#include <c10/core/UndefinedTensorImpl.h>
 #include <c10/util/intrusive_ptr.h>
 
 #include <spdlog/spdlog.h>
 
+#include <dlfcn.h>
+
 #include <algorithm>
+#include <atomic>
+#include <functional>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace foxburrow::plan {
+
+namespace {
+// ATen multiplies strides by max(size, 1): a zero size is a constant of the key (S3), never symbolic.
+Dim nonzero(const Dim& size) { return !size.is_symbolic() && size.traced_value() == 0 ? Dim(1) : size; }
+}  // namespace
 
 Shape contiguous_strides(const Shape& sizes) {
     Shape strides(sizes.size(), Dim(1));
     Dim running(1);
     for (std::size_t i = sizes.size(); i-- > 0;) {
         strides[i] = running;
-        running = running * sizes[i];
+        running = running * nonzero(sizes[i]);
     }
     return strides;
 }
@@ -32,7 +43,7 @@ Shape dense_strides_in_order(const Shape& sizes, const std::vector<std::size_t>&
     Dim running(1);
     for (const auto d : order) {
         strides.at(d) = running;
-        running = running * sizes[d];
+        running = running * nonzero(sizes[d]);
     }
     return strides;
 }
@@ -49,7 +60,7 @@ Dim storage_bytes(const Layout& layout, std::size_t item_size) {
 namespace {
 
 struct LayoutEntry {
-    c10::weak_intrusive_ptr<c10::TensorImpl> ref;
+    c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl> ref;
     Layout layout;
 };
 
@@ -107,6 +118,8 @@ struct PlanTrace::State {
         return it->second;
     }
     bool in_rule = false;
+    std::thread::id thread = std::this_thread::get_id();
+    std::atomic<bool> foreign_free{false};   // a traced tensor freed on another thread while recording
 
     std::uint32_t name_id(std::string_view name) {
         const auto [it, added] = name_ids.try_emplace(std::string(name), static_cast<std::uint32_t>(names.size()));
@@ -127,9 +140,11 @@ namespace {
 thread_local PlanTrace* active_trace = nullptr;
 thread_local std::shared_ptr<PlanTrace::State> recording_state;
 
-// Shapes and scalars the Dim wrappers handed over (plan_rules.hpp).
-thread_local std::vector<Shape> stashed_shapes;
-thread_local std::vector<Dim> stashed_dims;
+// Shapes and scalars the Dim wrappers handed over (plan_rules.hpp), each for the operator it calls.
+struct StashedShape { std::string op; Shape shape; };
+struct StashedDim { std::string op; Dim dim; };
+thread_local std::vector<StashedShape> stashed_shapes;
+thread_local std::vector<StashedDim> stashed_dims;
 
 const LayoutEntry* find_entry(const PlanTrace::State& state, const at::Tensor& tensor) {
     const auto* impl = tensor.unsafeGetTensorImpl();
@@ -192,8 +207,9 @@ bool same_values(const Shape& s, c10::IntArrayRef v) {
 void set_entry(PlanTrace::State& state, const at::Tensor& tensor, Layout layout) {
     if (!tensor.defined()) return;
     auto* impl = tensor.unsafeGetTensorImpl();
-    state.layouts[impl] = LayoutEntry{c10::weak_intrusive_ptr<c10::TensorImpl>(tensor.getIntrusivePtr()),
-                                      std::move(layout)};
+    state.layouts.insert_or_assign(
+        impl, LayoutEntry{c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(tensor.getIntrusivePtr()),
+                          std::move(layout)});
     if (state.layouts.size() > 65536 && state.layouts.size() % 65536 == 0) {
         for (auto it = state.layouts.begin(); it != state.layouts.end();) {
             if (it->second.ref.expired()) it = state.layouts.erase(it);
@@ -250,9 +266,7 @@ std::unique_ptr<at::ObserverContext> on_begin(const at::RecordFunction& function
     return nullptr;
 }
 
-void on_end(const at::RecordFunction& function, at::ObserverContext*) {
-    auto state = recording_state;
-    if (!state || !state->recording || state->in_rule || state->frames.empty()) return;
+void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
     auto frame = std::move(state->frames.back());
     state->frames.pop_back();
     state->push(EventKind::OpEnd, frame.name);
@@ -265,7 +279,8 @@ void on_end(const at::RecordFunction& function, at::ObserverContext*) {
         RuleCall call(function.name(), *trace, std::move(frame.inputs), std::move(frame.input_layouts));
         const auto outputs = function.outputs();
         call.outputs.assign(outputs.begin(), outputs.end());
-        const auto tensors = call.output_tensors();
+        for (const auto& v : call.outputs) flatten_tensors(v, call.output_list);
+        const auto& tensors = call.output_list;
         bool ruled = true;
         state->in_rule = true;
         try {
@@ -278,7 +293,6 @@ void on_end(const at::RecordFunction& function, at::ObserverContext*) {
             ruled = false;
         }
         state->in_rule = false;
-        clear_stash();   // a stash serves the next ruled operator only (its wrapper's own call)
         if (ruled && call.result.size() != tensors.size()) {
             state->fail(std::string("rule for ") + function.name() + " gave " + std::to_string(call.result.size()) +
                         " layouts for " + std::to_string(tensors.size()) + " outputs");
@@ -300,20 +314,16 @@ void on_end(const at::RecordFunction& function, at::ObserverContext*) {
                     layout = constant_layout(t);
                 }
             }
-            // Attribution: the storage this output owns, when it was made inside this operator.
+            // Attribution: the storage this output owns, when it was made inside this operator. Its layout
+            // must span the whole storage (a fresh output does; an operator returning only a view of a
+            // fresh allocation fails R2 here: no template, never a wrong one).
             if (const auto id = detail::traced_allocation_id(t)) {
                 const auto it = std::find(frame.pending.begin(), frame.pending.end(), *id);
                 if (it != frame.pending.end()) {
-                    // The storage spans the whole allocation: its bytes are the layout's span from offset 0, or
-                    // the storage's own size when a view of it is returned.
-                    const auto storage_items = static_cast<std::int64_t>(t.storage().nbytes()) /
-                                               std::max<std::int64_t>(1, t.element_size());
-                    Layout span = layout;
-                    const auto spanned = storage_bytes(span, t.element_size());
+                    const auto spanned = storage_bytes(layout, t.element_size());
                     if (spanned.traced_value() == static_cast<std::int64_t>(t.storage().nbytes())) {
                         explain(*state, trace->pool(), *id, spanned);
                     } else {
-                        (void)storage_items;
                         state->fail(std::string("R2: ") + function.name() + " output " + std::to_string(j) +
                                     " owns " + std::to_string(t.storage().nbytes()) +
                                     " storage bytes, its layout spans " + std::to_string(spanned.traced_value()));
@@ -333,6 +343,23 @@ void on_end(const at::RecordFunction& function, at::ObserverContext*) {
                          " bytes) made by " + state->names.at(state->allocations[id].maker) +
                          " is no output's storage");
     }
+    if (state->frames.empty()) clear_stash();   // a stash serves the outermost operator it was made for
+}
+
+// The end callback runs in RecordFunction's destructor: nothing may escape it.
+void on_end(const at::RecordFunction& function, at::ObserverContext*) {
+    auto state = recording_state;
+    if (!state || !state->recording || state->in_rule || state->frames.empty()) return;
+    try {
+        end_operator(state.get(), function);
+    } catch (const std::exception& e) {
+        state->in_rule = false;
+        try { state->fail(std::string("plan: ending ") + function.name() + " threw: " + e.what()); } catch (...) {}
+        state->recording = false;
+    } catch (...) {
+        state->in_rule = false;
+        state->recording = false;
+    }
 }
 
 }  // namespace
@@ -343,18 +370,25 @@ PlanTrace::PlanTrace(std::string label, std::size_t alignment, bool graph_pool)
     state_->owner = this;
     state_->alignment = alignment;
     state_->label = std::move(label);
-    previous_ = active_trace;
-    active_trace = this;
-    context_scope_ = std::make_unique<ExprContextScope>(this);
-    meta_ = std::make_unique<MetaAllocationTraceScope>(alignment, graph_pool);
-    state_->body(meta_->serial(), alignment, graph_pool);   // body 0
-    recording_state = state_;
+    // (everything that can throw first; the thread's state is set only once nothing can)
+    auto meta = std::make_unique<MetaAllocationTraceScope>(alignment, graph_pool);
+    state_->body(meta->serial(), alignment, graph_pool);   // body 0
     auto callback = at::RecordFunctionCallback(on_begin, on_end)
                         .scopes({at::RecordScope::FUNCTION})
                         .needsInputs(true)
                         .needsOutputs(true);
-    observer_ = at::addThreadLocalCallback(std::move(callback));
+    context_scope_ = std::make_unique<ExprContextScope>(this);
+    try {
+        observer_ = at::addThreadLocalCallback(std::move(callback));
+    } catch (...) {
+        context_scope_.reset();
+        throw;
+    }
+    meta_ = std::move(meta);
     observing_ = true;
+    previous_ = active_trace;
+    active_trace = this;
+    recording_state = state_;
 }
 
 void PlanTrace::finish() {
@@ -369,6 +403,7 @@ void PlanTrace::finish() {
             state_->fail("R2: allocation " + std::to_string(id) + " made outside every operator");
     if (!state_->frames.empty()) state_->fail("plan: the trace ended inside an operator");
     if (!state_->open_uses.empty()) state_->fail("plan: the trace ended inside an operator use");
+    if (state_->foreign_free.load()) state_->fail("plan: a traced tensor was freed on another thread");
     state_->recording = false;
     if (recording_state == state_) recording_state.reset();
     clear_stash();
@@ -489,10 +524,24 @@ void PlanTrace::end_region(std::uint32_t region) {
     state_->push(EventKind::RegionEnd, region);
 }
 
+namespace {
+// A code address as a number stable across runs of one build (§8 keeps templates per build hash): the
+// module's path hashed with the offset into it. Addresses are ASLR-placed; offsets are not.
+std::uint64_t stable_site(const void* site) {
+    Dl_info info{};
+    if (site && dladdr(site, &info) && info.dli_fbase && info.dli_fname) {
+        const auto offset = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site) -
+                                                       reinterpret_cast<std::uintptr_t>(info.dli_fbase));
+        return std::hash<std::string_view>{}(info.dli_fname) * 0x100000001b3ULL ^ offset;
+    }
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site));
+}
+}  // namespace
+
 void PlanTrace::record_guard(const Guard& guard, const void* site) {
     if (!state_->recording) return;
     const auto id = static_cast<std::uint32_t>(state_->guards.size());
-    state_->guards.push_back(GuardRecord{guard, site, static_cast<std::uint32_t>(state_->events.size())});
+    state_->guards.push_back(GuardRecord{guard, stable_site(site), static_cast<std::uint32_t>(state_->events.size())});
     state_->push(EventKind::Guard, id);
 }
 
@@ -550,6 +599,10 @@ void on_meta_free(const AllocationLink& link) noexcept {
     if (!link.linked) return;
     const auto state = link.state.lock();
     if (!state || !state->recording) return;
+    if (std::this_thread::get_id() != state->thread) {   // (the trace's lists are its own thread's)
+        state->foreign_free.store(true);
+        return;
+    }
     try {
         state->allocations.at(link.id).freed = true;
         state->push(EventKind::Free, link.id);
@@ -605,14 +658,20 @@ std::vector<std::int64_t> RuleCall::integers(std::size_t i) const {
     throw RuleUnsupported("argument " + std::to_string(i) + " is not an integer list");
 }
 
+// A stash is matched by its operator and its values. When another argument of the call has the same values,
+// which of them the wrapper meant cannot be told: the trace makes no template rather than guess.
 Shape RuleCall::shape_argument(std::size_t i) {
     const auto values = integers(i);
     for (auto it = stashed_shapes.begin(); it != stashed_shapes.end(); ++it) {
-        if (same_values(*it, values)) {
-            Shape s = std::move(*it);
-            stashed_shapes.erase(it);
-            return s;
+        if (it->op != op || !same_values(it->shape, values)) continue;
+        for (std::size_t j = 0; j < inputs.size(); ++j) {
+            if (j == i || !(inputs[j].isIntList() || inputs[j].isList())) continue;
+            if (inputs[j].isIntList() && inputs[j].toIntVector() == values)
+                throw RuleUnsupported("two shape arguments with the values of one stashed shape");
         }
+        Shape s = std::move(it->shape);
+        stashed_shapes.erase(it);
+        return s;
     }
     return constant_shape(values);
 }
@@ -620,20 +679,21 @@ Shape RuleCall::shape_argument(std::size_t i) {
 Dim RuleCall::dim_argument(std::size_t i) {
     const auto value = integer(i);
     for (auto it = stashed_dims.begin(); it != stashed_dims.end(); ++it) {
-        if (it->traced_value() == value) {
-            Dim d = *it;
-            stashed_dims.erase(it);
-            return d;
-        }
+        if (it->op != op || it->dim.traced_value() != value) continue;
+        for (std::size_t j = 0; j < inputs.size(); ++j)
+            if (j != i && inputs[j].isInt() && inputs[j].toInt() == value)
+                throw RuleUnsupported("two integer arguments with the value of one stashed size");
+        for (auto other = std::next(it); other != stashed_dims.end(); ++other)
+            if (other->op == op && other->dim.traced_value() == value && other->dim.expr() != it->dim.expr())
+                throw RuleUnsupported("two stashed sizes with one value");
+        Dim d = it->dim;
+        stashed_dims.erase(it);
+        return d;
     }
     return Dim(value);
 }
 
-std::vector<at::Tensor> RuleCall::output_tensors() const {
-    std::vector<at::Tensor> out;
-    for (const auto& v : outputs) flatten_tensors(v, out);
-    return out;
-}
+const std::vector<at::Tensor>& RuleCall::output_tensors() const { return output_list; }
 
 void RuleCall::require(const Dim& a, Relation rel, const Dim& b, const char* why) {
     if (!compare(a, b, rel, op.data()))
@@ -643,19 +703,17 @@ void RuleCall::require(const Dim& a, Relation rel, const Dim& b, const char* why
 
 bool RuleCall::decide(const Dim& a, Relation rel, const Dim& b) { return compare(a, b, rel, op.data()); }
 
-void stash_shape(const Shape& shape) {
+void stash_shape(std::string_view op, const Shape& shape) {
     if (!recording_state) return;
     bool symbolic = false;
     for (const auto& d : shape) symbolic = symbolic || d.is_symbolic();
     if (!symbolic) return;
-    stashed_shapes.push_back(shape);
-    if (stashed_shapes.size() > 64) stashed_shapes.erase(stashed_shapes.begin());
+    stashed_shapes.push_back({std::string(op), shape});
 }
 
-void stash_dim(const Dim& dim) {
+void stash_dim(std::string_view op, const Dim& dim) {
     if (!recording_state || !dim.is_symbolic()) return;
-    stashed_dims.push_back(dim);
-    if (stashed_dims.size() > 64) stashed_dims.erase(stashed_dims.begin());
+    stashed_dims.push_back({std::string(op), dim});
 }
 
 void clear_stash() noexcept {

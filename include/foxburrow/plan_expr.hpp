@@ -138,7 +138,7 @@ private:
     ExprId build_add(std::vector<ExprId> terms);
     ExprId build_mul(std::vector<ExprId> factors);
     // A term as (coefficient, the rest): 6*x -> (6, x); x -> (1, x); a Const -> (c, kNoExpr).
-    std::pair<std::int64_t, ExprId> split_coefficient(ExprId id) const;
+    std::pair<std::int64_t, ExprId> split_coefficient(ExprId id);
 
     std::vector<Node> nodes_;
     std::vector<ExprId> args_;

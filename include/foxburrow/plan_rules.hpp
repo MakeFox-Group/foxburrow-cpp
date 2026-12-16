@@ -40,6 +40,7 @@ public:
     std::vector<c10::IValue> inputs;
     std::vector<std::vector<Layout>> input_layouts;   // per input: one layout per tensor (lists flattened)
     std::vector<c10::IValue> outputs;                 // set before the rule runs
+    std::vector<at::Tensor> output_list;              // the output tensors, flattened (lists expanded)
     std::vector<Layout> result;                       // the rule's output: one per output tensor, flattened
 
     std::size_t input_count() const noexcept { return inputs.size(); }
@@ -55,7 +56,7 @@ public:
     // A single integer argument as a Dim (a stashed scalar when one matches, else a constant).
     Dim dim_argument(std::size_t i);
     // The output tensors, flattened (tensor lists expanded), in order.
-    std::vector<at::Tensor> output_tensors() const;
+    const std::vector<at::Tensor>& output_tensors() const;
     // A rule's guard: recorded at this rule's site.
     void require(const Dim& a, Relation rel, const Dim& b, const char* why);
     bool decide(const Dim& a, Relation rel, const Dim& b);
@@ -64,9 +65,11 @@ public:
 // Runs the rule for call.op; fills call.result. Throws RuleUnsupported when the rule cannot model the call.
 void apply_rule(RuleCall& call);
 
-// The Dim wrappers (§5.2) hand their Dims to the next rule that reads a matching integer list or integer.
-void stash_shape(const Shape& shape);
-void stash_dim(const Dim& dim);
+// The Dim wrappers (§5.2) hand their Dims to the rule of the operator they call (`op`, e.g. "aten::view"),
+// which reads them where its integer list or integer argument has their values. Cleared when the outermost
+// operator ends.
+void stash_shape(std::string_view op, const Shape& shape);
+void stash_dim(std::string_view op, const Dim& dim);
 void clear_stash() noexcept;
 
 }  // namespace foxburrow::plan

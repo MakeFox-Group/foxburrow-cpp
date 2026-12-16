@@ -24,7 +24,7 @@
 #include <vector>
 
 namespace at { class Tensor; }
-namespace c10 { class TensorImpl; }
+namespace c10 { struct TensorImpl; }
 
 namespace foxburrow {
 class MetaAllocationTraceScope;
@@ -96,7 +96,7 @@ struct OperatorUse {
 
 struct GuardRecord {
     Guard guard;
-    const void* site = nullptr;          // the code address that asked (branch identity, §5.2a)
+    std::uint64_t site = 0;              // the code that asked, stable across runs (branch identity, §5.2a)
     std::uint32_t event = 0;             // its position in the event list
 };
 

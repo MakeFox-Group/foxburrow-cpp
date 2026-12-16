@@ -8,12 +8,14 @@
 
 namespace foxburrow::plan {
 
+__extension__ typedef __int128 i128;   // (as cpu_meter.cpp: ISO C++ has no 128-bit integer)
+
 namespace {
 
 constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
 constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
 
-std::int64_t saturate(__int128 v) {
+std::int64_t saturate(i128 v) {
     if (v > kMax) return kMax;
     if (v < kMin) return kMin;
     return static_cast<std::int64_t>(v);
@@ -125,15 +127,16 @@ ExprId ExprPool::atom(AtomRef ref) {
     return intern(ExprOp::Atom, static_cast<std::int64_t>(index), {});
 }
 
-std::pair<std::int64_t, ExprId> ExprPool::split_coefficient(ExprId id) const {
-    const auto& n = nodes_.at(id);
+std::pair<std::int64_t, ExprId> ExprPool::split_coefficient(ExprId id) {
+    const auto n = nodes_.at(id);   // (a copy: interning below may grow nodes_)
     if (n.op == ExprOp::Const) return {n.k, kNoExpr};
     if (n.op == ExprOp::Mul && n.count >= 2 && nodes_[args_[n.first]].op == ExprOp::Const) {
         const auto c = nodes_[args_[n.first]].k;
         if (n.count == 2) return {c, args_[n.first + 1]};
-        // The rest is itself a normalised product: it is looked up, never created here (const).
-        Key key{ExprOp::Mul, 0, {args_.begin() + n.first + 1, args_.begin() + n.first + n.count}};
-        if (const auto it = interned_.find(key); it != interned_.end()) return {c, it->second};
+        // The rest is itself a normalised product (sorted, no constant): interned, so 3xy and 2xy combine
+        // whatever was built before.
+        std::vector<ExprId> rest(args_.begin() + n.first + 1, args_.begin() + n.first + n.count);
+        return {c, intern(ExprOp::Mul, 0, std::move(rest))};
     }
     return {1, id};
 }
@@ -311,21 +314,21 @@ ExprPool::Range ExprPool::range(ExprId id) const {
             }
             case ExprOp::Atom: r = {0, kMax}; break;
             case ExprOp::Add: {
-                __int128 lo = 0, hi = 0;
+                i128 lo = 0, hi = 0;
                 for (std::uint32_t k = 0; k < n.count; ++k) { lo += ranges_[a[k]].lo; hi += ranges_[a[k]].hi; }
                 r = {saturate(lo), saturate(hi)};
                 break;
             }
             case ExprOp::Mul: {
-                __int128 lo = 1, hi = 1;
+                i128 lo = 1, hi = 1;
                 for (std::uint32_t k = 0; k < n.count; ++k) {
-                    const __int128 c[4] = {lo * ranges_[a[k]].lo, lo * ranges_[a[k]].hi,
+                    const i128 c[4] = {lo * ranges_[a[k]].lo, lo * ranges_[a[k]].hi,
                                            hi * ranges_[a[k]].lo, hi * ranges_[a[k]].hi};
                     lo = std::min({c[0], c[1], c[2], c[3]});
                     hi = std::max({c[0], c[1], c[2], c[3]});
-                    // keep within a range where the next product cannot overflow __int128
-                    lo = std::max<__int128>(lo, kMin);
-                    hi = std::min<__int128>(hi, kMax);
+                    // keep within a range where the next product cannot overflow i128
+                    lo = std::max<i128>(lo, kMin);
+                    hi = std::min<i128>(hi, kMax);
                 }
                 r = {saturate(lo), saturate(hi)};
                 break;
@@ -372,7 +375,7 @@ ExprPool::Modular ExprPool::modular(ExprId id) const {
                 break;
             }
             case ExprOp::Add: {
-                __int128 mod = 0, res = 0;
+                i128 mod = 0, res = 0;
                 for (std::uint32_t k = 0; k < n.count; ++k) {
                     const auto x = modulars_[a[k]];
                     mod = gcd0(static_cast<std::int64_t>(mod), x.modulus);
@@ -385,11 +388,11 @@ ExprPool::Modular ExprPool::modular(ExprId id) const {
             }
             case ExprOp::Mul: {
                 // (m1 Z + r1)(m2 Z + r2) = r1 r2 + (m1 r2, m2 r1, m1 m2) Z
-                __int128 mod = 0, res = 1;
+                i128 mod = 0, res = 1;
                 bool ok = true;
                 for (std::uint32_t k = 0; k < n.count && ok; ++k) {
                     const auto x = modulars_[a[k]];
-                    const __int128 g = std::gcd(static_cast<std::int64_t>(saturate(mod * x.residue)),
+                    const i128 g = std::gcd(static_cast<std::int64_t>(saturate(mod * x.residue)),
                                                 std::gcd(static_cast<std::int64_t>(saturate(x.modulus * res)),
                                                          static_cast<std::int64_t>(saturate(mod * x.modulus))));
                     mod = g;
@@ -429,12 +432,12 @@ Truth ExprPool::prove(const Guard& g) const {
     }
     const auto l = range(g.lhs), r = range(g.rhs);
     // the difference lhs - rhs
-    const auto dlo = saturate(static_cast<__int128>(l.lo) - r.hi);
-    const auto dhi = saturate(static_cast<__int128>(l.hi) - r.lo);
+    const auto dlo = saturate(static_cast<i128>(l.lo) - r.hi);
+    const auto dhi = saturate(static_cast<i128>(l.hi) - r.lo);
     const auto ml = modular(g.lhs), mr = modular(g.rhs);
     const auto mod = gcd0(ml.modulus, mr.modulus);
     const bool never_zero = (dlo > 0 || dhi < 0) ||
-                            (mod != 0 && floor_mod(saturate(static_cast<__int128>(ml.residue) - mr.residue), mod) != 0);
+                            (mod != 0 && floor_mod(saturate(static_cast<i128>(ml.residue) - mr.residue), mod) != 0);
     const bool always_zero = dlo == 0 && dhi == 0;
     const auto tri = [](bool yes, bool no) { return yes ? Truth::True : no ? Truth::False : Truth::Unknown; };
     switch (g.rel) {
@@ -503,6 +506,14 @@ void ExprPool::restore(std::vector<SymbolInfo> symbols, std::vector<AtomRef> ato
             throw std::invalid_argument("plan expression pool: unknown symbol");
         if (n.op == ExprOp::Atom && static_cast<std::size_t>(n.k) >= atoms.size())
             throw std::invalid_argument("plan expression pool: unknown atom");
+        const bool binary = n.op == ExprOp::FloorDiv || n.op == ExprOp::Mod || n.op == ExprOp::Min || n.op == ExprOp::Max;
+        const bool leaf = n.op == ExprOp::Const || n.op == ExprOp::Symbol || n.op == ExprOp::Atom;
+        if ((binary && n.count != 2) || (leaf && n.count != 0) ||
+            ((n.op == ExprOp::Add || n.op == ExprOp::Mul) && n.count < 2))
+            throw std::invalid_argument("plan expression pool: wrong operand count");
+        bool atom = n.op == ExprOp::Atom;
+        for (std::uint32_t k = 0; k < n.count; ++k) atom = atom || nodes[args[n.first + k]].has_atom;
+        if (atom != n.has_atom) throw std::invalid_argument("plan expression pool: wrong atom flag");
     }
     symbols_ = std::move(symbols);
     atoms_ = std::move(atoms);

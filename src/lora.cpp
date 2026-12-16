@@ -155,8 +155,9 @@ public:
         if (PlanStructureScope::tracing())
             PlanStructureScope::raw("a" + std::to_string(requested) + "/" + std::to_string(bytes));
         if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
+        auto link = plan::detail::on_meta_allocate(requested, trace.serial, trace.alignment, trace.capture);
         auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
-        allocation->plan_link = plan::detail::on_meta_allocate(requested, trace.serial, trace.alignment, trace.capture);
+        allocation->plan_link = std::move(link);
         trace.live += bytes;
         trace.peak = std::max(trace.peak, trace.live);
         return {nullptr, allocation.release(), &delete_allocation, c10::Device(c10::DeviceType::Meta)};

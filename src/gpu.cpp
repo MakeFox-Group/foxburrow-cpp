@@ -1161,15 +1161,19 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         {
             std::lock_guard held(stage_claim_mu_);
             for (const auto& [key, reservation] : job_reservations_)
-                if (reservation.weights_done) encoding.emplace_back(reservation.job, reservation.attempt);
+                if (reservation.weights_done && !reservation.encode_refused)
+                    encoding.emplace_back(reservation.job, reservation.attempt);
         }
         auto& queue = WorkQueue::instance();
         for (const auto& [job, attempt] : encoding) {
             const auto owner = queue.get_job(job);
             if (!owner || owner->attempt_id() != attempt) continue;
             for (const auto& waiting : queue.stages_of(job))
+                // (Pending too: its host-storage prep is still running, the
+                // usual case right after the mark, and it is Ready within moments)
                 if (waiting->role() != StageRole::Prep && !waiting->uses_model_weights()
-                    && waiting->state() == StageState::Ready && !waiting->oom_devices().count(cuda_index_)) {
+                    && (waiting->state() == StageState::Ready || waiting->state() == StageState::Pending)
+                    && !waiting->oom_devices().count(cuda_index_)) {
                     encodes_ready.insert(job + "@" + std::to_string(attempt));
                     break;
                 }
@@ -1310,8 +1314,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // threads: while it is ready to run here and not yet claimed, nothing else
     // takes the card's last idle lane, so the encode (tenths of a second) never
     // waits behind another job's whole stage. The other job's host work goes on
-    // meanwhile. (Not while the encode is not ready -- its prep still running,
-    // or requeued away from this card after running out of memory here.)
+    // meanwhile. (Not once the encode has been refused here, nor after it ran
+    // out of memory here and was requeued: then it may never come back.)
     if (!encoding_only && !encodes_ready.empty()) {
         const bool encode_pending = std::any_of(job_reservations_.begin(), job_reservations_.end(),
             [&](const auto& item) {
@@ -2641,6 +2645,16 @@ void Gpu::mark_job_reservation_weights_done(const std::string& job, std::uint64_
     reservation->second.takes_lane = false;   // (Job::counts_toward_main_lane, from now on)
     spdlog::info("[job-reservation] action=weights-done job={} attempt={} family={} cuda={} "
                  "(its encode holds no lane or slot)", job, attempt, reservation->second.family, cuda_index_);
+}
+
+void Gpu::note_encode_refused(const std::string& job, std::uint64_t attempt) {
+    std::lock_guard lk(stage_claim_mu_);
+    const auto reservation = job_reservations_.find(job + "@" + std::to_string(attempt));
+    if (reservation == job_reservations_.end() || !reservation->second.weights_done
+        || reservation->second.encode_refused) return;
+    reservation->second.encode_refused = true;
+    spdlog::info("[job-reservation] action=encode-refused job={} attempt={} cuda={} "
+                 "(no lane kept for its encode here any more)", job, attempt, cuda_index_);
 }
 
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {

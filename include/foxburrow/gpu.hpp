@@ -523,6 +523,9 @@ public:
     }
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
     void mark_job_reservation_weights_done(const std::string& job, std::uint64_t attempt);
+    // A finished video's encode was refused a claim here (scheduler driver):
+    // this card stops keeping its last idle lane for it.
+    void note_encode_refused(const std::string& job, std::uint64_t attempt);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
     // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
@@ -1049,6 +1052,9 @@ private:
         // left. The reservation still admits the job's own stages, but holds
         // no lane and counts in no exclusion or max_parallel limit.
         bool weights_done = false;
+        // Its encode was refused a claim here (Gpu::note_encode_refused): the
+        // card keeps no lane for it any more (see try_claim_stage).
+        bool encode_refused = false;
     };
     // Per-card job ownership outlives individual stage claims. In particular,
     // video:1 must remain held while a video job moves from text encode through

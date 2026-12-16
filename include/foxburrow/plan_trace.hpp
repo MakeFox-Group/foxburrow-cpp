@@ -89,6 +89,7 @@ struct OperatorUse {
     Shape geometry;
     std::vector<std::int64_t> flags;
     std::vector<std::uint32_t> workspaces;   // allocation ids
+    const void* plan = nullptr;              // the StageResourcePlan it was planned into (its alternative)
 };
 
 struct GuardRecord {
@@ -131,7 +132,8 @@ public:
     void set_layout(const at::Tensor& tensor, Layout layout);
 
     // Library operator uses (§5.3, §5.5). Workspaces made between begin and end belong to the use.
-    std::uint32_t begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags);
+    std::uint32_t begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags,
+                            const void* plan = nullptr);
     void end_use(std::uint32_t use);
     // MetaOperatorPlanningScope::workspace calls this with the tensor it made.
     void note_workspace(const at::Tensor& workspace);

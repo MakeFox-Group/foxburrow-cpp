@@ -1,0 +1,62 @@
+#pragma once
+
+// Library operator uses and the operator cache (design-unified-plan-system-2026-12-16.md §5.3, §5.5).
+//
+// A library operator (convolution, attention, Sage, NVFP4, FP8, the reductions) plans through ONE path,
+// trace_use(): the operator kind, its geometry as Dims and its flags. The registered preparer for the kind
+// turns plain geometry into a prepared operator (descriptors, the chosen kernel, its workspace sizes); the
+// same preparer serves the trace and the template's evaluation, through a process-wide strong LRU (4,096
+// entries per kind) in front of the operators' own weak caches, so a prepared operator outlives the plans
+// that used it. A prepared operator holds host memory only: its workspace is a size, allocated at execution.
+
+#include "foxburrow/plan_dim.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
+
+#include <ATen/core/Tensor.h>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace foxburrow::plan {
+
+struct PreparedUse {
+    std::vector<std::size_t> workspaces;       // bytes as the operator asks them (aligned by the caller)
+    double compute_operations = 0.0;           // one execution's
+    std::uint64_t invocations = 1;             // kernel launches one execution counts
+    // Adds the prepared operator to a plan (once: a plan lists each prepared operator one time).
+    std::function<void(StageResourcePlan&)> attach;
+    // The prepared operator itself (ConvolutionPlan, AttentionPlan, ...), for the caller that executes on
+    // Meta through it.
+    std::shared_ptr<const void> handle;
+};
+
+using UsePreparer = std::function<PreparedUse(int cuda_index, std::span<const std::int64_t> geometry,
+                                              std::span<const std::int64_t> flags)>;
+
+// Registered once per kind at startup (install_* functions of each operator).
+void register_operator_kind(const std::string& kind, UsePreparer preparer);
+bool operator_kind_registered(const std::string& kind);
+
+// The cache: the prepared operator for (kind, card, geometry, flags).
+std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda_index,
+                                               std::span<const std::int64_t> geometry,
+                                               std::span<const std::int64_t> flags);
+
+// A library operator planning on Meta, under MetaOperatorPlanningScope: records the use in the recording
+// PlanTrace (if any), prepares the operator, attaches it to the scope's plan, makes its workspaces through
+// the scope (so the trace counts them as the use's), and adds its invocations and compute to the plan.
+// Returns the prepared use and its workspace tensors (keep them alive for the workspace's real scope).
+struct TracedUse {
+    std::shared_ptr<const PreparedUse> prepared;
+    std::vector<at::Tensor> workspaces;
+};
+TracedUse trace_use(const std::string& kind, const Shape& geometry, std::vector<std::int64_t> flags);
+
+// The operator uses a template evaluation prepared, for its log line.
+std::size_t operator_cache_entries();
+
+}  // namespace foxburrow::plan

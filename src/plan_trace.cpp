@@ -411,9 +411,10 @@ bool PlanTrace::has_layout(const at::Tensor& tensor) const { return find_entry(*
 
 void PlanTrace::set_layout(const at::Tensor& tensor, Layout layout) { set_entry(*state_, tensor, std::move(layout)); }
 
-std::uint32_t PlanTrace::begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags) {
+std::uint32_t PlanTrace::begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags,
+                                   const void* plan) {
     const auto id = static_cast<std::uint32_t>(state_->uses.size());
-    state_->uses.push_back(OperatorUse{std::move(kind), std::move(geometry), std::move(flags), {}});
+    state_->uses.push_back(OperatorUse{std::move(kind), std::move(geometry), std::move(flags), {}, plan});
     state_->open_uses.push_back(id);
     state_->push(EventKind::UseBegin, id);
     return id;

@@ -414,10 +414,8 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     if (tokens <= 0 || tokens > kTextEmbedMaxTokens || batch <= 0)
         throw std::logic_error("text embed planning requires 1 to kTextEmbedMaxTokens tokens and a batch");
     const auto source = model->master();
-    // (keyed as the vision tower's: what the attention plan may depend on included)
-    const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     auto plans = shared_model_plans("embed", "qwen3_text", prepared, card,
-        "shape=" + std::to_string(batch) + "x" + std::to_string(tokens), [&] {
+        "shape=" + std::to_string(batch) + "x" + std::to_string(tokens), [&](std::size_t) {
             torch::NoGradGuard no_grad;
             StageResourcePlan plan;
             plan.representation = model->shape().int8 ? "qwen3-text-embedder-int8-convrot" : "qwen3-text-embedder-bf16";

@@ -97,8 +97,15 @@ void require_no_host_owners(const ResourcePlanCache::Plans& plans) {
 }
 }
 
+namespace {
+thread_local bool plan_worker = false;
+}
+PlanWorkerScope::PlanWorkerScope() : previous_(plan_worker) { plan_worker = true; }
+PlanWorkerScope::~PlanWorkerScope() { plan_worker = previous_; }
+bool PlanWorkerScope::active() { return plan_worker; }
+
 ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const std::function<Plans()>& builder,
-                                                Lookup* lookup) {
+                                                Lookup* lookup, bool may_check) {
     // The builder runs OUTSIDE the lock: placement replays one stage on every
     // candidate card in parallel (Scheduler::score_and_pick), and each card
     // is its own key. ONE KEY IS BUILT ONCE: a caller that asks for a key
@@ -118,20 +125,28 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
             lock.unlock();
             auto plans = builder();
             require_no_host_owners(plans);
-            if (lookup) *lookup = Lookup{true, false, 0};
+            if (lookup) *lookup = Lookup{true, false, false, 0};
             return plans;
         }
         if (const auto found = entries_.find(key); found != entries_.end()) {
             entry = found->second;
             entry->used = ++clock_;
             found_as.reused = entry->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-            if (found_as.reused) found_as.reuses = ++entry->reuses;
-            found_as.checked = entry->checked;
+            found_as.generation = entry->generation;
+            if (found_as.reused) {
+                ++entry->reuses;
+                if (may_check && !entry->checking && entry->reuses >= entry->next_check) {
+                    entry->checking = true;
+                    found_as.check = true;
+                }
+            }
         } else {
             producer = std::make_shared<std::promise<std::shared_ptr<const Plans>>>();
             entry = std::make_shared<Entry>();
             entry->ready = producer->get_future().share();
             entry->used = ++clock_;
+            entry->generation = clock_;
+            found_as.generation = entry->generation;
             if (maximum_ && entries_.size() >= maximum_) {
                 // (the least recently used finished entry; never one being built)
                 auto victim = entries_.end();
@@ -168,9 +183,15 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
     return *entry->ready.get();
 }
 
-void ResourcePlanCache::checked(const std::string& key) {
+void ResourcePlanCache::finish_check(const std::string& key, std::uint64_t generation, bool matched) {
     std::lock_guard lock(mu_);
-    if (const auto found = entries_.find(key); found != entries_.end()) found->second->checked = true;
+    const auto found = entries_.find(key);
+    // (an entry evicted, or replaced by a newer one, since: nothing of this check applies to it)
+    if (found == entries_.end() || found->second->generation != generation) return;
+    auto& entry = *found->second;
+    entry.checking = false;
+    entry.checked = entry.checked || matched;
+    entry.next_check = entry.reuses + 64;
 }
 
 void ResourcePlanCache::unshare(const std::string& key) {
@@ -193,16 +214,16 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
     const auto begin = std::chrono::steady_clock::now();
     const auto cache_key = std::string(name.family) + ':' + name.op + ':' + key;
     ResourcePlanCache::Lookup lookup;
-    auto plans = cache.get(cache_key, builder, &lookup);
-    // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan; its reuses
-    // until one rebuild has matched, and every 64th after, rebuild and compare
-    // the byte figures the allocator will enforce. A mismatch means the key is
-    // too loose: log it loudly, use the fresh build, never share that key again.
+    auto plans = cache.get(cache_key, builder, &lookup, PlanWorkerScope::active());
+    // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan. Checked
+    // on a plan-build worker only (a rebuild can take seconds: LTX's large
+    // decode 13-16 s), one check at a time per key: its first reuse there,
+    // then every 64th after its last check. A mismatch means the key is too
+    // loose: log it loudly, use the fresh build, never share that key again.
     // (A builder whose plan follows live state -- the video encoder's NVENC
     // pool -- is never a shared plan: it would mismatch with a correct key.)
-    const bool verify = lookup.reused && (!lookup.checked || lookup.reuses % 64 == 0);
     std::string_view outcome = lookup.built ? "build" : "reuse";
-    if (verify) {
+    if (lookup.check) {
         std::optional<std::vector<StageResourcePlan>> fresh;
         try {
             fresh = builder();
@@ -211,30 +232,40 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
             // (the check is not the caller's business: its failure keeps the cached plan)
             spdlog::warn("[resource-template] family={} op={} cuda={}: the check's rebuild failed, the cached "
                          "plan is kept: {}", name.family, name.op, name.cuda_index, error.what());
+        } catch (...) {
+            spdlog::warn("[resource-template] family={} op={} cuda={}: the check's rebuild failed, the cached "
+                         "plan is kept", name.family, name.op, name.cuda_index);
         }
+        bool matched = false;
         if (fresh) {
             outcome = "reuse+check";
-            const auto same_bytes = [](const StageResourcePlan& a, const StageResourcePlan& b) {
+            const auto same = [](const StageResourcePlan& a, const StageResourcePlan& b) {
                 return a.representation == b.representation && a.durable_bytes() == b.durable_bytes()
                     && a.workspace_bytes() == b.workspace_bytes() && a.h2d_bytes() == b.h2d_bytes()
                     && a.output_bytes == b.output_bytes && a.activation_bytes == b.activation_bytes
-                    && a.retained_input_bytes == b.retained_input_bytes && a.external_bytes == b.external_bytes;
+                    && a.retained_input_bytes == b.retained_input_bytes && a.external_bytes == b.external_bytes
+                    && a.graph_storage_bytes == b.graph_storage_bytes && a.forward_count == b.forward_count
+                    && a.streamed == b.streamed && a.prefetch_depth == b.prefetch_depth
+                    && a.retained_components == b.retained_components;
             };
-            bool equal = fresh->size() == plans.size();
-            std::string diff = equal ? std::string() : "the alternatives differ in number";
-            for (std::size_t i = 0; equal && i < plans.size(); ++i) {
-                equal = same_bytes(plans[i], (*fresh)[i]);
-                if (!equal) {
+            matched = fresh->size() == plans.size();
+            std::string diff = matched ? std::string() : "the alternatives differ in number";
+            for (std::size_t i = 0; matched && i < plans.size(); ++i) {
+                matched = same(plans[i], (*fresh)[i]);
+                if (!matched) {
                     const auto& a = plans[i]; const auto& b = (*fresh)[i];
                     diff = fmt::format("alt {} cached/fresh durable={}/{} workspace={}/{} h2d={}/{} output={}/{} "
-                        "activation={}/{} retained_input={}/{} external={}/{} rep='{}'/'{}'",
+                        "activation={}/{} retained_input={}/{} external={}/{} graph={}/{} forwards={}/{} "
+                        "streamed={}/{} depth={}/{} components_equal={} rep='{}'/'{}'",
                         i, a.durable_bytes(), b.durable_bytes(), a.workspace_bytes(), b.workspace_bytes(),
                         a.h2d_bytes(), b.h2d_bytes(), a.output_bytes, b.output_bytes,
                         a.activation_bytes, b.activation_bytes, a.retained_input_bytes, b.retained_input_bytes,
-                        a.external_bytes, b.external_bytes, a.representation, b.representation);
+                        a.external_bytes, b.external_bytes, a.graph_storage_bytes, b.graph_storage_bytes,
+                        a.forward_count, b.forward_count, a.streamed, b.streamed, a.prefetch_depth, b.prefetch_depth,
+                        a.retained_components == b.retained_components, a.representation, b.representation);
                 }
             }
-            if (!equal) {
+            if (!matched) {
                 spdlog::error("[resource-template] family={} op={} cuda={}: cached plan differs from a fresh build "
                               "(key too loose) -- using the fresh plan and never sharing this key again; "
                               "cached={} fresh={} alternatives; {}",
@@ -242,29 +273,34 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
                 cache.unshare(cache_key);
                 plans = std::move(*fresh);
                 outcome = "reuse+mismatch";
-            } else {
-                cache.checked(cache_key);
             }
         }
+        cache.finish_check(cache_key, lookup.generation, matched);
     }
-    spdlog::info("[resource-template] family={} op={} cuda={}{}{} plans={} outcome={} elapsed_ms={:.3f}",
-        name.family, name.op, name.cuda_index, name.detail.empty() ? "" : " ", name.detail, plans.size(),
-        outcome, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+    // (a plain reuse is the common case: said at debug, as the five standalone models' caches never said it)
+    if (outcome == "reuse")
+        spdlog::debug("[resource-template] family={} op={} cuda={}{}{} plans={} outcome=reuse",
+            name.family, name.op, name.cuda_index, name.detail.empty() ? "" : " ", name.detail, plans.size());
+    else
+        spdlog::info("[resource-template] family={} op={} cuda={}{}{} plans={} outcome={} elapsed_ms={:.3f}",
+            name.family, name.op, name.cuda_index, name.detail.empty() ? "" : " ", name.detail, plans.size(),
+            outcome, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
     return plans;
 }
 
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const std::string& shape_key,
-    const std::function<std::vector<StageResourcePlan>()>& builder) {
+    const std::function<std::vector<StageResourcePlan>(std::size_t workspace)>& builder) {
     if (!prepared) throw std::logic_error("a standalone model's plan requires its prepared model");
     const auto key = prepared->key();
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     const auto full_key = key.hash.digest.hex() + ':' + shape_key
         + ":cuda=" + std::to_string(card.cuda_index())
-        + ":workspace=" + std::to_string(fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))
+        + ":workspace=" + std::to_string(workspace)
         + ":det=" + std::to_string(at::globalContext().deterministicCuDNN())
         + ":tf32=" + std::to_string(at::globalContext().allowTF32CuDNN());
     auto plans = shared_resource_plans({family, op, card.cuda_index(), shape_key}, full_key, [&] {
-        auto built = builder();
+        auto built = builder(workspace);
         for (auto& plan : built) {
             plan.prepared_models.clear();
             plan.retained_components.clear();

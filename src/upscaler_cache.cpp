@@ -403,12 +403,11 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     if (!unshuffle) throw std::invalid_argument("unsupported RRDB input channel geometry");
     const int scale = 4 / unshuffle;
     const auto b = shape[0], h = shape[2], w = shape[3];
-    const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     std::string shape_key;
     for (const auto value : {b, h, w, std::int64_t(caller_dtype), std::int64_t(tile_pad),
             std::int64_t(max_tile_batch), std::int64_t(tile_override), std::int64_t(channels_last)})
         shape_key += (shape_key.empty() ? "" : ":") + std::to_string(value);
-    return shared_model_plans("upscale", "rrdb", prepared, card, shape_key, [&] {
+    return shared_model_plans("upscale", "rrdb", prepared, card, shape_key, [&](std::size_t limit) {
         torch::NoGradGuard no_grad;
         int blocks = 0;
         while (weights->get("body." + std::to_string(blocks) + ".rdb1.conv1.weight")) ++blocks;

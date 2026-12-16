@@ -152,6 +152,10 @@ std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& st
 
 std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& card,
                                                const std::vector<torch::Tensor>& inputs) {
+    // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
+    // so it is never a shared plan; it costs nothing to make)
+    if (stage.op_tag() == "h3_encode_video")
+        return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;
     const auto job = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
@@ -172,7 +176,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto placeable = card.placeable_vram();
     key << ':' << placeable;
     key << ':' << std::quoted(stage.model_ref().label);
-    key << ':' << prepared->request_signature << ':' << geometry.width << ':' << geometry.height
+    // (the LoRAs' contents too, not only their names: a file replaced under its name changes the plan)
+    key << ':' << prepared->request_signature << ':' << resolved_stack_sig(prepared->loras)
+        << ':' << geometry.width << ':' << geometry.height
         << ':' << geometry.frames << ':' << geometry.output_frames << ':' << geometry.fps
         << ':' << cpu.text->tokens << ':' << req.steps << ':' << req.sampler;
     key << ':' << req.scheduler << ':' << req.fbcache_override
@@ -283,10 +289,6 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     for (const auto& input : inputs) tensor_key(input);
     // H3's exact Meta trace is expensive enough that rebuilding it for every reroll cost almost a second on the
     // placement path: the key above is complete across jobs, so the plans are the burrow's, not the attempt's.
-    // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
-    // so it is never a shared plan; it costs nothing to make)
-    if (stage.op_tag() == "h3_encode_video")
-        return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
     return shared_resource_plans({"h3", stage.op_tag(), card.cuda_index(),
                                   "width=" + std::to_string(geometry.width) + " height=" + std::to_string(geometry.height)},
                                  key.str(), [&] {

@@ -8,6 +8,8 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/fbcache.hpp"
+#include <ATen/Context.h>
 #include "foxburrow/prepared_generate_model.hpp"
 #include "foxburrow/qwen3_resource_plan.hpp"
 #include "foxburrow/size_class.hpp"
@@ -268,7 +270,9 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     key << std::setprecision(17);
     key << card.cuda_index() << ":explicit-text:" << static_cast<int>(dtype) << ':' << max_depth
         << ':' << static_cast<int>(prepared.family) << ':' << prepared.bundle.text_encoder.content_tag()
-        << ":tokens:" << prepared.text_tokens.size();
+        << ":tokens:" << prepared.text_tokens.size()
+        << ":cudnn:" << at::globalContext().deterministicCuDNN() << ':' << at::globalContext().allowTF32CuDNN()
+        << ':' << at::globalContext().allowTF32CuBLAS();
     key_reference(key, stage);
     if (prepared.anima_text) key_anima_text(key, *prepared.anima_text);
     if (factors) key << ':' << factors->key().hash.digest.hex();
@@ -310,14 +314,36 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     key << std::setprecision(17);
     for (const auto& tensor : inputs) key_layout(key, tensor);
     key_reference(key, stage);
+    // (the LoRAs' contents and the prepared masters' identities, not only the LoRAs' names: a file replaced
+    // under its name changes the plans, which also name the masters in their component keys)
+    key << ":loras:" << resolved_stack_sig(prepared->loras);
+    if (const auto master = prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr)
+        key << ":anima-dit:" << master->key().hash.digest.hex();
+    if (const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr)
+        key << ":moss-text-master:" << master->key().hash.digest.hex();
+    // (the [anima] settings the replay reads, reloadable live, and the library settings the convolution
+    // plans are chosen under)
+    const auto& anima = runtime_tuning().anima;
+    key << ":anima-settings:" << anima.sage_enabled << ':' << anima.fused_kernels << ':'
+        << anima.cfg_interval_enabled << ':' << fbcache_enabled()
+        << ":cudnn:" << at::globalContext().deterministicCuDNN() << ':' << at::globalContext().allowTF32CuDNN()
+        << ':' << at::globalContext().allowTF32CuBLAS();
+    // The job's settings. Only the Anima and MOSS replays read the job itself; the other families' text
+    // and placeholder plans, asked for after their job is gone (a cancel racing a claim), keep the
+    // attempt's own cache without it.
     const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
-    if (!owner) throw std::logic_error("image resource planning lost its owning job");
-    key << ":request:" << generate_plan_signature(owner->params());
+    const bool reads_job = prepared->family == ModelFamily::Moss
+        || (prepared->family == ModelFamily::Anima && stage.op_tag().find("text_encode") == std::string::npos);
+    if (!owner && reads_job) throw std::logic_error("image resource planning lost its owning job");
+    if (owner) key << ":request:" << generate_plan_signature(owner->params());
     if (prepared->anima_text) key_anima_text(key, *prepared->anima_text);
     const auto storage = stage.retain_host_preparation();
     key_anima_image(key, storage ? storage->anima_image.get() : nullptr);
     const SharedPlanName name{"image", stage.op_tag(), card.cuda_index(),
                               "width=" + std::to_string(width) + " height=" + std::to_string(height)};
+    const auto plans_for = [&](const std::function<std::vector<StageResourcePlan>()>& build) {
+        return owner ? shared_resource_plans(name, key.str(), build) : stage.cached_resource_plans(key.str(), build);
+    };
     if (prepared->family == ModelFamily::Moss) {
         // The prepared masters and factors identify the representation; the
         // geometry, prompt layout and inputs are in the key above.
@@ -357,7 +383,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             for (const auto& [weight, index] : text.composable_prompts) key << ",c" << weight << '/' << index;
             for (const auto& prompt : text.prompts) key << ",t" << prompt.ids.size() << (prompt.bias.empty() ? "" : "b");
         }
-        auto moss_plans = shared_resource_plans(name, key.str(), [&] {
+        auto moss_plans = plans_for([&] {
             auto request = owner->params();
             request.prepared_host = prepared;
             request.resolved_loras = prepared->loras;
@@ -382,7 +408,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             for (const auto& held : owners) plan.prepared_models.push_back(held);
         return moss_plans;
     }
-    auto plans = shared_resource_plans(name, key.str(), [&] {
+    auto plans = plans_for([&] {
         if (stage.op_tag().find("text_encode") != std::string::npos)
             return text_plans(stage, card, *prepared, dtype, max_depth, factors.get());
         if (prepared->family == ModelFamily::Anima) {

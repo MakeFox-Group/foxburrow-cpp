@@ -159,9 +159,8 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
     if (patches_high <= 0 || patches_wide <= 0 || patches_high % gemma4::kVisionPool || patches_wide % gemma4::kVisionPool)
         throw std::logic_error("embed planning requires a grid of whole 3x3 patch blocks");
     const auto source = model->master();
-    const auto limit = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,
-        "grid=" + std::to_string(patches_high) + "x" + std::to_string(patches_wide), [&] {
+        "grid=" + std::to_string(patches_high) + "x" + std::to_string(patches_wide), [&](std::size_t limit) {
             torch::NoGradGuard no_grad;
             StageResourcePlan plan;
             plan.representation = "gemma4-vision-bf16";

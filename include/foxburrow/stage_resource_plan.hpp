@@ -217,12 +217,16 @@ public:
     struct Lookup {
         bool built = false;          // this call ran the builder
         bool reused = false;         // the plans were already built when this call found them
-        std::uint64_t reuses = 0;    // which reuse of the key this is (1 = the first)
-        bool checked = false;        // a rebuild has been found to equal the cached plans (checked())
+        bool check = false;          // this call is to check the plans against a rebuild (finish_check after)
+        std::uint64_t generation = 0;   // which entry of the key this call found
     };
-    Plans get(const std::string& key, const std::function<Plans()>& builder, Lookup* lookup = nullptr);
-    // A rebuild equalled the key's cached plans.
-    void checked(const std::string& key);
+    // `may_check`: this caller can afford a rebuild (a plan-build worker). A key's first reuse by such a
+    // caller checks it, and then every 64th reuse after the last check; one check at a time per key.
+    Plans get(const std::string& key, const std::function<Plans()>& builder, Lookup* lookup = nullptr,
+              bool may_check = false);
+    // A check ended: `matched` when the rebuild equalled the cached plans (a failed rebuild is not a match,
+    // and waits its 64 reuses too).
+    void finish_check(const std::string& key, std::uint64_t generation, bool matched);
     // The key does not determine its plans: forgotten, and never cached again (until as many other keys
     // have been unshared as the cache holds entries: then the oldest is forgotten, and found again).
     void unshare(const std::string& key);
@@ -230,8 +234,10 @@ private:
     struct Entry {
         std::shared_future<std::shared_ptr<const Plans>> ready;
         std::uint64_t used = 0;
+        std::uint64_t generation = 0;
         std::uint64_t reuses = 0;
-        bool checked = false;
+        std::uint64_t next_check = 1;   // the reuse at which a check is next due
+        bool checking = false, checked = false;
     };
     std::mutex mu_;
     std::unordered_map<std::string, std::shared_ptr<Entry>> entries_;
@@ -240,6 +246,19 @@ private:
     std::vector<std::size_t> unshared_order_;
     std::uint64_t clock_ = 0;
     std::size_t maximum_;
+};
+
+// Marks the calling thread as a plan-build worker (SchedulerDriver's), which may spend a rebuild checking
+// a shared plan. Every other thread, the scheduler's above all, never does.
+class PlanWorkerScope {
+public:
+    PlanWorkerScope();
+    ~PlanWorkerScope();
+    PlanWorkerScope(const PlanWorkerScope&) = delete;
+    PlanWorkerScope& operator=(const PlanWorkerScope&) = delete;
+    static bool active();
+private:
+    bool previous_;
 };
 
 struct GenerateParams;
@@ -260,10 +279,12 @@ struct SharedPlanName {
 
 // The burrow-wide plan cache. `key` MUST name everything the builder reads: the job's shapes and settings,
 // the model contents, the card, the workspace, the runtime settings. A key that leaves something out hands
-// one job another's plan. The guard against that: a key's first reuse and every 64th after it rebuild the
-// plan and compare the byte figures the allocator enforces. A difference is logged as an error, the fresh
-// plan is used, and the key is unshared: never cached again, each later call building its own. The reuses
-// before the check that finds it still had the cached plan; only a complete key makes sharing exact.
+// one job another's plan. The guard against that: on a plan-build worker (PlanWorkerScope), never the
+// scheduler's thread, a key's first reuse and every 64th after its last check rebuild the plan and compare
+// what the allocator and placement use (bytes, component identities, forwards, streaming). A difference is
+// logged as an error, the fresh plan is used, and the key is unshared: never cached again, each later call
+// building its own. Reuses before the check that finds it had the cached plan; only a complete key makes
+// sharing exact.
 std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
     const std::function<std::vector<StageResourcePlan>()>& builder);
 
@@ -274,9 +295,10 @@ class ModelBase;
 // reads that varies by job), the card, its workspace grant and the cuDNN settings. The model and its content
 // key are attached to the returned copies as prepared_models and retained_components; the shared plans hold
 // neither. Each of the five kept a per-card cache of its own until 2026-12-16.
+// The builder is given the card's workspace grant, the one in the key.
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,
     const std::shared_ptr<ModelBase>& prepared, const Gpu& card, const std::string& shape_key,
-    const std::function<std::vector<StageResourcePlan>()>& builder);
+    const std::function<std::vector<StageResourcePlan>(std::size_t workspace)>& builder);
 
 struct StagePlanSelection {
     StageResourcePlan plan;

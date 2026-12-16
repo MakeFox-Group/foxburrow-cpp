@@ -287,6 +287,10 @@ std::vector<StageResourcePlan> dit_plans(const Stage& stage, const Gpu& card,
 }
 std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu& card,
                                                 const std::vector<torch::Tensor>& inputs) {
+    // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
+    // so it is never a shared plan; it costs nothing to make)
+    if (stage.op_tag() == "ltx_encode_video")
+        return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;
     const auto* dispatcher = dispatcher_for_generate();
@@ -296,22 +300,21 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     auto request = job->params(); request.resolved_loras = prepared->loras;
     const auto dtype = torch::kBFloat16;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    // (the encoder's plan reads the card's live NVENC pool -- an idle session, the measured session size --
-    // so it is never a shared plan; it costs nothing to make)
-    if (stage.op_tag() == "ltx_encode_video")
-        return std::vector<StageResourcePlan>{video_encoder_resource_plan(inputs, card.cuda_index())};
     // A SHARED key (2026-12-16): the plans are the burrow's, reused by every job whose key matches, so the key
     // names everything the builders below read. Before, the cache was the stage's own and its key could leave
     // out what one job never changes (the step count, the output size): every job replanned, 13-16 s for a
     // large LTX decode. What they read: the job's settings (generate_plan_signature: all but prompt, seeds,
-    // picture bytes); the prompt only through its prepared shapes (text) or the stage's inputs (the rest);
+    // picture bytes) and the LoRAs' contents; the prompt only through its prepared shapes (text) or the stage's inputs (the rest);
     // the model contents and the stage's model reference (named in the plans' component keys); the card,
     // its workspace grant and its per-card stage lists; the LTX runtime settings.
     std::ostringstream key;
     key << std::setprecision(std::numeric_limits<double>::max_digits10);
     key << stage.op_tag() << ':' << card.cuda_index() << ':' << static_cast<int>(dtype)
         << ':' << prepared->request_signature << ':' << workspace
-        << ":request:" << generate_plan_signature(request);
+        << ":request:" << generate_plan_signature(request)
+        // (the LoRAs' contents, not their names: a file replaced under its name has another rank and shape,
+        // and the DiT plan's bytes and component key follow them)
+        << ":loras:" << resolved_stack_sig(prepared->loras);
     const auto reference = stage.model_ref();
     key << ":ref:" << static_cast<int>(reference.family) << ':' << static_cast<int>(reference.subkind)
         << ':' << std::quoted(reference.label);

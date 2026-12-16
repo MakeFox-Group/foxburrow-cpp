@@ -589,7 +589,7 @@ namespace {
 // tagger_resource_plan for a picture's plan, tagger_seat_budget for the
 // largest of them all.
 StageResourcePlan plan_tagger_grid(const std::shared_ptr<TaggerModel>& model,
-    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, std::pair<int, int> grid) {
+    const std::shared_ptr<ModelBase>& prepared, const Gpu& card, std::pair<int, int> grid, std::size_t workspace) {
     const auto source = model->master();
     auto& module = model->blueprint()->module();
     StageResourcePlan plan;
@@ -611,8 +611,7 @@ StageResourcePlan plan_tagger_grid(const std::shared_ptr<TaggerModel>& model,
         geometry.dilation = {conv->dilation_, conv->dilation_}; geometry.groups = conv->groups_;
         geometry.deterministic = at::globalContext().deterministicCuDNN();
         geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
-        const auto selected = prepare_convolution(card.cuda_index(), geometry,
-            fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+        const auto selected = prepare_convolution(card.cuda_index(), geometry, workspace);
         plan.convolution_plans.push_back(selected);
         plan.library_workspace_bytes = selected->workspace_bytes();
         auto value = trace.tensor(selected->output_shape());
@@ -729,8 +728,8 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
     // affordable, and measured: the seat's sizing plans every grid there is (tagger_seat_budget, about 5,000
     // of them) in about 640 ms on glucose, 0.13 ms a grid; it is why the sizing does not fill the cache.
     auto plans = shared_model_plans("tag", "tagger", prepared, card,
-        "grid=" + std::to_string(grid.first) + "x" + std::to_string(grid.second), [&] {
-            return std::vector<StageResourcePlan>{plan_tagger_grid(model, prepared, card, grid)};
+        "grid=" + std::to_string(grid.first) + "x" + std::to_string(grid.second), [&](std::size_t workspace) {
+            return std::vector<StageResourcePlan>{plan_tagger_grid(model, prepared, card, grid, workspace)};
         });
     return std::move(plans.front());
 }
@@ -765,8 +764,9 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const auto copies = tagger_input_copy_bytes(*model->blueprint(), model->master()->dtype());
     fb::VmmSpace::ExecutionBudget budget;
     std::pair<int, int> largest{1, 1};   // the grid whose plan holds the most working memory
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     const auto hold = [&](std::pair<int, int> grid) {
-        auto plan = plan_tagger_grid(model, prepared, card, grid);
+        auto plan = plan_tagger_grid(model, prepared, card, grid, workspace);
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
         if (plan.workspace_bytes() > budget.bytes[1]) largest = grid;
         budget.bytes[0] = std::max(budget.bytes[0], plan.durable_bytes());

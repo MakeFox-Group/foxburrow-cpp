@@ -11,6 +11,7 @@
 #include "foxburrow/text_embedder.hpp"   // text_embed_forwards / text_embed_padded_tokens
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/train_job.hpp"         // set_ahead_plan_replay: a training segment replayed ahead
 #include "foxburrow/torch.hpp"             // R2 accept-path terminal
 #include "foxburrow/torch_ledger.hpp"
@@ -1371,6 +1372,8 @@ void SchedulerDriver::plan_worker() {
             // (a replay made ahead decides nothing that lasts: see
             // set_ahead_plan_replay)
             set_ahead_plan_replay(task.ahead);
+            // (this thread may spend a rebuild checking a shared plan: see shared_resource_plans)
+            const PlanWorkerScope worker;
             try {
                 const auto plans = task.stage->resource_plans_for_inputs(
                     Gpus::instance().lane(task.lane).card(), task.inputs);

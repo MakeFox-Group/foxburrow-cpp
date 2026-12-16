@@ -914,10 +914,10 @@ MinimaxH3Pack h3_build_pack(const MinimaxH3Config& config, const GenerateParams&
     if (!req.init_image.empty()) keyframes.push_back(0);
     if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);
     // (each reference's grid from the sized picture itself, [1, 3, h, w])
-    std::vector<std::array<int64_t, 2>> ref_grids;
+    std::vector<std::array<plan::Dim, 2>> ref_grids;
     for (const auto& reference : references) {
         if (reference.dim() != 4) throw std::logic_error("minimax-h3: a reference picture is not [1, 3, h, w]");
-        ref_grids.push_back({reference.size(2) / 16, reference.size(3) / 16});
+        ref_grids.push_back({plan::Dim(reference.size(2) / 16), plan::Dim(reference.size(3) / 16)});
     }
     return MinimaxH3Pack::build(config, text_tags, text_len, geo.lat_t, geo.lat_h, geo.lat_w,
                                 geo.audio_t, keyframes, geo.frames, torch::kCPU, ref_grids);
@@ -1209,7 +1209,7 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
         throw std::logic_error("H3 second pass has no prepared inputs or no first-pass latent");
     const auto base_geo = base_geometry_for(req);
     const int64_t all_cond_rows = cond_rows.defined() ? cond_rows.size(0) : 0;
-    if (all_cond_rows != first_inputs.pack.cond_rows + (refine_inputs ? refine_inputs->pack.cond_rows : 0))
+    if (all_cond_rows != (first_inputs.pack.cond_rows + (refine_inputs ? refine_inputs->pack.cond_rows : plan::Dim(0))).value())
         throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
                                  "keyframes and reference pictures of the request");
     // The pass now sampling: its geometry, pack, conditioning rows and sigmas.
@@ -1220,16 +1220,16 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     const auto enter_pass = [&](const PreparedH3Inputs& inputs, const Geometry& pass_geo, int64_t first_row) {
         cur = pass_geo;
         pack = inputs.pack;
-        if (pack.cond_rows - pack.ref_rows != static_cast<int64_t>(kf.size()) * cur.frame_rows())
+        if ((pack.cond_rows - pack.ref_rows).value() != static_cast<int64_t>(kf.size()) * cur.frame_rows())
             throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
                                      "keyframes and reference pictures of the request");
-        if (pack.text_len != text_len) throw std::logic_error("H3 prepared text geometry changed");
-        cond = pack.cond_rows > 0 ? cond_rows.narrow(0, first_row, pack.cond_rows) : torch::Tensor{};
+        if (pack.text_len.value() != text_len) throw std::logic_error("H3 prepared text geometry changed");
+        cond = pack.cond_rows.value() > 0 ? cond_rows.narrow(0, first_row, pack.cond_rows.value()) : torch::Tensor{};
         pack.mod_tag = transfer_prepared_tensor(pack.mod_tag, device_);
         pack.t_class = transfer_prepared_tensor(pack.t_class, device_);
         rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
     };
-    if (refining) enter_pass(*refine_inputs, geo, first_inputs.pack.cond_rows);
+    if (refining) enter_pass(*refine_inputs, geo, first_inputs.pack.cond_rows.value());
     else enter_pass(first_inputs, base_geo, 0);
 
     // ONE DENOISE AT A TIME PER CARD. See ltx_pipeline.cpp: two lanes feeding one
@@ -1382,8 +1382,8 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     foxburrow::H3AttnProfileCtx apf;
     apf.active       = runtime_tuning().h3_attn_profile;
     apf.report_block = runtime_tuning().h3_attn_profile_block;
-    apf.video_start  = pack.video_start;
-    apf.video_rows   = pack.video_rows;
+    apf.video_start  = pack.video_start.value();
+    apf.video_rows   = pack.video_rows.value();
     apf.frame_rows   = cur.lat_h * cur.lat_w
                      / (cfg.patch_h * cfg.patch_w);   // tokens per frame (L)
     apf.sim_window   = runtime_tuning().h3_attn_window;
@@ -1399,8 +1399,8 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     foxburrow::H3VdnCtx vdn;
     vdn.enabled          = runtime_tuning().h3_vdn && dit && dit->has_vdn()
                          && cur.lat_t >= runtime_tuning().h3_vdn_min_frames;
-    vdn.text_len         = pack.text_len;
-    vdn.video_start      = pack.video_start;
+    vdn.text_len         = pack.text_len.value();
+    vdn.video_start      = pack.video_start.value();
     vdn.num_frames       = cur.lat_t;
     vdn.tokens_per_frame = apf.frame_rows;
     vdn.grid_h           = cur.lat_h / cfg.patch_h;
@@ -1426,14 +1426,15 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
         if (!foxburrow::sage_fp8_supported(device_))
             throw std::runtime_error("h3: model '" + req.model + "' runs Veda sparse attention, which this card cannot (no fp8 tensor cores)");
         foxburrow::H3VedaGeometry vg;
-        vg.seq_len = pack.total; vg.text_len = pack.text_len; vg.cond_rows = pack.cond_rows - pack.ref_rows;
-        vg.video_start = pack.video_start; vg.lat_t = cur.lat_t;
+        vg.seq_len = pack.total.value(); vg.text_len = pack.text_len.value();
+        vg.cond_rows = (pack.cond_rows - pack.ref_rows).value();
+        vg.video_start = pack.video_start.value(); vg.lat_t = cur.lat_t;
         vg.grid_h = cur.lat_h / cfg.patch_h; vg.grid_w = cur.lat_w / cfg.patch_w;
         const auto line = foxburrow::h3_veda_prepare(veda, foxburrow::h3_dir() / runtime_tuning().h3_veda_predictor,
             vg, cfg.num_heads, cfg.head_dim, cfg.num_layers, device_);
         veda.profile = runtime_tuning().h3_attn_profile;
         spdlog::info("[minimax-h3] Veda sparse attention ON for model '{}': {} video tokens, {}",
-                     req.model, pack.video_rows, line);
+                     req.model, pack.video_rows.value(), line);
     }
     foxburrow::H3VedaScope _vedascope(&veda);
     if (fb.active)

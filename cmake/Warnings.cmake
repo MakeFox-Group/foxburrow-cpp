@@ -20,4 +20,9 @@ add_compile_options(
     # NVCC emits host C++ containing its own GNU line markers and CUDA
     # extensions; ISO pedantic checks apply to source C++, not this intermediate.
     "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-Werror=all-warnings;-Xcompiler=-Wall,-Wextra,-Werror;-Xptxas=--warning-as-error>"
+    # 20208 ("'long double' is treated as 'double' in device code"): under C++20 fmt (spdlog's) checks
+    # every format string at compile time in consteval code that instantiates its long double formatter;
+    # --expt-relaxed-constexpr makes nvcc front-end-check that host-only code as device code. It is not
+    # ours to fix and never runs on a device; no kernel of ours uses long double.
+    "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-Xcudafe=--diag_suppress=20208>"
 )

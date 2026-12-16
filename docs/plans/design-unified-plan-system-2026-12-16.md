@@ -185,6 +185,16 @@ work" at the end of this section.
    *Determinism: DONE.* Runs a5aa59b7 and 3853071e: all 5 videos' decoded frames identical (PSNR infinite on
    Y, U and V); 3 of the 5 files differ only in the container, not the pixels. The equal-stride build is
    next.
+   *Code audit of 04269546 (2026-12-16):* the canvas offsets sum exactly to the extent at every length, every
+   start is on the 16 px lattice, no overlap reaches the tile size, and tiled_vae.cpp's starts are unchanged.
+   **One quality risk:** when the last tile sits less than 64 px past the one before it (decode extents of
+   464, 480, 496, then 656, 672, 688 px and every 192 px on), that middle tile writes only 16-48 px, so its
+   64 px head blend is cut short and a faint step can appear at that seam. The OLD split had the same kind of
+   cut (at 464 px it used overlaps of 160 and 144 with a middle tile writing 112 px against a 160 px blend),
+   in different places. The A/B therefore includes such sizes: 440x648 decodes at a height of 672 (a 32 px
+   last gap), and 864x480 (h3_tiling_ab_short_seam.jsonl) at 864 x 480, a 32 px last gap on both axes. If the
+   seam shows there, the fix is in `split_tiles`, not `tile_starts` (the canvas decodes have no such cut).
+   Minor findings fixed in 6716034f.
 2. **H3 VAE decode evaluation time** with equal-stride tiles (Q-F), against the 2 ms bar.
 3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN

@@ -127,6 +127,18 @@ that includes preparing every convolution of the VAE on first sight. A candidate
 2.3-3.7 s. Build time follows the number of operators traced. Preparing a whole model's library operators
 costs at most ~0.1 s, once per geometry per process.
 
+### How many code paths a plan takes (measured, and being measured)
+A formula set (§3) covers one code path, so the number of paths per op decides how the design must hold them.
+- **Measured from Glucose's log, 2026-12-16:** SDXL-class VAE decode, 17 sizes, 6 different whole-plan
+  structures (9, 11, 12, 13, 14 or 15 tiling candidates). LTX VAE decode, 6 shapes, 4 structures (1, 3, 4 or 20
+  candidates). A plan's number of tiling candidates changes with the picture size.
+- **The full measurement** is the plan-paths test (tools/testset/plan_paths, commits 555f60dc and e5afd5fe):
+  every plan build logs `[plan-structure]`, the structure of each of its traces with no sizes in it, and a
+  643-job set covers every job shape prod ran. Its table is added here when the run ends.
+- **What the design does with it** does not wait for the number: §5.2a holds loops and branches INSIDE a
+  formula set, per the research below, so the count of sets per op stays small whatever the test shows; the
+  test is what confirms it.
+
 ### Prod traffic
 
 Last 150k queue rows, finished jobs, read 2026-12-16.
@@ -150,9 +162,20 @@ Last 150k queue rows, finished jobs, read 2026-12-16.
 | Value ranges and modular facts about symbols, used to prove a guard always true and drop it | PyTorch `ValueRanges`; TVM `arith::Analyzer` (ConstIntBound, ModularSet) | §5.1 |
 | Translation validation: check each produced result against the source, in place of proving the producer correct | Pnueli, Siegel, Singerman (TACAS 1998) | §4 S5-S7 |
 | Differential testing of each operator rule against the real library | standard compiler-testing practice | §12 |
+| Keep size-dependent loops and branches INSIDE the compiled program; specialising and guarding instead "has to recompile whenever the size changes", and unrolled loops grow with the iteration count | PyTorch control flow operators (`cond`, `while_loop`, `scan`); Tempo (2025: loop and if nodes with symbolic bounds) | §5.2a |
+| Split the program where shapes stop being predictable into regions analysed independently | SoD2 §4.3 | §5.2a regions |
+| Grow a branch's other side the first time it is taken, attached where the paths part (trace trees) | Gal and Franz 2006; TraceMonkey 2009 | §5.2a arms |
+| A fixed limit on specialised versions, then the slow correct path | PyTorch `recompile_limit` (8 per function, 256 overall, then uncompiled); inline caches (4-8, then the generic path) | §5.6 |
+| The peak comes from replaying the allocator over the trace, not from a closed formula: formula-only estimates miss allocator behaviour | xMem (2025), VeritasEst (2025): best-fit allocator simulation over a recorded trace, 5-10% error; SoD2 §4.4.1: the memory plan is generated at run time once sizes are known | §5.4 evaluate |
 
 Rejected by the owner, and absent from this design: buckets (vLLM, SGLang, NVIDIA CUDA Graph guidance) and
 planning at an upper bound (Nimble, TensorRT profiles, ExecuTorch). Both reserve more than the job needs.
+
+### Tiled decoding: nobody publishes a memory model, so the design has its own
+Searched 2026-12-16: ComfyUI and diffusers set a fixed tile size by hand, ComfyUI-TiledDiffusion picks one from
+a table by VRAM size, and others decode whole and tile after an out-of-memory error. None predicts the memory
+of a tiled decode. The engine already does better (it traces the real tiled decode, candidate by candidate),
+and §5.8 turns that into a model evaluated per job.
 
 ### Probe 1: LibTorch's own symbolic sizes do not work in C++ (measured)
 A throwaway program (scratchpad, not in the repo) on our pinned LibTorch 2.13: a C++ `c10::SymNodeImpl`,
@@ -206,7 +229,11 @@ code are controlled at build time (§4 S1).
    geometries (formulas), the plan's fields (formulas over the trace's results), and the guards.
 6. **Per job:** bind the symbols, check the guards, evaluate the formulas, replay the live-bytes and
    graph-pool simulation on the evaluated sizes, fetch the library operators for the evaluated geometries.
-   No model code runs. A job whose numbers fail the guards is traced, and its trace becomes another template.
+   No model code runs.
+7. **Loops and branches live inside the template** (§5.2a). A loop whose count depends on the shape is one
+   body and a count formula. A decision that depends on the shape is a branch whose other side is added the
+   first time a job takes it. One template per op therefore serves every shape; a new trace is needed only
+   for a side of a branch no job has taken yet.
 
 **There are no buckets.** Every job gets its own numbers. Steps, batch, tokens, frames and sizes are all
 just symbols.
@@ -296,14 +323,37 @@ log names the operator. A LibTorch upgrade that adds or renames operators theref
   `interpolate`, `repeat`, `unflatten`, `randn`. Called with plain integers they behave as S2 describes.
 - **Decisions:** comparing `Dim`s returns a plain `bool` from the values and records the guard.
   `Dim::value()` records an equality guard. `fb::min` / `fb::max` build min/max nodes and record nothing.
-- **Repeat regions:** `fb::plan_repeat(count, body)` for a loop whose iterations are identical in shape.
+
+### 5.2a Loops, regions and branches inside a template
+The research is plain that a template per code path is the weak form (§2). A template holds its control flow.
+
+- **Loops: `fb::plan_repeat(count, body)`**, for a loop whose iterations are identical in shape.
   - The body is traced once. The trace checks it is balanced (live bytes equal before and after); an
     unbalanced body is an error.
-  - The template records the region with `count` as a formula. Evaluation replays the body once for memory
-    (a balanced body leaves the pool as it found it) and multiplies the body's operator invocations and
-    compute by `count`.
-  - Tiled decodes call it once per distinct tile shape (interior, last column, last row, corner).
-  - It replaces the two `replay` skips in tiled_vae.cpp and gives LTX's `decode_tiled` the same.
+  - The template records the body and `count` as a formula. Evaluation replays the body once for memory (a
+    balanced body leaves the pool as it found it) and multiplies its operator invocations and compute by
+    `count`.
+  - A loop with a different last iteration is two calls: the full iterations, then the remainder.
+- **Regions: `fb::plan_region(name, body)`**, a stretch of the trace that is planned on its own.
+  - Each alternative of a plan (each tiling candidate, each query-tile setting) is a region, and so is each
+    part of a forward that a decision can change (a decode's tile loop, a DiT's one step).
+  - A region's interface is what is live when it starts and when it ends (which allocations, with their
+    formulas). The trace records it.
+  - Decisions inside a region produce variants of THAT region only. Two regions with two variants each are
+    four combinations served by four stored variants, not four templates.
+- **Branches.** A shape-dependent decision (S1's recorded comparisons, S4's alias-or-copy) inside a region
+  is a branch point.
+  - The traced side is stored as one arm with its condition. A job whose numbers take the other side is
+    traced, and the new arm is attached at the branch point (a trace tree). The stretch before the branch is
+    shared.
+  - An arm must leave the region with the same interface as its siblings. If it does not, the region is not
+    separable there, and the arm is stored as a variant of the enclosing region.
+- **The list of alternatives is computed per job by the same plain code as today** (the tile candidates of a
+  size, the batch sizes to try). It is arithmetic, it needs no trace, and each alternative it names is looked
+  up as its own region with the tile size and batch as bindings. A size with 9 candidates and a size with 15
+  use the same stored regions.
+- These replace the two `replay` skips in tiled_vae.cpp, and give LTX's `decode_tiled` and the upscaler the
+  same.
 
 ### 5.3 `PlanTrace`: the one tracer
 One scope that owns the Meta allocator hook, the operator observer, the shadow-layout table, the event list,
@@ -339,11 +389,12 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
   One `finish_trace` in `PlanTrace` replaces the copies in every builder.
 - **A body** is one traced region: its events, repeat regions and operator uses. Alternatives that share a
   forward (resident and streamed depths from `modes()`) share a body. Each tiling candidate has its own.
-- **`PlanTemplate`** holds: the symbols; the bodies; one draft per alternative (constant fields as values,
-  shape-dependent fields as expressions over the symbols and the bodies' atoms); the guards; for each symbol,
-  whether it has been verified (R3).
+- **`PlanTemplate`** holds: the symbols; the regions, each with its arms and their conditions (§5.2a); one
+  draft per kind of alternative (constant fields as values, shape-dependent fields as expressions over the
+  symbols and the regions' atoms); for each symbol, whether it has been verified (R3).
 - **`evaluate(bindings)`**:
-  1. checks the range and modular facts and every guard;
+  1. checks the range and modular facts, and walks each region's branch conditions to pick its arms (an arm
+     not yet stored means this job is traced, and its trace adds the arm);
   2. evaluates the operator uses' geometries, and takes their prepared operators and workspace bytes from the
      process-wide operator cache (§5.5);
   3. evaluates the events and replays the simulation once per body, giving `Peak`, `Pool`, `Slot`;
@@ -370,10 +421,12 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
   is deleted.
 
 **`PlanCache`** is one burrow-wide cache with two tiers.
-- **Template tier:** key → up to 16 templates. A job takes the first whose guards hold. A key that would need
-  a 17th logs an error and is served by the exact tier.
+- **Template tier:** key → one template. Each of its regions holds at most 8 arms (PyTorch's own limit for
+  specialised versions of one function, §2). A region that would need a 9th logs an error naming it, and that
+  key is served by the exact tier. With loops and branches held inside the template this limit is an alarm
+  for a size that got pinned to one value, not a working budget.
 - **Exact tier:** key + bindings → the plans of a full concrete trace (today's behaviour, with correct keys).
-  It serves training, any key whose template failed S5-S8, and any key past the template limit.
+  It serves training, any key whose template failed S5-S8, and any key past the arm limit.
 - **Memo:** key + bindings → evaluated plans (4,096 entries), so a repeated shape skips even the evaluation.
 - One build per key and bindings at a time (the shared-future scheme `ResourcePlanCache` has now).
 - Holds R3's verification and the periodic checks (`DeferredPlanChecks`, already written).
@@ -396,6 +449,30 @@ std::vector<StageResourcePlan> plan_stage(const PlanFamily&, const Stage&, const
 - `finish` replaces the three "attach the owners" copies.
 
 ---
+
+### 5.8 The memory model of a tiled decode (ours; none is published)
+Three loops tile today, each with its own tile arithmetic: the SDXL-class decode and encode (tiled_vae.cpp),
+LTX's `decode_tiled` (ltx_vae.cpp:342) and the upscaler (upscaler_cache.cpp:433). All three already keep
+every tile the same shape, edges included. They move onto one model.
+
+- **One tile-start function, `fb::tile_starts(extent, tile, overlap, minimum stride)`,** used by all three.
+  It returns the starts and their count as a formula:
+  `1` when the tile covers the extent, otherwise `1 + ceil((extent − tile) / stride)` with
+  `stride = max(minimum stride, tile − overlap)`. The trace checks the formula against the list it built.
+- **A tiled decode is four parts**, each a region:
+  1. the canvas (the accumulator and the blend weights, or the result tensor), sized by the whole picture;
+  2. the full tile groups: one body of `tile batch` tiles, repeated `floor(tiles / tile batch)` times;
+  3. the last, smaller group when `tiles mod tile batch` is not zero: one more body;
+  4. the finish (the division by the weights, the crop).
+- **A tile group's body depends on the tile size and the batch, never on the picture size**, because every
+  tile has the same shape. So one stored body serves every picture that uses that tile size, and its
+  convolutions are the same prepared operators.
+- **The peak** is the replay of those parts in order: the canvas stays live under the tile body's own peak.
+- **LTX's windows in time** (ltx_vae.cpp, `decode_window_frames`) are a second loop inside each layer: the
+  window length is `max(2^30 bytes / bytes of one frame, 4 × halo)`, a formula of the shape, and "the clip
+  fits one window" is a branch. Both are held as §5.2a describes.
+- **What the scheduler gets** is unchanged: one alternative per candidate tile size and batch, each with its
+  durable and workspace bytes, from which it picks the largest tile that fits the card.
 
 ## 6. Shape rules: every operator the engine calls
 
@@ -503,6 +580,8 @@ correct key reuses every plan after its first build. Today every segment rebuild
 - `MetaAllocationTraceScope`'s and `ResourceLiveness`' own simulations: one copy in `PlanTrace`.
 - The per-builder `finish_trace` arithmetic: one in `PlanTrace`.
 - The two `replay` skips in tiled_vae.cpp: `plan_repeat`.
+- The three copies of tile-start arithmetic (tiled_vae.cpp `compute_tile_starts`, ltx_vae.cpp `decode_tiled`,
+  upscaler_cache.cpp): one `fb::tile_starts` (§5.8).
 - `prewarm_h3_dit_resource_plan` and its std::async: the DiT's plan is an evaluation.
 - Commit 85ad69c6's bucket logic (`kH3DitTextBucket`, `kLtxDitContextBucket`, the padded inputs). Its
   `h3_build_pack` de-duplication stays.
@@ -523,7 +602,9 @@ correct key reuses every plan after its first build. Today every segment rebuild
 | 0/1 specialisation | removes the guards broadcasting and contiguity would otherwise need (PyTorch's own choice) |
 | Tolerance: never under, at most 32 MiB over | the owner's "within a few dozen MB"; one-sided so a template can never cause an OOM |
 | R3: verify before use along each new dimension | a template has proved itself on real traces before the scheduler relies on it |
-| 16 templates per key, then the exact tier | a key that splits that often is not generalising; exact traces are always correct |
+| Loops and branches inside the template, regions planned independently | the research (§2): specialise-and-guard recompiles on every size change; PyTorch, Tempo and SoD2 all keep the control flow in the program |
+| 8 arms per region, then the exact tier | PyTorch's `recompile_limit` default; a region that splits more often has a size pinned to a value |
+| Our own memory model for tiled decoding (§5.8) | none is published (§2); the engine's traced tiled decode is already exact, and the model keeps it exact per job |
 | Training on the exact tier | §7 |
 | Prepared operators cached in the process, not on disk | they are live library objects; ~0.1 s per model per process |
 | Card model in the key, not the card index | identical cards share templates and plans |
@@ -560,7 +641,7 @@ Every family is correct at every step: a family not yet moved is served by the e
   size, frames, tokens and steps. Accepted: never under, at most 32 MiB over, equal event and alternative
   counts, on every sample.
 - **Reuse:** traces per op over a testset run and a prod-shaped run. Accepted: a trace only on a new code path
-  or a symbol's first variation; for each templated op, at most 16 templates per key.
+  or a symbol's first variation; for each templated op, one template per key and at most 8 arms in any region.
 - **Time:** stage Ready to plan, per op, against §1. Accepted: a template evaluation takes at most 2 ms at the
   99th percentile for every op, measured on Glucose.
 - **Safety:** a size read through `Dim::value()` pins its template; a raw `Tensor::size` in a model file fails
@@ -572,6 +653,14 @@ Every family is correct at every step: a family not yet moved is served by the e
   current build reserves for the same job.
 
 ## Sources
+- PyTorch control flow operators: https://docs.pytorch.org/docs/main/higher_order_ops/index.html ;
+  recompilation limits:
+  https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html
+- Tempo (2025): https://arxiv.org/abs/2501.05408 ; xMem (2025): https://arxiv.org/abs/2510.21048 ;
+  VeritasEst (2025): https://arxiv.org/abs/2504.03887 ; DLCB (2026): https://arxiv.org/abs/2610.10547
+- Trace trees: Gal and Franz, "Incremental Dynamic Code Generation with Trace Trees" (2006); TraceMonkey (PLDI 2009)
+- Tiled decoding elsewhere: https://docs.comfy.org/built-in-nodes/VAEDecodeTiled ,
+  https://huggingface.co/docs/diffusers/optimization/memory
 - PyTorch dynamic shapes and 0/1 specialisation:
   https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html ,
   https://docs.pytorch.org/docs/main/compile/dynamic_shapes_zero_one_specialization.html

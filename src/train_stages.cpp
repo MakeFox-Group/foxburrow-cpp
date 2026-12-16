@@ -4014,16 +4014,7 @@ public:
         if (!prepared || !prepared->metadata_ready || inputs.size() != 1 || !inputs.front().defined())
             return {};
         const auto& sample = job->train().samples.at(static_cast<std::size_t>(sample_));
-        auto* dispatcher = dispatcher_for_generate();
-        int max_batch = request.vae_tile_batch;
-        if (max_batch <= 0) {
-            max_batch = dispatcher->defaults().vae_tile_batch;
-            for (const auto* lane : Gpus::instance().all_lanes()) {
-                if (lane->card().cuda_index() != card.cuda_index()) continue;
-                max_batch = eff_vae_tile_batch(dispatcher->gpu_config(lane->index()), dispatcher->defaults());
-                break;
-            }
-        }
+        const int max_batch = vae_tile_batch_limit(request, card, false);
         // The replay depends on the latent's device and layout, which are
         // only known once the producer has published: they are in the key.
         // (It was rebuilt on every call, so the replay the plan workers had

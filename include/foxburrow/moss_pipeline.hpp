@@ -342,7 +342,7 @@ public:
     // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_halvings), in /8 latent units
     // (256 px): every tile still has its own GroupNorm statistics and middle block, so many small tiles
     // show more seams.
-    static constexpr int kMinVaeTile = 32;
+    static constexpr int min_vae_tile(bool) { return 32; }   // (the smallest tile edge, encode and decode)
 
     torch::Device device() const;
 

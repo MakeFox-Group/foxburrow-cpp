@@ -94,7 +94,7 @@ static void report_fused_check(const char* what, const torch::Tensor& got, const
                  "mean_abs_diff={:.3e} differing={:.4f}%",
                  what, fb::sizes_text(got), difference.max().item<float>(), b.abs().max().item<float>(),
                  difference.mean().item<float>(),
-                 100.0 * (a != b).sum().item<double>() / static_cast<double>(std::max<int64_t>(1, fb::weight_numel(a))));
+                 100.0 * (a != b).sum().item<double>() / static_cast<double>(std::max<int64_t>(1, fb::numel(a).traced_value())));
 }
 
 // The operator chains the kernels replace, for the check.

@@ -341,23 +341,15 @@ struct AnimaPipeline::Impl {
     Impl(torch::Device d, c10::ScalarType dt) : device(d), dtype(dt) {}
 };
 
-plan::Dim AnimaStageSizes::qwen_offset(std::size_t prompt) const {
-    plan::Dim offset = 0;   // (packed in order: PreparedAnimaPrompt::qwen_offset)
-    for (std::size_t i = 0; i < prompt; ++i) offset += qwen_tokens.at(i);
-    return offset;
-}
+// (packed in order: PreparedAnimaPrompt::qwen_offset, ::t5_offset)
+plan::Dim AnimaStageSizes::qwen_offset(std::size_t prompt) const { return plan::prefix_sum(qwen_tokens, prompt); }
+plan::Dim AnimaStageSizes::t5_offset(std::size_t prompt) const { return plan::prefix_sum(t5_tokens, prompt); }
 
-plan::Dim AnimaStageSizes::t5_offset(std::size_t prompt) const {
-    plan::Dim offset = 0;   // (PreparedAnimaPrompt::t5_offset)
-    for (std::size_t i = 0; i < prompt; ++i) offset += t5_tokens.at(i);
-    return offset;
-}
-
-std::pair<int, int> AnimaPipeline::latent_size(const GenerateParams& req) {
+std::pair<int, int> AnimaPipeline::latent_size(int width, int height) {
     // Cosmos DiT patchifies the latent by patch_spatial=2, so BOTH latent dims must be even (⇒ pixel dims a
     // multiple of 16, not just /8): an odd latent is snapped UP to the next even value, and the VAE then
     // decodes it to the /16 grid (stage_init_latent).
-    int w = req.width / 8, h = req.height / 8;
+    int w = width / 8, h = height / 8;
     if (w & 1) ++w;
     if (h & 1) ++h;
     return {w, h};
@@ -371,7 +363,7 @@ std::pair<int, int> AnimaPipeline::hires_size(const GenerateParams& req) {
 
 AnimaStageSizes AnimaPipeline::request_sizes(const GenerateParams& req) {
     AnimaStageSizes sizes;
-    const auto [latent_w, latent_h] = latent_size(req);
+    const auto [latent_w, latent_h] = latent_size(req.width, req.height);
     sizes.grid_w = latent_w / 2;
     sizes.grid_h = latent_h / 2;
     const auto [hires_w, hires_h] = hires_size(req);
@@ -1110,7 +1102,7 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
         return {noise, {}};
     // (the source picture is CPU-prepared at the job's own size: its plan is the exact tier's)
     fb::exact_only("an Anima init latent from a source picture");
-    const auto [Wlat, Hlat] = latent_size(req);
+    const auto [Wlat, Hlat] = latent_size(req.width, req.height);
     InpaintConditioning inpaint_conditioning;
     if (!req.init_mask.empty())
         inpaint_conditioning = stage_inpaint_encode(req, Wlat * 8, Hlat * 8);
@@ -1647,7 +1639,7 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     torch::NoGradGuard ng;
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
-    const auto [Wlat, Hlat] = latent_size(req);
+    const auto [Wlat, Hlat] = latent_size(req.width, req.height);
     const auto& pixels = anima_image_inputs(req,Wlat * 8,Hlat * 8);
     auto img_pm1 = transfer_prepared_tensor(pixels.original,impl_->device);
     return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]

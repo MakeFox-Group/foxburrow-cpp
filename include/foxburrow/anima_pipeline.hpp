@@ -109,10 +109,10 @@ public:
     static AnimaStageSizes request_sizes(const GenerateParams& req);
     // The request's latent sides (width, height; /8, each snapped up to even for the 2x2 patch) and its
     // hires target in pixels (width, height; /16: width·hires_upscale on the 16-pixel grid).
-    static std::pair<int, int> latent_size(const GenerateParams& req);
+    static std::pair<int, int> latent_size(int width, int height);
     static std::pair<int, int> hires_size(const GenerateParams& req);
     // The smallest VAE tile edge an Anima decode or encode tries (vae_tile_halvings), /8 latent units.
-    static constexpr int min_vae_tile(bool encode) { return encode ? 8 : 1; }
+    static constexpr int min_vae_tile(bool encode) { return encode ? 8 : 1; }   // (the smallest tile edge)
 
     struct InpaintConditioning { torch::Tensor clean, keep; };
     // The component bookkeeping and Meta replay behind resource_plans, for any

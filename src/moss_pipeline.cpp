@@ -2517,11 +2517,8 @@ std::uint64_t denoise_forwards(const GenerateParams& request, bool hires) {
 }
 }  // namespace
 
-plan::Dim MossStageSizes::offset(std::size_t prompt) const {
-    plan::Dim offset = 0;   // (packed in order: PreparedMossPrompt::offset)
-    for (std::size_t i = 0; i < prompt; ++i) offset += prompt_tokens.at(i);
-    return offset;
-}
+// (packed in order: PreparedMossPrompt::offset)
+plan::Dim MossStageSizes::offset(std::size_t prompt) const { return plan::prefix_sum(prompt_tokens, prompt); }
 
 MossStageSizes MossPipeline::request_sizes(const GenerateParams& req) {
     MossStageSizes sizes;
@@ -2591,7 +2588,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
 
     // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
     // fits most of the time and gives the untiled result; tiles are the fallback.
-    const std::vector<int> tiles = vae ? vae_tile_halvings(request, width, height, kMinVaeTile) : std::vector<int>{0};
+    const std::vector<int> tiles = vae ? vae_tile_halvings(request, width, height, min_vae_tile(false)) : std::vector<int>{0};
     const int maximum_batch = vae_tile_batch_limit(request, card, encode);
     const auto* dispatcher = dispatcher_for_generate();
 

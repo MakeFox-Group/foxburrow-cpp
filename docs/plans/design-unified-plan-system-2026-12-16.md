@@ -743,6 +743,14 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   The weight and loader reads go through the weight readers; realesrgan.cpp and upscaler_cache.cpp are S1
   files. Also converted: MOSS latent_extent is one public rule (the decomposer's two copies and the warm
   check's).
+- DONE (12-16) Anima audit fixes (1149bea2, 4f5a73ab): the Anima pixel-ceiling probe calls the drafts'
+  resource_plans (a build break: only the MOSS probe had been converted). Duplication converted (every site):
+  AnimaPipeline::latent_size(width, height) is the one even-latent rule (the init latent's noise plan, the
+  probe's latent, the decomposer's image preparation); plan::prefix_sum is the packed-prompt offset of both
+  families' sizes; the last SDXL training tile-batch copy (the VAE decode stage) is vae_tile_batch_limit; MOSS's
+  smallest tile is min_vae_tile(bool) as Anima's. The Anima init latent from noise never reaches the family
+  planner (the decomposer's noise plan): its template branch removed. The fused check counts an activation
+  with fb::numel, not a weight reader.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

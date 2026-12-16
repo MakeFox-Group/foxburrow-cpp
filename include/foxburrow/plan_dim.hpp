@@ -110,6 +110,12 @@ private:
 Dim floordiv(const Dim& a, const Dim& b);
 Dim ceildiv(const Dim& a, const Dim& b);
 Dim mod(const Dim& a, const Dim& b);
+// The sum of the first n sizes (a packed sequence's offset of part n; n = sizes.size(): its length).
+inline Dim prefix_sum(const std::vector<Dim>& sizes, std::size_t n) {
+    Dim sum(0);
+    for (std::size_t i = 0; i < n; ++i) sum += sizes.at(i);
+    return sum;
+}
 Dim min(const Dim& a, const Dim& b);     // builds a min node, records nothing
 Dim max(const Dim& a, const Dim& b);
 Dim align_up(const Dim& a, std::int64_t to);

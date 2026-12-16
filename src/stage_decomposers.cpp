@@ -281,7 +281,7 @@ public:
             if (image_input) {
                 // Both families' latents are /16 pixels (the DiT's 2x2 patch; MOSS's VAE patches): each family's
                 // own size (MossPipeline::request_sizes, AnimaPipeline::latent_size).
-                const auto anima_latent = AnimaPipeline::latent_size(req);
+                const auto anima_latent = AnimaPipeline::latent_size(req.width, req.height);
                 int height = moss ? MossPipeline::latent_extent(req.height) * 16 : anima_latent.second * 8;
                 int width = moss ? MossPipeline::latent_extent(req.width) * 16 : anima_latent.first * 8;
                 if (op == family + "enhance_source") width = height = 0;
@@ -2415,8 +2415,7 @@ public:
     StageRole role() const override { return StageRole::Head; }
     std::vector<StageResourcePlan> resource_plans(const Gpu& card,
         const std::vector<torch::Tensor>&) const override {
-        int h = height_ / 8, w = width_ / 8;
-        h += h & 1; w += w & 1;
+        const auto [w, h] = AnimaPipeline::latent_size(width_, height_);
         auto plan = noise_resource_plan(*this, card, {1, 16, h, w}, c10::kFloat);
         if (!generate_job_for(*this)->params().init_image.empty())
             return image_family_resource_plans(*this, card, {}, width_, height_);
@@ -2506,16 +2505,21 @@ static void request_anima_pixel_ceiling(const Stage& stage, const Gpu& card,
             for (std::size_t index = 0; index < shapes.size(); ++index) {
                 auto sizes = shapes[index].sizes;
                 if (index == 3) {
-                    sizes[sizes.size() - 2] = h / 8;
-                    sizes[sizes.size() - 1] = w / 8;
+                    const auto [latent_w, latent_h] = AnimaPipeline::latent_size(w, h);
+                    sizes[sizes.size() - 2] = latent_h;
+                    sizes[sizes.size() - 1] = latent_w;
                 }
                 metadata.push_back(torch::empty(sizes,
                     torch::TensorOptions().dtype(shapes[index].dtype).device(torch::kMeta)));
             }
-            const auto plans = AnimaPipeline::resource_plans(*held, on, metadata, sized, w, h);
+            // (the drafts' plans hold their traced numbers: the bytes need no template)
+            std::deque<StageResourcePlan> traced;
+            const auto drafts = AnimaPipeline::resource_plans(*held, on, metadata, nullptr, sized, w, h, traced);
             std::size_t smallest = 0;
-            for (const auto& plan : plans)
+            for (const auto& draft : drafts) {
+                const auto& plan = draft.plan;
                 if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
+            }
             return smallest;
         };
         request_pixel_ceiling(std::move(asking));

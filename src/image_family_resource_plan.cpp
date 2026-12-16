@@ -155,13 +155,13 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
         t.templated = true;
         t.counts.emplace_back("moss.decode_hires", is_hires);
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
-        t.tiles = vae_tile_halvings(request, width, height, MossPipeline::kMinVaeTile);
+        t.tiles = vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(false));
     } else if (op == "moss_hires_encode") {
         t.templated = true;
         shapes = [](const MossStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_h * 16, s.hires_w * 16}};
         };
-        t.tiles = vae_tile_halvings(request, width, height, MossPipeline::kMinVaeTile);
+        t.tiles = vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(true));
     } else if (op == "moss_hires_latent") {
         t.templated = true;
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
@@ -198,8 +198,8 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
     std::function<std::vector<plan::Shape>(const AnimaStageSizes&)> shapes = [](const AnimaStageSizes&) {
         return std::vector<plan::Shape>{};
     };
-    if (op == "anima_init_latent") t.templated = request.init_image.empty();
-    else if (op == "anima_dit_sample" || op == "anima_dit_sample_hires") {
+    // (the init latent from noise is the decomposer's noise plan, never this planner's)
+    if (op == "anima_dit_sample" || op == "anima_dit_sample_hires") {
         if (regional || real.size() != 4 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
         const bool is_hires = op == "anima_dit_sample_hires";

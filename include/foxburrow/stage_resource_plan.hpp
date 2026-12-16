@@ -4,8 +4,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <string_view>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -195,6 +199,47 @@ struct StageResourcePlan {
                                  static_cast<std::size_t>(forward_count)));
     }
 };
+
+// THE cache of resource-plan metadata. A plan is a pure function of its key: built once per key (a caller
+// asking for a key another is building waits for that build and shares its plans, or its error), and never
+// carrying an attempt's host owners (prepared_models), which callers attach to the returned copy. Bounded
+// by count (0: unbounded); the least recently used finished entry makes room, and with every entry still
+// being built the caller builds uncached. One burrow-wide instance serves keys complete across jobs
+// (shared_resource_plans); each Stage has its own, for keys complete only within its attempt
+// (Stage::cached_resource_plans). H3, SDXL denoise and SDXL VAE each kept a copy of this until 2026-12-16.
+class ResourcePlanCache {
+public:
+    using Plans = std::vector<StageResourcePlan>;
+    explicit ResourcePlanCache(std::size_t maximum_entries) : maximum_(maximum_entries) {}
+    ResourcePlanCache(const ResourcePlanCache&) = delete;
+    ResourcePlanCache& operator=(const ResourcePlanCache&) = delete;
+    // `built`, when given, says whether this call ran the builder.
+    Plans get(const std::string& key, const std::function<Plans()>& builder, bool* built = nullptr);
+private:
+    struct Entry {
+        std::shared_future<std::shared_ptr<const Plans>> ready;
+        std::uint64_t used = 0;
+    };
+    std::mutex mu_;
+    std::unordered_map<std::string, std::shared_ptr<Entry>> entries_;
+    std::uint64_t clock_ = 0;
+    std::size_t maximum_;
+};
+
+// Names a burrow-wide plan for its log line: "[resource-template] family=ltx op=ltx_vae_decode cuda=1 ...".
+struct SharedPlanName {
+    std::string_view family;
+    std::string op;
+    int cuda_index = -1;
+    std::string detail;   // appended to the log line, e.g. "width=1280 height=720"
+};
+
+// The burrow-wide plan cache. `key` MUST name everything the builder reads: the job's shapes and settings,
+// the model contents, the card, the workspace, the runtime settings. A key that leaves something out hands
+// one job another's plan. The guard against that: every 64th reuse rebuilds the plan and compares the byte
+// figures the allocator enforces; a difference is logged as an error and the fresh plan is used.
+std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
+    const std::function<std::vector<StageResourcePlan>()>& builder);
 
 struct StagePlanSelection {
     StageResourcePlan plan;

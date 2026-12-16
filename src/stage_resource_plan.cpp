@@ -18,6 +18,9 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -80,41 +83,117 @@ std::vector<StageResourcePlan> Stage::resource_plans(
     return {};
 }
 
-std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& key,
-    const std::function<std::vector<StageResourcePlan>()>& builder) const {
+ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const std::function<Plans()>& builder,
+                                                bool* built) {
     // The builder runs OUTSIDE the lock: placement replays one stage on every
     // candidate card in parallel (Scheduler::score_and_pick), and each card
-    // is its own key. ONE KEY IS BUILT ONCE: a thread that asks for a key
-    // another thread is building waits for that build. Both used to build,
-    // and placement asks once per LANE: the four lanes of an RTX 5090 ran a
+    // is its own key. ONE KEY IS BUILT ONCE: a caller that asks for a key
+    // another is building waits for that build. Both used to build, and
+    // placement asks once per LANE: the four lanes of an RTX 5090 ran a
     // training segment's replay four times side by side, 9.7 s for what one
     // replay does in a fraction of that (glucose, 2026-10-08). A build that
-    // throws leaves the key unbuilt, and each waiter then builds it and
-    // reports its own error.
-    std::unique_lock lock(resource_cache_mu_);
-    resource_cache_cv_.wait(lock, [&] {
-        return resource_cache_.count(key) || !resource_building_.count(key);
-    });
-    if (const auto found = resource_cache_.find(key); found != resource_cache_.end())
-        return found->second;
-    resource_building_.insert(key);
-    lock.unlock();
-    std::vector<StageResourcePlan> plans;
-    try {
-        plans = builder();
-        for (const auto& plan : plans)
-            if (!plan.prepared_models.empty())
-                throw std::logic_error("resource metadata cache cannot retain prepared host weights");
-    } catch (...) {
-        lock.lock();
-        resource_building_.erase(key);
-        resource_cache_cv_.notify_all();
-        throw;
+    // throws is forgotten: its waiters get its error, the next caller builds.
+    std::shared_ptr<Entry> entry;
+    std::shared_ptr<std::promise<std::shared_ptr<const Plans>>> producer;
+    bool listed = false;
+    {
+        std::lock_guard lock(mu_);
+        if (const auto found = entries_.find(key); found != entries_.end()) {
+            entry = found->second;
+            entry->used = ++clock_;
+        } else {
+            producer = std::make_shared<std::promise<std::shared_ptr<const Plans>>>();
+            entry = std::make_shared<Entry>();
+            entry->ready = producer->get_future().share();
+            entry->used = ++clock_;
+            if (maximum_ && entries_.size() >= maximum_) {
+                // (the least recently used finished entry; never one being built)
+                auto victim = entries_.end();
+                for (auto candidate = entries_.begin(); candidate != entries_.end(); ++candidate)
+                    if (candidate->second->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready
+                        && (victim == entries_.end() || candidate->second->used < victim->second->used))
+                        victim = candidate;
+                if (victim != entries_.end()) entries_.erase(victim);
+            }
+            if (!maximum_ || entries_.size() < maximum_) {
+                entries_.emplace(key, entry);
+                listed = true;
+            }
+        }
     }
-    lock.lock();
-    resource_building_.erase(key);
-    resource_cache_cv_.notify_all();
-    return resource_cache_.try_emplace(key, std::move(plans)).first->second;
+    if (built) *built = static_cast<bool>(producer);
+    if (producer) {
+        try {
+            auto plans = builder();
+            for (const auto& plan : plans)
+                if (!plan.prepared_models.empty())
+                    throw std::logic_error("resource metadata cache cannot retain prepared host weights");
+            producer->set_value(std::make_shared<const Plans>(std::move(plans)));
+        } catch (...) {
+            producer->set_exception(std::current_exception());
+            if (listed) {
+                std::lock_guard lock(mu_);
+                const auto found = entries_.find(key);
+                if (found != entries_.end() && found->second == entry) entries_.erase(found);
+            }
+            throw;
+        }
+    }
+    return *entry->ready.get();
+}
+
+std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
+    const std::function<std::vector<StageResourcePlan>()>& builder) {
+    // Room for every model, card and shape a burrow serves at once, several times over: an entry is a few
+    // KiB of metadata. (H3 kept 64, SDXL denoise 128 and SDXL VAE 128 in their own copies.)
+    static ResourcePlanCache cache(1024);
+    static std::atomic<std::uint32_t> reuses{0};
+    const auto begin = std::chrono::steady_clock::now();
+    bool built = false;
+    auto plans = cache.get(std::string(name.family) + ':' + name.op + ':' + key, builder, &built);
+    // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan; every
+    // 64th reuse rebuilds and compares the byte figures the allocator will
+    // enforce. A mismatch means the key is too loose: log it loudly and use
+    // the fresh build, so a wrong key costs an error line, never an overrun.
+    if (!built && reuses.fetch_add(1, std::memory_order_relaxed) % 64 == 0) {
+        const auto fresh = builder();
+        const auto same_bytes = [](const StageResourcePlan& a, const StageResourcePlan& b) {
+            return a.representation == b.representation && a.durable_bytes() == b.durable_bytes()
+                && a.workspace_bytes() == b.workspace_bytes() && a.h2d_bytes() == b.h2d_bytes()
+                && a.output_bytes == b.output_bytes && a.activation_bytes == b.activation_bytes
+                && a.retained_input_bytes == b.retained_input_bytes && a.external_bytes == b.external_bytes;
+        };
+        bool equal = fresh.size() == plans.size();
+        std::string diff;
+        for (std::size_t i = 0; equal && i < plans.size(); ++i) {
+            equal = same_bytes(plans[i], fresh[i]);
+            if (!equal) {
+                const auto& a = plans[i]; const auto& b = fresh[i];
+                diff = fmt::format("alt {} cached/fresh durable={}/{} workspace={}/{} h2d={}/{} output={}/{} "
+                    "activation={}/{} retained_input={}/{} external={}/{} rep='{}'/'{}'",
+                    i, a.durable_bytes(), b.durable_bytes(), a.workspace_bytes(), b.workspace_bytes(),
+                    a.h2d_bytes(), b.h2d_bytes(), a.output_bytes, b.output_bytes,
+                    a.activation_bytes, b.activation_bytes, a.retained_input_bytes, b.retained_input_bytes,
+                    a.external_bytes, b.external_bytes, a.representation, b.representation);
+            }
+        }
+        if (!equal) {
+            spdlog::error("[resource-template] family={} op={} cuda={}: cached plan differs from a fresh build "
+                          "(key too loose) -- using the fresh plan; cached={} fresh={} alternatives; {}",
+                          name.family, name.op, name.cuda_index, plans.size(), fresh.size(), diff);
+            plans = fresh;
+        }
+    }
+    spdlog::info("[resource-template] family={} op={} cuda={}{}{} plans={} outcome={} elapsed_ms={:.3f}",
+        name.family, name.op, name.cuda_index, name.detail.empty() ? "" : " ", name.detail, plans.size(),
+        built ? "build" : "reuse",
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+    return plans;
+}
+
+std::vector<StageResourcePlan> Stage::cached_resource_plans(const std::string& key,
+    const std::function<std::vector<StageResourcePlan>()>& builder) const {
+    return resource_cache_.get(key, builder);
 }
 
 std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(

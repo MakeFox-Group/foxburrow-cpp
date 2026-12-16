@@ -133,9 +133,16 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     library workspaces, for LTX DiT (16,378 allocations, 49 structures), LTX connect, LTX VAE decode, MOSS VAE
     decode, MOSS text encode and SDXL denoise. LTX text encode: 0.7% unfitted (a token count of 15 or 201:
     prompt length, a symbol the fit did not have). **Not yet answered, and why:**
-    - *MOSS and Anima DiT* (67% and 3% unfitted): the values are image tokens PLUS text tokens (MOSS
-      1048 = 1024 + 24, 4120 = 4096 + 24). §5.1's language has sums; the fit only tried one product plus a
-      constant. The fitter is being widened to sums of products.
+    - *MOSS and Anima DiT* (67% and 3% unfitted): the values are image tokens PLUS text tokens. Checked by
+      hand on MOSS's 13 sizes and prompts: the cond sequence is **`LH x LW + T_pos - 10`** exactly (1048 at
+      512x512, 2578 with the long prompt, 5127 at 1008x1296), and the uncond sequence `LH x LW + T_neg - 10`
+      (1930 = 1920 + 10 for the empty negative). The fit missed it for two reasons, neither the design's:
+      it only tried one product plus a constant (now widened to `a x P + b x t + c`, `fit_value`'s
+      `_fit_sum`), and the trace header shows only the PACKED text tensor (41 = 34 positive + 7 negative),
+      not each prompt's length. The right symbols are the per-prompt token counts that §7 already lists for
+      MOSS and Anima ("tokens per prompt"), declared by the family's `spec()`. **Lesson for §13: the
+      symbols must be the family's real inputs (each prompt's tokens, each reference's grid), not whatever
+      sizes a trace header happens to show.**
     - *Tiled ops* (SDXL, Anima and H3 VAE decode, upscale): the unfitted values are tile edges (138, 202,
       394, 522), computed per job by the tiling code (§5.2a: candidates are plain code). And the tool
       groups traces by their exact operator sequence, so a different tile COUNT splits the group: every
@@ -951,6 +958,12 @@ worst case), with the engine's linear slot scan and with an ordered multiset. Mu
 Other tools: `analyse.py` (live answers while a run is going), `report.py` (code paths per op from the
 daemon's `[plan-structure]` lines), `diff.py` and `converge.py`/`converge.sh` (where two traces split, and
 whether the split is local).
+
+**What the fit needs as symbols:** the family's real inputs as `spec()` declares them (§7): each prompt's
+token count, each reference's grid, frames, steps. `symbols_of` takes the job's width, height, frames and
+steps plus every integer in the trace header, and a header can hide a symbol (MOSS packs the positive and
+negative prompts into one text tensor, so neither prompt's own length appears). When a value fails to fit,
+first check by hand whether a real input is missing before concluding the formula does not exist.
 
 **What the fit needs from the job set:** two sizes fit too many formulas, so `qc` needs **at least 8 sizes**
 per model and op. Rounding is only visible at sizes that separate it: include sizes whose latents are **not

@@ -242,7 +242,9 @@ def _fit_value(xs, ys, max_terms=3):
             P = [math.prod(terms[t][1][k] for t in combo) for k in range(len(ys))]
             if len(set(P)) < 2: continue
             fns = [terms[t][2] for t in combo]
-            products.append((P, (lambda fns: lambda v: math.prod(f(v) for f in fns))(fns)))
+            fn = (lambda fns: lambda v: math.prod(f(v) for f in fns))(fns)
+            fn._terms = n
+            products.append((P, fn))
     for P, prod in products:
         p0, y0 = P[0], ys[0]
         other = next(((p, y) for p, y in zip(P, ys) if p != p0), None)
@@ -264,6 +266,37 @@ def _fit_value(xs, ys, max_terms=3):
                     if mode == "ceil":
                         return lambda v, r=r, prod=prod: -(-(r.numerator * prod(v)) // r.denominator)
                     return lambda v, r=r, prod=prod: (r.numerator * prod(v)) // r.denominator
+    return _fit_sum(terms, products, ys)
+
+def _fit_sum(terms, products, ys):
+    """a * P + b * x + c: a product of up to two size terms plus a second term (a sum, e.g. image tokens +
+    text tokens: §5.1's language has sums). Solved exactly from three samples for every (P, x) at once,
+    then checked on every sample in integers."""
+    import numpy as np
+    n = len(ys)
+    if n < 4: return None                        # (three unknowns: a fourth sample must confirm)
+    Y = np.array(ys, dtype=np.float64)
+    small = [(P, prod) for P, prod in products if getattr(prod, "_terms", 3) <= 2] or products
+    Pm = np.array([P for P, _ in small], dtype=np.float64)          # (nP, n)
+    for name, xv, xf in terms:
+        X = np.array(xv, dtype=np.float64)
+        # least squares of Y on [P, X, 1] for every P: normal equations, solved in closed form per row
+        ones = np.ones(n)
+        A = np.stack([Pm, np.broadcast_to(X, Pm.shape), np.broadcast_to(ones, Pm.shape)], axis=2)  # (nP,n,3)
+        AtA = np.einsum("pni,pnj->pij", A, A); AtY = np.einsum("pni,n->pi", A, Y)
+        det = np.linalg.det(AtA)
+        ok = np.abs(det) > 1e-6
+        if not ok.any(): continue
+        sol = np.zeros((len(small), 3))
+        sol[ok] = np.linalg.solve(AtA[ok], AtY[ok][..., None])[..., 0]
+        for idx in np.nonzero(ok & (np.abs(sol[:, 0] - np.round(sol[:, 0])) < 1e-2)
+                              & (np.abs(sol[:, 1] - np.round(sol[:, 1])) < 1e-2)
+                              & (np.abs(sol[:, 2] - np.round(sol[:, 2])) < 1e-2)
+                              & (np.round(sol[:, 0]) != 0) & (np.round(sol[:, 1]) != 0))[0]:
+            a_, b_, c_ = (int(round(v)) for v in sol[idx])
+            P, prod = small[idx]
+            if all(a_ * p + b_ * x + c_ == y for p, x, y in zip(P, xv, ys)):
+                return lambda v, a_=a_, b_=b_, c_=c_, prod=prod, xf=xf: a_ * prod(v) + b_ * xf(v) + c_
     return None
 
 def symbols_of(header, job):

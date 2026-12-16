@@ -1,6 +1,7 @@
 #include "foxburrow/plan_cache.hpp"
 
 #include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/lru_map.hpp"
 #include "foxburrow/plan_store.hpp"
 
 #include <ATen/Context.h>
@@ -10,7 +11,6 @@
 #include <chrono>
 #include <cmath>
 #include <future>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -203,26 +203,15 @@ public:
 
     std::optional<Memo> memo(const std::string& key) {
         std::lock_guard lock(mu_);
-        const auto it = memo_index_.find(key);
-        if (it == memo_index_.end()) return std::nullopt;
-        memo_order_.splice(memo_order_.begin(), memo_order_, it->second);
+        const auto* hit = memo_.find(key);
+        if (!hit) return std::nullopt;
         ++stats_.memo_hits;
-        return it->second->second;
+        return *hit;
     }
 
     void remember(const std::string& key, Memo memo) {
         std::lock_guard lock(mu_);
-        if (const auto it = memo_index_.find(key); it != memo_index_.end()) {
-            it->second->second = std::move(memo);
-            memo_order_.splice(memo_order_.begin(), memo_order_, it->second);
-            return;
-        }
-        memo_order_.emplace_front(key, std::move(memo));
-        memo_index_.emplace(key, memo_order_.begin());
-        if (memo_order_.size() > kMemoEntries) {
-            memo_index_.erase(memo_order_.back().first);
-            memo_order_.pop_back();
-        }
+        memo_.put(key, std::move(memo));
     }
 
     // One build per key at a time: a caller asking for what another is building waits for it.
@@ -265,7 +254,7 @@ public:
             std::lock_guard lock(mu_);
             s = stats_;
             s.keys = templates_.size();
-            s.memo_entries = memo_order_.size();
+            s.memo_entries = memo_.size();
             entries.reserve(templates_.size());
             for (const auto& [k, e] : templates_) entries.push_back(e);
         }
@@ -280,8 +269,7 @@ public:
 private:
     static constexpr std::size_t kMemoEntries = 4096;
     std::unordered_map<std::string, std::shared_ptr<TemplateEntry>> templates_;
-    std::list<std::pair<std::string, Memo>> memo_order_;
-    std::unordered_map<std::string, decltype(memo_order_)::iterator> memo_index_;
+    LruMap<std::string, Memo> memo_{kMemoEntries};
 };
 
 std::string bindings_text(const std::vector<std::int64_t>& bindings) {

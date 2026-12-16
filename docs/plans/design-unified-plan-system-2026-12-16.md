@@ -375,6 +375,14 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   constant and pin the template; R3/R4 catch it (sound) but the key ends exact-only. Each such branch is
   converted to fb:: wrappers. Sweep in progress: fused_norm done; int8_convrot, fp8_quant, anima_fused,
   group_norm_nhwc, moss_kernels, train_*, and the model files' Meta branches next.
+- AUDIT 12-16 (steps 4-5): fixed — nonzero across skipped passes, memo nonzero/traced, deferred checks,
+  stats lock order, exact tier generations, loop validity pre-pass (Rel reach, pins per structural
+  position), evaluation throws never discard, checking reset on failure, self-check outside the lock,
+  duplicate variants, atom-free sizes/counts/guards/geometry, decode structure validation, store fd and
+  writer teardown, OperatorUseScope on throw, field ranges, one LruMap (memo, operator cache).
+- OWED for §9 (duplication the audit found): lora.cpp's and resource_liveness.hpp's best-fit pools become
+  PoolSimulation; model_cache.cpp's residency list may use LruMap where its semantics allow;
+  ResourcePlanCache (and its promise/future build and check bookkeeping) is deleted for plan_cache.
 - NEXT: the sweep above, Sage, reductions, `plan_family.hpp` (§5.7), the families (§11 step 6), §9 deletions.
 Testing starts only when all code is written (owner).
 

@@ -4,7 +4,8 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/plan_trace.hpp"
 
-#include <list>
+#include "foxburrow/lru_map.hpp"
+
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -35,9 +36,7 @@ struct CacheKeyHash {
 
 struct Kind {
     UsePreparer preparer;
-    // LRU: most recent at the front.
-    std::list<std::pair<CacheKey, std::shared_ptr<const PreparedUse>>> order;
-    std::unordered_map<CacheKey, decltype(order)::iterator, CacheKeyHash> index;
+    LruMap<CacheKey, std::shared_ptr<const PreparedUse>, CacheKeyHash> prepared{kEntriesPerKind};
 };
 
 std::mutex registry_mutex;
@@ -71,10 +70,7 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
         const auto it = registry().find(kind);
         if (it == registry().end()) throw std::logic_error("plan: operator kind " + kind + " is not registered");
         auto& k = *it->second;
-        if (const auto hit = k.index.find(key); hit != k.index.end()) {
-            k.order.splice(k.order.begin(), k.order, hit->second);
-            return hit->second->second;
-        }
+        if (const auto* hit = k.prepared.find(key)) return *hit;
         preparer = k.preparer;
     }
     // (prepared outside the lock: preparing a convolution queries cuDNN; two threads preparing one geometry
@@ -82,20 +78,14 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
     auto prepared = std::make_shared<const PreparedUse>(preparer(cuda_index, geometry, flags));
     std::lock_guard lock(registry_mutex);
     auto& k = *registry().at(kind);
-    if (const auto hit = k.index.find(key); hit != k.index.end()) return hit->second->second;
-    k.order.emplace_front(key, prepared);
-    k.index.emplace(std::move(key), k.order.begin());
-    if (k.order.size() > kEntriesPerKind) {
-        k.index.erase(k.order.back().first);
-        k.order.pop_back();
-    }
-    return prepared;
+    if (const auto* hit = k.prepared.find(key)) return *hit;
+    return k.prepared.put(key, std::move(prepared));
 }
 
 std::size_t operator_cache_entries() {
     std::lock_guard lock(registry_mutex);
     std::size_t n = 0;
-    for (const auto& [name, kind] : registry()) n += kind->order.size();
+    for (const auto& [name, kind] : registry()) n += kind->prepared.size();
     return n;
 }
 

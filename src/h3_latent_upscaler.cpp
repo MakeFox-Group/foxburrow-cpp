@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/h3_latent_upscaler.hpp"
 
 #include "foxburrow/safetensors.hpp"
@@ -93,23 +94,23 @@ torch::Tensor group_norm(const Reader& w, const torch::Tensor& x, int64_t groups
 }
 
 torch::Tensor layer_norm(const Reader& w, const torch::Tensor& x, const std::string& name) {
-    return torch::layer_norm(x, {x.size(-1)}, w(name + ".weight"), w(name + ".bias"), 1e-6);
+    return torch::layer_norm(x, {fb::raw_size(x, -1)}, w(name + ".weight"), w(name + ".bias"), 1e-6);
 }
 
 // [B, C, T, H, W] -> [B, C, T, 2H, 2W], each latent frame resized on its own.
 torch::Tensor spatial_bilinear_2x(const torch::Tensor& x) {
-    const auto b = x.size(0), c = x.size(1), t = x.size(2), h = x.size(3), wd = x.size(4);
-    auto frames = x.permute({0, 2, 1, 3, 4}).reshape({b * t, c, h, wd});
-    frames = torch::upsample_bilinear2d(frames, std::vector<int64_t>{h * 2, wd * 2}, false);
-    return frames.view({b, t, c, h * 2, wd * 2}).permute({0, 2, 1, 3, 4});
+    const auto b = fb::dim(x, 0), c = fb::dim(x, 1), t = fb::dim(x, 2), h = fb::dim(x, 3), wd = fb::dim(x, 4);
+    auto frames = fb::reshape(x.permute({0, 2, 1, 3, 4}), {b * t, c, h, wd});
+    frames = fb::interpolate(frames, {h * 2, wd * 2}, "bilinear");
+    return fb::view(frames, {b, t, c, h * 2, wd * 2}).permute({0, 2, 1, 3, 4});
 }
 
 // [B, C*4, T, H, W] -> [B, C, T, 2H, 2W]
 torch::Tensor spatial_pixel_shuffle_2x(const torch::Tensor& x, int64_t out_channels) {
-    const auto b = x.size(0), t = x.size(2), h = x.size(3), wd = x.size(4);
-    if (x.size(1) != out_channels * 4) throw std::logic_error("h3 latent upscaler: pixel shuffle channel count");
-    return x.view({b, out_channels, 2, 2, t, h, wd}).permute({0, 1, 4, 5, 2, 6, 3})
-            .reshape({b, out_channels, t, h * 2, wd * 2});
+    const auto b = fb::dim(x, 0), t = fb::dim(x, 2), h = fb::dim(x, 3), wd = fb::dim(x, 4);
+    if (fb::raw_size(x, 1) != out_channels * 4) throw std::logic_error("h3 latent upscaler: pixel shuffle channel count");
+    return fb::reshape(fb::view(x, {b, out_channels, 2, 2, t, h, wd}).permute({0, 1, 4, 5, 2, 6, 3}),
+                       {b, out_channels, t, h * 2, wd * 2});
 }
 
 torch::Tensor residual_block(const Reader& w, const torch::Tensor& x, const std::string& name,
@@ -124,15 +125,16 @@ torch::Tensor residual_block(const Reader& w, const torch::Tensor& x, const std:
 
 // torch.nn.MultiheadAttention (batch_first, self-attention) on [N, L, C].
 torch::Tensor self_attention(const Reader& w, const torch::Tensor& tokens, const std::string& name, int64_t heads) {
-    const auto n = tokens.size(0), length = tokens.size(1), channels = tokens.size(2);
-    auto qkv = torch::linear(tokens, w(name + ".in_proj_weight"), w(name + ".in_proj_bias"))
-                   .view({n, length, 3, heads, channels / heads}).permute({2, 0, 3, 1, 4});
+    const auto n = fb::dim(tokens, 0), length = fb::dim(tokens, 1);
+    const auto channels = fb::raw_size(tokens, 2);   // (the model's width: a constant)
+    auto qkv = fb::view(torch::linear(tokens, w(name + ".in_proj_weight"), w(name + ".in_proj_bias")),
+                        {n, length, 3, heads, channels / heads}).permute({2, 0, 3, 1, 4});
     // Written out (the sequences are a window or a clip's latent frames, tens
     // of tokens): the library's fused attention has no Meta kernel, and the
     // stage plan runs this forward on Meta tensors.
     const double scale = 1.0 / std::sqrt(static_cast<double>(channels / heads));
     auto out = torch::matmul(torch::softmax(torch::matmul(qkv[0], qkv[1].transpose(-2, -1)) * scale, -1), qkv[2]);
-    out = out.permute({0, 2, 1, 3}).reshape({n, length, channels});
+    out = fb::reshape(out.permute({0, 2, 1, 3}), {n, length, channels});
     return torch::linear(out, w(name + ".out_proj.weight"), w(name + ".out_proj.bias"));
 }
 
@@ -140,33 +142,40 @@ torch::Tensor self_attention(const Reader& w, const torch::Tensor& tokens, const
 // shift the tiling by half a window.
 torch::Tensor windowed_spatial(const Reader& w, torch::Tensor x, const std::string& name,
                                int64_t heads, int64_t window, int64_t shift) {
-    const auto batch = x.size(0), channels = x.size(1), frames = x.size(2), height = x.size(3), width = x.size(4);
-    if (shift) x = torch::constant_pad_nd(x, std::vector<int64_t>{shift, 0, shift, 0});
-    const auto padded_height = x.size(3), padded_width = x.size(4);
-    x = torch::constant_pad_nd(x, std::vector<int64_t>{0, (window - padded_width % window) % window,
-                                                       0, (window - padded_height % window) % window});
-    const auto full_height = x.size(3), full_width = x.size(4);
-    auto tokens = x.permute({0, 2, 3, 4, 1})
-                      .reshape({batch * frames, full_height / window, window, full_width / window, window, channels})
-                      .permute({0, 1, 3, 2, 4, 5}).reshape({-1, window * window, channels});
+    using foxburrow::plan::align_up;
+    using foxburrow::plan::floordiv;
+    const auto batch = fb::dim(x, 0), channels = fb::dim(x, 1), frames = fb::dim(x, 2),
+               height = fb::dim(x, 3), width = fb::dim(x, 4);
+    if (shift) x = fb::pad(x, {shift, 0, shift, 0});
+    const auto padded_height = fb::dim(x, 3), padded_width = fb::dim(x, 4);
+    x = fb::pad(x, {0, align_up(padded_width, window) - padded_width, 0, align_up(padded_height, window) - padded_height});
+    const auto full_height = fb::dim(x, 3), full_width = fb::dim(x, 4);
+    const auto rows = floordiv(full_height, window), columns = floordiv(full_width, window);
+    auto tokens = fb::reshape(fb::reshape(x.permute({0, 2, 3, 4, 1}),
+                                          {batch * frames, rows, window, columns, window, channels})
+                                  .permute({0, 1, 3, 2, 4, 5}),
+                              {batch * frames * rows * columns, window * window, channels});
     tokens = tokens + self_attention(w, layer_norm(w, tokens, name + ".spatial_norm"), name + ".spatial", heads);
-    x = tokens.reshape({batch * frames, full_height / window, full_width / window, window, window, channels})
-            .permute({0, 1, 3, 2, 4, 5}).reshape({batch, frames, full_height, full_width, channels})
+    x = fb::reshape(fb::reshape(tokens, {batch * frames, rows, columns, window, window, channels})
+                        .permute({0, 1, 3, 2, 4, 5}),
+                    {batch, frames, full_height, full_width, channels})
             .permute({0, 4, 1, 2, 3});
-    x = x.slice(3, 0, padded_height).slice(4, 0, padded_width);
-    if (shift) return x.slice(3, shift, shift + height).slice(4, shift, shift + width);
-    return x.slice(3, 0, height).slice(4, 0, width);
+    x = fb::slice(fb::slice(x, 3, 0, padded_height), 4, 0, padded_width);
+    if (shift) return fb::slice(fb::slice(x, 3, shift, height + shift), 4, shift, width + shift);
+    return fb::slice(fb::slice(x, 3, 0, height), 4, 0, width);
 }
 
 torch::Tensor factorized_block(const Reader& w, torch::Tensor x, const std::string& name,
                                const H3LatentUpscaler& model, bool shifted) {
     x = windowed_spatial(w, x, name, model.heads, model.window, shifted ? model.window / 2 : 0);
-    const auto batch = x.size(0), channels = x.size(1), frames = x.size(2), height = x.size(3), width = x.size(4);
+    const auto batch = fb::dim(x, 0), channels = fb::dim(x, 1), frames = fb::dim(x, 2),
+               height = fb::dim(x, 3), width = fb::dim(x, 4);
     // Attention along time, every latent position on its own.
-    auto tokens = x.permute({0, 3, 4, 2, 1}).reshape({batch * height * width, frames, channels});
+    auto tokens = fb::reshape(x.permute({0, 3, 4, 2, 1}), {batch * height * width, frames, channels});
     tokens = tokens + self_attention(w, layer_norm(w, tokens, name + ".temporal_norm"), name + ".temporal", model.heads);
-    x = tokens.reshape({batch, height, width, frames, channels}).permute({0, 4, 3, 1, 2});
-    x = x + conv3d(w, torch::silu(group_norm(w, x, 1, name + ".local_norm")), name + ".local", {1, 1, 1}, {1, 1, 1}, channels);
+    x = fb::reshape(tokens, {batch, height, width, frames, channels}).permute({0, 4, 3, 1, 2});
+    x = x + conv3d(w, torch::silu(group_norm(w, x, 1, name + ".local_norm")), name + ".local", {1, 1, 1}, {1, 1, 1},
+                   fb::raw_size(x, 1));
     auto last = x.permute({0, 2, 3, 4, 1});
     auto mlp = torch::linear(layer_norm(w, last, name + ".mlp_norm"), w(name + ".mlp.0.weight"), w(name + ".mlp.0.bias"));
     mlp = torch::linear(torch::gelu(mlp), w(name + ".mlp.2.weight"), w(name + ".mlp.2.bias"));
@@ -177,7 +186,7 @@ torch::Tensor factorized_block(const Reader& w, torch::Tensor x, const std::stri
 
 std::size_t H3LatentUpscaler::bytes() const {
     std::size_t total = 0;
-    for (const auto& [key, tensor] : weights) total += tensor.nbytes();
+    for (const auto& [key, tensor] : weights) total += static_cast<std::size_t>(fb::numel(tensor).value()) * tensor.element_size();
     return total;
 }
 
@@ -198,7 +207,7 @@ std::shared_ptr<const H3LatentUpscaler> H3LatentUpscaler::load(const std::filesy
 }
 
 torch::Tensor H3LatentUpscaler::forward(const torch::Tensor& low) const {
-    if (low.dim() != 5 || low.size(1) != in_channels)
+    if (fb::rank(low) != 5 || fb::raw_size(low, 1) != in_channels)
         throw std::logic_error("h3 latent upscaler: expected a [B, 24, T, H, W] video latent");
     const Reader w{*this};
     const std::vector<int64_t> temporal_padding{temporal_kernel / 2, 1, 1};

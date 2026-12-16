@@ -14,7 +14,7 @@ correct every case found, not only the files being edited. Duplicates found so f
   becomes an evaluation).
 
 ## 1. Plan builds: ONE plan system for every family
-**The design is docs/plans/design-unified-plan-system-2026-12-16.md (third version, complete). It is NOT signed off:
+**The design is docs/plans/design-unified-plan-system-2026-12-16.md (third version, INCOMPLETE: see its "Remaining work"). It is NOT signed off:
 no code for this section is written until the owner signs off on it.**
 
 In short: one trace per code path with every size carrying its formula (our own symbolic layer over the

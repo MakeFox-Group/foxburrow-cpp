@@ -163,8 +163,11 @@ equal-stride traces, Remaining work 2). Scaled by that share, with the ordered m
   equal size are interchangeable, so both give the same peak and pool. Against today's 0.3-6 s full trace every
   row is 20x to 4,000x faster. **What this does not yet show:** the bar in §12 is the 99th percentile of the
   real evaluator (guards, arms, the operator cache, building the plans) with loop skipping in the replay;
-  scaling by the share of events assumes the cost per event is unchanged, which slot-scan cost need not be.
-  Both are Remaining work 2.
+  scaling by the share of events assumes the cost per event is unchanged, which slot-scan cost need not be;
+  R3's signature (§4) adds a cost per evaluation. All are Remaining work 2. The H3 VAE decode projects over
+  the bar (3.5 ms, old tiling); with equal-stride tiles its outer row loop is skipped too (§5.2a nested
+  loops), which the old tiling's unequal rows prevented. The design is not signed off until every op meets
+  the bar.
 - **Q-G Coverage.** Every model and op in its common shapes.
   - **Coverage run** (`tools/testset/plan_paths/coverage.jsonl`, run e09c9c3c): **16 of 16 jobs passed, 53
     traces.** SDXL at 776x1048, 1008x1296, 880x1168 and 1040x720 (latents not multiples of 8); MOSS and Anima
@@ -248,7 +251,7 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    equal-stride tiles included. The bar is 2 ms at p99 (§12).
 3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN
-   are predicted at held-out sizes.
+   are predicted at held-out sizes, and LTX `decode_tiled` and the upscaler by their own count formulas (§5.8).
 4. **Video lengths:** prod uses four length classes (121, 241, 361, 481 frames; 361 is never traced yet).
    Trace H3 and LTX at all four at 8 or more sizes each, plus four more lengths of the model's `8k + 1` form
    (e.g. 49, 81, 161, 201) so a held-out length has 8 lengths behind it; predict each held-out length.
@@ -265,9 +268,10 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
 9. **Step counts and samplers:** the sets run 1-2 steps; trace SDXL, Anima and MOSS at prod's 20/30/40/50
    steps with each sampler class and cache interval, and video at 8, and confirm loop skipping (Q-D) and
    prediction at each.
-10. **R3's cost against prod traffic:** replay prod's shape snapshot (sizes, frames, tokens, steps per family)
-   through the verification signature (§4 R3) and count the full traces each key needs before its entries are
-   covered, and how many jobs in a day still bring a new entry.
+10. **R3's cost and the branch counts against prod traffic:** replay prod's shape snapshot (sizes, frames,
+   tokens, steps per family) through the verification signature (§4 R3): each symbol's real domain, the full
+   traces each key needs before its entries and coverage are met, how many jobs in a day still bring a new
+   entry, and the arms and variants per region (§5.2a), against the limit of 8 variants.
 11. **Nested loops and H3's temporal chunks:** capture equal-stride H3 VAE decode traces (the A/B build) and
    run `qfix` on them (§5.2a nested loops); confirm the temporal chunk loop's first, middle and last bodies
    (§5.8).
@@ -276,6 +280,9 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    operator's planning scope) so a formula buffer of that shape is fitted, not exempted.
 13. **`Dim::scalar()` misuse test** in §12's safety tests: a scalar routed into a shape fails to compile, and
    a deliberately unchecked path is caught by R3.
+14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
+   §5.6) and the AST check's accessor list run over today's src/ (how many reads it flags, which files the
+   exclusion list needs).
 
 Owner's orders, 2026-12-16:
 - "Re-assess the entire plan system as it exists now across all families."
@@ -589,10 +596,15 @@ engine's C++ sources that implement the models, not the safetensors files, which
   outside an explicit list of non-model files, a call of any size, stride or layout accessor fails the
   build: the `at::Tensor` and `TensorImpl` methods `size`, `sizes`, `sym_size`, `sym_sizes`, `numel`,
   `sym_numel`, `nbytes`, `dim`, `ndimension`, `stride`, `strides`, `sym_stride(s)`, `is_contiguous`,
-  `storage_offset`, `sym_storage_offset`, and the free functions `at::size`, `at::numel`, `at::stride`. The
-  list is checked against LibTorch's TensorBody.h and TensorImpl.h at every LibTorch upgrade (§10). The matcher is typed, so `std::vector::size()` is untouched. It runs as a
-  CMake target beside the existing bus.take tripwire (CMakeLists.txt:646) wherever clang-query exists, which
-  includes the dev host every commit is built on.
+  `storage_offset`, `sym_storage_offset`, `is_non_overlapping_and_dense`, `suggest_memory_format`, and the
+  free functions `at::size`, `at::numel`, `at::stride`. LibTorch helpers that read sizes and strides inside
+  (`at::native::cudnn_conv_suggest_memory_format`, called by convolution_plan.cpp:828 and
+  meta_operator_plan.cpp:252) are called only through `fb::` wrappers that take the shadow layout. The files
+  outside the check (weight loading, tools, the scheduler) are named in one CMake list. The accessor list is
+  checked against LibTorch's TensorBody.h and TensorImpl.h at every LibTorch upgrade (§10). The matcher is typed, so `std::vector::size()` is untouched. It is a new
+  CMake target (the existing bus.take tripwire, CMakeLists.txt:648-652, is a post-build shell script, the
+  model for running it on every build), run wherever clang-query exists, which includes the dev host every
+  commit is built on (/usr/bin/clang-query).
 - Turning a `Dim` into a plain integer (`Dim::value()`), comparing two `Dim`s, or looping to a `Dim` records
   the guard at that moment.
 - **`Dim::scalar()`** returns the number with no guard, for a size used only as an operator's scalar
@@ -627,40 +639,52 @@ exactly its bytes at the trace's numbers. An unexplained allocation means no tem
 - **R3.** A template is never used along a dimension it has not been verified along. Dimensions are not
   only symbols: branch conditions, divisions and counts are expressions over SEVERAL symbols (`rows mod 128`
   with rows = video + audio + text tokens), and a job can combine values each verified alone into a value
-  of such an expression never seen. So each job's **verification signature** is computed during evaluation:
-  - for each symbol, its value;
-  - for each branch condition of the arms the job takes, its outcome;
-  - for each floor, ceiling or modulo sub-expression `e / d` or `e mod d` in the formulas the job evaluates,
-    whether `e mod d` is 0 (the one fact that separates a floor from a ceiling: Q-C's SDXL 27 MiB lesson);
-  - for each loop count and tile count, whether it is 1, 2, 3 or more (first, middle and last bodies differ
-    at small counts, Q-H).
-  A job whose signature holds any entry the template (or the arm, below) has not yet passed is ALSO traced in
-  full before the template's answer is used, and the two are compared. Each symbol must in addition have
-  passed at **8 distinct values**. For a symbol with a declared modulus (frames `8k + 1`, heights in steps of
-  16) the residue entries are only those its modulus can reach; an entry no legal job can produce is proved
-  so by the analyzer (§5.1) and never required. Only when the template has no unverified entry for a job does
-  that job skip the full trace; checks then become deferred and periodic (every 64th use).
+  of such an expression never seen. R3 therefore keeps two things per template, and per arm:
+  - **The entries a job exhibits** (its verification signature, computed during evaluation; a symbol's value
+    is NOT an entry, or the template would be an exact-shape cache):
+    - for each branch condition of the arms the job takes, its outcome;
+    - for each floor, ceiling or modulo sub-expression `e / d` or `e mod d` in the formulas the job evaluates,
+      whether `e mod d` is 0 (the one fact that separates a floor from a ceiling: Q-C's SDXL 27 MiB lesson);
+    - for each loop count and tile count, its class: 1, 2, 3 or 4-or-more (first, middle, before-last and
+      last bodies coincide differently at 1, 2 and 3: Q-H, and H3's temporal chunks);
+    - for each symbol, whether its value lies inside the range of values already verified (a value below the
+      smallest or above the largest verified one is an entry: the template is not trusted to extrapolate).
+    The entries are bounded by the template's own expressions (one per condition, division node and count),
+    so a signature has a fixed size per template, typically some hundreds of bits.
+  - **Coverage per symbol:** each symbol must have passed at `min(8, n)` distinct values, `n` being the number
+    of values its bounds and modulus allow (a symbol with fewer legal values than 8, such as a count of 2-4
+    references, needs all of them; a value that is always the same is a constant of the key by S3's rule and
+    never a symbol: prod video's 8 steps make `S` a key constant for video).
+  A job is traced in full, and compared, before the template's answer is used, when it exhibits an entry not
+  yet passed or its key's symbols lack coverage. Only otherwise does it skip the full trace; checks then
+  become deferred and periodic (every 64th use, memo hits included).
   - **Verification is per arm.** An arm added by a job taking a new side (§5.2a) starts unverified: its
-    first use beyond the job that created it is traced in full, and it carries its own signature entries and
-    8-value requirement, as a new template would.
-  - The cost of R3 against prod traffic (how many full traces a key needs before its signature entries are
-    covered, at prod's 115+ sizes per video family) is measured before sign-off (Remaining work 10).
+    first use beyond the job that created it is traced in full, and it carries its own entries and coverage,
+    as a new template would.
+  - The cost of R3 against prod traffic (how many full traces a key needs before its entries and coverage are
+    met, at prod's 115+ sizes per video family) and each symbol's real domain are measured from prod's shape
+    snapshot before sign-off (Remaining work 10).
 - **R4.** The comparison is one-sided: the template must never be under the full trace, and at most
   **32 MiB** over, for every byte field of every alternative (peak, pool, slots, durable, workspace); the
-  numbers of events and of alternatives must be equal. The periodic checks use the same one-sided comparison.
+  numbers of events of nonzero size, and of alternatives, must be equal (an event that evaluates to 0 bytes
+  allocates and frees nothing in the replay, as in the Meta allocator, lora.cpp: it keeps its number and
+  takes no slot). The periodic checks use the same one-sided comparison.
   Today's `DeferredPlanChecks` (stage_resource_plan.hpp:240-318) compares for equality, keeps plans unchecked
   when its replay throws, and runs after the cached plan has been used; it is reused for scheduling the
   checks, with its comparison replaced by R4's and a throwing replay treated as a failure (R5).
-- **What remains, stated plainly.** Between periodic checks a template is used unchecked at values it has not
-  been traced at. A wrong answer there needs a formula that matched the full trace at 8 or more values,
-  across residue classes, and is wrong elsewhere. Formulas are not fitted: each comes from an operator's shape
-  rule (§6), which R1 checks against LibTorch's own result on every trace and §12's differential test checks
-  over random shapes, so such a formula means a rule that is right at every tested shape and wrong at an
-  untested one. A periodic check that fails (R5) sends the key to the exact tier; the exposure is bounded by
-  the 63 uses since the last check. Raw size reads in model files are impossible by S1's build check; a
-  `Dim::scalar()` value cannot reach a shape because of its type (S1), and if one did by some path the type
-  check missed, R1/R2 would not catch it (they check at the trace's own numbers, where the constant is right)
-  but R3's second value would.
+- **What remains, stated plainly.** After R3 a template is used unchecked at values it has not been traced at,
+  but only inside the verified range of every symbol and only where every entry the job exhibits has passed.
+  Two gaps are left. (1) Entries are covered one by one, not in conjunction: a job may combine two division
+  facts, or a division fact and a branch outcome, that were each verified on different jobs. (2) Between the
+  verified values a formula could still be wrong. Both need a formula that matched the full trace at every
+  verified value and is wrong at an untraced one inside the range. Formulas are not fitted: each comes from an
+  operator's shape rule (§6), which R1 checks against LibTorch's own result on every trace and §12's
+  differential test checks over random shapes, so such a formula means a rule that is right at every tested
+  shape and wrong at an untested one. The periodic check is a sampled detector: it re-traces one use in 64
+  and bounds nothing about the uses between; a failure (R5) sends the key to the exact tier. Raw size reads
+  in model files are impossible by S1's build check; a `Dim::scalar()` value cannot reach a shape because of
+  its type (S1), and if one did by some path the type check missed, R1/R2 would not catch it (they check at
+  the trace's own numbers, where the constant is right) but R3's second value would.
 
 **S8. Any failure is loud and safe (R5).** The template is discarded, an error names the first differing
 event and its operator, and that key is served by exact traces from then on (§5.6).
@@ -741,10 +765,17 @@ The research is plain that a template per code path is the weak form (§2). A te
   condition expression (hash-consed, §5.1). So a branch that recurs in every block of a model with the same
   condition (the NVFP4 padding on the same row count, §1) is one decision, not one per block; the same site
   met with a different condition (the padding on video rows and on audio rows, or on each UNet level's
-  rows) is a separate branch point. Each branch point has at most two arms. A region stores only
-  the combinations of arms that jobs have actually taken (each stored combination is one variant, built
-  when first taken); §5.6's limit is 8 stored variants per region, so a region whose jobs have taken a 9th
-  distinct combination goes to the exact tier and the log names its branch points.
+  rows) is a separate branch point. Each branch point has at most two arms.
+  - **Separable branch points compose, they do not multiply.** An arm that leaves the region with the same
+    interface as its sibling (below) is a local stretch of events between two fixed points; at evaluation
+    each branch point picks its arm and the events are concatenated, and the replay computes the allocator's
+    state over the result, so any combination of stored arms is evaluated exactly without having been traced
+    as a combination. Four independent NVFP4 padding sites therefore need eight arms (two each), not sixteen
+    combinations. (Whether a combination never traced is RIGHT is R3's conjunction gap, §4.)
+  - Only an arm that changes the interface makes a **variant** of the enclosing region. §5.6's limit is 8
+    stored variants per region; a 9th sends the key to the exact tier and the log names its branch points.
+  - How many arms and variants prod's sizes produce per region is measured from prod's shape snapshot before
+    sign-off (Remaining work 10).
   - The traced side is stored as one arm with its condition. A job whose numbers take the other side is
     traced, and the new arm is attached at the branch point (a trace tree). The stretch before the branch is
     shared.
@@ -803,7 +834,8 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
   forward (resident and streamed depths from `modes()`) share a body. Each tiling candidate has its own.
 - **`PlanTemplate`** holds: the symbols; the regions, each with its arms and their conditions (§5.2a); one
   draft per kind of alternative (constant fields as values, shape-dependent fields as expressions over the
-  symbols and the regions' atoms); for each symbol, whether it has been verified (R3).
+  symbols and the regions' atoms); R3's state per template and per arm: the entries passed, and each
+  symbol's verified values (§4).
 - **`evaluate(bindings)`**:
   1. checks the range and modular facts, and walks each region's branch conditions to pick its arms (an arm
      not yet stored means this job is traced, and its trace adds the arm);
@@ -834,15 +866,19 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
   which code runs, and the job's structure (how many prompts, references and keyframes; which sizes are 1).
 - Sizes are not in the key; they are the bindings. There is no free-text setter. `generate_plan_signature`
   is deleted.
-- **Its guarantee is kept, enforced:** today's signature takes every `GenerateParams` field except a named few
-  (stage_resource_plan.hpp:296-302), so a new field cannot be forgotten. Its replacement is a registry, one
+- **A guarantee today's code only asks for, made enforced:** `generate_plan_signature`
+  (stage_resource_plan.cpp:509-545) is a hand-written list of fields, and a comment
+  (stage_resource_plan.hpp:296-302) asks that every new `GenerateParams` field be added to it; nothing checks. Its replacement is a registry, one
   list per family, that names every request field (`GenerateParams` and the stage inputs) as exactly one of:
   a key field, a symbol, or irrelevant to the plan (with the reason in a comment). **The struct and the
   registry are one list:** `GenerateParams`' fields are declared through an X-macro,
   `FB_GENERATE_PARAMS(X)`, each entry `X(type, name, default, plan class)`; the struct's members and the
   registry are both generated from it, so a field cannot exist without a plan class, and adding one forces
-  choosing it. A family's `spec()` reads request fields only through the registry's accessors, and a
-  startup check fails if it reads one its registry marks irrelevant to it. The stage inputs need no entry:
+  choosing it. A family's `spec()` reads request fields only through the registry's accessors, which take the
+  family and assert, at each read, that the field is not marked irrelevant for it (a read is a table lookup).
+  `GenerateParams` (include/foxburrow/pipeline.hpp:76-355) has about 100 members with long comments, some
+  with no default and some with commas in their types; the X-macro needs a parenthesised-type form and a
+  no-default form, and keeps the comments (Remaining work 14 measures the migration). The stage inputs need no entry:
   every dimension of every input tensor is a symbol or a constant of the key by construction (§5.7 `spec()`).
 
 **`PlanCache`** is one burrow-wide cache with two tiers.
@@ -851,7 +887,7 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
   key is served by the exact tier. With loops and branches held inside the template this limit is an alarm
   for a size that got pinned to one value, not a working budget.
 - **Exact tier:** key + bindings → the plans of a full concrete trace (today's behaviour, with correct keys).
-  It serves training, any key whose template failed S5-S8, and any key past the arm limit.
+  It serves training, any key whose template failed S5-S8, and any key past the variant limit.
 - **Memo:** key + bindings → evaluated plans (4,096 entries), so a repeated shape skips even the evaluation.
   Each entry records the template generation it came from; a template discarded by R5 bumps its key's
   generation, and every memo entry of an older generation is dropped at once. Every memo hit counts as a use
@@ -973,7 +1009,7 @@ the key's structure (S3). "Structure" below means typed key fields.
 | **MOSS** VAE decode, hires encode, ref encode, init latent, ESRGAN | `H`, `W` | VAE layout, tile settings | the 3,503-build op of §1 |
 | **H3** text encode | text tokens `T` | encoder layout, cached-embedding flag, stream setting | resident and streamed bodies |
 | **H3** image encode | each keyframe's and reference's `H`, `W` | counts of keyframes and references, refine pass | |
-| **H3** DiT (first pass, refine) | `LT`, `LH`, `LW`; text tokens `T`; audio length `A`; each reference grid; steps `S` | DiT layout, keyframe and reference counts, refine flag, VDN/Sage/veda/fbcache settings, LoRA factor layout | `h3_vdn_min_frames` and the "≤ 5 s stays resident" rule are guards on `LT` |
+| **H3** DiT (first pass, refine) | `LT`, `LH`, `LW`; text tokens `T`; audio length `A`; each reference grid; steps `S` | DiT layout, keyframe and reference counts, refine flag, VDN/Sage/veda/fbcache settings, LoRA factor layout (Veda on: exact tier, Q-E) | `h3_vdn_min_frames` and the "≤ 5 s stays resident" rule are guards on `LT` |
 | **H3** VAE decode, audio decode | latent `LT`, `LH`, `LW`; audio `A` | VAE layout | |
 | **LTX** text encode, connect | context tokens `T` | negative-prompt flag, encoder layout | the five output-projection alternatives (resident, or streamed in 512/256/128/64 rows) stay five alternatives over one body |
 | **LTX** DiT | `LT`, `LH`, `LW`; context tokens `T`; audio length; steps `S` | negative-prompt flag, I2V flag, DiT layout, Sage/eta/fbcache/schedule settings, resident and stream lists, LoRA factor layout | |
@@ -1011,7 +1047,8 @@ correct key reuses every plan after its first build. Today every segment rebuild
   - the symbols (name, bounds, modulus, residue);
   - the expression nodes in dependency order;
   - the bodies (events, repeat regions, operator uses);
-  - the alternatives' drafts; the guards; the verified symbols.
+  - the alternatives' drafts; the guards; R3's state per template and per arm (entries passed, verified
+    values per symbol) and the memo generation.
 - **Writes** go to a temp file, then rename. A file that fails its length, checksum or version is ignored and
   rewritten.
 - **Read** lazily, the first time a key is asked for. A loaded template keeps its verification state and gets
@@ -1054,7 +1091,7 @@ correct key reuses every plan after its first build. Today every segment rebuild
 | Tolerance: never under, at most 32 MiB over | the owner's "within a few dozen MB"; one-sided, so at every verified signature a template is never under the full trace (what remains between periodic checks: §4) |
 | R3: verify before use along each new dimension | a template has proved itself on real traces before the scheduler relies on it |
 | Loops and branches inside the template, regions planned independently | the research (§2): specialise-and-guard recompiles on every size change; PyTorch, Tempo and SoD2 all keep the control flow in the program |
-| 8 arms per region, then the exact tier | PyTorch's `recompile_limit` default; a region that splits more often has a size pinned to a value |
+| 8 stored variants per region, then the exact tier (separable arms compose and do not count) | PyTorch's `recompile_limit` default; a region whose interface changes more often has a size pinned to a value |
 | Our own memory model for tiled decoding (§5.8) | none is published (§2); the engine's traced tiled decode is already exact, and the model keeps it exact per job |
 | Training on the exact tier | §7 |
 | Prepared operators cached in the process, not on disk | they are live library objects; ~0.1 s per model per process |
@@ -1092,7 +1129,7 @@ Every family is correct at every step: a family not yet moved is served by the e
   size, frames, tokens and steps. Accepted: never under, at most 32 MiB over, equal event and alternative
   counts, on every sample.
 - **Reuse:** traces per op over a testset run and a prod-shaped run. Accepted: a trace only on a new code path
-  or a symbol's first variation; for each templated op, one template per key and at most 8 arms in any region.
+  or a symbol's first variation; for each templated op, one template per key and at most 8 stored variants in any region.
 - **Time:** stage Ready to plan, per op, against §1. Accepted: a template evaluation takes at most 2 ms at the
   99th percentile for every op, measured on Glucose (measured so far, Q-F, as a replay bound only: SDXL denoise,
   Anima DiT, MOSS VAE decode, LTX VAE decode, H3 DiT, LTX DiT and the H3 VAE decode on its old tiling; every
@@ -1134,15 +1171,19 @@ line it added, and cleanup runs however the script ends (`trap`). conf/foxburrow
 its `.example` is), so a failed cleanup would leave tracing on with no history to restore from:
 ```
 #!/bin/bash
+# usage: capture.sh <ini>   (the testset config, e.g. tools/testset/plan_paths/plan_paths.ini)
+ini=${1:?usage: capture.sh <ini>}
 cd ~/dev/foxburrow-cpp || exit 1
+mkdir -p logs/plan_traces   # the trace writer (lora.cpp:1323) does not create it
 cleanup() { sed -i '/# plan-trace-capture$/d' conf/foxburrow.ini; sudo -n systemctl restart foxburrow.service; }
 trap cleanup EXIT
 sed -i '/^\[scheduler\]$/a plan_trace_dir = /home/makefoxbot/dev/foxburrow-cpp/logs/plan_traces  # plan-trace-capture' conf/foxburrow.ini
 sudo -n systemctl restart foxburrow.service || exit 1
 ok=0; for i in $(seq 1 120); do curl -s -o /dev/null -m 2 http://127.0.0.1:15888/ && { ok=1; break; }; sleep 5; done
-if [ $ok = 1 ]; then python3 tools/testset/run_testset.py --config <ini>; else echo "daemon never answered"; exit 1; fi
+if [ $ok = 1 ]; then python3 tools/testset/run_testset.py --config "$ini"; else echo "daemon never answered"; exit 1; fi
 ```
-(The ini reader strips a `#` or `;` comment that follows a value after whitespace, src/config.cpp:620-628, so
+A SIGKILL or power loss skips the trap: check `grep plan-trace-capture conf/foxburrow.ini` after any
+interrupted capture. (The ini reader strips a `#` or `;` comment that follows a value after whitespace, src/config.cpp:620-628, so
 the marker does not reach the value.)
 
 A trace file is named `testset-<run>-<job index>~<stage>.<op>.cuda<N>[.ahead].trace` (`.ahead`: a plan

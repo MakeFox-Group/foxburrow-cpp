@@ -132,12 +132,37 @@ A formula set (§3) covers one code path, so the number of paths per op decides 
 - **Measured from Glucose's log, 2026-12-16:** SDXL-class VAE decode, 17 sizes, 6 different whole-plan
   structures (9, 11, 12, 13, 14 or 15 tiling candidates). LTX VAE decode, 6 shapes, 4 structures (1, 3, 4 or 20
   candidates). A plan's number of tiling candidates changes with the picture size.
-- **The full measurement** is the plan-paths test (tools/testset/plan_paths, commits 555f60dc and e5afd5fe):
-  every plan build logs `[plan-structure]`, the structure of each of its traces with no sizes in it, and a
-  643-job set covers every job shape prod ran. Its table is added here when the run ends.
-- **What the design does with it** does not wait for the number: §5.2a holds loops and branches INSIDE a
-  formula set, per the research below, so the count of sets per op stays small whatever the test shows; the
-  test is what confirms it.
+- **The plan-paths test, run 2026-12-16 on Glucose** (tools/testset/plan_paths; 142 jobs, 25 models, every
+  architecture and weight format on the burrow; 8 minutes; whole traces with every operator's shapes and every
+  allocation, analysed by analyse.py, diff.py and converge.sh). Replaying each trace's allocations gave its
+  traced peak exactly, for every trace.
+
+  | Op | Shapes | Code paths |
+  |---|---|---|
+  | SDXL denoise | 8 sizes, 4 weight formats | **one** at every size and format |
+  | Anima DiT | 7 | **one** |
+  | Text encoders (SDXL, MOSS, LTX), LTX connect, H3 audio decode, MOSS init latent | 3-8 each | **one** each |
+  | MOSS DiT | 8 | one for 6 sizes; 1536x1024 and 2048x2048 take a branch |
+  | H3 DiT | 7 | 3 sizes share one; the rest differ by items 1 and 2 below |
+  | LTX DiT | 5 | differ only by local branches (item 2) |
+  | Tiled VAE decodes (SDXL, Anima, MOSS, LTX, H3) | 5-8 each | differ in the NUMBER of tiling candidates |
+
+  What the splits are, read from the traces:
+  1. **Loops whose count is a size or a setting.** The SDXL denoise plan traces EVERY sampling step (32,174
+     events at 2 steps, 191,604 at 12), so today's plan cost grows with the step count. The H3 DiT runs its
+     row-wise operations in 8,192-row chunks when the sequence is longer (`kH3RowChunk`; 536x536 does four
+     `narrow`s of 8,192 rows, 416x512 none). Both are repeat loops (§5.2a).
+  2. **Local branches that recur in every block.** Aligned with GNU diff, the LTX DiT at two sizes differs in
+     1,728 short stretches (7% of 232,360 events): the commonest is a `zeros` padding buffer present at one
+     size only (1,151 times), and five others occur 96 times each (once per block): the NVFP4 activation path
+     pads the token rows when their count is not a multiple of the kernel's tile. One branch per code site,
+     taken the same way in every block (§5.2a, branches keyed by site).
+  3. **The number of alternatives** (tiling candidates) changes with the size (§5.2a: the list is computed by
+     plain code per job, and each candidate is its own region).
+  Settings: CFG 1 and a short negative prompt leave the SDXL denoise structure unchanged; longer prompts,
+  BREAK and AND change it (more text chunks or conditionings: symbols and counts in the key).
+- **What the design does with it:** every split found is one of the three kinds §5.2a holds inside one
+  template (a loop count, a local branch, the alternatives list); none needs a second template.
 
 ### Prod traffic
 
@@ -327,7 +352,8 @@ log names the operator. A LibTorch upgrade that adds or renames operators theref
 ### 5.2a Loops, regions and branches inside a template
 The research is plain that a template per code path is the weak form (§2). A template holds its control flow.
 
-- **Loops: `fb::plan_repeat(count, body)`**, for a loop whose iterations are identical in shape.
+- **Loops: `fb::plan_repeat(count, body)`**, for a loop whose iterations are identical in shape. The sampling
+  loop of every family is one (its count the step count), and so is H3's 8,192-row chunking (§1).
   - The body is traced once. The trace checks it is balanced (live bytes equal before and after); an
     unbalanced body is an error.
   - The template records the body and `count` as a formula. Evaluation replays the body once for memory (a
@@ -342,7 +368,8 @@ The research is plain that a template per code path is the weak form (§2). A te
   - Decisions inside a region produce variants of THAT region only. Two regions with two variants each are
     four combinations served by four stored variants, not four templates.
 - **Branches.** A shape-dependent decision (S1's recorded comparisons, S4's alias-or-copy) inside a region
-  is a branch point.
+  is a branch point. A branch point is identified by its code site (the accessor's or rule's caller), so a
+  branch that recurs in every block of a model (the NVFP4 row padding, §1) is one decision, not one per block.
   - The traced side is stored as one arm with its condition. A job whose numbers take the other side is
     traced, and the new arm is attached at the branch point (a trace tree). The stretch before the branch is
     shared.

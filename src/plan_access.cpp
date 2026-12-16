@@ -77,6 +77,11 @@ Dim stride(const at::Tensor& t, std::int64_t i) {
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i) { return dim(t, i).value(); }
 
 std::int64_t rank(const at::Tensor& t) { return t.dim(); }
+bool is_contiguous(const at::Tensor& t, at::MemoryFormat format) { return t.is_contiguous(format); }
+std::string sizes_text(const at::Tensor& t) { return c10::str(t.sizes()); }
+at::Tensor gemm_rows(const at::Tensor& t, std::int64_t columns) {
+    return reshape(t, {foxburrow::plan::floordiv(numel(t), Dim(columns)), Dim(columns)});
+}
 
 void count_work(const Dim& compute, std::int64_t invocations) {
     if (!foxburrow::MetaOperatorPlanningScope::current()) return;

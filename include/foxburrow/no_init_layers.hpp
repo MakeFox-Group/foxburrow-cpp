@@ -287,7 +287,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             ? input_raw * pre_quant_scale.to(input_raw.scalar_type())
             : input_raw;
         torch::Tensor out;
-        if (w4a8_ && weight_w4.defined() && weight_w4.numel() > 0) {
+        if (w4a8_ && weight_w4.defined() && fb::weight_bytes(weight_w4) > 0) {
             // (K from the scale grid: 4- and 6-bit rows differ in packed width, not in K)
             TORCH_CHECK(input.size(-1) == weight_w4_srel.size(1) * w4a8_group_,
                 "grouped int8 linear wiring: input K=", input.size(-1),
@@ -305,7 +305,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                       weight_w4, weight_w4_srel, weight_w4_codebook, w4a8_group_);
             out = foxburrow::int8cr::int8_convrot_linear(
                 input, w8, weight_w4_schannel, bias, int8_convrot_group_, /*weight_transposed=*/held);
-        } else if (int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0) {
+        } else if (int8_convrot_ && weight_int8.defined() && fb::weight_bytes(weight_int8) > 0) {
             // W8A8 with an online group-wise Hadamard on the activation. The
             // rotation is not optional: the stored weight was rotated offline, so
             // multiplying an unrotated activation against it computes a different
@@ -313,21 +313,21 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             out = foxburrow::int8cr::int8_convrot_linear(
                 input, weight_int8, weight_int8_scale, bias, int8_convrot_group_,
                 /*weight_transposed=*/int8_weight_transposed_, int8_gemm_);
-        } else if (nvfp4_w4a16_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
+        } else if (nvfp4_w4a16_ && weight_fp4.defined() && fb::weight_bytes(weight_fp4) > 0) {
             // Weight-only: 4-bit weights stay packed and resident, activations
             // stay bf16. See use_nvfp4_weight_only for why this and not the
             // tensor-core path.
             out = foxburrow::nvfp4::nvfp4_w4a16_linear(
                 input, weight_fp4, weight_scale_plain,
                 weight_scale_2_host_, bias);   // cached at adoption: .item() here was a device sync per layer per step
-        } else if (nvfp4_gemm_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
+        } else if (nvfp4_gemm_ && weight_fp4.defined() && fb::weight_bytes(weight_fp4) > 0) {
             // Native NVFP4 GEMM. Weights stay PACKED at 4 bits, so a 12B encoder
             // is ~6 GiB resident rather than the ~24 GiB it would be dequantised
             // to bf16 -- dequantising fp4 makes a model bigger than its fp8 copy,
             // not smaller, which is the whole reason this path exists.
             out = foxburrow::nvfp4::nvfp4_linear(input, weight_fp4, weight_scale_blocked,
                                                  weight_scale_2, bias);
-        } else if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0) {
+        } else if (fp8_gemm_ && weight_fp8.defined() && fb::weight_bytes(weight_fp8) > 0) {
             // Native fp8 E4M3 GEMM (Anima DiT large-M compute-bound path). See fp8_forward:
             // calibration gen records the per-layer activation scale, steady state uses a
             // frozen RAM scale + a single-pass bf16→fp8 cast (the win). Toggled by the loader.
@@ -368,15 +368,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             for (const auto& l : loras) {
                 // Full-width, matching-dtype low-rank updates accumulate into
                 // the owned GEMM result without a full output-sized temporary.
-                const int64_t nout = out.size(-1);
+                const int64_t nout = fb::raw_size(out, -1);   // (the layer's width)
                 bool fused = false;
                 if (l.row_size == 0 && l.A.defined() && l.B.defined()
                     && !l.D.defined()
-                    && out.is_contiguous() && input.is_contiguous()
+                    && fb::is_contiguous(out) && fb::is_contiguous(input)
                     && l.A.scalar_type() == input.scalar_type()
                     && l.B.scalar_type() == out.scalar_type()) {
-                    auto out2 = out.view({-1, nout});
-                    auto in2  = input.reshape({-1, input.size(-1)});
+                    auto out2 = fb::gemm_rows(out, nout);
+                    auto in2  = fb::gemm_rows(input, fb::raw_size(input, -1));
                     auto xa   = at::mm(in2, l.A.transpose(0, 1));        // [M, r]
                     out2.addmm_(xa, l.B.transpose(0, 1), /*beta=*/1.0,
                                 /*alpha=*/static_cast<double>(l.scale));
@@ -429,12 +429,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // reads the frozen weight; a promoted layer holds none dense, so it
         // gets the dequantised one for the length of the call.
         if (const auto* adapter = train::AdapterScope::find(this)) {
-            const bool dense = weight.defined() && weight.dim() == 2 && weight.numel() > 0;
+            const bool dense = weight.defined() && fb::rank(weight) == 2 && fb::weight_bytes(weight) > 0;
             // (An interleaved projection's weight and bias in [value | gate] order, as its
             // output now is: true_weight_fp32 reorders the rows itself.)
             const auto frozen = !adapter->magnitude.defined() ? weight
                 : geglu_rows_interleaved_ || !dense ? true_weight_fp32() : weight;
-            const auto ordered_bias = geglu_rows_interleaved_ && bias.defined() && bias.numel()
+            const auto ordered_bias = geglu_rows_interleaved_ && bias.defined() && fb::weight_bytes(bias)
                 ? deinterleave_geglu_(bias) : bias;
             out = train::apply_linear_adapter(*adapter, input, out, frozen, ordered_bias);
         }
@@ -450,8 +450,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     //    the device-side scalar is rebuilt on the CURRENT stream each call (it used
     //    to be cached on the module, which two lanes raced — see act_scale_host_).
     torch::Tensor fp8_forward(const torch::Tensor& input) {
-        const int64_t K = input.size(-1);
-        auto sizes = input.sizes().vec();
+        const int64_t K = fb::raw_size(input, -1);   // (the layer's width: a constant)
+        auto sizes = fb::shape(input);
         // OUTPUT DTYPE FOLLOWS THE CALLER. This used to hardcode bf16 both for the
         // working copy and for _scaled_mm's out_dtype, which is correct for every
         // family that reached this path first (Anima, LTX, H3, Gemma are all bf16) and
@@ -467,7 +467,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         const auto in_dt  = input.scalar_type();
         const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16)
                                  ? in_dt : torch::kBFloat16;
-        auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
+        auto x = fb::gemm_rows(in_dt == work_dt ? input : input.to(work_dt), K);
         at::Tensor x_scale, x_fp8;
         quantize_act_(x, x_fp8, x_scale);
 
@@ -495,27 +495,27 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // activation is treated as the identity (straight through), as every
     // trainer on a quantised base does.
     torch::Tensor fp8_forward_recorded(const torch::Tensor& input) {
-        const int64_t K = input.size(-1);
+        const int64_t K = fb::raw_size(input, -1);   // (the layer's width: a constant)
         const auto in_dt = input.scalar_type();
         const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16)
                                  ? in_dt : torch::kBFloat16;
-        const auto sizes = input.sizes().vec();
-        const bool per_ch = weight_scale_res.defined() && weight_scale_res.numel() > 0;
+        const auto sizes = fb::shape(input);
+        const bool per_ch = weight_scale_res.defined() && fb::weight_bytes(weight_scale_res) > 0;
         const auto w_scale_f32 = weight_scale.scalar_type() == at::kFloat
                                      ? weight_scale.reshape({1})
                                      : weight_scale.reshape({1}).to(torch::kFloat32);
         const auto detached = input.detach();
         return train::differentiable("frozen_fp8_linear", {input},
             [&]() -> std::vector<at::Tensor> {
-                const auto x = (in_dt == work_dt ? detached : detached.to(work_dt)).reshape({-1, K});
+                const auto x = fb::gemm_rows(in_dt == work_dt ? detached : detached.to(work_dt), K);
                 const auto q = foxburrow::fp8::quantize_dynamic(x);
-                const bool has_bias = bias.defined() && bias.numel() > 0;
+                const bool has_bias = bias.defined() && fb::weight_bytes(bias) > 0;
                 std::optional<at::Tensor> bias_opt;
                 if (has_bias && !per_ch) bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
-                auto sizes_out = q.x_fp8.sizes().vec();
-                sizes_out.back() = weight_fp8.size(0);
+                auto sizes_out = fb::shape(q.x_fp8);
+                sizes_out.back() = fb::weight_sizes(weight_fp8)[0];
                 at::Tensor out2 = q.x_fp8.is_meta()
-                    ? at::empty(sizes_out, q.x_fp8.options().dtype(work_dt))
+                    ? fb::empty(sizes_out, q.x_fp8.options().dtype(work_dt))
                     : at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.scale, w_scale_f32, bias_opt, std::nullopt,
                                      work_dt, /*use_fast_accum=*/kFp8FastAccum);
                 if (per_ch) {
@@ -529,13 +529,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     }
                 }
                 auto shape = sizes;
-                shape.back() = weight_fp8.size(0);
-                return {out2.reshape(shape)};
+                shape.back() = fb::weight_sizes(weight_fp8)[0];
+                return {fb::reshape(out2, shape)};
             },
             [this, sizes, in_dt, work_dt, per_ch, w_scale_f32](const std::vector<at::Tensor>&) -> train::Backward {
                 return [this, sizes, in_dt, work_dt, per_ch, w_scale_f32](const std::vector<at::Tensor>& grads)
                            -> std::vector<at::Tensor> {
-                    auto upstream = grads.at(0).reshape({-1, weight_fp8.size(0)});
+                    auto upstream = fb::gemm_rows(grads.at(0), fb::weight_sizes(weight_fp8)[0]);
                     if (upstream.scalar_type() != work_dt) upstream = upstream.to(work_dt);
                     if (per_ch)
                         upstream = upstream * (weight_scale_res.scalar_type() == work_dt
@@ -547,15 +547,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                         // (true_weight_fp32 has [value | gate] rows; this gradient is of the
                         // GEMM's own output, interleaved when the rows are: put it in the
                         // same order.)
-                        auto incoming = grads.at(0).reshape({-1, weight_fp8.size(0)}).to(torch::kFloat32);
+                        auto incoming = fb::gemm_rows(grads.at(0), fb::weight_sizes(weight_fp8)[0]).to(torch::kFloat32);
                         if (geglu_rows_interleaved_) incoming = deinterleave_geglu_(incoming);
                         const auto reference = at::mm(incoming, true_weight_fp32());
                         const double peak = reference.abs().max().item<float>();
                         const double error = (gradient.to(torch::kFloat32) - reference).abs().max().item<float>();
                         spdlog::info("[train-kernel-check] frozen fp8 linear d/dx shape={} max_abs_diff={:.3e} "
-                                     "reference_max={:.3e}", c10::str(gradient.sizes()), error, peak);
+                                     "reference_max={:.3e}", fb::sizes_text(gradient), error, peak);
                     }
-                    gradient = gradient.reshape(sizes);
+                    gradient = fb::reshape(gradient, sizes);
                     return {in_dt == work_dt ? gradient : gradient.to(in_dt)};
                 };
             }).at(0);
@@ -567,14 +567,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // with s the per-row weight scale, the dequantised weight step workspace for the length
     // of one GEMM. Straight through the activation quantise, as above.
     torch::Tensor int8_forward_recorded(const torch::Tensor& input) {
-        const int64_t K = input.size(-1);
+        const int64_t K = fb::raw_size(input, -1);   // (the layer's width: a constant)
         const auto in_dt = input.scalar_type();
         const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16) ? in_dt : torch::kBFloat16;
-        const auto sizes = input.sizes().vec();
+        const auto sizes = fb::shape(input);
         const auto detached = input.detach();
         return train::differentiable("frozen_s8_linear", {input},
             [&]() -> std::vector<at::Tensor> {
-                const auto x = (in_dt == work_dt ? detached : detached.to(work_dt)).reshape({-1, K});
+                const auto x = fb::gemm_rows(in_dt == work_dt ? detached : detached.to(work_dt), K);
                 QuantAct q;
                 q.sizes = sizes;
                 q.work_dt = work_dt;
@@ -583,21 +583,21 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             },
             [this, sizes, in_dt, work_dt](const std::vector<at::Tensor>&) -> train::Backward {
                 return [this, sizes, in_dt, work_dt](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
-                    auto upstream = grads.at(0).reshape({-1, weight_fp8.size(0)});
+                    auto upstream = fb::gemm_rows(grads.at(0), fb::weight_sizes(weight_fp8)[0]);
                     if (upstream.scalar_type() != work_dt) upstream = upstream.to(work_dt);
                     auto gradient = at::mm(upstream, int8_dense_weight(work_dt));
                     if (train::take_kernel_check(gradient)) {
                         // [training] kernel_check: against the dequantised weight in fp32 (in
                         // [value | gate] order, as fp8_forward_recorded's).
-                        auto incoming = grads.at(0).reshape({-1, weight_fp8.size(0)}).to(torch::kFloat32);
+                        auto incoming = fb::gemm_rows(grads.at(0), fb::weight_sizes(weight_fp8)[0]).to(torch::kFloat32);
                         if (geglu_rows_interleaved_) incoming = deinterleave_geglu_(incoming);
                         const auto reference = at::mm(incoming, true_weight_fp32());
                         const double peak = reference.abs().max().item<float>();
                         const double error = (gradient.to(torch::kFloat32) - reference).abs().max().item<float>();
                         spdlog::info("[train-kernel-check] frozen s8 linear d/dx shape={} max_abs_diff={:.3e} "
-                                     "reference_max={:.3e}", c10::str(gradient.sizes()), error, peak);
+                                     "reference_max={:.3e}", fb::sizes_text(gradient), error, peak);
                     }
-                    gradient = gradient.reshape(sizes);
+                    gradient = fb::reshape(gradient, sizes);
                     return {in_dt == work_dt ? gradient : gradient.to(in_dt)};
                 };
             }).at(0);
@@ -615,24 +615,24 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     struct QuantAct {
         at::Tensor x_fp8;               // (M,K) Float8_e4m3fn
         at::Tensor x_scale;             // (1,) fp32
-        std::vector<int64_t> sizes;     // caller's original shape
+        foxburrow::plan::Shape sizes;   // caller's original shape (Dims: formulas inside a plan trace)
         c10::ScalarType work_dt = torch::kBFloat16;
-        bool defined() const { return x_fp8.defined() && x_fp8.numel() > 0; }
+        bool defined() const { return x_fp8.defined() && fb::numel(x_fp8) > 0; }
     };
 
     // True when this layer can consume a QuantAct (native fp8 GEMM live).
     bool fp8_ready() const {
-        return fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0;
+        return fp8_gemm_ && weight_fp8.defined() && fb::weight_bytes(weight_fp8) > 0;
     }
 
     // Quantise an activation with THIS layer's scale policy, for reuse across peers.
     QuantAct fp8_prequantize(const torch::Tensor& input) {
-        const int64_t K = input.size(-1);
-        auto sizes = input.sizes().vec();
+        const int64_t K = fb::raw_size(input, -1);   // (the layer's width: a constant)
+        auto sizes = fb::shape(input);
         const auto in_dt = input.scalar_type();
         const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16)
                                  ? in_dt : torch::kBFloat16;
-        auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
+        auto x = fb::gemm_rows(in_dt == work_dt ? input : input.to(work_dt), K);
         QuantAct q; q.sizes = sizes; q.work_dt = work_dt;
         quantize_act_(x, q.x_fp8, q.x_scale);
         return q;
@@ -652,9 +652,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // residual / GEGLU follow as separate operations. Only on the plain promoted path:
     // fused_eligible() says when.
     bool fused_eligible() const {
-        return fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0 && loras.empty()
+        return fp8_gemm_ && weight_fp8.defined() && fb::weight_bytes(weight_fp8) > 0 && loras.empty()
             && !train::AdapterScope::find(this) && !train::StageThreadAutograd::active()
-            && !(weight_scale_res.defined() && weight_scale_res.numel() > 0);
+            && !(weight_scale_res.defined() && fb::weight_bytes(weight_scale_res) > 0);
     }
     // Whether forward_fused would quantise an input of `dtype` from a given |max|
     // (input_amax): the producer asks before computing one.
@@ -681,15 +681,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // unpromoted layer) -- which returns [value | gate] even for an interleaved
             // projection -- then the consumer as separate operations.
             auto out = forward(input);
-            if (geglu) out = train::geglu_recorded(out, out.size(-1) / 2);
+            if (geglu) out = train::geglu_recorded(out, fb::raw_size(out, -1) / 2);
             return residual.defined() ? residual + out : out;
         }
-        const int64_t K = input.size(-1);
+        const int64_t K = fb::raw_size(input, -1);   // (the layer's width: a constant)
         const auto in_dt = input.scalar_type();
         const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16) ? in_dt : torch::kBFloat16;
-        auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
+        auto x = fb::gemm_rows(in_dt == work_dt ? input : input.to(work_dt), K);
         QuantAct q;
-        q.sizes = input.sizes().vec();
+        q.sizes = fb::shape(input);
         q.work_dt = work_dt;
         if (input_amax.defined() && !int8_ && fp8_dynamic_.load() && in_dt == work_dt) {
             auto known = foxburrow::fp8::quantize_with_amax(x, input_amax);
@@ -703,13 +703,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // An interleaved projection's [.., 2W] (value/gate groups of kGegluGroup along the last
     // dimension) back to [value | gate].
     static torch::Tensor deinterleave_geglu_(const torch::Tensor& h) {
-        const int64_t width = h.size(-1) / 2, groups = width / sdxl_fp8::kGegluGroup;
-        auto sizes = h.sizes().vec();
-        return h.reshape({-1, groups, 2, sdxl_fp8::kGegluGroup}).transpose(1, 2).reshape(sizes);
+        const int64_t width = fb::raw_size(h, -1) / 2, groups = width / sdxl_fp8::kGegluGroup;
+        const auto rows = foxburrow::plan::floordiv(fb::numel(h), foxburrow::plan::Dim(2 * width));
+        return fb::reshape(fb::reshape(h, {rows, groups, 2, sdxl_fp8::kGegluGroup}).transpose(1, 2), fb::shape(h));
     }
     // ... and its GEGLU, as GEGLUImpl computes it for an uninterleaved projection.
     static torch::Tensor geglu_of_interleaved_(const torch::Tensor& h) {
-        return train::geglu_recorded(deinterleave_geglu_(h), h.size(-1) / 2);
+        return train::geglu_recorded(deinterleave_geglu_(h), fb::raw_size(h, -1) / 2);
     }
     // Set by the SDXL UNet's shape pass when its promoted master carries the GEGLU
     // projection's rows interleaved (sdxl_fp8::interleave_geglu_rows).
@@ -754,10 +754,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             throw std::logic_error("fused GEGLU asked of a projection whose rows are not interleaved");
         if (geglu && residual.defined())
             throw std::logic_error("s8 linear: a GEGLU projection takes no residual");
-        const int64_t N = weight_fp8.size(0);
+        const int64_t N = fb::weight_sizes(weight_fp8)[0];
         auto sizes = q.sizes;
         sizes.back() = geglu ? N / 2 : N;
-        const bool has_bias = bias.defined() && bias.numel() > 0;
+        const bool has_bias = bias.defined() && fb::weight_bytes(bias) > 0;
         const bool meta = q.x_fp8.is_meta();
         if (q.work_dt != torch::kHalf) {
             // (Correct and slow: the whole weight widened every call. SDXL runs fp16; say so
@@ -773,31 +773,31 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             const auto opts = q.x_fp8.options().dtype(q.work_dt);
             const auto x = (q.x_fp8.to(torch::kFloat32) * q.x_scale.reshape({-1, 1})).to(q.work_dt);
             // (On meta, stand-ins of the weight's and bias's shapes: the layer's own are real.)
-            const auto w = meta ? at::empty({N, weight_fp8.size(1)}, opts) : int8_dense_weight(q.work_dt);
+            const auto w = meta ? at::empty({N, fb::weight_sizes(weight_fp8)[1]}, opts) : int8_dense_weight(q.work_dt);
             const auto b = !has_bias ? torch::Tensor{} : meta ? at::empty({N}, opts) : bias.to(q.work_dt);
             auto full = q.sizes;
             full.back() = N;
-            auto ret = at::linear(x, w, b).reshape(full);
+            auto ret = fb::reshape(at::linear(x, w, b), full);
             if (geglu) ret = geglu_of_interleaved_(ret);
             return residual.defined() ? residual + ret : ret;
         }
-        auto out = at::empty({q.x_fp8.size(0), geglu ? N / 2 : N}, q.x_fp8.options().dtype(torch::kHalf));
+        auto out = fb::empty({fb::dim(q.x_fp8, 0), geglu ? N / 2 : N}, q.x_fp8.options().dtype(torch::kHalf));
         // The residual as the kernel reads it: contiguous fp16 and 16-byte aligned, staged
         // into one fresh tensor when it is not (the metadata replay declares that copy
         // always: the plan covers either).
         torch::Tensor r;
         if (residual.defined()) {
-            r = residual.reshape({-1, N});
-            if (r.is_meta() || r.scalar_type() != torch::kHalf || !r.is_contiguous() ||
+            r = fb::gemm_rows(residual, N);
+            if (r.is_meta() || r.scalar_type() != torch::kHalf || !fb::is_contiguous(r) ||
                 reinterpret_cast<std::uintptr_t>(r.const_data_ptr()) % 16) {
-                auto staged = at::empty(r.sizes(), r.options().dtype(torch::kHalf));
+                auto staged = fb::empty(fb::shape(r), r.options().dtype(torch::kHalf));
                 staged.copy_(r);
                 r = std::move(staged);
             }
         }
         if (meta) {
             if (geglu && geglu_amax) *geglu_amax = at::empty({1}, q.x_fp8.options().dtype(torch::kFloat));
-            return out.reshape(sizes);
+            return fb::reshape(out, sizes);
         }
         const auto epilogue = geglu ? sdxl_fp8::Epilogue::Geglu
                             : residual.defined() ? sdxl_fp8::Epilogue::Residual : sdxl_fp8::Epilogue::Plain;
@@ -810,9 +810,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // What is left -- a CPU tensor, M past INT32_MAX -- is a caller's error.
         if (!sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, weight_scale, b, r, epilogue, out,
                             geglu ? geglu_amax : nullptr))
-            throw std::logic_error("s8 linear: the s8 GEMM refused a call (" + c10::str(q.x_fp8.sizes()) + " x " +
-                                   c10::str(weight_fp8.sizes()) + ")");
-        return out.reshape(sizes);
+            throw std::logic_error("s8 linear: the s8 GEMM refused a call (" + fb::sizes_text(q.x_fp8) + " x " +
+                                   c10::str(at::IntArrayRef(fb::weight_sizes(weight_fp8))) + ")");
+        return fb::reshape(out, sizes);
     }
 
     torch::Tensor fp8_gemm_pre_(const QuantAct& q, bool count, const torch::Tensor& residual = {},
@@ -883,8 +883,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             }
         }
         const auto work_dt = q.work_dt;
-        const bool per_ch = weight_scale_res.defined() && weight_scale_res.numel() > 0;
-        const bool has_bias = bias.defined() && bias.numel() > 0;
+        const bool per_ch = weight_scale_res.defined() && fb::weight_bytes(weight_scale_res) > 0;
+        const bool has_bias = bias.defined() && fb::weight_bytes(bias) > 0;
 
         std::optional<at::Tensor> bias_opt;
         if (has_bias && !per_ch)
@@ -924,8 +924,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // 0x7E00 is an fp16 quiet NaN with a distinctive payload: it cannot be
         // confused with a computed value, and it is not the 0x7C00 an overflow
         // would produce.
-        auto sizes_out = q.x_fp8.sizes().vec();
-        sizes_out.back() = weight_fp8.size(0);
+        auto sizes_out = fb::shape(q.x_fp8);
+        sizes_out.back() = fb::weight_sizes(weight_fp8)[0];
         at::Tensor out2;
         auto& tr_p = foxburrow::fp8::nan_trace();
         const bool poison = foxburrow::fp8::nan_trace_amax_on()
@@ -939,13 +939,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         bool fused = false;
         if (sdxl_fp8::enabled() && !poison && !per_ch && work_dt == torch::kHalf && !q.x_fp8.is_meta()) {
             auto shape = sizes_out;
-            if (geglu) shape.back() /= 2;
-            auto candidate = at::empty(shape, q.x_fp8.options().dtype(torch::kHalf));
+            if (geglu) shape.back() = fb::weight_sizes(weight_fp8)[0] / 2;
+            auto candidate = fb::empty(shape, q.x_fp8.options().dtype(torch::kHalf));
             const auto epilogue = geglu ? sdxl_fp8::Epilogue::Geglu
                                 : residual.defined() ? sdxl_fp8::Epilogue::Residual : sdxl_fp8::Epilogue::Plain;
             const auto b = has_bias ? (bias.scalar_type() == torch::kHalf ? bias : bias.to(torch::kHalf))
                                     : torch::Tensor{};
-            const auto r = residual.defined() ? residual.reshape({-1, weight_fp8.size(0)}) : torch::Tensor{};
+            const auto r = residual.defined() ? fb::gemm_rows(residual, fb::weight_sizes(weight_fp8)[0]) : torch::Tensor{};
             if (sdxl_fp8::gemm(q.x_fp8, weight_fp8, q.x_scale, w_scale_f32, b, r, epilogue, candidate,
                                geglu ? geglu_amax : nullptr)) {
                 out2 = std::move(candidate);
@@ -955,11 +955,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (fused) {
             // done in the epilogue
         } else if (q.x_fp8.is_meta()) {
-            out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
+            out2 = fb::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
             // (The real fused GEGLU allocates its |max| too: the plan declares it.)
             if (geglu && geglu_amax) *geglu_amax = at::empty({1}, q.x_fp8.options().dtype(torch::kFloat));
         } else if (poison) {
-            out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
+            out2 = fb::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
             foxburrow::fp8::poison_fp16(out2);
             at::_scaled_mm_out(out2, q.x_fp8, weight_fp8.t(), q.x_scale,
                                w_scale_f32, bias_opt, std::nullopt, work_dt,
@@ -983,9 +983,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             }
         }
         auto sizes = q.sizes;
-        sizes.back() = weight_fp8.size(0);
-        if (fused && geglu) sizes.back() /= 2;
-        auto ret = out2.reshape(sizes);
+        std::int64_t columns = fb::weight_sizes(weight_fp8)[0];
+        if (fused && geglu) columns /= 2;
+        sizes.back() = columns;
+        auto ret = fb::reshape(out2, sizes);
         if (!fused && geglu) ret = geglu_of_interleaved_(ret);
         if (!fused && residual.defined()) ret = residual + ret;
 
@@ -1351,48 +1352,48 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // Also undefined when the layer holds no resident weight (streamed).
     torch::Tensor true_weight_fp32() const {
         torch::NoGradGuard ng;
-        if (pre_quant_scale.defined() && pre_quant_scale.numel()) return {};
-        if ((w4a8_ && weight_w4.defined() && weight_w4.numel()) ||
-            (int8_convrot_ && weight_int8.defined() && weight_int8.numel()) ||
-            (weight_fp4.defined() && weight_fp4.numel())) return {};
+        if (pre_quant_scale.defined() && fb::weight_bytes(pre_quant_scale)) return {};
+        if ((w4a8_ && weight_w4.defined() && fb::weight_bytes(weight_w4)) ||
+            (int8_convrot_ && weight_int8.defined() && fb::weight_bytes(weight_int8)) ||
+            (weight_fp4.defined() && fb::weight_bytes(weight_fp4))) return {};
         // (Rows in [value | gate] order even for an interleaved GEGLU projection.)
         const auto ordered = [&](torch::Tensor w) {
             return geglu_rows_interleaved_ ? deinterleave_geglu_(w.t()).t().contiguous() : w;
         };
-        if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel()) {
+        if (fp8_gemm_ && weight_fp8.defined() && fb::weight_bytes(weight_fp8)) {
             if (int8_) return ordered(int8_dense_weight(torch::kFloat32));
             auto w = weight_fp8.to(torch::kFloat32);
             w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
-            if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
+            if (weight_scale_res.defined() && fb::weight_bytes(weight_scale_res) > 0)
                 w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
             return ordered(w);
         }
-        if (weight.defined() && weight.numel() && at::isFloatingType(weight.scalar_type()))
+        if (weight.defined() && fb::weight_bytes(weight) && at::isFloatingType(weight.scalar_type()))
             return ordered(weight.to(torch::kFloat32));
         return {};
     }
 
     void expand_fp8_to_dense(c10::ScalarType dt) {
-        if (!fp8_gemm_ || !weight_fp8.defined() || weight_fp8.numel() == 0) return;
+        if (!fp8_gemm_ || !weight_fp8.defined() || fb::weight_bytes(weight_fp8) == 0) return;
         torch::NoGradGuard ng;
         const auto dev = weight_fp8.device();
         torch::Tensor dense;
         {
             fb::LifetimeScope final_storage(fb::Lifetime::Weights);
-            dense = torch::empty(weight_fp8.sizes(), weight_fp8.options().dtype(dt));
+            dense = torch::empty(fb::weight_sizes(weight_fp8), weight_fp8.options().dtype(dt));
         }
         {
             fb::LifetimeScope conversion(fb::Lifetime::Workspace);
             auto w = int8_ ? int8_dense_weight(torch::kFloat32) : weight_fp8.to(torch::kFloat32);
             if (!int8_) w.mul_(weight_scale.reshape({1}).to(torch::kFloat32));
-            if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
+            if (weight_scale_res.defined() && fb::weight_bytes(weight_scale_res) > 0)
                 w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));
             // An interleaved GEGLU projection becomes an ordinary one: the fused epilogue
             // never runs on a dense layer, so its rows (and bias) go back to [value | gate]
             // here, once, and nothing dense ever sees the interleaved order.
             if (geglu_rows_interleaved_) {
                 w = deinterleave_geglu_(w.t()).t();
-                if (bias.defined() && bias.numel()) bias.copy_(deinterleave_geglu_(bias));
+                if (bias.defined() && fb::weight_bytes(bias)) bias.copy_(deinterleave_geglu_(bias));
             }
             dense.copy_(w);
         }
@@ -1495,7 +1496,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // walks) sees exactly what it saw before, and per-channel is carried entirely in the
     // new, separately-registered weight_scale_res.
     void quantize_to_fp8(bool per_channel = true) {
-        if (fp8_gemm_ || !weight.defined() || weight.numel() == 0) return;
+        if (fp8_gemm_ || !weight.defined() || fb::weight_bytes(weight) == 0) return;
         torch::NoGradGuard ng;
         const auto dev = weight.device();
         auto w32 = weight.to(torch::kFloat32);
@@ -1504,7 +1505,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // pruned checkpoints) from producing a 0 scale and a 0/0 weight.
         // (The same rule as prepare_fp8_shell and sdxl_fp8_rowwise: an empty
         // matrix has no rows to measure.)
-        const bool rowwise = per_channel && w32.dim() == 2 && w32.size(0) > 1 && w32.numel() > 0;
+        const bool rowwise = per_channel && fb::rank(w32) == 2 && fb::weight_sizes(w32)[0] > 1 && fb::weight_bytes(w32) > 0;
         at::Tensor s_row;                       // (N,1) fp32, per-row scale
         double     S = 1.0;                     // scalar head scale
         if (rowwise) {
@@ -1515,7 +1516,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (!(S > 0.0)) S = 1.0;
         } else {
             // (The full max has no empty case; an empty matrix gets scale 1.)
-            const double absmax = w32.numel() ? w32.abs().max().item<double>() : 0.0;
+            const double absmax = fb::weight_bytes(w32) ? w32.abs().max().item<double>() : 0.0;
             S = (absmax > 0.0) ? absmax / foxburrow::fp8::kE4M3Max : 1.0;
         }
 
@@ -1682,7 +1683,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     int fp8_dev_scale_intact(std::uint32_t li) const {
         if (li >= fb::kMaxLanes) return -1;
         const auto& t = x_scale_dev_lane_[li];
-        if (!t.defined() || t.numel() == 0) return -1;
+        if (!t.defined() || fb::weight_bytes(t) == 0) return -1;
         float dev = 0.0f;
         try { dev = t.to(torch::kCPU).item<float>(); } catch (...) { return 0; }
         const float want = x_scale_cached_val_[li];
@@ -1692,7 +1693,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     float fp8_dev_scale_value(std::uint32_t li) const {
         if (li >= fb::kMaxLanes) return std::numeric_limits<float>::quiet_NaN();
         const auto& t = x_scale_dev_lane_[li];
-        if (!t.defined() || t.numel() == 0)
+        if (!t.defined() || fb::weight_bytes(t) == 0)
             return std::numeric_limits<float>::quiet_NaN();
         try { return t.to(torch::kCPU).item<float>(); }
         catch (...) { return std::numeric_limits<float>::quiet_NaN(); }
@@ -1936,7 +1937,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         LinearImpl* layer_ = nullptr;
     };
     W4Hold hold_w4_expanded() {
-        if (!w4a8_ || !weight_w4.defined() || weight_w4.numel() == 0 || w4_expanded_.defined())
+        if (!w4a8_ || !weight_w4.defined() || fb::weight_bytes(weight_w4) == 0 || w4_expanded_.defined())
             return W4Hold{};
         w4_expanded_ = foxburrow::int8cr::int8_convrot_transposed(
             foxburrow::int8cr::dequant_grouped_to_int8(
@@ -2242,7 +2243,7 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
         // the exact temporary storage is included in the stage commitment.
         // Existing NHWC activations pass through without another allocation.
         const bool channels_last = (input.is_cuda() || input.is_meta())
-            && input.dim() == 4
+            && fb::rank(input) == 4
             && (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16);
         const auto conv_input = channels_last
             ? input.contiguous(at::MemoryFormat::ChannelsLast) : input;
@@ -2257,7 +2258,7 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
             if (said.insert(this).second)
                 spdlog::warn("[fp8-conv] an fp8 convolution ({}->{}, k{} s{}) ran outside forward_fp8 on input "
                              "{} {}; its weight is expanded per call (LoRA at output, training, or an ineligible "
-                             "input)", in_channels_, out_channels_, kernel_size_, stride_, c10::str(input.sizes()),
+                             "input)", in_channels_, out_channels_, kernel_size_, stride_, fb::sizes_text(input),
                              input.is_contiguous(at::MemoryFormat::ChannelsLast) ? "channels-last" : "not channels-last");
         }
         const auto base_weight = fp8_ready() ? fp8_dense_weight(input.scalar_type()) : weight;
@@ -2325,26 +2326,31 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     }
     // Whether the shell's weight is s8 (its input must be too: GroupNorm writes either).
     bool fp8_int8() const { return fp8_int8_; }
-    bool fp8_ready() const { return fp8_ && weight_fp8.defined() && weight_fp8.numel() > 0; }
+    bool fp8_ready() const { return fp8_ && weight_fp8.defined() && fb::weight_bytes(weight_fp8) > 0; }
 
     // Whether forward_fp8 may take this input: an fp8 weight, fp16 activations and bias,
     // no at-output LoRA, no training adapter or graph, and everything sdxl_fp8::conv checks
     // of the geometry and the card (so it never refuses an admitted call).
     // up_h/up_w (> 0): the input is read nearest-upsampled to that size (forward_fp8's).
-    bool fp8_forward_eligible(const torch::Tensor& input, int64_t up_h = 0, int64_t up_w = 0) const {
+    // The convolution's output side for an input side (Dims: formulas inside a plan trace).
+    foxburrow::plan::Dim fp8_output_side(const foxburrow::plan::Dim& side) const {
+        return foxburrow::plan::floordiv(side + (2 * padding_ - kernel_size_), foxburrow::plan::Dim(stride_)) + 1;
+    }
+    // (the comparisons with sizes record guards inside a plan trace: which kernel runs is structure)
+    bool fp8_forward_eligible(const torch::Tensor& input, const foxburrow::plan::Dim& up_h = foxburrow::plan::Dim(0),
+                              const foxburrow::plan::Dim& up_w = foxburrow::plan::Dim(0)) const {
         if (!fp8_ready() || !loras.empty() || groups_ != 1 || dilation_ != 1 || !(input.is_cuda() || input.is_meta())
-            || input.dim() != 4 || input.scalar_type() != at::kHalf || (bias.defined() && bias.scalar_type() != at::kHalf)
+            || fb::rank(input) != 4 || input.scalar_type() != at::kHalf || (bias.defined() && bias.scalar_type() != at::kHalf)
             || (at::GradMode::is_enabled() && input.requires_grad()) || train::AdapterScope::find(this))
             return false;
-        if (input.size(0) <= 0 || input.size(1) != in_channels_ || in_channels_ % 64 || out_channels_ % 8
+        const auto n = fb::dim(input, 0), h = fb::dim(input, 2), w = fb::dim(input, 3);
+        if (n <= 0 || fb::raw_size(input, 1) != in_channels_ || in_channels_ % 64 || out_channels_ % 8
             || stride_ <= 0 || padding_ < 0 || kernel_size_ * kernel_size_ * in_channels_ > INT32_MAX
-            || input.size(2) > INT32_MAX || input.size(3) > INT32_MAX || up_h < 0 || up_w < 0
+            || h > INT32_MAX || w > INT32_MAX || up_h < 0 || up_w < 0
             || (up_h > 0) != (up_w > 0) || up_h > INT32_MAX || up_w > INT32_MAX)
             return false;
-        const auto gh = up_h > 0 ? up_h : input.size(2), gw = up_w > 0 ? up_w : input.size(3);
-        const auto oh = (gh + 2 * padding_ - kernel_size_) / stride_ + 1;
-        const auto ow = (gw + 2 * padding_ - kernel_size_) / stride_ + 1;
-        if (oh <= 0 || ow <= 0 || input.size(0) * oh * ow > INT32_MAX) return false;
+        const auto oh = fp8_output_side(up_h > 0 ? up_h : h), ow = fp8_output_side(up_w > 0 ? up_w : w);
+        if (oh <= 0 || ow <= 0 || n * oh * ow > INT32_MAX) return false;
         // The card: a metadata replay inside a planning scope asks the scope's card (as
         // has_fp8_tensorcores does for Meta); outside one there is no card to ask, and the
         // shell exists only where the load kept it, a card with e4m3 tensor cores.
@@ -2362,15 +2368,16 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     // channels-last out. The caller checks fp8_forward_eligible. Metadata allocates the same.
     // up_h/up_w (> 0): x is read nearest-upsampled to that size (no upsampled tensor).
     torch::Tensor forward_fp8(const torch::Tensor& x_fp8, const torch::Tensor& x_scale,
-                              const torch::Tensor& residual = {}, int64_t up_h = 0, int64_t up_w = 0) {
-        const auto gh = up_h > 0 ? up_h : x_fp8.size(2), gw = up_w > 0 ? up_w : x_fp8.size(3);
-        const auto oh = (gh + 2 * padding_ - kernel_size_) / stride_ + 1;
-        const auto ow = (gw + 2 * padding_ - kernel_size_) / stride_ + 1;
-        auto out = at::empty({x_fp8.size(0), out_channels_, oh, ow}, x_fp8.options().dtype(at::kHalf),
-                             at::MemoryFormat::ChannelsLast);
+                              const torch::Tensor& residual = {},
+                              const foxburrow::plan::Dim& up_h = foxburrow::plan::Dim(0),
+                              const foxburrow::plan::Dim& up_w = foxburrow::plan::Dim(0)) {
+        const auto oh = fp8_output_side(up_h > 0 ? up_h : fb::dim(x_fp8, 2));
+        const auto ow = fp8_output_side(up_w > 0 ? up_w : fb::dim(x_fp8, 3));
+        auto out = fb::empty({fb::dim(x_fp8, 0), out_channels_, oh, ow},
+                             x_fp8.options().dtype(at::kHalf).memory_format(at::MemoryFormat::ChannelsLast));
         if (x_fp8.is_meta()) return out;
-        if (!sdxl_fp8::conv(x_fp8, x_scale, weight_fp8, weight_scale, bias, residual, stride_, padding_, out, up_h,
-                            up_w))
+        if (!sdxl_fp8::conv(x_fp8, x_scale, weight_fp8, weight_scale, bias, residual, stride_, padding_, out,
+                            up_h.value(), up_w.value()))
             throw std::logic_error("fp8 convolution: the kernel refused operands fp8_forward_eligible admitted");
         return out;
     }
@@ -2450,19 +2457,7 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
-        // A recorded graph takes the operator below on Meta as well: its Meta
-        // kernel mirrors the same storage and, unlike this shortcut, is
-        // differentiable.
-        if (input.is_meta() && !(at::GradMode::is_enabled() && input.requires_grad())) {
-            const auto contiguous = input.contiguous();
-            const auto output = at::empty(contiguous.sizes(), contiguous.options());
-            int64_t columns = 1;
-            for (const auto n : normalized_shape_) columns *= n;
-            const auto options = input.options().dtype(input.scalar_type() == at::kDouble ? at::kDouble : at::kFloat);
-            [[maybe_unused]] const auto mean = at::empty({input.numel() / columns}, options);
-            [[maybe_unused]] const auto rstd = at::empty({input.numel() / columns}, options);
-            return output;
-        }
+        // (on Meta: the installed native_layer_norm kernel, CUDA's allocations; meta_operator_plan.cpp)
 
         if (loras.empty())
             return at::layer_norm(input, normalized_shape_, weight, bias, eps_,
@@ -2491,10 +2486,10 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
         if (!loras.empty() || !affine_ || normalized_shape_.size() != 1 || !weight.defined() || !bias.defined())
             return false;
         const int64_t C = normalized_shape_[0];
-        return (input.is_cuda() || input.is_meta()) && input.dim() >= 2 && input.scalar_type() == at::kHalf
-            && input.is_contiguous() && input.size(-1) == C && C % 8 == 0 && C <= 2048 && input.numel() > 0
+        return (input.is_cuda() || input.is_meta()) && fb::rank(input) >= 2 && input.scalar_type() == at::kHalf
+            && fb::is_contiguous(input) && fb::raw_size(input, -1) == C && C % 8 == 0 && C <= 2048 && fb::numel(input) > 0
             && weight.scalar_type() == at::kHalf && bias.scalar_type() == at::kHalf
-            && weight.is_contiguous() && bias.is_contiguous()
+            && fb::is_contiguous(weight) && fb::is_contiguous(bias)
             && !(at::GradMode::is_enabled() && input.requires_grad())
             && (input.is_meta() || reinterpret_cast<std::uintptr_t>(input.const_data_ptr()) % 16 == 0);
     }
@@ -2505,7 +2500,7 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
         LinearImpl::QuantAct act;
         act.x_fp8 = q.x_fp8;
         act.x_scale = q.scale;
-        act.sizes = input.sizes().vec();
+        act.sizes = fb::shape(input);
         act.work_dt = at::kHalf;
         return act;
     }
@@ -2540,13 +2535,13 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
     }
 
     bool uses_nhwc(const torch::Tensor& input) const {
-        if (!(input.is_cuda() || input.is_meta()) || input.dim() != 4 ||
-            !input.numel() || !input.is_contiguous(at::MemoryFormat::ChannelsLast) ||
+        if (!(input.is_cuda() || input.is_meta()) || fb::rank(input) != 4 ||
+            !(fb::numel(input) > 0) || !fb::is_contiguous(input, at::MemoryFormat::ChannelsLast) ||
             (input.scalar_type() != at::kHalf && input.scalar_type() != at::kBFloat16) ||
             !loras.empty()) return false;
         for (const auto& parameter : {weight, bias})
             if (parameter.defined() && (parameter.scalar_type() != input.scalar_type() ||
-                !parameter.is_contiguous())) return false;
+                !fb::is_contiguous(parameter))) return false;
         return true;
     }
 
@@ -2566,25 +2561,7 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
     torch::Tensor forward(const torch::Tensor& input) {
         if (uses_nhwc(input))
             return train::group_norm_nhwc_recorded(input, weight, bias, num_groups_, eps_, false);
-        // (As LayerNorm above: a recorded graph uses the differentiable operator.)
-        if (input.is_meta() && !(at::GradMode::is_enabled() && input.requires_grad())) {
-            const auto contiguous = input.contiguous();
-            const auto output = at::empty(contiguous.sizes(), contiguous.options());
-            const auto n = input.size(0), c = input.size(1);
-            [[maybe_unused]] const auto mean = at::empty({n, num_groups_}, input.options());
-            [[maybe_unused]] const auto rstd = at::empty({n, num_groups_}, input.options());
-            const auto options = input.options().dtype(input.scalar_type() == at::kDouble ? at::kDouble : at::kFloat);
-            std::vector<at::Tensor> scratch;
-            if (input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16) {
-                scratch.push_back(at::empty({n, num_groups_}, options));
-                scratch.push_back(at::empty({n, num_groups_}, options));
-            }
-            if (input.numel() / (n * c) > 1 && affine_) {
-                scratch.push_back(at::empty({n, c}, options));
-                scratch.push_back(at::empty({n, c}, options));
-            }
-            return output;
-        }
+        // (on Meta: the installed native_group_norm kernel, CUDA's allocations; meta_operator_plan.cpp)
 
         // The metadata branch above declares the contiguous native group-norm
         // kernel and its scratch. A preceding convolution may now publish

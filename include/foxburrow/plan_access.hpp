@@ -41,10 +41,17 @@ std::int64_t raw_size(const at::Tensor& t, std::int64_t i);
 std::vector<std::int64_t> weight_sizes(const at::Tensor& t);
 std::size_t weight_bytes(const at::Tensor& t);
 std::size_t weight_storage_bytes(const at::Tensor& t);   // its whole storage's (a view may use less)
+// Whether the tensor is contiguous (in `format`): structure, as the rank (a size of 1 that would make it so is a
+// key count, S3), so no guard.
+bool is_contiguous(const at::Tensor& t, at::MemoryFormat format = at::MemoryFormat::Contiguous);
+// The sizes as text, for messages only (decides nothing).
+std::string sizes_text(const at::Tensor& t);
 // The rank: structure, never a symbol (an input's rank is in its key, PlanRequest::tensor), so no guard.
 std::int64_t rank(const at::Tensor& t);
 
 // ---- shape-taking operators -----------------------------------------------------------------------------
+// [..., K] -> [rows, K]: a linear layer's input as GEMM rows, the row count a formula of the input's sizes.
+at::Tensor gemm_rows(const at::Tensor& t, std::int64_t columns);
 at::Tensor view(const at::Tensor& t, const Shape& sizes);
 at::Tensor reshape(const at::Tensor& t, const Shape& sizes);
 at::Tensor expand(const at::Tensor& t, const Shape& sizes);

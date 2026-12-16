@@ -1,5 +1,4 @@
 #include "foxburrow/ltx_resource_plan.hpp"
-#include <ATen/Context.h>
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -282,7 +281,12 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                           std::to_string(geometry.out_height) + " frames=" + std::to_string(request.frames);
     key.count("dtype", static_cast<std::int64_t>(dtype));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
-    for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
+        // (an input's whole storage is what the stage retains: retained_input_bytes; a view may use less)
+        key.count("input." + std::to_string(i) + ".storage",
+                  inputs[i].defined() ? static_cast<std::int64_t>(fb::weight_storage_bytes(inputs[i])) : 0);
+    }
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
 
     if (op == "ltx_text_encode") {
@@ -315,6 +319,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     } else if (op == "ltx_connect") {
         TORCH_CHECK(inputs.size() == 1, "LTX connectors require one context");
         plan::key_source(key, "text_connectors", prepared->bundle.text_connectors);
+        key.flag("sage", runtime_tuning().ltx_sage);   // (LtxAttention: long self-attention)
         plan_request.trace = [&](std::span<const plan::Dim>) {
             return connector_drafts(card, *prepared, inputs.front(), dtype, workspace, traced.emplace_back());
         };
@@ -339,12 +344,10 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         key.flag("two_stage", geometry.two_stage());
         if (geometry.two_stage()) {
             plan::key_source(key, "vae", prepared->bundle.vae);   // (the latent statistics)
-            plan::LayoutHash upsampler;
-            upsampler.add(*SafetensorsFile::open_header(ltx_dir() / tuning.ltx_upsampler));
-            key.layout("upsampler", upsampler.value());
+            plan::key_file(key, "upsampler", ltx_dir() / tuning.ltx_upsampler);
             key.count("refine_sigmas", static_cast<std::int64_t>(ltx_refine_sigmas().size()));
         }
-        key.flag("cuda_graph", ltx_cuda_graph_enabled()).flag("sage", tuning.ltx_sage).real("eta", tuning.ltx_eta)
+        key.flag("cuda_graph", ltx_cuda_graph_enabled()).flag("sage", tuning.ltx_sage).real("eta", ltx_eta_for(request))
            .flag("audio", tuning.ltx_audio);
         key.flag("fbcache", tuning.ltx_fbcache).real("fbcache_threshold", tuning.ltx_fbcache_threshold)
            .count("fbcache_warmup", tuning.ltx_fbcache_warmup)

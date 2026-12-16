@@ -33,8 +33,7 @@ std::vector<plan::PlanDraft> ltx_vae_plan_drafts(const ModelSource& source, cons
         resident = trace.live_bytes();
     }
     // Retained stage inputs are external to the new execution's reuse pool.
-    const auto metadata_input = torch::empty_strided(shape, fb::weight_strides(input),
-        input.options().device(torch::kMeta));
+    const auto metadata_input = fb::meta_like(input);
     std::vector<plan::PlanDraft> drafts;
     std::vector<int> tiles{0}, temporal_tiles{0};
     if (!encode) {

@@ -12,6 +12,7 @@
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -84,6 +85,9 @@ std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights);
 // A weights file's layout in the key (names, shapes, dtypes: never its contents or label); an empty source has
 // the empty hash.
 void key_source(PlanKey& key, std::string_view name, const ModelSource& source);
+// A weights file named by path (a setting, not a prepared source) in the key: its header's layout, read once per
+// version of the file (its size and modification time); a missing file throws.
+void key_file(PlanKey& key, std::string_view name, const std::filesystem::path& path);
 // A LoRA stack in the key: its count, each file's layout, and whether its scale is zero (compact_loras and the
 // bakes drop those).
 void key_loras(PlanKey& key, const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras);
@@ -108,6 +112,9 @@ struct PlanRequest {
     std::vector<std::int64_t> bindings;
     // false: the exact tier only (training, a family not yet on Dim).
     bool templated = true;
+    // A key that names one stage (training: its run state is in no typed field): no other job shares it, so its
+    // answers sit in a small memo of their own (never evicting shared plans) and are never checked.
+    bool per_stage = false;
     // The PlanTrace's own allocator scope (body 0). Families that open their own scopes per alternative
     // leave the defaults.
     std::size_t alignment = 1;

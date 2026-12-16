@@ -448,10 +448,12 @@ int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
         // trap that a naive `std::min(candidate, image)` cap would create.)
         if (tile > max_img) continue;
 
-        const int tile_in = tile + 2 * tile_pad;
-        const int tiles_x = (img_w + tile - 1) / tile;
-        const int tiles_y = (img_h + tile - 1) / tile;
-        const int total_tiles = tiles_x * tiles_y;
+        // (the forward's own grid: an axis no larger than tile+pad is one tile of the image's size; the
+        // square proxy below takes the larger side of a tile with its margins)
+        const auto grid = rrdb_tile_grid(img_h, img_w, tile, tile_pad);
+        const int tile_in = static_cast<int>(std::max(grid.y.extent + 2 * grid.y.margin,
+                                                      grid.x.extent + 2 * grid.x.margin));
+        const int total_tiles = static_cast<int>(grid.y.count * grid.x.count);
         const int eff_batch = std::min(batch, total_tiles);
 
         const auto peak = estimate_rrdbnet_peak_bytes(tile_in, eff_batch, scale,

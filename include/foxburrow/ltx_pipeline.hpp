@@ -115,6 +115,9 @@ const std::vector<double>& ltx_distilled_sigmas();
 // The blueprint's SECOND pass, run after the x2 latent upsample. Three steps,
 // starting at 0.85 — it is a refinement, not a re-generation.
 const std::vector<double>& ltx_refine_sigmas();
+// The ancestral eta a request samples with: 0 for a named non-ancestral sampler, else [ltx] eta (the planner
+// keys it: at 0 the sampler draws no ancestral noise).
+double ltx_eta_for(const GenerateParams& req);
 
 // manual_8step_ladder: when true (the historical default) an 8-step job returns
 // the fixed ManualSigmas ladder the base distilled-1.1 checkpoint was trained on.

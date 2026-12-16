@@ -481,9 +481,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     plan::key_loras(key, prepared->loras);
     plan::key_source(key, "adaln_curve_grid", prepared->bundle.h3_adaln_curve_grid);
     if (refining) {
-        plan::LayoutHash h;
-        h.add(*SafetensorsFile::open_header(h3_dir() / tuning.h3_upscaler));
-        key.layout("upscaler", h.value());
+        plan::key_file(key, "upscaler", h3_dir() / tuning.h3_upscaler);
     }
     const bool fbcache_on = !refining && (req.fbcache_override >= 0 ? req.fbcache_override == 1 : tuning.h3_fbcache);
     key.flag("fbcache", fbcache_on);
@@ -506,9 +504,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const bool veda_on = tuning.h3_veda_for(req.model);
     key.flag("veda", veda_on);
     if (veda_on) {
-        plan::LayoutHash h;
-        h.add(*SafetensorsFile::open_header(h3_dir() / tuning.h3_veda_predictor));
-        key.layout("veda_predictor", h.value());
+        plan::key_file(key, "veda_predictor", h3_dir() / tuning.h3_veda_predictor);
     }
     key.choice("sampler", normalize_sampler_key(req.sampler));
     // (the steps are structure: FBCache's warmup and final-step rails make the passes differ, so the step

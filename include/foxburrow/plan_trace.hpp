@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace at { class Tensor; }
@@ -157,7 +158,10 @@ public:
     std::uint32_t begin_region(std::string name);
     void end_region(std::uint32_t region);
 
-    // The first failure (R1, R2, an operator with no rule, a symbolic size misused); empty when none.
+    // The first failure (R1, R2, an operator with no rule, a symbolic size misused); empty when none. A path
+    // planned with plain sizes on purpose (fb::exact_only) fails with kExactByDesign before its reason: not a
+    // fault, so not logged or counted as one.
+    static constexpr std::string_view kExactByDesign = "plan: exact by design: ";
     const std::string& failure() const noexcept;
     void fail(const std::string& why);
 

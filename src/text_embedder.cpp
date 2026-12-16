@@ -458,8 +458,7 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                 const auto unit = memory.like(last);
                 output = unit.bytes();
             }
-            plan.output_bytes = output;
-            plan.activation_bytes = memory.peak_bytes() > output ? memory.peak_bytes() - output : 0;
+            memory.finish(plan, output);
             if (model->shape().int8) {
                 // An INT8 linear's own temporaries beside what the trace counts (its
                 // output), int8_convrot_linear's with its weight held transposed: the
@@ -488,7 +487,6 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                 }
                 plan.activation_bytes = checked_resource_add(plan.activation_bytes, extra);
             }
-            plan.workspace_reuse_bytes = memory.graph_pool_bytes();
             plan.complete = true;
             spdlog::info("[text-embed-plan] {} cuda={} {}x{} tokens: activations {:.1f} MiB, output {:.1f} MiB, "
                          "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), batch, tokens,

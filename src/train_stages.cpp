@@ -512,6 +512,7 @@ std::vector<StageResourcePlan> train_plans(const Stage& stage, const Gpu& card,
     plan::PlanRequest request{plan::PlanKey("train", stage.op_tag(), card.cuda_index(),
         fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))};
     request.templated = false;
+    request.per_stage = true;
     request.key.digest("stage", stage.id()).digest("card", card.uuid());
     fields(request.key);
     request.trace = [&](std::span<const plan::Dim>) { return plan::drafts_of(build()); };

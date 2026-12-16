@@ -115,6 +115,8 @@ void key_prepared_inpaint(plan::PlanKey& key, const GenerateParams& request) {
     key.flag("inpaint.active", inpaint->active).flag("inpaint.full_res", inpaint->full_res)
        .count("inpaint.x1", inpaint->x1).count("inpaint.y1", inpaint->y1)
        .count("inpaint.x2", inpaint->x2).count("inpaint.y2", inpaint->y2);
+    // (the full-res paste-back scales the box by the decoded size over the request's: pipeline.cpp)
+    if (inpaint->full_res) key.count("inpaint.request_width", request.width).count("inpaint.request_height", request.height);
     const std::pair<const char*, const torch::Tensor*> pictures[] = {
         {"orig_img", &inpaint->orig_img}, {"overlay_mask", &inpaint->overlay_mask},
         {"img_proc_hwc", &inpaint->img_proc_hwc}, {"mask_proc", &inpaint->mask_proc},
@@ -272,7 +274,8 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 torch::Tensor output;
                 // (the inputs at the job's symbols: fb::meta_input checks them against the job's tensor)
                 const auto source_meta = [&] {
-                    // (a decode latent from another card arrives contiguous: cross-card transport copies it)
+                    // (a decode latent from another card arrives contiguous: cross-card transport normalises a strided
+                    // tensor before the copy, tensor_transfer.cpp)
                     if (fb::is_contiguous(source) || (!encode && !local))
                         return fb::meta_input(source, plan::dims_of(source_sizes, symbols));
                     // (a strided local source: its strides follow the producer's layout, not this key's symbols)
@@ -619,8 +622,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
         ClipStorageTrace trace(plan, prepared, card);
         for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
-        plan.activation_bytes = trace.memory.peak_bytes();
-        plan.workspace_reuse_bytes = trace.memory.graph_pool_bytes();
+        trace.memory.finish(plan, 0);   // (the conditioning is counted in the activation)
         plan.complete = prepared.baked || prepared.stack.empty();
         std::vector<plan::PlanDraft> alternatives;
         // Resident unless the INI opts in to streaming (see the VAE note above).

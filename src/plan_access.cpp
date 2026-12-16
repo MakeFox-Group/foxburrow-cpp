@@ -262,8 +262,9 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
     if (!trace) {
         // An exact plan (no recording trace) of in-place passes: once a pass leaves the Meta pool as it found
         // it, every pass up to the last repeats it, so their work is counted and they are not run. The last
-        // runs (plan_chunks' may be shorter).
-        auto* planning = kind == RepeatPasses::InPlace ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
+        // runs (plan_chunks' may be shorter). Only with a pooled trace to compare (else every pass runs).
+        auto* planning = kind == RepeatPasses::InPlace && foxburrow::meta_pool_active()
+            ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
         for (std::int64_t pass = 0; pass < passes; ++pass) {
             const bool may_skip = planning && pass + 2 < passes;
             const auto before_pool = may_skip ? foxburrow::current_meta_pool_state() : foxburrow::MetaPoolState{};
@@ -297,7 +298,7 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
 }
 
 void exact_only(const std::string& why) {
-    if (auto* trace = PlanTrace::active()) trace->fail("plan: " + why);
+    if (auto* trace = PlanTrace::active()) trace->fail(std::string(PlanTrace::kExactByDesign) + why);
 }
 
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,

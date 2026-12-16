@@ -44,6 +44,13 @@ public:
         return order_.front().second;
     }
 
+    void erase(const Key& key) {
+        if (const auto it = index_.find(key); it != index_.end()) {
+            order_.erase(it->second);
+            index_.erase(it);
+        }
+    }
+
     std::size_t size() const noexcept { return order_.size(); }
 
     // Visits every entry (most recent first) without touching the order.

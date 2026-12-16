@@ -20,20 +20,31 @@ namespace foxburrow::plan {
 // ---- PoolSimulation ----------------------------------------------------------------------------------------
 
 std::size_t PoolSimulation::allocate(std::size_t asked) {
+    // (every check and allocation first, every change after: a throw leaves the simulation as it was)
     std::size_t charged = asked;
+    auto it = free_.end();
     if (capture_ && asked) {
-        const auto it = std::lower_bound(free_.begin(), free_.end(), asked);   // best fit
-        if (it == free_.end()) {
-            pool_ = checked_resource_add(pool_, asked);
-            add_slots({asked});
-        } else {
-            charged = *it;
-            free_.erase(it);
-        }
+        it = std::lower_bound(free_.begin(), free_.end(), asked);   // best fit
+        if (it != free_.end()) charged = *it;
     }
-    live_ = checked_resource_add(live_, charged);
+    const auto live = checked_resource_add(live_, charged);
+    if (capture_ && asked && it == free_.end()) {
+        const auto pool = checked_resource_add(pool_, asked);
+        slot_sizes_.reserve(slot_sizes_.size() + 1);
+        free_.reserve(slot_sizes_.size() + 1);
+        slot_sizes_.push_back(asked);   // (no throw: reserved)
+        pool_ = pool;
+    } else if (it != free_.end()) {
+        free_.erase(it);
+    }
+    live_ = live;
     peak_ = std::max(peak_, live_);
     return charged;
+}
+
+void PoolSimulation::cancel(std::size_t charged, std::size_t peak_before) noexcept {
+    release_owned(charged);
+    peak_ = std::max(peak_before, live_);
 }
 
 void PoolSimulation::add_slots(const std::vector<std::size_t>& sizes) {
@@ -43,6 +54,10 @@ void PoolSimulation::add_slots(const std::vector<std::size_t>& sizes) {
 
 void PoolSimulation::release(std::size_t charged) {
     if (charged > live_) throw std::logic_error("plan: a replayed free exceeds the live bytes");
+    // (an owned free relies on the free list never holding more slots than the pool grew: a replay that would
+    // break it is a replay fault, said here rather than reallocating inside release_owned)
+    if (capture_ && charged && free_.size() >= slot_sizes_.size())
+        throw std::logic_error("plan: a replayed free returns more slots than the pool grew");
     release_owned(charged);
 }
 

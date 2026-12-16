@@ -615,7 +615,6 @@ StageResourcePlan plan_tagger_grid(const std::shared_ptr<TaggerModel>& model,
         plan.convolution_plans.push_back(selected);
         plan.library_workspace_bytes = selected->workspace_bytes();
         auto value = trace.tensor(selected->output_shape());
-        trace.live.scratch(selected->workspace_bytes());
         value = trace.live.reshape(value, {1, kJTPNumPatches, kJTPEmbedDim});
         value = trace.live.like(value);
         for (const auto& block : *pilot->blocks)
@@ -709,8 +708,7 @@ StageResourcePlan plan_tagger_grid(const std::shared_ptr<TaggerModel>& model,
             (void)product; (void)fp32;
         }
     }
-    plan.activation_bytes = trace.live.peak_bytes();
-    plan.workspace_reuse_bytes = trace.live.graph_pool_bytes();
+    trace.live.finish(plan, 0);   // (the logits are counted in the activation)
     plan.complete = true;
     return plan;
 }

@@ -93,6 +93,14 @@ public:
         }
     }
     std::size_t graph_pool_bytes() const noexcept { return state_->pool.pool(); }
+    // The one finish of a simulated plan (fb::finish_trace's for a traced one): `output` bytes of the peak are
+    // the stage's output, the rest its activation; the pool is the plan's reuse workspace. Library workspace is
+    // never simulated here: it is the plan's library_workspace_bytes alone.
+    void finish(StageResourcePlan& plan, std::size_t output) const {
+        plan.output_bytes = output;
+        plan.activation_bytes = state_->pool.peak() > output ? state_->pool.peak() - output : 0;
+        plan.workspace_reuse_bytes = state_->pool.pool();
+    }
     std::size_t peak_bytes() const noexcept { return state_->pool.peak(); }
 private:
     std::shared_ptr<State> state_ = std::make_shared<State>();

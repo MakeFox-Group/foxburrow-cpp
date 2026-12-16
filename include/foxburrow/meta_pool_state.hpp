@@ -16,7 +16,10 @@ struct MetaPoolState {
     std::vector<std::size_t> free_slots;
     bool operator==(const MetaPoolState&) const = default;
 };
+// The active pooled Meta trace's state; throws when the active trace is not pooled.
 MetaPoolState current_meta_pool_state();
+// Whether a pooled Meta trace is active (current_meta_pool_state answers).
+bool meta_pool_active() noexcept;
 // Diagnostic: the size of every slot the active pooled trace has grown.
 std::vector<std::size_t> current_meta_pool_slot_sizes();
 

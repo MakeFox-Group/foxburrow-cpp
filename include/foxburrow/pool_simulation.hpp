@@ -18,6 +18,9 @@ public:
     void release(std::size_t charged);
     // An allocation's own free (its destructor): never throws; the free list always has room for every slot.
     void release_owned(std::size_t charged) noexcept;
+    // An allocation undone before anything held it (its recording threw): freed, and the peak it raised lowered
+    // back to `peak_before` (the peak read before allocate).
+    void cancel(std::size_t charged, std::size_t peak_before) noexcept;
     // A transient the peak must hold that is never allocated (an uncaptured scratch).
     void touch(std::size_t transient);
     std::size_t live() const noexcept { return live_; }

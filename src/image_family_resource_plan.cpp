@@ -249,8 +249,7 @@ std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
                 const auto weights = memory.tensor({1, t5_tokens}, c10::kFloat);
             } else operators.output_bytes = output.bytes();
         }
-        operators.activation_bytes = memory.peak_bytes() - operators.output_bytes;
-        operators.workspace_reuse_bytes = memory.graph_pool_bytes();
+        memory.finish(operators, operators.output_bytes);
         if (!query_tile) {
             untiled_workspace = operators.workspace_bytes();
         } else if (operators.workspace_bytes() >= untiled_workspace) {
@@ -339,14 +338,16 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const auto identity = std::dynamic_pointer_cast<const PreparedGenerateModel>(stage.model_identity());
     const auto prepared = identity ? identity->snapshot() : nullptr;
     if (!prepared) throw std::logic_error("image resource planning preceded host metadata preparation");
+    const auto& op = stage.op_tag();
+    const bool text_op = op.find("text_encode") != std::string::npos;
+    // (a text stage of every family but MOSS, whose replay is its own: the one text entry, one cached plan)
+    if (text_op && prepared->family != ModelFamily::Moss) return diffusion_text_resource_plans(stage, card, *prepared);
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("image resource planning has no dispatcher");
     const auto dtype = prepared->family == ModelFamily::Anima || prepared->family == ModelFamily::Moss
         ? c10::kBFloat16 : dispatcher->config().inference_dtype;
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
-    const auto& op = stage.op_tag();
-    const bool text_op = op.find("text_encode") != std::string::npos;
     const bool dit_op = op.find("dit_sample") != std::string::npos;
     // The key names what the builders read: the settings below, the weights (their layouts; their contents
     // and the stage's model reference, which the builders name in their component keys), the prepared prompt
@@ -428,6 +429,13 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         };
         key_layers("moss_skip", settings.uncond_skip_layers);
         key_layers("moss_edit_skip", settings.edit_uncond_skip_layers);
+        // (the First-Block-Cache changes how many steps the replay walks; the edit layout and adapter how
+        // the references are prepared)
+        key.flag("moss_fbcache", settings.fbcache).real("moss_fbcache_threshold", settings.fbcache_threshold)
+           .count("moss_fbcache_warmup", settings.fbcache_warmup)
+           .count("moss_fbcache_max_skips", settings.fbcache_max_consec_skips)
+           .count("moss_fbcache_taylor", settings.fbcache_taylor_order)
+           .choice("moss_edit_layout", settings.edit_layout).flag("moss_edit_adapter", !settings.edit_adapter.empty());
         plan::key_content(key, "moss_distill", prepared->bundle.moss_distill_time);
         auto moss_plans = plans_for([&] {
             auto request = owner->params();
@@ -454,8 +462,6 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         return moss_plans;
     }
     auto plans = plans_for([&] {
-        if (text_op)
-            return text_plans(stage, card, *prepared, dtype, max_depth, factors.get());
         if (prepared->family == ModelFamily::Anima) {
             auto request = owner->params();
             request.prepared_host = prepared;
@@ -472,8 +478,6 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         pending.representation = "image-family-operator-migration";
         return std::vector<StageResourcePlan>{std::move(pending)};
     });
-    if (factors && text_op)
-        for (auto& plan : plans) plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
     if (prepared->family == ModelFamily::Anima && dit_op) {
         const auto weights = prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr;
         if (!weights) throw std::logic_error("Anima plan lost prepared DiT ownership");

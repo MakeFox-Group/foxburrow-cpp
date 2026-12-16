@@ -184,6 +184,28 @@ void key_source(PlanKey& key, std::string_view name, const ModelSource& source) 
     key.layout(name, source ? layout_of(source.header_handle()) : LayoutHash{}.value());
 }
 
+void key_file(PlanKey& key, std::string_view name, const std::filesystem::path& path) {
+    struct Entry { std::uintmax_t size = 0; std::filesystem::file_time_type modified; std::uint64_t value = 0; };
+    static std::mutex mu;
+    static std::unordered_map<std::string, Entry> entries;
+    const auto size = std::filesystem::file_size(path);
+    const auto modified = std::filesystem::last_write_time(path);
+    const auto text = path.string();
+    {
+        std::lock_guard lock(mu);
+        if (const auto it = entries.find(text);
+            it != entries.end() && it->second.size == size && it->second.modified == modified) {
+            key.layout(name, it->second.value);
+            return;
+        }
+    }
+    LayoutHash h;
+    h.add(*SafetensorsFile::open_header(path));   // (outside the lock: two racing callers agree)
+    std::lock_guard lock(mu);
+    entries.insert_or_assign(text, Entry{size, modified, h.value()});
+    key.layout(name, h.value());
+}
+
 void key_loras(PlanKey& key, const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras) {
     key.count("loras", static_cast<std::int64_t>(loras.size()));
     for (std::size_t i = 0; i < loras.size(); ++i) {
@@ -331,11 +353,17 @@ struct Traced {
     std::string reason;                      // why not
 };
 
+enum class MemoKind { Templated, Exact, Stage };
+
 struct Memo {
     std::uint64_t generation = 0;        // 0: the exact tier's
     std::vector<StageResourcePlan> plans;
     std::size_t nonzero = 0;             // the answer's nonzero allocations (R4 compares them)
     bool traced = false;                 // a full trace's answer (exact whatever the generation)
+    // The exact tier's shape-equivalence check (its key claims every job of it shares the plan): on a plan
+    // worker at its first reuse (its 64th for a build of a second or more), then every 64th use.
+    std::uint64_t uses = 0, next_check = 1;
+    bool checking = false;
 };
 
 class Cache {
@@ -365,19 +393,49 @@ public:
         return templates_.put(key, std::move(e));
     }
 
-    // `untemplated`: a request that is never templated (PlanRequest::templated false) keeps its answers apart,
-    // so keys that are unique per job (a digest of a request's text) never evict another family's memo.
-    std::optional<Memo> memo(const std::string& key, bool untemplated = false) {
+    // Which memo holds a request's answers (MemoKind): a request that is never templated keeps them apart from
+    // the templated tier's, and a per-stage request's (PlanRequest::per_stage) are apart from both, so keys that
+    // are unique per job or per stage never evict another family's memo.
+    LruMap<std::string, Memo>& memo_of(MemoKind kind) {
+        return kind == MemoKind::Templated ? memo_ : kind == MemoKind::Exact ? untemplated_memo_ : stage_memo_;
+    }
+    std::optional<Memo> memo(const std::string& key, MemoKind kind = MemoKind::Templated) {
         std::lock_guard lock(mu_);
-        const auto* hit = (untemplated ? untemplated_memo_ : memo_).find(key);
+        const auto* hit = memo_of(kind).find(key);
         if (!hit) return std::nullopt;
         ++stats_.memo_hits;
         return *hit;
     }
 
-    void remember(const std::string& key, Memo memo, bool untemplated = false) {
+    void remember(const std::string& key, Memo memo, MemoKind kind = MemoKind::Templated) {
         std::lock_guard lock(mu_);
-        (untemplated ? untemplated_memo_ : memo_).put(key, std::move(memo));
+        memo_of(kind).put(key, std::move(memo));
+    }
+
+    // An exact-tier reuse: whether its check is due now (then it is this caller's until exact_check_end).
+    bool exact_check_due(const std::string& key, MemoKind kind) {
+        std::lock_guard lock(mu_);
+        auto* m = memo_of(kind).find(key);
+        if (!m || m->checking || ++m->uses < m->next_check) return false;
+        m->checking = true;
+        return true;
+    }
+    void exact_check_end(const std::string& key, MemoKind kind) {
+        std::lock_guard lock(mu_);
+        if (auto* m = memo_of(kind).find(key)) {
+            m->checking = false;
+            m->next_check = m->uses + kCheckInterval;
+        }
+    }
+    // A key whose plan differed from a fresh trace: never shared again (every job traces its own).
+    void unshare(const std::string& key, MemoKind kind) {
+        std::lock_guard lock(mu_);
+        memo_of(kind).erase(key);
+        unshared_.put(key, true);
+    }
+    bool unshared(const std::string& key) {
+        std::lock_guard lock(mu_);
+        return unshared_.find(key) != nullptr;
     }
 
     // One build per key at a time: a caller asking for what another is building waits for it.
@@ -420,7 +478,7 @@ public:
             std::lock_guard lock(mu_);
             s = stats_;
             s.keys = templates_.size();
-            s.memo_entries = memo_.size() + untemplated_memo_.size();
+            s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
             templates_.for_each([&](const std::string&, const std::shared_ptr<TemplateEntry>& e) { entries.push_back(e); });
         }
@@ -439,6 +497,8 @@ private:
     std::unordered_map<std::string, std::weak_ptr<TemplateEntry>> held_;   // every entry still alive
     LruMap<std::string, Memo> memo_{kMemoEntries};
     LruMap<std::string, Memo> untemplated_memo_{kMemoEntries / 4};
+    LruMap<std::string, Memo> stage_memo_{256};
+    LruMap<std::string, bool> unshared_{kMemoEntries / 4};
 };
 
 std::string bindings_text(const std::vector<std::int64_t>& bindings) {
@@ -450,7 +510,13 @@ std::string bindings_text(const std::vector<std::int64_t>& bindings) {
 std::vector<StageResourcePlan> plans_of(const std::vector<PlanDraft>& drafts) {
     std::vector<StageResourcePlan> plans;
     plans.reserve(drafts.size());
-    for (const auto& d : drafts) plans.push_back(d.plan);
+    for (const auto& d : drafts) {
+        // (a remembered plan is shared by every job of its key and outlives them: host owners ride each job's
+        // plans, attached by finish or the caller, never the memo's)
+        if (!d.plan.prepared_models.empty())
+            throw std::logic_error("plan: a traced plan carries host owners (" + d.plan.representation + ")");
+        plans.push_back(d.plan);
+    }
     return plans;
 }
 
@@ -503,6 +569,12 @@ void discard_template(TemplateEntry& e, const PlanRequest& request, const std::s
     e.variants.clear();
     ++e.generation;   // every memo entry of the older generation is stale at once
     persist(e, request.key.text());
+    // (a path planned with plain sizes on purpose is the design, not a fault)
+    if (why.find(PlanTrace::kExactByDesign) != std::string::npos) {
+        spdlog::info("[plan] family={} op={} cuda={} {}: the key is served by exact traces: {}",
+                     request.key.family(), request.key.op(), request.key.cuda_index(), request.detail, why);
+        return;
+    }
     spdlog::error("[plan] family={} op={} cuda={} {}: template discarded, the key is served by exact traces: {}",
                   request.key.family(), request.key.op(), request.key.cuda_index(), request.detail, why);
     std::lock_guard lock(Cache::instance().mu_);
@@ -550,6 +622,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     }
     // (an untemplated key has no template: no entry, no store read)
     const bool untemplated = !request.templated;
+    const auto kind = request.per_stage ? MemoKind::Stage : untemplated ? MemoKind::Exact : MemoKind::Templated;
     auto entry = untemplated ? nullptr : cache.entry(key);
     if (entry) {
         std::lock_guard lock(entry->mu);
@@ -566,22 +639,77 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         exact = exact || entry->exact_only;
     }
     if (exact) {
+        if (cache.unshared(memo_key)) {
+            auto own = exact_trace(request);
+            log("exact-unshared");
+            return finished(request, std::move(own));
+        }
         bool built_here = false;
         auto plans = cache.once<std::vector<StageResourcePlan>>(cache.exact_flights, memo_key, [&] {
             // (a templated answer of the same bindings is not exact; a full trace's is)
-            if (auto memo = cache.memo(memo_key, untemplated); memo && (memo->generation == 0 || memo->traced)) {
+            if (auto memo = cache.memo(memo_key, kind); memo && (memo->generation == 0 || memo->traced)) {
                 {
                     std::lock_guard lock(cache.mu_);
                     ++cache.stats_.exact_hits;
                 }
                 return memo->plans;
             }
+            const auto started = std::chrono::steady_clock::now();
             auto built = exact_trace(request);
-            cache.remember(memo_key, Memo{0, built, 0, true}, untemplated);
+            Memo memo{0, built, 0, true};
+            if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(1)) memo.next_check = kCheckInterval;
+            cache.remember(memo_key, std::move(memo), kind);
             built_here = true;
             return built;
         });
-        log(built_here ? "exact" : "exact-memo");
+        // The shape-equivalence check (as the templated tier's: deferred into a DeferredPlanChecks scope's
+        // replay when one is open, else made now on this plan worker).
+        bool check_due = false;
+        auto* deferred = DeferredPlanChecks::current();
+        if (!built_here) {
+            if (deferred && deferred->running()) {
+                check_due = deferred->take(memo_key, 0);
+            } else if (!request.per_stage && PlanWorkerScope::active() && cache.exact_check_due(memo_key, kind)) {
+                // (a per-stage key is shared by no other job: nothing to check)
+                const bool noted = deferred && deferred->note(memo_key, 0, [memo_key, kind] {
+                    Cache::instance().exact_check_end(memo_key, kind);
+                });
+                check_due = !noted;
+            }
+        }
+        std::string_view outcome = built_here ? "exact" : "exact-memo";
+        if (check_due) {
+            // (the check ends however this block is left: a key left "checking" is never checked again)
+            struct CheckEnd {
+                const std::string& key; MemoKind kind;
+                ~CheckEnd() { try { Cache::instance().exact_check_end(key, kind); } catch (...) {} }
+            } check_end{memo_key, kind};
+            std::optional<std::vector<StageResourcePlan>> fresh;
+            try {
+                fresh = exact_trace(request);
+            } catch (const std::exception& e) {
+                // (the check is not the caller's business: its failure keeps the remembered plan)
+                spdlog::warn("[plan] family={} op={} cuda={} {}: the check's trace failed, the remembered plan is "
+                             "kept: {}", request.key.family(), request.key.op(), request.key.cuda_index(),
+                             request.detail, e.what());
+            }
+            outcome = "exact-memo+check";
+            if (fresh) {
+                if (const auto diff = compare_plans(plans, *fresh, 0, 0); !diff.empty()) {
+                    spdlog::error("[plan] family={} op={} cuda={} {}: the remembered plan differs from a fresh "
+                                  "trace (key too loose): never sharing this key again; {}", request.key.family(),
+                                  request.key.op(), request.key.cuda_index(), request.detail, diff);
+                    {
+                        std::lock_guard lock(cache.mu_);
+                        ++cache.stats_.failures;
+                    }
+                    cache.unshare(memo_key, kind);
+                    plans = std::move(*fresh);
+                    outcome = "exact-memo+mismatch";
+                }
+            }
+        }
+        log(outcome);
         return finished(request, std::move(plans));
     }
 

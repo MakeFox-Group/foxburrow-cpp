@@ -542,6 +542,20 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   own output/pool/activation (bgremover, gemma4 vision, the Anima and MOSS image plans, three training plans)
   call fb::finish_trace (outputs counted per storage, once). The ResourceLiveness builders (text embedder,
   image-family text, SDXL text, tagger) count analytically with no Meta trace and keep their own lines.
+- DONE (12-16) audits 7 and 8 (every finding fixed): the exact tier checks its memo as the old shared cache did
+  (a plan worker re-traces at the first reuse, the 64th for a build of 1 s or more, then every 64th; a mismatch
+  unshares the key: every later job traces its own) and refuses a traced plan carrying host owners; training's
+  per-stage keys (PlanRequest::per_stage) sit in a memo of their own and are never checked; keys gained the
+  LTX request's eta (ltx_eta_for, now exported), MOSS's fbcache settings, edit layout and adapter, the LTX
+  inputs' storage bytes, the connector's sage flag, a full-res inpaint's request size; plan::key_file (one
+  memoised header hash for a weights file named by a setting: H3 upscaler and VEDA predictor, LTX upsampler);
+  fb::exact_only's reason is marked PlanTrace::kExactByDesign and logged at info, not counted as a failure;
+  plan_repeat's InPlace skip only with a pooled trace (meta_pool_active); PoolSimulation::allocate strongly
+  exception-safe, the evaluator's release checks the free list's bound, the Meta allocator's rollback lowers
+  the peak back (cancel); pick_rrdbnet_tile_size on rrdb_tile_grid (the fourth copy); one
+  ResourceLiveness::finish for the four simulated builders (the tagger's library workspace was counted twice:
+  in the simulation and in library_workspace_bytes); every non-MOSS text stage goes through the one
+  diffusion_text_resource_plans entry (the Anima text plan was cached and traced under two keys).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

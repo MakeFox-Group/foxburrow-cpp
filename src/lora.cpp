@@ -126,6 +126,7 @@ public:
         bytes = (bytes + trace.alignment - 1) / trace.alignment * trace.alignment;
         const std::size_t requested = bytes;   // (before a pooled slot replaces it: the trace file's a<requested>/<charged>)
         const auto pool_before = trace.pool.pool();
+        const auto peak_before = trace.pool.peak();
         bytes = trace.pool.allocate(bytes);
         if (trace.pool.pool() != pool_before) {
             spdlog::debug("[meta-pool] trace={} grow={} total={} live={} slots={}",
@@ -143,7 +144,7 @@ public:
             allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
             allocation->plan_link = std::move(link);
         } catch (...) {
-            trace.pool.release_owned(bytes);   // (charged above; no allocation will free it)
+            trace.pool.cancel(bytes, peak_before);   // (charged above; no allocation will free it)
             throw;
         }
         trace.allocated += bytes;
@@ -1359,6 +1360,8 @@ MetaPoolState current_meta_pool_state() {
     const auto& pool = active_meta_trace->pool;
     return {pool.pool(), pool.live(), pool.free_slots()};   // (free slots kept ascending)
 }
+
+bool meta_pool_active() noexcept { return active_meta_trace && active_meta_trace->pool.capture(); }
 
 std::vector<std::size_t> current_meta_pool_slot_sizes() {
     if (!active_meta_trace || !active_meta_trace->pool.capture()) return {};

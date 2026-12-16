@@ -311,12 +311,14 @@ inline double ltx_eta() { return runtime_tuning().ltx_eta; }
 // top-heavy (most steps make tiny sigma decrements) and ancestral noise
 // re-injects nearly everything those steps remove; the HIGH-quality path
 // therefore requests "euler" while distilled keeps euler_ancestral_cfg_pp.
-inline double ltx_eta_for(const GenerateParams& req) {
+}  // namespace
+double ltx_eta_for(const GenerateParams& req) {
     if (!req.sampler.empty()
         && req.sampler.find("ancestral") == std::string::npos)
         return 0.0;
     return ltx_eta();
 }
+namespace {
 
 // Set once from main() out of [dirs].ltx. A process-wide value rather than a
 // constructor argument because pipelines are built per-GPU by the dispatcher,

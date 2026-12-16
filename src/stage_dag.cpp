@@ -22,19 +22,20 @@ std::unique_ptr<JobResult> Stage::take_job_result() {
     return std::move(job_result_);
 }
 
+void Stage::restart_wait() {
+    ready_since_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+    restarted_.store(true, std::memory_order_release);
+}
+
 bool Stage::set_state(StageState s) {
     // Cancellation and completion compete for one terminal transition.
     StageState cur = state_.load(std::memory_order_acquire);
-    // (written before Ready is published, so nobody sees the stage Ready without
-    // it: its first Ready, or a run given back to Ready (an OOM requeue), which
-    // waits afresh from now -- its run was no waiting)
+    // (its first Ready, written before Ready is published, so nobody sees the
+    // stage Ready without it)
     if (s == StageState::Ready) {
-        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-        if (cur == StageState::Running) ready_since_.store(now, std::memory_order_release);
-        else {
-            std::chrono::steady_clock::rep unset = 0;
-            (void)ready_since_.compare_exchange_strong(unset, now, std::memory_order_acq_rel);
-        }
+        std::chrono::steady_clock::rep unset = 0;
+        (void)ready_since_.compare_exchange_strong(unset,
+            std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_acq_rel);
     }
     for (;;) {
         if (cur == StageState::Done || cur == StageState::Failed

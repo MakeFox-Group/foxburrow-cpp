@@ -786,6 +786,7 @@ bool WorkQueue::requeue_stage(const StageId& id) {
         // exec_gpu is cleared so a downstream consumer doesn't get charged
         // peer-PCIe locality to the card we just offlined, and so stage_exec_gpu
         // can't name a dead GPU.
+        st.restart_wait();
         st.set_state(StageState::Ready);
         it->second.exec_gpu = -1;
         bus = bus_;

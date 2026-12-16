@@ -596,29 +596,38 @@ std::string lane_tag(const Gpus& gpus, int lane_index) {
 
 }  // namespace
 
+namespace {
+// One plain stage's anchor: see stage_waiting_since.
+std::chrono::steady_clock::time_point own_waiting_since(const Stage& stage, const Job& job) {
+    const bool follows = !stage.inputs().empty() || !stage.after().empty() || stage.wait_restarted();
+    const auto ready = stage.ready_since();
+    return follows && ready.time_since_epoch().count() != 0 ? ready : job.timings().enqueued_at;
+}
+}
+
 std::chrono::steady_clock::time_point stage_waiting_since(const Stage& stage, const Job& job) {
     // Counted from the job's enqueue, an LTX decode was charged the DiT's whole
     // run as waiting -- 57 s where it had waited 14 -- and forced at once onto
     // the slower card (glucose, 2026-12-15 19:28).
     // (a fused stage -- an SDXL cohort, a text-embed batch -- declares no inputs
-    // itself: it waits as its longest-waiting member does)
+    // itself: it waits as its longest-waiting live member does, each by its own
+    // job, as a cohort may join several)
     const auto members = stage.composite_members();
     if (!members.empty()) {
         std::chrono::steady_clock::time_point earliest{};
         for (const auto& member : members) {
             if (!member) continue;
-            const bool follows = !member->inputs().empty() || !member->after().empty();
-            const auto ready = member->ready_since();
-            const auto since = follows && ready.time_since_epoch().count() != 0 ? ready : job.timings().enqueued_at;
+            const auto state = member->state();
+            if (state == StageState::Done || state == StageState::Failed || state == StageState::Cancelled) continue;
+            const auto owner = member->job_id() == job.id() ? nullptr : WorkQueue::instance().get_job(member->job_id());
+            const auto since = own_waiting_since(*member, owner ? *owner : job);
             if (since.time_since_epoch().count() != 0
                 && (earliest.time_since_epoch().count() == 0 || since < earliest))
                 earliest = since;
         }
         if (earliest.time_since_epoch().count() != 0) return earliest;
     }
-    const bool follows = !stage.inputs().empty() || !stage.after().empty();
-    const auto ready = stage.ready_since();
-    return follows && ready.time_since_epoch().count() != 0 ? ready : job.timings().enqueued_at;
+    return own_waiting_since(stage, job);
 }
 
 // §S.3.1 toggle the predicted_free_ms busy-pricing (default off; set from [scheduler] use_predicted_free_ms).

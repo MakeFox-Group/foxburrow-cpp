@@ -18,7 +18,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
-#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <string>

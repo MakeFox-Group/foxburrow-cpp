@@ -204,7 +204,8 @@ struct StageResourcePlan {
 // asking for a key another is building waits for that build and shares its plans, or its error), and never
 // carrying an attempt's host owners (prepared_models), which callers attach to the returned copy. Bounded
 // by count (0: unbounded); the least recently used finished entry makes room, and with every entry still
-// being built the caller builds uncached. One burrow-wide instance serves keys complete across jobs
+// being built the caller builds uncached. A key found not to determine its plans (unshare) is never cached
+// again: every later call builds its own. One burrow-wide instance serves keys complete across jobs
 // (shared_resource_plans); each Stage has its own, for keys complete only within its attempt
 // (Stage::cached_resource_plans). H3, SDXL denoise and SDXL VAE each kept a copy of this until 2026-12-16.
 class ResourcePlanCache {
@@ -213,15 +214,23 @@ public:
     explicit ResourcePlanCache(std::size_t maximum_entries) : maximum_(maximum_entries) {}
     ResourcePlanCache(const ResourcePlanCache&) = delete;
     ResourcePlanCache& operator=(const ResourcePlanCache&) = delete;
-    // `built`, when given, says whether this call ran the builder.
-    Plans get(const std::string& key, const std::function<Plans()>& builder, bool* built = nullptr);
+    struct Lookup {
+        bool built = false;          // this call ran the builder
+        bool reused = false;         // the plans were already built when this call found them
+        std::uint64_t reuses = 0;    // which reuse of the key this is (1 = the first)
+    };
+    Plans get(const std::string& key, const std::function<Plans()>& builder, Lookup* lookup = nullptr);
+    // The key does not determine its plans: forgotten, and never cached again.
+    void unshare(const std::string& key);
 private:
     struct Entry {
         std::shared_future<std::shared_ptr<const Plans>> ready;
         std::uint64_t used = 0;
+        std::uint64_t reuses = 0;
     };
     std::mutex mu_;
     std::unordered_map<std::string, std::shared_ptr<Entry>> entries_;
+    std::unordered_set<std::string> unshared_;
     std::uint64_t clock_ = 0;
     std::size_t maximum_;
 };
@@ -236,8 +245,10 @@ struct SharedPlanName {
 
 // The burrow-wide plan cache. `key` MUST name everything the builder reads: the job's shapes and settings,
 // the model contents, the card, the workspace, the runtime settings. A key that leaves something out hands
-// one job another's plan. The guard against that: every 64th reuse rebuilds the plan and compares the byte
-// figures the allocator enforces; a difference is logged as an error and the fresh plan is used.
+// one job another's plan. The guard against that: a key's first reuse and every 64th after it rebuild the
+// plan and compare the byte figures the allocator enforces. A difference is logged as an error, the fresh
+// plan is used, and the key is unshared: never cached again, each later call building its own. The reuses
+// before the check that finds it still had the cached plan; only a complete key makes sharing exact.
 std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name, const std::string& key,
     const std::function<std::vector<StageResourcePlan>()>& builder);
 

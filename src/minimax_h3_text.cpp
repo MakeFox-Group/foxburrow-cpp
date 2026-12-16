@@ -1,4 +1,5 @@
 #include "foxburrow/rope_ops.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -97,13 +98,13 @@ void H3VisionBlockImpl::reset() {
 
 torch::Tensor H3VisionBlockImpl::forward(const torch::Tensor& x_in,
                                          const std::vector<torch::Tensor>& rope) {
-    const int64_t S = x_in.size(0);
+    const auto S = fb::dim(x_in, 0);
     const int64_t head_dim = hidden_ / heads_;
 
     auto h = layer_norm_affine(x_in, norm1_w, norm1_b, eps_);
     // [S, 3*hidden] -> [3, S, heads, head_dim]: the reference reshapes to
     // (S, 3, heads, -1) and permutes, so q/k/v are interleaved PER HEAD.
-    auto qkv_t = qkv->forward(h).reshape({S, 3, heads_, head_dim}).permute({1, 0, 2, 3});
+    auto qkv_t = fb::reshape(qkv->forward(h), {S, 3, heads_, head_dim}).permute({1, 0, 2, 3});
     auto q = qkv_t[0], k = qkv_t[1], v = qkv_t[2];
 
     auto cos = rope[0].unsqueeze(1);   // [S, 1, head_dim]
@@ -115,7 +116,7 @@ torch::Tensor H3VisionBlockImpl::forward(const torch::Tensor& x_in,
     auto o = foxburrow::managed_attention(q.transpose(0, 1).unsqueeze(0),
                                               k.transpose(0, 1).unsqueeze(0),
                                               v.transpose(0, 1).unsqueeze(0));
-    o = o.squeeze(0).transpose(0, 1).reshape({S, hidden_});
+    o = fb::reshape(o.squeeze(0).transpose(0, 1), {S, hidden_});
     auto x = x_in + proj->forward(o);
 
     // tanh-approximate GELU here; the MERGERS use the exact one. The reference
@@ -181,8 +182,8 @@ MinimaxH3VisionImpl::preprocess(const torch::Tensor& image_hwc,
     constexpr double kMinPixels = 3136.0;
     constexpr double kMaxPixels = 12845056.0;
     const int64_t factor = cfg.patch_size * cfg.merge_size;
-    const double H = static_cast<double>(image_hwc.size(0));
-    const double W = static_cast<double>(image_hwc.size(1));
+    const double H = static_cast<double>(fb::weight_sizes(image_hwc)[0]);
+    const double W = static_cast<double>(fb::weight_sizes(image_hwc)[1]);
 
     auto snap = [&](double v) { return std::llround(v / factor) * factor; };
     int64_t hb = snap(H), wb = snap(W);
@@ -305,7 +306,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
         // produces, so it flattens straight into a matmul weight.
         auto w = f.materialize("visual.patch_embed.proj.weight");
         bind_inference_tensor(patch_proj->weight,
-            upload_h3_weight(w.reshape({w.size(0), -1}).to(dtype), device));
+            upload_h3_weight(w.reshape({fb::weight_sizes(w)[0], -1}).to(dtype), device));
         put(patch_proj->bias, "visual.patch_embed.proj.bias", dtype);
         ++loaded;
     }
@@ -417,7 +418,7 @@ int64_t int8_convrot_group_of(const WeightSource& f, const std::string& base) {
     auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
     return foxburrow::int8cr::convrot_group_from_json(
         reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
-        static_cast<std::size_t>(blob.numel()), base);
+        static_cast<std::size_t>(fb::weight_bytes(blob)), base);
 }
 
 }  // namespace
@@ -430,7 +431,7 @@ torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) cons
     //   none                -- int8_convrot stores the table at bf16
     //   [vocab, 1] per-row  -- Comfy-Org's NVFP4 build
     //   [] tensor-wide      -- e.g. the Heretic NVFP4 build
-    if (!embed_scale.defined() || embed_scale.numel() == 0)
+    if (!embed_scale.defined() || fb::weight_bytes(embed_scale) == 0)
         return embed_weight_i8.index_select(0, ids).to(dtype_);
 
     auto rows = embed_weight_i8.index_select(0, ids).to(torch::kFloat32);
@@ -448,8 +449,8 @@ torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) cons
     // Anything that is not row-per-token is treated as ONE NUMBER for the whole
     // table, which covers the 0-dim form (the Heretic NVFP4 build) and any
     // [1]/[1,1] spelling of it.
-    const bool per_row = embed_scale.dim() >= 1
-                      && embed_scale.size(0) == embed_weight_i8.size(0);
+    const bool per_row = fb::rank(embed_scale) >= 1
+                      && fb::weight_sizes(embed_scale)[0] == fb::weight_sizes(embed_weight_i8)[0];
     if (!per_row)
         return (rows * embed_scale.reshape({-1})[0]).to(dtype_);
 
@@ -592,9 +593,9 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
     torch::NoGradGuard ng;
     for (auto& kv : llm->named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
+        if (!t.defined() || fb::weight_bytes(t) == 0) continue;
         if (kv.key().rfind("layers.", 0) != 0) continue;   // only the streamed span
-        bind_inference_tensor(t, at::empty(t.sizes(),
+        bind_inference_tensor(t, at::empty(fb::weight_sizes(t),
                              at::TensorOptions().device(torch::kMeta)
                                                 .dtype(t.scalar_type())));
     }
@@ -750,10 +751,10 @@ ModuleLayout h3_text_resident_layout(const torch::nn::Module& model) {
     std::vector<SlotTensor> tensors;
     std::unordered_set<const c10::StorageImpl*> storage;
     const auto add = [&](const std::string& name, const torch::Tensor& tensor) {
-        if (!tensor.defined() || !tensor.numel() ||
+        if (!tensor.defined() || fb::weight_bytes(tensor) == 0 ||
             !storage.insert(tensor.storage().unsafeGetStorageImpl()).second) return;
-        auto shape = tensor.sizes().vec();
-        if (tensor.storage().nbytes() != tensor.nbytes())
+        auto shape = fb::weight_sizes(tensor);
+        if (tensor.storage().nbytes() != fb::weight_bytes(tensor))
             shape = {static_cast<int64_t>(tensor.storage().nbytes() / tensor.element_size())};
         tensors.push_back({name, tensor.scalar_type(), std::move(shape), 0, 0});
     };

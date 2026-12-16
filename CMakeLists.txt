@@ -672,6 +672,8 @@ set(FB_PLAN_CHECKED_SOURCES
     src/minimax_h3_audio_vae.cpp
     src/minimax_h3_vae.cpp
     src/h3_latent_upscaler.cpp
+    src/minimax_h3_text.cpp
+    src/qwen3_encoder.cpp
 )
 find_program(FB_CLANG_QUERY clang-query)
 if(FB_CLANG_QUERY)

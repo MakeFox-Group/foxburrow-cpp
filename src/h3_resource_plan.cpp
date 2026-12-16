@@ -381,26 +381,40 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         key_layout(key, "text_encoder", prepared->bundle.text_encoder);
         key.flag("stream_text_encoder", tuning.h3_stream_text_encoder);
         key.count("text_prefetch_depth", std::max(1, tuning.h3_text_prefetch_depth));
-        // Equal token counts do not imply equal vision or embedding graphs: the prepared structure, each of
-        // its tensors' sizes.
+        // Equal token counts do not imply equal vision or embedding graphs: the prepared structure. A shown
+        // picture's grid is structure (the vision tower loops over it in plain numbers; the canvas sizes it),
+        // so its sizes and the visual rows they make are key counts; the text pieces and the token count are
+        // symbols.
         key.count("images", static_cast<std::int64_t>(text.images.size()));
+        std::vector<std::vector<plan::PlanSize>> patch_sizes, id_sizes;
         for (std::size_t i = 0; i < text.images.size(); ++i) {
-            (void)request.size("image." + std::to_string(i) + ".grid_h", text.images[i].grid_h);
-            (void)request.size("image." + std::to_string(i) + ".grid_w", text.images[i].grid_w);
-            (void)request.tensor("image." + std::to_string(i) + ".patches", text.images[i].patches);
+            key.count("image." + std::to_string(i) + ".grid_h", text.images[i].grid_h);
+            key.count("image." + std::to_string(i) + ".grid_w", text.images[i].grid_w);
+            patch_sizes.push_back(request.tensor("image." + std::to_string(i) + ".patches", text.images[i].patches, {0, 1}));
         }
         key.count("pieces", static_cast<std::int64_t>(text.pieces.size()));
         for (std::size_t i = 0; i < text.pieces.size(); ++i) {
             key.count("piece." + std::to_string(i) + ".image", text.pieces[i].image);
-            (void)request.tensor("piece." + std::to_string(i) + ".ids", text.pieces[i].ids);
+            id_sizes.push_back(request.tensor("piece." + std::to_string(i) + ".ids", text.pieces[i].ids));
         }
-        (void)request.tensor("positions", text.positions);
-        (void)request.tensor("tags", text.tags);
-        (void)request.tensor("visual_mask", text.visual_mask);
-        (void)request.size("tokens", text.tokens);
-        request.templated = false;   // (the text encoder's code is not on Dims yet: exact tier)
+        const auto position_sizes = request.tensor("positions", text.positions, {0});
+        const auto tag_sizes = request.tensor("tags", text.tags);
+        const auto mask_sizes = request.tensor("visual_mask", text.visual_mask, {0});
+        request.alignment = 512;
+        request.graph_pool = true;
         finish_component(ModelSubkind::H3Text, true, tuning.h3_stream_text_encoder);
-        request.trace = [&](std::span<const plan::Dim>) {
+        request.trace = [&](std::span<const plan::Dim> symbols) {
+            // The prepared text at the symbols' sizes (a plan has no contents).
+            PreparedH3Text meta_text;
+            meta_text.tokens = text.tokens;
+            for (std::size_t i = 0; i < text.images.size(); ++i)
+                meta_text.images.push_back({plan_input(text.images[i].patches, patch_sizes[i], symbols),
+                                            text.images[i].grid_h, text.images[i].grid_w});
+            for (std::size_t i = 0; i < text.pieces.size(); ++i)
+                meta_text.pieces.push_back({plan_input(text.pieces[i].ids, id_sizes[i], symbols), text.pieces[i].image});
+            meta_text.positions = plan_input(text.positions, position_sizes, symbols);
+            meta_text.tags = plan_input(text.tags, tag_sizes, symbols);
+            meta_text.visual_mask = plan_input(text.visual_mask, mask_sizes, symbols);
             torch::NoGradGuard no_grad;
             StageResourcePlan plan;
             plan.representation = op + ":prepared";
@@ -424,7 +438,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             plan.resident_load_layouts.push_back({"h3-text", resident_layout.hash, resident_layout.bytes});
             std::vector<Storage> blocks;
             for (const auto& layer : *model->llm->layers) { Storage block; block.module(*layer); blocks.push_back(std::move(block)); }
-            const auto output = model->encode(text);
+            const auto output = model->encode(meta_text);
             auto resident = fb::draft_of(plan);
             fb::finish_trace(resident, trace, {output.states, output.tags});
             // Ring loaders never seed the execution workspace with resident scale-conversion buffers. Trace
@@ -434,7 +448,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             {
                 MetaOperatorPlanningScope forward_operators(card.cuda_index(), streamed_plan, workspace);
                 MetaAllocationTraceScope forward_trace(512, true);
-                const auto streamed_output = model->encode(text);
+                const auto streamed_output = model->encode(meta_text);
                 streamed_workspace = fb::draft_of(streamed_plan);
                 fb::finish_trace(*streamed_workspace, forward_trace, {streamed_output.states, streamed_output.tags});
             }

@@ -49,6 +49,7 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/h3_vdn.hpp"
 #include "foxburrow/h3_veda.hpp"
+#include "foxburrow/plan_dim.hpp"
 
 #include <torch/torch.h>
 
@@ -62,6 +63,9 @@
 #include <vector>
 
 namespace foxburrow {
+
+// One run of the packed sequence with its adaLN modulation row (timestep row * modalities + modality).
+struct H3RowSegment { plan::Dim start, stop; int64_t row = 0; };
 
 class Weights;
 class ModelSource;
@@ -281,7 +285,7 @@ struct H3DiTBlockImpl : torch::nn::Cloneable<H3DiTBlockImpl> {
     // running state (the first-block cache holds the first block's input and
     // output).
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& t_emb,
-                          const std::vector<std::array<int64_t, 3>>& segs,
+                          const std::vector<H3RowSegment>& segs,
                           const std::vector<torch::Tensor>& rope,
                           const torch::Tensor& row_map,
                           const torch::Tensor& silu_temb = {},
@@ -515,13 +519,14 @@ struct MinimaxH3Pack {
     // Modality slots, in the CHECKPOINT's order.
     enum Tag : int64_t { kTagVideo = 0, kTagText = 1, kTagAudio = 2 };
 
-    int64_t text_len   = 0;
-    int64_t cond_rows  = 0;   // every conditioning row after the text: keyframes, then references
-    int64_t ref_rows   = 0;   // of those, the ref2va reference rows
-    int64_t audio_rows = 0;
-    int64_t video_rows = 0;
-    int64_t audio_start = 0, video_start = 0, total = 0;
-    int64_t lat_t = 0, lat_h = 0, lat_w = 0, audio_t = 0;
+    // Sizes as Dims: plain numbers in a job, the job's symbols inside a plan trace (plan_dim.hpp).
+    plan::Dim text_len   = 0;
+    plan::Dim cond_rows  = 0;   // every conditioning row after the text: keyframes, then references
+    plan::Dim ref_rows   = 0;   // of those, the ref2va reference rows
+    plan::Dim audio_rows = 0;
+    plan::Dim video_rows = 0;
+    plan::Dim audio_start = 0, video_start = 0, total = 0;
+    plan::Dim lat_t = 0, lat_h = 0, lat_w = 0, audio_t = 0;
     bool    has_visual_cond = false;
     bool    has_audio_cond  = false;
     torch::Tensor position_ids;   // [S, 3] fp64 -> rope
@@ -536,7 +541,8 @@ struct MinimaxH3Pack {
     // it is ruinous: at 22600 rows it materialises SIX 486 MiB fp32 tensors per
     // block, 50 blocks x 20 steps, which is 12000 half-gigabyte allocations a
     // job and several TB of memory traffic that the broadcast form never moves.
-    std::vector<std::array<int64_t, 4>> segments;
+    struct Segment { plan::Dim start, stop; int64_t t_class = 0, tag = 0; };
+    std::vector<Segment> segments;
 
     // `text_tags` is the presentation's per-token modality tag from the text
     // encoder ([L] int64, 1 for prose and 0 for the vision block INCLUDING its
@@ -553,13 +559,20 @@ struct MinimaxH3Pack {
     // spatial grid, packed between the text and the targets; each takes one
     // unit of the time axis, so the target timeline starts that much later
     // (ComfyUI PackedLayout, the `refs` branch).
+    //
+    // `text_run_ends`: the end of each run of the text span (the runs `text_tags` makes), for a plan trace
+    // that declares each run's length as a symbol; empty: the runs' own positions. On a Meta device the
+    // per-row tensors (positions, tags, classes) are made empty at the pack's sizes: a plan has no contents.
     static MinimaxH3Pack build(const MinimaxH3Config& cfg,
-                               const torch::Tensor& text_tags, int64_t text_len,
-                               int64_t lat_t, int64_t lat_h, int64_t lat_w,
-                               int64_t audio_t,
+                               const torch::Tensor& text_tags, plan::Dim text_len,
+                               plan::Dim lat_t, plan::Dim lat_h, plan::Dim lat_w,
+                               plan::Dim audio_t,
                                const std::vector<int64_t>& keyframe_frames,
                                int64_t frame_count, torch::Device device,
-                               const std::vector<std::array<int64_t, 2>>& ref_grids = {});
+                               const std::vector<std::array<plan::Dim, 2>>& ref_grids = {},
+                               const std::vector<plan::Dim>& text_run_ends = {});
+    // The runs of the text span `text_tags` makes, {end, tag} each, as build() finds them.
+    static std::vector<std::array<int64_t, 2>> text_runs(const torch::Tensor& text_tags, int64_t text_len);
 };
 
 // Latent <-> packed-row conversions. Public because the pipeline patchifies the
@@ -568,7 +581,7 @@ struct MinimaxH3Pack {
 torch::Tensor minimax_h3_patchify_video(const torch::Tensor& latent,
                                         const MinimaxH3Config& cfg);
 torch::Tensor minimax_h3_unpatchify_video(const torch::Tensor& rows,
-                                          int64_t t, int64_t h, int64_t w,
+                                          const plan::Dim& t, const plan::Dim& h, const plan::Dim& w,
                                           const MinimaxH3Config& cfg);
 torch::Tensor minimax_h3_pack_audio(const torch::Tensor& latent);
 torch::Tensor minimax_h3_unpack_audio(const torch::Tensor& rows);

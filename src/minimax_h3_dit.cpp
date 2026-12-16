@@ -20,6 +20,7 @@
 #include "foxburrow/fbcache.hpp"         // First-Block-Cache step skipping
 #include "foxburrow/h3_attn_profile.hpp" // sparse-attention feasibility probe
 #include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
 
@@ -40,6 +41,8 @@
 #include <unordered_map>
 
 namespace foxburrow {
+
+using plan::Dim;
 
 namespace {
 
@@ -207,7 +210,7 @@ torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double 
 // arithmetic, in the same order, as the rotation in H3AttentionImpl::forward.
 torch::Tensor h3_rope_split_half(const torch::Tensor& t, const torch::Tensor& c,
                                  const torch::Tensor& sn, int64_t head_dim) {
-    const int64_t half = c.size(-1);
+    const int64_t half = fb::raw_size(c, -1);
     auto out  = torch::empty_like(t);
     auto a    = t.narrow(-1, 0, half);
     auto b    = t.narrow(-1, half, half);
@@ -239,15 +242,15 @@ torch::Tensor h3_rope_split_half(const torch::Tensor& t, const torch::Tensor& c,
 constexpr int64_t kH3RowChunk = 8192;
 template <class RowWise>
 torch::Tensor h3_by_rows(const torch::Tensor& x, RowWise&& op) {
-    const int64_t rows = x.size(0);
-    if (x.dim() != 2 || rows <= kH3RowChunk) return op(x);
+    if (x.dim() != 2) return op(x);
+    const auto rows = fb::dim(x, 0);
+    if (rows <= kH3RowChunk) return op(x);
     torch::Tensor out;
-    for (int64_t at = 0; at < rows; at += kH3RowChunk) {
-        const int64_t count = std::min(kH3RowChunk, rows - at);
-        const auto part = op(x.narrow(0, at, count));
-        if (!out.defined()) out = torch::empty({rows, part.size(1)}, part.options());
-        out.narrow(0, at, count).copy_(part);
-    }
+    fb::plan_chunks("h3_rows", rows, kH3RowChunk, [&](const Dim& at, const Dim& count) {
+        const auto part = op(fb::narrow(x, 0, at, count));
+        if (!out.defined()) out = fb::empty({rows, fb::dim(part, 1)}, part.options());
+        fb::narrow(out, 0, at, count).copy_(part);
+    });
     return out;
 }
 
@@ -269,11 +272,11 @@ void H3AttentionImpl::reset() {
 
 torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
                                        const std::vector<torch::Tensor>& rope) {
-    const int64_t s = x.size(0);
+    const auto s = fb::dim(x, 0);
     const int64_t inner = heads_ * head_dim_;
     // (the w4a8 weight is expanded once for a layer's slices, not per slice)
     const auto project_out = [&](const torch::Tensor& rows) {
-        const auto expanded = rows.dim() == 2 && rows.size(0) > kH3RowChunk
+        const auto expanded = rows.dim() == 2 && fb::dim(rows, 0) > kH3RowChunk
             ? out_proj->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
         return h3_by_rows(rows, [&](const torch::Tensor& part) { return out_proj->forward(part); });
     };
@@ -289,18 +292,17 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         // raw q and k alive through the whole attention, after their normed
         // copies had replaced them (two thirds of 3.1 GiB at 1920x1088).
         const auto expanded = qkv_proj->hold_w4_expanded();
-        for (int64_t at = 0; at < s; at += kH3RowChunk) {
-            const int64_t count = std::min(kH3RowChunk, s - at);
-            const auto part = qkv_proj->forward(x.narrow(0, at, count));
+        fb::plan_chunks("h3_qkv", s, kH3RowChunk, [&](const Dim& at, const Dim& count) {
+            const auto part = qkv_proj->forward(fb::narrow(x, 0, at, count));
             if (!q.defined()) {
-                q = torch::empty({s, inner}, part.options());
-                k = torch::empty({s, inner}, part.options());
-                v = torch::empty({s, inner}, part.options());
+                q = fb::empty({s, inner}, part.options());
+                k = fb::empty({s, inner}, part.options());
+                v = fb::empty({s, inner}, part.options());
             }
-            q.narrow(0, at, count).copy_(part.narrow(-1, 0, inner));
-            k.narrow(0, at, count).copy_(part.narrow(-1, inner, inner));
-            v.narrow(0, at, count).copy_(part.narrow(-1, 2 * inner, inner));
-        }
+            fb::narrow(q, 0, at, count).copy_(part.narrow(-1, 0, inner));
+            fb::narrow(k, 0, at, count).copy_(part.narrow(-1, inner, inner));
+            fb::narrow(v, 0, at, count).copy_(part.narrow(-1, 2 * inner, inner));
+        });
     }
 
     // VDN hybrid attention (h3_vdn.hpp): armed per forward by the pipeline and
@@ -311,20 +313,20 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     const bool use_vdn = vdn && vctx && vctx->enabled && rope.size() == 2 && rope[0].defined();
     torch::Tensor q_raw, k_raw, v_raw;
     if (use_vdn) {
-        q_raw = q.view({s, heads_, head_dim_});
-        k_raw = k.view({s, heads_, head_dim_});
-        v_raw = v.view({s, heads_, head_dim_});
+        q_raw = fb::view(q, {s, heads_, head_dim_});
+        k_raw = fb::view(k, {s, heads_, head_dim_});
+        v_raw = fb::view(v, {s, heads_, head_dim_});
     }
 
     // q/k RMSNorm is PER HEAD (over head_dim), not over the full inner width.
-    q = rms_norm_w(q.view({s, heads_, head_dim_}), q_norm_w, eps_);
-    k = rms_norm_w(k.view({s, heads_, head_dim_}), k_norm_w, eps_);
-    v = v.view({s, heads_, head_dim_});
+    q = rms_norm_w(fb::view(q, {s, heads_, head_dim_}), q_norm_w, eps_);
+    k = rms_norm_w(fb::view(k, {s, heads_, head_dim_}), k_norm_w, eps_);
+    v = fb::view(v, {s, heads_, head_dim_});
 
     if (rope.size() == 2 && rope[0].defined()) {
         // Split-half rope over the FIRST rot_dim channels only; the tail is
         // passed through. rope[] are [S, rot/2] cos/sin.
-        const int64_t half = rope[0].size(-1);
+        const int64_t half = fb::raw_size(rope[0], -1);
         auto c  = rope[0].unsqueeze(1);   // [S,1,half]
         auto sn = rope[1].unsqueeze(1);
         // Write the rotation STRAIGHT into the output with fused multiply-adds
@@ -366,7 +368,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     if (auto* veda = foxburrow::current_h3_veda();
         foxburrow::h3_veda_active(veda) && rope.size() == 2 && rope[0].defined()) {
         auto o = foxburrow::h3_veda_attention(q, k, v, *veda);   // [S, H, D]
-        return project_out(o.reshape({s, inner}));
+        return project_out(fb::reshape(o, {s, inner}));
     }
 
     if (use_vdn) {
@@ -376,7 +378,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         auto r = vdn->forward(x, q, k, v, q_raw, k_raw, v_raw, *vctx);
         auto out = out_proj->forward(r.softmax_flat);
         if (r.linear_rows.defined())
-            out.narrow(0, r.linear_row0, r.linear_rows.size(0)).add_(r.linear_rows);
+            fb::narrow(out, 0, r.linear_row0, fb::dim(r.linear_rows, 0)).add_(r.linear_rows);
         return out;
     }
 
@@ -404,7 +406,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     // kernel is worth writing, not a speedup in itself.
     if (auto* wf = foxburrow::current_h3_attn_profile(); wf && wf->sim_window > 0) {
         if (auto wo = foxburrow::h3_windowed_attention(q, k, v, *wf); wo.defined()) {
-            auto ow = wo.squeeze(0).transpose(0, 1).reshape({s, inner});
+            auto ow = fb::reshape(wo.squeeze(0).transpose(0, 1), {s, inner});
             return out_proj->forward(ow);
         }
     }
@@ -431,7 +433,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
                              "non-edge steps (hybrid; int8 on first/last)");
             });
             o = foxburrow::sage3::attention(q, k, v);
-            o = o.squeeze(0).transpose(0, 1).reshape({s, inner});
+            o = fb::reshape(o.squeeze(0).transpose(0, 1), {s, inner});
             return project_out(o);
         }
     }
@@ -439,7 +441,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     std::call_once(sage_log, [&] {
         spdlog::info("[minimax-h3] attention: sage={} (supported={}, dtype={}, head_dim={}, S={})",
                      want_sage, foxburrow::sage_fp8_supported(q.device()),
-                     c10::toString(q.scalar_type()), head_dim_, s);
+                     c10::toString(q.scalar_type()), head_dim_, s.scalar().as_scalar_argument());
     });
     if (want_sage
         && foxburrow::sage_fp8_supported(q.device())
@@ -449,7 +451,7 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     } else {
         o = foxburrow::managed_attention(q, k, v);
     }
-    o = o.squeeze(0).transpose(0, 1).reshape({s, inner});
+    o = fb::reshape(o.squeeze(0).transpose(0, 1), {s, inner});
     return project_out(o);
 }
 
@@ -481,38 +483,37 @@ torch::Tensor H3AttentionImpl::forward_owned(torch::Tensor& x,
                    && foxburrow::sage_fp8_supported(x.device());
     if (!fp4 && !int8) return fall_back();
 
-    const int64_t s = x.size(0);
+    const auto s = fb::dim(x, 0);
     const int64_t inner = heads_ * head_dim_;
     // Head-major, as both kernels read it; the FP4 one in whole groups of 128
     // tokens, its padding rows zero.
-    const int64_t length = fp4 ? (s + 127) / 128 * 128 : s;
+    const auto length = fp4 ? plan::align_up(s, 128) : s;
     torch::Tensor q, k, v;   // [1, heads, length, head_dim]
     {
         const auto expanded = qkv_proj->hold_w4_expanded();
-        for (int64_t at = 0; at < s; at += kH3RowChunk) {
-            const int64_t count = std::min(kH3RowChunk, s - at);
-            const auto part = qkv_proj->forward(x.narrow(0, at, count));   // [count, 3*inner]
+        fb::plan_chunks("h3_qkv_owned", s, kH3RowChunk, [&](const Dim& at, const Dim& count) {
+            const auto part = qkv_proj->forward(fb::narrow(x, 0, at, count));   // [count, 3*inner]
             if (!q.defined()) {
                 for (auto* target : {&q, &k, &v}) {
-                    *target = torch::empty({1, heads_, length, head_dim_}, part.options());
-                    if (length > s) target->narrow(2, s, length - s).zero_();
+                    *target = fb::empty({1, heads_, length, head_dim_}, part.options());
+                    if (length > s) fb::narrow(*target, 2, s, length - s).zero_();
                 }
             }
             // q/k RMSNorm is PER HEAD (over head_dim), then the rotation, on
             // this slice alone.
-            auto qs = rms_norm_w(part.narrow(-1, 0, inner).view({count, heads_, head_dim_}), q_norm_w, eps_);
-            auto ks = rms_norm_w(part.narrow(-1, inner, inner).view({count, heads_, head_dim_}), k_norm_w, eps_);
+            auto qs = rms_norm_w(fb::view(part.narrow(-1, 0, inner), {count, heads_, head_dim_}), q_norm_w, eps_);
+            auto ks = rms_norm_w(fb::view(part.narrow(-1, inner, inner), {count, heads_, head_dim_}), k_norm_w, eps_);
             if (has_rope) {
-                const auto c = rope[0].narrow(0, at, count).unsqueeze(1);
-                const auto sn = rope[1].narrow(0, at, count).unsqueeze(1);
+                const auto c = fb::narrow(rope[0], 0, at, count).unsqueeze(1);
+                const auto sn = fb::narrow(rope[1], 0, at, count).unsqueeze(1);
                 qs = h3_rope_split_half(qs, c, sn, head_dim_);
                 ks = h3_rope_split_half(ks, c, sn, head_dim_);
             }
-            q.select(0, 0).narrow(1, at, count).copy_(qs.transpose(0, 1));
-            k.select(0, 0).narrow(1, at, count).copy_(ks.transpose(0, 1));
-            v.select(0, 0).narrow(1, at, count).copy_(
-                part.narrow(-1, 2 * inner, inner).view({count, heads_, head_dim_}).transpose(0, 1));
-        }
+            fb::narrow(q.select(0, 0), 1, at, count).copy_(qs.transpose(0, 1));
+            fb::narrow(k.select(0, 0), 1, at, count).copy_(ks.transpose(0, 1));
+            fb::narrow(v.select(0, 0), 1, at, count).copy_(
+                fb::view(part.narrow(-1, 2 * inner, inner), {count, heads_, head_dim_}).transpose(0, 1));
+        });
     }
     x = torch::Tensor{};
 
@@ -521,14 +522,13 @@ torch::Tensor H3AttentionImpl::forward_owned(torch::Tensor& x,
 
     torch::Tensor out;
     const auto expanded = out_proj->hold_w4_expanded();
-    for (int64_t at = 0; at < s; at += kH3RowChunk) {
-        const int64_t count = std::min(kH3RowChunk, s - at);
+    fb::plan_chunks("h3_out_owned", s, kH3RowChunk, [&](const Dim& at, const Dim& count) {
         // This slice token-major: [count, inner].
-        const auto rows = attended.select(0, 0).narrow(1, at, count).transpose(0, 1).reshape({count, inner});
+        const auto rows = fb::reshape(fb::narrow(attended.select(0, 0), 1, at, count).transpose(0, 1), {count, inner});
         const auto part = out_proj->forward(rows);
-        if (!out.defined()) out = torch::empty({s, part.size(1)}, part.options());
-        out.narrow(0, at, count).copy_(part);
-    }
+        if (!out.defined()) out = fb::empty({s, fb::dim(part, 1)}, part.options());
+        fb::narrow(out, 0, at, count).copy_(part);
+    });
     return out;
 }
 
@@ -549,7 +549,7 @@ torch::Tensor H3MLPImpl::forward(const torch::Tensor& x) {
         // once, vs the silu-then-mul_ pair's two launches and three passes.
         // The whole layer per slice of rows (h3_by_rows): fc1's [S, 2*ffn]
         // output and its accumulator are the largest tensors of the forward.
-        const bool sliced = x.dim() == 2 && x.size(0) > kH3RowChunk;
+        const bool sliced = x.dim() == 2 && fb::dim(x, 0) > kH3RowChunk;
         const auto expanded1 = sliced ? fc1->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
         const auto expanded2 = sliced ? fc2->hold_w4_expanded() : nn::LinearImpl::W4Hold{};
         return h3_by_rows(x, [&](const torch::Tensor& part) {
@@ -619,7 +619,7 @@ std::vector<torch::Tensor> H3AdalnProjImpl::forward(const torch::Tensor& t_emb,
         x = x + (lora_scale == 1.0f ? d : d * lora_scale);
     }
 
-    const int64_t m = t_emb.size(0);
+    const int64_t m = fb::raw_size(t_emb, 0);
     x = x.view({m * modalities_, expand_ * hidden_});
     return x.chunk(expand_, -1);
 }
@@ -683,20 +683,21 @@ namespace {
 // One invocation owns the per-token adaLN row indices used by every block.
 // Timesteps that coincide can share a modulation row, so the mapping is built
 // from this forward's resolved segments. Tokens outside all segments read row 0.
-torch::Tensor seg_row_map(const std::vector<std::array<int64_t, 3>>& segs,
-                          int64_t tokens, torch::Device dev) {
-    if (dev.is_meta()) return torch::empty({tokens}, torch::TensorOptions().dtype(torch::kInt).device(dev));
-    auto cpu = torch::zeros({tokens}, torch::kInt);
+torch::Tensor seg_row_map(const std::vector<H3RowSegment>& segs,
+                          const Dim& tokens, torch::Device dev) {
+    if (dev.is_meta()) return fb::empty({tokens}, torch::TensorOptions().dtype(torch::kInt).device(dev));
+    const auto n = tokens.value();
+    auto cpu = torch::zeros({n}, torch::kInt);
     auto* p = cpu.data_ptr<int>();
     for (const auto& sg : segs)
-        for (int64_t i = sg[0]; i < sg[1] && i < tokens; ++i)
-            p[i] = static_cast<int>(sg[2]);
+        for (int64_t i = sg.start.value(); i < sg.stop.value() && i < n; ++i)
+            p[i] = static_cast<int>(sg.row);
     return transfer_prepared_tensor(cpu, dev);
 }
 }  // namespace
 
 torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& t_emb,
-                                      const std::vector<std::array<int64_t, 3>>& segs,
+                                      const std::vector<H3RowSegment>& segs,
                                       const std::vector<torch::Tensor>& rope,
                                       const torch::Tensor& row_map,
                                       const torch::Tensor& silu_temb,
@@ -709,7 +710,7 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
     // Eagerly casting all six launched four unused conversions per row/block.
     // The CPU reference still requests scale and shift through the same cache.
     std::vector<std::array<torch::Tensor, 6>> row_cache(
-        static_cast<std::size_t>(m[0].size(0)));
+        static_cast<std::size_t>(fb::raw_size(m[0], 0)));
     auto row_for = [&](int64_t r, std::size_t component) -> const torch::Tensor& {
         auto& slot = row_cache[static_cast<std::size_t>(r)][component];
         if (!slot.defined()) slot = m[component][r].to(dt);
@@ -727,8 +728,8 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
                                                m[1], m[0], row_map)
         : [&]{ auto t = rms_norm_w(x_in, norm1_w, cfg_.norm_eps);
                for (const auto& s : segs) {
-                   t.narrow(0, s[0], s[1] - s[0])
-                    .mul_(1.0 + row_for(s[2], 1)).add_(row_for(s[2], 0));
+                   fb::narrow(t, 0, s.start, s.stop - s.start)
+                    .mul_(1.0 + row_for(s.row, 1)).add_(row_for(s.row, 0));
                } return t; }();
     // The normed input is the attention's to use up (it is done with it after
     // the projection), and the residuals go into the running state itself
@@ -736,8 +737,8 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
     auto attn_out = attn->forward_owned(h, rope);
     auto x = consume_input ? x_in : x_in.clone();
     for (const auto& s : segs) {
-        x.narrow(0, s[0], s[1] - s[0])
-         .addcmul_(attn_out.narrow(0, s[0], s[1] - s[0]), row_for(s[2], 2));
+        fb::narrow(x, 0, s.start, s.stop - s.start)
+         .addcmul_(fb::narrow(attn_out, 0, s.start, s.stop - s.start), row_for(s.row, 2));
     }
 
     h = (x.is_cuda() || x.is_meta())
@@ -745,13 +746,13 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
                                                m[4], m[3], row_map)
         : [&]{ auto t = rms_norm_w(x, norm2_w, cfg_.norm_eps);
                for (const auto& s : segs) {
-                   t.narrow(0, s[0], s[1] - s[0])
-                    .mul_(1.0 + row_for(s[2], 4)).add_(row_for(s[2], 3));
+                   fb::narrow(t, 0, s.start, s.stop - s.start)
+                    .mul_(1.0 + row_for(s.row, 4)).add_(row_for(s.row, 3));
                } return t; }();
     auto ff = mlp->forward(h);
     for (const auto& s : segs) {
-        x.narrow(0, s[0], s[1] - s[0])
-         .addcmul_(ff.narrow(0, s[0], s[1] - s[0]), row_for(s[2], 5));
+        fb::narrow(x, 0, s.start, s.stop - s.start)
+         .addcmul_(fb::narrow(ff, 0, s.start, s.stop - s.start), row_for(s.row, 5));
     }
     return x;
 }
@@ -803,7 +804,7 @@ torch::Tensor MinimaxH3DiTImpl::t_embed(const torch::Tensor& t_norm) {
     // Fractional-index lerp into the curve table. Clamping i0 to grid-2 keeps
     // t=1.0 on the last interval rather than reading past the end.
     auto table = adaln_t_table;
-    const int64_t grid = table.size(0);
+    const int64_t grid = fb::raw_size(table, 0);
     auto pos = t_norm.clamp(0.0, 1.0) * static_cast<double>(grid - 1);
     auto i0 = pos.floor().to(torch::kLong).clamp_max(grid - 2);
     auto frac = (pos - i0.to(pos.dtype())).unsqueeze(1);
@@ -813,7 +814,7 @@ torch::Tensor MinimaxH3DiTImpl::t_embed(const torch::Tensor& t_norm) {
 }
 
 torch::Tensor MinimaxH3DiTImpl::refine_text(const torch::Tensor& text_states) {
-    if (text_states.size(-1) == cfg_.hidden) return text_states;
+    if (fb::raw_size(text_states, -1) == cfg_.hidden) return text_states;
     auto x = condition_proj->forward(text_states);
     for (auto& b : refiner_) x = b->forward(x);
     return rms_norm_w(x, refiner_final_norm_w, cfg_.final_norm_eps);
@@ -1253,7 +1254,7 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
             if (worst > 1e-6 && worst <= 1.0 / 256.0) {
                 spdlog::info("[minimax-h3] rope.inv_freq is a rounded 10000^(-k/{}) (worst {:.2e} relative): "
                              "the exact values are used", n, worst);
-                exact_f32 = exact.to(torch::kFloat32).reshape(stored.sizes());
+                exact_f32 = fb::reshape(exact.to(torch::kFloat32), fb::shape(stored));
             } else if (worst > 1.0 / 256.0) {
                 spdlog::warn("[minimax-h3] rope.inv_freq is not 10000^(-k/{}) (worst {:.2e} relative): "
                              "the checkpoint's own values are used", n, worst);
@@ -1324,119 +1325,141 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
                                  " tensors missing from the checkpoint");
 }
 
+std::vector<std::array<int64_t, 2>> MinimaxH3Pack::text_runs(const torch::Tensor& text_tags, int64_t text_len) {
+    // {end, tag} per run. Text rows carry per-token modality tags: a vision block's pad rows (tag 0 in the
+    // encoder's presentation) are video, everything else text.
+    std::vector<std::array<int64_t, 2>> runs;
+    if (text_len <= 0) return runs;
+    if (!text_tags.defined() || text_tags.numel() != text_len) return {{text_len, kTagText}};
+    auto host = text_tags.to(torch::kCPU).contiguous().to(torch::kLong);
+    const auto* t = host.data_ptr<int64_t>();
+    const auto tag_of = [&](int64_t i) -> int64_t { return t[i] == 0 ? kTagVideo : kTagText; };
+    for (int64_t i = 0; i < text_len;) {
+        int64_t j = i + 1;
+        while (j < text_len && tag_of(j) == tag_of(i)) ++j;
+        runs.push_back({j, tag_of(i)});
+        i = j;
+    }
+    return runs;
+}
+
 MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
-                                   const torch::Tensor& text_tags, int64_t text_len,
-                                   int64_t lat_t, int64_t lat_h, int64_t lat_w,
-                                   int64_t audio_t,
+                                   const torch::Tensor& text_tags, Dim text_len,
+                                   Dim lat_t, Dim lat_h, Dim lat_w,
+                                   Dim audio_t,
                                    const std::vector<int64_t>& keyframe_frames,
                                    int64_t frame_count, torch::Device device,
-                                   const std::vector<std::array<int64_t, 2>>& ref_grids) {
+                                   const std::vector<std::array<Dim, 2>>& ref_grids,
+                                   const std::vector<Dim>& text_run_ends) {
     MinimaxH3Pack p;
-    // References pack between the text and the targets, one time unit each, so
-    // the target timeline (and a keyframe's anchor on it) starts after them.
-    const double origin = static_cast<double>(text_len) + static_cast<double>(ref_grids.size());
-    auto [frame, w_axis] = frame_grid(lat_h, lat_w, cfg.patch_h, cfg.patch_w);
-    const int64_t frame_rows = frame.size(0);
-    const double w_low  = w_axis[0].item<double>();
-    const double w_high = w_axis[w_axis.size(0) - 1].item<double>();
-
-    std::vector<torch::Tensor> pos;
-    std::vector<int64_t> tags, tcls;
-    auto add_rows = [&](int64_t tag, int64_t tc, int64_t n) {
-        tags.insert(tags.end(), static_cast<std::size_t>(n), tag);
-        tcls.insert(tcls.end(), static_cast<std::size_t>(n), tc);
+    // (sizes in contents -- positions, tags -- need no guard: S1)
+    const auto n = [](const Dim& d) { return d.scalar().as_scalar_argument(); };
+    const auto frame_rows = plan::floordiv(lat_h, cfg.patch_h) * plan::floordiv(lat_w, cfg.patch_w);
+    // Contiguous runs of uniform (t_class, tag), in pack order; an empty run is none, and a run like the one
+    // before it joins it. The text span is the only one that can split, and only where a vision block's pad
+    // tokens change the tag.
+    const auto add_segment = [&](const Dim& start, const Dim& stop, int64_t t_class, int64_t tag) {
+        if (!(stop > start)) return;
+        if (!p.segments.empty() && p.segments.back().t_class == t_class && p.segments.back().tag == tag)
+            p.segments.back().stop = stop;
+        else
+            p.segments.push_back({start, stop, t_class, tag});
     };
 
-    // --- text ---
-    auto g = torch::zeros({text_len, 3}, torch::TensorOptions().dtype(torch::kFloat64));
-    g.index_put_({torch::indexing::Slice(), 0},
-                 torch::arange(text_len, torch::TensorOptions().dtype(torch::kFloat64)));
-    pos.push_back(g);
-    // Text rows run the VIDEO timestep but carry per-token modality tags: a
-    // vision block's pad rows are tagged video, everything else text.
-    add_rows(kTagText, kTVideo, text_len);
-    if (text_tags.defined() && text_tags.numel() == text_len) {
-        auto host = text_tags.to(torch::kCPU).contiguous().to(torch::kLong);
-        const auto* t = host.data_ptr<int64_t>();
-        for (int64_t i = 0; i < text_len; ++i)
-            tags[static_cast<std::size_t>(i)] = (t[i] == 0) ? kTagVideo : kTagText;
+    // --- text: the video timestep, per-run modality tags ---
+    const auto runs = text_runs(text_tags, n(text_len));
+    if (!text_run_ends.empty() && text_run_ends.size() != runs.size())
+        throw std::logic_error("minimax-h3: the declared text runs are not the prompt's");
+    Dim start = 0;
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        const Dim end = !text_run_ends.empty() ? text_run_ends[i] : i + 1 == runs.size() ? text_len : Dim(runs[i][0]);
+        if (n(end) != runs[i][0]) throw std::logic_error("minimax-h3: the declared text runs are not the prompt's");
+        add_segment(start, end, kTVideo, runs[i][1]);
+        start = end;
     }
     p.text_len = text_len;
 
     // --- fl2va keyframe conditioning rows ---
-    // The first frame anchors at t = text_len; the last anchors at the END of
-    // the video span minus one rescale step, so the model reads it as temporally
-    // coincident with the final latent frame rather than as one frame past it.
-    auto spans = video_t_spans(lat_t);
-    double span_sum = 0.0;
-    for (double s : spans) span_sum += s;
     for (int64_t pixel_index : keyframe_frames) {
-        double cond_t;
-        if (pixel_index == 0) {
-            cond_t = origin;
-        } else if (frame_count > 0 && pixel_index == frame_count - 1) {
-            cond_t = origin + span_sum - kFrameRescale;
-        } else {
+        if (pixel_index != 0 && !(frame_count > 0 && pixel_index == frame_count - 1))
             throw std::runtime_error(
                 "minimax-h3: only the first and last frame can anchor a keyframe "
                 "(asked for pixel index " + std::to_string(pixel_index) + " of " +
                 std::to_string(frame_count) + ")");
-        }
-        auto kg = nn::construction_empty({frame_rows, 3}, torch::TensorOptions().dtype(torch::kFloat64));
-        kg.index_put_({torch::indexing::Slice(), 0}, cond_t);
-        kg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, frame);
-        pos.push_back(kg);
-        add_rows(kTagVideo, kTVisualCond, frame_rows);
         p.cond_rows += frame_rows;
     }
-
-    // --- ref2va reference pictures ---
-    // One block each, on the picture's own area-normalised grid, all rows at
-    // the block's place on the time axis. Video modality, pinned like a
-    // keyframe: a reference is never denoised.
-    for (std::size_t i = 0; i < ref_grids.size(); ++i) {
-        auto ref_frame = frame_grid(ref_grids[i][0], ref_grids[i][1], cfg.patch_h, cfg.patch_w).first;
-        const int64_t rows = ref_frame.size(0);
-        auto rg = nn::construction_empty({rows, 3}, torch::TensorOptions().dtype(torch::kFloat64));
-        rg.index_put_({torch::indexing::Slice(), 0}, static_cast<double>(text_len) + static_cast<double>(i));
-        rg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, ref_frame);
-        pos.push_back(rg);
-        add_rows(kTagVideo, kTVisualCond, rows);
+    // --- ref2va reference pictures: one block each, on the picture's own grid ---
+    for (const auto& grid : ref_grids) {
+        const auto rows = plan::floordiv(grid[0], cfg.patch_h) * plan::floordiv(grid[1], cfg.patch_w);
         p.cond_rows += rows;
         p.ref_rows += rows;
     }
     p.has_visual_cond = p.cond_rows > 0;
-
-    const double cursor = origin;
+    add_segment(text_len, text_len + p.cond_rows, kTVisualCond, kTagVideo);
 
     // --- target audio, then target video: always the last two segments ---
     p.audio_start = text_len + p.cond_rows;
-    pos.push_back(audio_grid(cursor, audio_t, w_low, w_high));
-    add_rows(kTagAudio, kTAudio, audio_t * 2);
     p.audio_rows = audio_t * 2;
-
+    add_segment(p.audio_start, p.audio_start + p.audio_rows, kTAudio, kTagAudio);
     p.video_start = p.audio_start + p.audio_rows;
-    pos.push_back(video_grid(lat_t, frame, cursor));
     p.video_rows = lat_t * frame_rows;
-    add_rows(kTagVideo, kTVideo, p.video_rows);
-
-    // Contiguous runs of uniform (t_class, tag). The text span is the only one
-    // that can split, and only where a vision block's pad tokens change the tag.
-    for (std::size_t i = 0; i < tags.size();) {
-        std::size_t j = i + 1;
-        while (j < tags.size() && tags[j] == tags[i] && tcls[j] == tcls[i]) ++j;
-        p.segments.push_back({static_cast<int64_t>(i), static_cast<int64_t>(j),
-                              tcls[i], tags[i]});
-        i = j;
-    }
+    add_segment(p.video_start, p.video_start + p.video_rows, kTVideo, kTagVideo);
 
     p.total   = p.text_len + p.cond_rows + p.audio_rows + p.video_rows;
     p.lat_t   = lat_t;
     p.lat_h   = lat_h;
     p.lat_w   = lat_w;
     p.audio_t = audio_t;
-    p.position_ids = torch::cat(pos);   // stays on the host; rope moves it once
+
     const auto lo = torch::TensorOptions().dtype(torch::kLong);
+    if (device.is_meta()) {
+        p.position_ids = fb::empty({p.total, 3}, torch::TensorOptions().dtype(torch::kFloat64).device(device));
+        p.mod_tag = fb::empty({p.total}, lo.device(device));
+        p.t_class = fb::empty({p.total}, lo.device(device));
+        return p;
+    }
+
+    // Positions. References pack between the text and the targets, one time unit each, so the target
+    // timeline (and a keyframe's anchor on it) starts after them.
+    const double origin = static_cast<double>(n(text_len)) + static_cast<double>(ref_grids.size());
+    auto [frame, w_axis] = frame_grid(n(lat_h), n(lat_w), cfg.patch_h, cfg.patch_w);
+    const double w_low  = w_axis[0].item<double>();
+    const double w_high = w_axis[w_axis.size(0) - 1].item<double>();
+    std::vector<torch::Tensor> pos;
+    auto g = torch::zeros({n(text_len), 3}, torch::TensorOptions().dtype(torch::kFloat64));
+    g.index_put_({torch::indexing::Slice(), 0},
+                 torch::arange(n(text_len), torch::TensorOptions().dtype(torch::kFloat64)));
+    pos.push_back(g);
+    // The first frame anchors at t = text_len; the last anchors at the END of the video span minus one
+    // rescale step, so the model reads it as temporally coincident with the final latent frame rather than
+    // as one frame past it.
+    double span_sum = 0.0;
+    for (double sp : video_t_spans(n(lat_t))) span_sum += sp;
+    for (int64_t pixel_index : keyframe_frames) {
+        const double cond_t = pixel_index == 0 ? origin : origin + span_sum - kFrameRescale;
+        auto kg = nn::construction_empty({frame.size(0), 3}, torch::TensorOptions().dtype(torch::kFloat64));
+        kg.index_put_({torch::indexing::Slice(), 0}, cond_t);
+        kg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, frame);
+        pos.push_back(kg);
+    }
+    // A reference: all its rows at the block's place on the time axis, on its own area-normalised grid.
+    for (std::size_t i = 0; i < ref_grids.size(); ++i) {
+        auto ref_frame = frame_grid(n(ref_grids[i][0]), n(ref_grids[i][1]), cfg.patch_h, cfg.patch_w).first;
+        auto rg = nn::construction_empty({ref_frame.size(0), 3}, torch::TensorOptions().dtype(torch::kFloat64));
+        rg.index_put_({torch::indexing::Slice(), 0}, static_cast<double>(n(text_len)) + static_cast<double>(i));
+        rg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, ref_frame);
+        pos.push_back(rg);
+    }
+    pos.push_back(audio_grid(origin, n(audio_t), w_low, w_high));
+    pos.push_back(video_grid(n(lat_t), frame, origin));
+    p.position_ids = torch::cat(pos);   // stays on the host; rope moves it once
+    // The per-row maps, from the runs.
+    std::vector<int64_t> tags(static_cast<std::size_t>(n(p.total)), kTagText), tcls(tags.size(), kTVideo);
+    for (const auto& sg : p.segments)
+        for (int64_t r = n(sg.start); r < n(sg.stop); ++r) {
+            tags[static_cast<std::size_t>(r)] = sg.tag;
+            tcls[static_cast<std::size_t>(r)] = sg.t_class;
+        }
     p.mod_tag = transfer_prepared_tensor(torch::tensor(tags, lo), device);
     p.t_class = transfer_prepared_tensor(torch::tensor(tcls, lo), device);
     return p;
@@ -1445,34 +1468,36 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
 // ---------------------------------------------------------------------------
 torch::Tensor minimax_h3_patchify_video(const torch::Tensor& latent,
                                         const MinimaxH3Config& cfg) {
-    const int64_t b = latent.size(0), c = latent.size(1);
+    const auto b = fb::dim(latent, 0), c = fb::dim(latent, 1);
     const int64_t pt = cfg.patch_t, ph = cfg.patch_h, pw = cfg.patch_w;
-    const int64_t t = latent.size(2) / pt, h = latent.size(3) / ph, w = latent.size(4) / pw;
-    auto x = latent.reshape({b, c, t, pt, h, ph, w, pw});
+    const auto t = plan::floordiv(fb::dim(latent, 2), pt), h = plan::floordiv(fb::dim(latent, 3), ph),
+               w = plan::floordiv(fb::dim(latent, 4), pw);
+    auto x = fb::reshape(latent, {b, c, t, pt, h, ph, w, pw});
     x = x.permute({0, 2, 4, 6, 1, 3, 5, 7});          // nctrhpwq -> nthwcrpq
-    return x.reshape({b * t * h * w, c * pt * ph * pw});
+    return fb::reshape(x, {b * t * h * w, c * pt * ph * pw});
 }
 
 torch::Tensor minimax_h3_unpatchify_video(const torch::Tensor& rows,
-                                          int64_t t, int64_t h, int64_t w,
+                                          const Dim& t, const Dim& h, const Dim& w,
                                           const MinimaxH3Config& cfg) {
     const int64_t c = cfg.latents_dim;
     const int64_t pt = cfg.patch_t, ph = cfg.patch_h, pw = cfg.patch_w;
-    auto x = rows.reshape({-1, t, h, w, c, pt, ph, pw});
+    const auto batch = plan::floordiv(fb::numel(rows), t * h * w * (c * pt * ph * pw));
+    auto x = fb::reshape(rows, {batch, t, h, w, c, pt, ph, pw});
     x = x.permute({0, 4, 1, 5, 2, 6, 3, 7});          // nthwcrpq -> nctrhpwq
-    return x.reshape({-1, c, t * pt, h * ph, w * pw});
+    return fb::reshape(x, {batch, c, t * pt, h * ph, w * pw});
 }
 
 torch::Tensor minimax_h3_pack_audio(const torch::Tensor& latent) {
     // [1, C, ch, T] -> [ch*T, C], channel-major (ch0 t0..T-1, then ch1).
-    const int64_t c = latent.size(1), ch = latent.size(2), t = latent.size(3);
-    return latent[0].permute({1, 2, 0}).reshape({ch * t, c});
+    const auto c = fb::dim(latent, 1), ch = fb::dim(latent, 2), t = fb::dim(latent, 3);
+    return fb::reshape(latent[0].permute({1, 2, 0}), {ch * t, c});
 }
 
 torch::Tensor minimax_h3_unpack_audio(const torch::Tensor& rows) {
     constexpr int64_t ch = MinimaxH3Geom::kAudioChannels;
-    const int64_t t = rows.size(0) / ch;
-    return rows.reshape({ch, t, rows.size(-1)}).permute({2, 0, 1}).unsqueeze(0);
+    const auto t = plan::floordiv(fb::dim(rows, 0), ch);
+    return fb::reshape(rows, {ch, t, fb::dim(rows, -1)}).permute({2, 0, 1}).unsqueeze(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,8 +1584,8 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // Only built when an adaLN LoRA is actually attached — it is pure overhead
     // otherwise, and the grid is not loaded at all in that case.
     torch::Tensor silu_temb;
-    if (adaln_curve_grid_.defined() && adaln_curve_grid_.numel() > 0) {
-        const int64_t n = adaln_curve_grid_.size(0);
+    if (adaln_curve_grid_.defined() && fb::numel(adaln_curve_grid_) > 0) {
+        const int64_t n = fb::raw_size(adaln_curve_grid_, 0);
         std::vector<torch::Tensor> rows;
         rows.reserve(unique_t.size());
         for (double t : unique_t) {
@@ -1579,11 +1604,10 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // [timestep_row * modalities + modality], and every row of a segment shares
     // both — so one index per run, resolved on the host, replaces a per-token
     // gather of six [S, hidden] tensors per block.
-    std::vector<std::array<int64_t, 3>> segs;
+    std::vector<H3RowSegment> segs;
     segs.reserve(pack.segments.size());
     for (const auto& sg : pack.segments)
-        segs.push_back({sg[0], sg[1],
-                        row_of[static_cast<std::size_t>(sg[2])] * 3 + sg[3]});
+        segs.push_back({sg.start, sg.stop, row_of[static_cast<std::size_t>(sg.t_class)] * 3 + sg.tag});
 
     // ---- embed -----------------------------------------------------------
     auto video_rows = minimax_h3_patchify_video(video_latent.to(torch::kFloat32), cfg_);
@@ -1595,16 +1619,13 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     auto video_embed = video_patch_proj->forward(all_video_rows).to(dtype);
     auto audio_embed = audio_patch_proj->forward(audio_rows).to(dtype);
 
-    auto h = nn::construction_empty({pack.total, cfg_.hidden},
-                          torch::TensorOptions().dtype(dtype).device(device));
-    using torch::indexing::Slice;
-    h.index_put_({Slice(0, pack.text_len)}, text_states);
+    auto h = fb::empty({pack.total, cfg_.hidden}, torch::TensorOptions().dtype(dtype).device(device));
+    // (each span written in place: a copy into a narrowed view is what index_put_ with a slice did)
+    fb::narrow(h, 0, 0, pack.text_len).copy_(text_states);
     if (pack.cond_rows > 0)
-        h.index_put_({Slice(pack.text_len, pack.text_len + pack.cond_rows)},
-                     video_embed.narrow(0, 0, pack.cond_rows));
-    h.index_put_({Slice(pack.audio_start, pack.audio_start + pack.audio_rows)}, audio_embed);
-    h.index_put_({Slice(pack.video_start, pack.video_start + pack.video_rows)},
-                 video_embed.narrow(0, pack.cond_rows, pack.video_rows));
+        fb::narrow(h, 0, pack.text_len, pack.cond_rows).copy_(fb::narrow(video_embed, 0, 0, pack.cond_rows));
+    fb::narrow(h, 0, pack.audio_start, pack.audio_rows).copy_(audio_embed);
+    fb::narrow(h, 0, pack.video_start, pack.video_rows).copy_(fb::narrow(video_embed, 0, pack.cond_rows, pack.video_rows));
 
     // ---- blocks ----------------------------------------------------------
     const auto row_map = seg_row_map(segs, pack.total, device);
@@ -1750,25 +1771,27 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // of twice the running state's size each (4 GiB at 146k tokens).
     auto normed = rms_norm_w(h, final_norm_w, cfg_.final_norm_eps);
     h = torch::Tensor{};
-    const auto head = [&](nn::Linear& out, int64_t start, int64_t rows, int64_t row) {
+    const auto head = [&](nn::Linear& out, const Dim& start, const Dim& rows, int64_t row) {
         const auto gain = 1.0 + scale[row].to(torch::kFloat32);
         const auto offset = shift[row].to(torch::kFloat32);
+        const auto run = [&](const Dim& at, const Dim& count) {
+            return out->forward(fb::narrow(normed, 0, start + at, count).to(torch::kFloat32) * gain + offset);
+        };
+        if (rows <= kH3RowChunk) return run(Dim(0), rows);
         torch::Tensor result;
-        for (int64_t at = 0; at < rows; at += kH3RowChunk) {
-            const int64_t count = std::min(kH3RowChunk, rows - at);
-            const auto part = out->forward(normed.narrow(0, start + at, count).to(torch::kFloat32) * gain + offset);
-            if (rows <= kH3RowChunk) return part;
-            if (!result.defined()) result = torch::empty({rows, part.size(1)}, part.options());
-            result.narrow(0, at, count).copy_(part);
-        }
+        fb::plan_chunks("h3_head", rows, kH3RowChunk, [&](const Dim& at, const Dim& count) {
+            const auto part = run(at, count);
+            if (!result.defined()) result = fb::empty({rows, fb::dim(part, 1)}, part.options());
+            fb::narrow(result, 0, at, count).copy_(part);
+        });
         return result;
     };
     auto v = head(video_out, pack.video_start, pack.video_rows, vrow);
     auto a = head(audio_out, pack.audio_start, pack.audio_rows, arow);
 
     auto video_o = minimax_h3_unpatchify_video(v, pack.lat_t,
-                                               pack.lat_h / cfg_.patch_h,
-                                               pack.lat_w / cfg_.patch_w, cfg_);
+                                               plan::floordiv(pack.lat_h, cfg_.patch_h),
+                                               plan::floordiv(pack.lat_w, cfg_.patch_w), cfg_);
     auto audio_o = minimax_h3_unpack_audio(a);
 
     // Convert the audio velocity back to the CARRIED variable the sampler

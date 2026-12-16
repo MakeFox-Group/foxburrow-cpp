@@ -705,6 +705,9 @@ void RuleCall::require(const Dim& a, Relation rel, const Dim& b, const char* why
 
 bool RuleCall::decide(const Dim& a, Relation rel, const Dim& b) { return compare(a, b, rel, op.data()); }
 
+PlanTracePause::PlanTracePause() : previous_(std::move(recording_state)) { recording_state.reset(); }
+PlanTracePause::~PlanTracePause() { recording_state = std::move(previous_); }
+
 void stash_shape(std::string_view op, const Shape& shape) {
     if (!recording_state) return;
     bool symbolic = false;

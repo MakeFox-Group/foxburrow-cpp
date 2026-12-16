@@ -74,8 +74,15 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
         preparer = k.preparer;
     }
     // (prepared outside the lock: preparing a convolution queries cuDNN; two threads preparing one geometry
-    // at once both prepare, and the operators' own caches share the result)
-    auto prepared = std::make_shared<const PreparedUse>(preparer(cuda_index, geometry, flags));
+    // at once both prepare, and the operators' own caches share the result. The preparation's own Meta
+    // tensors and operators are not the plan's: neither the allocator trace nor the recording PlanTrace
+    // sees them.)
+    std::shared_ptr<const PreparedUse> prepared;
+    {
+        MetaAllocationTracePause allocations;
+        PlanTracePause operators;
+        prepared = std::make_shared<const PreparedUse>(preparer(cuda_index, geometry, flags));
+    }
     std::lock_guard lock(registry_mutex);
     auto& k = *registry().at(kind);
     if (const auto* hit = k.prepared.find(key)) return *hit;

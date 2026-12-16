@@ -40,8 +40,12 @@ struct PreparedUse {
 using UsePreparer = std::function<PreparedUse(int cuda_index, std::span<const std::int64_t> geometry,
                                               std::span<const std::int64_t> flags)>;
 
+// The calling thread's state a preparation depends on besides geometry and flags (convolution: whether a
+// cuDNN measuring scope is open), made part of the cache key so one state's result never serves another.
+using UseContext = std::function<std::int64_t()>;
+
 // Registered once per kind at startup (install_* functions of each operator).
-void register_operator_kind(const std::string& kind, UsePreparer preparer);
+void register_operator_kind(const std::string& kind, UsePreparer preparer, UseContext context = {});
 bool operator_kind_registered(const std::string& kind);
 
 // The cache: the prepared operator for (kind, card, geometry, flags).

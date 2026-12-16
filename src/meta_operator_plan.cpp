@@ -1,5 +1,6 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/sage_attention.hpp"
 #include "foxburrow/convolution_plan.hpp"
@@ -393,7 +394,9 @@ void install_meta_operator_planning() {
         "aten", c10::DispatchKey::Meta, __FILE__, __LINE__);
     static std::once_flag installed;
     std::call_once(installed, [] {
-        plan::register_operator_kind("convolution", prepare_convolution_use);
+        // (prepare_convolution keys its own cache on the measuring scope; so does the operator cache)
+        plan::register_operator_kind("convolution", prepare_convolution_use,
+                                     [] { return std::int64_t{kernel_tuning::measuring() && kernel_tuning::active()}; });
         register_attention_use();
         nvfp4::register_nvfp4_use();
         register_sage_use();

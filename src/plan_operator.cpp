@@ -18,12 +18,14 @@ constexpr std::size_t kEntriesPerKind = 4096;
 
 struct CacheKey {
     int cuda = -1;
+    std::int64_t context = 0;
     std::vector<std::int64_t> geometry, flags;
     bool operator==(const CacheKey&) const = default;
 };
 struct CacheKeyHash {
     std::size_t operator()(const CacheKey& k) const noexcept {
-        std::uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(k.cuda);
+        std::uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(k.cuda)
+                        ^ (static_cast<std::uint64_t>(k.context) << 32);
         const auto mix = [&](std::int64_t v) {
             h ^= static_cast<std::uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         };
@@ -36,6 +38,7 @@ struct CacheKeyHash {
 
 struct Kind {
     UsePreparer preparer;
+    UseContext context;
     LruMap<CacheKey, std::shared_ptr<const PreparedUse>, CacheKeyHash> prepared{kEntriesPerKind};
 };
 
@@ -47,12 +50,13 @@ std::unordered_map<std::string, std::unique_ptr<Kind>>& registry() {
 
 }  // namespace
 
-void register_operator_kind(const std::string& kind, UsePreparer preparer) {
+void register_operator_kind(const std::string& kind, UsePreparer preparer, UseContext context) {
     std::lock_guard lock(registry_mutex);
     auto& slot = registry()[kind];
     if (slot) throw std::logic_error("plan: operator kind " + kind + " registered twice");
     slot = std::make_unique<Kind>();
     slot->preparer = std::move(preparer);
+    slot->context = std::move(context);
 }
 
 bool operator_kind_registered(const std::string& kind) {
@@ -63,13 +67,14 @@ bool operator_kind_registered(const std::string& kind) {
 std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda_index,
                                                std::span<const std::int64_t> geometry,
                                                std::span<const std::int64_t> flags) {
-    CacheKey key{cuda_index, {geometry.begin(), geometry.end()}, {flags.begin(), flags.end()}};
+    CacheKey key{cuda_index, 0, {geometry.begin(), geometry.end()}, {flags.begin(), flags.end()}};
     UsePreparer preparer;
     {
         std::lock_guard lock(registry_mutex);
         const auto it = registry().find(kind);
         if (it == registry().end()) throw std::logic_error("plan: operator kind " + kind + " is not registered");
         auto& k = *it->second;
+        if (k.context) key.context = k.context();
         if (const auto* hit = k.prepared.find(key)) return *hit;
         preparer = k.preparer;
     }

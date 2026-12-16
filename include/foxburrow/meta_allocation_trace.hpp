@@ -84,6 +84,8 @@ public:
     std::size_t graph_pool_bytes() const noexcept;
     // A number no other scope of this process has: the scope's body in a PlanTrace (plan_trace.hpp).
     std::uint64_t serial() const noexcept;
+    std::size_t alignment() const noexcept;
+    bool graph_pool() const noexcept;
 private:
     std::shared_ptr<MetaAllocationTraceState> previous_, state_;
 };

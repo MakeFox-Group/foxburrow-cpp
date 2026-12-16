@@ -579,10 +579,10 @@ const std::vector<RegionRecord>& PlanTrace::regions() const noexcept { return st
 const std::vector<std::string>& PlanTrace::names() const noexcept { return state_->names; }
 const std::vector<TraceBody>& PlanTrace::bodies() const noexcept { return state_->bodies; }
 std::uint32_t PlanTrace::body_of(const MetaAllocationTraceScope& scope) {
-    // (a scope that has allocated nothing yet: its alignment and pool never matter, it has no events)
+    // (a scope that has allocated nothing yet is registered with its own settings: it may allocate later)
     const auto it = state_->body_ids.find(scope.serial());
     if (it != state_->body_ids.end()) return it->second;
-    return state_->body(scope.serial(), 1, false);
+    return state_->body(scope.serial(), scope.alignment(), scope.graph_pool());
 }
 std::uint32_t PlanTrace::body_of_serial(std::uint64_t serial, std::size_t alignment, bool capture) {
     return state_->body(serial, alignment, capture);

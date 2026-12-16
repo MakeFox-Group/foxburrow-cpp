@@ -1360,6 +1360,8 @@ std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return 
 
 std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->graph_pool; }
 std::uint64_t MetaAllocationTraceScope::serial() const noexcept { return state_->serial; }
+std::size_t MetaAllocationTraceScope::alignment() const noexcept { return state_->alignment; }
+bool MetaAllocationTraceScope::graph_pool() const noexcept { return state_->capture; }
 MetaPoolState current_meta_pool_state() {
     if (!active_meta_trace || !active_meta_trace->capture)
         throw std::logic_error("tile replay requires a managed Meta workspace pool");

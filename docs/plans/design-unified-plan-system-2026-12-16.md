@@ -825,6 +825,13 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   of 1 a key count); plan_qwen3_text_forward takes Dims (the diffusion text stages pass plain sizes: their
   exact tier is unchanged); the output and the INT8 linears' extra are formulas (the extra added to the
   draft's activation expression); the weights measured under PlanTracePause; its check a plain exception.
+- DECIDED (12-16) the diffusion text stages (image_family_resource_plan.cpp text_plans: Flux2, Z-Image,
+  Anima) stay on the exact tier, now on the hand-written port (operator uses, counted work, one finish): their
+  alternatives include query-tiled attention, whose Math backend is planned with plain sizes
+  (check_templatable: exact-only), and which alternatives exist is decided from the untiled plan's numbers (a
+  tiled alternative is kept only when its workspace is smaller). A template of it would be discarded on its
+  first trace. The SDXL CLIP plan stays exact for the same reason as before: every chunk is 77 tokens, so its
+  key already names every size (no symbol to declare).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

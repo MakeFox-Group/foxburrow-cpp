@@ -388,8 +388,11 @@ private:
         for (std::size_t i = 0; i < list.size(); ++i) {
             const auto& item = list[i];
             if (item.kind == RawItem::Kind::Free) {
-                std::size_t run_end = i;
-                if (free_range(list, i, chain, run_end)) {   // (a range names no single middle pass)
+                std::size_t run_end = i, ranged = 0;
+                if (free_range(list, i, chain, run_end, &ranged)) {
+                    // (the ranged level names no single middle pass; every other level of each free is
+                    // bounded as a single free's would be)
+                    for (auto k = i; k <= run_end; ++k) bound_free(list[k].id, chain, ranged);
                     i = run_end;
                     continue;
                 }
@@ -414,7 +417,8 @@ private:
     //   allocation the trace never freed this way (pinned);
     // - a pass of a loop the free is not inside, named from outside: a head or tail pass is fixed; a
     //   middle pass is a different allocation at another count (pinned).
-    void bound_free(std::uint32_t a, const Chain& chain) {
+    // `ranged`: a level a range covers (no bound from it).
+    void bound_free(std::uint32_t a, const Chain& chain, std::optional<std::size_t> ranged = std::nullopt) {
         const auto& pos = positions_.at(a);
         if (!pos.seen) return;   // (make_ref refuses it)
         std::size_t i = 0;
@@ -440,6 +444,7 @@ private:
             break;
         }
         for (; i < pos.chain.size(); ++i) {
+            if (ranged && i == *ranged) continue;
             const auto& level = pos.chain[i];
             const auto& d = decisions_.at(level.loop);
             const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
@@ -542,7 +547,7 @@ private:
     }
 
     std::optional<ProgramRef> free_range(const RawList& list, std::size_t start, const Chain& chain,
-                                         std::size_t& run_end) {
+                                         std::size_t& run_end, std::size_t* ranged_level = nullptr) {
         // frees list[start..] of allocations whose refs differ only in one finished level's pass
         const auto first = make_ref(list[start].id, chain);
         std::optional<std::size_t> level;
@@ -567,6 +572,9 @@ private:
             }
             if (!ok || !differs) break;
             if (level && *level != *differs) break;
+            // (one loop across the run: sibling loops at the same depth are not one range)
+            if (positions_.at(list[j].id).chain.at(*differs).loop != positions_.at(list[start].id).chain.at(*differs).loop)
+                break;
             level = differs;
         }
         if (!level || j - start < 2) return std::nullopt;
@@ -588,6 +596,7 @@ private:
         l.k = lo;
         l.k2 = n - 1 - hi;
         run_end = j - 1;
+        if (ranged_level) *ranged_level = lv;
         return ref;
     }
 

@@ -121,6 +121,7 @@ public:
         auto& trace = *active_meta_trace;
         if (bytes > SIZE_MAX - (trace.alignment - 1)) throw std::overflow_error("Meta allocation alignment overflow");
         bytes = (bytes + trace.alignment - 1) / trace.alignment * trace.alignment;
+        const std::size_t requested = bytes;   // (before a pooled slot replaces it: the trace file's a<requested>/<charged>)
         if (trace.capture && bytes) {
             auto selected = trace.free_slots.end();
             for (auto it = trace.free_slots.begin(); it != trace.free_slots.end(); ++it)
@@ -146,7 +147,8 @@ public:
         trace.allocated += bytes;
         ++trace.allocations;
         trace.note(0x41);
-        if (PlanStructureScope::tracing()) PlanStructureScope::raw("a" + std::to_string(bytes));
+        if (PlanStructureScope::tracing())
+            PlanStructureScope::raw("a" + std::to_string(requested) + "/" + std::to_string(bytes));
         if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
         auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
         trace.live += bytes;

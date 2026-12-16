@@ -57,6 +57,7 @@ public:
     }
     Value tensor(std::vector<std::int64_t> shape, c10::ScalarType dtype) {
         auto count = aligned_device_tensor_bytes(bytes(shape, dtype));
+        const auto requested = count;   // (before a pooled slot replaces it)
         auto storage = std::make_shared<Allocation>();
         storage->state = state_;
         storage->index = state_->structure.allocations++;
@@ -80,7 +81,7 @@ public:
         storage->bytes = count;
         state_->peak = std::max(state_->peak, state_->live);
         if (PlanStructureScope::tracing()) {
-            std::string token = "r" + std::to_string(count) + ";";
+            std::string token = "r" + std::to_string(requested) + "/" + std::to_string(count) + ";";
             for (std::size_t at = 0; at < shape.size(); ++at) token += (at ? "x" : "") + std::to_string(shape[at]);
             PlanStructureScope::raw(token + ":" + std::to_string(c10::elementSize(dtype)));
         }

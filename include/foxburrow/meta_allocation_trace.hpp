@@ -48,8 +48,9 @@ public:
     //                  first use: name|inputs, a tensor as 4x128x128:2 (sizes
     //                  : bytes an element), an integer as i7, a list as [..]
     //   x<id>          it ends; the id's text is its outputs
-    //   a<bytes>       an allocation (the bytes charged)   f<n>  the n-th one freed
-    //   r<bytes>;<shape>:<bytes an element>   a ResourceLiveness tensor
+    //   a<asked>/<charged>   an allocation (bytes asked, bytes charged after a pooled slot)
+    //   f<n>           the trace's n-th allocation freed
+    //   r<asked>/<charged>;<shape>:<bytes an element>   a ResourceLiveness tensor; q<n> its free
     static bool tracing() noexcept;
     static void event(const std::string& text);            // interned: an operator's begin or end
     static void raw(const std::string& token);             // written as it is

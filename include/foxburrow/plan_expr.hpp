@@ -34,7 +34,8 @@ enum class ExprOp : std::uint8_t {
 };
 
 // What an Atom stands for (§5.4): results of replaying a body's events, or a library operator's workspace.
-enum class AtomKind : std::uint8_t { Peak, Pool, Slot, Workspace };
+// Funding: an operator use's PreparedUse::funding at the evaluated geometry (body = the use).
+enum class AtomKind : std::uint8_t { Peak, Pool, Slot, Workspace, Funding };
 struct AtomRef {
     AtomKind kind;
     std::uint32_t body = 0;    // Peak/Pool/Slot: the body; Workspace: the operator use

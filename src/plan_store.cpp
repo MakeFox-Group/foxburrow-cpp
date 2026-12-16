@@ -332,7 +332,7 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
     r.list([&] {
         AtomRef a{};
         const auto kind = r.u64();
-        if (kind > static_cast<std::uint64_t>(AtomKind::Workspace)) throw std::runtime_error("plan store: atom kind");
+        if (kind > static_cast<std::uint64_t>(AtomKind::Funding)) throw std::runtime_error("plan store: atom kind");
         a.kind = static_cast<AtomKind>(kind); a.body = r.u32(); a.index = r.u32();
         atoms.push_back(a);
     });

@@ -30,6 +30,9 @@ struct PreparedUse {
     // Which kernel the operator chose for this geometry, as a number that changes whenever what it
     // allocates or how its output is laid out changes (0 for an operator with one way to run).
     std::int64_t choice = 0;
+    // The library workspace one execution must have funded, when more than its workspaces' aligned sum
+    // (managed_flash_attention_lse funds the native operator's whole storage); 0: the sum.
+    std::size_t funding = 0;
     // Adds the prepared operator to a plan (once: a plan lists each prepared operator one time).
     std::function<void(StageResourcePlan&)> attach;
     // The prepared operator itself (ConvolutionPlan, AttentionPlan, ...), for the caller that executes on

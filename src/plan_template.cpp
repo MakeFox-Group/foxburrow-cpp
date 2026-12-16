@@ -1229,6 +1229,12 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
                 atom_values[i] = static_cast<std::int64_t>(aligned_device_tensor_bytes(workspaces[site].at(atom.index)));
                 break;
             }
+            case AtomKind::Funding: {
+                const auto site = program_.trace_use_site.at(atom.body);
+                if (site == kNoIndex) throw std::logic_error("plan: a funding atom of an unmapped use");
+                atom_values[i] = static_cast<std::int64_t>(prepared[site]->funding);
+                break;
+            }
         }
     }
     pool_.evaluate_atoms(atom_values, values);

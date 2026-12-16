@@ -93,6 +93,7 @@ struct OperatorUse {
     std::uint64_t invocations = 0;           // what it added to that plan (trace_use)
     double compute_operations = 0.0;
     std::int64_t choice = 0;                 // the prepared operator's kernel choice (PreparedUse::choice)
+    std::size_t funding = 0;                 // PreparedUse::funding at the trace's geometry
 };
 
 struct GuardRecord {
@@ -139,7 +140,7 @@ public:
                             const void* plan = nullptr);
     void end_use(std::uint32_t use);
     void note_use_totals(std::uint32_t use, std::uint64_t invocations, double compute_operations,
-                         std::int64_t choice = 0);
+                         std::int64_t choice = 0, std::size_t funding = 0);
     // MetaOperatorPlanningScope::workspace calls this with the tensor it made.
     void note_workspace(const at::Tensor& workspace);
 

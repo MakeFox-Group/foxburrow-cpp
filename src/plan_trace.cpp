@@ -465,11 +465,12 @@ void PlanTrace::end_use(std::uint32_t use) {
 }
 
 void PlanTrace::note_use_totals(std::uint32_t use, std::uint64_t invocations, double compute_operations,
-                                std::int64_t choice) {
+                                std::int64_t choice, std::size_t funding) {
     auto& u = state_->uses.at(use);
     u.invocations += invocations;
     u.compute_operations += compute_operations;
     u.choice = choice;
+    u.funding = funding;
 }
 
 void PlanTrace::note_workspace(const at::Tensor& workspace) {

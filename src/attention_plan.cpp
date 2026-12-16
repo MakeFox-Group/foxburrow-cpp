@@ -632,6 +632,9 @@ plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int
         if (copies) choice |= std::int64_t{1} << (4 + t);
     }
     use.choice = choice;
+    // (the log-sum-exp entry funds the native operator's whole storage, its normalising copies included,
+    // as managed_flash_attention_lse does)
+    if (lse_entry) use.funding = native->workspace_bytes();
     use.attach = [native, cuda_index](StageResourcePlan& plan) {
         for (const auto& existing : plan.attention_plans)
             if (existing == native || (existing->backend() == native->backend() &&

@@ -113,7 +113,8 @@ OperatorUseScope::OperatorUseScope(const std::string& kind, const Shape& geometr
     if (trace) {
         use_ = trace->begin_use(kind, geometry, std::move(flags), &scope->plan());
         recorded_ = true;
-        trace->note_use_totals(use_, prepared_->invocations, prepared_->compute_operations, prepared_->choice);
+        trace->note_use_totals(use_, prepared_->invocations, prepared_->compute_operations, prepared_->choice,
+                               prepared_->funding);
     }
     try {
         auto& plan = scope->plan();

@@ -286,7 +286,8 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
         peak = atom_dim(trace, peak.traced_value(), AtomRef{AtomKind::Peak, body, 0});
         if (draft.traced_plan) {
             // The largest of this alternative's operator uses, each the sum of its workspaces (what
-            // MetaOperatorPlanningScope::workspaces charges for one call).
+            // MetaOperatorPlanningScope::workspaces charges for one call), or what the operator asks funded
+            // when that is more (PreparedUse::funding).
             library = Dim(0);
             const auto& uses = trace->uses();
             for (std::uint32_t u = 0; u < uses.size(); ++u) {
@@ -296,6 +297,9 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
                     const auto& a = trace->allocations().at(uses[u].workspaces[k]);
                     sum += atom_dim(trace, a.asked, AtomRef{AtomKind::Workspace, u, k});
                 }
+                if (uses[u].funding)
+                    sum = max(sum, atom_dim(trace, static_cast<std::int64_t>(uses[u].funding),
+                                            AtomRef{AtomKind::Funding, u, 0}));
                 library = max(library, sum);
             }
         }

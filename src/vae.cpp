@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/block_prefetcher.hpp"
@@ -41,10 +42,10 @@ torch::Tensor VAEAttnBlockImpl::forward(const torch::Tensor& x) {
     auto kv = k->forward(h);
     auto vv = v->forward(h);
 
-    const auto B = qv.size(0);
-    const auto C = qv.size(1);
-    const auto H = qv.size(2);
-    const auto W = qv.size(3);
+    const auto B = fb::dim(qv, 0);
+    const auto C = fb::dim(qv, 1);
+    const auto H = fb::dim(qv, 2);
+    const auto W = fb::dim(qv, 3);
     const auto HW = H * W;
 
     // Single-head SDPA (head_dim = C). The explicit bmm+softmax+bmm this replaces
@@ -61,10 +62,10 @@ torch::Tensor VAEAttnBlockImpl::forward(const torch::Tensor& x) {
     // already used SDPA for this identical pattern.
     auto to_heads = [&](const torch::Tensor& t) {
         // [B, C, H, W] -> [B, 1, HW, C]  (single head, head_dim=C)
-        return t.reshape({B, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
+        return fb::reshape(t, {B, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
     };
     auto out = foxburrow::managed_attention(to_heads(qv), to_heads(kv), to_heads(vv));
-    out = out.squeeze(1).permute({0, 2, 1}).reshape({B, C, H, W}).contiguous();   // [B, C, H, W]
+    out = fb::reshape(out.squeeze(1).permute({0, 2, 1}), {B, C, H, W}).contiguous();   // [B, C, H, W]
     out = proj_out->forward(out);
     return x + out;
 }
@@ -288,36 +289,8 @@ void AutoencoderKLImpl::begin_stream_session(bool encode, torch::Device device) 
     if (!stream_host || stream_session)
         throw std::logic_error("VAE streaming session requires an idle prepared representation");
     std::vector<StreamedBlockSequence::Block> blocks;
-    for (auto& [prefix, module] : stream_blocks(encode)) {
-        std::vector<std::pair<torch::Tensor, std::string>> tensors;
-        const auto collect = [&](auto entries) {
-            for (const auto& entry : entries) {
-                const auto& target = entry.value();
-                if (!target.defined() || !target.numel()) continue;
-                const auto* source = stream_host->get(prefix + entry.key());
-                if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
-                    throw std::logic_error("VAE streaming source differs: " + prefix + entry.key());
-                tensors.emplace_back(target, prefix + entry.key());
-            }
-        };
-        collect(module->named_parameters(true)); collect(module->named_buffers(true));
-        blocks.push_back({prefix, module, "sdxl-vae-block",
-            [tensors, device](const Weights& weights) {
-                for (const auto& [target, key] : tensors) {
-                    const auto* source = weights.get(key);
-                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
-                        throw std::logic_error("stream block lease differs from its exact representation: " + key);
-                    bind_inference_tensor(target, transfer_prepared_tensor(*source, device));
-                }
-            },
-            [tensors] {
-                for (const auto& [target, key] : tensors) {
-                    (void)key;
-                    bind_inference_tensor(target, at::empty_strided(target.sizes(), target.strides(),
-                        target.options().device(at::kMeta)));
-                }
-            }});
-    }
+    for (const auto& [prefix, module] : stream_blocks(encode))
+        blocks.push_back(StreamedBlockSequence::exact_tensors(prefix, module, "sdxl-vae-block", device, stream_host.get(), "VAE"));
     stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device,
         stream_host->dtype(), stream_tenant, std::move(blocks));
 }

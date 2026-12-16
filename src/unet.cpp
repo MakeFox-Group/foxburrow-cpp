@@ -1048,38 +1048,9 @@ void SDXLUNetImpl::begin_stream_session(torch::Device device, c10::ScalarType dt
     if (!streaming() || stream_session)
         throw std::logic_error("UNet streaming session requires an idle prepared representation");
     std::vector<StreamedBlockSequence::Block> blocks;
-    for (auto& [prefix, module] : stream_blocks()) {
-        std::vector<std::pair<torch::Tensor, std::string>> tensors;
-        const auto collect = [&](auto entries) {
-            for (const auto& entry : entries) {
-                const auto& target = entry.value();
-                if (!target.defined() || !fb::weight_bytes(target)) continue;
-                const auto* resident = stream_host ? stream_host->get(prefix + entry.key()) : nullptr;
-                if (stream_host && (!resident || fb::weight_sizes(*resident) != fb::weight_sizes(target) || resident->scalar_type() != target.scalar_type()))
-                    throw std::logic_error("UNet streaming source differs: " + prefix + entry.key());
-                tensors.emplace_back(target, prefix + entry.key());
-            }
-        };
-        collect(module->named_parameters(true));
-        collect(module->named_buffers(true));
-        blocks.push_back({prefix, module, "sdxl-unet-block",
-            [tensors, device](const Weights& weights) {
-                for (const auto& [target, key] : tensors) {
-                    const auto* source = weights.get(key);
-                    if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target) || source->scalar_type() != target.scalar_type())
-                        throw std::logic_error("stream block lease differs from its exact representation: " + key);
-                    bind_inference_tensor(target, transfer_prepared_tensor(*source, device));
-                }
-            },
-            [tensors] {
-                for (const auto& [target, key] : tensors) {
-                    (void)key;
-                    // (a dense weight: preserve keeps its exact strides)
-                    bind_inference_tensor(target, at::empty_like(target, target.options().device(at::kMeta),
-                        at::MemoryFormat::Preserve));
-                }
-            }});
-    }
+    for (auto& [prefix, module] : stream_blocks())
+        blocks.push_back(StreamedBlockSequence::exact_tensors(prefix, module, "sdxl-unet-block", device,
+                                                              stream_host.get(), "UNet"));
     if (stream_blocks_manifest) {
         if (!source || source->manifest().identity() != stream_blocks_manifest->identity())
             throw std::logic_error("UNet streaming source belongs to another representation");

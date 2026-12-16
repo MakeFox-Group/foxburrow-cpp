@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/sdxl_host_blocks.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
@@ -109,12 +110,12 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         const auto bind = [&](auto entries) {
             for (const auto& entry : entries) {
                 auto target = entry.value();
-                if (!target.defined() || !target.numel()) continue;
+                if (!target.defined() || !fb::weight_numel(target)) continue;
                 const auto* source = weights.get(entry.key());
-                if (!source || source->sizes() != target.sizes() || source->scalar_type() != dtype_)
+                if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target) || source->scalar_type() != dtype_)
                     throw std::logic_error("CLIP prepared streaming tensor differs: " + entry.key());
                 bind_inference_tensor(target, entry.key().starts_with(prefix)
-                    ? at::empty(source->sizes(), source->options().device(at::kMeta))
+                    ? at::empty(fb::weight_sizes(*source), source->options().device(at::kMeta))
                     : transfer_prepared_tensor(*source, dev));
             }
         };
@@ -348,7 +349,7 @@ bool master_holds_fp8(const std::shared_ptr<const Weights>& w) {
 }  // namespace
 
 bool sdxl_fp8_selected(const std::string& name, const torch::Tensor& value, const SdxlTuning& tuning) {
-    return value.dim() == 2 && name.ends_with(".weight")
+    return fb::rank(value) == 2 && name.ends_with(".weight")
         && name.find(".transformer_blocks.") != std::string::npos
         && !(tuning.fp8_protect_ffn_down && name.ends_with(".ff.net.2.weight"));
 }
@@ -359,9 +360,10 @@ bool sdxl_linear_int8_selected(const std::string& name, const torch::Tensor& val
     // projection. (attn2's q and the down projection stay e4m3.) Only shapes the s8 GEMM
     // takes (sdxl_fp8::gemm: K % 128, N % 8, a GEGLU projection's N in whole value/gate
     // groups) with K within the per-row quantisers' reach: an s8 layer has no other path.
-    if (!tuning.linear_int8 || !sdxl_fp8_selected(name, value, tuning) || value.dim() != 2 || value.numel() == 0 ||
-        value.size(0) % 8 || value.size(1) % 128 || value.size(1) > 2048 ||
-        (geglu_projection(name) && value.size(0) % (2 * sdxl_fp8::kGegluGroup)))
+    if (!tuning.linear_int8 || !sdxl_fp8_selected(name, value, tuning) || fb::rank(value) != 2 || fb::weight_numel(value) == 0)
+        return false;
+    if (const auto shape = fb::weight_sizes(value); shape[0] % 8 || shape[1] % 128 || shape[1] > 2048 ||
+        (geglu_projection(name) && shape[0] % (2 * sdxl_fp8::kGegluGroup)))
         return false;
     for (const char* tail : {".attn1.to_q.weight", ".attn1.to_k.weight", ".attn1.to_v.weight",
                              ".attn1.to_out.0.weight", ".attn2.to_out.0.weight", ".ff.net.0.proj.weight"})
@@ -393,10 +395,11 @@ bool sdxl_fp8_conv_selected(const std::string& name, const torch::Tensor& value,
     };
     const bool resample = !tuning.fp8_conv_int8 &&
         (shaped("output_blocks.", ".conv.weight", false) || shaped("input_blocks.", ".op.weight", true));
-    return tuning.fp8_conv && value.dim() == 4
-        && (name.ends_with(".in_layers.2.weight") || name.ends_with(".out_layers.3.weight") || resample)
-        && value.size(2) == value.size(3) && value.size(1) % 64 == 0 && value.size(0) % 8 == 0
-        && value.numel() > 0;
+    if (!tuning.fp8_conv || fb::rank(value) != 4
+        || !(name.ends_with(".in_layers.2.weight") || name.ends_with(".out_layers.3.weight") || resample))
+        return false;
+    const auto shape = fb::weight_sizes(value);
+    return shape[2] == shape[3] && shape[1] % 64 == 0 && shape[0] % 8 == 0 && fb::weight_numel(value) > 0;
 }
 namespace {
 // float -> e4m3fn, round to nearest even, for |x| <= 448 or NaN (callers clamp first):
@@ -481,7 +484,8 @@ void quantize_rows_s8_host(const T* values, std::size_t rows, std::size_t cols, 
 }
 
 void quantize_rows_s8_host_tensor(const torch::Tensor& source, std::int8_t* out, float* scales, bool interleave) {
-    const auto rows = static_cast<std::size_t>(source.size(0)), cols = static_cast<std::size_t>(source.size(1));
+    const auto shape = fb::weight_sizes(source);
+    const auto rows = static_cast<std::size_t>(shape[0]), cols = static_cast<std::size_t>(shape[1]);
     switch (source.scalar_type()) {
         case torch::kHalf: return quantize_rows_s8_host(source.const_data_ptr<c10::Half>(), rows, cols, out, scales, interleave);
         case torch::kBFloat16:
@@ -493,8 +497,9 @@ void quantize_rows_s8_host_tensor(const torch::Tensor& source, std::int8_t* out,
 
 void quantize_conv_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, float* scales, bool int8) {
     TORCH_CHECK(source.dim() == 4 && source.is_contiguous(), "SDXL fp8 conv quantise needs a contiguous 4-D weight");
-    const auto cout = static_cast<std::size_t>(source.size(0)), cin = static_cast<std::size_t>(source.size(1));
-    const auto taps = static_cast<std::size_t>(source.size(2) * source.size(3));
+    const auto shape = fb::weight_sizes(source);
+    const auto cout = static_cast<std::size_t>(shape[0]), cin = static_cast<std::size_t>(shape[1]);
+    const auto taps = static_cast<std::size_t>(shape[2] * shape[3]);
     const auto run = [&](const auto* values) {
         using T = std::remove_cv_t<std::remove_pointer_t<decltype(values)>>;
         if (int8) quantize_conv_e4m3<T, true>(values, cout, cin, taps, out, scales);
@@ -629,7 +634,7 @@ float quantize_e4m3(const T* values, std::size_t count, std::uint8_t* out, std::
 // quantize_e4m3 over a contiguous half / bf16 / float tensor's memory.
 float quantize_e4m3_tensor(const torch::Tensor& source, std::uint8_t* out, std::size_t workers,
                            std::size_t geglu_row_len = 0) {
-    const auto count = static_cast<std::size_t>(source.numel());
+    const auto count = static_cast<std::size_t>(fb::weight_numel(source));
     switch (source.scalar_type()) {
         case torch::kHalf:
             return quantize_e4m3(source.const_data_ptr<c10::Half>(), count, out, workers, geglu_row_len);
@@ -648,7 +653,7 @@ bool sdxl_fp8_rowwise(at::IntArrayRef shape, const SdxlTuning& tuning) {
 
 std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& source, const SdxlTuning& tuning,
                                                        const torch::Tensor& into) {
-    const bool rowwise = sdxl_fp8_rowwise(source.sizes(), tuning);
+    const bool rowwise = sdxl_fp8_rowwise(fb::weight_sizes(source), tuning);
     if (into.defined())
         TORCH_CHECK(into.is_meta() == source.is_meta() && into.is_contiguous()
                     && into.scalar_type() == torch::kFloat8_e4m3fn && into.sizes() == source.sizes(),
@@ -659,7 +664,7 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
         // Other dtypes replay the torch expression below, which is also what
         // they run.
         auto matrix = into.defined() ? into
-                                     : torch::empty(source.sizes(), source.options().dtype(torch::kFloat8_e4m3fn));
+                                     : torch::empty(fb::weight_sizes(source), source.options().dtype(torch::kFloat8_e4m3fn));
         if (source.is_meta())
             return std::array<torch::Tensor, 3>{
                 matrix, torch::full({1}, 1.0, source.options().dtype(torch::kFloat32)), torch::Tensor{}};
@@ -686,7 +691,7 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
         // declares its one-element result itself.)
         const auto maximum = source.is_meta() ? torch::empty({}, rows.options()) : rows.max();
         if (!source.is_meta()) scale = maximum.item<double>();
-    } else if (!source.is_meta() && source.numel() == 0) {
+    } else if (!source.is_meta() && fb::weight_numel(source) == 0) {
         scale = 1;   // (as the fused pass: the full max has no empty case)
     } else if (!source.is_meta()) {
         const auto maximum = fp32.abs().max().item<double>();
@@ -717,10 +722,10 @@ std::array<torch::Tensor, 3> quantize_sdxl_host_tensor(const torch::Tensor& sour
 
 SdxlFp8HostPlan plan_sdxl_fp8_tensor(const torch::Tensor& source, const SdxlTuning& tuning) {
     CpuPreparationThreadScope local_tensor_work;
-    const auto metadata = torch::empty(source.sizes(), source.options().device(torch::kMeta));
+    const auto metadata = torch::empty(fb::weight_sizes(source), source.options().device(torch::kMeta));
     // Every caller hands the matrix's destination in as `into`, so the matrix
     // is a destination byte, never a scratch byte: it is made before tracing.
-    const auto matrix = torch::empty(source.sizes(), metadata.options().dtype(torch::kFloat8_e4m3fn));
+    const auto matrix = torch::empty(fb::weight_sizes(source), metadata.options().dtype(torch::kFloat8_e4m3fn));
     MetaAllocationTraceScope trace(HostWeightSlab::aligned_bytes(1));
     HostTensorAllocationTraceScope host_trace;
     const auto tensors = quantize_sdxl_host_tensor(metadata, tuning, matrix);
@@ -728,7 +733,7 @@ SdxlFp8HostPlan plan_sdxl_fp8_tensor(const torch::Tensor& source, const SdxlTuni
     plan.scratch_bytes = checked_resource_add(trace.allocated_bytes(), host_trace.allocated_bytes());
     for (const auto& tensor : tensors)
         if (tensor.defined()) plan.destination_bytes = checked_resource_add(plan.destination_bytes,
-            HostWeightSlab::aligned_bytes(tensor.nbytes()));
+            HostWeightSlab::aligned_bytes(fb::weight_bytes(tensor)));
     return plan;
 }
 
@@ -741,9 +746,9 @@ SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tunin
         if (sdxl_linear_int8_selected(name, source, tuning)) {
             // (The s8 matrix and its per-row scales; no scratch.)
             plan.destination_bytes = checked_resource_add(plan.destination_bytes,
-                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.numel())));
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(fb::weight_numel(source))));
             plan.destination_bytes = checked_resource_add(plan.destination_bytes,
-                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.size(0)) * sizeof(float)));
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(fb::weight_sizes(source)[0]) * sizeof(float)));
         } else if (sdxl_fp8_selected(name, source, tuning)) {
             const auto tensor_plan = plan_sdxl_fp8_tensor(source, tuning);
             plan.scratch_bytes = std::max(plan.scratch_bytes, tensor_plan.scratch_bytes);
@@ -751,11 +756,11 @@ SdxlFp8HostPlan plan_sdxl_fp8_host(const Weights& clean, const SdxlTuning& tunin
         } else if (sdxl_fp8_conv_selected(name, source, tuning)) {
             // (The e4m3 or s8 matrix, a byte an element, and the per-channel scales; no scratch.)
             plan.destination_bytes = checked_resource_add(plan.destination_bytes,
-                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.numel())));
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(fb::weight_numel(source))));
             plan.destination_bytes = checked_resource_add(plan.destination_bytes,
-                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(source.size(0)) * sizeof(float)));
+                HostWeightSlab::aligned_bytes(static_cast<std::size_t>(fb::weight_sizes(source)[0]) * sizeof(float)));
         } else plan.destination_bytes = checked_resource_add(plan.destination_bytes,
-            HostWeightSlab::aligned_bytes(source.nbytes()));
+            HostWeightSlab::aligned_bytes(fb::weight_bytes(source)));
     }
     return plan;
 }
@@ -818,16 +823,16 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
         // epilogue; the module side reads tuning.fp8_geglu_interleave the same way.
         const bool interleave = tuning.fp8_geglu_interleave && geglu_projection(name);
         const std::size_t row_len = !interleave ? 0
-            : source.dim() == 1 ? 1 : static_cast<std::size_t>(source.numel() / source.size(0));
-        if (interleave && (source.size(0) % (2 * sdxl_fp8::kGegluGroup) || !source.is_contiguous()))
+            : fb::rank(source) == 1 ? 1 : static_cast<std::size_t>(fb::weight_numel(source) / fb::weight_sizes(source)[0]);
+        if (interleave && (fb::weight_sizes(source)[0] % (2 * sdxl_fp8::kGegluGroup) || !fb::is_contiguous(source)))
             throw std::logic_error("GEGLU projection cannot be interleaved: " + name);
         if (sdxl_linear_int8_selected(name, source, tuning)) {
             // (Checked here, on this thread: the pool's workers must not throw.)
             TORCH_CHECK(source.is_contiguous() && fused_sdxl_quantise(source.scalar_type()),
                         "SDXL s8 linear quantise needs a contiguous half/bf16/float weight: ", name);
             const auto stem = name.substr(0, name.size() - std::string("weight").size());
-            auto matrix = storage.allocate_host(source.sizes(), torch::kChar);
-            auto scales = storage.allocate_host({source.size(0)}, torch::kFloat32);
+            auto matrix = storage.allocate_host(fb::weight_sizes(source), torch::kChar);
+            auto scales = storage.allocate_host({fb::weight_sizes(source)[0]}, torch::kFloat32);
             Job job{&source, static_cast<std::uint8_t*>(matrix.data_ptr()), scales.data_ptr<float>(), nullptr, false,
                     row_len};
             job.linear_s8 = true;
@@ -843,9 +848,10 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
                         "SDXL fp8 conv quantise needs a contiguous half/bf16/float weight: ", name);
             const auto stem = name.substr(0, name.size() - std::string("weight").size());
             const bool int8 = tuning.fp8_conv_int8;
-            auto matrix = storage.allocate_host({source.size(0), source.size(2), source.size(3), source.size(1)},
+            const auto shape = fb::weight_sizes(source);
+            auto matrix = storage.allocate_host({shape[0], shape[2], shape[3], shape[1]},
                                                 int8 ? torch::kChar : torch::kFloat8_e4m3fn);
-            auto scales = storage.allocate_host({source.size(0)}, torch::kFloat32);
+            auto scales = storage.allocate_host({fb::weight_sizes(source)[0]}, torch::kFloat32);
             Job job{&source, static_cast<std::uint8_t*>(matrix.data_ptr()), scales.data_ptr<float>(), nullptr, false, 0};
             job.convolution = true;
             job.int8 = int8;
@@ -856,22 +862,22 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
             continue;
         }
         if (!sdxl_fp8_selected(name, source, tuning)) {
-            if (source.is_contiguous()) {
-                auto destination = storage.allocate_host(source.sizes(), source.scalar_type());
+            if (fb::is_contiguous(source)) {
+                auto destination = storage.allocate_host(fb::weight_sizes(source), source.scalar_type());
                 // (An empty tensor has nothing to copy, and no pointer to copy to.)
-                if (source.nbytes())
+                if (fb::weight_bytes(source))
                     jobs.push_back({&source, nullptr, nullptr, destination.data_ptr(), true, row_len});
                 storage.insert(name, std::move(destination));
             } else {
                 storage.insert_host(name, source);
             }
-            copied_bytes += source.nbytes();
+            copied_bytes += fb::weight_bytes(source);
             continue;
         }
         const auto stem = name.substr(0, name.size() - std::string("weight").size());
-        auto matrix = storage.allocate_host(source.sizes(), torch::kFloat8_e4m3fn);
+        auto matrix = storage.allocate_host(fb::weight_sizes(source), torch::kFloat8_e4m3fn);
         ++quantized;
-        const bool rowwise = sdxl_fp8_rowwise(source.sizes(), tuning);
+        const bool rowwise = sdxl_fp8_rowwise(fb::weight_sizes(source), tuning);
         if (!rowwise && fused_sdxl_quantise(source.scalar_type())) {
             // (A strided source is refused, as quantize_sdxl_host_tensor
             // refuses it: its plan has no room for a contiguous copy.)
@@ -904,13 +910,13 @@ void fill_sdxl_fp8_host(Weights& storage, const Weights& clean, const SdxlTuning
             const auto& job = jobs[i];
             if (job.copying && job.geglu_row_len) {
                 const auto row_bytes = job.geglu_row_len * job.source->element_size();
-                const auto rows = static_cast<std::size_t>(job.source->numel()) / job.geglu_row_len;
+                const auto rows = static_cast<std::size_t>(fb::weight_numel(*job.source)) / job.geglu_row_len;
                 const auto* from = static_cast<const std::uint8_t*>(job.source->const_data_ptr());
                 for (std::size_t r = 0; r < rows; ++r)
                     std::memcpy(static_cast<std::uint8_t*>(job.copy) + r * row_bytes,
                                 from + geglu_source_row(r, rows / 2) * row_bytes, row_bytes);
             } else if (job.copying) {
-                std::memcpy(job.copy, job.source->const_data_ptr(), job.source->nbytes());
+                std::memcpy(job.copy, job.source->const_data_ptr(), fb::weight_bytes(*job.source));
             } else if (job.linear_s8) {
                 quantize_rows_s8_host_tensor(*job.source, reinterpret_cast<std::int8_t*>(job.matrix), job.scale,
                                              job.geglu_row_len > 0);
@@ -962,11 +968,11 @@ SDXLUNet make_sdxl_unet_shape(const Weights& representation, c10::ScalarType dty
     const auto shape = [&](auto entries) {
         for (auto& entry : entries) {
             auto& target = entry.value();
-            if (!target.defined() || !target.numel()) continue;
+            if (!target.defined() || !fb::weight_numel(target)) continue;
             const auto* source = representation.get(entry.key());
-            if (!source || source->sizes() != target.sizes())
+            if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target))
                 throw std::logic_error("UNet prepared representation mismatch: " + entry.key());
-            bind_inference_tensor(target, at::empty(source->sizes(), source->options().device(at::kMeta)));
+            bind_inference_tensor(target, at::empty(fb::weight_sizes(*source), source->options().device(at::kMeta)));
         }
     };
     shape(model->named_parameters(true));
@@ -984,8 +990,8 @@ ModuleLayout sdxl_unet_layout(SDXLUNet& model) {
     std::vector<SlotTensor> entries;
     const auto add = [&](auto tensors) {
         for (const auto& tensor : tensors)
-            if (tensor.value().defined() && tensor.value().numel())
-                entries.push_back({tensor.key(), tensor.value().scalar_type(), tensor.value().sizes().vec()});
+            if (tensor.value().defined() && fb::weight_numel(tensor.value()))
+                entries.push_back({tensor.key(), tensor.value().scalar_type(), fb::weight_sizes(tensor.value())});
     };
     add(model->named_parameters(true)); add(model->named_buffers(true));
     return tensor_layout(entries);
@@ -998,10 +1004,10 @@ std::size_t sdxl_unet_convolution_repack_bytes(SDXLUNet& model) {
         if (!convolution) continue;
         const auto& weight = convolution->weight;
         // (An fp8 convolution's `weight` is empty: it has nothing to repack.)
-        if (!weight.numel()) continue;
+        if (!fb::weight_numel(weight)) continue;
         if ((weight.scalar_type() == at::kHalf || weight.scalar_type() == at::kBFloat16)
-            && !weight.is_contiguous(at::MemoryFormat::ChannelsLast))
-            pending = checked_resource_add(pending, aligned_device_tensor_bytes(weight.nbytes()));
+            && !fb::is_contiguous(weight, at::MemoryFormat::ChannelsLast))
+            pending = checked_resource_add(pending, aligned_device_tensor_bytes(fb::weight_bytes(weight)));
     }
     return pending;
 }
@@ -1045,8 +1051,8 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         const auto allocate = [&](auto tensors) {
             for (auto& tensor : tensors) {
                 auto& target = tensor.value();
-                if (target.defined() && target.numel())
-                    bind_inference_tensor(target, at::empty(target.sizes(), target.options().device(dev)));
+                if (target.defined() && fb::weight_numel(target))
+                    bind_inference_tensor(target, at::empty(fb::weight_sizes(target), target.options().device(dev)));
             }
         };
         allocate((*model)->named_parameters(true));
@@ -1063,10 +1069,10 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                     const auto* input = lease.weights->get(key);
                     const auto* output = parameters.find(key);
                     if (!output) output = buffers.find(key);
-                    if (!input || !output || input->sizes() != output->sizes()
+                    if (!input || !output || fb::weight_sizes(*input) != fb::weight_sizes(*output)
                         || input->scalar_type() != output->scalar_type())
                         throw std::logic_error("UNet prepared block differs during resident load: " + key);
-                    PinnedStagingRing::instance().copy_h2d(output->data_ptr(), input->data_ptr(), input->nbytes(),
+                    PinnedStagingRing::instance().copy_h2d(output->data_ptr(), input->data_ptr(), fb::weight_bytes(*input),
                         at::cuda::getCurrentCUDAStream(dev.index()).stream(), dev.index());
                 }
                 at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
@@ -1088,11 +1094,11 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
             if (!convolution) continue;
             auto& weight = convolution->weight;
-            if (!weight.numel()) continue;   // (an fp8 convolution's: empty)
+            if (!fb::weight_numel(weight)) continue;   // (an fp8 convolution's: empty)
             if ((weight.scalar_type() != at::kHalf && weight.scalar_type() != at::kBFloat16)
-                || weight.is_contiguous(at::MemoryFormat::ChannelsLast)) continue;
+                || fb::is_contiguous(weight, at::MemoryFormat::ChannelsLast)) continue;
             auto packed = weight.contiguous(at::MemoryFormat::ChannelsLast);
-            auto destination = weight.as_strided(packed.sizes(), packed.strides());
+            auto destination = weight.as_strided(fb::weight_sizes(packed), fb::weight_strides(packed));
             destination.copy_(packed);
             bind_inference_tensor(weight, destination);
         }

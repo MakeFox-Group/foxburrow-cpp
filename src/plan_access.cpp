@@ -7,6 +7,7 @@
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/size_class.hpp"
 
+#include <utility>
 #include <c10/core/StorageImpl.h>
 
 #include <stdexcept>
@@ -101,6 +102,8 @@ void count_work(const Dim& compute, std::int64_t invocations) {
 std::vector<std::int64_t> weight_sizes(const at::Tensor& t) { return t.sizes().vec(); }
 std::size_t weight_bytes(const at::Tensor& t) { return t.nbytes(); }
 std::size_t weight_storage_bytes(const at::Tensor& t) { return t.storage().nbytes(); }
+std::int64_t weight_numel(const at::Tensor& t) { return t.numel(); }
+std::vector<std::int64_t> weight_strides(const at::Tensor& t) { return t.strides().vec(); }
 
 // ---- shape-taking operators ---------------------------------------------------------------------------------
 // Each hands its Dims to the rule of every operator the call may reach (the stash matches by value and is
@@ -178,6 +181,11 @@ at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOpt
 at::Tensor randn(const Shape& sizes, const at::TensorOptions& options) {
     stash_all({"aten::randn", "aten::empty"}, sizes);
     return at::randn(traced_values(sizes), options);
+}
+
+at::Tensor randn(const Shape& sizes, at::Generator generator, const at::TensorOptions& options) {
+    stash_all({"aten::randn", "aten::empty"}, sizes);
+    return at::randn(traced_values(sizes), std::move(generator), options);
 }
 
 at::Tensor arange(const Dim& end, const at::TensorOptions& options) {

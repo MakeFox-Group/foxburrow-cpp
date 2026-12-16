@@ -41,6 +41,8 @@ std::int64_t raw_size(const at::Tensor& t, std::int64_t i);
 std::vector<std::int64_t> weight_sizes(const at::Tensor& t);
 std::size_t weight_bytes(const at::Tensor& t);
 std::size_t weight_storage_bytes(const at::Tensor& t);   // its whole storage's (a view may use less)
+std::int64_t weight_numel(const at::Tensor& t);
+std::vector<std::int64_t> weight_strides(const at::Tensor& t);
 // Whether the tensor is contiguous (in `format`): structure, as the rank (a size of 1 that would make it so is a
 // key count, S3), so no guard.
 bool is_contiguous(const at::Tensor& t, at::MemoryFormat format = at::MemoryFormat::Contiguous);
@@ -64,6 +66,7 @@ at::Tensor zeros(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor ones(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOptions& options);
 at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
+at::Tensor randn(const Shape& sizes, at::Generator generator, const at::TensorOptions& options);
 at::Tensor arange(const Dim& end, const at::TensorOptions& options);
 // A plan's input: a contiguous Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside
 // a trace). Throws when `sizes` are not `like`'s sizes at the trace's values (the family declared them wrong).

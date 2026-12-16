@@ -309,6 +309,43 @@ StreamedBlockSequence::~StreamedBlockSequence() {
         prefetcher_.ring_owner(), session_tenant_);
 }
 
+StreamedBlockSequence::Block StreamedBlockSequence::exact_tensors(std::string prefix,
+    std::shared_ptr<torch::nn::Module> module, std::string layout_name, torch::Device device, const Weights* host,
+    const std::string& who) {
+    std::vector<std::pair<torch::Tensor, std::string>> tensors;
+    const auto same = [](const at::Tensor* source, const at::Tensor& target) {
+        return source && source->sizes() == target.sizes() && source->scalar_type() == target.scalar_type();
+    };
+    const auto collect = [&](auto entries) {
+        for (const auto& entry : entries) {
+            const auto& target = entry.value();
+            if (!target.defined() || !target.numel()) continue;
+            if (host && !same(host->get(prefix + entry.key()), target))
+                throw std::logic_error(who + " streaming source differs: " + prefix + entry.key());
+            tensors.emplace_back(target, prefix + entry.key());
+        }
+    };
+    collect(module->named_parameters(true));
+    collect(module->named_buffers(true));
+    Block block{std::move(prefix), std::move(module), std::move(layout_name), {}, {}};
+    block.load = [tensors, device, same](const Weights& weights) {
+        for (const auto& [target, key] : tensors) {
+            const auto* source = weights.get(key);
+            if (!same(source, target))
+                throw std::logic_error("stream block lease differs from its exact representation: " + key);
+            bind_inference_tensor(target, transfer_prepared_tensor(*source, device));
+        }
+    };
+    block.release = [tensors] {
+        for (const auto& [target, key] : tensors) {
+            (void)key;
+            bind_inference_tensor(target, at::empty_strided(target.sizes(), target.strides(),
+                target.options().device(at::kMeta)));
+        }
+    };
+    return block;
+}
+
 void StreamedBlockSequence::load(std::size_t index) {
     auto& block = blocks_.at(index);
     auto weights = source_->resident_weights();

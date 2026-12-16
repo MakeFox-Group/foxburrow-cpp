@@ -244,6 +244,12 @@ public:
         std::function<void(const Weights&)> load;
         std::function<void()> release;
     };
+    // A block bound tensor by tensor from an exact host representation (every parameter and buffer under its
+    // own name, same shape and dtype): its load binds each, its release puts back Meta tensors of the same
+    // strides. `host`, when given, is checked now (`who` names the model in the error).
+    static Block exact_tensors(std::string prefix, std::shared_ptr<torch::nn::Module> module,
+                               std::string layout_name, torch::Device device, const Weights* host,
+                               const std::string& who);
     StreamedBlockSequence(std::shared_ptr<const Weights> host, torch::Device device,
                          c10::ScalarType dtype, std::string tenant,
                          std::vector<Block> blocks);

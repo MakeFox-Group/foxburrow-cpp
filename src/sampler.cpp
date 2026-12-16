@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/sampler.hpp"
 
 #include "foxburrow/progress.hpp"   // report_sampler_step: per-step progress + cancel poll
@@ -40,7 +41,7 @@ DDPMSchedule::DDPMSchedule() {
 torch::Tensor DDPMSchedule::sigma_to_t(const torch::Tensor& sigma) const {
     auto log_sigma = torch::log(sigma);
     const auto& ls = log_sigmas;
-    const int64_t N = ls.size(0);
+    const int64_t N = fb::raw_size(ls, 0);   // (the schedule's table: a constant of the model)
     auto idx = torch::searchsorted(ls, log_sigma, /*out_int32=*/false, /*right=*/false);
     idx = idx.clamp(1, N - 1);
     auto i0 = idx - 1;
@@ -120,7 +121,7 @@ torch::Tensor linspace_sigmas(int steps, const DDPMSchedule& ddpm,
                               torch::Device device)
 {
     if (steps < 1) throw std::invalid_argument("linspace_sigmas: steps must be >= 1");
-    const int N = static_cast<int>(ddpm.sigmas.size(0));
+    const int N = static_cast<int>(fb::raw_size(ddpm.sigmas, 0));
     // timesteps decreasing from N-1 down to 0, in `steps` evenly-spaced steps.
     auto ts = torch::linspace(static_cast<double>(N - 1), 0.0, steps,
                               torch::TensorOptions().dtype(torch::kFloat64));
@@ -423,9 +424,9 @@ inline torch::Tensor randn_like_gen(const torch::Tensor& x, at::Generator* gen) 
     // seed gives the same numbers on every card (a CUDA generator's numbers depend on
     // the card's SM count -- H3's step noise, h3_integrate_latents).
     if (gen->device().is_cpu() && !x.device().is_cpu())
-        return transfer_prepared_tensor(torch::randn(x.sizes(), *gen, x.options().device(torch::kCPU)),
+        return transfer_prepared_tensor(fb::randn(fb::shape(x), *gen, x.options().device(torch::kCPU)),
                                         x.device());
-    return torch::randn(x.sizes(), *gen, x.options());
+    return fb::randn(fb::shape(x), *gen, x.options());
 }
 
 // expm1(x) = e^x - 1. Used by all the DPM++ family.
@@ -457,7 +458,7 @@ torch::Tensor sample_euler(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist the whole sigma trajectory to a CPU/double tensor ONCE so each
     // per-step scalar read is a host-side index (no GPU→CPU sync). Identical
     // double values to sigmas[i].item<double>(); only the sync timing changes.
@@ -498,7 +499,7 @@ torch::Tensor sample_euler_ancestral(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
@@ -532,7 +533,7 @@ torch::Tensor sample_euler_ancestral_rf(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
     for (int64_t i = 0; i < N; ++i) {
@@ -577,7 +578,7 @@ torch::Tensor sample_er_sde_rf(
 {
     auto x = x_init.clone();
     const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     std::vector<double> s(N + 1);
     for (int64_t i = 0; i <= N; ++i) s[i] = sig_cpu[i].item<double>();
@@ -646,7 +647,7 @@ torch::Tensor sample_lcm_rf(
     at::Generator* generator)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
@@ -676,7 +677,7 @@ torch::Tensor sample_heun(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
@@ -730,7 +731,7 @@ torch::Tensor sample_dpmpp_2m(
     const DenoiseFn& denoise)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     torch::Tensor old_denoised;
@@ -788,7 +789,7 @@ torch::Tensor sample_dpmpp_2m_sde(
     BrownianNoiseSampler noise_sampler)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     torch::Tensor old_denoised;
@@ -867,7 +868,7 @@ torch::Tensor sample_dpmpp_sde(
     BrownianNoiseSampler noise_sampler)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     constexpr double r = 0.5;
@@ -940,7 +941,7 @@ torch::Tensor sample_dpmpp_2s_ancestral(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
@@ -1044,7 +1045,7 @@ torch::Tensor sample_unipc(
     const bool lower_order_final = true;
 
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;        // number of steps
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)        // number of steps
     if (N <= 0) return x;
 
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
@@ -1226,7 +1227,7 @@ torch::Tensor sample_ddim(
     double eta)
 {
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;        // = number of DDIM iterations
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)        // = number of DDIM iterations
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
@@ -1295,7 +1296,7 @@ torch::Tensor sample(
         // (CPU min/max over the exact same elements), only sync timing changes.
         const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
         auto pos = sig_cpu.masked_select(sig_cpu.gt(0.0));
-        const double sigma_min = pos.numel() > 0
+        const double sigma_min = fb::weight_numel(pos) > 0   // (host values: their count is data)
             ? pos.min().item<double>() : 0.0;
         const double sigma_max = sig_cpu.max().item<double>();
         std::vector<std::int64_t> seeds;

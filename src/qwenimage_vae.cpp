@@ -320,36 +320,8 @@ void QwenImageVAEImpl::begin_stream_session(bool encode, torch::Device device) {
     if (!stream_host || stream_session)
         throw std::logic_error("Qwen VAE streaming requires an idle prepared representation");
     std::vector<StreamedBlockSequence::Block> blocks;
-    for (const auto& [prefix, module] : stream_blocks(encode)) {
-        std::vector<std::pair<torch::Tensor, std::string>> tensors;
-        const auto collect = [&](auto entries) {
-            for (const auto& entry : entries) {
-                const auto& target = entry.value();
-                if (!target.defined() || !target.numel()) continue;
-                const auto* source = stream_host->get(prefix + entry.key());
-                if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
-                    throw std::logic_error("Qwen VAE prepared source differs: " + prefix + entry.key());
-                tensors.emplace_back(target, prefix + entry.key());
-            }
-        };
-        collect(module->named_parameters(true)); collect(module->named_buffers(true));
-        blocks.push_back({prefix, module, "anima-vae-block",
-            [tensors, device](const Weights& weights) {
-                for (const auto& [target, key] : tensors) {
-                    const auto* source = weights.get(key);
-                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
-                        throw std::logic_error("stream block lease differs from its exact representation: " + key);
-                    bind_inference_tensor(target, transfer_prepared_tensor(*source, device));
-                }
-            },
-            [tensors] {
-                for (const auto& [target, key] : tensors) {
-                    (void)key;
-                    bind_inference_tensor(target, at::empty_strided(target.sizes(), target.strides(),
-                        target.options().device(at::kMeta)));
-                }
-            }});
-    }
+    for (const auto& [prefix, module] : stream_blocks(encode))
+        blocks.push_back(StreamedBlockSequence::exact_tensors(prefix, module, "anima-vae-block", device, stream_host.get(), "Qwen VAE"));
     stream_session = std::make_shared<StreamedBlockSequence>(stream_host, device,
         stream_host->dtype(), stream_tenant, std::move(blocks));
 }

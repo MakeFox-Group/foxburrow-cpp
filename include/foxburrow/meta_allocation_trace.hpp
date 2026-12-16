@@ -38,12 +38,32 @@ public:
              double elapsed_ms, const std::vector<at::Tensor>& inputs) const;
     // (a trace not made on the Meta allocator: ResourceLiveness)
     static void record(const PlanStructureRecord& record);
+    // [scheduler] plan_trace_dir: where every build's whole trace is written
+    // (empty: nowhere). Set once at startup, before any plan is built.
+    static void set_trace_directory(const std::string& directory);
+    // The whole-trace file, when it is being written. One line an event:
+    //   T <n>          the build's n-th trace begins      E peak pool   a trace ends
+    //   g<t>.<n>       the n-th allocation of the build's earlier trace t is freed
+    //   <id>           an operator begins; D <id> <text> defines the id at its
+    //                  first use: name|inputs, a tensor as 4x128x128:2 (sizes
+    //                  : bytes an element), an integer as i7, a list as [..]
+    //   x<id>          it ends; the id's text is its outputs
+    //   a<bytes>       an allocation (the bytes charged)   f<n>  the n-th one freed
+    //   r<bytes>;<shape>:<bytes an element>   a ResourceLiveness tensor
+    static bool tracing() noexcept;
+    static void event(const std::string& text);            // interned: an operator's begin or end
+    static void raw(const std::string& token);             // written as it is
+    static void begun(const void*& build, std::size_t& ordinal);   // a trace begins: T <ordinal>
+    static void freed(const void* build, std::size_t ordinal, bool open, std::size_t index);
 private:
     friend class MetaAllocationTraceScope;
     PlanStructureScope* previous_;
     std::vector<PlanStructureRecord> records_;
     std::uint64_t observer_ = 0;
     bool observing_ = false;
+    std::size_t begun_ = 0;
+    struct Trace;
+    std::unique_ptr<Trace> trace_;
 };
 std::uint64_t plan_structure_mix(std::uint64_t state, std::uint64_t value) noexcept;
 

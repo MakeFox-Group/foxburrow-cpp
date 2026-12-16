@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace foxburrow {
@@ -30,6 +31,7 @@ class ResourceLiveness {
         ~Allocation() {
             if (!state) return;
             ++state->structure.frees;
+            if (PlanStructureScope::tracing()) PlanStructureScope::raw("q" + std::to_string(index));
             state->structure.sequence = plan_structure_mix(state->structure.sequence, 0x4600000000000000ULL | index);
             assert(state->live >= bytes);
             state->live -= bytes;
@@ -77,6 +79,11 @@ public:
         state_->live = checked_resource_add(state_->live, count);
         storage->bytes = count;
         state_->peak = std::max(state_->peak, state_->live);
+        if (PlanStructureScope::tracing()) {
+            std::string token = "r" + std::to_string(count) + ";";
+            for (std::size_t at = 0; at < shape.size(); ++at) token += (at ? "x" : "") + std::to_string(shape[at]);
+            PlanStructureScope::raw(token + ":" + std::to_string(c10::elementSize(dtype)));
+        }
         return {std::move(shape), dtype, std::move(storage)};
     }
     Value like(const Value& source) { return tensor(source.shape, source.dtype); }

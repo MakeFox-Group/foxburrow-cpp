@@ -49,6 +49,8 @@
 #include <unordered_set>
 #include <cuda_runtime.h>
 #include <unordered_map>
+#include <filesystem>
+#include <fstream>
 #include <utility>
 #include <vector>
 
@@ -61,6 +63,8 @@ struct MetaAllocationTraceState {
     std::vector<std::size_t> slot_sizes;   // every slot the pool has grown, for diagnostics
     // The trace's structure, with no sizes in it (PlanStructureRecord).
     std::size_t frees = 0, operators = 0;
+    const void* build = nullptr;   // the PlanStructureScope this trace was made under
+    std::size_t ordinal = 0;       // which of that build's traces this is
     std::uint64_t sequence = 0x9e3779b97f4a7c15ULL, before[2] = {0, 0};
     std::unordered_set<std::uint64_t> operator_triples;
     void note(std::uint64_t value) noexcept { sequence = plan_structure_mix(sequence, value); }
@@ -103,6 +107,9 @@ class PreparationMetaAllocator final : public c10::Allocator {
         ~Allocation() {
             ++trace->frees;
             trace->note(0x4600000000000000ULL | index);
+            // (a free of the trace now open is f<n>; of an earlier trace of this build, g<trace>.<n>;
+            // of a trace of another build, nothing: it is not this file's)
+            PlanStructureScope::freed(trace->build, trace->ordinal, trace.get() == active_meta_trace.get(), index);
             trace->live -= bytes;
             if (bytes && trace->capture) trace->free_slots.push_back(bytes);
         }
@@ -139,6 +146,7 @@ public:
         trace.allocated += bytes;
         ++trace.allocations;
         trace.note(0x41);
+        if (PlanStructureScope::tracing()) PlanStructureScope::raw("a" + std::to_string(bytes));
         if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
         auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
         trace.live += bytes;
@@ -1161,6 +1169,7 @@ MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool g
     state_->alignment = alignment;
     state_->capture = graph_pool;
     active_meta_trace = state_;
+    PlanStructureScope::begun(state_->build, state_->ordinal);
     if (graph_pool)
         spdlog::debug("[meta-pool] trace={} begin", static_cast<const void*>(state_.get()));
 }
@@ -1168,18 +1177,112 @@ namespace { thread_local PlanStructureScope* active_plan_structure = nullptr; }
 MetaAllocationTraceScope::~MetaAllocationTraceScope() {
     if (active_plan_structure && (state_->allocations || state_->operators))
         active_plan_structure->records_.push_back(state_->structure());
+    if (PlanStructureScope::tracing())
+        PlanStructureScope::raw("E " + std::to_string(state_->peak) + " " + std::to_string(state_->graph_pool));
     active_meta_trace = previous_;
+}
+namespace {
+std::string plan_trace_directory;   // set once at startup
+// A value an operator was given or returned, as the trace file writes it.
+void describe(std::string& text, const c10::IValue& value) {
+    if (value.isTensor()) {
+        const auto& tensor = value.toTensor();
+        if (!tensor.defined()) { text += "-"; return; }
+        for (std::int64_t at = 0; at < tensor.dim(); ++at) text += (at ? "x" : "") + std::to_string(tensor.size(at));
+        if (!tensor.dim()) text += "s";
+        text += ":" + std::to_string(tensor.element_size());
+        if (tensor.device().type() != c10::DeviceType::Meta) text += "!";   // (not a Meta tensor)
+    } else if (value.isInt()) {
+        text += "i" + std::to_string(value.toInt());
+    } else if (value.isIntList()) {
+        text += "[";
+        bool first = true;
+        for (const auto item : value.toIntVector()) { text += (first ? "" : ",") + std::to_string(item); first = false; }
+        text += "]";
+    } else if (value.isTensorList()) {
+        text += "{";
+        bool first = true;
+        for (const at::Tensor& tensor : value.toTensorList()) {
+            if (!first) text += ",";
+            first = false;
+            describe(text, c10::IValue(tensor));
+        }
+        text += "}";
+    } else if (value.isBool()) {
+        text += value.toBool() ? "t" : "n";
+    } else if (value.isNone()) {
+        text += "_";
+    } else {
+        text += "?";
+    }
+}
+}
+struct PlanStructureScope::Trace {
+    std::string body;
+    std::unordered_map<std::string, std::uint32_t> ids;
+    std::uint32_t id(const std::string& text) {
+        const auto [found, added] = ids.try_emplace(text, static_cast<std::uint32_t>(ids.size()));
+        if (added) body += "D " + std::to_string(found->second) + " " + text + "\n";
+        return found->second;
+    }
+};
+void PlanStructureScope::set_trace_directory(const std::string& directory) { plan_trace_directory = directory; }
+bool PlanStructureScope::tracing() noexcept { return active_plan_structure && active_plan_structure->trace_; }
+void PlanStructureScope::event(const std::string& text) {
+    auto& trace = *active_plan_structure->trace_;
+    const auto id = trace.id(text);
+    trace.body += std::to_string(id) + "\n";
+}
+void PlanStructureScope::raw(const std::string& token) { active_plan_structure->trace_->body += token + "\n"; }
+void PlanStructureScope::begun(const void*& build, std::size_t& ordinal) {
+    if (!active_plan_structure) return;
+    build = active_plan_structure;
+    ordinal = active_plan_structure->begun_++;
+    if (tracing()) raw("T " + std::to_string(ordinal));
+}
+void PlanStructureScope::freed(const void* build, std::size_t ordinal, bool open, std::size_t index) {
+    if (!tracing() || build != active_plan_structure) return;
+    raw(open ? "f" + std::to_string(index) : "g" + std::to_string(ordinal) + "." + std::to_string(index));
 }
 PlanStructureScope::PlanStructureScope() : previous_(active_plan_structure) {
     active_plan_structure = this;
     // (one observer per thread: a scope opened inside another shares the outer one's)
     if (!previous_) {
-        observer_ = at::addThreadLocalCallback(at::RecordFunctionCallback(
+        if (!plan_trace_directory.empty()) trace_ = std::make_unique<Trace>();
+        auto callback = at::RecordFunctionCallback(
             [](const at::RecordFunction& function) -> std::unique_ptr<at::ObserverContext> {
-                if (active_meta_trace) active_meta_trace->note_operator(function.name());
+                if (!active_meta_trace) return nullptr;
+                active_meta_trace->note_operator(function.name());
+                if (tracing()) {
+                    std::string text = function.name();
+                    text += "|";
+                    bool first = true;
+                    for (const auto& input : function.inputs()) {
+                        if (!first) text += ";";
+                        first = false;
+                        describe(text, input);
+                    }
+                    event(text);
+                }
                 return nullptr;
-            }).scopes({at::RecordScope::FUNCTION}));
+            },
+            [](const at::RecordFunction& function, at::ObserverContext*) {
+                if (!active_meta_trace || !tracing()) return;
+                std::string text;
+                bool first = true;
+                for (const auto& output : function.outputs()) {
+                    if (!first) text += ";";
+                    first = false;
+                    describe(text, output);
+                }
+                auto& trace = *active_plan_structure->trace_;
+                trace.body += "x" + std::to_string(trace.id(text)) + "\n";
+            }).scopes({at::RecordScope::FUNCTION});
+        if (trace_) callback.needsInputs(true).needsOutputs(true);
+        observer_ = at::addThreadLocalCallback(std::move(callback));
         observing_ = true;
+    } else {
+        // (a scope opened inside another writes into the outer one's file)
     }
 }
 PlanStructureScope::~PlanStructureScope() {
@@ -1209,6 +1312,15 @@ void PlanStructureScope::log(const std::string& stage, const std::string& op, in
         total.operator_set = plan_structure_mix(total.operator_set, record.operator_set);
         each += fmt::format("{}{}/{}/{:016x}/{:016x}", each.empty() ? "" : ",", record.operators,
                             record.allocations, record.sequence, record.operator_set);
+    }
+    if (trace_) {
+        // One file a build: <directory>/<stage with / as _>.<op>.trace
+        std::string name = stage + "." + op + ".cuda" + std::to_string(cuda) + (ahead ? ".ahead" : "") + ".trace";
+        for (auto& letter : name) if (letter == '/' || letter == ' ') letter = '_';
+        std::ofstream file(std::filesystem::path(plan_trace_directory) / name, std::ios::binary | std::ios::app);
+        file << "H stage=" << stage << " op=" << op << " cuda=" << cuda << " job=" << job << " inputs=[" << shapes
+             << "]\n" << trace_->body;
+        if (!file) spdlog::warn("[plan-structure] the trace file {} could not be written", name);
     }
     spdlog::info("[plan-structure] stage={} op={} cuda={} job={} ahead={} elapsed_ms={:.0f} inputs=[{}] traces={} "
                  "allocations={} frees={} operators={} sequence={:016x} operator_set={:016x} each=[{}]",

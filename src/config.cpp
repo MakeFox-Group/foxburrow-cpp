@@ -1527,6 +1527,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<int>(*s, "cpu_load_slots", c.scheduler.cpu_load_slots);
         c.scheduler.overprovision_slots =
             get_or<int>(*s, "overprovision_slots", c.scheduler.overprovision_slots);
+        c.scheduler.plan_trace_dir = get_or<std::string>(*s, "plan_trace_dir", c.scheduler.plan_trace_dir);
         c.scheduler.use_predicted_free_ms = get_or<bool>(
             *s, "use_predicted_free_ms", c.scheduler.use_predicted_free_ms);
         c.scheduler.cold_claim_refuse = get_or<bool>(

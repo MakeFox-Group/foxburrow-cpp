@@ -1136,6 +1136,13 @@ struct LtxConfig {
 // `[scheduler]` section of foxburrow.ini. (The legacy Σweight scoring knobs are
 // gone — placement is now the value()-argmax signed-ms ranker; §7.10.3.)
 struct SchedulerConfig {
+    // Diagnostic (the plan-paths test, tools/testset/plan_paths): when set,
+    // every plan build that traces anything writes its whole trace into this
+    // directory -- each operator with its inputs' and outputs' shapes, each
+    // allocation's bytes and each free -- one file a build. Empty: off. It
+    // makes every trace slower and the files are large; never set on a
+    // burrow serving users.
+    std::string plan_trace_dir;
     // Terminal jobs (Done/Failed/Cancelled) and their Stages stay resident
     // in the WorkQueue for this long after completion so late /jobs/<id>
     // result polls still resolve; afterwards the SchedulerDriver reaper

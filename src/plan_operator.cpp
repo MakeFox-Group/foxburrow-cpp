@@ -113,10 +113,15 @@ OperatorUseScope::OperatorUseScope(const std::string& kind, const Shape& geometr
         recorded_ = true;
         trace->note_use_totals(use_, prepared_->invocations, prepared_->compute_operations, prepared_->choice);
     }
-    auto& plan = scope->plan();
-    if (prepared_->attach) prepared_->attach(plan);
-    plan.operator_invocations += prepared_->invocations;
-    plan.compute_operations += prepared_->compute_operations;
+    try {
+        auto& plan = scope->plan();
+        if (prepared_->attach) prepared_->attach(plan);
+        plan.operator_invocations += prepared_->invocations;
+        plan.compute_operations += prepared_->compute_operations;
+    } catch (...) {   // (the destructor does not run for a constructor that throws)
+        if (recorded_) trace->end_use(use_);
+        throw;
+    }
 }
 
 OperatorUseScope::~OperatorUseScope() {

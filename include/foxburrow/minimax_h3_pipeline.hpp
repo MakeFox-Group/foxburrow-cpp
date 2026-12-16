@@ -323,4 +323,10 @@ private:
     TenantId avae_token_ = kNoTenant;
 };
 
+// The pack a text of `text_len` tokens (`text_tags`, or none for plain text) makes at `geo`: the request's
+// keyframes, and its references' grids from the sized pictures (prepare_h3_inputs; the DiT plan's bucket).
+MinimaxH3Pack h3_build_pack(const MinimaxH3Config& config, const GenerateParams& req,
+    const MinimaxH3Pipeline::Geometry& geo, const torch::Tensor& text_tags, int64_t text_len,
+    const std::vector<torch::Tensor>& references);
+
 }  // namespace foxburrow

@@ -907,6 +907,22 @@ std::vector<double> h3_refine_sigmas(int steps, double start, double shift) {
     return out;
 }
 
+MinimaxH3Pack h3_build_pack(const MinimaxH3Config& config, const GenerateParams& req,
+    const MinimaxH3Pipeline::Geometry& geo, const torch::Tensor& text_tags, int64_t text_len,
+    const std::vector<torch::Tensor>& references) {
+    std::vector<int64_t> keyframes;
+    if (!req.init_image.empty()) keyframes.push_back(0);
+    if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);
+    // (each reference's grid from the sized picture itself, [1, 3, h, w])
+    std::vector<std::array<int64_t, 2>> ref_grids;
+    for (const auto& reference : references) {
+        if (reference.dim() != 4) throw std::logic_error("minimax-h3: a reference picture is not [1, 3, h, w]");
+        ref_grids.push_back({reference.size(2) / 16, reference.size(3) / 16});
+    }
+    return MinimaxH3Pack::build(config, text_tags, text_len, geo.lat_t, geo.lat_h, geo.lat_w,
+                                geo.audio_t, keyframes, geo.frames, torch::kCPU, ref_grids);
+}
+
 std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     const GenerateParams& req, const Pipeline::Bundle& bundle) {
     auto result = std::make_shared<PreparedH3Inputs>();
@@ -924,12 +940,8 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     // What one pass takes from them at its geometry: the keyframes and
     // references at that size, their condition noise, and the pack's layout.
     // `shown`, when given, collects the pictures the text encoder is shown.
-    struct Sized {
-        std::vector<std::array<int64_t, 2>> ref_grids;
-    };
     const auto size_pictures = [&](PreparedH3Inputs& out, const MinimaxH3Pipeline::Geometry& geo,
                                    std::vector<torch::Tensor>* shown) {
-        Sized sized_out;
         const auto normalised = [](const torch::Tensor& hwc) {
             return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f).unsqueeze(0);
         };
@@ -956,7 +968,6 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
             auto sized = lanczos_resize_u8(image, static_cast<int>(th), static_cast<int>(tw));
             if (shown) shown->push_back(sized.to(torch::kFloat32).div(255.0f));
             out.references.push_back(normalised(sized));
-            sized_out.ref_grids.push_back({th / 16, tw / 16});
             // Every condition restarts the same random stream (ComfyUI
             // _cond_video_rows), so each reference draws from the request seed.
             const int64_t rows = (th / 16 / config.patch_h) * (tw / 16 / config.patch_w);
@@ -964,15 +975,9 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
         }
         if (!out.keyframes.empty())
             out.condition_noise = h3_randn({geo.frame_rows(), config.video_patch_dim()}, req.seed, torch::kCPU);
-        return sized_out;
     };
-    const auto build_pack = [&](PreparedH3Inputs& out, const MinimaxH3Pipeline::Geometry& geo, const Sized& sized) {
-        std::vector<int64_t> keyframes;
-        if (!req.init_image.empty()) keyframes.push_back(0);
-        if (!req.end_image.empty()) keyframes.push_back(geo.frames - 1);
-        out.pack = MinimaxH3Pack::build(config,
-            result->text->tags, result->text->tokens, geo.lat_t, geo.lat_h, geo.lat_w,
-            geo.audio_t, keyframes, geo.frames, torch::kCPU, sized.ref_grids);
+    const auto build_pack = [&](PreparedH3Inputs& out, const MinimaxH3Pipeline::Geometry& geo) {
+        out.pack = h3_build_pack(config, req, geo, result->text->tags, result->text->tokens, out.references);
     };
     const bool two_pass = MinimaxH3Pipeline::two_pass_for(req);
     const auto full = MinimaxH3Pipeline::geometry_for(req);
@@ -981,17 +986,16 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     // one pass or two: both passes then read the same text.
     std::vector<torch::Tensor> images;
     std::shared_ptr<PreparedH3Inputs> refine;
-    Sized sized, refine_sized;
     if (two_pass) {
         refine = std::make_shared<PreparedH3Inputs>();
-        refine_sized = size_pictures(*refine, full, &images);
-        sized = size_pictures(*result, geo, nullptr);
+        size_pictures(*refine, full, &images);
+        size_pictures(*result, geo, nullptr);
     } else {
-        sized = size_pictures(*result, geo, &images);
+        size_pictures(*result, geo, &images);
     }
     result->text = prepare_h3_text(req.positive_prompt, images,
         MinimaxH3TextEncoderImpl::config_from_file(bundle.text_encoder.header()), *h3_tokenizer());
-    build_pack(*result, geo, sized);
+    build_pack(*result, geo);
     result->video_noise = h3_randn({1, config.latents_dim, geo.lat_t, geo.lat_h, geo.lat_w}, req.seed, torch::kCPU);
     result->audio_noise = h3_randn({1, config.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t}, h3_seed_plus(req.seed, 1), torch::kCPU);
     auto scheduler = req.scheduler;
@@ -1000,7 +1004,7 @@ std::shared_ptr<const PreparedH3Inputs> prepare_h3_inputs(
     result->sigmas = scheduler.rfind("beta", 0) == 0 ? h3_sigmas_beta(std::max(1, req.steps), shift)
                                                     : h3_sigmas(std::max(1, req.steps), shift);
     if (refine) {
-        build_pack(*refine, full, refine_sized);
+        build_pack(*refine, full);
         // Fresh noise on the full grid (the upscaler's notes: copying the
         // first pass's noise up is out of distribution for this model).
         refine->video_noise = h3_randn({1, config.latents_dim, full.lat_t, full.lat_h, full.lat_w}, h3_seed_plus(req.seed, 2), torch::kCPU);

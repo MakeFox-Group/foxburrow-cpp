@@ -394,6 +394,27 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   `trace` and `finish` are the two hooks, and `templated` is `templated()`. A virtual class beside it would
   be a second copy of the same contract, so no plan_family.hpp is written. A family's site builds a
   PlanRequest and calls plan_stage.
+- DONE audit 2 fixes (12-16): CUDA C++20; zero-byte workspaces are constant 0 and not in a use's list; per-kind
+  `UseContext` in the operator cache key (convolution: kernel_tuning measuring); `PreparedUse::funding` as
+  the `Funding` atom (attention's lse entry funds its own workspace); aten::unflatten transparent; free
+  ranges bound per free on one loop; an R3 throw ends its check; `PlanDraft::get` (retained input adds to the
+  field's expression); `PlanTrace::explain_internal` (an operator's own temporary explained by its known
+  layout: convolution's normalised input and weight copies); `body_of` registers a scope with its own
+  alignment and pool; template entries in an LruMap (2048, reloaded from the store); exact hits counted.
+- DECISION (12-16, F9): a template's Peak and Pool atoms are the scope's whole-run figures. An alternative
+  finished while its scope keeps allocating for another is evaluated at least as large as traced (sound,
+  one-sided); families give alternatives their own scopes where the excess matters.
+- DONE helpers (12-16): `fb::meta_input` (a plan's input sized by symbols, checked against the real input),
+  `fb::plan_chunks` (a chunked loop as a repeat; the chunk itself may be a formula), `fb::exact_only` (a path a
+  template does not cover sends the key to the exact tier: Veda, VDN, attention's Math backend).
+- DONE H3 DiT on Dims (minimax_h3_dit.*): the pack's sizes and segments are Dims, `build` makes the segments
+  from their structure (text runs, conditioning, audio, video) instead of scanning contents, the row loops
+  and head loops are `plan_chunks`; Sage3 likewise (one FP4 quant helper; the head chunk is a formula); the
+  pipeline reads the pack's Dims with `value()`.
+- FINDING (12-16, out of scope, owner told): VDN's kernels (h3_vdn_kernels.cu) have no Meta branch and
+  `tconv_act2` requires CUDA, so planning H3 with the VDN INI switch on throws. VDN is off in prod.
+- OWED (§11 step 1): the size-read AST check (S1) was not written yet: a clang-query CMake target over the
+  traced files, failing on `.size(`/`.sizes()` reads outside fb:: and validity-only TORCH_CHECKs.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

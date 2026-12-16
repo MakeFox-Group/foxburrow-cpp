@@ -595,6 +595,13 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   context's length. Weights load under PlanTracePause + MetaAllocationTracePause after the planning scope is
   up (the NVFP4 residency choice asks it for the card); the streaming block measurement likewise.
   LtxConnectorImpl::forward_av (declared, never defined) is removed.
+- DONE (12-16) LTX text encode on Dims and templated (§11 item 5's "LTX text encode with the prompt's token
+  count"): gemma3_encoder.cpp and ltx_text.cpp are checked sources (S1). Gemma's attention, masks and rotary take
+  the padded length from the embedding (fb::dim) and the real-token suffix as a Dim; a plan's trace passes Meta
+  stand-ins for the prepared host tensors (LtxPromptTensors: the prepared tensors at run time, of()). The key:
+  each prompt's padded length and real-token count are symbols, the embedding's width and the masks' layout
+  structure. LtxTextEncoderImpl::encode_context is the one copy of the stage's positive/negative join (the
+  stage and its plan each had one). The streamed projection's Meta path sizes its result by Dims.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -686,6 +686,8 @@ set(FB_PLAN_CHECKED_SOURCES
     src/ltx_pipeline.cpp
     src/ltx_latent_upsampler.cpp
     src/fbcache.cpp
+    src/ltx_text.cpp
+    src/gemma3_encoder.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).

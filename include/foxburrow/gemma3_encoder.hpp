@@ -33,6 +33,7 @@
 // the final normed output), not just the last one — see ltx_text.hpp.
 
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/plan_dim.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weight_source.hpp"
 
@@ -112,11 +113,12 @@ public:
     explicit Gemma3EncoderImpl(const Gemma3Config& cfg = {});
 
     // CPU embedding [B,T,H] BF16 and mask [B,T] int64 are prepared before
-    // dispatch. Returns [B, layers+1, real_tokens, hidden] — the input to
-    // each layer followed by the final normed output. That is what LTX's
-    // projection expects; returning only the last state is a different model.
+    // dispatch (a plan's trace passes Meta stand-ins at its sizes). Returns
+    // [B, layers+1, real_tokens, hidden] — the input to each layer followed by
+    // the final normed output. That is what LTX's projection expects; returning
+    // only the last state is a different model.
     torch::Tensor encode_all_hidden(const torch::Tensor& embedding, const torch::Tensor& mask,
-                                    std::int64_t real_tokens,
+                                    const plan::Dim& real_tokens,
                                     torch::Device device, c10::ScalarType dtype);
 
     // Reads through a WeightSource: the file on the cold load, the host
@@ -131,7 +133,7 @@ private:
     std::vector<Gemma3Layer> layers_;
 
     // {cos, sin} for the global (index 0) and local (index 1) rope regimes.
-    std::vector<torch::Tensor> build_rope(int64_t T, torch::Device dev,
+    std::vector<torch::Tensor> build_rope(const plan::Dim& T, torch::Device dev,
                                           c10::ScalarType dt, bool global) const;
 };
 TORCH_MODULE(Gemma3Encoder);

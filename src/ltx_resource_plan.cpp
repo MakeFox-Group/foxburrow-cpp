@@ -48,8 +48,9 @@ void measure_load(StageResourcePlan& plan, Load&& load) {
     plan.initial_h2d_bytes = weights.allocated_bytes();
 }
 
+// `positive`, `negative`: the prompts as the trace reads them (Meta stand-ins at the template's sizes).
 std::vector<plan::PlanDraft> text_drafts(const Gpu& card, const PreparedGenerateHost& prepared,
-    const PreparedLtxText& prompt, c10::ScalarType dtype, std::size_t workspace,
+    const LtxPromptTensors& positive, const LtxPromptTensors* negative, c10::ScalarType dtype, std::size_t workspace,
     std::deque<StageResourcePlan>& traced) {
     const auto gemma_file = prepared.bundle.text_encoder.read();
     const auto projection_file = prepared.bundle.text_projection.read();
@@ -62,12 +63,19 @@ std::vector<plan::PlanDraft> text_drafts(const Gpu& card, const PreparedGenerate
         plan.linear_output_tile = rows;
         plan.streamed = rows != 0;
         plan.prefetch_depth = rows ? 1 : 0;
-        ShapeModuleConstructionScope shapes;
+        // (before the load, as ever: the load's library work is the plan's constant, untraced under the pause)
         MetaOperatorPlanningScope operations(card.cuda_index(), plan, workspace);
-        LtxTextEncoder model;
-        measure_load(plan, [&] {
-            model->load(WeightSource(*gemma_file), WeightSource(*projection_file), meta_device, dtype);
-        });
+        LtxTextEncoder model{nullptr};
+        {
+            // (the weights: constant work of the key's layouts, never the stage's trace or pool)
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
+            ShapeModuleConstructionScope shapes;
+            model = LtxTextEncoder();
+            measure_load(plan, [&] {
+                model->load(WeightSource(*gemma_file), WeightSource(*projection_file), meta_device, dtype);
+            });
+        }
         if (rows) {
             const auto columns = fb::weight_sizes(model->video_aggregate_embed->weight)[1];
             const auto layout = tensor_layout({{"weight", dtype, {rows, columns}}, {"bias", dtype, {rows}}});
@@ -76,31 +84,10 @@ std::vector<plan::PlanDraft> text_drafts(const Gpu& card, const PreparedGenerate
             for (const auto& head : {model->video_aggregate_embed, model->audio_aggregate_embed})
                 plan.h2d_bytes_per_forward = checked_resource_add(plan.h2d_bytes_per_forward,
                     checked_resource_add(fb::weight_bytes(head->weight), fb::weight_bytes(head->bias)));
-            plan.forward_count = prompt.negative ? 2 : 1;
+            plan.forward_count = negative ? 2 : 1;
         }
         MetaAllocationTraceScope trace(512, true);
-        torch::Tensor video, audio;
-        {
-            auto encoded = model->encode(prompt.positive, meta_device, dtype, nullptr);
-            video = std::move(encoded.first);
-            audio = model->encode_audio(encoded.second, dtype, nullptr);
-        }
-        if (prompt.negative) {
-            torch::Tensor negative_video, negative_audio;
-            {
-                auto encoded = model->encode(*prompt.negative, meta_device, dtype, nullptr);
-                negative_video = std::move(encoded.first);
-                negative_audio = model->encode_audio(encoded.second, dtype, nullptr);
-            }
-            const auto tokens = std::max(video.size(1), negative_video.size(1));
-            const auto pad = [tokens](const torch::Tensor& tensor) {
-                return tensor.size(1) == tokens ? tensor :
-                    torch::constant_pad_nd(tensor, {0, 0, 0, tokens - tensor.size(1)}, 0.0);
-            };
-            video = torch::cat({pad(video), pad(negative_video)}, 0);
-            audio = torch::cat({pad(audio), pad(negative_audio)}, 0);
-        }
-        const auto output = torch::cat({video, audio}, 2).contiguous();
+        const auto output = model->encode_context(positive, negative, meta_device, dtype, nullptr);
         const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
         auto draft = fb::draft_of(plan);
         fb::finish_trace(draft, trace, {output});
@@ -311,17 +298,32 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         const auto prompt = std::static_pointer_cast<const PreparedLtxText>(storage->prepared_inputs.front());
         plan::key_source(key, "text_encoder", prepared->bundle.text_encoder);
         plan::key_source(key, "text_projection", prepared->bundle.text_projection);
-        // (the text plan's shapes follow the prompt: its prepared embeddings, positive and negative)
+        // Templated on each prompt's padded length and real-token count (Gemma and the projections are on
+        // Dims): [1, T, H] embeddings, [1, T] masks (the embedding's sizes: checked by meta_input).
+        struct PromptSizes { std::vector<plan::PlanSize> embedding; plan::PlanSize real_tokens; };
         const auto key_prompt = [&](const std::string& name, const PreparedLtxPrompt& p) {
-            key.count(name + ".real_tokens", p.real_tokens);
-            (void)plan_request.strided_tensor(name + ".embedding", p.embedding);
-            (void)plan_request.strided_tensor(name + ".mask", p.mask);
+            key.count(name + ".mask.dtype", static_cast<std::int64_t>(p.mask.scalar_type()))
+               .count(name + ".mask.rank", p.mask.dim());
+            return PromptSizes{plan_request.tensor(name + ".embedding", p.embedding, {0, 2}),
+                               plan_request.size(name + ".real_tokens", p.real_tokens)};
         };
-        key_prompt("positive", prompt->positive);
+        const auto positive_sizes = key_prompt("positive", prompt->positive);
         key.flag("negative", prompt->negative.has_value());
-        if (prompt->negative) key_prompt("negative", *prompt->negative);
-        plan_request.trace = [&](std::span<const plan::Dim>) {
-            return text_drafts(card, *prepared, *prompt, dtype, workspace, traced);
+        std::optional<PromptSizes> negative_sizes;
+        if (prompt->negative) negative_sizes = key_prompt("negative", *prompt->negative);
+        plan_request.templated = true;
+        plan_request.trace = [&](std::span<const plan::Dim> symbols) {
+            // (the prepared prompt at the symbols' sizes: a plan has no contents)
+            const auto meta_prompt = [&](const PreparedLtxPrompt& p, const PromptSizes& sizes) {
+                const auto embedding = plan::dims_of(sizes.embedding, symbols);
+                return LtxPromptTensors{fb::meta_input(p.embedding, embedding),
+                                        fb::meta_input(p.mask, {embedding[0], embedding[1]}),
+                                        sizes.real_tokens.in(symbols)};
+            };
+            const auto positive = meta_prompt(prompt->positive, positive_sizes);
+            std::optional<LtxPromptTensors> negative;
+            if (prompt->negative) negative = meta_prompt(*prompt->negative, *negative_sizes);
+            return text_drafts(card, *prepared, positive, negative ? &*negative : nullptr, dtype, workspace, traced);
         };
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
             for (auto& plan : plans) {

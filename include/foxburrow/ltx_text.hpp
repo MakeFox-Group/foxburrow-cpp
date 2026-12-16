@@ -21,6 +21,7 @@
 
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
+#include "foxburrow/plan_dim.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -41,6 +42,16 @@ struct PreparedLtxPrompt {
     torch::Tensor embedding;  // CPU BF16 [1,T,H], gathered before GPU dispatch
     torch::Tensor mask;       // CPU I64 [1,T], one for real tokens
     int64_t real_tokens = 0;
+};
+
+// A prompt as the encoder reads it: the prepared host tensors and the real-token count at run time
+// (of), Meta stand-ins at a plan's sizes in its trace.
+struct LtxPromptTensors {
+    torch::Tensor embedding, mask;
+    plan::Dim real_tokens;
+    static LtxPromptTensors of(const PreparedLtxPrompt& prompt) {
+        return {prompt.embedding, prompt.mask, prompt.real_tokens};
+    }
 };
 
 struct PreparedLtxText {
@@ -77,8 +88,14 @@ public:
     // One stage-owned prefetcher carries the declared projection ring across
     // video/audio heads and positive/negative prompts. Meta callers pass null.
     std::pair<torch::Tensor, torch::Tensor>
-    encode(const PreparedLtxPrompt& prompt, torch::Device device, c10::ScalarType dtype,
+    encode(const LtxPromptTensors& prompt, torch::Device device, c10::ScalarType dtype,
            BlockPrefetcher* projections);
+
+    // The text stage's output (stage_text_encode and its plan): the positive
+    // prompt's video and audio contexts and, with a negative prompt, its rows
+    // after them, the shorter padded to the longer: [rows, T, 4096 + 2048].
+    torch::Tensor encode_context(const LtxPromptTensors& positive, const LtxPromptTensors* negative,
+                                 torch::Device device, c10::ScalarType dtype, BlockPrefetcher* projections);
 
     // Audio-side context (2048 wide) from the same 49 hidden states. Required
     // once the audio branch runs: AVEmbeddingsProcessor builds both heads from

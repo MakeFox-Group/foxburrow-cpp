@@ -770,27 +770,10 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req,
     const SharedModuleGuard guard(text_mu_, device_, SharedModuleGuard::Mode::Shared);
     record_module_stream(*encoder, device_);
     BlockPrefetcher projections(device_, dtype_);
-    torch::Tensor video, audio;
-    {
-        auto [context, hidden] = encoder->encode(prepared.positive, device_, dtype_, &projections);
-        video = std::move(context);
-        audio = encoder->encode_audio(hidden, dtype_, &projections);
-    }
-    if (prepared.negative) {
-        torch::Tensor negative_video, negative_audio;
-        {
-            auto [context, hidden] = encoder->encode(*prepared.negative, device_, dtype_, &projections);
-            negative_video = std::move(context);
-            negative_audio = encoder->encode_audio(hidden, dtype_, &projections);
-        }
-        const auto tokens = plan::max(fb::dim(video, 1), fb::dim(negative_video, 1));
-        const auto pad = [&tokens](const torch::Tensor& tensor) {
-            return fb::dim(tensor, 1) == tokens ? tensor : fb::pad(tensor, {0, 0, 0, tokens - fb::dim(tensor, 1)});
-        };
-        video = torch::cat({pad(video), pad(negative_video)}, 0);
-        audio = torch::cat({pad(audio), pad(negative_audio)}, 0);
-    }
-    const auto result = torch::cat({video, audio}, 2).contiguous();
+    std::optional<LtxPromptTensors> negative;
+    if (prepared.negative) negative = LtxPromptTensors::of(*prepared.negative);
+    const auto result = encoder->encode_context(LtxPromptTensors::of(prepared.positive), negative ? &*negative : nullptr,
+                                                device_, dtype_, &projections);
     fingerprint("text_encode/ctx", result, text_token_);
     return result;
 }

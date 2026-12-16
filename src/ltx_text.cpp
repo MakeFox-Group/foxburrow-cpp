@@ -1,5 +1,5 @@
-#include "foxburrow/plan_access.hpp"
 #include "foxburrow/ltx_text.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
@@ -52,11 +52,12 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
         TORCH_CHECK(weight.device() == input.device(), "LTX resident projection has no resident weights");
         return torch::nn::functional::linear(input, weight, bias);
     }
-    auto shape = input.sizes().vec(); shape.back() = weight.size(0);
-    auto result = torch::empty(shape, input.options());
+    const auto out_features = fb::weight_sizes(weight)[0];
+    auto shape = fb::shape(input); shape.back() = out_features;
+    auto result = fb::empty(shape, input.options());
     if (input.is_meta()) {
-        for (std::int64_t offset = 0; offset < weight.size(0); offset += rows) {
-            const auto count = std::min(rows, weight.size(0) - offset);
+        for (std::int64_t offset = 0; offset < out_features; offset += rows) {
+            const auto count = std::min(rows, out_features - offset);
             // The declared streaming ring owns these weights outside the
             // transient trace, just as a resident module owns its parameters.
             const auto tile = torch::nn::functional::linear(input, weight.narrow(0, offset, count), bias.narrow(0, offset, count));
@@ -71,19 +72,19 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
     auto& prefetch = *projections;
     prefetch.configure_lookahead(0, plan->prefetch_depth);
     std::deque<std::shared_ptr<Slice>> pending;
-    const auto count = (weight.size(0) + rows - 1) / rows;
+    const auto count = (out_features + rows - 1) / rows;
     const auto issue = [&](std::int64_t index) {
         if (index >= count) return;
         auto slice = std::make_shared<Slice>();
-        slice->offset = index * rows; slice->rows = std::min(rows, weight.size(0) - slice->offset);
+        slice->offset = index * rows; slice->rows = std::min(rows, out_features - slice->offset);
         prefetch.prefetch_via_loader("ltx-projection", [slice, weight, bias, input] {
-            slice->weight = torch::empty({slice->rows, weight.size(1)}, input.options());
+            slice->weight = torch::empty({slice->rows, fb::weight_sizes(weight)[1]}, input.options());
             slice->bias = torch::empty({slice->rows}, input.options());
             const auto stream = at::cuda::getCurrentCUDAStream(input.get_device()).stream();
             PinnedStagingRing::instance().copy_h2d(slice->weight.mutable_data_ptr(),
-                weight.narrow(0, slice->offset, slice->rows).const_data_ptr(), slice->weight.nbytes(), stream, input.get_device());
+                weight.narrow(0, slice->offset, slice->rows).const_data_ptr(), fb::weight_bytes(slice->weight), stream, input.get_device());
             PinnedStagingRing::instance().copy_h2d(slice->bias.mutable_data_ptr(),
-                bias.narrow(0, slice->offset, slice->rows).const_data_ptr(), slice->bias.nbytes(), stream, input.get_device());
+                bias.narrow(0, slice->offset, slice->rows).const_data_ptr(), fb::weight_bytes(slice->bias), stream, input.get_device());
         });
         pending.push_back(std::move(slice));
     };
@@ -133,10 +134,10 @@ LtxTextPreparationPlan plan_ltx_text(const ModelSource& source,
     const auto file = tokenizer_source.read();
     const auto tokenizer = file->prepare_metadata<Gemma3Tokenizer>([&]() {
         const auto proto = file->materialize("spiece_model");
-        if (proto.scalar_type() != torch::kUInt8 || !proto.is_contiguous())
+        if (proto.scalar_type() != torch::kUInt8 || !fb::is_contiguous(proto))
             throw std::runtime_error("LTX tokenizer source must be contiguous bytes");
         return std::make_shared<const Gemma3Tokenizer>(Gemma3Tokenizer::from_spiece_proto(
-            proto.data_ptr<uint8_t>(), static_cast<std::size_t>(proto.nbytes())));
+            proto.data_ptr<uint8_t>(), fb::weight_bytes(proto)));
     });
     plan.positive = tokenizer->encode(positive, true, LtxTextEncoderImpl::kMinTokens);
     if (negative) plan.negative = tokenizer->encode(*negative, true, LtxTextEncoderImpl::kMinTokens);
@@ -187,8 +188,9 @@ std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
         torch::NoGradGuard no_grad;
         const auto file = source.read();
         const auto embedding = file->materialize_ready("model.embed_tokens.weight", torch::kBFloat16);
-        if (embedding.dim() != 2 || !embedding.is_contiguous() ||
-            embedding.size(0) != plan.vocabulary || embedding.size(1) != plan.hidden)
+        const auto table = fb::weight_sizes(embedding);   // (the host table's)
+        if (table.size() != 2 || !fb::is_contiguous(embedding) ||
+            table[0] != plan.vocabulary || table[1] != plan.hidden)
             throw std::runtime_error("LTX embedding source differs from its metadata plan");
         const auto row_bytes = static_cast<std::size_t>(plan.hidden) * sizeof(at::BFloat16);
         preparation.reserve(plan.destination_bytes);
@@ -203,7 +205,7 @@ std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
             if (!data || !mask) throw std::logic_error("LTX prepared text exceeded its declared layout");
             const auto* rows = static_cast<const uint8_t*>(embedding.const_data_ptr());
             for (std::size_t i = 0; i < count; ++i) {
-                if (tokens.ids[i] < 0 || tokens.ids[i] >= embedding.size(0))
+                if (tokens.ids[i] < 0 || tokens.ids[i] >= table[0])
                     throw std::runtime_error("LTX tokenizer produced a token outside the embedding vocabulary");
                 if (tokens.mask[i] != 0 && tokens.mask[i] != 1)
                     throw std::runtime_error("LTX tokenizer produced an invalid attention mask");
@@ -213,7 +215,7 @@ std::shared_ptr<const PreparedLtxText> prepare_ltx_text(
             }
             if (!prompt.real_tokens) throw std::runtime_error("LTX text has no real tokens");
             std::memcpy(mask, tokens.mask.data(), count * sizeof(int64_t));
-            prompt.embedding = torch::from_blob(data, {1, tensor_tokens, embedding.size(1)},
+            prompt.embedding = torch::from_blob(data, {1, tensor_tokens, table[1]},
                 [slab](void*) {}, torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU));
             prompt.mask = torch::from_blob(mask, {1, tensor_tokens}, [slab](void*) {},
                 torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
@@ -273,11 +275,11 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
         const auto install = [&] {
             for (auto* tensor : {&linear->weight, &linear->bias}) {
                 const auto source = proj_f.materialize_ready(key + (tensor == &linear->weight ? ".weight" : ".bias"), dtype);
-                if (device.is_meta()) bind_inference_tensor(*tensor, torch::empty(source.sizes(), source.options().device(torch::kMeta)));
+                if (device.is_meta()) bind_inference_tensor(*tensor, torch::empty(fb::weight_sizes(source), source.options().device(torch::kMeta)));
                 else if (plan->linear_output_tile > 0) bind_inference_tensor(*tensor, source);
                 else {
-                    bind_inference_tensor(*tensor, torch::empty(source.sizes(), source.options().device(device)));
-                    PinnedStagingRing::instance().copy_h2d(tensor->mutable_data_ptr(), source.const_data_ptr(), source.nbytes(),
+                    bind_inference_tensor(*tensor, torch::empty(fb::weight_sizes(source), source.options().device(device)));
+                    PinnedStagingRing::instance().copy_h2d(tensor->mutable_data_ptr(), source.const_data_ptr(), fb::weight_bytes(source),
                         at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
                 }
             }
@@ -295,7 +297,7 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
 torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden, BlockPrefetcher* projections,
                                           const torch::Tensor& mask) {
     TORCH_CHECK(hidden.dim() == 4, "ltx-text: expected [B,states,T,H]");
-    const int64_t source_dim = hidden.size(3);
+    const int64_t source_dim = fb::raw_size(hidden, 3);   // (one state's width: the model's)
     const auto dt = hidden.scalar_type();
 
     // [B,states,T,H] -> [B,T,H,states]: the concatenation is HIDDEN-major and
@@ -310,7 +312,7 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden, BlockPref
     // Zero the PADDING positions. Left padding means the pad block is the
     // PREFIX, so without this the first ~1000 context tokens carry real
     // activations instead of zeros.
-    if (mask.defined() && mask.numel() > 0) {
+    if (mask.defined() && fb::numel(mask) > 0) {
         auto m = transfer_prepared_tensor(mask, x.device()).to(torch::kBool).unsqueeze(-1);   // [B,T,1]
         x = torch::where(m, x, torch::zeros_like(x));
     }
@@ -343,28 +345,50 @@ torch::Tensor LtxTextEncoderImpl::encode_audio(const torch::Tensor& hidden,
     auto x = hidden.movedim(1, -1).to(torch::kFloat32);
     auto r = torch::rsqrt(reduce_tensor(x.pow(2).contiguous(), 2, Fp32Reduction::Mean, true) + 1e-6);
     x = (x * r).flatten(2);
-    const double sc = std::sqrt(2048.0 / static_cast<double>(hidden.size(3)));
+    const double sc = std::sqrt(2048.0 / static_cast<double>(fb::raw_size(hidden, 3)));
     return linear_streamed(audio_aggregate_embed, (x * sc).to(dtype), projections);
 }
 
 std::pair<torch::Tensor, torch::Tensor>
-LtxTextEncoderImpl::encode(const PreparedLtxPrompt& prompt, torch::Device device,
+LtxTextEncoderImpl::encode(const LtxPromptTensors& prompt, torch::Device device,
                            c10::ScalarType dtype, BlockPrefetcher* projections) {
     torch::NoGradGuard ng;
     if (!gemma) throw std::runtime_error("ltx-text: encode() before load()");
-    const int64_t T = prompt.embedding.size(1);
+    const auto T = fb::dim(prompt.embedding, 1);
     if (prompt.real_tokens < 1 || prompt.real_tokens > T)
         throw std::logic_error("LTX prepared text has an invalid real-token count");
     auto hidden = gemma->encode_all_hidden(prompt.embedding, prompt.mask,
                                            prompt.real_tokens, device, dtype);
-    const int64_t n_real = prompt.real_tokens;
-    spdlog::info("[ltx-text] {} real tokens of {} (trimmed)", n_real, T);
+    // (log only: no guard)
+    spdlog::info("[ltx-text] {} real tokens of {} (trimmed)", prompt.real_tokens.scalar().as_scalar_argument(),
+                 T.scalar().as_scalar_argument());
 
     // Return the hidden stack ALONGSIDE the projected context. It used to be
     // stashed in a member for encode_audio() to pick up; see there for why that
     // was unsafe on a shared per-card module. `.second` is empty when the caller
     // does not need it — the audio branch is the only consumer.
     return {project(hidden, projections), hidden};
+}
+
+torch::Tensor LtxTextEncoderImpl::encode_context(const LtxPromptTensors& positive, const LtxPromptTensors* negative,
+        torch::Device device, c10::ScalarType dtype, BlockPrefetcher* projections) {
+    // (each branch's hidden stack is freed before the next branch encodes)
+    const auto branch = [&](const LtxPromptTensors& prompt) {
+        auto [context, hidden] = encode(prompt, device, dtype, projections);
+        auto audio = encode_audio(hidden, dtype, projections);
+        return std::pair<torch::Tensor, torch::Tensor>{std::move(context), std::move(audio)};
+    };
+    auto [video, audio] = branch(positive);
+    if (negative) {
+        auto [negative_video, negative_audio] = branch(*negative);
+        const auto tokens = plan::max(fb::dim(video, 1), fb::dim(negative_video, 1));
+        const auto pad = [&tokens](const torch::Tensor& tensor) {
+            return fb::dim(tensor, 1) == tokens ? tensor : fb::pad(tensor, {0, 0, 0, tokens - fb::dim(tensor, 1)});
+        };
+        video = torch::cat({pad(video), pad(negative_video)}, 0);
+        audio = torch::cat({pad(audio), pad(negative_audio)}, 0);
+    }
+    return torch::cat({video, audio}, 2).contiguous();
 }
 
 

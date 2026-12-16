@@ -4,6 +4,7 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
@@ -31,7 +32,7 @@ namespace foxburrow {
 torch::Tensor Gemma3NormImpl::forward(const torch::Tensor& x) {
     const auto dt = x.scalar_type();
     auto x32 = x.to(torch::kFloat32);
-    auto r = torch::rsqrt(reduce_tensor(x32.pow(2).contiguous(), x.dim() - 1, Fp32Reduction::Mean, true) + eps_);
+    auto r = torch::rsqrt(reduce_tensor(x32.pow(2).contiguous(), fb::rank(x) - 1, Fp32Reduction::Mean, true) + eps_);
     // (1 + w), not w — see the header. The gain is applied in fp32 so a
     // near-cancelling (1 + w) does not lose bits in bf16.
     return (x32 * r * (1.0 + weight.to(torch::kFloat32))).to(dt);
@@ -56,12 +57,12 @@ Gemma3AttentionImpl::Gemma3AttentionImpl(const Gemma3Config& cfg) : cfg_(cfg) {
 
 torch::Tensor Gemma3AttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& cos,
                                            const torch::Tensor& sin, const torch::Tensor& mask) {
-    const int64_t B = x.size(0), T = x.size(1);
+    const auto B = fb::dim(x, 0), T = fb::dim(x, 1);
     const int64_t H = cfg_.heads, KV = cfg_.kv_heads, D = cfg_.head_dim;
 
-    auto q = q_proj->forward(x).view({B, T, H,  D}).transpose(1, 2);
-    auto k = k_proj->forward(x).view({B, T, KV, D}).transpose(1, 2);
-    auto v = v_proj->forward(x).view({B, T, KV, D}).transpose(1, 2);
+    auto q = fb::view(q_proj->forward(x), {B, T, H,  D}).transpose(1, 2);
+    auto k = fb::view(k_proj->forward(x), {B, T, KV, D}).transpose(1, 2);
+    auto v = fb::view(v_proj->forward(x), {B, T, KV, D}).transpose(1, 2);
 
     // Per-head normalisation happens BEFORE the rotary, not after.
     q = q_norm->forward(q);
@@ -73,14 +74,14 @@ torch::Tensor Gemma3AttentionImpl::forward(const torch::Tensor& x, const torch::
     // costs less than the branchiness of a grouped kernel path.
     if (H != KV) {
         const int64_t rep = H / KV;
-        k = k.unsqueeze(2).expand({B, KV, rep, T, D}).reshape({B, H, T, D});
-        v = v.unsqueeze(2).expand({B, KV, rep, T, D}).reshape({B, H, T, D});
+        k = fb::reshape(fb::expand(k.unsqueeze(2), {B, KV, rep, T, D}), {B, H, T, D});
+        v = fb::reshape(fb::expand(v.unsqueeze(2), {B, KV, rep, T, D}), {B, H, T, D});
     }
 
     // Scale is 1/sqrt(head_dim); Gemma 3 12B's query_pre_attn_scalar equals
     // head_dim, so the default is already correct.
     auto o = foxburrow::managed_attention(q, k, v, mask);
-    o = o.transpose(1, 2).reshape({B, T, H * D});
+    o = fb::reshape(o.transpose(1, 2), {B, T, H * D});
     return o_proj->forward(o);
 }
 
@@ -126,7 +127,7 @@ Gemma3EncoderImpl::Gemma3EncoderImpl(const Gemma3Config& cfg) : cfg_(cfg) {
     norm = register_module("norm", Gemma3Norm(cfg_.hidden, cfg_.eps));
 }
 
-std::vector<torch::Tensor> Gemma3EncoderImpl::build_rope(int64_t T, torch::Device dev,
+std::vector<torch::Tensor> Gemma3EncoderImpl::build_rope(const plan::Dim& T, torch::Device dev,
                                                          c10::ScalarType dt, bool global) const {
     const double theta = global ? cfg_.rope_theta_global : cfg_.rope_theta_local;
     const double scale = global ? cfg_.rope_scale_global : cfg_.rope_scale_local;
@@ -145,7 +146,7 @@ std::vector<torch::Tensor> Gemma3EncoderImpl::build_rope(int64_t T, torch::Devic
     inv.reciprocal_().div_(scale);
 
     spdlog::debug("[gemma-rope] device={} global={} phase=positions", dev.str(), global);
-    auto pos = torch::arange(T, opt);                       // includes the left pads
+    auto pos = fb::arange(T, opt);                          // includes the left pads
     auto freqs = pos.unsqueeze(1) * inv.unsqueeze(0);       // [T, head_dim/2]
     auto emb = torch::cat({freqs, freqs}, -1);              // [T, head_dim]
     spdlog::debug("[gemma-rope] device={} global={} phase=trigonometry", dev.str(), global);
@@ -156,17 +157,18 @@ std::vector<torch::Tensor> Gemma3EncoderImpl::build_rope(int64_t T, torch::Devic
 
 torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embedding,
                                                    const torch::Tensor& mask,
-                                                   std::int64_t real_tokens,
+                                                   const plan::Dim& real_tokens,
                                                    torch::Device device,
                                                    c10::ScalarType dtype) {
     torch::NoGradGuard ng;
-    TORCH_CHECK(embedding.device().is_cpu() && embedding.dim() == 3 &&
+    const auto host = [](const torch::Tensor& t) { return t.device().is_cpu() || t.is_meta(); };
+    TORCH_CHECK(host(embedding) && embedding.dim() == 3 &&
                 embedding.scalar_type() == torch::kBFloat16 && embedding.is_contiguous() &&
-                embedding.size(2) == cfg_.hidden && mask.device().is_cpu() && mask.dim() == 2 &&
+                embedding.size(2) == cfg_.hidden && host(mask) && mask.dim() == 2 &&
                 mask.scalar_type() == torch::kInt64 && mask.is_contiguous() &&
                 mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1),
                 "Gemma requires prepared CPU embedding and mask tensors");
-    const int64_t B = embedding.size(0), T = embedding.size(1);
+    const auto B = fb::dim(embedding, 0), T = fb::dim(embedding, 1);
     TORCH_CHECK(real_tokens > 0 && real_tokens <= T, "Gemma has an invalid real-token suffix");
     auto x = transfer_prepared_tensor(embedding, device).to(dtype);
     // Gemma scales the embedding by sqrt(hidden). Do it in fp32: sqrt(3840) is
@@ -176,15 +178,15 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     // Additive bias: padding + causal, then (for sliding layers) the window.
     const auto neg = std::numeric_limits<float>::lowest() / 4.0;
     auto fopt = torch::TensorOptions().dtype(dtype).device(device);
-    auto m = transfer_prepared_tensor(mask, device).to(dtype).view({B, 1, 1, T}).expand({B, 1, T, T}).clone();
+    auto m = fb::expand(fb::view(transfer_prepared_tensor(mask, device).to(dtype), {B, 1, 1, T}), {B, 1, T, T}).clone();
     m = (1.0 - m).masked_fill((1.0 - m).to(torch::kBool), neg);
-    auto causal = torch::full({T, T}, neg, fopt).triu_(1);
+    auto causal = fb::full({T, T}, neg, fopt).triu_(1);
     auto full_mask = m + causal;
 
     // tril_(-window) masks everything more than `window` tokens in the past.
     auto slide_mask = full_mask;
     if (T > cfg_.sliding_window) {
-        auto sw = torch::full({T, T}, neg, fopt).tril_(-cfg_.sliding_window);
+        auto sw = fb::full({T, T}, neg, fopt).tril_(-cfg_.sliding_window);
         slide_mask = full_mask + sw;
     }
 
@@ -194,18 +196,17 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     // Attention still uses the complete padded sequence. Projection consumes
     // only the real-token suffix, so copy that suffix into its final history
     // storage before the next layer releases the full activation.
-    auto states = torch::empty({B, static_cast<int64_t>(cfg_.layers) + 1,
-                                real_tokens, cfg_.hidden}, fopt);
+    auto states = fb::empty({B, static_cast<int64_t>(cfg_.layers) + 1, real_tokens, cfg_.hidden}, fopt);
     for (int i = 0; i < cfg_.layers; ++i) {
         spdlog::debug("[gemma-layer] device={} index={}", device.str(), i);
-        states.select(1, i).copy_(x.narrow(1, T - real_tokens, real_tokens));
+        states.select(1, i).copy_(fb::narrow(x, 1, T - real_tokens, real_tokens));
         auto& L = layers_[static_cast<std::size_t>(i)];
         const bool sliding = L->sliding_;
         x = L->forward(x, sliding ? rope_l[0] : rope_g[0],
                           sliding ? rope_l[1] : rope_g[1],
                           sliding ? slide_mask : full_mask);
     }
-    states.select(1, cfg_.layers).copy_(norm->forward(x).narrow(1, T - real_tokens, real_tokens));
+    states.select(1, cfg_.layers).copy_(fb::narrow(norm->forward(x), 1, T - real_tokens, real_tokens));
     return states;   // [B, layers+1, real_tokens, hidden]
 }
 
@@ -250,7 +251,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
         const auto cpu = f.materialize_ready(key, dtype);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         bind_inference_tensor(dst, at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), cpu.nbytes(),
+        if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), cpu.data_ptr(), fb::weight_bytes(cpu),
             at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
         ++loaded;
     };
@@ -278,7 +279,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             auto packed = at::empty(sizes, at::TensorOptions().device(device)
                                                .dtype(torch::kUInt8));
             const auto source = f.materialize(wk);
-            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(packed.data_ptr(), source.data_ptr(), source.nbytes(),
+            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(packed.data_ptr(), source.data_ptr(), fb::weight_bytes(source),
                 at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->use_nvfp4(std::move(packed),
                          transfer_prepared_tensor(f.materialize(base + ".weight_scale"), device),
@@ -306,7 +307,7 @@ void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::S
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
             const auto source = f.materialize(wk);
-            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), source.nbytes(),
+            if (!device.is_meta()) PinnedStagingRing::instance().copy_h2d(g8.data_ptr(), source.data_ptr(), fb::weight_bytes(source),
                 at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()

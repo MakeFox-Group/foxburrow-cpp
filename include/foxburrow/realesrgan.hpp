@@ -98,6 +98,19 @@ struct RrdbnetTiledOptions {
     bool channels_last = false;
 };
 
+// The tile grid of a tiled RRDB forward: one rule for the forward, its canvas
+// estimate and its plan. The image tiles only when it is larger than a tile on
+// some axis; an axis no larger than a tile plus the overlap margin is then one
+// tile the size of the image (never padded past its content, and the reflect
+// pad stays inside it).
+struct RrdbTileAxis {
+    std::int64_t extent = 0;   // a tile's core along the axis
+    std::int64_t count = 1;
+    std::int64_t margin = 0;   // the reflected overlap on each side (below the axis's size)
+};
+struct RrdbTileGrid { bool tiled = false; RrdbTileAxis y, x; };
+RrdbTileGrid rrdb_tile_grid(std::int64_t height, std::int64_t width, int tile, int tile_pad);
+
 torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
                                     const torch::Tensor& img,
                                     const RrdbnetTiledOptions& opts);

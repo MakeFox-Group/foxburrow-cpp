@@ -529,6 +529,10 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - DONE (12-16) §9 deletions: `ResourcePlanCache`, `shared_resource_plans`, `SharedPlanName`,
   `Stage::cached_resource_plans`, `Stage::resource_cache_`, `generate_plan_signature`, the LTX and LTX VAE
   `finish_trace` copies. PlanWorkerScope and DeferredPlanChecks stay: plan_cache's periodic checks use them.
+- DONE (12-16) §9: the upscaler's tile geometry is one `rrdb_tile_grid` (the forward, its canvas estimate and
+  its plan: three copies before); the RRDB planner's own group skip became fb::plan_chunks(InPlace) and its
+  arithmetic fb::finish_trace (it counted the output inside the activation too). ConvolutionPlan's
+  workspace_limit/tuned and LinearPlan::workspace_limit removed.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

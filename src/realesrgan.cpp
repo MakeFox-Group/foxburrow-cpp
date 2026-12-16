@@ -240,6 +240,21 @@ c10::ScalarType net_dtype(const RRDBNet& net) {
 
 }  // namespace
 
+RrdbTileGrid rrdb_tile_grid(std::int64_t height, std::int64_t width, int tile, int tile_pad) {
+    RrdbTileGrid grid;
+    grid.tiled = tile > 0 && (height > tile || width > tile);
+    const auto axis = [&](std::int64_t size) {
+        RrdbTileAxis a;
+        a.extent = !grid.tiled || size <= std::int64_t(tile) + tile_pad ? size : std::int64_t(tile);
+        a.count = a.extent > 0 ? (size + a.extent - 1) / a.extent : 1;
+        a.margin = grid.tiled ? std::min<std::int64_t>(tile_pad, std::max<std::int64_t>(size - 1, 0)) : 0;
+        return a;
+    };
+    grid.y = axis(height);
+    grid.x = axis(width);
+    return grid;
+}
+
 torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
                                     const torch::Tensor& img,
                                     const RrdbnetTiledOptions& opts)
@@ -264,7 +279,8 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
     };
 
     // No tiling if tile_size <= 0 or input fits inside a single tile.
-    if (tile_size <= 0 || (H <= tile_size && W <= tile_size)) {
+    const auto grid = rrdb_tile_grid(H, W, tile_size, tile_pad);
+    if (!grid.tiled) {
         torch::NoGradGuard ng;
         auto out = forward_one(to_compute(img));
         return out.to(caller_dtype);
@@ -272,25 +288,14 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
 
     namespace F = torch::nn::functional;
 
-    // Effective PER-AXIS tile dimension. An axis only tiles when it's larger
-    // than a tile PLUS the overlap margin; otherwise the whole axis is one tile
-    // sized exactly to the image (th = H / tw = W). This way a dimension that
-    // fits in a tile is never padded past its content — no wasted upscaling of
-    // huge pad regions, and the reflect pad below stays within the image. (The
-    // "+ tile_pad" guard also keeps an axis that's only a hair over a tile from
-    // spawning a near-empty second tile whose fill pad would exceed the image.)
-    auto eff_tile = [&](int64_t dim) -> std::pair<int64_t, int> {
-        if (dim <= int64_t(tile_size) + tile_pad) return {dim, 1};
-        return {int64_t(tile_size),
-                static_cast<int>((dim + tile_size - 1) / tile_size)};
-    };
-    const auto [th, tiles_y] = eff_tile(H);
-    const auto [tw, tiles_x] = eff_tile(W);
-
-    // Overlap margin, clamped so reflection padding never exceeds the image on a
-    // tiny axis (reflect requires pad < dim).
-    const int64_t pmy = std::min<int64_t>(tile_pad, std::max<int64_t>(H - 1, 0));
-    const int64_t pmx = std::min<int64_t>(tile_pad, std::max<int64_t>(W - 1, 0));
+    // (rrdb_tile_grid: an axis no larger than a tile plus the margin is one tile
+    // the size of the image, so a dimension that fits is never padded past its
+    // content; the "+ tile_pad" guard keeps an axis a hair over a tile from
+    // spawning a near-empty second tile whose fill pad would exceed the image.
+    // The margin is clamped below the axis: reflect requires pad < dim.)
+    const int64_t th = grid.y.extent, tw = grid.x.extent;
+    const int tiles_y = static_cast<int>(grid.y.count), tiles_x = static_cast<int>(grid.x.count);
+    const int64_t pmy = grid.y.margin, pmx = grid.x.margin;
 
     // Pad so every tile is exactly (th + 2*pmy) × (tw + 2*pmx) — uniform shape
     // lets a batch of tiles cat along dim 0 and forward in one shot. left/top =
@@ -412,14 +417,11 @@ std::size_t estimate_rrdbnet_canvas_bytes(int img_h, int img_w, int scale,
     if (batch < 1) batch = 1;
     if (channels < 1) channels = 3;
 
-    // Mirror rrdbnet_tiled_forward's eff_tile(): an axis smaller than tile+pad is
-    // ONE tile sized exactly to the image, so it contributes no padding waste.
-    auto axis = [&](int dim) -> std::pair<double, double> {   // {tile_extent, tiles}
-        if (tile <= 0 || dim <= tile + tile_pad) return {double(dim), 1.0};
-        return {double(tile), double((dim + tile - 1) / tile)};
-    };
-    const auto [th, ty] = axis(img_h);
-    const auto [tw, tx] = axis(img_w);
+    // (the forward's own grid: an axis no larger than tile+pad is ONE tile sized
+    // exactly to the image, so it contributes no padding waste)
+    const auto grid = rrdb_tile_grid(img_h, img_w, tile, tile_pad);
+    const double th = double(grid.y.extent), ty = double(grid.y.count);
+    const double tw = double(grid.x.extent), tx = double(grid.x.count);
 
     const double bc      = double(batch) * double(channels);
     const double canvas  = bc * (ty * th * scale) * (tx * tw * scale) * kComputeElem;

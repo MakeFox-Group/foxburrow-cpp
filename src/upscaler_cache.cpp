@@ -436,20 +436,16 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
         }
         std::vector<StageResourcePlan> alternatives;
         for (const int tile : tiles) {
-            const bool tiled = tile > 0 && (h > tile || w > tile);
-            const auto th = !tiled || h <= tile + std::int64_t(tile_pad) ? h : std::int64_t(tile);
-            const auto tw = !tiled || w <= tile + std::int64_t(tile_pad) ? w : std::int64_t(tile);
-            const auto ty = (h + th - 1) / th, tx = (w + tw - 1) / tw;
+            const auto grid = rrdb_tile_grid(h, w, tile, tile_pad);
+            const bool tiled = grid.tiled;
+            const auto th = grid.y.extent, tw = grid.x.extent, ty = grid.y.count, tx = grid.x.count;
             const auto tile_count = checked_resource_mul(static_cast<std::size_t>(ty), static_cast<std::size_t>(tx));
-            const auto pmy = tiled ? std::min<std::int64_t>(tile_pad, h - 1) : 0;
-            const auto pmx = tiled ? std::min<std::int64_t>(tile_pad, w - 1) : 0;
+            const auto pmy = grid.y.margin, pmx = grid.x.margin;
             const auto tile_h = th + 2 * pmy, tile_w = tw + 2 * pmx;
             for (int tile_batch = static_cast<int>(std::min<std::size_t>(max_tile_batch, tile_count));;
                  tile_batch = std::max(1, tile_batch / 2)) {
                 StageResourcePlan plan;
                 plan.representation = "rrdb-fp16";
-                plan.retained_components = {prepared->key()};
-                plan.prepared_models = {prepared};
                 plan.resident_weights_bytes = 0;
                 for (const auto& name : weights->keys())
                     plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
@@ -472,35 +468,16 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
                         pmy, ty * th - h + pmy}).mode(torch::kReflect));
                     auto canvas = at::empty({b, 3, ty * th * scale, tx * tw * scale},
                         input.options().dtype(weights->dtype()).memory_format(format));
-                    const auto group_forward = [&](std::size_t count) {
-                        // All tile positions have this same strided slice geometry.
-                        // cat allocates the batch; scatter copies into the existing
-                        // canvas, so positions do not change device allocations.
-                        std::vector<at::Tensor> slices(count,
+                    // All tile positions have this same strided slice geometry. cat allocates the
+                    // group; the forward scatters into the existing canvas, so positions do not change
+                    // device allocations (in-place passes: an exact plan counts the repeats).
+                    fb::plan_chunks("rrdb_tile_groups", fb::Dim(static_cast<std::int64_t>(tile_count)),
+                                    fb::Dim(tile_batch), [&](const fb::Dim&, const fb::Dim& count) {
+                        std::vector<at::Tensor> slices(static_cast<std::size_t>(count.traced_value()),
                             padded.slice(2, 0, tile_h).slice(3, 0, tile_w));
                         const auto stacked = to_compute(at::cat(slices, 0));
-                        const auto result = shape_model->forward(stacked);
-                        (void)result;
-                    };
-                    const auto full_groups = tile_count / static_cast<std::size_t>(tile_batch);
-                    const auto before_work = plan.compute_operations;
-                    const auto before_calls = plan.operator_invocations;
-                    for (std::size_t group = 0; group < full_groups; ++group) {
-                        const auto before_pool = trace.graph_pool_bytes();
-                        group_forward(static_cast<std::size_t>(tile_batch));
-                        if (before_pool == trace.graph_pool_bytes()) {
-                            // All group temporaries have died. No new slot means
-                            // the complete free-size multiset repeats thereafter.
-                            const auto remaining = full_groups - group - 1;
-                            plan.compute_operations += (plan.compute_operations - before_work)
-                                / static_cast<double>(group + 1) * static_cast<double>(remaining);
-                            plan.operator_invocations += (plan.operator_invocations - before_calls)
-                                / (group + 1) * remaining;
-                            break;
-                        }
-                    }
-                    if (const auto remainder = tile_count % static_cast<std::size_t>(tile_batch))
-                        group_forward(remainder);
+                        (void)shape_model->forward(stacked);
+                    }, fb::RepeatPasses::InPlace);
                     return canvas.slice(2, 0, h * scale).slice(3, 0, w * scale)
                         .contiguous().to(caller_dtype);
                 }();
@@ -510,11 +487,11 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
                     const auto contiguous = output.contiguous();
                     (void)flag; (void)contiguous;
                 }
-                plan.output_bytes = aligned_device_tensor_bytes(output.nbytes());
-                plan.activation_bytes = trace.peak_bytes();
-                plan.workspace_reuse_bytes = trace.graph_pool_bytes();
-                plan.complete = true;
-                alternatives.push_back(std::move(plan));
+                // (the one output / pool / activation arithmetic: this builder counted the output inside the
+                // activation as well, twice)
+                auto draft = fb::draft_of(plan);
+                fb::finish_trace(draft, trace, {output});
+                alternatives.push_back(std::move(draft.plan));
                 if (!tiled || tile_batch == 1) break;
             }
         }

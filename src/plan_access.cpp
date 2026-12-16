@@ -11,6 +11,7 @@
 #include <c10/core/StorageImpl.h>
 
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace fb {
@@ -92,6 +93,26 @@ void register_work_use() {
             work.invocations = static_cast<std::uint64_t>(geometry[1]);
             return work;
         });
+}
+
+namespace {
+// count_forwards' sums for the recording trace, per planning scope plan (finish_trace reads them by its draft's
+// plan object). A sum made under another trace is stale and starts over.
+struct ForwardSum { const PlanTrace* trace = nullptr; Dim sum{0}; };
+thread_local std::unordered_map<const foxburrow::StageResourcePlan*, ForwardSum> forward_sums;
+}
+
+void count_forwards(const Dim& forwards) {
+    auto* scope = foxburrow::MetaOperatorPlanningScope::current();
+    if (!scope) return;
+    auto& plan = scope->plan();
+    plan.forward_count = foxburrow::checked_resource_add(plan.forward_count,
+                                                         static_cast<std::size_t>(forwards.traced_value()));
+    if (const auto* trace = PlanTrace::active()) {
+        auto& entry = forward_sums[&plan];
+        if (entry.trace != trace) entry = ForwardSum{trace, Dim(0)};
+        entry.sum += forwards;
+    }
 }
 
 void count_work(const Dim& compute, std::int64_t invocations) {
@@ -349,29 +370,58 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
     draft.set(PlanField::workspace_reuse_bytes, pool);
     draft.set(PlanField::library_workspace_bytes, library);
     draft.set(PlanField::activation_bytes, max(peak - output - library, Dim(0)));
+    if (draft.traced_plan) {
+        if (const auto it = forward_sums.find(draft.traced_plan); it != forward_sums.end()) {
+            if (trace && it->second.trace == trace)
+                draft.set(PlanField::forward_count, Dim(static_cast<std::int64_t>(draft.plan.forward_count) -
+                                                        it->second.sum.traced_value()) + it->second.sum);
+            forward_sums.erase(it);
+        }
+    }
     draft.plan.complete = true;
+}
+
+namespace {
+// Tile i of an axis (its traced position; every size in it a formula of the extent).
+TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
+    if (axis.single) return TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)};
+    const auto count = axis.count.traced_value();   // (positions only)
+    const bool last = i + 1 == count;
+    TileStep step;
+    step.index = i;
+    step.first = i == 0;
+    step.last = last;
+    step.start = axis.start(i, last);
+    step.length = axis.length();
+    step.before = i == 0 ? Dim(0) : axis.overlap_after(last);
+    step.after = last ? Dim(0) : axis.overlap_after(i + 2 == count);
+    return step;
+}
 }
 
 void plan_tiles(const std::string& name, const foxburrow::TileAxis& axis,
                 const std::function<void(const TileStep&)>& body) {
     if (axis.single) {
-        body(TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)});
+        body(axis_step(axis, 0));
         return;
     }
-    const auto count = axis.count.traced_value();   // (positions only: every size below is a formula)
-    plan_repeat(name, axis.count - 1, [&](std::int64_t i) {
-        TileStep step;
-        step.index = i;
-        step.first = i == 0;
-        step.last = false;
-        step.start = axis.start(i, false);
-        step.length = axis.length();
-        step.before = i == 0 ? Dim(0) : axis.overlap_after(false);
-        step.after = axis.overlap_after(i + 2 == count);
-        body(step);
+    plan_repeat(name, axis.count - 1, [&](std::int64_t i) { body(axis_step(axis, i)); });
+    body(axis_step(axis, axis.count.traced_value() - 1));
+}
+
+void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, const foxburrow::TileAxis& xs,
+                      std::int64_t batch, const std::function<void(const Dim& length,
+                                                                   const std::vector<TileCell>& cells)>& body) {
+    const auto columns = xs.count.traced_value();   // (positions only)
+    plan_chunks(name, ys.count * xs.count, Dim(std::max<std::int64_t>(1, batch)),
+                [&](const Dim& start, const Dim& length) {
+        std::vector<TileCell> cells;
+        const auto first = start.traced_value(), n = length.traced_value();
+        cells.reserve(static_cast<std::size_t>(n));
+        for (std::int64_t t = first; t < first + n; ++t)
+            cells.push_back(TileCell{axis_step(ys, t / columns), axis_step(xs, t % columns)});
+        body(length, cells);
     });
-    const auto i = count - 1;
-    body(TileStep{i, false, true, axis.start(i, true), axis.length(), axis.overlap_after(true), Dim(0)});
 }
 
 foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan) {

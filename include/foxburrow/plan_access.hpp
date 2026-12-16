@@ -82,6 +82,10 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
 // Outside MetaOperatorPlanningScope, nothing. Every Meta branch counts its work through this, never by adding
 // to the scope's plan (a direct addition stays at the traced size: audit 4, 12-16).
 void count_work(const Dim& compute, std::int64_t invocations);
+// The model forwards a plan stands for (StageResourcePlan::forward_count: a tiled decode's tile groups), added to
+// the planning scope's plan; inside a recording trace the alternative's draft carries the sum as a formula
+// (finish_trace). Outside MetaOperatorPlanningScope, nothing. Call it once per loop with the loop's count.
+void count_forwards(const Dim& forwards);
 // Registers the "work" operator use: called once by install_meta_operator_planning, with the other kinds (a stored
 // variant holding a "work" use must evaluate before any trace counted one).
 void register_work_use();
@@ -115,6 +119,14 @@ struct TileStep {
 // call. Each step's position is told without a guard; every size in it is a formula of the extent.
 void plan_tiles(const std::string& name, const foxburrow::TileAxis& axis,
                 const std::function<void(const TileStep&)>& body);
+// One tile of a two-axis grid (its row's step and its column's step).
+struct TileCell { TileStep y, x; };
+// Runs body over the tiles of ys x xs (row-major) in groups of `batch`, as plan_chunks: `length` is the group's
+// tile count (a formula in the counts for the last group), `cells` its tiles' positions, told without a guard.
+// A batch that groups tiles across rows: the groups' allocations follow their length, never their positions.
+void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, const foxburrow::TileAxis& xs,
+                      std::int64_t batch, const std::function<void(const Dim& length,
+                                                                   const std::vector<TileCell>& cells)>& body);
 
 // ---- the one finish_trace (§5.4) -----------------------------------------------------------------------------
 // The output bytes (each distinct storage once, at the device tensor alignment), the trace's graph pool, and

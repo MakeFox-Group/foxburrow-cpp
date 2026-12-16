@@ -335,6 +335,24 @@ This design replaces section 1 of plan-builds-loader-2026-12-16.md.
 12. Tests and acceptance
 13. How to run the proofs, and what a new family needs
 
+## Build progress (updated at every commit; the owner ordered the build 2026-12-16)
+
+Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core):
+- DONE `plan_expr.hpp/.cpp` (§5.1): ExprPool, hash-consed nodes in dependency order, normal form, two-phase
+  checked evaluation (atoms after the replay), interval + modular analyzer, `restore` for §8.
+- DONE `plan_dim.hpp/.cpp` (§5.2): ExprContext (thread-local, per-trace generation), Dim (guards at the
+  caller's code site via `__builtin_return_address`, `value()` pins, `scalar()` -> ScalarValue,
+  `traced_value()` for the plan system's own checks), Quantity.
+- NEXT `plan_trace.hpp/.cpp` (§5.3): PlanTrace = ExprContext + shadow layouts (TensorImpl -> sizes, strides,
+  offset as Dims, weak-ref validated) + RecordFunction observer (outermost ruled operator owns the call) +
+  allocation attribution through the Meta allocator's Allocation (lora.cpp gets a PlanTrace hook: an id per
+  allocation, free events through a weak state) + R1/R2 + operator uses (library ops: kind, geometry, flags;
+  workspaces from MetaOperatorPlanningScope::workspace marked as Workspace atoms) + repeat/region markers.
+- then `plan_rules.cpp` (§6), `plan_template.hpp/.cpp` (§5.4, evaluation, loop skip, arms), operator cache
+  (§5.5), `plan_cache.hpp/.cpp` (§5.6, R3 signatures, memo, periodic checks, §8 store), `plan_family.hpp`
+  (§5.7), then the families (§11 step 6) and the deletions (§9).
+Testing starts only when all code is written (owner).
+
 ## What the plan system is for
 For one stage on one card, a plan lists the ways the stage can run (weights resident, streamed, tiled) and
 what each costs: durable bytes, workspace bytes, H2D bytes, compute. The scheduler picks a card and a way from

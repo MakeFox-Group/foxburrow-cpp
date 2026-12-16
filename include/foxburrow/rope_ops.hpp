@@ -18,11 +18,17 @@ inline at::Tensor rotate_half(const at::Tensor& x) {
 // x * cos + rotate_half(x) * sin, with cos and sin broadcast to x.
 // (each step its own statement: the operands of + are unsequenced, so one expression would leave the allocation
 // order to the compiler; callers make cos and sin as named values first, for the same reason)
-inline at::Tensor apply_split_half_rope(const at::Tensor& x, const at::Tensor& cos, const at::Tensor& sin) {
-    const auto rotated = rotate_half(x);
+// x * cos + rotated * sin for an already rotated x (a rotation of its own: Gemma 4 vision's per-axis halves).
+inline at::Tensor apply_rotated_rope(const at::Tensor& x, const at::Tensor& rotated, const at::Tensor& cos,
+                                     const at::Tensor& sin) {
     const auto straight = x * cos;
     const auto turned = rotated * sin;
     return straight + turned;
+}
+
+inline at::Tensor apply_split_half_rope(const at::Tensor& x, const at::Tensor& cos, const at::Tensor& sin) {
+    const auto rotated = rotate_half(x);
+    return apply_rotated_rope(x, rotated, cos, sin);
 }
 
 }  // namespace foxburrow

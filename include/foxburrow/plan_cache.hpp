@@ -70,8 +70,9 @@ private:
 
 // A layout hash worked out once per owner object and remembered while the owner lives (keyed by its address and
 // `what`, checked through a weak reference: a freed owner's address reused by another object is recomputed).
-// For hashes over immutable things (a header, host weights, a prepared representation) that a placement pass
-// would otherwise redo on every call: a UNet layout costs a module build.
+// For hashes over things that no longer change (a header, finished host weights, a prepared representation)
+// that a placement pass would otherwise redo on every call: a UNet layout costs a module build. `what` must
+// name everything else the hash depends on.
 std::uint64_t memo_layout(const std::shared_ptr<const void>& owner, std::string_view what,
                           const std::function<std::uint64_t()>& compute);
 // A weights file's (header) or host weights' layout, through memo_layout. An empty handle: the empty hash.

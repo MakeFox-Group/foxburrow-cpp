@@ -245,7 +245,8 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             key.flag("local", local);
             if (source.defined()) {
                 (void)plan_request.tensor("source", source);
-                // (a copy to Meta keeps the strides, local or not: they pick the convolution's memory format)
+                // (the encode's copy to Meta keeps a source's strides, local or not: they pick the convolution's
+                // memory format; a non-local decode latent is traced contiguous, so for it this only over-keys)
                 if (!fb::is_contiguous(source))
                     for (std::int64_t d = 0; d < source.dim(); ++d)
                         key.count("source.stride." + std::to_string(d), fb::stride(source, d).value());

@@ -216,7 +216,7 @@ at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
         TORCH_CHECK(scope, "NVFP4 metadata execution requires a native planning scope");
         const auto k = fb::dim(input, -1);
         const auto n = plan::Dim(weight.size(0));
-        const auto m = plan::floordiv(fb::numel(input), k);
+        const auto m = fb::leading_rows(input);
         plan::OperatorUseScope use("nvfp4_linear", {m, n, k},
             {bias.defined() && bias.numel() ? 1 : 0, static_cast<std::int64_t>(scope->workspace_limit())});
         const auto selected = std::static_pointer_cast<const LinearPlan>(use.prepared().handle);

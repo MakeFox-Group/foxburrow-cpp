@@ -420,7 +420,7 @@ DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const 
     // block, the replay and the run take the same path: the caller's predicates are the same
     // on both.)
     // (sizes as Dims: formulas inside a PlanTrace)
-    const auto dim_c = fb::dim(x, -1), dim_rows = foxburrow::plan::floordiv(fb::numel(x), dim_c);
+    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
     at::Tensor unfused;
     if (x.is_meta()) unfused = fb::empty({dim_rows, dim_c}, x.options());
     const auto out = fb::empty({dim_rows, dim_c}, x.options().dtype(c10::kFloat8_e4m3fn));
@@ -553,7 +553,7 @@ DynQuant rows_s8(const at::Tensor& x, const at::Tensor* gamma, const at::Tensor*
                         "s8 LayerNorm rows: fp16 affine parameters of the row's width");
     // (The LayerNorm form's metadata replay also declares the unfused path's fp16 output, as
     // layer_norm_dynamic's does: the plan covers the step's peak either way.)
-    const auto dim_c = fb::dim(x, -1), dim_rows = foxburrow::plan::floordiv(fb::numel(x), dim_c);
+    const auto dim_c = fb::dim(x, -1), dim_rows = fb::leading_rows(x);
     at::Tensor unfused;
     if (gamma && x.is_meta()) unfused = fb::empty({dim_rows, dim_c}, x.options());
     const auto out = fb::empty({dim_rows, dim_c}, x.options().dtype(at::kChar));

@@ -79,11 +79,19 @@ Dim stride(const at::Tensor& t, std::int64_t i) {
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i) { return dim(t, i).value(); }
 
 std::int64_t rank(const at::Tensor& t) { return t.dim(); }
-bool is_contiguous(const at::Tensor& t, at::MemoryFormat format) { return t.is_contiguous(format); }
-std::string sizes_text(const at::Tensor& t) { return c10::str(t.sizes()); }
-at::Tensor gemm_rows(const at::Tensor& t, std::int64_t columns) {
-    return reshape(t, {foxburrow::plan::floordiv(numel(t), Dim(columns)), Dim(columns)});
+bool is_contiguous(const at::Tensor& t, at::MemoryFormat format) {
+    // Contiguity ignores the strides of size-1 dimensions, so whether each symbolic size is 1 is part of the
+    // answer: compared (a guard; a plain symbol is never 1 by S3 and records nothing).
+    if (PlanTrace::active())
+        for (std::int64_t i = 0; i < t.dim(); ++i)
+            if (const auto d = dim(t, i); d.is_symbolic()) (void)(d == Dim(1));
+    return t.is_contiguous(format);
 }
+std::string sizes_text(const at::Tensor& t) { return c10::str(t.sizes()); }
+at::Tensor gemm_rows(const at::Tensor& t, const Dim& columns) {
+    return reshape(t, {foxburrow::plan::floordiv(numel(t), columns), columns});
+}
+Dim leading_rows(const at::Tensor& t) { return foxburrow::plan::floordiv(numel(t), dim(t, -1)); }
 
 void register_work_use() {
     foxburrow::plan::register_operator_kind("work",

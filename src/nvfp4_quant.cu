@@ -173,9 +173,9 @@ quant_activation_cuda(const at::Tensor& x_bf16) {
     if (x_bf16.is_meta()) {
         // (sizes as Dims: formulas inside a PlanTrace, plain numbers otherwise)
         const auto width = fb::dim(x_bf16, -1);
-        const auto rows = foxburrow::plan::floordiv(fb::numel(x_bf16), width);
+        const auto input = fb::gemm_rows(x_bf16, width).contiguous();
+        const auto rows = fb::dim(input, 0);
         const auto blocks = foxburrow::plan::floordiv(width, 16);
-        const auto input = fb::reshape(x_bf16, {rows, width}).contiguous();
         const auto packed = fb::empty({rows, foxburrow::plan::floordiv(width, 2)}, input.options().dtype(at::kByte));
         const auto scales = fb::empty({rows, blocks}, input.options().dtype(c10::kFloat8_e4m3fn));
         const auto amax = fb::empty({rows, blocks}, input.options().dtype(at::kFloat));

@@ -704,7 +704,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // dimension) back to [value | gate].
     static torch::Tensor deinterleave_geglu_(const torch::Tensor& h) {
         const int64_t width = fb::raw_size(h, -1) / 2, groups = width / sdxl_fp8::kGegluGroup;
-        const auto rows = foxburrow::plan::floordiv(fb::numel(h), foxburrow::plan::Dim(2 * width));
+        const auto rows = fb::leading_rows(h);   // (h's last size is 2 * width)
         return fb::reshape(fb::reshape(h, {rows, groups, 2, sdxl_fp8::kGegluGroup}).transpose(1, 2), fb::shape(h));
     }
     // ... and its GEGLU, as GEGLUImpl computes it for an uninterleaved projection.
@@ -2328,14 +2328,14 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     bool fp8_int8() const { return fp8_int8_; }
     bool fp8_ready() const { return fp8_ && weight_fp8.defined() && fb::weight_bytes(weight_fp8) > 0; }
 
+    // The convolution's output side for an input side (Dims: formulas inside a plan trace).
+    foxburrow::plan::Dim fp8_output_side(const foxburrow::plan::Dim& side) const {
+        return foxburrow::plan::conv_output_side(side, kernel_size_, stride_, padding_);
+    }
     // Whether forward_fp8 may take this input: an fp8 weight, fp16 activations and bias,
     // no at-output LoRA, no training adapter or graph, and everything sdxl_fp8::conv checks
     // of the geometry and the card (so it never refuses an admitted call).
     // up_h/up_w (> 0): the input is read nearest-upsampled to that size (forward_fp8's).
-    // The convolution's output side for an input side (Dims: formulas inside a plan trace).
-    foxburrow::plan::Dim fp8_output_side(const foxburrow::plan::Dim& side) const {
-        return foxburrow::plan::floordiv(side + (2 * padding_ - kernel_size_), foxburrow::plan::Dim(stride_)) + 1;
-    }
     // (the comparisons with sizes record guards inside a plan trace: which kernel runs is structure)
     bool fp8_forward_eligible(const torch::Tensor& input, const foxburrow::plan::Dim& up_h = foxburrow::plan::Dim(0),
                               const foxburrow::plan::Dim& up_w = foxburrow::plan::Dim(0)) const {
@@ -2561,13 +2561,10 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
     torch::Tensor forward(const torch::Tensor& input) {
         if (uses_nhwc(input))
             return train::group_norm_nhwc_recorded(input, weight, bias, num_groups_, eps_, false);
-        // (on Meta: the installed native_group_norm kernel, CUDA's allocations; meta_operator_plan.cpp)
-
-        // The metadata branch above declares the contiguous native group-norm
-        // kernel and its scratch. A preceding convolution may now publish
-        // NHWC storage; do not let backend layout selection silently switch
-        // to a different scratch/output contract during execution.
-        const auto normalized = input.is_cuda() ? input.contiguous() : input;
+        // The native group-norm kernel takes contiguous input: a preceding convolution may publish NHWC
+        // storage, staged here into a contiguous copy, on Meta as on CUDA (the installed native_group_norm
+        // Meta kernel, meta_operator_plan.cpp, makes CUDA's allocations and requires the same).
+        const auto normalized = (input.is_cuda() || input.is_meta()) ? input.contiguous() : input;
         if (loras.empty())
             return at::group_norm(normalized, num_groups_, weight, bias, eps_,
                                   /*cudnn_enabled=*/true);

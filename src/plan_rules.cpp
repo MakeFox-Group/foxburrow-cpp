@@ -742,7 +742,7 @@ void convolution(RuleCall& call) {
             out.push_back((x - Dim(1)) * Dim(s) - Dim(2 * p) + Dim(dl) * (kernel - Dim(1)) +
                           Dim(at(output_padding, k)) + Dim(1));
         } else {
-            out.push_back(floordiv(x + Dim(2 * p) - Dim(dl) * (kernel - Dim(1)) - Dim(1), Dim(s)) + Dim(1));
+            out.push_back(conv_output_side(x, kernel, s, p, dl));
         }
     }
     call.result = {fresh(out, out_tensor(call))};

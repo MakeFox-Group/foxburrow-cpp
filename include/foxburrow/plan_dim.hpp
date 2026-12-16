@@ -116,6 +116,13 @@ Dim align_up(const Dim& a, std::int64_t to);
 // The comparison behind the operators; `site` names the decision (branch identity, §5.2a).
 bool compare(const Dim& a, const Dim& b, Relation rel, const void* site);
 
+// A convolution's output side (PyTorch's: floor((x + 2p - d(k - 1) - 1) / s) + 1), the one copy (the
+// convolution rule, the fp8 convolution's eligibility).
+inline Dim conv_output_side(const Dim& x, const Dim& kernel, std::int64_t stride, std::int64_t padding,
+                            std::int64_t dilation = 1) {
+    return floordiv(x + Dim(2 * padding) - Dim(dilation) * (kernel - Dim(1)) - Dim(1), Dim(stride)) + Dim(1);
+}
+
 using Shape = std::vector<Dim>;
 Dim product(const Shape& shape);
 std::vector<std::int64_t> traced_values(const Shape& shape);

@@ -488,6 +488,18 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   store read and keep their own memo (per-job digests do not evict templates); exact-tier memo hits log at
   debug; "work" registered at startup; SdxlTuning's field count checked by aggregate initialisation; the live
   sage/probe settings in the denoise key; the VAE key's request size and strides; rope products sequenced.
+- DONE (12-16) audit 6 fixes: GroupNorm stages a contiguous copy on Meta as on CUDA (the installed kernel
+  requires it); `fb::is_contiguous` guards each symbolic size's "is it 1" (contiguity ignores size-1 strides);
+  `layout_of(Weights)` keyed by the tensor count; `fb::gemm_rows` takes a Dim and `fb::leading_rows` is the
+  one row count (fp8_quant, int8_convrot, nvfp4); `plan::conv_output_side` the one convolution side (the rule
+  and the fp8 eligibility); `apply_rotated_rope` (Gemma 4 vision); the header regex escapes every
+  metacharacter. NOTE: the layer/group norm Meta kernels now count a "work" launch in every plan (CUDA's
+  launch); stored variants of an earlier build never meet it (the store is one directory per build).
+- DONE (12-16) SDXL code onto fb:: reads: sdxl_components (weights through fb::weight_*), the sampler, the
+  VAE attention; the tiled VAE is one `tiled_pass` core (decode and encode were two copies) on TileAxis with
+  `fb::plan_tile_groups` (row-major groups of a two-axis grid) and `fb::count_forwards` (forward_count as a
+  formula); its Meta replay skips are deleted (§9). One `StreamedBlockSequence::exact_tensors` replaces three
+  copies of the exact-representation block binding (UNet, SDXL VAE, Qwen VAE).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

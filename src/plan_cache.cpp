@@ -166,7 +166,10 @@ std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header) {
 }
 
 std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights) {
-    return memo_layout(weights, "weights", [&] {
+    // (host weights can still gain tensors while built: the count is in the memo's key, so a hash made before
+    // the last insert is never reused after it)
+    const auto what = "weights:" + std::to_string(weights ? weights->param_count() : 0);
+    return memo_layout(weights, what, [&] {
         LayoutHash h;
         if (weights) h.add(*weights);
         return h.value();

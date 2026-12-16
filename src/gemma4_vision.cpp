@@ -552,10 +552,9 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
         const auto parts = f.split(half, -1);
         std::vector<torch::Tensor> rotated;
         for (const auto& part : parts) rotated.push_back(rotate_half(part));
-        // (each product its own statement: rope_ops.hpp)
-        const auto turned = torch::cat(rotated, -1) * rope_sin;
-        const auto straight = f * rope_cos;
-        return (straight + turned).to(t.scalar_type());
+        // (each axis's half rotated on its own: 2D axial)
+        const auto whole = torch::cat(rotated, -1);
+        return apply_rotated_rope(f, whole, rope_cos, rope_sin).to(t.scalar_type());
     };
 
     const double eps = w.rms_eps;

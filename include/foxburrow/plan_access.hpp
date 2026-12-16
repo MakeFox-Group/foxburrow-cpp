@@ -43,8 +43,8 @@ std::size_t weight_bytes(const at::Tensor& t);
 std::size_t weight_storage_bytes(const at::Tensor& t);   // its whole storage's (a view may use less)
 std::int64_t weight_numel(const at::Tensor& t);
 std::vector<std::int64_t> weight_strides(const at::Tensor& t);
-// Whether the tensor is contiguous (in `format`): structure, as the rank (a size of 1 that would make it so is a
-// key count, S3), so no guard.
+// Whether the tensor is contiguous (in `format`). Contiguity ignores size-1 dimensions' strides, so inside a
+// trace each symbolic size's "is it 1" is guarded (a plain symbol never is, S3: no guard).
 bool is_contiguous(const at::Tensor& t, at::MemoryFormat format = at::MemoryFormat::Contiguous);
 // The sizes as text, for messages only (decides nothing).
 std::string sizes_text(const at::Tensor& t);
@@ -53,7 +53,9 @@ std::int64_t rank(const at::Tensor& t);
 
 // ---- shape-taking operators -----------------------------------------------------------------------------
 // [..., K] -> [rows, K]: a linear layer's input as GEMM rows, the row count a formula of the input's sizes.
-at::Tensor gemm_rows(const at::Tensor& t, std::int64_t columns);
+at::Tensor gemm_rows(const at::Tensor& t, const Dim& columns);
+// The row count of [..., K] as GEMM rows (numel / K, K the last size): what gemm_rows makes, without the view.
+Dim leading_rows(const at::Tensor& t);
 at::Tensor view(const at::Tensor& t, const Shape& sizes);
 at::Tensor reshape(const at::Tensor& t, const Shape& sizes);
 at::Tensor expand(const at::Tensor& t, const Shape& sizes);

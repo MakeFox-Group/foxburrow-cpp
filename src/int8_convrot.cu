@@ -487,7 +487,7 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
 
     using foxburrow::plan::Dim;
     auto shape = fb::shape(input);
-    auto x2d = fb::reshape(input, {foxburrow::plan::floordiv(fb::numel(input), K), K});
+    auto x2d = fb::gemm_rows(input, K);
     const int64_t M = x2d.size(0);
     const auto dim_m = fb::dim(x2d, 0);
     if (M == 0) { shape.back() = N; return fb::reshape(fb::empty({0, N}, input.options()), shape); }   // a 0-block launch is invalid, not empty

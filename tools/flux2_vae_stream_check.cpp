@@ -15,6 +15,7 @@
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -89,7 +90,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     torch::NoGradGuard no_grad;
-    foxburrow::install_meta_operator_planning();   // (the operator kinds its plan scope uses)
+    // (the daemon's order, main.cpp: managed convolutions, then the Meta kernels and operator kinds)
+    foxburrow::install_managed_convolutions();
+    foxburrow::install_meta_operator_planning();
     const int tile = argc > 4 ? std::stoi(argv[4]) : 32;
     const auto device = torch::Device(torch::kCUDA, 0);
 

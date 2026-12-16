@@ -2,6 +2,7 @@
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/train_autograd.hpp"
@@ -18,6 +19,8 @@
 #include <torch/library.h>
 #include <algorithm>
 #include <mutex>
+#include <numeric>
+#include <span>
 
 namespace foxburrow {
 namespace {
@@ -261,49 +264,112 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
     auto options = input.options();
     auto output = at::empty_strided(shape,
         convolution_output_strides(normalized.strides().vec(), shape), options);
-    if (auto* scope = MetaOperatorPlanningScope::current()) {
-        ConvolutionGeometry geometry;
-        geometry.input_shape = input.sizes().vec();
-        geometry.weight_shape = normalized_weight.sizes().vec();
-        geometry.input_strides = normalized.strides().vec();
-        geometry.weight_strides = normalized_weight.strides().vec();
-        geometry.input_alignment = convolution_tensor_alignment(normalized);
-        geometry.weight_alignment = convolution_tensor_alignment(normalized_weight);
-        geometry.stride = stride.vec(); geometry.padding = padding.vec();
-        geometry.dilation = dilation.vec(); geometry.output_padding = output_padding.vec();
-        geometry.transposed = transposed; geometry.groups = groups;
-        geometry.dtype = input.scalar_type();
-        geometry.deterministic = at::globalContext().deterministicCuDNN()
-            || train::DeterministicScope::enabled();
-        geometry.allow_tf32 = at::globalContext().allowTF32CuDNN();
-        // PyTorch presents Conv1d to cuDNN as a 2-D convolution with a
-        // singleton leading spatial axis.  The metadata boundary runs before
-        // that adapter, so mirror it here or the prepared rank-3 geometry can
-        // never match the rank-4 tensors at the managed cuDNN boundary.
-        if (dims == 1) {
-            geometry.input_shape.insert(geometry.input_shape.begin() + 2, 1);
-            geometry.input_strides.insert(geometry.input_strides.begin() + 2,
-                geometry.input_strides.back() * geometry.input_shape.back());
-            geometry.weight_shape.insert(geometry.weight_shape.begin() + 2, 1);
-            geometry.weight_strides.insert(geometry.weight_strides.begin() + 2,
-                geometry.weight_strides.back() * geometry.weight_shape.back());
-            geometry.stride.insert(geometry.stride.begin(), 1);
-            geometry.padding.insert(geometry.padding.begin(), 0);
-            geometry.dilation.insert(geometry.dilation.begin(), 1);
-            geometry.output_padding.insert(geometry.output_padding.begin(), 0);
+    if (MetaOperatorPlanningScope::current()) {
+        // One library operator use (§5.3): the input's sizes, strides and offset as Dims (the normalised
+        // input is the input itself when already in the suggested format, else dense in that format), the
+        // weight's as constants, the arguments as flags. The preparer builds the cuDNN geometry from them.
+        auto* trace = plan::PlanTrace::active();
+        plan::Shape in_sizes, in_strides;
+        plan::Dim in_offset(0);
+        if (trace) {
+            const auto layout = trace->layout_of(input);
+            in_sizes = layout.sizes;
+            if (normalized.unsafeGetTensorImpl() == input.unsafeGetTensorImpl()) {
+                in_strides = layout.strides;
+                in_offset = layout.offset;
+            } else if (memory_format == at::MemoryFormat::Contiguous) {
+                in_strides = plan::contiguous_strides(in_sizes);
+            } else {
+                std::vector<std::size_t> order{1};   // channels innermost, then the spatial axes, then batch
+                for (auto d = static_cast<std::size_t>(input.dim()) - 1; d >= 2; --d) order.push_back(d);
+                order.push_back(0);
+                in_strides = plan::dense_strides_in_order(in_sizes, order);
+            }
+        } else {
+            in_sizes = plan::constant_shape(input.sizes().vec());
+            in_strides = plan::constant_shape(normalized.strides().vec());
+            in_offset = plan::Dim(normalized.storage_offset());
         }
-        std::shared_ptr<const ConvolutionPlan> native;
-        { MetaAllocationTracePause pause; native = prepare_convolution(scope->cuda_index(), geometry, scope->workspace_limit()); }
-        auto& plan = scope->plan();
-        if (std::find(plan.convolution_plans.begin(), plan.convolution_plans.end(), native) == plan.convolution_plans.end())
-            plan.convolution_plans.push_back(native);
-        auto workspace = scope->workspace(native->workspace_bytes());
-        ++plan.operator_invocations;
-        double kernel_elements = 1;
-        for (std::int64_t dim = 2; dim < weight.dim(); ++dim) kernel_elements *= weight.size(dim);
-        plan.compute_operations += 2.0 * output.numel() * (input.size(1) / groups) * kernel_elements;
+        plan::Shape geometry;
+        geometry.push_back(plan::Dim(input.dim()));
+        geometry.insert(geometry.end(), in_sizes.begin(), in_sizes.end());
+        geometry.insert(geometry.end(), in_strides.begin(), in_strides.end());
+        geometry.push_back(in_offset);
+        for (const auto v : normalized_weight.sizes()) geometry.push_back(plan::Dim(v));
+        for (const auto v : normalized_weight.strides()) geometry.push_back(plan::Dim(v));
+        geometry.push_back(plan::Dim(normalized_weight.storage_offset()));
+        std::vector<std::int64_t> flags{
+            transposed ? 1 : 0, groups, static_cast<std::int64_t>(input.scalar_type()),
+            (at::globalContext().deterministicCuDNN() || train::DeterministicScope::enabled()) ? 1 : 0,
+            at::globalContext().allowTF32CuDNN() ? 1 : 0,
+            static_cast<std::int64_t>(MetaOperatorPlanningScope::current()->workspace_limit())};
+        for (const auto* list : {&stride, &padding, &dilation, &output_padding})
+            for (std::int64_t dim = 0; dim < dims; ++dim) flags.push_back(extent(*list, dim));
+        (void)plan::trace_use("convolution", geometry, std::move(flags));
     }
     return output;
+}
+
+// The convolution preparer: geometry [rank, input sizes, input strides, input offset, weight sizes, weight
+// strides, weight offset]; flags [transposed, groups, dtype, deterministic, tf32, workspace limit, stride,
+// padding, dilation, output padding (one per spatial axis each)].
+plan::PreparedUse prepare_convolution_use(int cuda_index, std::span<const std::int64_t> g,
+                                          std::span<const std::int64_t> f) {
+    if (g.empty()) throw std::invalid_argument("convolution use: empty geometry");
+    const auto rank = static_cast<std::size_t>(g[0]);
+    const auto dims = rank - 2;
+    if (rank < 3 || rank > 5 || g.size() != 1 + 4 * rank + 2 || f.size() != 6 + 4 * dims)
+        throw std::invalid_argument("convolution use: malformed geometry");
+    const auto take = [&](std::size_t at, std::size_t n) { return std::vector<std::int64_t>(g.begin() + at, g.begin() + at + n); };
+    const auto alignment = [](std::int64_t offset, c10::ScalarType dtype) {
+        return std::gcd(std::int64_t{32}, (offset % 32) * static_cast<std::int64_t>(c10::elementSize(dtype)));
+    };
+    ConvolutionGeometry geometry;
+    geometry.dtype = static_cast<c10::ScalarType>(f[2]);
+    geometry.input_shape = take(1, rank);
+    geometry.input_strides = take(1 + rank, rank);
+    geometry.input_alignment = alignment(g[1 + 2 * rank], geometry.dtype);
+    geometry.weight_shape = take(2 + 2 * rank, rank);
+    geometry.weight_strides = take(2 + 3 * rank, rank);
+    geometry.weight_alignment = alignment(g[2 + 4 * rank], geometry.dtype);
+    geometry.transposed = f[0] != 0;
+    geometry.groups = f[1];
+    geometry.deterministic = f[3] != 0;
+    geometry.allow_tf32 = f[4] != 0;
+    const auto workspace_limit = static_cast<std::size_t>(f[5]);
+    const auto list = [&](std::size_t k) { return std::vector<std::int64_t>(f.begin() + 6 + k * dims, f.begin() + 6 + (k + 1) * dims); };
+    geometry.stride = list(0); geometry.padding = list(1); geometry.dilation = list(2); geometry.output_padding = list(3);
+    const auto input_channels = geometry.input_shape[1];
+    double kernel_elements = 1;
+    for (std::size_t d = 2; d < rank; ++d) kernel_elements *= static_cast<double>(geometry.weight_shape[d]);
+    // PyTorch presents Conv1d to cuDNN as a 2-D convolution with a singleton leading spatial axis; the
+    // metadata boundary runs before that adapter, so mirror it or the prepared rank-3 geometry can never
+    // match the rank-4 tensors at the managed cuDNN boundary.
+    if (dims == 1) {
+        geometry.input_shape.insert(geometry.input_shape.begin() + 2, 1);
+        geometry.input_strides.insert(geometry.input_strides.begin() + 2,
+            geometry.input_strides.back() * geometry.input_shape.back());
+        geometry.weight_shape.insert(geometry.weight_shape.begin() + 2, 1);
+        geometry.weight_strides.insert(geometry.weight_strides.begin() + 2,
+            geometry.weight_strides.back() * geometry.weight_shape.back());
+        geometry.stride.insert(geometry.stride.begin(), 1);
+        geometry.padding.insert(geometry.padding.begin(), 0);
+        geometry.dilation.insert(geometry.dilation.begin(), 1);
+        geometry.output_padding.insert(geometry.output_padding.begin(), 0);
+    }
+    const auto native = prepare_convolution(cuda_index, geometry, workspace_limit);
+    double output_elements = 1;
+    for (const auto v : native->output_shape()) output_elements *= static_cast<double>(v);
+    plan::PreparedUse use;
+    use.workspaces = {native->workspace_bytes()};
+    use.invocations = 1;
+    use.compute_operations = 2.0 * output_elements * static_cast<double>(input_channels / geometry.groups) * kernel_elements;
+    use.attach = [native](StageResourcePlan& plan) {
+        if (std::find(plan.convolution_plans.begin(), plan.convolution_plans.end(), native) == plan.convolution_plans.end())
+            plan.convolution_plans.push_back(native);
+    };
+    use.handle = native;
+    return use;
 }
 at::Tensor convolution_meta(const at::Tensor& input, const at::Tensor& weight,
     const std::optional<at::Tensor>& bias, c10::SymIntArrayRef stride, c10::SymIntArrayRef padding,
@@ -324,6 +390,7 @@ void install_meta_operator_planning() {
         "aten", c10::DispatchKey::Meta, __FILE__, __LINE__);
     static std::once_flag installed;
     std::call_once(installed, [] {
+        plan::register_operator_kind("convolution", prepare_convolution_use);
         implementation->impl("resize_", TORCH_FN(resize_meta));
         implementation->impl("convolution", TORCH_FN(convolution_meta));
         implementation->impl("index_select", TORCH_FN(index_select_meta));

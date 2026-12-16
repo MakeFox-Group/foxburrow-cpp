@@ -1529,10 +1529,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<int>(*s, "overprovision_slots", c.scheduler.overprovision_slots);
         c.scheduler.use_predicted_free_ms = get_or<bool>(
             *s, "use_predicted_free_ms", c.scheduler.use_predicted_free_ms);
-        c.scheduler.cotenancy_trial = get_or<std::string>(*s, "cotenancy_trial", c.scheduler.cotenancy_trial);
-        if (c.scheduler.cotenancy_trial != "off" && c.scheduler.cotenancy_trial != "images"
-            && c.scheduler.cotenancy_trial != "video" && c.scheduler.cotenancy_trial != "all")
-            throw std::runtime_error("config: [scheduler] cotenancy_trial must be off, images, video or all");
         c.scheduler.cold_claim_refuse = get_or<bool>(
             *s, "cold_claim_refuse", c.scheduler.cold_claim_refuse);
         // SLA force budgets (ms): wait at which premium/free forces placement (no premium > 2 min,

@@ -228,7 +228,14 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
       run two passes (base and refine), each by the same rule. All of it is §5.1's language (a floor
       division); the fit missed it because the trace header shows only the text input, not the row count,
       and the divisors stopped at 64. Fixed in the tool: symbols also come from the shapes entering the
-      trace's first operators, and divisors include code-sized ones up to 8,192. Rerun: in progress.
+      trace's first operators, and divisors include code-sized ones up to 8,192. (A first version dropped
+      repeated values from those symbols, which shifted positions between square and non-square sizes; they
+      are now kept in position.)
+    - **H3 DiT, rerun: Q-B 22,984 of 22,984 allocations a formula** (workspaces apart). **Q-C: fl2va nvfp4,
+      11 of 11 held-out sizes predicted to the byte (152,592 allocations); ref2va, 7 of 8 to the byte and
+      the 8th 10.4 MiB over (safe, inside the bar).** These are the 121-frame structures (the only ones at 5
+      or more sizes); 241 and 481 frames were traced at 4 and 3 sizes, so prediction ACROSS lengths at one
+      structure still needs more lengths per size.
 
 
 Owner's orders, 2026-12-16:

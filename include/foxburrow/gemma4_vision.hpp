@@ -47,9 +47,7 @@ struct VisionInput {
     torch::Tensor rope_cos, rope_sin;
     // (Dims: a plan's trace hands its symbols; preprocessing the picture's own)
     plan::Dim patches_high{0}, patches_wide{0};
-    std::int64_t tokens() const {
-        return patches_high.traced_value() * patches_wide.traced_value() / (kVisionPool * kVisionPool);
-    }
+    std::int64_t tokens() const;
 };
 
 // The size (height, width) Gemma4ImageProcessor resizes an image to: the
@@ -62,6 +60,10 @@ inline std::pair<std::int64_t, std::int64_t> vision_patch_grid(std::int64_t resi
 }
 // Throws std::invalid_argument unless the grid is whole 3x3 pooling blocks (the encode's and its plan's one test).
 void check_vision_grid(std::int64_t patches_high, std::int64_t patches_wide);
+// The soft tokens a patch grid becomes (one per 3x3 block).
+inline std::int64_t vision_grid_tokens(std::int64_t patches_high, std::int64_t patches_wide) {
+    return patches_high * patches_wide / (kVisionPool * kVisionPool);
+}
 // The soft tokens an image of this size becomes.
 std::int64_t vision_tokens(std::int64_t height, std::int64_t width, int max_soft_tokens);
 

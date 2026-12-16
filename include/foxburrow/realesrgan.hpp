@@ -111,7 +111,8 @@ struct RrdbTileAxis {
     bool full_margin = false;   // the margin is the whole pad (not clamped below the axis)
     TileAxis tiles;
 };
-struct RrdbTileGrid { bool tiled = false; RrdbTileAxis y, x; };
+// (tall, wide: each side's comparison with the tile, as recorded: keyed with the rest of the structure)
+struct RrdbTileGrid { bool tiled = false, tall = false, wide = false; RrdbTileAxis y, x; };
 RrdbTileGrid rrdb_tile_grid(const plan::Dim& height, const plan::Dim& width, int tile, int tile_pad);
 
 torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,

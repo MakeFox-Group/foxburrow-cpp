@@ -330,7 +330,7 @@ std::pair<std::int64_t, std::int64_t> vision_resize(std::int64_t height, std::in
 std::int64_t vision_tokens(std::int64_t height, std::int64_t width, int max_soft_tokens) {
     const auto [h, w] = vision_resize(height, width, max_soft_tokens);
     const auto [rows, columns] = vision_patch_grid(h, w);
-    return rows * columns / (kVisionPool * kVisionPool);
+    return vision_grid_tokens(rows, columns);
 }
 
 torch::Tensor to_rgb(const torch::Tensor& hwc) {
@@ -637,6 +637,10 @@ plan::PlanDraft plan_vision_encode(StageResourcePlan& plan, const VisionWeights&
     auto draft = fb::draft_of(plan);
     fb::finish_trace(draft, trace, {output});
     return draft;
+}
+
+std::int64_t VisionInput::tokens() const {
+    return vision_grid_tokens(patches_high.traced_value(), patches_wide.traced_value());
 }
 
 void check_vision_grid(std::int64_t patches_high, std::int64_t patches_wide) {

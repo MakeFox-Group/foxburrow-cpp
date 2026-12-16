@@ -157,7 +157,11 @@ const std::string& embedder_identity(const std::shared_ptr<ModelBase>& prepared)
 StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                          std::int64_t patches_high, std::int64_t patches_wide) {
     const auto model = as_embedder(prepared);
-    gemma4::check_vision_grid(patches_high, patches_wide);
+    try {
+        gemma4::check_vision_grid(patches_high, patches_wide);
+    } catch (const std::invalid_argument& e) {   // (a planning invariant, never the picture's fault)
+        throw std::logic_error(std::string("embed planning: ") + e.what());
+    }
     const auto source = model->master();
     // The patch grid's sides are the template's symbols (whole 3x3 blocks: their residue mod 3 is 0).
     auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,

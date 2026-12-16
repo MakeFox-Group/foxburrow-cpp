@@ -721,8 +721,8 @@ void index(RuleCall& call) {
     const auto list = call.inputs.at(1).toListRef();
     if (list.size() != 1 || !list[0].isTensor() || !list[0].toTensor().defined())
         throw RuleUnsupported("index other than one tensor on the first dimension");
-    if (!c10::isIntegralType(list[0].toTensor().scalar_type(), false))
-        throw RuleUnsupported("index by a boolean mask");
+    const auto type = list[0].toTensor().scalar_type();
+    if (type != c10::kLong && type != c10::kInt) throw RuleUnsupported("index by a mask (bool or uint8)");
     Shape out = call.layout(1).sizes;
     out.insert(out.end(), in.begin() + 1, in.end());
     call.result = {fresh(out, out_tensor(call))};

@@ -239,8 +239,9 @@ RrdbTileGrid rrdb_tile_grid(const plan::Dim& height, const plan::Dim& width, int
     RrdbTileGrid grid;
     // (both sides compared: a short-circuit would record a different guard set for the same structure)
     if (tile > 0) {
-        const bool tall = height > tile, wide = width > tile;
-        grid.tiled = tall || wide;
+        grid.tall = height > tile;
+        grid.wide = width > tile;
+        grid.tiled = grid.tall || grid.wide;
     }
     const auto axis = [&](const plan::Dim& size) {
         RrdbTileAxis a;

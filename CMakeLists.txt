@@ -373,6 +373,7 @@ add_library(foxburrow_core STATIC
     src/sdxl_component_owner.cpp
     src/cost_model.cpp
     src/stage_resource_plan.cpp
+    src/plan_expr.cpp
     src/image_family_resource_plan.cpp
     src/bgremover_resource_plan.cpp
     src/attention_plan.cpp

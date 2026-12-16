@@ -1,14 +1,16 @@
 """The whole-trace files the daemon writes ([scheduler] plan_trace_dir), parsed once for every tool
 (analyse.py, prove.py). Format: include/foxburrow/meta_allocation_trace.hpp, PlanStructureScope."""
-import re
+import hashlib, os, pickle, re, tempfile
+
+PARSER_VERSION = 2   # (part of the cache key: raise it whenever parse() changes)
 
 class Trace:
     """One trace of a build. ops: operator names with "A" and "F<n>" for allocations and frees (the
     structure analyse.py compares); events: the full event list, each one of
       ("op", name, inputs)       an operator begins (inputs: its text after '|')
       ("end", outputs)           the innermost open operator ends (outputs: its text)
-      ("a", asked, charged, k)   the trace's k-th allocation
-      ("f", k)                   the trace's k-th allocation freed
+      ("a", asked, charged, k)   an allocation; k is the number its free names
+      ("f", k)                   allocation k freed
     allocs: [(asked, operator name)], peak/pool: the E line, replay: the peak of the charged bytes."""
     __slots__ = ("ops", "events", "allocs", "charged", "frees", "peak", "pool", "replay", "signature", "_live",
                  "_open")
@@ -48,7 +50,9 @@ def parse(path):
             current.signature = hash(tuple(current.ops))
         elif raw[0] == "a" or raw[0] == "r":
             asked, charged = (int(v) for v in raw[1:].split(";")[0].split("/"))
-            k = len(current.allocs)
+            # The number its free names: the Meta allocator counts from 1 (lora.cpp, the count is
+            # raised before the Allocation takes it), ResourceLiveness from 0.
+            k = len(current.allocs) + (1 if raw[0] == "a" else 0)
             current.allocs.append((asked, current.ops[-1] if current.ops else "-"))
             current.charged.append(charged)
             current.events.append(("a", asked, charged, k))
@@ -70,4 +74,21 @@ def parse(path):
             current.events.append(("op", name, inputs))
             current.ops.append(name)
     if header is not None: builds.append((header, traces))
+    return builds
+
+def parse_cached(path, cache_dir=None):
+    """parse(), kept as a pickle beside nothing in the repo (the system temp directory) and reused while
+    the trace file's size and modification time are unchanged."""
+    st = path.stat()
+    cache_dir = cache_dir or os.path.join(tempfile.gettempdir(), "plan_paths_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    key = hashlib.sha1(f"{PARSER_VERSION}|{path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
+    cached = os.path.join(cache_dir, key + ".pickle")
+    if os.path.exists(cached):
+        with open(cached, "rb") as f: return pickle.load(f)
+    builds = parse(path)
+    for _, traces in builds:
+        for t in traces: t._open = None
+    with open(cached + ".tmp", "wb") as f: pickle.dump(builds, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(cached + ".tmp", cached)
     return builds

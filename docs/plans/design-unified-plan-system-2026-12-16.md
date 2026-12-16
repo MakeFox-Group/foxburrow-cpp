@@ -18,6 +18,19 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
   kernel tile)?
 - **Q-F Evaluation time.** Does evaluating the largest template and replaying its simulation take at most
   2 ms (§12)?
+- **Found while answering (2026-12-16):**
+  - **The trace analysers matched every free to the wrong allocation.** The Meta allocator numbers its
+    allocations from 1 (lora.cpp: the count is raised before the `Allocation` takes it as its index), the
+    hand-written plans (ResourceLiveness) from 0, and analyse.py read both from 0. A replay therefore freed the
+    next allocation's bytes: the 12-step SDXL denoise trace replayed to 54.2 GB live against its recorded
+    230.8 MB peak. Fixed in tools/testset/plan_paths/traces.py (one parser for every tool); with it the same
+    trace replays to exactly 230,812,672 bytes and ends with nothing live. **§1's "replaying each trace's
+    allocations gave its traced peak exactly" was checked with the wrong numbering on traces without a graph
+    pool only; it is being re-verified on all 420 traces (Q-C).**
+  - **The asked bytes are already rounded up to 512** (the allocator's alignment), so a tensor's
+    allocation is `align512(elements x item size)`; Q-A compares with that.
+  - **The sampling loop is visible in the trace:** the 12-step SDXL denoise (xavier_v10, 768 high) repeats
+    one stretch of 26,696 events 11 times; the 12th step differs from the others (Q-D).
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
 

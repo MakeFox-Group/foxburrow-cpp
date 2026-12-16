@@ -408,6 +408,7 @@ void install_meta_operator_planning() {
         register_attention_use();
         nvfp4::register_nvfp4_use();
         register_sage_use();
+        fb::register_work_use();
         implementation->impl("resize_", TORCH_FN(resize_meta));
         implementation->impl("convolution", TORCH_FN(convolution_meta));
         implementation->impl("index_select", TORCH_FN(index_select_meta));

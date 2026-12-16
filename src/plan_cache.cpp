@@ -442,13 +442,17 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     auto& cache = Cache::instance();
     const auto begin = std::chrono::steady_clock::now();
     const auto& key = request.key.text();
-    const auto memo_key = key + bindings_text(request.bindings);
+    // The memo and the in-flight builds are per card index: a built plan holds operator plans prepared for its
+    // device (AttentionPlan / ConvolutionPlan match on it), so an identical second card must not take it. The
+    // template and the store stay keyed by the card model: a variant is evaluated for the asking card.
+    const auto memo_key = key + "cuda=" + std::to_string(request.key.cuda_index()) + ";" +
+                          bindings_text(request.bindings);
     if (request.bindings.size() != request.symbols.size())
         throw std::logic_error("plan: " + request.key.op() + " binds " + std::to_string(request.bindings.size()) +
                                " values to " + std::to_string(request.symbols.size()) + " symbols");
     const auto log = [&](std::string_view outcome) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-        if ((outcome == "memo" || outcome == "template") && ms < 50.0)
+        if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo") && ms < 50.0)
             spdlog::debug("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}", request.key.family(),
                           request.key.op(), request.key.cuda_index(), request.detail, outcome, ms);
         else
@@ -480,6 +484,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         exact = exact || entry->exact_only;
     }
     if (exact) {
+        bool built_here = false;
         auto plans = cache.once<std::vector<StageResourcePlan>>(cache.exact_flights, memo_key, [&] {
             // (a templated answer of the same bindings is not exact; a full trace's is)
             if (auto memo = cache.memo(memo_key); memo && (memo->generation == 0 || memo->traced)) {
@@ -491,9 +496,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
             auto built = exact_trace(request);
             cache.remember(memo_key, Memo{0, built, 0, true});
+            built_here = true;
             return built;
         });
-        log("exact");
+        log(built_here ? "exact" : "exact-memo");
         return finished(request, std::move(plans));
     }
 

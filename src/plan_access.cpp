@@ -83,19 +83,18 @@ at::Tensor gemm_rows(const at::Tensor& t, std::int64_t columns) {
     return reshape(t, {foxburrow::plan::floordiv(numel(t), Dim(columns)), Dim(columns)});
 }
 
+void register_work_use() {
+    foxburrow::plan::register_operator_kind("work",
+        [](int, std::span<const std::int64_t> geometry, std::span<const std::int64_t>) {
+            foxburrow::plan::PreparedUse work;
+            work.compute_operations = static_cast<double>(geometry[0]);
+            work.invocations = static_cast<std::uint64_t>(geometry[1]);
+            return work;
+        });
+}
+
 void count_work(const Dim& compute, std::int64_t invocations) {
     if (!foxburrow::MetaOperatorPlanningScope::current()) return;
-    static const bool registered = [] {
-        foxburrow::plan::register_operator_kind("work",
-            [](int, std::span<const std::int64_t> geometry, std::span<const std::int64_t>) {
-                foxburrow::plan::PreparedUse work;
-                work.compute_operations = static_cast<double>(geometry[0]);
-                work.invocations = static_cast<std::uint64_t>(geometry[1]);
-                return work;
-            });
-        return true;
-    }();
-    (void)registered;
     (void)foxburrow::plan::trace_use("work", {compute, Dim(invocations)}, {});
 }
 

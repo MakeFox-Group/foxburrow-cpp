@@ -89,6 +89,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     torch::NoGradGuard no_grad;
+    foxburrow::install_meta_operator_planning();   // (the operator kinds its plan scope uses)
     const int tile = argc > 4 ? std::stoi(argv[4]) : 32;
     const auto device = torch::Device(torch::kCUDA, 0);
 

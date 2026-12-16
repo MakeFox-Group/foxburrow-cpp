@@ -79,6 +79,9 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
 // Outside MetaOperatorPlanningScope, nothing. Every Meta branch counts its work through this, never by adding
 // to the scope's plan (a direct addition stays at the traced size: audit 4, 12-16).
 void count_work(const Dim& compute, std::int64_t invocations);
+// Registers the "work" operator use: called once by install_meta_operator_planning, with the other kinds (a stored
+// variant holding a "work" use must evaluate before any trace counted one).
+void register_work_use();
 
 // ---- code a template does not cover ----------------------------------------------------------------------------
 // Inside a recording trace, fails it with `why`: the trace still runs (its concrete plan is right) and the key

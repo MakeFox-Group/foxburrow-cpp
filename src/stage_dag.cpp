@@ -31,8 +31,14 @@ bool Stage::set_state(StageState s) {
             return false;   // already terminal — the first one stands
         if (state_.compare_exchange_weak(cur, s,
                                          std::memory_order_acq_rel,
-                                         std::memory_order_acquire))
+                                         std::memory_order_acquire)) {
+            if (s == StageState::Ready) {
+                std::chrono::steady_clock::rep unset = 0;
+                (void)ready_since_.compare_exchange_strong(unset,
+                    std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_acq_rel);
+            }
             return true;
+        }
     }
 }
 

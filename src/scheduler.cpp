@@ -596,6 +596,15 @@ std::string lane_tag(const Gpus& gpus, int lane_index) {
 
 }  // namespace
 
+std::chrono::steady_clock::time_point stage_waiting_since(const Stage& stage, const Job& job) {
+    // Counted from the job's enqueue, an LTX decode was charged the DiT's whole
+    // run as waiting -- 57 s where it had waited 14 -- and forced at once onto
+    // the slower card (glucose, 2026-12-15 19:28).
+    const bool follows = !stage.inputs().empty() || !stage.after().empty();
+    const auto ready = stage.ready_since();
+    return follows && ready.time_since_epoch().count() != 0 ? ready : job.timings().enqueued_at;
+}
+
 // §S.3.1 toggle the predicted_free_ms busy-pricing (default off; set from [scheduler] use_predicted_free_ms).
 void set_use_predicted_free_ms(bool on) { g_use_pfm.store(on, std::memory_order_relaxed); }
 
@@ -656,10 +665,10 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // Retain the admitted owner across scoring; a same-ID retry cannot lend
     // this stage its pin or SLA clock while placement is in progress.
     s.pinned_gpu = scheduling.pinned_gpu;
-    const auto enqueued_at = job->timings().enqueued_at;
-    if (enqueued_at.time_since_epoch().count() != 0)
+    const auto waiting_since = stage_waiting_since(stage, *job);
+    if (waiting_since.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - enqueued_at).count();
+            std::chrono::steady_clock::now() - waiting_since).count();
     s.plans_for = [&stage, &inputs](const Gpu& card) {
         return stage.resource_plans_for_inputs(card, inputs);
     };

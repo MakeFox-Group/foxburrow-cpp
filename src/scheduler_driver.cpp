@@ -1998,7 +1998,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         auto rank = [&](const auto& item) {
             const auto job = wq.get_job_for_stage(item.stage->id());
             if (!job) return std::tuple{false, false, 0.0};
-            auto anchor = job->timings().enqueued_at;
+            auto anchor = stage_waiting_since(*item.stage, *job);
             if (anchor.time_since_epoch().count() == 0) anchor = item.enqueued_at;
             const auto wait = std::chrono::duration<double, std::milli>(now - anchor).count();
             const auto urgency = broker_instance().urgency(wait, job->service_tier(), job->urgency_budget_ms());

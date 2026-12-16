@@ -15,6 +15,7 @@
 #include "foxburrow/alloc_owner.hpp"  // Stage IS an allocation owner
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -273,6 +274,12 @@ public:
     // stage to a LIVE state must check the result and skip the now-moot work:
     // a stage can be cancelled or reaped after the runner dequeued it.
     bool        set_state(StageState s);
+    // When the stage first became Ready (its inputs all there): epoch for none
+    // yet. A claim rolled back to Ready keeps it -- it has waited since then.
+    std::chrono::steady_clock::time_point ready_since() const {
+        return std::chrono::steady_clock::time_point(
+            std::chrono::steady_clock::duration(ready_since_.load(std::memory_order_acquire)));
+    }
     double      progress_pct()  const { return progress_.load(std::memory_order_acquire); }
     void        set_progress(double pct);
     std::string error_message() const;
@@ -405,6 +412,7 @@ private:
     std::vector<OutputDecl> outputs_;
 
     std::atomic<StageState> state_{StageState::Pending};
+    std::atomic<std::chrono::steady_clock::rep> ready_since_{0};   // (ready_since)
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
     mutable ResourcePlanCache resource_cache_{0};   // this attempt's plans (cached_resource_plans)

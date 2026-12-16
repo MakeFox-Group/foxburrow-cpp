@@ -12,6 +12,7 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <set>
@@ -198,6 +199,12 @@ public:
     // called only by the two place() methods.
     PlacementDecision score_and_pick(const Schedulable& s) const;
 };
+
+// When `stage` began to wait, the clock of its urgency (owner, 2026-12-16: "it
+// shouldn't count UNTIL it actually GETS TO that stage"): a stage that follows
+// others, from when it became ready; a job's first stages, from the job's
+// enqueue (the user's wait, a retry's too). Epoch: unknown.
+std::chrono::steady_clock::time_point stage_waiting_since(const Stage& stage, const Job& job);
 
 // §S.3.1 toggle predicted_free_ms busy-pricing (default off). Set at startup from
 // [scheduler] use_predicted_free_ms; its benefit is measured on the 8-10 GPU fleet.

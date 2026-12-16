@@ -751,6 +751,27 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   smallest tile is min_vae_tile(bool) as Anima's. The Anima init latent from noise never reaches the family
   planner (the decomposer's noise plan): its template branch removed. The fused check counts an activation
   with fb::numel, not a weight reader.
+- DESIGN (12-16) the hand-written plans on PlanTrace (§5.3 "thin uses"; the tagger's template, then the text
+  embedder's and the text stages'). The design includes searching every bit of code for duplication and
+  correcting it. Found: the tagger's plan (TaggerTrace) is ResourceLiveness, not a Meta trace, and prepares
+  its attention and reduction operators directly (prepare_attention, fp32_reduction_workspace,
+  trace_reduction_storage): a PlanTrace sees none of it, so a template of it cannot exist (no allocation is
+  recorded, and PlanVariant::compile refuses a draft holding operators no use made). The parts:
+  - PlanTrace records an allocation a hand-written plan makes (detail::on_planned_allocate: its aligned bytes
+    as a Dim, explained by construction, in the body of the simulation that counts it) and its free (the
+    existing on_meta_free). note_workspace takes an allocation id as well as a tensor (one body for both).
+  - ResourceLiveness: Value shapes are plan::Shape; each simulation is a trace body (its serial from the one
+    counter MetaAllocationTraceScope numbers with), every tensor recorded with its Dim bytes; finish(draft,
+    output) writes the output, pool and activation as expressions (the Peak and Pool atoms of its body) when a
+    trace records, else numbers (the one finish, as fb::finish_trace's). Its workspaces(use) makes a library
+    operator's workspaces as simulated tensors noted as the open use's.
+  - A hand-written plan's library operators are operator uses: plan::OperatorUseScope (under a
+    MetaOperatorPlanningScope the plan opens for its card and plan), the workspaces from the simulation. The
+    tagger's attention ("attention", attention_use_geometry's layout) and its RMS reduction ("reduction") go
+    through it, replacing prepare_attention and the reduction helpers' direct calls there.
+  - The tagger's sizes: the token grid's rows and columns (symbols; only the position embedding's resize
+    reads them); the sequence length, the architecture and the layout are constants of the key. The seat
+    sizing evaluates the one template per grid (tagger_seat_budget) instead of tracing about 5,000 grids.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -1,0 +1,1 @@
+{"_case": "h3-tiling", "cfg": 1.0, "fps": 24, "frames": 121, "height": 480, "kind": "generate", "model": "tenErosMaxCompact_v10", "prompt": "a red fox trotting through a snowy birch forest, soft morning light, detailed fur, slow camera pan", "sampler": "Euler A", "seed": 820006, "steps": 8, "width": 864}

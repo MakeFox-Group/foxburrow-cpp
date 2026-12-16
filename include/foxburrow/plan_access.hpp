@@ -78,6 +78,9 @@ void plan_chunks(const std::string& name, const Dim& total, std::int64_t chunk,
 // the activation bytes (peak minus output minus library workspace, never negative), for an alternative traced
 // in `scope`; written into the draft as expressions when a PlanTrace records, else as plain numbers.
 // `retained_input` is added to retained_input_bytes (0: unchanged).
+// The peak and pool are the scope's whole-run figures in a template (its body's simulation to the end): an
+// alternative finished while its scope keeps allocating for another is evaluated at least as large as traced,
+// never smaller. Give each alternative its own scope where that matters.
 void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
                   const std::vector<at::Tensor>& outputs, const Dim& retained_input = Dim(0));
 // The same output bytes, as a Dim (for builders that need them apart).

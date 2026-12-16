@@ -108,6 +108,13 @@ void PlanDraft::set(PlanField field, const Dim& value) {
     fields.emplace_back(field, e);
 }
 
+Dim PlanDraft::get(PlanField field) const {
+    const auto value = get_plan_field(plan, field);
+    for (const auto& [f, expr] : fields)
+        if (f == field && expr != kNoExpr) return Dim::symbolic(value, expr);
+    return Dim(value);
+}
+
 // ---- compiling a trace -------------------------------------------------------------------------------------
 
 namespace {

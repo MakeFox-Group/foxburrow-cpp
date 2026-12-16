@@ -86,6 +86,8 @@ struct PlanDraft {
     // Its library operators come from the uses made while this plan was MetaOperatorPlanningScope's
     // (OperatorUse::plan) and are prepared again for the evaluated geometry.
     void set(PlanField field, const Dim& value);   // also writes the traced value into `plan`
+    // The field as set (its expression when it has one), else the plan's plain value.
+    Dim get(PlanField field) const;
     // The part of the plan's invocations and compute its uses added at the trace (filled by compile).
     std::uint64_t traced_use_invocations = 0;
     double traced_use_compute = 0.0;

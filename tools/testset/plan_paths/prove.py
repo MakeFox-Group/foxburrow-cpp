@@ -214,42 +214,49 @@ def features(xs):
         if key not in seen: seen.add(key); unique.append(f)
     return unique
 
+_fits = {}
 def fit_value(xs, ys, max_terms=3):
-    """A formula in §5.1's language that gives every y from its symbol vector: a constant, or
-    a * P + c, ceil(r * P) or floor(r * P) with P a product of 1-3 size terms, a and c integers and r a
-    fraction whose denominator is a power of two up to 2^20. The simplest first.
-    -> callable(symbol vector) or None"""
+    key = (tuple(map(tuple, xs)), tuple(ys))
+    if key not in _fits: _fits[key] = _fit_value(xs, ys, max_terms)
+    return _fits[key]
+
+def _fit_value(xs, ys, max_terms=3):
+    """Exact integer forms first (a * P + c over every product of 1-3 size terms), then the rounded
+    divisions (ceil or floor of r * P). A rounded fraction fits almost any few points, so it is only taken
+    when no exact product does: the operator rules the design derives formulas from produce products of
+    size terms, with a rounded division only where the code divides (a chunk count, a padded length)."""
     from fractions import Fraction
+    import itertools as _it
     if len(set(ys)) == 1: return lambda v, y=ys[0]: y
     terms = features(xs)
-    import itertools as _it
+    products = []
     for n in range(1, max_terms + 1):
         for combo in _it.combinations_with_replacement(range(len(terms)), n):
             P = [math.prod(terms[t][1][k] for t in combo) for k in range(len(ys))]
             if len(set(P)) < 2: continue
             fns = [terms[t][2] for t in combo]
-            prod = lambda v, fns=fns: math.prod(f(v) for f in fns)
-            # a * P + c
-            (p0, y0) = (P[0], ys[0])
-            other = next(((p, y) for p, y in zip(P, ys) if p != p0), None)
-            if other and (other[1] - y0) % (other[0] - p0) == 0:
-                a_ = (other[1] - y0) // (other[0] - p0); c_ = y0 - a_ * p0
-                if a_ and all(a_ * p + c_ == y for p, y in zip(P, ys)):
-                    return lambda v, a_=a_, c_=c_, prod=prod: a_ * prod(v) + c_
-            if min(P) <= 0: continue
-            # ceil(r P) = y  <=>  (y-1)/P < r <= y/P ;  floor(r P) = y  <=>  y/P <= r < (y+1)/P
-            for mode in ("ceil", "floor"):
-                lo = max(Fraction(y - 1, p) if mode == "ceil" else Fraction(y, p) for p, y in zip(P, ys))
-                hi = min(Fraction(y, p) if mode == "ceil" else Fraction(y + 1, p) for p, y in zip(P, ys))
-                for e in range(0, 21):
-                    den = 1 << e
-                    if mode == "ceil": num = math.floor(lo * den) + 1; ok = Fraction(num, den) <= hi
-                    else: num = math.ceil(lo * den); ok = Fraction(num, den) < hi
-                    if ok and num > 0:
-                        r = Fraction(num, den)
-                        if mode == "ceil":
-                            return lambda v, r=r, prod=prod: -(-(r.numerator * prod(v)) // r.denominator)
-                        return lambda v, r=r, prod=prod: (r.numerator * prod(v)) // r.denominator
+            products.append((P, (lambda fns: lambda v: math.prod(f(v) for f in fns))(fns)))
+    for P, prod in products:
+        p0, y0 = P[0], ys[0]
+        other = next(((p, y) for p, y in zip(P, ys) if p != p0), None)
+        if other and (other[1] - y0) % (other[0] - p0) == 0:
+            a_ = (other[1] - y0) // (other[0] - p0); c_ = y0 - a_ * p0
+            if a_ and all(a_ * p + c_ == y for p, y in zip(P, ys)):
+                return lambda v, a_=a_, c_=c_, prod=prod: a_ * prod(v) + c_
+    for P, prod in products:
+        if min(P) <= 0: continue
+        for mode in ("ceil", "floor"):
+            lo = max(Fraction(y - 1, p) if mode == "ceil" else Fraction(y, p) for p, y in zip(P, ys))
+            hi = min(Fraction(y, p) if mode == "ceil" else Fraction(y + 1, p) for p, y in zip(P, ys))
+            for e in range(0, 13):
+                den = 1 << e
+                if mode == "ceil": num = math.floor(lo * den) + 1; ok = Fraction(num, den) <= hi
+                else: num = math.ceil(lo * den); ok = Fraction(num, den) < hi
+                if ok and num > 0:
+                    r = Fraction(num, den)
+                    if mode == "ceil":
+                        return lambda v, r=r, prod=prod: -(-(r.numerator * prod(v)) // r.denominator)
+                    return lambda v, r=r, prod=prod: (r.numerator * prod(v)) // r.denominator
     return None
 
 def symbols_of(header, job):
@@ -314,6 +321,12 @@ def qc():
                 results.append("unpredicted"); verdict["unpredicted"] += 1; continue
             peak, _ = simulate(t_h, sizes)
             delta = (peak - t_h.peak) / 2**20
+            if "--why" in sys.argv and peak != t_h.peak:
+                actual = {e[3]: e[1] for e in t_h.events if e[0] == "a"}
+                wrong = [(k, sizes[k], actual[k], t_h.allocs[numbers.index(k)][1],
+                          tied[h].get(k, ((), 0))[0]) for k in numbers if sizes[k] != actual[k]]
+                print(f"   held out {sym_h[:4]}: {len(wrong)} allocations mispredicted, e.g.",
+                      [(w[3], w[4], f"pred {w[1]} actual {w[2]}") for w in wrong[:4]])
             results.append(f"{delta:+.1f}")
             verdict["under" if delta < -0.001 else "over32" if delta > 32 else "ok"] += 1
         print(f"{model} / {op} / {position} | {len(items)} | {predicted_all}/{total_all} | {' '.join(results)}")

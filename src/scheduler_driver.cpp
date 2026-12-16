@@ -2601,12 +2601,6 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                                                Gpus::instance().lane(lane).split_slot(), reason);
             }
             if (!claimed) {
-                // A finished video's encode refused here: the card stops keeping
-                // its last idle lane for it (Gpu::try_claim_stage), which could
-                // otherwise hold that lane against every other job while the
-                // encode is refused for a reason that does not pass.
-                if (owner && owner->weights_done())
-                    card.note_encode_refused(owner->id(), owner->attempt_id());
                 {
                     const auto waited = std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::steady_clock::now() - item.enqueued_at).count();

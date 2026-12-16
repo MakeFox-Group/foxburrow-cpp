@@ -1098,12 +1098,28 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                           const std::vector<torch::Tensor>& inputs, int copy_lane, std::string& reason) {
     if (copy_lane < 0 || copy_lane >= static_cast<int>(lane_indices_.size()))
         throw std::logic_error("stage admission has an invalid physical-card lane");
+    // A finished video's encode refused for a reason that does not pass (not a
+    // memory squeeze, which another stage's end clears): no card keeps a lane
+    // for it any more (see "A LANE FOR A FINISHED VIDEO'S ENCODE" below).
+    const auto refuse_for_good = [&](const char* why) {
+        reason = why;
+        if (Gpus::initialised())
+            for (const auto& member : stage.execution_members())
+                if (const auto owner = WorkQueue::instance().get_job_for_stage(member.stage);
+                    owner && owner->weights_done())
+                    Gpus::instance().note_encode_refused(member.job, member.attempt);
+        return false;
+    };
     if (!gpu_stage_allowed(lane_indices_[copy_lane], stage)) {
+        // (for good only when no lane of this card may run it)
+        if (std::none_of(lane_indices_.begin(), lane_indices_.end(),
+                         [&](int lane) { return gpu_stage_allowed(lane, stage); }))
+            return refuse_for_good("stage is forbidden by GPU policy");
         reason = "stage is forbidden by GPU policy";
         return false;
     }
-    if (power_status() != Power::Online) { reason = "card offline"; return false; }
-    if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
+    if (power_status() != Power::Online) return refuse_for_good("card offline");
+    if (!arena() || arena()->failed_completion()) return refuse_for_good("physical arena unavailable");
     // One job per lane: refused before any planning when there is no lane for
     // it (checked again, authoritatively, under the claim lock below).
     const auto member_lanes = member_lanes_(stage);
@@ -1173,7 +1189,9 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                 // usual case right after the mark, and it is Ready within moments)
                 if (waiting->role() != StageRole::Prep && !waiting->uses_model_weights()
                     && (waiting->state() == StageState::Ready || waiting->state() == StageState::Pending)
-                    && !waiting->oom_devices().count(cuda_index_)) {
+                    && !waiting->oom_devices().count(cuda_index_)
+                    && std::any_of(lane_indices_.begin(), lane_indices_.end(),
+                                   [&](int lane) { return gpu_stage_allowed(lane, *waiting); })) {
                     encodes_ready.insert(job + "@" + std::to_string(attempt));
                     break;
                 }
@@ -1314,8 +1332,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // threads: while it is ready to run here and not yet claimed, nothing else
     // takes the card's last idle lane, so the encode (tenths of a second) never
     // waits behind another job's whole stage. The other job's host work goes on
-    // meanwhile. (Not once the encode has been refused here, nor after it ran
-    // out of memory here and was requeued: then it may never come back.)
+    // meanwhile. (Not for an encode this card may not run, one refused on some
+    // card for good -- policy, offline, a failed arena -- nor one that ran out
+    // of memory here and was requeued: then it may never come back. A refusal
+    // for memory does not end the keep: the encode is admitted as soon as a
+    // stage running on another lane ends, and the lane kept is its room.)
     if (!encoding_only && !encodes_ready.empty()) {
         const bool encode_pending = std::any_of(job_reservations_.begin(), job_reservations_.end(),
             [&](const auto& item) {

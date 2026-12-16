@@ -6,8 +6,13 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
+#include <tuple>
+#include <utility>
 
 namespace foxburrow::plan {
 
@@ -696,6 +701,7 @@ struct Instance {
     std::size_t charged = 0;
     std::uint32_t sim = 0;
     std::uint32_t site = 0;
+    std::vector<std::uint32_t> loops;   // the loop node open at each depth when it was made
 };
 
 struct Frame {
@@ -716,13 +722,14 @@ struct PassState {
     // live instances made in this loop's middle passes, relative to the pass: (site, age, deeper passes,
     // charged), kept ones only when made in this pass
     std::vector<std::tuple<std::uint32_t, std::int64_t, std::vector<std::int64_t>, std::size_t>> instances;
+    std::size_t nonzero = 0;   // nonzero allocations the pass made (nested loops included)
 };
 
 class Replay {
 public:
     Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
            const std::vector<std::vector<std::size_t>>& workspaces)
-        : v_(v), p_(v.program()), values_(values), workspaces_(workspaces) {
+        : p_(v.program()), values_(values), workspaces_(workspaces) {
         for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
         windows_.resize(sims_.size());
     }
@@ -733,7 +740,6 @@ public:
     std::size_t nonzero = 0;
 
 private:
-    const PlanVariant& v_;
     const Program& p_;
     const std::vector<std::int64_t>& values_;
     const std::vector<std::vector<std::size_t>>& workspaces_;
@@ -776,7 +782,10 @@ private:
                     const auto charged = sims_[site.sim].allocate(bytes);
                     note_live(site.sim);
                     InstanceKey key{body, ordinal++, passes()};
-                    if (!live_.emplace(std::move(key), Instance{charged, site.sim, op.a}).second)
+                    std::vector<std::uint32_t> loops;
+                    loops.reserve(frames_.size());
+                    for (const auto& f : frames_) loops.push_back(f.loop);
+                    if (!live_.emplace(std::move(key), Instance{charged, site.sim, op.a, std::move(loops)}).second)
                         throw std::logic_error("plan: an allocation replayed twice");
                     break;
                 }
@@ -875,8 +884,16 @@ private:
         return key;
     }
 
+    // Whether a live instance was made in this run of the loop at `depth` (not a sibling loop's leftover).
+    bool made_in(const InstanceKey& key, const Instance& inst, std::size_t depth, std::uint32_t node,
+                 const std::vector<std::int64_t>& prefix) const {
+        return key.passes.size() > depth && inst.loops.size() > depth && inst.loops[depth] == node &&
+               std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(depth), key.passes.begin());
+    }
+
     PassState capture(std::size_t depth, std::int64_t pass, std::int64_t head,
-                      const std::vector<std::size_t>& slots_before, const ProgramLoop& loop) const {
+                      const std::vector<std::size_t>& slots_before, const ProgramLoop& loop,
+                      std::uint32_t node) const {
         PassState s;
         for (std::size_t k = 0; k < sims_.size(); ++k) {
             const auto& sim = sims_[k];
@@ -887,8 +904,7 @@ private:
         }
         const auto prefix = passes();
         for (const auto& [key, inst] : live_) {
-            if (key.passes.size() <= depth) continue;
-            if (!std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(depth), key.passes.begin())) continue;
+            if (!made_in(key, inst, depth, node, prefix)) continue;
             const auto made = key.passes[depth];
             if (made < head) continue;
             const bool kept = is_kept(inst.site, loop);
@@ -913,7 +929,7 @@ private:
     }
 
     static bool same_shape(const PassState& a, const PassState& b) {
-        if (a.instances != b.instances || a.sims.size() != b.sims.size()) return false;
+        if (a.instances != b.instances || a.nonzero != b.nonzero || a.sims.size() != b.sims.size()) return false;
         for (std::size_t k = 0; k < a.sims.size(); ++k) {
             if (a.sims[k].free != b.sims[k].free || a.sims[k].new_slots != b.sims[k].new_slots) return false;
         }
@@ -926,7 +942,9 @@ private:
             if (rise(a.sims[k].live, b.sims[k].live) != rise(b.sims[k].live, c.sims[k].live)) return false;
             if (rise(a.sims[k].window_peak, b.sims[k].window_peak) != rise(b.sims[k].window_peak, c.sims[k].window_peak)) return false;
             if (rise(a.sims[k].pool, b.sims[k].pool) != rise(b.sims[k].pool, c.sims[k].pool)) return false;
-            if (rise(b.sims[k].live, c.sims[k].live) < 0) return false;
+            if (rise(b.sims[k].live, c.sims[k].live) < 0 || rise(b.sims[k].window_peak, c.sims[k].window_peak) < 0 ||
+                rise(b.sims[k].pool, c.sims[k].pool) < 0)
+                return false;
         }
         return true;
     }
@@ -938,6 +956,9 @@ private:
         frames_.push_back(Frame{node, 0, n, 0});
         const auto head = static_cast<std::int64_t>(loop.head);
         const auto middle_end = loop.has_middle ? n - static_cast<std::int64_t>(loop.tail) : head;
+        // Settling is tested only over passes past every middle free's reach back (a pass that frees an
+        // instance `reach` passes back must not free a head pass's, which the states do not show).
+        const auto window = static_cast<std::size_t>(std::max<std::int64_t>(3, reach(node, depth) + 2));
         std::vector<PassState> history;
         for (std::int64_t pass = 0; pass < n; ++pass) {
             frames_.back().pass = pass;
@@ -948,21 +969,26 @@ private:
                 slots_before.push_back(sims_[k].slot_sizes().size());
                 windows_[k].push_back(sims_[k].live());
             }
+            const auto nonzero_before = nonzero;
             run_body(frames_.back().body);
-            if (middle) history.push_back(capture(depth, pass, head, slots_before, loop));
+            if (middle) {
+                history.push_back(capture(depth, pass, head, slots_before, loop, node));
+                history.back().nonzero = nonzero - nonzero_before;
+                if (history.size() > window) history.erase(history.begin());
+            }
             for (std::size_t k = 0; k < sims_.size(); ++k) {
                 const auto w = windows_[k].back();
                 windows_[k].pop_back();
                 for (auto& outer : windows_[k]) outer = std::max(outer, w);
             }
-            if (!middle || history.size() < 3) continue;
+            if (!middle || history.size() < window) continue;
             const auto remaining = middle_end - 1 - pass;
             if (remaining <= 0) continue;
             const auto& a = history[history.size() - 3];
             const auto& b = history[history.size() - 2];
             const auto& c = history.back();
             if (!same_shape(b, c) || !same_rise(a, b, c)) continue;
-            skip(depth, pass, remaining, head, b, c, loop);
+            skip(depth, pass, remaining, head, b, c, loop, node);
             pass += remaining;
             history.clear();
         }
@@ -971,15 +997,13 @@ private:
 
     // The middle passes pass+1 .. pass+r are the same transition as pass: skipped exactly.
     void skip(std::size_t depth, std::int64_t pass, std::int64_t r, std::int64_t head, const PassState& b,
-              const PassState& c, const ProgramLoop& loop) {
+              const PassState& c, const ProgramLoop& loop, std::uint32_t node) {
         const auto prefix = passes();
         // instances made in the middle: kept ones copied into every skipped pass, the rest moved r passes on
         std::vector<std::pair<InstanceKey, Instance>> moved, copies;
         for (auto it = live_.begin(); it != live_.end();) {
             const auto& key = it->first;
-            if (key.passes.size() > depth &&
-                std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(depth), key.passes.begin()) &&
-                key.passes[depth] >= head) {
+            if (made_in(key, it->second, depth, node, prefix) && key.passes[depth] >= head) {
                 if (is_kept(it->second.site, loop)) {
                     if (key.passes[depth] == pass) {
                         for (std::int64_t q = 1; q <= r; ++q) {
@@ -999,10 +1023,11 @@ private:
             }
             ++it;
         }
-        for (auto& [k, inst] : moved) live_.emplace(std::move(k), inst);
-        for (auto& [k, inst] : copies) live_.emplace(std::move(k), inst);
+        for (auto& [k, inst] : moved) live_.emplace(std::move(k), std::move(inst));
+        for (auto& [k, inst] : copies) live_.emplace(std::move(k), std::move(inst));
+        nonzero = checked_resource_add(nonzero, checked_resource_mul(c.nonzero, static_cast<std::size_t>(r)));
         for (std::size_t k = 0; k < sims_.size(); ++k) {
-            const auto live_rise = c.sims[k].live - b.sims[k].live;
+            const auto live_rise = c.sims[k].live - b.sims[k].live;   // (same_rise: none negative)
             const auto pool_rise = c.sims[k].pool - b.sims[k].pool;
             const auto peak_rise = c.sims[k].window_peak - b.sims[k].window_peak;
             std::vector<std::size_t> slots;
@@ -1013,8 +1038,32 @@ private:
                                  checked_resource_mul(pool_rise, static_cast<std::size_t>(r)), slots, peak);
             for (auto& w : windows_[k]) w = std::max(w, peak);
         }
-        (void)v_;
     }
+
+    // The furthest back (in passes of the loop at `depth`) any free inside the loop's bodies reaches.
+    std::int64_t reach(std::uint32_t node, std::size_t depth) {
+        if (const auto it = reach_.find(node); it != reach_.end()) return it->second;
+        std::int64_t furthest = 0;
+        std::vector<std::uint32_t> stack(p_.loops[node].bodies.begin(), p_.loops[node].bodies.end());
+        std::unordered_set<std::uint32_t> seen;
+        while (!stack.empty()) {
+            const auto body = stack.back();
+            stack.pop_back();
+            if (!seen.insert(body).second) continue;
+            for (const auto& op : p_.bodies.at(body)) {
+                if (op.kind == ProgramOp::Kind::Loop) {
+                    stack.insert(stack.end(), p_.loops[op.a].bodies.begin(), p_.loops[op.a].bodies.end());
+                } else if (op.kind == ProgramOp::Kind::Free || op.kind == ProgramOp::Kind::FreeRange) {
+                    const auto& ref = p_.refs[op.a];
+                    if (depth < ref.shared && ref.levels[depth].kind == LevelRef::Kind::Rel)
+                        furthest = std::max(furthest, ref.levels[depth].k);
+                }
+            }
+        }
+        reach_.emplace(node, furthest);
+        return furthest;
+    }
+    std::unordered_map<std::uint32_t, std::int64_t> reach_;
 };
 
 std::int64_t count_class(std::int64_t n) { return n <= 0 ? 0 : std::min<std::int64_t>(n, 4); }

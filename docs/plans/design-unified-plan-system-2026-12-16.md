@@ -469,8 +469,25 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   is later work.
 - DECISION (12-16): the SDXL VAE plan uses the one finish_trace arithmetic; its old builder counted the
   output inside the activation as well (twice).
-- TO MEASURE in testing: `key_layout` hashes a whole header per planning call (the 20B DiT has thousands of
-  tensors); memoise by the source's identity if it shows in the placement path's time.
+- DONE (12-16) audit 4 fixes: `fb::count_work(compute, invocations)` is the one way a Meta branch counts its
+  work (an operator use of kind "work", so templates re-count it at the evaluated sizes; direct additions to
+  the scope's plan stayed at the traced size); the S1 check covers headers (`FB_PLAN_CHECKED_HEADERS`) and
+  `sym_nbytes`/`is_same_size`/`Storage::nbytes`; `FB_PLAN_SIZE_CHECK` ON/OFF/AUTO; `PlanDraft::kNotSet`.
+- DONE (12-16) nn layers on Dims (no_init_layers.hpp, inline on every family's traced path; S1-checked):
+  `QuantAct::sizes` is a Shape, the GEMMs reshape through `fb::gemm_rows`, the fp8 convolution's output side
+  is a Dim formula, `fb::is_contiguous` / `fb::sizes_text`; the Meta layer/group norm branches are gone (the
+  installed native kernels are the one copy). SDXL UNet: attention, transformer, upsample (target a Shape,
+  nearest through fb::interpolate), stream binding.
+- FINDING (audit 5, 12-16): a built plan holds AttentionPlan/ConvolutionPlan objects bound to a device index,
+  and the key names the card model; the memo and in-flight builds are therefore keyed per card index (two
+  identical cards each get their own), while templates and the store stay per model (a variant is evaluated
+  for the asking card).
+- DONE (12-16) audit 5 fixes: `plan::memo_layout` / `layout_of` (a layout hash remembered per owner object
+  through a weak reference: the SDXL UNet's module build, the VAE/CLIP/H3 headers and LoRAs once per source,
+  not per placement pass, which answers the earlier TO MEASURE); untemplated keys take no template entry or
+  store read and keep their own memo (per-job digests do not evict templates); exact-tier memo hits log at
+  debug; "work" registered at startup; SdxlTuning's field count checked by aggregate initialisation; the live
+  sage/probe settings in the denoise key; the VAE key's request size and strides; rope products sequenced.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

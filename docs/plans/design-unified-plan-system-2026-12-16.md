@@ -83,6 +83,33 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     Against today's 0.3-6 s full trace every row is 20x to 4,000x faster, but the video ops miss §12's 2 ms
     without a loop shortcut. Being tested next: whether a loop's passes can be skipped EXACTLY once the
     allocator's state (live bytes and the free-slot multiset) repeats from one pass to the next.
+  - **Value reads (a gap in S1, found reading the H3 DiT, 2026-12-16).** Model code reads sizes to compute
+    tensor VALUES as well as shapes: `frame_grid` (minimax_h3_dit.cpp) takes `sqrt(h x w)` to place RoPE
+    coordinates, and RoPE frequencies, timestep tables and scales do the same. As S1 was written, any read
+    of a size as a plain number records an equality guard, so these value-only reads would pin the H3 DiT
+    to one size although its memory does not depend on them. Added to S1 and §5.2: **`Dim::scalar()`**
+    returns the number with NO guard, for a size that only becomes an operator's scalar argument or a
+    tensor's contents. It is sound because on Meta a tensor has no contents and a scalar argument never
+    changes an output's shape (the shape rules of §6 take sizes only from shape arguments); a scalar read
+    that reached a shape argument would be caught by R1/R2 (the produced layout or allocation would not
+    match its formula), never silently.
+  - **Veda (H3 sparse attention) picks its tile plan with floating-point arithmetic** (h3_veda.cpp: the
+    plan nearest the grid's log aspect ratio, a floored budget, rounded fractions per row), and the chosen
+    plan sets the sparse index tensors' shapes. That cannot be a formula, so **Veda models are served by
+    the exact tier** (`templated()` false for a key with Veda on) unless its planner is rewritten in integer
+    arithmetic. Veda is configured on Glucose only (`veda_models`, one model); Sucrose and Maltose do not
+    run it, and the plan-paths test did not include it.
+  - **Library workspaces are not formulas, and need not be:** in SDXL denoise, 30 of the 36 allocations
+    whose sizes fit no formula are one-dimensional byte buffers (`aten::empty`, uint8) whose size jumps
+    between sizes (10.5 MB, then 0 at the largest sizes): a kernel needing scratch at some geometries and
+    another needing none at others. §5.5 already takes a workspace from the operator prepared for the
+    job's exact geometry, as execution does; these are `Workspace(operator use)` atoms (§5.1), not
+    formulas. Q-B counts them separately.
+  - **Q-B, SDXL denoise:** with the search covering §5.1's language (products of up to three size terms,
+    each a size or its floor or ceiling division, then an integer multiple plus a constant, or a ceiling or
+    floor division of the product), 5,187 of 5,223 allocations have every dimension a formula across 8
+    sizes; e.g. the fused group norm's per-chunk statistics `[B, 32, ceil(C/32 x H x W / 4096), 3]`. The
+    rest are the byte workspaces above (all ops: being run).
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
 
@@ -380,6 +407,9 @@ engine's C++ sources that implement the models, not the safetensors files, which
   includes the dev host every commit is built on.
 - Turning a `Dim` into a plain integer (`Dim::value()`), comparing two `Dim`s, or looping to a `Dim` records
   the guard at that moment.
+- **`Dim::scalar()`** returns the number with no guard, for a size used only as an operator's scalar
+  argument or a tensor's contents (coordinates, frequencies, scales). Sound on Meta: contents do not exist
+  and scalar arguments never set a shape; misuse into a shape is caught by R1/R2.
 
 **S2. An operator given plain integers where its inputs are symbolic is handled soundly.** The rule treats the
 integers as constants, and records as guards whatever equalities the shapes then require (in a `view`, the

@@ -12,6 +12,8 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_operator.hpp"
 
 #include "fused/fused.h"
 #include "qattn/attn_cuda_sm89.h"
@@ -24,6 +26,7 @@
 #include <atomic>
 #include <cmath>
 #include <optional>
+#include <span>
 
 namespace foxburrow {
 
@@ -119,46 +122,40 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
     if (q_in.is_meta()) {
         auto* scope = MetaOperatorPlanningScope::current();
         TORCH_CHECK(scope, "Sage metadata execution requires a native planning scope");
-        AttentionGeometry geometry;
-        geometry.batch = q_in.size(0); geometry.heads = q_in.size(head_index);
-        geometry.kv_heads = k_in.size(head_index);
-        geometry.query_tokens = q_in.size(seq_dim); geometry.key_tokens = k_in.size(seq_dim);
-        geometry.query_width = q_in.size(3); geometry.value_width = v_in.size(3);
-        geometry.dtype = q_in.scalar_type(); geometry.causal = is_causal;
-        const auto selected = prepare_sage_attention(scope->cuda_index(), geometry, want_lse);
-        auto& declarations = scope->plan().sage_plans;
-        if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
-            declarations.push_back(selected);
+        using foxburrow::plan::align_up;
+        using foxburrow::plan::ceildiv;
+        // One "sage" operator use (§5.3): sizes as Dims (formulas inside a PlanTrace), the rest as flags.
+        const auto b = fb::dim(q_in, 0), h = fb::dim(q_in, head_index), kh = fb::dim(k_in, head_index),
+                   ql = fb::dim(q_in, seq_dim), kl = fb::dim(k_in, seq_dim), d = fb::dim(q_in, 3);
+        plan::OperatorUseScope use("sage", {b, h, kh, ql, kl, d, fb::dim(v_in, 3)},
+            {static_cast<std::int64_t>(q_in.scalar_type()), is_causal ? 1 : 0, want_lse ? 1 : 0});
         auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
-        const auto b = q.size(0), h = q.size(head_index), kh = k.size(head_index), ql = q.size(seq_dim),
-                   kl = k.size(seq_dim), d = q.size(3);
         const auto f32 = q.options().dtype(torch::kFloat32);
-        const auto out_sizes = q.sizes().vec();
+        const auto out_sizes = fb::shape(q);
         const auto out_options = q.options(), value_options = v.options();
         const auto mean = reduce_tensor(k, seq_dim, Fp32Reduction::Mean);
-        const auto q8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
-        const auto k8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
-        const auto qs = torch::empty({b, h, (ql + 127) / 128 * 4}, f32);
-        const auto ks = torch::empty({b, kh, (kl + 63) / 64}, f32);
+        const auto q8 = fb::empty(fb::shape(q), q.options().dtype(torch::kInt8));
+        const auto k8 = fb::empty(fb::shape(k), k.options().dtype(torch::kInt8));
+        const auto qs = fb::empty({b, h, ceildiv(ql, 128) * 4}, f32);
+        const auto ks = fb::empty({b, kh, ceildiv(kl, 64)}, f32);
         // (the releases of a consuming call, where the execution makes them)
         if (consume) { q = torch::Tensor{}; q_in = torch::Tensor{}; k = torch::Tensor{}; k_in = torch::Tensor{}; }
-        auto vt = nhd ? torch::empty({b, d, kh, (kl + 63) / 64 * 64}, value_options)
-                      : torch::empty({b, kh, d, (kl + 63) / 64 * 64}, value_options);
+        auto vt = nhd ? fb::empty({b, d, kh, align_up(kl, 64)}, value_options)
+                      : fb::empty({b, kh, d, align_up(kl, 64)}, value_options);
         if (consume) { v = torch::Tensor{}; v_in = torch::Tensor{}; }
-        const auto v8 = torch::empty(vt.sizes(), value_options.dtype(c10::kFloat8_e4m3fn));
-        const auto vs = torch::empty({b, kh, d}, f32);
+        const auto v8 = fb::empty(fb::shape(vt), value_options.dtype(c10::kFloat8_e4m3fn));
+        const auto vs = fb::empty({b, kh, d}, f32);
         if (consume) vt = torch::Tensor{};
-        const auto output = torch::empty(out_sizes, out_options);
+        const auto output = fb::empty(out_sizes, out_options);
         torch::Tensor lse;
         if (want_lse) {
-            const auto lse2 = torch::empty({b, h, ql}, f32);
-            const auto expanded = h == kh ? mean : mean.repeat_interleave(h / kh, 1);
+            const auto heads = h.traced_value(), kv_heads = kh.traced_value();   // (model constants)
+            const auto lse2 = fb::empty({b, h, ql}, f32);
+            const auto expanded = heads == kv_heads ? mean : mean.repeat_interleave(heads / kv_heads, 1);
             const auto shift = torch::matmul(q.to(torch::kFloat32), expanded.to(torch::kFloat32).unsqueeze(-1))
-                .squeeze(-1) * (sm_scale_in > 0 ? sm_scale_in : 1.0 / std::sqrt(static_cast<double>(d)));
+                .squeeze(-1) * (sm_scale_in > 0 ? sm_scale_in : 1.0 / std::sqrt(static_cast<double>(d.traced_value())));
             lse = lse2 * static_cast<float>(M_LN2) + shift;
         }
-        scope->plan().compute_operations += 4.0 * b * h * ql * kl * d;
-        scope->plan().operator_invocations += want_lse ? 18 : 10;
         return {output, lse};
     }
 
@@ -433,6 +430,34 @@ torch::Tensor merge_attention_partials(const torch::Tensor& o1, const torch::Ten
     // ~0.9 GB outputs six times.
     auto t = torch::sigmoid(l1 - l2).unsqueeze(-1).to(o1.scalar_type());   // [B,H,L,1]
     return torch::lerp(o2, o1, t);
+}
+
+
+// The "sage" operator use: geometry [batch, heads, kv heads, query tokens, key tokens, query width, value
+// width]; flags [dtype, causal, log-sum-exp]. It makes no workspaces of its own (its mean is a reduction use).
+void register_sage_use() {
+    plan::register_operator_kind("sage", [](int cuda_index, std::span<const std::int64_t> g,
+                                            std::span<const std::int64_t> f) {
+        if (g.size() != 7 || f.size() != 3) throw std::invalid_argument("sage use: malformed geometry");
+        AttentionGeometry geometry;
+        geometry.batch = g[0]; geometry.heads = g[1]; geometry.kv_heads = g[2];
+        geometry.query_tokens = g[3]; geometry.key_tokens = g[4]; geometry.query_width = g[5];
+        geometry.value_width = g[6];
+        geometry.dtype = static_cast<c10::ScalarType>(f[0]); geometry.causal = f[1] != 0;
+        const bool want_lse = f[2] != 0;
+        const auto selected = prepare_sage_attention(cuda_index, geometry, want_lse);
+        plan::PreparedUse use;
+        use.compute_operations = 4.0 * static_cast<double>(g[0]) * static_cast<double>(g[1]) * static_cast<double>(g[3]) *
+                                 static_cast<double>(g[4]) * static_cast<double>(g[5]);
+        use.invocations = want_lse ? 18 : 10;
+        use.attach = [selected](StageResourcePlan& plan) {
+            auto& declarations = plan.sage_plans;
+            if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
+                declarations.push_back(selected);
+        };
+        use.handle = selected;
+        return use;
+    });
 }
 
 }  // namespace foxburrow

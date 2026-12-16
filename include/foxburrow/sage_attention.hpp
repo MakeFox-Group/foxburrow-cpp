@@ -32,6 +32,9 @@ namespace foxburrow {
 // Result is cached per device, so this is a relaxed atomic load on the hot path.
 bool sage_fp8_supported(const torch::Device& device);
 
+// Registers the "sage" operator use (plan_operator.hpp): called once by install_meta_operator_planning.
+void register_sage_use();
+
 // Quantized attention. q,k,v are [B, H, L, D] in fp16/bf16, HND layout, with a
 // contiguous last dim; head_dim D must be 64 or 128 (Anima = 128). Returns [B,H,L,D]
 // in the SAME dtype as the inputs. sm_scale <= 0 ⇒ 1/sqrt(D). is_causal=false for

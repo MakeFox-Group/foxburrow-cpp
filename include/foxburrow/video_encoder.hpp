@@ -36,19 +36,16 @@ void initialize_video_encoder_pool(int device, int max_width, int max_height, in
 std::size_t video_encoder_session_capacity(int device);
 // Marks the card's idle sessions to be closed, their memory to go back to its
 // arena (the scheduler: the card has turned to other work). Returns how many.
-// Never closes one itself: a close waits for the card's queued work, and the
-// scheduler must not. close_marked_video_encoders does, on the card's own
-// cleanup task; a video that wants a marked session first reuses it instead.
+// Never closes one on the calling thread: a close waits for the card's queued
+// work, and the scheduler must not. The mark wakes the card's own closer
+// thread; a video that wants a marked session before its close begins reuses
+// it instead, and each close that ends asks the scheduler for a pass.
 std::size_t close_idle_video_encoders(int device) noexcept;
 // Marks the card's idle sessions that fit none of `videos` (width, height),
 // each of which would be replaced at an encode anyway: their memory goes back
 // soon, for the videos' own stages before it (the scheduler: videos to run here).
 std::size_t close_idle_video_encoders_fitting_none(int device,
                                                    const std::vector<std::pair<int, int>>& videos) noexcept;
-// Whether the card has marked sessions still open, and closing them (the
-// daemon's per-card cleanup task). Returns how many closed.
-bool video_encoder_closes_pending(int device) noexcept;
-std::size_t close_marked_video_encoders(int device) noexcept;
 // Call after all stage owners and deferred returns have retired. False means
 // native resources remain quarantined and library exit handlers cannot run.
 bool shutdown_video_encoder_pool() noexcept;

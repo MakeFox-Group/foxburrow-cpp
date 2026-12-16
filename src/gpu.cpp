@@ -3260,8 +3260,9 @@ void Gpu::start_pulse(int hang_seconds) {
             // 5080 kept its launch queue full for 84 s, and a beat on an ordinary stream
             // shared a hardware queue with it and waited behind that backlog for 31 s,
             // so the card was taken offline mid-job (glucose, 2026-12-15). A beat on the
-            // highest-priority stream is dispatched ahead of all pending lower-priority
-            // work, so it answers whenever the card can still run anything.
+            // highest-priority stream is dispatched ahead of pending lower-priority work.
+            // (Dispatch order only: a stall in the driver itself, a context-wide free or
+            // map for one, can still hold a beat back.)
             int least_priority = 0, greatest_priority = 0;
             if (error == cudaSuccess) error = cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority);
             if (error == cudaSuccess)

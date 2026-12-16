@@ -42,7 +42,8 @@ inline Dim strip_rows(const Dim& rows) {
     return plan::align_up(plan::max(plan::max(plan::ceildiv(rows, Dim(16)), plan::min(Dim(8), rows)), Dim(1)), 2);
 }
 
-// One strip: rows [r0, r1), and whether it is the tensor's first or last.
+// One strip: rows [r0, r1), and whether it is the tensor's first or last (a
+// read of rows: whether r0 is the tensor's top row and r1 its bottom edge).
 struct Strip {
     Dim r0, r1;
     bool first = true, last = true;
@@ -65,8 +66,8 @@ struct GroupStats {
     torch::Tensor rstd;   // [B, G, 1, 1, 1]
 };
 
-// GroupNorm's statistics of a [B, C, H, W] fp32 tensor that `rows(a, b)`
-// hands over strip by strip (rows [a, b)), so the tensor need never be held
+// GroupNorm's statistics of a [B, C, H, W] fp32 tensor that `rows(strip)`
+// hands over strip by strip (rows [r0, r1)), so the tensor need never be held
 // whole. One pass, through operators with Meta kernels (at::var_mean has
 // none): each strip's deviations from a per-group shift (the first strip's
 // mean, near the true one, so the subtraction below cancels nothing) are
@@ -78,7 +79,7 @@ GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, c
     const auto per_group = plan::floordiv(C, G);
     torch::Tensor shift, sum, squares;
     for_strips("row_stats", H, [&](const Strip& s) {
-        const torch::Tensor strip = rows(s.r0, s.r1);
+        const torch::Tensor strip = rows(s);
         if (strip.scalar_type() != at::kFloat)
             throw std::logic_error("row_streaming::group_stats: fp32 activations only");
         // (a view: it only splits the channels, so a strip of a held tensor is not copied)
@@ -103,7 +104,7 @@ GroupStats group_stats(const Dim& B, const Dim& C, const Dim& H, const Dim& W, c
 // The same of a tensor held whole.
 inline GroupStats group_stats(const torch::Tensor& x, const nn::GroupNormImpl& norm) {
     return group_stats(fb::dim(x, 0), fb::dim(x, 1), fb::dim(x, 2), fb::dim(x, 3), norm,
-                       [&](const Dim& a, const Dim& b) { return fb::narrow(x, 2, a, b - a); });
+                       [&](const Strip& s) { return fb::narrow(x, 2, s.r0, s.r1 - s.r0); });
 }
 
 // `rows` (a strip of the tensor `stats` were taken from) normalised with those
@@ -124,17 +125,19 @@ inline torch::Tensor group_norm_rows(const torch::Tensor& rows, const nn::GroupN
 }
 
 // Output rows [s.r0, s.r1) of a stride-1 convolution padded by `halo` on each
-// side (3x3 -> 1, 1x1 -> 0) over a tensor `rows` tall, whose input rows [a, b)
-// `input(a, b)` returns: the convolution runs on the strip's rows and `halo`
-// more on each side that is not the tensor's own edge (a strip is at least
-// two rows: never shorter than the halo), and its zero padding stands in for
-// the rows past the picture's edge only.
+// side (3x3 -> 1, 1x1 -> 0) over a tensor `rows` tall, whose input rows
+// `input(read)` returns (a Strip: its first and last are the strip's, the
+// tensor's edges): the convolution runs on the strip's rows and `halo` more on
+// each side that is not the tensor's own edge (a strip that is not the first
+// starts a whole piece, at least two rows, in; one that is not the last ends
+// at least a row before the bottom), and its zero padding stands in for the
+// rows past the picture's edge only.
 template <typename Input>
 torch::Tensor conv_rows(nn::Conv2dImpl& conv, const Dim& rows, const Strip& s, std::int64_t halo, Input&& input) {
     if (halo < 0 || halo > 1) throw std::logic_error("row_streaming::conv_rows: a halo of 0 or 1 rows");
     const auto a = s.first ? Dim(0) : s.r0 - Dim(halo);
     const auto b = s.last ? rows : s.r1 + Dim(halo);
-    return fb::narrow(conv.forward(input(a, b)), 2, s.r0 - a, s.r1 - s.r0);
+    return fb::narrow(conv.forward(input(Strip{a, b, s.first, s.last})), 2, s.r0 - a, s.r1 - s.r0);
 }
 
 }  // namespace foxburrow::row_streaming

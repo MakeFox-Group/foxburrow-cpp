@@ -241,15 +241,15 @@ namespace rs = row_streaming;
 struct RowSource {
     Dim B, C, H, W;
     torch::Tensor whole;
-    std::function<torch::Tensor(const Dim&, const Dim&)> produce;
+    std::function<torch::Tensor(const rs::Strip&)> produce;
 
     static RowSource held(torch::Tensor x) {
         RowSource source{fb::dim(x, 0), fb::dim(x, 1), fb::dim(x, 2), fb::dim(x, 3), torch::Tensor(), nullptr};
         source.whole = std::move(x);
         return source;
     }
-    torch::Tensor rows(const Dim& a, const Dim& b) const {
-        return whole.defined() ? fb::narrow(whole, 2, a, b - a) : produce(a, b);
+    torch::Tensor rows(const rs::Strip& read) const {
+        return whole.defined() ? fb::narrow(whole, 2, read.r0, read.r1 - read.r0) : produce(read);
     }
     // Drops this source's hold on its tensor (or on what produces it).
     void release() { whole = torch::Tensor(); produce = nullptr; }
@@ -264,15 +264,15 @@ torch::Tensor resnet_streamed(Flux2VAEResnetImpl& r, RowSource x) {
     const bool shortcut = r.in_ch_ != r.out_ch_;
     if (!shortcut && !x.whole.defined())
         throw std::logic_error("flux2 resnet_streamed: a resnet without a shortcut needs its input held");
-    const auto stats1 = rs::group_stats(B, x.C, H, W, *r.norm1, [&](const Dim& a, const Dim& b) { return x.rows(a, b); });
+    const auto stats1 = rs::group_stats(B, x.C, H, W, *r.norm1, [&](const rs::Strip& read) { return x.rows(read); });
     auto h = fb::empty({B, r.out_ch_, H, W}, x.whole.defined() ? x.whole.options() : stats1.mean.options());
     auto out = shortcut ? fb::empty({B, r.out_ch_, H, W}, h.options()) : x.whole;
     rs::for_strips("flux2_resnet_conv1", H, [&](const rs::Strip& s) {
         torch::Tensor input;
         Dim first;
-        fb::narrow(h, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(*r.conv1, H, s, 1, [&](const Dim& a, const Dim& b) {
-            input = x.rows(a, b);
-            first = a;
+        fb::narrow(h, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(*r.conv1, H, s, 1, [&](const rs::Strip& read) {
+            input = x.rows(read);
+            first = read.r0;
             return rs::group_norm_rows(input, *r.norm1, stats1, /*silu=*/true);
         }));
         // (conv2(h) is added to this below: shortcut + h, the same sum as forward's h + shortcut)
@@ -283,8 +283,8 @@ torch::Tensor resnet_streamed(Flux2VAEResnetImpl& r, RowSource x) {
     if (shortcut) x.release();
     const auto stats2 = rs::group_stats(h, *r.norm2);
     rs::for_strips("flux2_resnet_conv2", H, [&](const rs::Strip& s) {
-        fb::narrow(out, 2, s.r0, s.r1 - s.r0).add_(rs::conv_rows(*r.conv2, H, s, 1, [&](const Dim& a, const Dim& b) {
-            return rs::group_norm_rows(fb::narrow(h, 2, a, b - a), *r.norm2, stats2, /*silu=*/true);
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).add_(rs::conv_rows(*r.conv2, H, s, 1, [&](const rs::Strip& read) {
+            return rs::group_norm_rows(fb::narrow(h, 2, read.r0, read.r1 - read.r0), *r.norm2, stats2, /*silu=*/true);
         }));
     });
     return out;
@@ -296,8 +296,8 @@ torch::Tensor norm_out_streamed(nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, i
     const auto stats = rs::group_stats(x, norm);
     auto out = fb::empty({B, out_ch, H, W}, x.options());
     rs::for_strips("flux2_norm_out", H, [&](const rs::Strip& s) {
-        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(conv, H, s, 1, [&](const Dim& a, const Dim& b) {
-            return rs::group_norm_rows(fb::narrow(x, 2, a, b - a), norm, stats, /*silu=*/true);
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(conv, H, s, 1, [&](const rs::Strip& read) {
+            return rs::group_norm_rows(fb::narrow(x, 2, read.r0, read.r1 - read.r0), norm, stats, /*silu=*/true);
         }));
     });
     return out;
@@ -316,7 +316,7 @@ torch::Tensor upsampled_rows(const torch::Tensor& x, const Dim& a, const Dim& b)
 // source rows its halo reaches are upsampled.
 torch::Tensor upsample_rows(ConvWrapImpl& up, const torch::Tensor& x, const rs::Strip& s) {
     return rs::conv_rows(*up.conv, fb::dim(x, 2) * Dim(2), s, 1,
-                         [&](const Dim& a, const Dim& b) { return upsampled_rows(x, a, b); });
+                         [&](const rs::Strip& read) { return upsampled_rows(x, read.r0, read.r1); });
 }
 
 // Nearest 2x upsample → conv3x3 over the whole of `x`, never holding the
@@ -340,12 +340,9 @@ torch::Tensor upsample_streamed(ConvWrapImpl& up, const torch::Tensor& x) {
 // by rounding (~1e-6 relative), far below what GroupNorm itself resolves.
 RowSource upsampled_source(ConvWrapImpl& up, torch::Tensor x) {
     RowSource source{fb::dim(x, 0), up.out_ch_, fb::dim(x, 2) * Dim(2), fb::dim(x, 3) * Dim(2), torch::Tensor(), nullptr};
-    // (the reader asks for rows [a, b) already clamped to the tensor: the conv's own halo on each side that is
-    // not an edge of [a, b) is the source's edge exactly when a or b is)
-    source.produce = [&up, x = std::move(x), rows = source.H](const Dim& a, const Dim& b) {
-        const bool first = a == Dim(0), last = b == rows;   // (guards: the reader's strips decide them)
-        return upsample_rows(up, x, rs::Strip{a, b, first, last});
-    };
+    // (the reader's rows, with whether they reach the tensor's top and bottom: there the conv3x3 behind
+    // the upsample reads no halo)
+    source.produce = [&up, x = std::move(x)](const rs::Strip& read) { return upsample_rows(up, x, read); };
     return source;
 }
 
@@ -372,8 +369,8 @@ torch::Tensor conv_streamed(nn::Conv2dImpl& conv, int out_ch, const torch::Tenso
     const auto B = fb::dim(x, 0), H = fb::dim(x, 2), W = fb::dim(x, 3);
     auto out = fb::empty({B, out_ch, H, W}, x.options());
     rs::for_strips("flux2_conv_in", H, [&](const rs::Strip& s) {
-        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(conv, H, s, 1, [&](const Dim& a, const Dim& b) {
-            return fb::narrow(x, 2, a, b - a);
+        fb::narrow(out, 2, s.r0, s.r1 - s.r0).copy_(rs::conv_rows(conv, H, s, 1, [&](const rs::Strip& read) {
+            return fb::narrow(x, 2, read.r0, read.r1 - read.r0);
         }));
     });
     return out;

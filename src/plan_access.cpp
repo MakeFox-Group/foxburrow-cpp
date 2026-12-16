@@ -260,13 +260,15 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
     const auto passes = count.traced_value();
     auto* trace = PlanTrace::active();
     if (!trace) {
-        // An exact plan (no recording trace) of in-place passes: once a pass leaves the Meta pool as it found
-        // it, every pass up to the last repeats it, so their work is counted and they are not run. The last
-        // runs (plan_chunks' may be shorter). Only with a pooled trace to compare (else every pass runs).
+        // An exact plan (no recording trace) of in-place passes: once a middle pass leaves the Meta pool as it
+        // found it, every pass up to the last repeats it, so their work is counted and they are not run. The
+        // first and last always run (either may differ: a strip with no halo above it, plan_chunks' shorter
+        // last piece), and the first is never the pass that stands for the others. Only with a pooled trace
+        // to compare (else every pass runs).
         auto* planning = kind == RepeatPasses::InPlace && foxburrow::meta_pool_active()
             ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
         for (std::int64_t pass = 0; pass < passes; ++pass) {
-            const bool may_skip = planning && pass + 2 < passes;
+            const bool may_skip = planning && pass >= 1 && pass + 2 < passes;
             const auto before_pool = may_skip ? foxburrow::current_meta_pool_state() : foxburrow::MetaPoolState{};
             const double operations = may_skip ? planning->plan().compute_operations : 0.0;
             const std::uint64_t invocations = may_skip ? planning->plan().operator_invocations : 0;

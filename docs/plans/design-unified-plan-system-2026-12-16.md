@@ -614,6 +614,12 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   fbcache's chunked mean accumulates in place (each middle piece frees only its own: the template serves every
   piece count); an LTX trace that reads the CUDA-graph capture layout is the exact tier's; finish_trace's
   unused retained-input parameter and the unused interleaved rotary removed.
+- DONE (12-16) audit of the FLUX.2 VAE strips (83ec74b8) and the LTX text fixes (fa9439bb), every finding fixed:
+  an exact plan's in-place loop skip took the FIRST pass as the one standing for the rest, but a first strip
+  has no halo above it (its temporaries a row short): the first pass now always runs and never stands for the
+  others (plan_repeat); row reads carry the reader's own first/last (a Strip), not a guard comparing sizes;
+  flux2_vae.cpp, moss_dit.cpp, qwen35_encoder.cpp and row_streaming.hpp are S1-checked; the mask contiguity
+  key dropped again (the trace and Gemma both require a contiguous mask: the key changed nothing).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

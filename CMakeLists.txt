@@ -688,12 +688,16 @@ set(FB_PLAN_CHECKED_SOURCES
     src/fbcache.cpp
     src/ltx_text.cpp
     src/gemma3_encoder.cpp
+    src/flux2_vae.cpp
+    src/moss_dit.cpp
+    src/qwen35_encoder.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).
 set(FB_PLAN_CHECKED_HEADERS
     include/foxburrow/no_init_layers.hpp
     include/foxburrow/video_frames.hpp
+    include/foxburrow/row_streaming.hpp
 )
 # AUTO: runs where clang-query is installed, warns where it is not. ON: a host without it fails to configure
 # (the dev host's builds set ON, so the check can never be silently off there).

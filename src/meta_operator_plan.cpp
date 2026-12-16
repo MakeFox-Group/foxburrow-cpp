@@ -2,6 +2,7 @@
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/plan_trace.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include <ATen/ATen.h>
@@ -64,7 +65,9 @@ at::Tensor MetaOperatorPlanningScope::workspace(std::size_t bytes) {
     bytes = aligned_device_tensor_bytes(bytes);
     if (bytes > static_cast<std::size_t>(INT64_MAX)) throw std::overflow_error("metadata workspace overflow");
     plan_.library_workspace_bytes = std::max(plan_.library_workspace_bytes, bytes);
-    return at::empty({static_cast<std::int64_t>(bytes)}, at::TensorOptions().device(at::kMeta).dtype(at::kByte));
+    auto tensor = at::empty({static_cast<std::int64_t>(bytes)}, at::TensorOptions().device(at::kMeta).dtype(at::kByte));
+    if (auto* trace = plan::PlanTrace::active()) trace->note_workspace(tensor);   // a Workspace atom (§5.3)
+    return tensor;
 }
 std::vector<at::Tensor> MetaOperatorPlanningScope::workspaces(const std::vector<std::size_t>& bytes) {
     std::size_t total = 0;

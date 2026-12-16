@@ -29,7 +29,7 @@ def job_of(stage):
     return jobs[int(match[1])] if match and int(match[1]) < len(jobs) else None
 
 class Trace:
-    __slots__ = ("ops", "allocs", "signature", "peak", "pool", "replay", "frees")
+    __slots__ = ("ops", "allocs", "signature", "peak", "pool", "replay", "frees", "_live")
 def parse(path):
     """-> list of builds: (header dict, [Trace])"""
     builds, names = [], {}
@@ -73,8 +73,13 @@ def parse(path):
     if header is not None: builds.append((header, traces))
     return builds
 
-def dims(inputs):
-    return [int(v) for v in re.findall(r"\d+", inputs)]
+def dims(inputs, job=None):
+    # The job's own size first (a stage such as SDXL denoise has no tensor inputs: it reads the job),
+    # then the inputs' sizes.
+    own = [int((job or {}).get(k, 0)) for k in ("width", "height", "frames", "_input_width", "_input_height")]
+    return own + [int(v) for v in re.findall(r"\d+", inputs)]
+def shape_of(e):
+    return str(dims(e[1]["inputs"], e[0]))
 
 def fit(samples):
     """samples: [(sizes vector, bytes)] -> exponent tuple or None. bytes == align512(K * prod(size^e))."""
@@ -99,7 +104,7 @@ def report(key, entries):
     model, op = key
     base = [e for e in entries if e[0] and e[0].get("_case") in ("ladder", "size", "length", "largest", "format",
                                                                  "upscale", "bgremove", "tag", "embed", None)]
-    shapes = {e[1]["inputs"] for e in base}
+    shapes = {shape_of(e) for e in base}
     if len(shapes) < 3: return None
     lines = []
     by_whole = collections.defaultdict(list)
@@ -112,8 +117,8 @@ def report(key, entries):
     if len(by_whole) > 1:
         groups = sorted(by_whole.values(), key=len, reverse=True)
         for g in groups[:6]:
-            lines.append(f"     {len(g)} builds: inputs {sorted({e[1]['inputs'] for e in g})[:4]}"
-                         f"{' ...' if len({e[1]['inputs'] for e in g}) > 4 else ''}  traces/build {len(g[0][2])}")
+            lines.append(f"     {len(g)} builds: [w,h,frames,in_w,in_h,inputs..] {sorted({shape_of(e) for e in g})[:4]}"
+                         f"{' ...' if len({shape_of(e) for e in g}) > 4 else ''}  traces/build {len(g[0][2])}")
         a, b = groups[0][0][2], groups[1][0][2]
         if len(a) == len(b):
             for ta, tb in zip(a, b):
@@ -127,7 +132,7 @@ def report(key, entries):
     # Q3: formulas, per trace structure with >= 3 shapes
     groups = collections.defaultdict(list)
     for e in base:
-        for position, t in enumerate(e[2]): groups[(position, t.signature)].append((dims(e[1]["inputs"]), t))
+        for position, t in enumerate(e[2]): groups[(position, t.signature)].append((dims(e[1]["inputs"], e[0]), t))
     fitted = unfit = few = 0; unfit_ops = collections.Counter(); unfit_bytes = fitted_bytes = 0
     for samples in groups.values():
         if len({tuple(s[0]) for s in samples}) < 3: few += 1; continue
@@ -148,9 +153,9 @@ def report(key, entries):
     for e in entries:
         case = (e[0] or {}).get("_case", "")
         if case in ("steps-12", "steps-8", "cfg-1", "prompt-medium", "prompt-long", "negative", "negative-long", "break", "and"):
-            twin = next((b for b in base if b[1]["inputs"].split("],")[0] == e[1]["inputs"].split("],")[0]), None)
+            twin = next((b for b in base if dims("", b[0]) == dims("", e[0]) and b[0].get("model") == e[0].get("model")), None)
             same = [t.signature for t in e[2]] == [t.signature for t in twin[2]] if twin else None
-            lines.append(f"     Q4 {case:14} inputs {e[1]['inputs'][:60]}: "
+            lines.append(f"     Q4 {case:14} {dims('', e[0])[:3]}: "
                          f"{'same structure as the base build' if same else 'DIFFERENT structure' if twin else 'no base build at its shape yet'}")
     # Q5
     bad = [(t.replay, t.peak) for e in base for t in e[2] if t.peak is not None and t.pool == 0 and t.replay != t.peak]

@@ -236,9 +236,12 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
         // never be checked again)
         struct CheckEnd {
             ResourcePlanCache& cache; const std::string& key; std::uint64_t generation;
-            ~CheckEnd() { cache.finish_check(key, generation); }
+            ~CheckEnd() {
+                try { cache.finish_check(key, generation); } catch (...) {}
+            }
         } check_end{cache, cache_key, lookup.generation};
         std::optional<std::vector<StageResourcePlan>> fresh;
+        outcome = "reuse+check-failed";
         try {
             fresh = builder();
             require_no_host_owners(*fresh);

@@ -764,10 +764,6 @@ std::string sdxl_denoise_template_key(const PreparedSdxlWeights& prepared,
     return std::move(key.bytes);
 }
 
-using DenoiseTemplates = std::vector<StageResourcePlan>;
-struct DenoiseTemplateEntry {
-    std::shared_future<std::shared_ptr<const DenoiseTemplates>> ready;
-};
 }
 
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
@@ -790,89 +786,20 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     if (!plain) return build();
     const auto key = sdxl_denoise_template_key(prepared, conditioning, request,
         card, hires, width, height, inputs, batch_width);
-    static std::mutex cache_mu;
-    static std::unordered_map<std::string, std::shared_ptr<DenoiseTemplateEntry>> cache;
-    constexpr std::size_t max_templates = 128;
-    std::shared_ptr<DenoiseTemplateEntry> entry;
-    std::shared_ptr<std::promise<std::shared_ptr<const DenoiseTemplates>>> producer;
-    {
-        std::lock_guard lock(cache_mu);
-        if (const auto found = cache.find(key); found != cache.end()) entry = found->second;
-        else {
-            producer = std::make_shared<std::promise<std::shared_ptr<const DenoiseTemplates>>>();
-            entry = std::make_shared<DenoiseTemplateEntry>();
-            entry->ready = producer->get_future().share();
-            if (cache.size() == max_templates) {
-                const auto victim = std::find_if(cache.begin(), cache.end(), [](const auto& candidate) {
-                    return candidate.second->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-                });
-                if (victim != cache.end()) cache.erase(victim);
-            }
-            // Do not evict an in-flight publication or let metadata grow
-            // unbounded. At a fully busy ceiling this caller builds uncached.
-            if (cache.size() < max_templates) cache.emplace(key, entry);
-        }
-    }
-    const auto begin = std::chrono::steady_clock::now();
-    if (producer) {
-        try {
+    auto plans = shared_resource_plans({"sdxl", hires ? "denoise_hires" : "denoise_base", card.cuda_index(),
+            "width=" + std::to_string(width) + " height=" + std::to_string(height) + " steps="
+                + std::to_string(hires && request.hires_steps > 0 ? request.hires_steps : request.steps)},
+        key, [&] {
             auto plans = build();
             for (auto& plan : plans) {
                 if (!plan.prepared_models.empty() || plan.retained_input_bytes || plan.input_copy_bytes)
                     throw std::logic_error("shared denoise template captured attempt ownership");
                 plan.retained_components.clear();
             }
-            producer->set_value(std::make_shared<const DenoiseTemplates>(std::move(plans)));
-        } catch (...) {
-            producer->set_exception(std::current_exception());
-            std::lock_guard lock(cache_mu);
-            const auto found = cache.find(key);
-            if (found != cache.end() && found->second == entry) cache.erase(found);
-            throw;
-        }
-    }
-    auto plans = *entry->ready.get();
-    // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan; every
-    // 64th reuse rebuilds and compares the byte figures the allocator will
-    // enforce. A mismatch means the key is too loose: log it loudly and use
-    // the fresh build, so a wrong key costs a warning, never an overrun.
-    if (!producer) {
-        static std::atomic<std::uint32_t> reuse_counter{0};
-        if (reuse_counter.fetch_add(1, std::memory_order_relaxed) % 64 == 0) {
-            const auto fresh = build();
-            const auto same_bytes = [](const StageResourcePlan& a, const StageResourcePlan& b) {
-                return a.representation == b.representation && a.durable_bytes() == b.durable_bytes()
-                    && a.workspace_bytes() == b.workspace_bytes() && a.h2d_bytes() == b.h2d_bytes()
-                    && a.output_bytes == b.output_bytes && a.activation_bytes == b.activation_bytes;
-            };
-            bool equal = fresh.size() == plans.size();
-            std::string diff;
-            for (std::size_t i = 0; equal && i < plans.size(); ++i) {
-                equal = same_bytes(plans[i], fresh[i]);
-                if (!equal) {
-                    const auto& a = plans[i]; const auto& b = fresh[i];
-                    diff = fmt::format("alt {} cached/fresh durable={}/{} workspace={}/{} h2d={}/{} output={}/{} activation={}/{} rep='{}'/'{}'",
-                        i, a.durable_bytes(), b.durable_bytes(), a.workspace_bytes(), b.workspace_bytes(),
-                        a.h2d_bytes(), b.h2d_bytes(), a.output_bytes, b.output_bytes,
-                        a.activation_bytes, b.activation_bytes, a.representation, b.representation);
-                }
-            }
-            if (!equal) {
-                spdlog::error("[resource-template] family=sdxl op={} cuda={}: cached plan differs from a "
-                              "fresh build (key too loose) -- using the fresh plan; cached={} fresh={} alternatives; {}",
-                              hires ? "denoise_hires" : "denoise_base", card.cuda_index(), plans.size(), fresh.size(), diff);
-                plans = fresh;
-            }
-        }
-    }
+            return plans;
+        });
     for (auto& plan : plans)
         plan.retained_components = {plan.streamed ? sdxl_unet_streamed_key(prepared.unet_key) : prepared.unet_key};
-    const double elapsed = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - begin).count();
-    spdlog::info("[resource-template] family=sdxl op={} cuda={} width={} height={} steps={} outcome={} elapsed_ms={:.3f}",
-        hires ? "denoise_hires" : "denoise_base", card.cuda_index(), width, height,
-        hires && request.hires_steps > 0 ? request.hires_steps : request.steps,
-        producer ? "build" : "reuse", elapsed);
     return plans;
 }
 

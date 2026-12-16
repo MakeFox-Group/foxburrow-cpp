@@ -1223,13 +1223,6 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
         // geometry, input layout and library configuration. Content ownership
         // is deliberately absent from the shared template and attached below
         // for this exact attempt.
-        static std::mutex template_mu;
-        using VaeTemplates = std::vector<StageResourcePlan>;
-        struct TemplateEntry {
-            std::shared_future<std::shared_ptr<const VaeTemplates>> ready;
-        };
-        static std::unordered_map<std::string, std::shared_ptr<TemplateEntry>> templates;
-        constexpr std::size_t kMaxTemplates = 128;
         // Plain encode replay consumes only encode_image's layout (initial
         // img2img) or a fixed HWC byte source of width/height (hires). Resize
         // and image preparation have already happened on the CPU; pixel
@@ -1253,29 +1246,9 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
             + ":tf32=" + std::to_string(at::globalContext().allowTF32CuDNN());
         std::vector<StageResourcePlan> plans;
         if (share_template) {
-            const auto started = std::chrono::steady_clock::now();
-            std::shared_ptr<TemplateEntry> entry;
-            std::shared_ptr<std::promise<std::shared_ptr<const VaeTemplates>>> producer;
-            {
-                std::lock_guard lock(template_mu);
-                if (const auto found = templates.find(template_key); found != templates.end()) entry = found->second;
-                else {
-                    producer = std::make_shared<std::promise<std::shared_ptr<const VaeTemplates>>>();
-                    entry = std::make_shared<TemplateEntry>();
-                    entry->ready = producer->get_future().share();
-                    if (templates.size() == kMaxTemplates) {
-                        const auto victim = std::find_if(templates.begin(), templates.end(), [](const auto& candidate) {
-                            return candidate.second->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-                        });
-                        if (victim != templates.end()) templates.erase(victim);
-                    }
-                    // Never evict a producer or grow the cache without bound.
-                    // At a fully busy ceiling this call builds uncached.
-                    if (templates.size() < kMaxTemplates) templates.emplace(template_key, entry);
-                }
-            }
-            if (producer) {
-                try {
+            plans = shared_resource_plans({"sdxl", encode ? "vae_encode" : "vae_decode", card.cuda_index(),
+                    "width=" + std::to_string(width) + " height=" + std::to_string(height)},
+                template_key, [&] {
                     auto built = sdxl_vae_resource_plans(*prepared, card, {}, width, height,
                         encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,
                         source_prepared_pixels, encode ? torch::Tensor{} : inputs.front());
@@ -1284,20 +1257,8 @@ std::vector<StageResourcePlan> sdxl_vae_plans_for(const Stage& stage, const Gpu&
                             || plan.retained_input_bytes || plan.input_copy_bytes)
                             throw std::logic_error("shared VAE plan template captured request ownership");
                     }
-                    producer->set_value(std::make_shared<const VaeTemplates>(std::move(built)));
-                } catch (...) {
-                    producer->set_exception(std::current_exception());
-                    std::lock_guard lock(template_mu);
-                    const auto found = templates.find(template_key);
-                    if (found != templates.end() && found->second == entry) templates.erase(found);
-                    throw;
-                }
-            }
-            plans = *entry->ready.get();
-            spdlog::info("[resource-template] family=sdxl op=vae_{} cuda={} width={} height={} plans={} outcome={} elapsed_ms={:.3f}",
-                encode ? "encode" : "decode", card.cuda_index(), width, height, plans.size(),
-                producer ? "build" : "reuse", std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - started).count());
+                    return built;
+                });
         } else {
             plans = sdxl_vae_resource_plans(*prepared, card, {}, width, height,
                 encode, req.vae_tile_overlap, max_batch, req.vae_tile_size, req,

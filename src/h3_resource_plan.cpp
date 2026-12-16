@@ -150,59 +150,6 @@ std::vector<StageResourcePlan> modes(StageResourcePlan resident, const Stage& st
     return alternatives;
 }
 
-// Resource metadata is a pure function of the key below, but Stage's cache is
-// intentionally scoped to one job attempt. H3's exact Meta trace is expensive
-// enough that rebuilding it for every reroll costs almost a second on the
-// placement path. Retain a small process-wide set of immutable plans; live
-// residency and fit are still evaluated after this metadata is returned.
-std::vector<StageResourcePlan> cached_h3_metadata(
-    const std::string& key,
-    const std::function<std::vector<StageResourcePlan>()>& builder) {
-    static std::mutex mutex;
-    using Plans = std::vector<StageResourcePlan>;
-    struct Entry { std::shared_future<std::shared_ptr<const Plans>> ready; };
-    static std::unordered_map<std::string, std::shared_ptr<Entry>> cache;
-    constexpr std::size_t kMaximumEntries = 64;
-    std::shared_ptr<Entry> entry;
-    std::shared_ptr<std::promise<std::shared_ptr<const Plans>>> producer;
-    {
-        std::lock_guard lock(mutex);
-        if (const auto found = cache.find(key); found != cache.end()) entry = found->second;
-        else {
-            producer = std::make_shared<std::promise<std::shared_ptr<const Plans>>>();
-            entry = std::make_shared<Entry>();
-            entry->ready = producer->get_future().share();
-            if (cache.size() >= kMaximumEntries) {
-                const auto victim = std::find_if(cache.begin(), cache.end(), [](const auto& candidate) {
-                    return candidate.second->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-                });
-                if (victim != cache.end()) cache.erase(victim);
-            }
-            if (cache.size() < kMaximumEntries) cache.emplace(key, entry);
-        }
-    }
-    const auto begin = std::chrono::steady_clock::now();
-    if (producer) {
-        try {
-            auto plans = builder();
-            for (const auto& plan : plans)
-                if (!plan.prepared_models.empty())
-                    throw std::logic_error("H3 resource metadata cache cannot retain prepared host weights");
-            producer->set_value(std::make_shared<const Plans>(std::move(plans)));
-        } catch (...) {
-            producer->set_exception(std::current_exception());
-            std::lock_guard lock(mutex);
-            const auto found = cache.find(key);
-            if (found != cache.end() && found->second == entry) cache.erase(found);
-            throw;
-        }
-    }
-    auto plans = *entry->ready.get();
-    spdlog::info("[resource-template] family=h3 action={} elapsed_ms={:.3f} plans={}",
-        producer ? "build" : "reuse", std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - begin).count(), plans.size());
-    return plans;
-}
 }
 
 std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& card,
@@ -336,7 +283,11 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     }
     key << ":inputs:" << inputs.size();
     for (const auto& input : inputs) tensor_key(input);
-    return cached_h3_metadata(key.str(), [&] {
+    // H3's exact Meta trace is expensive enough that rebuilding it for every reroll cost almost a second on the
+    // placement path: the key above is complete across jobs, so the plans are the burrow's, not the attempt's.
+    return shared_resource_plans({"h3", std::string(stage.op_tag()), card.cuda_index(),
+                                  "width=" + std::to_string(geometry.width) + " height=" + std::to_string(geometry.height)},
+                                 key.str(), [&] {
         torch::NoGradGuard no_grad;
         if (stage.op_tag() == "h3_vae_decode") {
             if (inputs.size() != 1)

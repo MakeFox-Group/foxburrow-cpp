@@ -393,4 +393,19 @@ def qdet():
         print(f"DIFFERENT: {op} {wa} vs {wb}: traces {len(a)}/{len(b)} events {sum(map(len, ea))}/{sum(map(len, eb))} {detail}")
     print(f"one stage planned twice -> identical traces: {same}; different: {differ}")
 
-{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet}[question]()
+def dump():
+    """For evalbench.cpp: the largest trace of each file named (sys.argv[3:]) as int64 pairs, kind 0 an
+    allocation of <requested bytes>, kind 1 a free of allocation <number>; written beside a temp name."""
+    import struct, tempfile
+    for name in sys.argv[3:]:
+        path = pathlib.Path(name)
+        traces = [t for _, ts in parse(path) for t in ts]
+        t = max(traces, key=lambda t: len(t.allocs))
+        out = pathlib.Path(tempfile.gettempdir()) / (path.name + ".events")
+        with open(out, "wb") as f:
+            for e in t.events:
+                if e[0] == "a": f.write(struct.pack("<qq", 0, e[1]))
+                elif e[0] == "f": f.write(struct.pack("<qq", 1, e[1]))
+        print(out)
+
+{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet, "dump": dump}[question]()

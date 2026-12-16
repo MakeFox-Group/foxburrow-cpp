@@ -47,6 +47,23 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
   - **The allocator replay is exact:** `prove.py qsim` replays the engine's Meta allocator (512 alignment,
     best-fit graph-pool slots, lora.cpp) from the traced sizes and gets every SDXL denoise trace's recorded
     peak and pool to the byte (all ops: being run).
+  - **Q-F first measurement: evaluation time with NO loop shortcut** (tools/testset/plan_paths/evalbench.cpp,
+    Glucose, -O2; every allocation's size from a three-node formula, then the engine's allocator replayed
+    over the whole event list; median of 20):
+
+    | Largest trace of | Allocations | Engine's linear slot scan | Ordered multiset of slots |
+    |---|---|---|---|
+    | SDXL denoise (12 steps) | 31,173 | 1.8 ms | 2.1 ms |
+    | Anima DiT | 30,784 | 1.4 ms | 1.4 ms |
+    | MOSS VAE decode | 10,910 | 0.38 ms | 0.52 ms |
+    | LTX VAE decode | 2,423 | 0.07 ms | 0.09 ms |
+    | H3 DiT | 124,386 | 47.6 ms | 9.7 ms |
+    | LTX DiT | 171,784 | 11.8 ms | 13.6 ms |
+    | H3 VAE decode | 668,838 | 42.5 ms | 30.1 ms |
+
+    Against today's 0.3-6 s full trace every row is 20x to 4,000x faster, but the video ops miss §12's 2 ms
+    without a loop shortcut. Being tested next: whether a loop's passes can be skipped EXACTLY once the
+    allocator's state (live bytes and the free-slot multiset) repeats from one pass to the next.
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
 

@@ -23,6 +23,23 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
   (live bytes equal at each repetition's start and end), as `plan_repeat` requires (§5.2a)?
 - **Q-E Branches.** Is each local branch's condition a formula of the sizes (e.g. a row count modulo the
   kernel tile)?
+  **ANSWERED 2026-12-16: yes, for every branch the traces show** (read in the code each split leads to):
+  - **NVFP4 row padding** (nvfp4_native.cpp: the scale layout pads when `rows != ceil(rows/128) x 128`),
+    the commonest branch in the LTX and H3 DiT traces (§1: 1,151 `zeros` stretches): the condition is
+    `rows mod 128 != 0`, a modular fact the analyzer holds (§5.1).
+  - **H3 row chunks** (minimax_h3_dit.cpp, `kH3RowChunk = 8192`): `rows <= 8192` runs whole, otherwise a
+    loop of `ceil(rows / 8192)` passes with a shorter last one: a comparison guard and a loop count.
+  - **The MOSS DiT's split at 1536x1024 and 2048x2048** is the first-block cache's chunked mean
+    (fbcache.cpp `mean_abs`): `step = max(1, floor(2^24 / per_row))` (5,461 rows at width 3,072), chunked
+    only when `rows > step` (1024x1024 has 4,120 rows), `ceil(rows / step)` passes with a shorter last
+    one; its `count / rows` weight is a value read (`Dim::scalar()`).
+  - **Tiling candidates:** the list is computed by plain code per job (§5.2a).
+  - **Library kernel choices** (which attention kernel, how many key splits: attention_plan.cpp picks
+    splits by occupancy in floating point, from the card's SM count) are made inside the operator's
+    preparation for the exact geometry; their allocations come from the prepared operator (§5.5), never
+    from a formula. This is also why traces differ between the 5080 and the 5090 (card model in the key).
+  - **Veda** is the one exception: its plan choice is floating point and sets shapes, so it is served by
+    the exact tier (above).
 - **Q-F Evaluation time.** Does evaluating the largest template and replaying its simulation take at most
   2 ms (§12)?
 - **Found while answering (2026-12-16):**
@@ -554,6 +571,10 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
 - **Frees** are recorded when the `Allocation` object is destroyed, as today.
 - **Library operators** (convolution, attention, Sage, NVFP4, fused kernels) record an **operator use**: the
   kind, the geometry as formulas, and the flags. Their output layouts come from their own code, now in `Dim`.
+  **Every allocation a library operator makes while it plans or runs** (its workspace, flash attention's
+  split-KV buffers, cuBLASLt scratch) is recorded as the operator use's, and at evaluation comes from the
+  operator prepared for the evaluated geometry (§5.5), not from a formula: those sizes follow the kernel's
+  own choices (occupancy, SM count), which are made in floating point and per card.
 - **The simulation** (live, peak, best-fit graph pool, slot sizes) runs online during the trace, as today, and
   again per job on the evaluated event list. It is the same function.
 - `MetaAllocationTraceScope` and `ResourceLiveness` both become thin uses of `PlanTrace`. The hand-written

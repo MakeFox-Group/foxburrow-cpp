@@ -288,9 +288,6 @@ private:
     }
 };
 
-// The storage the installed CUDA reduction takes besides its output, replayed
-// into the planning trace: the cast of the input when the kernel cannot read
-// it directly, then the kernel's staging buffers (gpu_reduce_kernel).
 // The iterator the installed CUDA reduction builds: make_reduction_from_out_ty reads a 16-bit input summed
 // into fp32 as it is; any other dtype change is a cast first (`read` keeps it).
 at::TensorIterator stock_iterator(const at::Tensor& self, const at::Tensor& output, at::OptionalIntArrayRef dim,

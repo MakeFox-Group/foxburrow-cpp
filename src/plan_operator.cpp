@@ -106,10 +106,7 @@ OperatorUseScope::OperatorUseScope(const std::string& kind, const Shape& geometr
     if (!scope) throw std::logic_error("plan: a library operator planned outside MetaOperatorPlanningScope");
     auto* trace = PlanTrace::active();
     const auto values = traced_values(geometry);
-    {
-        MetaAllocationTracePause descriptors;   // (descriptor queries allocate no plan storage)
-        prepared_ = prepare_use(kind, scope->cuda_index(), values, flags);
-    }
+    prepared_ = prepare_use(kind, scope->cuda_index(), values, flags);   // (paused inside: prepare_use)
     if (trace) {
         use_ = trace->begin_use(kind, geometry, std::move(flags), &scope->plan());
         recorded_ = true;

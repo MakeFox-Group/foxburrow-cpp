@@ -193,8 +193,6 @@ private:
     bool finished_ = false;
 };
 
-// The Meta allocator's link to the active trace (lora.cpp). An allocation made while a trace is recording
-// gets an id; its free is reported through a weak reference, so a tensor outliving its trace is harmless.
 // Stops the recording trace on this thread from seeing operators (and their stashed Dims) for its
 // lifetime: a library operator's preparation runs Meta operators of its own that are not the model's.
 class PlanTracePause {
@@ -207,6 +205,8 @@ private:
     std::shared_ptr<PlanTrace::State> previous_;
 };
 
+// The Meta allocator's link to the active trace (lora.cpp). An allocation made while a trace is recording
+// gets an id; its free is reported through a weak reference, so a tensor outliving its trace is harmless.
 namespace detail {
 struct AllocationLink {
     std::weak_ptr<PlanTrace::State> state;

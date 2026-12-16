@@ -73,6 +73,16 @@ void Stage::declare_after(OutputRef ref) {
     after_.push_back(std::move(ref));
 }
 
+void Stage::declare_after(const std::vector<OutputRef>& refs) {
+    after_.insert(after_.end(), refs.begin(), refs.end());
+}
+
+void Stage::declare_after_target(const Stage& target) {
+    declare_after(OutputRef{0, 0});
+    declare_after(target.inputs());
+    declare_after(target.after());
+}
+
 void Stage::resolve_refs(const std::vector<StageId>& index_to_id) {
     // Engine-only (admit_stage_dag): turn each authored producer_index into the producer's minted id.
     // .at() backstops a bad index; admit's topological lint should have rejected it with a clearer error.

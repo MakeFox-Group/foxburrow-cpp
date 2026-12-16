@@ -213,9 +213,7 @@ public:
                              std::shared_ptr<PreparedGenerateModel> prepared)
         : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
           target_(target), prepared_(std::move(prepared)) {
-        declare_after(OutputRef{0, 0});
-        for (const auto& ref : target->inputs()) declare_after(ref);
-        for (const auto& ref : target->after()) declare_after(ref);
+        declare_after_target(*target);
         if (target->op_tag() == "ltx_image_encode") declare_output({0, 1});
         set_model_identity(prepared_);
     }
@@ -347,9 +345,7 @@ public:
     explicit UpscalerSourcePrep(const std::shared_ptr<Stage>& target)
         : Stage(target->job_id(), target->op_tag() + "_load", target->sched_class(), target->model_ref()),
           target_(target) {
-        declare_after(OutputRef{0, 0});
-        for (const auto& ref : target->inputs()) declare_after(ref);
-        for (const auto& ref : target->after()) declare_after(ref);
+        declare_after_target(*target);
     }
     StageRole role() const override { return StageRole::Prep; }
     bool prep_is_warm() const override {

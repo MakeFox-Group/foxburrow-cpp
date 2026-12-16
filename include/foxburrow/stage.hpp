@@ -393,6 +393,11 @@ public:
 protected:
     void declare_input(OutputRef ref);
     void declare_after(OutputRef ref);   // control-only ordering dep (no tensor moved)
+    void declare_after(const std::vector<OutputRef>& refs);   // each of them
+    // A preparation stage for `target`: after the job's root (index 0) and
+    // after everything `target` itself waits for (its inputs and after-edges),
+    // so it prepares no earlier than its target could otherwise start.
+    void declare_after_target(const Stage& target);
     void declare_output(OutputDecl decl);
     void record_running_bytes(std::size_t b) { current_bytes_.store(b); }
 

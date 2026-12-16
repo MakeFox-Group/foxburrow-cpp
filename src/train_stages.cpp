@@ -3119,7 +3119,7 @@ public:
                           const std::vector<OutputRef>& after, int begin, int end, bool text_encoders)
         : Stage(std::move(job), "train_sdxl_segment", scheduling, std::move(model)),
           begin_(begin), end_(end), text_encoders_(text_encoders) {
-        for (const auto& ref : after) declare_after(ref);
+        declare_after(after);
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -3333,7 +3333,7 @@ public:
                          const std::vector<OutputRef>& after, int sample, bool baseline, bool text_encoders)
         : Stage(std::move(job), "train_sdxl_preview", scheduling, std::move(model)),
           sample_(sample), baseline_(baseline), text_encoders_(text_encoders) {
-        for (const auto& ref : after) declare_after(ref);
+        declare_after(after);
         declare_output({0, 1});
     }
     StageRole role() const override { return StageRole::Atomic; }
@@ -3749,7 +3749,7 @@ public:
                            const std::vector<OutputRef>& after, std::string tag, bool baseline, bool text_encoders)
         : Stage(std::move(job), "train_sdxl_validate", scheduling, std::move(model)),
           tag_(std::move(tag)), baseline_(baseline), text_encoders_(text_encoders) {
-        for (const auto& ref : after) declare_after(ref);
+        declare_after(after);
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -4553,7 +4553,7 @@ public:
                            const std::vector<OutputRef>& after, int begin, int end, bool text_encoder)
         : Stage(std::move(job), "train_anima_segment", scheduling, std::move(model)),
           begin_(begin), end_(end), text_encoder_(text_encoder) {
-        for (const auto& ref : after) declare_after(ref);
+        declare_after(after);
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -4823,7 +4823,7 @@ public:
                           const std::vector<OutputRef>& after, int sample, bool baseline, bool text_encoder)
         : Stage(std::move(job), "train_anima_preview", scheduling, std::move(model)),
           sample_(sample), baseline_(baseline), text_encoder_(text_encoder) {
-        for (const auto& ref : after) declare_after(ref);
+        declare_after(after);
         declare_output({0, 1});
     }
     StageRole role() const override { return StageRole::Atomic; }
@@ -4999,7 +4999,7 @@ public:
                             const std::vector<OutputRef>& after, std::string tag, bool baseline, bool text_encoder)
         : Stage(std::move(job), "train_anima_validate", scheduling, std::move(model)),
           tag_(std::move(tag)), baseline_(baseline), text_encoder_(text_encoder) {
-        for (const auto& ref : after) declare_after(ref);
+        declare_after(after);
     }
     StageRole role() const override { return StageRole::Atomic; }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -5528,7 +5528,7 @@ public:
                      const std::vector<OutputRef>& after)
         : Stage(std::move(job), std::string("train_") + std::string(family_to_string(model.family)) + "_export",
                 scheduling, model) {
-        for (const auto& ref : after) declare_after(ref);
+        declare_after(after);
     }
     StageRole role() const override { return StageRole::Prep; }
     std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }

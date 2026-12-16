@@ -2,7 +2,9 @@
 
 **Status: INCOMPLETE. Not every question in "Open questions" is answered by measurement yet ("Remaining
 work" lists what is left); the design is not presented to the owner until every one is. The plan system is
-not built, and no plan-system code is written until the owner signs off.** The one engine behaviour change
+being built: the owner ordered the build after the third audit pass (2026-12-16), in full, in one pass,
+with audits at milestones, the binary built only when finished.** Remaining work items that are measurements
+continue beside the build. The one engine behaviour change
 made for this design is the H3 tiling the owner accepted for a visual A/B (Q-H, commits 04269546 and
 6716034f); the trace capture used by the proofs (`plan_trace_dir`, §13.1) is an existing diagnostic, off in
 service. Every discovery is written into this file the moment it is made (owner, 2026-12-16).
@@ -311,6 +313,9 @@ Owner's orders, 2026-12-16:
 - On Q-H: "b is acceptable if visual testing shows no quality loss."
 - "Make sure the design file includes instructions on how to do these tests and what info is needed in the
   future when we add new model families." (§13.)
+- After the third audit pass: "Once the last audit is fixed, start building. Build it IN FULL, in a single
+  pass, auditing at milestones, only building [when finished]." (Sign-off to build: §11's order, one pass,
+  a code audit at each milestone, no check builds.)
 
 This design replaces section 1 of plan-builds-loader-2026-12-16.md.
 

@@ -14,8 +14,8 @@ correct every case found, not only the files being edited. Duplicates found so f
   becomes an evaluation).
 
 ## 1. Plan builds: ONE plan system for every family
-**The design is docs/plans/design-unified-plan-system-2026-12-16.md (third version, INCOMPLETE: see its "Remaining work"). It is NOT signed off:
-no code for this section is written until the owner signs off on it.**
+**The design is docs/plans/design-unified-plan-system-2026-12-16.md (third version). The owner ordered the build on 2026-12-16 (one pass, audits at milestones);
+the code is written in §11's order and the binary built when it is finished.**
 
 In short: one trace per code path with every size carrying its formula (our own symbolic layer over the
 concrete meta trace), evaluated per job; no buckets, never under and at most 32 MiB over a full trace; one

@@ -116,7 +116,10 @@ TracedUse trace_use(const std::string& kind, const Shape& geometry, std::vector<
     out.workspaces = scope->workspaces(out.prepared->workspaces);
     plan.operator_invocations += out.prepared->invocations;
     plan.compute_operations += out.prepared->compute_operations;
-    if (trace) trace->end_use(use);
+    if (trace) {
+        trace->note_use_totals(use, out.prepared->invocations, out.prepared->compute_operations);
+        trace->end_use(use);
+    }
     return out;
 }
 

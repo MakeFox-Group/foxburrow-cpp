@@ -1,0 +1,1134 @@
+#include "foxburrow/plan_template.hpp"
+
+#include "foxburrow/plan_operator.hpp"
+#include "foxburrow/size_class.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <limits>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace foxburrow::plan {
+
+// ---- PoolSimulation ----------------------------------------------------------------------------------------
+
+std::size_t PoolSimulation::allocate(std::size_t asked) {
+    std::size_t charged = asked;
+    if (capture_ && asked) {
+        const auto it = free_.lower_bound(asked);   // best fit: the smallest free slot that holds it
+        if (it == free_.end()) {
+            pool_ = checked_resource_add(pool_, asked);
+            slot_sizes_.push_back(asked);
+        } else {
+            charged = *it;
+            free_.erase(it);
+        }
+    }
+    live_ = checked_resource_add(live_, charged);
+    peak_ = std::max(peak_, live_);
+    return charged;
+}
+
+void PoolSimulation::release(std::size_t charged) {
+    if (charged > live_) throw std::logic_error("plan: a replayed free exceeds the live bytes");
+    live_ -= charged;
+    if (charged && capture_) free_.insert(charged);
+}
+
+void PoolSimulation::extrapolate(std::size_t live_rise, std::size_t pool_rise,
+                                 const std::vector<std::size_t>& new_slots, std::size_t peak) {
+    live_ = checked_resource_add(live_, live_rise);
+    pool_ = checked_resource_add(pool_, pool_rise);
+    slot_sizes_.insert(slot_sizes_.end(), new_slots.begin(), new_slots.end());
+    peak_ = std::max({peak_, peak, live_});
+}
+
+// ---- fields ------------------------------------------------------------------------------------------------
+
+const char* plan_field_name(PlanField field) noexcept {
+    switch (field) {
+#define FB_PLAN_FIELD_NAME(name, bytes) case PlanField::name: return #name;
+        FB_PLAN_FIELDS(FB_PLAN_FIELD_NAME)
+#undef FB_PLAN_FIELD_NAME
+        case PlanField::count_: break;
+    }
+    return "?";
+}
+
+bool plan_field_is_bytes(PlanField field) noexcept {
+    switch (field) {
+#define FB_PLAN_FIELD_BYTES(name, bytes) case PlanField::name: return bytes;
+        FB_PLAN_FIELDS(FB_PLAN_FIELD_BYTES)
+#undef FB_PLAN_FIELD_BYTES
+        case PlanField::count_: break;
+    }
+    return false;
+}
+
+std::int64_t get_plan_field(const StageResourcePlan& plan, PlanField field) {
+    switch (field) {
+#define FB_PLAN_FIELD_GET(name, bytes) case PlanField::name: return static_cast<std::int64_t>(plan.name);
+        FB_PLAN_FIELDS(FB_PLAN_FIELD_GET)
+#undef FB_PLAN_FIELD_GET
+        case PlanField::count_: break;
+    }
+    throw std::logic_error("plan: no such field");
+}
+
+void set_plan_field(StageResourcePlan& plan, PlanField field, std::int64_t value) {
+    if (value < 0) throw std::range_error(std::string("plan: field ") + plan_field_name(field) + " evaluated negative");
+    switch (field) {
+#define FB_PLAN_FIELD_SET(name, bytes) \
+        case PlanField::name: plan.name = static_cast<decltype(plan.name)>(value); return;
+        FB_PLAN_FIELDS(FB_PLAN_FIELD_SET)
+#undef FB_PLAN_FIELD_SET
+        case PlanField::count_: break;
+    }
+    throw std::logic_error("plan: no such field");
+}
+
+void PlanDraft::set(PlanField field, const Dim& value) {
+    set_plan_field(plan, field, value.traced_value());
+    const auto e = value.expr();
+    for (auto& [f, expr] : fields) {
+        if (f == field) { expr = e; return; }
+    }
+    fields.emplace_back(field, e);
+}
+
+// ---- compiling a trace -------------------------------------------------------------------------------------
+
+namespace {
+
+struct RawItem {
+    enum class Kind : std::uint8_t { Alloc, Free, Use, Loop };
+    Kind kind;
+    std::uint32_t id;   // trace allocation, trace use, or raw loop (= repeat record)
+};
+using RawList = std::vector<RawItem>;
+struct RawLoop {
+    std::uint32_t repeat = 0;
+    std::vector<RawList> passes;
+};
+
+// Where an item sits: the loops around it (repeat record and pass), outermost first, with each loop's
+// ordinal among the loops of the list that holds it.
+struct ChainLevel {
+    std::uint32_t loop;       // raw loop
+    std::int64_t pass;
+    std::uint32_t ordinal;    // the loop's ordinal among its list's loops
+};
+using Chain = std::vector<ChainLevel>;
+
+struct AllocPosition {
+    Chain chain;
+    std::uint32_t ordinal = 0;   // among its list's allocations
+    bool seen = false;
+};
+
+struct LoopDecision {
+    std::uint32_t head = 0, tail = 0;
+    bool middle = false;
+    bool pinned = false;          // valid for its traced count only
+    std::int64_t lo = 0;          // with a middle: the least count it serves
+};
+
+class Compiler {
+public:
+    Compiler(const PlanTrace& trace, PlanVariant& out) : trace_(trace), out_(out), p_(out.program_) {}
+
+    void run() {
+        parse();
+        // Loop decisions bottom-up, in the order loops ended (every loop a pass can refer to has ended first).
+        decisions_.resize(loops_.size());
+        for (const auto loop : end_order_) decide(loop);
+        p_.sims = trace_.bodies();
+        p_.trace_use_site.assign(trace_.uses().size(), kNoIndex);
+        p_.bodies.emplace_back();
+        compile_list(root_, Chain{}, 0);
+        map_uses(root_, 0);
+    }
+
+private:
+    const PlanTrace& trace_;
+    PlanVariant& out_;
+    Program& p_;
+    RawList root_;
+    std::vector<RawLoop> loops_;
+    std::vector<std::uint32_t> end_order_;
+    std::vector<AllocPosition> positions_;
+    std::vector<std::int64_t> free_event_;     // per trace allocation: the event index of its free, or -1
+    std::vector<std::int64_t> loop_end_event_; // per raw loop
+    std::vector<LoopDecision> decisions_;
+
+    [[noreturn]] void unsupported(const std::string& why) const { throw TemplateUnsupported(why); }
+
+    void parse() {
+        const auto& events = trace_.events();
+        positions_.assign(trace_.allocations().size(), {});
+        free_event_.assign(trace_.allocations().size(), -1);
+        struct Open {
+            RawList* list;
+            std::uint32_t allocs = 0, loops = 0;
+            std::int64_t loop = -1;   // the raw loop this list is a pass of
+        };
+        std::vector<Open> stack{{&root_}};
+        Chain chain;
+        for (std::size_t e = 0; e < events.size(); ++e) {
+            const auto& ev = events[e];
+            auto& top = stack.back();
+            switch (ev.kind) {
+                case EventKind::Alloc: {
+                    auto& pos = positions_.at(ev.a);
+                    pos.chain = chain;
+                    pos.ordinal = top.allocs++;
+                    pos.seen = true;
+                    top.list->push_back({RawItem::Kind::Alloc, ev.a});
+                    break;
+                }
+                case EventKind::Free:
+                    free_event_.at(ev.a) = static_cast<std::int64_t>(e);
+                    top.list->push_back({RawItem::Kind::Free, ev.a});
+                    break;
+                case EventKind::UseBegin:
+                    top.list->push_back({RawItem::Kind::Use, ev.a});
+                    break;
+                case EventKind::RepeatBegin: {
+                    const auto id = static_cast<std::uint32_t>(loops_.size());
+                    if (ev.a != id) unsupported("repeat records out of order");
+                    loops_.push_back(RawLoop{ev.a, {RawList{}}});
+                    const auto ordinal = top.loops++;
+                    top.list->push_back({RawItem::Kind::Loop, id});
+                    chain.push_back({id, 0, ordinal});
+                    stack.push_back(Open{&loops_[id].passes.back(), 0, 0, id});
+                    break;
+                }
+                case EventKind::PassEnd: {
+                    if (top.loop != static_cast<std::int64_t>(ev.a)) unsupported("a pass ended outside its repeat");
+                    auto& loop = loops_[ev.a];
+                    loop.passes.emplace_back();
+                    stack.back() = Open{&loop.passes.back(), 0, 0, ev.a};
+                    ++chain.back().pass;
+                    break;
+                }
+                case EventKind::RepeatEnd: {
+                    if (top.loop != static_cast<std::int64_t>(ev.a)) unsupported("a repeat ended out of order");
+                    auto& loop = loops_[ev.a];
+                    if (!loop.passes.back().empty()) unsupported("repeat " + trace_.repeats()[ev.a].name +
+                                                                 " has events after its last pass");
+                    loop.passes.pop_back();
+                    stack.pop_back();
+                    chain.pop_back();
+                    end_order_.push_back(ev.a);
+                    loop_end_event_.resize(loops_.size(), 0);
+                    loop_end_event_[ev.a] = static_cast<std::int64_t>(e);
+                    break;
+                }
+                case EventKind::OpBegin: case EventKind::OpEnd: case EventKind::UseEnd:
+                case EventKind::RegionBegin: case EventKind::RegionEnd: case EventKind::Guard:
+                    break;
+            }
+            // (`top` may dangle after a push: not used past the switch)
+        }
+        if (stack.size() != 1) unsupported("the trace ended inside a repeat");
+        loop_end_event_.resize(loops_.size(), 0);
+    }
+
+    // The ref for freeing allocation `a` from a free at `chain`.
+    ProgramRef make_ref(std::uint32_t a, const Chain& chain) {
+        const auto& pos = positions_.at(a);
+        if (!pos.seen) unsupported("a free of an allocation made before the trace");
+        ProgramRef ref;
+        ref.ordinal = pos.ordinal;
+        std::size_t i = 0;
+        for (; i < pos.chain.size() && i < chain.size(); ++i) {
+            if (pos.chain[i].loop != chain[i].loop) break;
+            const auto back = chain[i].pass - pos.chain[i].pass;
+            if (back < 0) unsupported("a free of an allocation from a later pass");
+            if (back == 0) {
+                ref.levels.push_back({LevelRef::Kind::Same, 0, 0, pos.chain[i].ordinal});
+            } else {
+                ref.levels.push_back({LevelRef::Kind::Rel, back, 0, pos.chain[i].ordinal});
+                ++i;
+                break;
+            }
+        }
+        ref.shared = static_cast<std::uint32_t>(i);
+        for (; i < pos.chain.size(); ++i) {
+            const auto& level = pos.chain[i];
+            const auto& d = decisions_.at(level.loop);
+            const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
+            if (level.pass < d.head || !d.middle) {
+                ref.levels.push_back({LevelRef::Kind::FromStart, level.pass, 0, level.ordinal});
+            } else {
+                const auto from_end = n - 1 - level.pass;
+                if (from_end >= d.tail) decisions_[level.loop].pinned = true;   // a middle pass named from outside
+                ref.levels.push_back({LevelRef::Kind::FromEnd, from_end, 0, level.ordinal});
+            }
+        }
+        return ref;
+    }
+
+    // Tokens of a list, for comparing passes (nested loops encoded pass by pass).
+    void encode(const RawList& list, Chain& chain, std::vector<std::int64_t>& out) {
+        const auto& allocations = trace_.allocations();
+        std::uint32_t loop_ordinal = 0;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            const auto& item = list[i];
+            switch (item.kind) {
+                case RawItem::Kind::Alloc: {
+                    const auto& a = allocations.at(item.id);
+                    out.push_back(1);
+                    out.push_back(a.use >= 0 ? -1 : static_cast<std::int64_t>(a.formula));
+                    out.push_back(a.body);
+                    break;
+                }
+                case RawItem::Kind::Free: {
+                    const auto ref = make_ref(item.id, chain);
+                    out.push_back(2);
+                    out.push_back(ref.shared);
+                    out.push_back(ref.ordinal);
+                    for (const auto& l : ref.levels) {
+                        out.push_back(static_cast<std::int64_t>(l.kind));
+                        out.push_back(l.k);
+                        out.push_back(l.loop);
+                    }
+                    out.push_back(-7);
+                    break;
+                }
+                case RawItem::Kind::Use: {
+                    const auto& u = trace_.uses().at(item.id);
+                    out.push_back(3);
+                    out.push_back(static_cast<std::int64_t>(std::hash<std::string>{}(u.kind)));
+                    for (const auto& d : u.geometry)
+                        out.push_back(d.is_symbolic() ? static_cast<std::int64_t>(d.expr()) : -d.traced_value() - 16);
+                    out.push_back(-8);
+                    out.insert(out.end(), u.flags.begin(), u.flags.end());
+                    out.push_back(-9);
+                    break;
+                }
+                case RawItem::Kind::Loop: {
+                    const auto& loop = loops_[item.id];
+                    const auto& r = trace_.repeats()[loop.repeat];
+                    out.push_back(4);
+                    out.push_back(static_cast<std::int64_t>(r.count));
+                    out.push_back(static_cast<std::int64_t>(loop.passes.size()));
+                    for (std::size_t p = 0; p < loop.passes.size(); ++p) {
+                        chain.push_back({item.id, static_cast<std::int64_t>(p), loop_ordinal});
+                        encode(loop.passes[p], chain, out);
+                        chain.pop_back();
+                        out.push_back(-10);
+                    }
+                    ++loop_ordinal;
+                    break;
+                }
+            }
+        }
+    }
+
+    Chain chain_of_loop(std::uint32_t loop) const {
+        // (the chain of a loop's own passes: found from any allocation or the parse; recomputed here from
+        // the repeat nesting by scanning positions is costly, so it is stored during decide's caller walk)
+        return loop_chains_.at(loop);
+    }
+    std::unordered_map<std::uint32_t, Chain> loop_chains_;
+
+    void record_loop_chains(const RawList& list, Chain& chain) {
+        std::uint32_t ordinal = 0;
+        for (const auto& item : list) {
+            if (item.kind != RawItem::Kind::Loop) continue;
+            loop_chains_[item.id] = chain;
+            const auto& loop = loops_[item.id];
+            for (std::size_t p = 0; p < loop.passes.size(); ++p) {
+                chain.push_back({item.id, static_cast<std::int64_t>(p), ordinal});
+                record_loop_chains(loop.passes[p], chain);
+                chain.pop_back();
+            }
+            ++ordinal;
+        }
+    }
+
+    void decide(std::uint32_t loop_id) {
+        if (loop_chains_.empty()) {
+            Chain c;
+            record_loop_chains(root_, c);
+        }
+        const auto& loop = loops_[loop_id];
+        const auto n = static_cast<std::int64_t>(loop.passes.size());
+        std::vector<std::vector<std::int64_t>> tokens(static_cast<std::size_t>(n));
+        auto chain = chain_of_loop(loop_id);
+        const auto ordinal_here = [&]() -> std::uint32_t {
+            // this loop's ordinal in its parent list
+            const auto& parent = chain.empty() ? root_ : loops_[chain.back().loop].passes[chain.back().pass];
+            std::uint32_t o = 0;
+            for (const auto& item : parent) {
+                if (item.kind != RawItem::Kind::Loop) continue;
+                if (item.id == loop_id) return o;
+                ++o;
+            }
+            unsupported("a loop not found in its parent");
+        }();
+        for (std::int64_t p = 0; p < n; ++p) {
+            chain.push_back({loop_id, p, ordinal_here});
+            encode(loop.passes[static_cast<std::size_t>(p)], chain, tokens[static_cast<std::size_t>(p)]);
+            chain.pop_back();
+        }
+        LoopDecision best;
+        best.head = static_cast<std::uint32_t>(n);   // every pass its own body: exact count only
+        best.pinned = true;
+        bool found = false;
+        for (std::int64_t total = 0; total <= 8 && !found; ++total) {
+            for (std::int64_t h = 0; h <= std::min<std::int64_t>(4, total) && !found; ++h) {
+                const auto t = total - h;
+                if (t > 4 || h + t + 2 > n) continue;
+                bool same = true;
+                for (auto p = h + 1; p < n - t && same; ++p) same = tokens[p] == tokens[h];
+                if (!same) continue;
+                best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false, 0};
+                // the least count the bodies serve: every Rel reference of a middle or tail pass must land
+                // where it landed in the trace (in the middle, or in the same head pass)
+                std::int64_t reach = 1;
+                for (auto p = h; p < n; ++p)
+                    reach = std::max(reach, max_rel(loop.passes[static_cast<std::size_t>(p)], loop_id));
+                best.lo = h + t + std::max<std::int64_t>(2, reach);
+                found = true;
+            }
+        }
+        decisions_[loop_id] = best;
+    }
+
+    std::int64_t max_rel(const RawList& list, std::uint32_t loop_id) {
+        std::int64_t r = 0;
+        for (const auto& item : list) {
+            if (item.kind != RawItem::Kind::Free) continue;
+            const auto& pos = positions_.at(item.id);
+            for (const auto& level : pos.chain) {
+                if (level.loop != loop_id) continue;
+                // the free's own pass is not known here; the encoding compared Rel values exactly, so the
+                // largest distance back from any pass of the loop bounds them all
+                r = std::max<std::int64_t>(r, 0);
+            }
+        }
+        (void)loop_id;
+        return std::max<std::int64_t>(r, rel_reach_.count(loop_id) ? rel_reach_[loop_id] : 1);
+    }
+    std::unordered_map<std::uint32_t, std::int64_t> rel_reach_;
+
+    // Emits a body for `list` at `chain` into body index `body`.
+    void compile_list(const RawList& list, Chain chain, std::uint32_t body) {
+        const auto& allocations = trace_.allocations();
+        std::uint32_t loop_ordinal = 0;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            const auto& item = list[i];
+            switch (item.kind) {
+                case RawItem::Kind::Alloc: {
+                    const auto& a = allocations.at(item.id);
+                    ProgramSite site;
+                    site.sim = a.body;
+                    if (a.use >= 0) {
+                        site.use = use_site(static_cast<std::uint32_t>(a.use));
+                        const auto& ws = trace_.uses()[a.use].workspaces;
+                        site.workspace = static_cast<std::uint32_t>(
+                            std::find(ws.begin(), ws.end(), item.id) - ws.begin());
+                    } else {
+                        if (!a.explained || a.formula == kNoExpr)
+                            unsupported("allocation " + std::to_string(item.id) + " has no formula");
+                        site.bytes = a.formula;
+                    }
+                    p_.sites.push_back(site);
+                    p_.bodies[body].push_back({ProgramOp::Kind::Alloc, static_cast<std::uint32_t>(p_.sites.size() - 1)});
+                    break;
+                }
+                case RawItem::Kind::Free: {
+                    // a run of frees of one site over every pass of a finished loop: one FreeRange
+                    std::size_t run_end = i;
+                    auto ref = make_ref(item.id, chain);
+                    if (const auto range = free_range(list, i, chain, run_end)) {
+                        p_.refs.push_back(*range);
+                        p_.bodies[body].push_back({ProgramOp::Kind::FreeRange, static_cast<std::uint32_t>(p_.refs.size() - 1)});
+                        i = run_end;
+                        break;
+                    }
+                    for (const auto& l : ref.levels)
+                        if (l.kind == LevelRef::Kind::Rel) {
+                            auto& reach = rel_reach_[chain.at(ref.shared - 1).loop];
+                            reach = std::max(reach, l.k);
+                        }
+                    p_.refs.push_back(std::move(ref));
+                    p_.bodies[body].push_back({ProgramOp::Kind::Free, static_cast<std::uint32_t>(p_.refs.size() - 1)});
+                    break;
+                }
+                case RawItem::Kind::Use:
+                    p_.bodies[body].push_back({ProgramOp::Kind::Use, use_site(item.id)});
+                    break;
+                case RawItem::Kind::Loop: {
+                    const auto node = static_cast<std::uint32_t>(p_.loops.size());
+                    p_.loops.emplace_back();
+                    p_.bodies[body].push_back({ProgramOp::Kind::Loop, node});
+                    compile_loop(item.id, chain, loop_ordinal, node);
+                    ++loop_ordinal;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::optional<ProgramRef> free_range(const RawList& list, std::size_t start, const Chain& chain,
+                                         std::size_t& run_end) {
+        // frees list[start..] of allocations whose refs differ only in one finished level's pass
+        const auto first = make_ref(list[start].id, chain);
+        std::optional<std::size_t> level;
+        std::vector<std::int64_t> passes;
+        const auto pass_at = [&](std::uint32_t a, std::size_t lv) {
+            return positions_.at(a).chain.at(lv).pass;
+        };
+        std::size_t j = start + 1;
+        for (; j < list.size() && list[j].kind == RawItem::Kind::Free; ++j) {
+            const auto ref = make_ref(list[j].id, chain);
+            if (ref.shared != first.shared || ref.ordinal != first.ordinal || ref.levels.size() != first.levels.size())
+                break;
+            std::optional<std::size_t> differs;
+            bool ok = true;
+            for (std::size_t lv = 0; lv < ref.levels.size() && ok; ++lv) {
+                const auto& x = ref.levels[lv];
+                const auto& y = first.levels[lv];
+                const bool equal = x.kind == y.kind && x.k == y.k && x.loop == y.loop;
+                if (equal) continue;
+                if (lv < first.shared || differs) ok = false;
+                else differs = lv;
+            }
+            if (!ok || !differs) break;
+            if (level && *level != *differs) break;
+            level = differs;
+        }
+        if (!level || j - start < 2) return std::nullopt;
+        const auto lv = *level;
+        const auto loop_id = positions_.at(list[start].id).chain.at(lv).loop;
+        const auto n = static_cast<std::int64_t>(loops_[loop_id].passes.size());
+        for (auto k = start; k < j; ++k) passes.push_back(pass_at(list[k].id, lv));
+        const bool ascending = std::is_sorted(passes.begin(), passes.end());
+        if (!ascending && !std::is_sorted(passes.rbegin(), passes.rend())) return std::nullopt;
+        const auto lo = std::min(passes.front(), passes.back());
+        const auto hi = std::max(passes.front(), passes.back());
+        if (hi - lo + 1 != static_cast<std::int64_t>(passes.size())) return std::nullopt;   // not consecutive
+        const auto& d = decisions_.at(loop_id);
+        // it must cover the whole middle (the part whose length follows the count)
+        if (!d.middle || lo > d.head || hi < n - 1 - d.tail) return std::nullopt;
+        ProgramRef ref = first;
+        auto& l = ref.levels[lv];
+        l.kind = ascending ? LevelRef::Kind::RangeAsc : LevelRef::Kind::RangeDesc;
+        l.k = lo;
+        l.k2 = n - 1 - hi;
+        // (the run's own pinning by make_ref is undone: a range names no single middle pass)
+        decisions_[loop_id].pinned = pinned_before_[loop_id];
+        run_end = j - 1;
+        return ref;
+    }
+    std::unordered_map<std::uint32_t, bool> pinned_before_;
+
+    void compile_loop(std::uint32_t loop_id, const Chain& chain, std::uint32_t ordinal, std::uint32_t node) {
+        const auto& loop = loops_[loop_id];
+        const auto& r = trace_.repeats()[loop.repeat];
+        const auto& d = decisions_[loop_id];
+        const auto n = static_cast<std::int64_t>(loop.passes.size());
+        ProgramLoop compiled;
+        compiled.name = r.name;
+        compiled.count = r.count;
+        compiled.traced_count = n;
+        compiled.head = d.head;
+        compiled.tail = d.middle ? d.tail : 0;
+        compiled.has_middle = d.middle;
+        std::vector<std::int64_t> represented;   // the trace pass each body is compiled from
+        for (std::int64_t p = 0; p < std::min<std::int64_t>(d.head, n); ++p) represented.push_back(p);
+        if (d.middle) {
+            represented.push_back(d.head);
+            for (auto p = n - static_cast<std::int64_t>(d.tail); p < n; ++p) represented.push_back(p);
+        }
+        for (const auto p : represented) {
+            const auto body = static_cast<std::uint32_t>(p_.bodies.size());
+            p_.bodies.emplace_back();
+            compiled.bodies.push_back(body);
+            (void)p;
+        }
+        p_.loops[node] = compiled;
+        for (std::size_t b = 0; b < represented.size(); ++b) {
+            auto c = chain;
+            c.push_back({loop_id, represented[b], ordinal});
+            compile_list(loop.passes[static_cast<std::size_t>(represented[b])], c, p_.loops[node].bodies[b]);
+        }
+        auto& done = p_.loops[node];
+        done.count_lo = d.middle && !d.pinned ? d.lo : n;
+        done.count_hi = d.middle && !d.pinned ? std::numeric_limits<std::int64_t>::max() : n;
+        if (d.middle) {
+            // the middle body's allocations never freed inside the loop (a growing body's kept results)
+            const auto mid = static_cast<std::size_t>(d.head);
+            const auto& list = loop.passes[mid];
+            for (const auto& item : list) {
+                if (item.kind != RawItem::Kind::Alloc) continue;
+                const auto fe = free_event_.at(item.id);
+                done.kept.push_back(fe < 0 || fe > loop_end_event_.at(loop_id));
+            }
+        }
+    }
+
+    std::uint32_t use_site(std::uint32_t trace_use) {
+        auto& site = p_.trace_use_site.at(trace_use);
+        if (site != kNoIndex) return site;
+        const auto& u = trace_.uses().at(trace_use);
+        ProgramUse use;
+        use.kind = u.kind;
+        for (const auto& d : u.geometry)
+            use.geometry.push_back(d.is_symbolic() ? d.expr() : out_.pool_.constant(d.traced_value()));
+        use.flags = u.flags;
+        for (std::size_t k = 0; k < out_.drafts_.size(); ++k)
+            if (out_.drafts_[k].traced_plan && out_.drafts_[k].traced_plan == u.plan)
+                use.draft = static_cast<std::uint32_t>(k);
+        p_.uses.push_back(std::move(use));
+        site = static_cast<std::uint32_t>(p_.uses.size() - 1);
+        return site;
+    }
+
+    // Every trace use, in passes not compiled, maps to the use site of the body that stands for its pass.
+    void map_uses(const RawList& list, std::uint32_t body) {
+        const auto& ops = p_.bodies.at(body);
+        std::size_t op = 0;
+        const auto next = [&](ProgramOp::Kind kind) -> const ProgramOp& {
+            while (op < ops.size() && ops[op].kind != kind) ++op;
+            if (op >= ops.size()) unsupported("a pass does not match the body that stands for it");
+            return ops[op++];
+        };
+        for (const auto& item : list) {
+            if (item.kind == RawItem::Kind::Use) {
+                const auto& use_op = next(ProgramOp::Kind::Use);
+                auto& site = p_.trace_use_site.at(item.id);
+                if (site == kNoIndex) site = use_op.a;
+                else if (site != use_op.a) unsupported("an operator use maps to two sites");
+            } else if (item.kind == RawItem::Kind::Loop) {
+                const auto& loop_op = next(ProgramOp::Kind::Loop);
+                const auto& node = p_.loops[loop_op.a];
+                const auto& raw = loops_[item.id];
+                const auto n = static_cast<std::int64_t>(raw.passes.size());
+                for (std::int64_t p = 0; p < n; ++p)
+                    map_uses(raw.passes[static_cast<std::size_t>(p)], body_for(node, p, n));
+            }
+        }
+    }
+
+public:
+    static std::uint32_t body_for(const ProgramLoop& loop, std::int64_t pass, std::int64_t n) {
+        if (pass < static_cast<std::int64_t>(loop.head)) return loop.bodies.at(static_cast<std::size_t>(pass));
+        if (!loop.has_middle) throw std::logic_error("plan: a pass beyond an exact loop's bodies");
+        if (pass >= n - static_cast<std::int64_t>(loop.tail))
+            return loop.bodies.at(loop.head + 1 + static_cast<std::size_t>(pass - (n - loop.tail)));
+        return loop.bodies.at(loop.head);
+    }
+};
+
+}  // namespace
+
+std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::vector<PlanDraft> drafts) {
+    if (!trace.failure().empty()) throw TemplateUnsupported(trace.failure());
+    auto v = std::make_shared<PlanVariant>();
+    v->pool_ = trace.pool();
+    v->drafts_ = std::move(drafts);
+    for (const auto& a : trace.allocations())
+        if (a.asked > 0) ++v->traced_nonzero_;
+    // Guards: one each, the ones the analyzer proves always true dropped; one proved false is an error.
+    for (const auto& g : trace.guards()) {
+        switch (v->pool_.prove(g.guard)) {
+            case Truth::True: continue;
+            case Truth::False: throw TemplateUnsupported("a guard the trace took is never true: " +
+                                                         v->pool_.to_string(g.guard.lhs) + " vs " +
+                                                         v->pool_.to_string(g.guard.rhs));
+            case Truth::Unknown: break;
+        }
+        if (std::find(v->guards_.begin(), v->guards_.end(), g.guard) == v->guards_.end()) v->guards_.push_back(g.guard);
+    }
+    Compiler compiler(trace, *v);
+    compiler.run();
+    for (std::size_t t = 0; t < trace.uses().size(); ++t) {
+        const auto site = v->program_.trace_use_site.at(t);
+        if (site == kNoIndex) continue;
+        const auto k = v->program_.uses[site].draft;
+        if (k == kNoIndex) continue;
+        v->drafts_[k].traced_use_invocations += trace.uses()[t].invocations;
+        v->drafts_[k].traced_use_compute += trace.uses()[t].compute_operations;
+    }
+    // Every library operator a draft's plan holds must come from one of its uses (else evaluation could not
+    // prepare it for another geometry).
+    for (std::size_t k = 0; k < v->drafts_.size(); ++k) {
+        const auto& plan = v->drafts_[k].plan;
+        const auto operators = plan.convolution_plans.size() + plan.nvfp4_plans.size() + plan.attention_plans.size() +
+                               plan.sage_plans.size();
+        bool has_use = false;
+        for (const auto& u : v->program_.uses) has_use = has_use || u.draft == k;
+        if (operators && !has_use)
+            throw TemplateUnsupported("alternative " + std::to_string(k) + " (" + plan.representation +
+                                      ") holds library operators planned without an operator use");
+    }
+    for (ExprId id = 1; id < v->pool_.size(); ++id) {
+        const auto op = v->pool_.node(id).op;
+        if ((op == ExprOp::FloorDiv || op == ExprOp::Mod) && !v->pool_.node(id).has_atom) v->divisions_.push_back(id);
+    }
+    return v;
+}
+
+// ---- evaluation --------------------------------------------------------------------------------------------
+
+namespace {
+
+struct InstanceKey {
+    std::uint32_t body = 0, ordinal = 0;
+    std::vector<std::int64_t> passes;
+    bool operator==(const InstanceKey&) const = default;
+};
+struct InstanceKeyHash {
+    std::size_t operator()(const InstanceKey& k) const noexcept {
+        std::uint64_t h = (static_cast<std::uint64_t>(k.body) << 32) ^ k.ordinal;
+        for (const auto p : k.passes) h = h * 0x100000001b3ULL ^ static_cast<std::uint64_t>(p);
+        return static_cast<std::size_t>(h ^ (h >> 29));
+    }
+};
+struct Instance {
+    std::size_t charged = 0;
+    std::uint32_t sim = 0;
+    std::uint32_t site = 0;
+};
+
+struct Frame {
+    std::uint32_t loop;
+    std::int64_t pass;
+    std::int64_t count;
+    std::uint32_t body;
+};
+
+// A simulation's numbers after one middle pass, for the settle test.
+struct SimState {
+    std::size_t live, window_peak, pool;
+    std::multiset<std::size_t> free;
+    std::vector<std::size_t> new_slots;
+};
+struct PassState {
+    std::vector<SimState> sims;
+    // live instances made in this loop's middle passes, relative to the pass: (site, age, deeper passes,
+    // charged), kept ones only when made in this pass
+    std::vector<std::tuple<std::uint32_t, std::int64_t, std::vector<std::int64_t>, std::size_t>> instances;
+};
+
+class Replay {
+public:
+    Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
+           const std::vector<std::vector<std::size_t>>& workspaces)
+        : v_(v), p_(v.program()), values_(values), workspaces_(workspaces) {
+        for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
+        windows_.resize(sims_.size());
+    }
+
+    void run() { run_body(0); }
+
+    std::vector<PoolSimulation> sims_;
+    std::size_t nonzero = 0;
+
+private:
+    const PlanVariant& v_;
+    const Program& p_;
+    const std::vector<std::int64_t>& values_;
+    const std::vector<std::vector<std::size_t>>& workspaces_;
+    std::vector<Frame> frames_;
+    std::unordered_map<InstanceKey, Instance, InstanceKeyHash> live_;
+    std::vector<std::vector<std::size_t>> windows_;   // per sim: the window peaks of the open passes
+
+    std::vector<std::int64_t> passes() const {
+        std::vector<std::int64_t> out;
+        out.reserve(frames_.size());
+        for (const auto& f : frames_) out.push_back(f.pass);
+        return out;
+    }
+
+    void note_live(std::uint32_t sim) {
+        for (auto& w : windows_[sim]) w = std::max(w, sims_[sim].live());
+    }
+
+    std::size_t site_bytes(const ProgramSite& site) const {
+        const auto alignment = static_cast<std::int64_t>(p_.sims.at(site.sim).alignment);
+        std::int64_t bytes;
+        if (site.use != kNoIndex) {
+            const auto raw = workspaces_.at(site.use).at(site.workspace);
+            bytes = static_cast<std::int64_t>(aligned_device_tensor_bytes(raw));
+        } else {
+            bytes = values_.at(site.bytes);
+        }
+        if (bytes < 0) throw std::range_error("plan: an allocation evaluated negative");
+        return static_cast<std::size_t>(checked_mul(floor_div(checked_add(bytes, alignment - 1), alignment), alignment));
+    }
+
+    void run_body(std::uint32_t body) {
+        std::uint32_t ordinal = 0;
+        for (const auto& op : p_.bodies.at(body)) {
+            switch (op.kind) {
+                case ProgramOp::Kind::Alloc: {
+                    const auto& site = p_.sites[op.a];
+                    const auto bytes = site_bytes(site);
+                    if (bytes) ++nonzero;
+                    const auto charged = sims_[site.sim].allocate(bytes);
+                    note_live(site.sim);
+                    InstanceKey key{body, ordinal++, passes()};
+                    if (!live_.emplace(std::move(key), Instance{charged, site.sim, op.a}).second)
+                        throw std::logic_error("plan: an allocation replayed twice");
+                    break;
+                }
+                case ProgramOp::Kind::Free:
+                    free(resolve(p_.refs[op.a], std::nullopt));
+                    break;
+                case ProgramOp::Kind::FreeRange: {
+                    const auto& ref = p_.refs[op.a];
+                    std::size_t lv = 0;
+                    while (ref.levels[lv].kind != LevelRef::Kind::RangeAsc && ref.levels[lv].kind != LevelRef::Kind::RangeDesc)
+                        ++lv;
+                    // (the count of the ranged loop is resolved inside `resolve`; iterate its passes)
+                    const auto n = range_count(ref, lv);
+                    const auto lo = ref.levels[lv].k, hi = n - 1 - ref.levels[lv].k2;
+                    if (ref.levels[lv].kind == LevelRef::Kind::RangeAsc)
+                        for (auto p = lo; p <= hi; ++p) free(resolve(ref, std::make_pair(lv, p)));
+                    else
+                        for (auto p = hi; p >= lo; --p) free(resolve(ref, std::make_pair(lv, p)));
+                    break;
+                }
+                case ProgramOp::Kind::Loop:
+                    run_loop(op.a, body);
+                    break;
+                case ProgramOp::Kind::Use:
+                    break;
+            }
+        }
+    }
+
+    void free(const InstanceKey& key) {
+        const auto it = live_.find(key);
+        if (it == live_.end()) throw std::logic_error("plan: a replayed free names no live allocation");
+        sims_[it->second.sim].release(it->second.charged);
+        live_.erase(it);
+    }
+
+    std::int64_t count_of(const ProgramLoop& loop) const { return values_.at(loop.count); }
+
+    // The body at depth `shared` (the root for 0), and the loop at ordinal `loop` in it.
+    static std::uint32_t loop_at(const Program& p, std::uint32_t body, std::uint32_t ordinal) {
+        std::uint32_t o = 0;
+        for (const auto& op : p.bodies.at(body)) {
+            if (op.kind != ProgramOp::Kind::Loop) continue;
+            if (o++ == ordinal) return op.a;
+        }
+        throw std::logic_error("plan: a reference names a loop its body does not have");
+    }
+
+    std::int64_t range_count(const ProgramRef& ref, std::size_t range_level) const {
+        std::uint32_t body = 0;
+        for (std::size_t i = 0; i < range_level; ++i) {
+            const auto [b, pass] = step(ref, i, body, std::nullopt);
+            (void)pass;
+            body = b;
+        }
+        return count_of(p_.loops[loop_at(p_, body, ref.levels[range_level].loop)]);
+    }
+
+    // One level of a reference: the body the referenced pass ran and its pass index.
+    std::pair<std::uint32_t, std::int64_t> step(const ProgramRef& ref, std::size_t i, std::uint32_t body,
+                                                std::optional<std::pair<std::size_t, std::int64_t>> range) const {
+        const auto& l = ref.levels[i];
+        if (i < ref.shared) {
+            const auto& f = frames_.at(i);
+            const auto pass = l.kind == LevelRef::Kind::Same ? f.pass : f.pass - l.k;
+            if (pass < 0) throw std::logic_error("plan: a reference before a loop's first pass");
+            return {Compiler::body_for(p_.loops[f.loop], pass, f.count), pass};
+        }
+        const auto node = loop_at(p_, body, l.loop);
+        const auto& loop = p_.loops[node];
+        const auto n = count_of(loop);
+        std::int64_t pass;
+        switch (l.kind) {
+            case LevelRef::Kind::FromStart: pass = l.k; break;
+            case LevelRef::Kind::FromEnd: pass = n - 1 - l.k; break;
+            case LevelRef::Kind::RangeAsc: case LevelRef::Kind::RangeDesc:
+                if (!range || range->first != i) throw std::logic_error("plan: a range reference resolved as one");
+                pass = range->second;
+                break;
+            default: throw std::logic_error("plan: a shared level below the shared ones");
+        }
+        if (pass < 0 || pass >= n) throw std::logic_error("plan: a reference to a pass the loop does not run");
+        return {Compiler::body_for(loop, pass, n), pass};
+    }
+
+    InstanceKey resolve(const ProgramRef& ref, std::optional<std::pair<std::size_t, std::int64_t>> range) const {
+        InstanceKey key;
+        std::uint32_t body = 0;
+        for (std::size_t i = 0; i < ref.levels.size(); ++i) {
+            const auto [b, pass] = step(ref, i, body, range);
+            body = b;
+            key.passes.push_back(pass);
+        }
+        key.body = body;
+        key.ordinal = ref.ordinal;
+        return key;
+    }
+
+    PassState capture(std::size_t depth, std::int64_t pass, std::int64_t head,
+                      const std::vector<std::size_t>& slots_before, const ProgramLoop& loop) const {
+        PassState s;
+        for (std::size_t k = 0; k < sims_.size(); ++k) {
+            const auto& sim = sims_[k];
+            SimState st{sim.live(), windows_[k].empty() ? sim.live() : windows_[k].back(), sim.pool(), sim.free_slots(), {}};
+            st.new_slots.assign(sim.slot_sizes().begin() + static_cast<std::ptrdiff_t>(slots_before[k]),
+                                sim.slot_sizes().end());
+            s.sims.push_back(std::move(st));
+        }
+        const auto prefix = passes();
+        for (const auto& [key, inst] : live_) {
+            if (key.passes.size() <= depth) continue;
+            if (!std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(depth), key.passes.begin())) continue;
+            const auto made = key.passes[depth];
+            if (made < head) continue;
+            const bool kept = is_kept(inst.site, loop);
+            if (kept && made != pass) continue;
+            std::vector<std::int64_t> deeper(key.passes.begin() + static_cast<std::ptrdiff_t>(depth) + 1, key.passes.end());
+            s.instances.emplace_back(inst.site, kept ? 0 : pass - made, std::move(deeper), inst.charged);
+        }
+        std::sort(s.instances.begin(), s.instances.end());
+        return s;
+    }
+
+    // A site of a loop's middle body (or deeper) whose allocations outlive the loop.
+    bool is_kept(std::uint32_t site, const ProgramLoop& loop) const {
+        const auto mid = loop.bodies.at(loop.head);
+        std::uint32_t ordinal = 0;
+        for (const auto& op : p_.bodies.at(mid)) {
+            if (op.kind != ProgramOp::Kind::Alloc) continue;
+            if (op.a == site) return loop.kept.at(ordinal);
+            ++ordinal;
+        }
+        return false;   // (deeper sites: freed within the pass that made them, or by Rel within the loop)
+    }
+
+    static bool same_shape(const PassState& a, const PassState& b) {
+        if (a.instances != b.instances || a.sims.size() != b.sims.size()) return false;
+        for (std::size_t k = 0; k < a.sims.size(); ++k) {
+            if (a.sims[k].free != b.sims[k].free || a.sims[k].new_slots != b.sims[k].new_slots) return false;
+        }
+        return true;
+    }
+
+    static bool same_rise(const PassState& a, const PassState& b, const PassState& c) {
+        for (std::size_t k = 0; k < a.sims.size(); ++k) {
+            const auto rise = [](std::size_t x, std::size_t y) { return static_cast<std::int64_t>(y) - static_cast<std::int64_t>(x); };
+            if (rise(a.sims[k].live, b.sims[k].live) != rise(b.sims[k].live, c.sims[k].live)) return false;
+            if (rise(a.sims[k].window_peak, b.sims[k].window_peak) != rise(b.sims[k].window_peak, c.sims[k].window_peak)) return false;
+            if (rise(a.sims[k].pool, b.sims[k].pool) != rise(b.sims[k].pool, c.sims[k].pool)) return false;
+            if (rise(b.sims[k].live, c.sims[k].live) < 0) return false;
+        }
+        return true;
+    }
+
+    void run_loop(std::uint32_t node, std::uint32_t /*parent body*/) {
+        const auto& loop = p_.loops[node];
+        const auto n = count_of(loop);
+        const auto depth = frames_.size();
+        frames_.push_back(Frame{node, 0, n, 0});
+        const auto head = static_cast<std::int64_t>(loop.head);
+        const auto middle_end = loop.has_middle ? n - static_cast<std::int64_t>(loop.tail) : head;
+        std::vector<PassState> history;
+        for (std::int64_t pass = 0; pass < n; ++pass) {
+            frames_.back().pass = pass;
+            frames_.back().body = Compiler::body_for(loop, pass, n);
+            const bool middle = loop.has_middle && pass >= head && pass < middle_end;
+            std::vector<std::size_t> slots_before;
+            for (std::size_t k = 0; k < sims_.size(); ++k) {
+                slots_before.push_back(sims_[k].slot_sizes().size());
+                windows_[k].push_back(sims_[k].live());
+            }
+            run_body(frames_.back().body);
+            if (middle) history.push_back(capture(depth, pass, head, slots_before, loop));
+            for (std::size_t k = 0; k < sims_.size(); ++k) {
+                const auto w = windows_[k].back();
+                windows_[k].pop_back();
+                for (auto& outer : windows_[k]) outer = std::max(outer, w);
+            }
+            if (!middle || history.size() < 3) continue;
+            const auto remaining = middle_end - 1 - pass;
+            if (remaining <= 0) continue;
+            const auto& a = history[history.size() - 3];
+            const auto& b = history[history.size() - 2];
+            const auto& c = history.back();
+            if (!same_shape(b, c) || !same_rise(a, b, c)) continue;
+            skip(depth, pass, remaining, head, b, c, loop);
+            pass += remaining;
+            history.clear();
+        }
+        frames_.pop_back();
+    }
+
+    // The middle passes pass+1 .. pass+r are the same transition as pass: skipped exactly.
+    void skip(std::size_t depth, std::int64_t pass, std::int64_t r, std::int64_t head, const PassState& b,
+              const PassState& c, const ProgramLoop& loop) {
+        const auto prefix = passes();
+        // instances made in the middle: kept ones copied into every skipped pass, the rest moved r passes on
+        std::vector<std::pair<InstanceKey, Instance>> moved, copies;
+        for (auto it = live_.begin(); it != live_.end();) {
+            const auto& key = it->first;
+            if (key.passes.size() > depth &&
+                std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(depth), key.passes.begin()) &&
+                key.passes[depth] >= head) {
+                if (is_kept(it->second.site, loop)) {
+                    if (key.passes[depth] == pass) {
+                        for (std::int64_t q = 1; q <= r; ++q) {
+                            auto k = key;
+                            k.passes[depth] = pass + q;
+                            copies.emplace_back(std::move(k), it->second);
+                        }
+                    }
+                    ++it;
+                    continue;
+                }
+                auto k = key;
+                k.passes[depth] += r;
+                moved.emplace_back(std::move(k), it->second);
+                it = live_.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        for (auto& [k, inst] : moved) live_.emplace(std::move(k), inst);
+        for (auto& [k, inst] : copies) live_.emplace(std::move(k), inst);
+        for (std::size_t k = 0; k < sims_.size(); ++k) {
+            const auto live_rise = c.sims[k].live - b.sims[k].live;
+            const auto pool_rise = c.sims[k].pool - b.sims[k].pool;
+            const auto peak_rise = c.sims[k].window_peak - b.sims[k].window_peak;
+            std::vector<std::size_t> slots;
+            for (std::int64_t q = 0; q < r; ++q) slots.insert(slots.end(), c.sims[k].new_slots.begin(), c.sims[k].new_slots.end());
+            const auto peak = checked_resource_add(c.sims[k].window_peak,
+                                                   checked_resource_mul(peak_rise, static_cast<std::size_t>(r)));
+            sims_[k].extrapolate(checked_resource_mul(live_rise, static_cast<std::size_t>(r)),
+                                 checked_resource_mul(pool_rise, static_cast<std::size_t>(r)), slots, peak);
+            for (auto& w : windows_[k]) w = std::max(w, peak);
+        }
+        (void)v_;
+    }
+};
+
+std::int64_t count_class(std::int64_t n) { return n <= 0 ? 0 : std::min<std::int64_t>(n, 4); }
+
+}  // namespace
+
+EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index) const {
+    EvaluationResult result;
+    if (const auto bad = pool_.check_bindings(bindings); !bad.empty()) {
+        result.reason = bad;
+        return result;
+    }
+    std::vector<std::int64_t> values;
+    pool_.evaluate(bindings, values);
+    for (std::size_t g = 0; g < guards_.size(); ++g) {
+        if (!ExprPool::holds(guards_[g], values)) {
+            result.reason = "guard " + pool_.to_string(guards_[g].lhs) + " " + relation_name(guards_[g].rel) + " " +
+                            pool_.to_string(guards_[g].rhs) + " does not hold";
+            return result;
+        }
+    }
+    for (const auto& loop : program_.loops) {
+        const auto n = values.at(loop.count);
+        if (n != loop.traced_count && (n < loop.count_lo || n > loop.count_hi)) {
+            result.reason = "loop " + loop.name + " runs " + std::to_string(n) + " passes; its bodies serve " +
+                            (loop.count_lo == loop.count_hi ? std::to_string(loop.count_lo)
+                                                            : std::to_string(loop.count_lo) + " or more");
+            return result;
+        }
+        result.signature.count_class.push_back(static_cast<std::uint8_t>(count_class(n)));
+    }
+    for (const auto d : divisions_) {
+        const auto operands = pool_.operands(d);
+        const auto dividend = values.at(operands[0]);
+        const auto divisor = values.at(operands[1]);
+        result.signature.division_zero.push_back(divisor > 0 && floor_mod(dividend, divisor) == 0 ? 1 : 0);
+    }
+    // Library operators for the evaluated geometries.
+    std::vector<std::shared_ptr<const PreparedUse>> prepared(program_.uses.size());
+    std::vector<std::vector<std::size_t>> workspaces(program_.uses.size());
+    for (std::size_t u = 0; u < program_.uses.size(); ++u) {
+        const auto& use = program_.uses[u];
+        std::vector<std::int64_t> geometry;
+        geometry.reserve(use.geometry.size());
+        for (const auto e : use.geometry) geometry.push_back(values.at(e));
+        prepared[u] = prepare_use(use.kind, cuda_index, geometry, use.flags);
+        workspaces[u] = prepared[u]->workspaces;
+    }
+    Replay replay(*this, values, workspaces);
+    replay.run();
+    result.nonzero_allocations = replay.nonzero;
+    // Atoms, then the drafts' fields.
+    const auto& atoms = pool_.atoms();
+    std::vector<std::int64_t> atom_values(atoms.size(), 0);
+    for (std::size_t i = 0; i < atoms.size(); ++i) {
+        const auto& atom = atoms[i];
+        switch (atom.kind) {
+            case AtomKind::Peak: atom_values[i] = static_cast<std::int64_t>(replay.sims_.at(atom.body).peak()); break;
+            case AtomKind::Pool: atom_values[i] = static_cast<std::int64_t>(replay.sims_.at(atom.body).pool()); break;
+            case AtomKind::Slot: {
+                const auto& slots = replay.sims_.at(atom.body).slot_sizes();
+                atom_values[i] = atom.index < slots.size() ? static_cast<std::int64_t>(slots[atom.index]) : 0;
+                break;
+            }
+            case AtomKind::Workspace: {
+                const auto site = program_.trace_use_site.at(atom.body);
+                if (site == kNoIndex) throw std::logic_error("plan: a workspace atom of an unmapped use");
+                atom_values[i] = static_cast<std::int64_t>(aligned_device_tensor_bytes(workspaces[site].at(atom.index)));
+                break;
+            }
+        }
+    }
+    pool_.evaluate_atoms(atom_values, values);
+    // Executions of each use site: the product of its loops' pass counts.
+    std::vector<std::uint64_t> executions(program_.uses.size(), 0);
+    const std::function<void(std::uint32_t, std::uint64_t)> walk = [&](std::uint32_t body, std::uint64_t times) {
+        for (const auto& op : program_.bodies.at(body)) {
+            if (op.kind == ProgramOp::Kind::Use) executions[op.a] += times;
+            if (op.kind != ProgramOp::Kind::Loop) continue;
+            const auto& loop = program_.loops[op.a];
+            const auto n = values.at(loop.count);
+            for (std::uint32_t h = 0; h < loop.head && h < n; ++h) walk(loop.bodies[h], times);
+            if (loop.has_middle) {
+                const auto middle = n - static_cast<std::int64_t>(loop.head) - static_cast<std::int64_t>(loop.tail);
+                if (middle > 0) walk(loop.bodies[loop.head], times * static_cast<std::uint64_t>(middle));
+                for (std::uint32_t t = 0; t < loop.tail; ++t) walk(loop.bodies[loop.head + 1 + t], times);
+            }
+        }
+    };
+    walk(0, 1);
+    for (std::size_t k = 0; k < drafts_.size(); ++k) {
+        const auto& draft = drafts_[k];
+        auto plan = draft.plan;
+        for (const auto& [field, expr] : draft.fields)
+            set_plan_field(plan, field, expr == kNoExpr ? get_plan_field(draft.plan, field) : values.at(expr));
+        plan.convolution_plans.clear();
+        plan.nvfp4_plans.clear();
+        plan.attention_plans.clear();
+        plan.sage_plans.clear();
+        // invocations and compute: the trace's, with its uses' part replaced by the evaluated uses'
+        std::uint64_t evaluated_invocations = 0;
+        double evaluated_compute = 0.0;
+        for (std::size_t u = 0; u < program_.uses.size(); ++u) {
+            if (program_.uses[u].draft != k) continue;
+            if (prepared[u]->attach) prepared[u]->attach(plan);
+            evaluated_invocations += executions[u] * prepared[u]->invocations;
+            evaluated_compute += static_cast<double>(executions[u]) * prepared[u]->compute_operations;
+        }
+        plan.operator_invocations = plan.operator_invocations -
+                                    std::min(plan.operator_invocations, draft.traced_use_invocations) +
+                                    evaluated_invocations;
+        plan.compute_operations = plan.compute_operations - draft.traced_use_compute + evaluated_compute;
+        result.plans.push_back(std::move(plan));
+    }
+    result.applies = true;
+    return result;
+}
+
+}  // namespace foxburrow::plan

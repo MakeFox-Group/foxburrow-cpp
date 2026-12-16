@@ -429,6 +429,12 @@ void PlanTrace::end_use(std::uint32_t use) {
     state_->push(EventKind::UseEnd, use);
 }
 
+void PlanTrace::note_use_totals(std::uint32_t use, std::uint64_t invocations, double compute_operations) {
+    auto& u = state_->uses.at(use);
+    u.invocations += invocations;
+    u.compute_operations += compute_operations;
+}
+
 void PlanTrace::note_workspace(const at::Tensor& workspace) {
     const auto id = detail::traced_allocation_id(workspace);
     if (!id) return;   // made while the trace was paused, or a zero-byte workspace

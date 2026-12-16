@@ -90,6 +90,8 @@ struct OperatorUse {
     std::vector<std::int64_t> flags;
     std::vector<std::uint32_t> workspaces;   // allocation ids
     const void* plan = nullptr;              // the StageResourcePlan it was planned into (its alternative)
+    std::uint64_t invocations = 0;           // what it added to that plan (trace_use)
+    double compute_operations = 0.0;
 };
 
 struct GuardRecord {
@@ -135,6 +137,7 @@ public:
     std::uint32_t begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags,
                             const void* plan = nullptr);
     void end_use(std::uint32_t use);
+    void note_use_totals(std::uint32_t use, std::uint64_t invocations, double compute_operations);
     // MetaOperatorPlanningScope::workspace calls this with the tensor it made.
     void note_workspace(const at::Tensor& workspace);
 

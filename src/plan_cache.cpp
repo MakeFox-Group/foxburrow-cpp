@@ -136,6 +136,15 @@ std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tenso
     return out;
 }
 
+std::vector<PlanSize> PlanRequest::strided_tensor(std::string_view name, const at::Tensor& tensor,
+                                                  std::initializer_list<std::int64_t> key_dims) {
+    auto out = (*this).tensor(name, tensor, key_dims);
+    if (tensor.defined() && !tensor.is_contiguous())
+        for (std::int64_t d = 0; d < tensor.dim(); ++d)
+            key.count(std::string(name) + ".stride." + std::to_string(d), tensor.stride(d));
+    return out;
+}
+
 std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols) {
     std::vector<Dim> out;
     out.reserve(sizes.size());

@@ -122,6 +122,10 @@ struct PlanRequest {
     // as the H3 video VAE does a latent's frames). The trace makes it with fb::meta_input(like, sizes).
     std::vector<PlanSize> tensor(std::string_view name, const at::Tensor& tensor,
                                  std::initializer_list<std::int64_t> key_dims = {});
+    // The same, for an input the trace copies to Meta with its own layout (fb::meta_like: a producer's strided
+    // tensor): its strides are key counts too when it is not contiguous.
+    std::vector<PlanSize> strided_tensor(std::string_view name, const at::Tensor& tensor,
+                                         std::initializer_list<std::int64_t> key_dims = {});
 };
 // The Dims of sizes made by PlanRequest::tensor.
 std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols);

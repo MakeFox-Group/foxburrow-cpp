@@ -37,18 +37,6 @@ ContentKey component_key(const Stage& stage, const std::string& payload,
     auto reference = stage.model_ref(); reference.subkind = subkind;
     return {reference, component_representation_hash(payload_hash_of(payload), dtype, slot)};
 }
-// A tensor input in the key: its sizes as bindings (PlanRequest::tensor); its strides as key counts when it is
-// not contiguous (an LTX stage input keeps its producer's layout, and the trace copies it to Meta as it is).
-void key_input(plan::PlanRequest& request, const std::string& name, const torch::Tensor& tensor) {
-    request.key.flag(name + ".defined", tensor.defined());
-    if (!tensor.defined()) return;
-    (void)request.tensor(name, tensor);
-    if (!fb::is_contiguous(tensor)) {
-        const auto strides = fb::weight_strides(tensor);
-        for (std::size_t d = 0; d < strides.size(); ++d)
-            request.key.count(name + ".stride." + std::to_string(d), strides[d]);
-    }
-}
 std::size_t retained_bytes(const std::vector<torch::Tensor>& inputs) {
     std::size_t bytes = 0;
     for (const auto& input : inputs)
@@ -294,7 +282,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                           std::to_string(geometry.out_height) + " frames=" + std::to_string(request.frames);
     key.count("dtype", static_cast<std::int64_t>(dtype));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
-    for (std::size_t i = 0; i < inputs.size(); ++i) key_input(plan_request, "input." + std::to_string(i), inputs[i]);
+    for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
 
     if (op == "ltx_text_encode") {
@@ -307,8 +295,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         // (the text plan's shapes follow the prompt: its prepared embeddings, positive and negative)
         const auto key_prompt = [&](const std::string& name, const PreparedLtxPrompt& p) {
             key.count(name + ".real_tokens", p.real_tokens);
-            key_input(plan_request, name + ".embedding", p.embedding);
-            key_input(plan_request, name + ".mask", p.mask);
+            (void)plan_request.strided_tensor(name + ".embedding", p.embedding);
+            (void)plan_request.strided_tensor(name + ".mask", p.mask);
         };
         key_prompt("positive", prompt->positive);
         key.flag("negative", prompt->negative.has_value());

@@ -243,12 +243,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             std::vector<plan::PlanSize> source_sizes;
             if (source.defined()) {
                 // ([1, C, H, W]: the batch and the channels are structure)
-                source_sizes = plan_request.tensor("source", source, {0, 1});
+                source_sizes = plan_request.strided_tensor("source", source, {0, 1});
                 // (a strided source is traced with its strides, which pick the convolution's memory format; a
                 // non-local decode latent is traced contiguous, as transport delivers it, so for it this over-keys)
-                if (!fb::is_contiguous(source))
-                    for (std::int64_t d = 0; d < source.dim(); ++d)
-                        key.count("source.stride." + std::to_string(d), fb::stride(source, d).value());
             }
             // (templated: the tiled VAE is on TileAxis, every size a formula of the width and height)
             plan_request.templated = true;

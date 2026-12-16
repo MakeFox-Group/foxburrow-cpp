@@ -172,8 +172,8 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
         const auto per_channel = activation.abs().amax({0, 2, 3});
         spdlog::info("[fp8-conv-probe] conv{} id={} call={} {}->{} {}x{}x{} rel_mean={:.4f} rel_max={:.4f} "
                      "act_bound={:.3f} act_rms={:.4f} act_chan_max_median={:.3f}",
-                     which, id, call, conv.in_channels_, conv.out_channels_, input.size(0), input.size(2),
-                     input.size(3), (diff.mean() / magnitude.mean()).item<float>(),
+                     which, id, call, conv.in_channels_, conv.out_channels_, fb::raw_size(input, 0), fb::raw_size(input, 2),
+                     fb::raw_size(input, 3), (diff.mean() / magnitude.mean()).item<float>(),
                      (diff.max() / magnitude.max()).item<float>(), scale.item<float>() * top,
                      activation.pow(2).mean().sqrt().item<float>(), per_channel.median().item<float>());
     };
@@ -183,8 +183,8 @@ torch::Tensor ResBlockImpl::forward(const torch::Tensor& x, const torch::Tensor&
         const auto [values, scale] = norm1.forward_silu_fp8(x, conv1.fp8_int8());
         // The time embedding rides in the epilogue as a per-sample residual (the same bytes
         // as the separate fp16 broadcast add) where its form allows.
-        const bool fold = e.dim() == 2 && e.scalar_type() == at::kHalf && e.size(0) == x.size(0)
-            && e.size(1) == conv1.out_channels_ && e.is_contiguous() && !runtime_tuning().sdxl.fp8_conv_probe
+        const bool fold = fb::rank(e) == 2 && e.scalar_type() == at::kHalf && fb::dim(e, 0) == fb::dim(x, 0)
+            && fb::raw_size(e, 1) == conv1.out_channels_ && fb::is_contiguous(e) && !runtime_tuning().sdxl.fp8_conv_probe
             && (e.is_meta() || reinterpret_cast<std::uintptr_t>(e.const_data_ptr()) % 16 == 0);
         h = conv1.forward_fp8(values, scale, fold ? e : torch::Tensor{});
         probe(1, norm1, conv1, x, h, scale, {});
@@ -222,8 +222,8 @@ struct CrossAttentionImpl : torch::nn::Module {
     torch::Tensor forward_quantized(const foxburrow::nn::LinearImpl::QuantAct& qx, const torch::Tensor& context,
                                     const torch::Tensor& residual);
     // The attention after the projections, and to_out (with the skip).
-    torch::Tensor attend_(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, int64_t B,
-                          int64_t Tq, bool cross, const torch::Tensor& residual);
+    torch::Tensor attend_(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, const plan::Dim& B,
+                          const plan::Dim& Tq, bool cross, const torch::Tensor& residual);
 
     // Per-region attention for a single CFG half. Returns pre-to_out output
     // [1, seq_len, inner_dim] composited across regions via the spatial
@@ -267,25 +267,26 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     const torch::Tensor& region_embeds,
     RegionalAttnState* state)
 {
-    const auto seq_len = x.size(1);
-    const auto inner   = x.size(2);
-    const auto N       = region_embeds.size(0);
+    const auto seq_len = fb::dim(x, 1);
+    const auto inner   = fb::raw_size(x, 2);   // (the model's width)
+    const auto N       = fb::dim(region_embeds, 0);
     const auto H       = num_heads_;
     const auto D       = head_dim_;
     TORCH_CHECK(inner == H * D,
                 "CrossAttention: inner_dim mismatch (", inner, " vs ", H * D, ")");
 
     // Q once: every region attends from the same UNet features.
-    const auto q = to_q->forward(x).view({1, seq_len, H, D}).transpose(1, 2);     // [1, H, seq, D]
+    const auto q = fb::view(to_q->forward(x), {1, seq_len, H, D}).transpose(1, 2);     // [1, H, seq, D]
 
     // K/V from per-region text embeddings (N x 77 rows: small).
-    const auto k = to_k->forward(region_embeds).view({N, -1, H, D}).transpose(1, 2);   // [N, H, 77, D]
-    const auto v = to_v->forward(region_embeds).view({N, -1, H, D}).transpose(1, 2);
+    const auto tokens = fb::dim(region_embeds, 1);
+    const auto k = fb::view(to_k->forward(region_embeds), {N, tokens, H, D}).transpose(1, 2);   // [N, H, 77, D]
+    const auto v = fb::view(to_v->forward(region_embeds), {N, tokens, H, D}).transpose(1, 2);
 
     // One region at a time, composited by the spatial masks at this query grid
     // (mask: [N,1,lh,lw], lh*lw == seq_len): see regional_attend. ADDBASE is
     // applied by the caller (forward), which owns the base K/V, so no base here.
-    return regional_attend(q, k, v, state->mask_for_seq_len(seq_len));
+    return regional_attend(q, k, v, state->mask_for_seq_len(seq_len.value()));
 }
 
 torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context,
@@ -302,22 +303,22 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
             // - uncond half: regional with uncond_region_embeds (per-region
             //   negatives), or standard SDPA with uncond_text_embeds
             //   (shared negative)
-            const auto B = x.size(0);
+            const auto B = fb::dim(x, 0);
             // Run an extra non-regional SDPA on `qsrc` using the base
             // prompt's K/V (state->base_embeds). Returns [1, seq, inner]
             // pre-to_out. Used only when ADDBASE is active.
             auto base_attn_for = [&](const torch::Tensor& qsrc) -> torch::Tensor {
                 const auto H = num_heads_;
                 const auto D = head_dim_;
-                const auto Tq = qsrc.size(1);
+                const auto Tq = fb::dim(qsrc, 1);
                 const auto& bex = state->base_embeds;
-                const auto Tk = bex.size(1);
-                auto q = to_q->forward(qsrc).view({1, Tq, H, D}).transpose(1, 2);
-                auto k = to_k->forward(bex).view({1, Tk, H, D}).transpose(1, 2);
-                auto v = to_v->forward(bex).view({1, Tk, H, D}).transpose(1, 2);
+                const auto Tk = fb::dim(bex, 1);
+                auto q = fb::view(to_q->forward(qsrc), {1, Tq, H, D}).transpose(1, 2);
+                auto k = fb::view(to_k->forward(bex), {1, Tk, H, D}).transpose(1, 2);
+                auto v = fb::view(to_v->forward(bex), {1, Tk, H, D}).transpose(1, 2);
                 auto a = foxburrow::managed_attention(
                     q, k, v, /*attn_mask=*/{}, 0.0, /*is_causal=*/false);
-                return a.transpose(1, 2).contiguous().view({1, Tq, H * D});
+                return fb::view(a.transpose(1, 2).contiguous(), {1, Tq, H * D});
             };
             if (B == 2) {
                 auto uncond_hs = x.slice(0, 0, 1);
@@ -345,15 +346,14 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
                     auto& utx = state->uncond_text_embeds;
                     const auto H = num_heads_;
                     const auto D = head_dim_;
-                    const auto Tq = uncond_hs.size(1);
-                    const auto Tk = utx.size(1);
-                    auto q = to_q->forward(uncond_hs).view({1, Tq, H, D}).transpose(1, 2);
-                    auto k = to_k->forward(utx).view({1, Tk, H, D}).transpose(1, 2);
-                    auto v = to_v->forward(utx).view({1, Tk, H, D}).transpose(1, 2);
+                    const auto Tq = fb::dim(uncond_hs, 1);
+                    const auto Tk = fb::dim(utx, 1);
+                    auto q = fb::view(to_q->forward(uncond_hs), {1, Tq, H, D}).transpose(1, 2);
+                    auto k = fb::view(to_k->forward(utx), {1, Tk, H, D}).transpose(1, 2);
+                    auto v = fb::view(to_v->forward(utx), {1, Tk, H, D}).transpose(1, 2);
                     auto a = foxburrow::managed_attention(
                         q, k, v, /*attn_mask=*/{}, 0.0, /*is_causal=*/false);
-                    uncond_out = a.transpose(1, 2).contiguous()
-                                   .view({1, Tq, H * D});
+                    uncond_out = fb::view(a.transpose(1, 2).contiguous(), {1, Tq, H * D});
                 }
                 auto merged = torch::cat({uncond_out, cond_out}, /*dim=*/0);
                 return with_residual(to_out->forward(merged));
@@ -375,9 +375,9 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
 
     // Standard path (self-attention or non-regional cross-attention).
     const auto ctx = context.defined() ? context : x;
-    const auto B = x.size(0);
-    const auto Tq = x.size(1);
-    const auto Tk = ctx.size(1);
+    const auto B = fb::dim(x, 0);
+    const auto Tq = fb::dim(x, 1);
+    const auto Tk = fb::dim(ctx, 1);
     const auto H = num_heads_;
     const auto D = head_dim_;
 
@@ -419,13 +419,13 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         // hits this; cross-attention does not and pays one extra quantise for the context.
         const bool same = ctx.is_same(x) || (!ctx.is_meta() && ctx.const_data_ptr() == x.const_data_ptr());
         auto qc = same ? qx : to_k->fp8_prequantize(ctx);
-        q = to_q->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
-        k = to_k->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
-        v = to_v->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
+        q = fb::view(to_q->fp8_gemm_pre(qx), {B, Tq, H, D}).transpose(1, 2);
+        k = fb::view(to_k->fp8_gemm_pre(qc), {B, Tk, H, D}).transpose(1, 2);
+        v = fb::view(to_v->fp8_gemm_pre(qc), {B, Tk, H, D}).transpose(1, 2);
     } else {
-        q = to_q->forward(x).view({B, Tq, H, D}).transpose(1, 2);
-        k = to_k->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
-        v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+        q = fb::view(to_q->forward(x), {B, Tq, H, D}).transpose(1, 2);
+        k = fb::view(to_k->forward(ctx), {B, Tk, H, D}).transpose(1, 2);
+        v = fb::view(to_v->forward(ctx), {B, Tk, H, D}).transpose(1, 2);
     }
     return attend_(q, k, v, B, Tq, context.defined(), residual);
 }
@@ -444,23 +444,25 @@ bool CrossAttentionImpl::takes_quantized(const torch::Tensor& context) const {
 
 torch::Tensor CrossAttentionImpl::forward_quantized(const foxburrow::nn::LinearImpl::QuantAct& qx,
                                                     const torch::Tensor& context, const torch::Tensor& residual) {
-    const int64_t B = qx.sizes.at(0), Tq = qx.sizes.at(1), H = num_heads_, D = head_dim_;
-    const auto q = to_q->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
+    const auto B = qx.sizes.at(0), Tq = qx.sizes.at(1);
+    const int64_t H = num_heads_, D = head_dim_;
+    const auto q = fb::view(to_q->fp8_gemm_pre(qx), {B, Tq, H, D}).transpose(1, 2);
     torch::Tensor k, v;
     if (!context.defined()) {   // self-attention: k and v from the same quantised x
-        k = to_k->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
-        v = to_v->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
+        k = fb::view(to_k->fp8_gemm_pre(qx), {B, Tq, H, D}).transpose(1, 2);
+        v = fb::view(to_v->fp8_gemm_pre(qx), {B, Tq, H, D}).transpose(1, 2);
     } else {
         const auto qc = to_k->fp8_prequantize(context);
-        const auto Tk = context.size(1);
-        k = to_k->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
-        v = to_v->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
+        const auto Tk = fb::dim(context, 1);
+        k = fb::view(to_k->fp8_gemm_pre(qc), {B, Tk, H, D}).transpose(1, 2);
+        v = fb::view(to_v->fp8_gemm_pre(qc), {B, Tk, H, D}).transpose(1, 2);
     }
     return attend_(q, k, v, B, Tq, context.defined(), residual);
 }
 
 torch::Tensor CrossAttentionImpl::attend_(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
-                                          int64_t B, int64_t Tq, bool cross, const torch::Tensor& residual) {
+                                          const plan::Dim& B, const plan::Dim& Tq, bool cross,
+                                          const torch::Tensor& residual) {
     const auto H = num_heads_;
     const auto D = head_dim_;
     // [sdxl] sage: self-attention on SageAttention2++ where the card has e4m3 tensor cores,
@@ -474,12 +476,12 @@ torch::Tensor CrossAttentionImpl::attend_(const torch::Tensor& q, const torch::T
     if (sage) {
         // Token-major in and out ([B, T, H, D], the projections' own layout): the
         // kernels read by stride, so no transposed copies either way.
-        out = foxburrow::sage_attn_fp8_nhd(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                                           /*is_causal=*/false)
-                  .view({B, Tq, H * D});
+        out = fb::view(foxburrow::sage_attn_fp8_nhd(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                           /*is_causal=*/false),
+                       {B, Tq, H * D});
     } else {
         out = foxburrow::managed_attention(q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
-        out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
+        out = fb::view(out.transpose(1, 2).contiguous(), {B, Tq, H * D});
     }
     probe_linear_input(cross ? "attn2->out" : "attn1->out", out);
     // to_out = [Linear, Dropout(0)]: the linear alone, with the skip in its epilogue
@@ -600,7 +602,7 @@ void probe_linear_input(const char* site, const torch::Tensor& activation) {
     }
     if (call % 10) return;
     torch::NoGradGuard no_grad;
-    const auto x = activation.to(torch::kCPU).to(torch::kFloat).reshape({-1, activation.size(-1)});
+    const auto x = fb::gemm_rows(activation.to(torch::kCPU).to(torch::kFloat), fb::raw_size(activation, -1));
     const auto rms = x.pow(2).mean().sqrt().item<float>();
     const auto err = [&](const torch::Tensor& deq) { return ((deq - x).pow(2).mean().sqrt() / rms).item<float>(); };
     const auto amax = x.abs().max().clamp_min(1e-12);
@@ -616,7 +618,7 @@ void probe_linear_input(const char* site, const torch::Tensor& activation) {
     const auto smooth_i8 = s8(xs, xs.abs().amax(1, true).clamp_min(1e-12) / 127) * smooth;
     spdlog::info("[fp8-linear-probe] {} call={} {}x{} rel_rms e4m3_tensor={:.4f} s8_tensor={:.4f} s8_token={:.4f} "
                  "s8_token_smoothed={:.4f} col_peak_max/median={:.1f}",
-                 site, call, x.size(0), x.size(1), err(e4m3), err(tensor_i8), err(row_i8), err(smooth_i8),
+                 site, call, fb::raw_size(x, 0), fb::raw_size(x, 1), err(e4m3), err(tensor_i8), err(row_i8), err(smooth_i8),
                  (col_peak.max() / col_peak.median()).item<float>());
 }
 
@@ -637,10 +639,10 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
     // stock operators.
     const auto fusable = [&](foxburrow::nn::LayerNormImpl& norm) {
         return norm.loras.empty() && norm.weight.defined() && norm.bias.defined()
-            && norm.weight.dim() == 1 && norm.weight.scalar_type() == x.scalar_type()
+            && fb::rank(norm.weight) == 1 && norm.weight.scalar_type() == x.scalar_type()
             && norm.bias.scalar_type() == x.scalar_type();
     };
-    if (foxburrow::train::StageThreadAutograd::active() && foxburrow::train::fused_residual() && x.dim() == 3
+    if (foxburrow::train::StageThreadAutograd::active() && foxburrow::train::fused_residual() && fb::rank(x) == 3
         && foxburrow::fused::anima_fused_supported(x)
         && fusable(*norm2) && fusable(*norm3)) {
         auto update = attn1->forward(norm1->forward(x), torch::Tensor{});
@@ -659,7 +661,7 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
     // value can differ from at::layer_norm's by an fp16 ulp. ([B, T, C] tokens only.)
     const bool linear_probe = runtime_tuning().sdxl.fp8_conv_probe;
     const bool fused_norm = foxburrow::sdxl_fp8::enabled() && !foxburrow::train::StageThreadAutograd::active()
-        && x.dim() == 3 && !linear_probe;
+        && fb::rank(x) == 3 && !linear_probe;
     if (linear_probe) {
         // (Diagnostic: the unfused path, its fp16 activations measured.)
         const auto n1 = norm1->forward(x);
@@ -709,15 +711,15 @@ SpatialTransformerImpl::SpatialTransformerImpl(int channels, int context_dim, in
 }
 
 torch::Tensor SpatialTransformerImpl::forward(const torch::Tensor& x, const torch::Tensor& context) {
-    const auto B = x.size(0);
-    const auto C = x.size(1);
-    const auto H = x.size(2);
-    const auto W = x.size(3);
+    const auto B = fb::dim(x, 0);
+    const auto C = fb::dim(x, 1);
+    const auto H = fb::dim(x, 2);
+    const auto W = fb::dim(x, 3);
 
     auto x_in = x;
     auto h = norm->forward(x);
     // [B,C,H,W] -> [B,H*W,C] for Linear-form transformer
-    h = h.permute({0, 2, 3, 1}).contiguous().view({B, H * W, C});
+    h = fb::view(h.permute({0, 2, 3, 1}).contiguous(), {B, H * W, C});
     h = proj_in->forward(h);
 
     for (auto& tb : *transformer_blocks) {
@@ -726,7 +728,7 @@ torch::Tensor SpatialTransformerImpl::forward(const torch::Tensor& x, const torc
     h = proj_out->forward(h);
     // The linear output already has NHWC storage. Keep that layout through
     // the residual addition and the next normalization/convolution.
-    h = h.view({B, H, W, C}).permute({0, 3, 1, 2});
+    h = fb::view(h, {B, H, W, C}).permute({0, 3, 1, 2});
     return x_in + h;
 }
 
@@ -740,7 +742,7 @@ std::pair<torch::Tensor, torch::Tensor> quantize_nhwc(const torch::Tensor& x) {
     return {q.x_fp8.permute({0, 3, 1, 2}), q.scale};
 }
 bool quantizable_nhwc(const torch::Tensor& x) {
-    return x.dim() == 4 && x.is_contiguous(at::MemoryFormat::ChannelsLast) && !foxburrow::train::needs_grad({x})
+    return fb::rank(x) == 4 && fb::is_contiguous(x, at::MemoryFormat::ChannelsLast) && !foxburrow::train::needs_grad({x})
         && !foxburrow::train::StageThreadAutograd::active();
 }
 
@@ -773,30 +775,30 @@ struct UpsampleImpl : torch::nn::Module {
     // size — diffusers' `upsample_size` mechanism — keeps every output_block
     // concat aligned for any image divisible by 8 (not just 64).
     torch::Tensor forward(const torch::Tensor& x,
-                          const c10::optional<std::vector<int64_t>>& target_hw = c10::nullopt) {
+                          const c10::optional<plan::Shape>& target_hw = c10::nullopt) {
+        // (the target: the next skip's size, else twice x's)
+        const auto target = [&]() -> plan::Shape {
+            if (target_hw.has_value()) return *target_hw;
+            return {fb::dim(x, 2) * 2, fb::dim(x, 3) * 2};
+        };
         // A training step records the upsample with its own backward (one
         // launch on the channels-last gradient the convolution hands back).
-        if (foxburrow::train::needs_grad({x}) && x.dim() == 4) {
-            const std::int64_t out_h = target_hw.has_value() ? target_hw->at(0) : 2 * x.size(2);
-            const std::int64_t out_w = target_hw.has_value() ? target_hw->at(1) : 2 * x.size(3);
-            return conv->forward(foxburrow::train::nearest_upsample_recorded(x, out_h, out_w));
+        if (foxburrow::train::needs_grad({x}) && fb::rank(x) == 4) {
+            const auto size = target();
+            return conv->forward(foxburrow::train::nearest_upsample_recorded(x, size[0].value(), size[1].value()));
         }
         // An e4m3 shell (fp8_conv): the convolution reads x through the nearest mapping,
         // and the upsampled tensor never exists. (Its quantise scale is x's maximum, which
         // the upsampled tensor shares: nearest only repeats values.)
-        if (x.dim() == 4) {
-            const std::int64_t up_h = target_hw.has_value() ? target_hw->at(0) : 2 * x.size(2);
-            const std::int64_t up_w = target_hw.has_value() ? target_hw->at(1) : 2 * x.size(3);
-            if (!conv->fp8_int8() && quantizable_nhwc(x) && conv->fp8_forward_eligible(x, up_h, up_w)) {
+        if (fb::rank(x) == 4) {
+            const auto size = target();
+            if (!conv->fp8_int8() && quantizable_nhwc(x) && conv->fp8_forward_eligible(x, size[0], size[1])) {
                 const auto [values, scale] = quantize_nhwc(x);
-                return conv->forward_fp8(values, scale, {}, up_h, up_w);
+                return conv->forward_fp8(values, scale, {}, size[0], size[1]);
             }
         }
-        auto opts = torch::nn::functional::InterpolateFuncOptions().mode(torch::kNearest);
-        if (target_hw.has_value()) opts = opts.size(*target_hw);
-        else                       opts = opts.scale_factor(std::vector<double>{2.0, 2.0});
-        auto h = torch::nn::functional::interpolate(x, opts);
-        return conv->forward(h);
+        // (nearest to an explicit size: for twice x's, the same mapping as a scale factor of 2)
+        return conv->forward(fb::interpolate(x, target(), "nearest"));
     }
     foxburrow::nn::Conv2d conv{nullptr};
 };
@@ -831,9 +833,9 @@ torch::Tensor make_added_cond(
     int64_t crop_top, int64_t crop_left,
     int64_t target_h, int64_t target_w)
 {
-    const auto B = pooled.size(0);
-    auto flat = make_size_cond(pooled.device(), orig_h, orig_w, crop_top, crop_left, target_h, target_w)
-        .expand({B, -1});
+    const auto B = fb::dim(pooled, 0);
+    const auto flat_conditions = make_size_cond(pooled.device(), orig_h, orig_w, crop_top, crop_left, target_h, target_w);
+    auto flat = fb::expand(flat_conditions, {B, fb::dim(flat_conditions, -1)});
     // SDXL expects pooled in front: [pooled (1280), sincos (1536)] = 2816.
     auto pooled_f = pooled.to(torch::kFloat32);
     return torch::cat({pooled_f, flat}, /*dim=*/-1);
@@ -855,7 +857,7 @@ struct TimestepEmbedSequentialImpl : torch::nn::Module {
     void push_upsample(int channels);
 
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& emb, const torch::Tensor& context,
-                          const c10::optional<std::vector<int64_t>>& upsample_hw = c10::nullopt);
+                          const c10::optional<plan::Shape>& upsample_hw = c10::nullopt);
 
     torch::nn::ModuleList children_{nullptr};
 };
@@ -901,7 +903,7 @@ void TimestepEmbedSequentialImpl::push_upsample(int channels) {
 
 torch::Tensor TimestepEmbedSequentialImpl::forward(
     const torch::Tensor& x_in, const torch::Tensor& emb, const torch::Tensor& context,
-    const c10::optional<std::vector<int64_t>>& upsample_hw)
+    const c10::optional<plan::Shape>& upsample_hw)
 {
     auto h = x_in;
     for (auto& c : *children_) {
@@ -1184,9 +1186,9 @@ torch::Tensor SDXLUNetImpl::forward(
         // following output_block's concat aligns even for latents whose
         // dims aren't divisible by 8. The last block has no further skip
         // (and no upsample) → leave the target unset.
-        c10::optional<std::vector<int64_t>> up_hw;
+        c10::optional<plan::Shape> up_hw;
         if (!skips.empty())
-            up_hw = std::vector<int64_t>{skips.back().size(2), skips.back().size(3)};
+            up_hw = plan::Shape{fb::dim(skips.back(), 2), fb::dim(skips.back(), 3)};
         if (checkpointed(output_first + i)) {
             auto child = output_blocks[i];
             h = train::checkpoint_block("sdxl_output_block", *child, {h, emb, context},

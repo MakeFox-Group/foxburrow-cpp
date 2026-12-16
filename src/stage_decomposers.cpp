@@ -825,12 +825,8 @@ public:
         const auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
         if (!prepared || !req.prepared_prompts)
             throw std::logic_error("CLIP resource plan preceded CPU preparation");
-        return cached_resource_plans(card.uuid() + ":" + req.prepared_sdxl->commitment()
-            + ":clip-stream=" + std::to_string(runtime_tuning().stream_always("sdxl_clip"))
-            + ":prefetch=" + std::to_string(dispatcher_for_generate()->defaults().prefetch_depth)
-            + ":prefetch-override=" + std::to_string(runtime_tuning().prefetch_depth_override), [&] {
-            return sdxl_text_resource_plans(*prepared, *req.prepared_prompts, card, keep_set(card));
-        });
+        // (plan_stage keys and remembers it: plan_cache.hpp)
+        return sdxl_text_resource_plans(*prepared, *req.prepared_prompts, card, keep_set(card));
     }
     void run(Lane& lane, foxburrow::StageBus&) override {
         auto gj = generate_job_for(*this);

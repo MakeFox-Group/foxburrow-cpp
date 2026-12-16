@@ -489,47 +489,87 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     const PreparedSdxlPrompts& prompts, const Gpu& card, const std::vector<ContentKey>& components) {
     if (!prepared.checkpoint || !prepared.checkpoint->clip_l || !prepared.checkpoint->clip_g)
         throw std::logic_error("CLIP resource plan preceded host weights");
-    StageResourcePlan plan;
-    plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
-    plan.retained_components = components;
-    ClipStorageTrace trace(plan, prepared, card);
-    for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
-    plan.activation_bytes = trace.memory.peak_bytes();
-    plan.workspace_reuse_bytes = trace.memory.graph_pool_bytes();
-    plan.complete = prepared.baked || prepared.stack.empty();
-    std::vector<StageResourcePlan> alternatives;
-    // Resident unless the INI opts in to streaming (see the VAE note above).
-    if (!runtime_tuning().stream_always("sdxl_clip")) { alternatives.push_back(plan); return alternatives; }
-    ModuleLayout left, right;
-    {
-        ShapeModuleConstructionScope shape;
-        // One representative layer per fixed SDXL encoder architecture; do
-        // not construct both complete encoders on the scheduler's CPU path.
-        CLIPLEncoderLayer l(768, 12, 3072);
-        CLIPGResBlock g(1280, 20, 5120);
-        left = module_layout(*l, prepared.inference_dtype);
-        right = module_layout(*g, prepared.inference_dtype);
-    }
+    plan::PlanRequest request{plan::PlanKey("sdxl", "text_encode", card.cuda_index(),
+                                            fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))};
+    auto& key = request.key;
+    // The encoders' layouts and dtype, whether the stack is baked, which alternatives exist, and the prompts'
+    // structure: every chunk is 77 tokens, so the structure is the chunk counts and, per chunk, whether it
+    // carries textual-inversion overrides and whether its emphasis reads the token rows. Never the text.
+    plan::LayoutHash left, right;
+    left.add(*prepared.checkpoint->clip_l);
+    right.add(*prepared.checkpoint->clip_g);
+    key.layout("clip_l", left.value()).layout("clip_g", right.value());
+    key.count("dtype", static_cast<std::int64_t>(prepared.inference_dtype));
+    key.flag("complete", prepared.baked || prepared.stack.empty());
+    const bool streamed = runtime_tuning().stream_always("sdxl_clip");
     const auto* dispatcher = dispatcher_for_generate();
     const auto forced_depth = runtime_tuning().prefetch_depth_override;
     const int maximum_depth = forced_depth > 0 ? forced_depth
         : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
-    for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
-        auto streamed = plan;
-        streamed.streamed = true;
-        streamed.prefetch_depth = depth;
-        streamed.representation += ":stream=" + std::to_string(depth);
-        for (auto& key : streamed.retained_components) key = sdxl_clip_streamed_key(key);
-        streamed.resident_weights_bytes -= trace.block_resident_bytes;
-        streamed.initial_h2d_bytes -= trace.block_initial_upload;
-        streamed.h2d_bytes_per_forward = trace.block_stage_upload;
-        streamed.streaming_layouts = {{"clip-l-layer", left.hash, left.bytes},
-                                     {"clip-g-layer", right.hash, right.bytes}};
-        streamed.streaming_ring_bytes = checked_resource_mul(
-            checked_resource_add(left.bytes, right.bytes), static_cast<std::size_t>(depth + 1));
-        alternatives.push_back(std::move(streamed));
+    key.flag("stream_always", streamed).count("prefetch_depth", maximum_depth).flag("prefetch_forced", forced_depth > 0);
+    key.count("prompts", static_cast<std::int64_t>(prompts.by_text.size()));
+    std::size_t index = 0;
+    for (const auto& [text, prompt] : prompts.by_text) {
+        (void)text;
+        const auto name = "prompt." + std::to_string(index++);
+        key.count(name + ".chunks", static_cast<std::int64_t>(prompt.clip_l.size()));
+        for (std::size_t i = 0; i < prompt.clip_l.size(); ++i) {
+            const auto chunk = name + "." + std::to_string(i);
+            key.count(chunk + ".tokens", static_cast<std::int64_t>(prompt.clip_l[i].tokens.size()))
+               .flag(chunk + ".l_overrides", !prompt.clip_l[i].overrides.empty())
+               .flag(chunk + ".l_rows", emphasis_reads_token_rows(prompt.clip_l[i].weights));
+            if (i < prompt.clip_g.size())
+                key.count(chunk + ".g_tokens", static_cast<std::int64_t>(prompt.clip_g[i].tokens.size()))
+                   .flag(chunk + ".g_overrides", !prompt.clip_g[i].overrides.empty())
+                   .flag(chunk + ".g_rows", emphasis_reads_token_rows(prompt.clip_g[i].weights));
+        }
     }
-    return alternatives;
+    // (a hand-written simulation, not a trace: the exact tier, until §9 moves it onto the traced encoder)
+    request.templated = false;
+    request.finish = [&](std::vector<StageResourcePlan>& plans) {
+        for (auto& plan : plans) {
+            plan.retained_components = components;
+            if (plan.streamed) for (auto& k : plan.retained_components) k = sdxl_clip_streamed_key(k);
+        }
+    };
+    request.trace = [&](std::span<const plan::Dim>) {
+        StageResourcePlan plan;
+        plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
+        ClipStorageTrace trace(plan, prepared, card);
+        for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
+        plan.activation_bytes = trace.memory.peak_bytes();
+        plan.workspace_reuse_bytes = trace.memory.graph_pool_bytes();
+        plan.complete = prepared.baked || prepared.stack.empty();
+        std::vector<plan::PlanDraft> alternatives;
+        // Resident unless the INI opts in to streaming (see the VAE note above).
+        if (!streamed) { alternatives.push_back(plan::PlanDraft{plan}); return alternatives; }
+        ModuleLayout left_layer, right_layer;
+        {
+            ShapeModuleConstructionScope shape;
+            // One representative layer per fixed SDXL encoder architecture; do
+            // not construct both complete encoders on the scheduler's CPU path.
+            CLIPLEncoderLayer l(768, 12, 3072);
+            CLIPGResBlock g(1280, 20, 5120);
+            left_layer = module_layout(*l, prepared.inference_dtype);
+            right_layer = module_layout(*g, prepared.inference_dtype);
+        }
+        for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+            auto copy = plan;
+            copy.streamed = true;
+            copy.prefetch_depth = depth;
+            copy.representation += ":stream=" + std::to_string(depth);
+            copy.resident_weights_bytes -= trace.block_resident_bytes;
+            copy.initial_h2d_bytes -= trace.block_initial_upload;
+            copy.h2d_bytes_per_forward = trace.block_stage_upload;
+            copy.streaming_layouts = {{"clip-l-layer", left_layer.hash, left_layer.bytes},
+                                      {"clip-g-layer", right_layer.hash, right_layer.bytes}};
+            copy.streaming_ring_bytes = checked_resource_mul(
+                checked_resource_add(left_layer.bytes, right_layer.bytes), static_cast<std::size_t>(depth + 1));
+            alternatives.push_back(plan::PlanDraft{std::move(copy)});
+        }
+        return alternatives;
+    };
+    return plan::plan_stage(request);
 }
 
 }  // namespace foxburrow

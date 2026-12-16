@@ -2,7 +2,7 @@
 (analyse.py, prove.py). Format: include/foxburrow/meta_allocation_trace.hpp, PlanStructureScope."""
 import hashlib, os, pickle, re, tempfile
 
-PARSER_VERSION = 2   # (part of the cache key: raise it whenever parse() changes)
+PARSER_VERSION = 3   # (part of the cache key: raise it whenever parse() changes)
 
 class Trace:
     """One trace of a build. ops: operator names with "A" and "F<n>" for allocations and frees (the
@@ -47,7 +47,9 @@ def parse(path):
         elif raw.startswith("E "):
             _, peak, pool = raw.split()
             current.peak, current.pool = int(peak), int(pool)
-            current.signature = hash(tuple(current.ops))
+            # (stable across processes: Python's own string hash is randomised per process, and these
+            # traces are cached and compared across runs)
+            current.signature = hashlib.blake2b("\x1f".join(current.ops).encode(), digest_size=8).hexdigest()
         elif raw[0] == "a" or raw[0] == "r":
             asked, charged = (int(v) for v in raw[1:].split(";")[0].split("/"))
             # The number its free names: the Meta allocator counts from 1 (lora.cpp, the count is

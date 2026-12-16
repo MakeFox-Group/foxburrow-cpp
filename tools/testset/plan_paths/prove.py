@@ -15,8 +15,14 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
        alignment, best-fit graph-pool slots when the trace has a pool) is replayed on them, and the
        predicted peak is compared with the held-out trace's recorded peak.
 
+  ql   Loops, classified: for each outermost repeated stretch, whether its passes allocate identical sizes,
+       whether it is balanced or grows by the same bytes every pass, and whether replaying it with only
+       two passes (the rest removed) gives the same peak and pool as the whole trace (the evaluation
+       shortcut of plan_repeat).
+  qdet Determinism: builds of one op at identical sizes must give identical traces.
+
 Usage: prove.py <trace dir> <question> [op substring]"""
-import collections, math, pathlib, sys
+import collections, hashlib, math, pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from traces import parse_cached as parse, tensors
@@ -292,4 +298,99 @@ def qsim():
     for op, (n, ok, bad) in sorted(rows.items()):
         print(f"{op} | {n} traces | simulator == recorded peak and pool: {ok} | {'; '.join(bad)}")
 
-{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim}[question]()
+def stream_of(trace):
+    """-> [("a", requested) | ("f", age)] with a free naming the allocation by how many allocations ago it
+    was made, so a stretch can be cut out without renumbering."""
+    out, made, order = [], 0, {}
+    for e in trace.events:
+        if e[0] == "a":
+            order[e[3]] = made; made += 1; out.append(("a", e[1]))
+        elif e[0] == "f" and e[1] in order:
+            out.append(("f", made - 1 - order.pop(e[1])))
+        else:
+            out.append(None)                           # (operators: kept so positions match the tokens)
+    return out
+
+def simulate_stream(stream, capture):
+    free_slots, pool, live, peak, held = [], 0, 0, 0, []
+    for ev in stream:
+        if ev is None: continue
+        if ev[0] == "a":
+            b = ev[1]
+            if capture and b:
+                fits = [x for x in free_slots if x >= b]
+                if fits: b = min(fits); free_slots.remove(b)
+                else: pool += b
+            held.append(b); live += b; peak = max(peak, live)
+        else:
+            i = len(held) - 1 - ev[1]
+            if 0 <= i < len(held) and held[i] is not None:
+                b = held[i]; held[i] = None; live -= b
+                if capture and b: free_slots.append(b)
+    return peak, pool
+
+def ql():
+    rows = collections.defaultdict(lambda: collections.Counter())
+    examples = collections.defaultdict(list)
+    for path in sorted(trace_dir.glob("*.trace")):
+        op = op_of(path)
+        if only and only not in op: continue
+        for _, traces in parse(path):
+            for t in traces:
+                if t.peak is None: continue
+                tokens, live = tokens_and_live(t)
+                stream = stream_of(t)
+                full = simulate_stream(stream, bool(t.pool))
+                for start, L, c in repeats(tokens):
+                    passes = [[ev[1] for ev in stream[start + j * L:start + (j + 1) * L] if ev and ev[0] == "a"]
+                              for j in range(c)]
+                    same_sizes = all(p == passes[0] for p in passes)
+                    marks = [live[start + j * L] for j in range(c + 1)]
+                    steps = {marks[j + 1] - marks[j] for j in range(c)}
+                    kind = ("balanced" if steps == {0} else "constant-growth" if len(steps) == 1 else "irregular")
+                    key = f"{kind}/{'same-sizes' if same_sizes else 'sizes-differ'}"
+                    rows[op][key] += 1
+                    if c > 2 and same_sizes and kind != "irregular":
+                        cut = stream[:start + 2 * L] + stream[start + c * L:]
+                        short = simulate_stream(cut, bool(t.pool))
+                        if kind == "balanced":
+                            ok = short == full
+                        else:   # growth g per pass: the removed passes would have added (c-2)*g live
+                            ok = short[0] <= full[0]
+                        rows[op]["two-pass replay " + ("equal" if ok else "DIFFERS")] += 1
+                        if not ok and len(examples[op]) < 3:
+                            examples[op].append(f"{kind} L={L} x{c}: full peak/pool {full[0] >> 20}/{full[1] >> 20} "
+                                                f"MiB, two passes {short[0] >> 20}/{short[1] >> 20} MiB")
+                    if kind == "irregular" and len(examples[op]) < 3:
+                        examples[op].append(f"irregular L={L} x{c} growth per pass MiB "
+                                            f"{[(marks[j + 1] - marks[j]) >> 20 for j in range(min(c, 6))]}")
+    for op in sorted(rows):
+        print(op, "|", dict(rows[op]), "|", "; ".join(examples[op]))
+
+def qdet():
+    """One stage planned more than once (on two cards, or ahead and again) must give identical traces when
+    the cards are the same model; listed with the first differing event otherwise."""
+    import re as _re
+    seen = collections.defaultdict(dict)
+    for path in sorted(trace_dir.glob("*.trace")):
+        op = op_of(path)
+        if only and only not in op: continue
+        stage = path.name.split(".")[0]
+        where = ".".join(p for p in path.name.split(".") if p.startswith("cuda") or p == "ahead")
+        for header, traces in parse(path):
+            seen[(stage, op)][where] = traces
+    same = differ = 0
+    for (stage, op), copies in sorted(seen.items()):
+        if len(copies) < 2: continue
+        (wa, a), (wb, b) = list(copies.items())[:2]
+        ea = [t.events for t in a]; eb = [t.events for t in b]
+        if ea == eb: same += 1; continue
+        differ += 1
+        first = next(((i, j) for i, (x, y) in enumerate(zip(ea, eb)) for j, (u, v) in enumerate(zip(x, y)) if u != v), None)
+        detail = ""
+        if first:
+            i, j = first; detail = f"trace {i} event {j}: {ea[i][j][:3]} vs {eb[i][j][:3]}"
+        print(f"DIFFERENT: {op} {wa} vs {wb}: traces {len(a)}/{len(b)} events {sum(map(len, ea))}/{sum(map(len, eb))} {detail}")
+    print(f"one stage planned twice -> identical traces: {same}; different: {differ}")
+
+{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet}[question]()

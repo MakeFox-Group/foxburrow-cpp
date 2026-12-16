@@ -38,6 +38,15 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     allocation is `align512(elements x item size)`; Q-A compares with that.
   - **The sampling loop is visible in the trace:** the 12-step SDXL denoise (xavier_v10, 768 high) repeats
     one stretch of 26,696 events 11 times; the 12th step differs from the others (Q-D).
+  - **Settings that leave a trace identical, event for event** (SDXL denoise, xavier_v10 640x768, 53,902
+    events): CFG 4 against CFG 1, no negative prompt against a short one, and the base pass of a job with
+    hires against one without. Longer prompts, BREAK and AND change the trace (more text chunks or
+    conditionings), as the key's structure has them. (An earlier comparison said these differed; that was
+    the analysis tool hashing with Python's per-process randomised string hash. Fixed: signatures are now
+    stable digests.)
+  - **The allocator replay is exact:** `prove.py qsim` replays the engine's Meta allocator (512 alignment,
+    best-fit graph-pool slots, lora.cpp) from the traced sizes and gets every SDXL denoise trace's recorded
+    peak and pool to the byte (all ops: being run).
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
 

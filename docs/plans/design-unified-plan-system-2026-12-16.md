@@ -187,26 +187,31 @@ Last 150k queue rows, finished jobs, read 2026-12-16.
 ## 2. Research and measurements behind the design
 
 ### The science the design is built from
+Numbers in brackets are the Sources list at the end of this file.
+
 | Idea | Source | Where it is used here |
 |---|---|---|
-| Symbolic shapes: trace once with sizes as symbols; guards record shape-dependent decisions; other shapes are evaluated | PyTorch `ShapeEnv` (torch.compile dynamic shapes); TVM Relax (2023); SoD2 (ASPLOS 2024, covers Stable Diffusion) | §3, §5.1-5.4 |
-| Per-operator memory as symbolic expressions | BladeDISC++ (2024) | §5.4 |
-| Concolic execution: run the program on real values while carrying symbolic expressions beside them, recording a path condition at each branch | DART (Godefroid, Klarlund, Sen, PLDI 2005) | §3: the trace is concrete, the formulas ride beside it |
-| 0/1 specialisation: sizes 0 and 1 are constants, symbols are assumed ≥ 2, which removes almost all broadcasting and contiguity guards | PyTorch dynamic shapes | §4 S3 |
-| Value ranges and modular facts about symbols, used to prove a guard always true and drop it | PyTorch `ValueRanges`; TVM `arith::Analyzer` (ConstIntBound, ModularSet) | §5.1 |
-| Translation validation: check each produced result against the source, in place of proving the producer correct | Pnueli, Siegel, Singerman (TACAS 1998) | §4 S5-S7 |
-| Differential testing of each operator rule against the real library | standard compiler-testing practice | §12 |
-| Keep size-dependent loops and branches INSIDE the compiled program; specialising and guarding instead "has to recompile whenever the size changes", and unrolled loops grow with the iteration count | PyTorch control flow operators (`cond`, `while_loop`, `scan`); Tempo (2025: loop and if nodes with symbolic bounds) | §5.2a |
-| Split the program where shapes stop being predictable into regions analysed independently | SoD2 §4.3 | §5.2a regions |
-| Grow a branch's other side the first time it is taken, attached where the paths part (trace trees) | Gal and Franz 2006; TraceMonkey 2009 | §5.2a arms |
-| A fixed limit on specialised versions, then the slow correct path | PyTorch `recompile_limit` (8 per function, 256 overall, then uncompiled); inline caches (4-8, then the generic path) | §5.6 |
-| The peak comes from replaying the allocator over the trace, not from a closed formula: formula-only estimates miss allocator behaviour | xMem (2025), VeritasEst (2025): best-fit allocator simulation over a recorded trace, 5-10% error; SoD2 §4.4.1: the memory plan is generated at run time once sizes are known | §5.4 evaluate |
+| Symbolic shapes: trace once with sizes as symbols; guards record shape-dependent decisions; other shapes are evaluated | PyTorch `ShapeEnv` / dynamic shapes [1]; TVM Relax, symbolic shapes and symbolic memory planning (2023) [2]; SoD2, covers Stable Diffusion (ASPLOS 2024) [3] | §3, §5.1-5.4 |
+| Per-operator memory as symbolic expressions | BladeDISC++ (NeurIPS 2024 workshop) [4] | §5.4 |
+| Concolic execution: run on real values while carrying symbolic expressions beside them, recording a path condition at each branch | DART (Godefroid, Klarlund, Sen, PLDI 2005) [5] | §3: the trace is concrete, the formulas ride beside it |
+| 0/1 specialisation: sizes 0 and 1 are constants, symbols are assumed ≥ 2 | PyTorch dynamic shapes [1], [6] | §4 S3 |
+| Value ranges and modular facts about symbols, used to prove a guard always true and drop it | PyTorch `ValueRanges` [1]; TVM `arith::Analyzer` (ConstIntBound, ModularSet) [7] | §5.1 |
+| Translation validation: check each produced result against the source instead of proving the producer correct | Pnueli, Siegel, Singerman (TACAS 1998) [8] | §4 S5-S7 |
+| Differential testing of each operator rule against the real library | standard compiler-testing practice (as in [8]) | §12 |
+| Keep size-dependent loops and branches INSIDE the program; specialising and guarding "has to recompile whenever the size changes", and unrolled loops grow with the iteration count | PyTorch control-flow operators (`cond`, `while_loop`, `scan`) [9]; Tempo (2025: loop and if nodes with symbolic bounds) [10] | §5.2a |
+| Split the program where shapes stop being predictable into regions analysed independently | SoD2 §4.3 [3] | §5.2a regions |
+| Grow a branch's other side the first time it is taken, attached where the paths part | trace trees: Gal and Franz (2006) [11]; TraceMonkey (PLDI 2009) [12] | §5.2a arms |
+| A fixed limit on specialised versions, then the slow correct path | PyTorch `recompile_limit` (8 per function, then uncompiled) [13]; polymorphic inline caches (Hölzle, Chambers, Ungar, ECOOP 1991) [14] | §5.6 |
+| The peak comes from replaying the allocator over the trace, not from a closed formula | xMem (2025) [15] and VeritasEst (2025) [16]: allocator simulation over a recorded trace, 5-10% error; SoD2 §4.4.1 [3]: the memory plan is generated at run time once sizes are known | §5.4 evaluate |
+| A shape-only run of a diffusion model predicts its memory, because operator order and tensor shapes are set by the architecture and the shape, not the prompt | Xema (2026) [17]: one shape-only execution per (model, H, W, frames) template, planned offline, kept in a plan table the serving runtime reads | §3. Xema confirms the premise; it plans each template separately and does not handle a shape it has not planned, which is the gap this design's formulas close |
+| Estimators that do not replay the real code under-estimate | 2026 comparison of Horus (analytic), PyTorch FakeTensor and GPUMemNet (learned) [18]: FakeTensor "consistently underestimates" (P50 error 1.16 GB, P99 6.82 GB over 2,030 models) because it misses allocator reservations and intermediate buffers; learned estimators fail on unseen layers | §3: the design traces the engine's real code with its own Meta kernels and allocator hook, and replays the graph-pool simulation, rather than estimate from a model description |
+| Static address planning can beat the caching allocator (58-89% utilisation on diffusion) | Xema [17] | not used: §10, static offset planning changes the arena's behaviour, which is outside this design |
 
 Rejected by the owner, and absent from this design: buckets (vLLM, SGLang, NVIDIA CUDA Graph guidance) and
-planning at an upper bound (Nimble, TensorRT profiles, ExecuTorch). Both reserve more than the job needs.
+planning at an upper bound (Nimble [20], TensorRT profiles, ExecuTorch). Both reserve more than the job needs.
 
 ### Tiled decoding: nobody publishes a memory model, so the design has its own
-Searched 2026-12-16: ComfyUI and diffusers set a fixed tile size by hand, ComfyUI-TiledDiffusion picks one from
+Searched 2026-12-16 [19]: ComfyUI and diffusers set a fixed tile size by hand, ComfyUI-TiledDiffusion picks one from
 a table by VRAM size, and others decode whole and tile after an out-of-memory error. None predicts the memory
 of a tiled decode. The engine already does better (it traces the real tiled decode, candidate by candidate),
 and §5.8 turns that into a model evaluated per job.
@@ -689,21 +694,32 @@ Every family is correct at every step: a family not yet moved is served by the e
   current build reserves for the same job.
 
 ## Sources
-- PyTorch control flow operators: https://docs.pytorch.org/docs/main/higher_order_ops/index.html ;
-  recompilation limits:
-  https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html
-- Tempo (2025): https://arxiv.org/abs/2501.05408 ; xMem (2025): https://arxiv.org/abs/2510.21048 ;
-  VeritasEst (2025): https://arxiv.org/abs/2504.03887 ; DLCB (2026): https://arxiv.org/abs/2610.10547
-- Trace trees: Gal and Franz, "Incremental Dynamic Code Generation with Trace Trees" (2006); TraceMonkey (PLDI 2009)
-- Tiled decoding elsewhere: https://docs.comfy.org/built-in-nodes/VAEDecodeTiled ,
-  https://huggingface.co/docs/diffusers/optimization/memory
-- PyTorch dynamic shapes and 0/1 specialisation:
-  https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html ,
-  https://docs.pytorch.org/docs/main/compile/dynamic_shapes_zero_one_specialization.html
-- TVM Relax: https://arxiv.org/abs/2311.02103 ; TVM arith Analyzer:
-  https://tvm.apache.org/docs/reference/api/doxygen/analyzer_8h_source.html
-- SoD2 (ASPLOS 2024): https://arxiv.org/abs/2403.00176 ; BladeDISC++: https://arxiv.org/abs/2412.16985
-- DART (PLDI 2005): https://web.eecs.umich.edu/~weimerw/590/reading/p213-godefroid.pdf
-- Translation validation (TACAS 1998): https://doi.org/10.1007/BFb0054170
-- Nimble (MLSys 2021), the upper-bound approach not used:
-  https://proceedings.mlsys.org/paper_files/paper/2021/file/5b47430e24a5a1f9fe21f0e8eb814131-Paper.pdf
+1. PyTorch dynamic shapes (ShapeEnv, guards, ValueRanges, 0/1 specialisation):
+   https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_dynamic_shapes.html
+2. TVM Relax: Composable Abstractions for End-to-End Dynamic Machine Learning (2023): https://arxiv.org/abs/2311.02103
+3. SoD2: Statically Optimizing Dynamic Deep Neural Network Execution (ASPLOS 2024): https://arxiv.org/abs/2403.00176
+4. BladeDISC++: Memory Optimizations Based On Symbolic Shape (2024): https://arxiv.org/abs/2412.16985
+5. DART: Directed Automated Random Testing (PLDI 2005): https://web.eecs.umich.edu/~weimerw/590/reading/p213-godefroid.pdf
+6. PyTorch 0/1 specialisation: https://docs.pytorch.org/docs/main/compile/dynamic_shapes_zero_one_specialization.html
+7. TVM arith Analyzer: https://tvm.apache.org/docs/reference/api/doxygen/analyzer_8h_source.html
+8. Pnueli, Siegel, Singerman, Translation Validation (TACAS 1998): https://doi.org/10.1007/BFb0054170
+9. PyTorch control-flow operators: https://docs.pytorch.org/docs/main/higher_order_ops/index.html
+10. Tempo (2025): https://arxiv.org/abs/2501.05408
+11. Gal and Franz, Incremental Dynamic Code Generation with Trace Trees (UC Irvine, 2006):
+    https://static.aminer.org/pdf/PDF/000/286/022/profile_driven_generation_of_trace_samples.pdf
+12. Gal et al., Trace-based Just-in-Time Type Specialization for Dynamic Languages (PLDI 2009):
+    https://doi.org/10.1145/1542476.1542528
+13. PyTorch recompilation limits:
+    https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html
+14. Hölzle, Chambers, Ungar, Polymorphic Inline Caches (ECOOP 1991): https://doi.org/10.1007/BFb0057013 ,
+    https://jnamaral.github.io/CDOL/papers/HolzleECOOP91.pdf
+15. xMem (2025): https://arxiv.org/abs/2510.21048
+16. VeritasEst (2025): https://arxiv.org/abs/2504.03887
+17. Xema: Efficient Diffusion Serving through Fine-Grained Memory Management and Auto-Configuration (2026):
+    https://arxiv.org/abs/2607.11136
+18. GPU Memory and Utilization Estimation for Training-Aware Resource Management (2026):
+    https://arxiv.org/abs/2602.17817
+19. Tiled decoding elsewhere (no memory model): https://docs.comfy.org/built-in-nodes/VAEDecodeTiled ,
+    https://huggingface.co/docs/diffusers/optimization/memory
+20. Nimble (MLSys 2021), the upper-bound approach not used:
+    https://proceedings.mlsys.org/paper_files/paper/2021/file/5b47430e24a5a1f9fe21f0e8eb814131-Paper.pdf

@@ -54,7 +54,7 @@ plan::PlanDraft ltx_vae_plan_draft(const LtxVaeShape& shape, const Gpu& card, co
     plan.tile_width = tiling.tile; plan.tile_height = tiling.tile; plan.tile_frames = tiling.frames;
     MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
     MetaAllocationTraceScope trace(512, true);
-    auto& model = *shape.model;
+    auto& model = *shape.model.ptr();   // (the module is shared: its planning forward is not const)
     torch::Tensor output;
     if (encode) {
         output = ltx_encode_guide(model, input, base_guide);

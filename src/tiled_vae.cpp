@@ -58,7 +58,6 @@ struct AxisFeathers {
     }
 };
 
-
 // Generic tiled decode core, parameterized on the VAE decode call.
 //   tile_batch > 1: pack multiple tiles into the batch dim and call decode_fn
 //   once per group. Trade: VRAM for fewer kernel launches and one weight read
@@ -123,7 +122,7 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
     auto weights = torch::zeros({1, 1, Hi, Wi}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
 
     // Rectangular feather sized to the ACTUAL (tile_h × tile_w) tile. Every
-    // emitted tile is exactly this size because compute_starts shifts the
+    // emitted tile is exactly this size because tile_starts (tile_starts.hpp) shifts the
     // last tile back to fit (the start clamps to extent-tile, never past).
     const AxisFeathers feather_h(tile_h * image_scale, overlap * image_scale, device);
     const AxisFeathers feather_w(tile_w * image_scale, overlap * image_scale, device);

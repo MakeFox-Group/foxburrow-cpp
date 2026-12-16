@@ -16,7 +16,8 @@ namespace foxburrow {
 inline std::vector<std::int64_t> tile_starts(std::int64_t extent, std::int64_t tile,
                                              std::int64_t overlap, std::int64_t min_stride) {
     std::vector<std::int64_t> starts;
-    const std::int64_t stride = std::max(min_stride, tile - overlap);
+    // (at least 1: a stride of 0 would never reach the edge)
+    const std::int64_t stride = std::max<std::int64_t>({1, min_stride, tile - overlap});
     for (std::int64_t s = 0; s < extent; s += stride) {
         if (s + tile >= extent) {
             starts.push_back(std::max<std::int64_t>(0, extent - tile));

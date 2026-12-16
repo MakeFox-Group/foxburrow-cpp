@@ -24,7 +24,7 @@ using torch::indexing::Slice;
 
 torch::Tensor rms_norm_affine(const torch::Tensor& x, const torch::Tensor& w, double eps) {
     auto f = x.to(torch::kFloat32);
-    auto n = f * torch::rsqrt(reduce_fp32(f.pow(2), static_cast<int>(f.dim()) - 1, Fp32Reduction::Mean, true) + eps);
+    auto n = f * torch::rsqrt(reduce_fp32(f.pow(2), static_cast<int>(fb::rank(f)) - 1, Fp32Reduction::Mean, true) + eps);
     if (w.defined() && fb::numel(w) > 0) n = n * w.to(torch::kFloat32);
     return n.to(x.scalar_type());
 }
@@ -413,7 +413,7 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
                                 .to(torch::kCPU).contiguous();
                 gs = foxburrow::int8cr::convrot_group_from_json(
                     reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
-                    static_cast<std::size_t>(blob.numel()), base);
+                    static_cast<std::size_t>(fb::numel(blob).value()), base);
             }
             l->use_int8_convrot(upload_h3_vae_weight(f.materialize(base + ".weight"), device),
                                 upload_h3_vae_weight(f.materialize(base + ".weight_scale").to(torch::kFloat32), device), gs);

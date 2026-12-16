@@ -45,6 +45,11 @@ void stash_all(std::initializer_list<std::string_view> ops, const Shape& shape) 
 void stash_all(std::initializer_list<std::string_view> ops, const Dim& d) {
     for (const auto op : ops) stash_dim(op, d);
 }
+// (narrow(self, dim, start, length) and slice(self, dim, start, end, step): the bounds are arguments 2 and 3)
+void stash_bounds(std::string_view op, const Dim& first, const Dim& second) {
+    stash_dim(op, first, 2);
+    stash_dim(op, second, 3);
+}
 
 // The Dim of a traced value: symbolic over `atom` inside a recording trace, else the plain number.
 Dim atom_dim(PlanTrace* trace, std::int64_t value, AtomRef atom) {
@@ -173,16 +178,13 @@ at::Tensor repeat(const at::Tensor& t, const Shape& repeats) {
 }
 
 at::Tensor narrow(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& length) {
-    stash_all({"aten::narrow"}, start);
-    stash_all({"aten::narrow"}, length);
-    stash_all({"aten::slice"}, start);
-    stash_all({"aten::slice"}, start + length);
+    stash_bounds("aten::narrow", start, length);
+    stash_bounds("aten::slice", start, start + length);
     return t.narrow(d, start.traced_value(), length.traced_value());
 }
 
 at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& end, std::int64_t step) {
-    stash_all({"aten::slice"}, start);
-    stash_all({"aten::slice"}, end);
+    stash_bounds("aten::slice", start, end);
     return t.slice(d, start.traced_value(), end.traced_value(), step);
 }
 

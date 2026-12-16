@@ -142,7 +142,7 @@ thread_local std::shared_ptr<PlanTrace::State> recording_state;
 
 // Shapes and scalars the Dim wrappers handed over (plan_rules.hpp), each for the operator it calls.
 struct StashedShape { std::string op; Shape shape; };
-struct StashedDim { std::string op; Dim dim; };
+struct StashedDim { std::string op; Dim dim; int position = -1; };
 thread_local std::vector<StashedShape> stashed_shapes;
 thread_local std::vector<StashedDim> stashed_dims;
 
@@ -744,13 +744,23 @@ Shape RuleCall::shape_argument(std::size_t i) {
 
 Dim RuleCall::dim_argument(std::size_t i) {
     const auto value = integer(i);
+    // (a stash naming this argument is this argument's: no other argument's value matters)
     for (auto it = stashed_dims.begin(); it != stashed_dims.end(); ++it) {
-        if (it->op != op || it->dim.traced_value() != value) continue;
+        if (it->op != op || it->position != static_cast<int>(i)) continue;
+        if (it->dim.traced_value() != value)
+            throw RuleUnsupported("the size stashed for argument " + std::to_string(i) + " is not its value");
+        Dim d = it->dim;
+        stashed_dims.erase(it);
+        return d;
+    }
+    for (auto it = stashed_dims.begin(); it != stashed_dims.end(); ++it) {
+        if (it->op != op || it->position >= 0 || it->dim.traced_value() != value) continue;
         for (std::size_t j = 0; j < inputs.size(); ++j)
             if (j != i && inputs[j].isInt() && inputs[j].toInt() == value)
                 throw RuleUnsupported("two integer arguments with the value of one stashed size");
         for (auto other = std::next(it); other != stashed_dims.end(); ++other)
-            if (other->op == op && other->dim.traced_value() == value && other->dim.expr() != it->dim.expr())
+            if (other->op == op && other->position < 0 && other->dim.traced_value() == value &&
+                other->dim.expr() != it->dim.expr())
                 throw RuleUnsupported("two stashed sizes with one value");
         Dim d = it->dim;
         stashed_dims.erase(it);
@@ -780,9 +790,9 @@ void stash_shape(std::string_view op, const Shape& shape) {
     stashed_shapes.push_back({std::string(op), shape});
 }
 
-void stash_dim(std::string_view op, const Dim& dim) {
+void stash_dim(std::string_view op, const Dim& dim, int position) {
     if (!recording_state || !dim.is_symbolic()) return;
-    stashed_dims.push_back({std::string(op), dim});
+    stashed_dims.push_back({std::string(op), dim, position});
 }
 
 void clear_stash() noexcept {

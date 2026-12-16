@@ -67,9 +67,10 @@ void apply_rule(RuleCall& call);
 
 // The Dim wrappers (§5.2) hand their Dims to the rule of the operator they call (`op`, e.g. "aten::view"),
 // which reads them where its integer list or integer argument has their values. Cleared when the outermost
-// operator ends.
+// operator ends. A Dim stashed with its argument `position` (the wrapper knows it: narrow's start is argument 2)
+// is read only there, whatever other arguments share its value (narrow's start equal to its length or dim).
 void stash_shape(std::string_view op, const Shape& shape);
-void stash_dim(std::string_view op, const Dim& dim);
+void stash_dim(std::string_view op, const Dim& dim, int position = -1);
 void clear_stash() noexcept;
 
 }  // namespace foxburrow::plan

@@ -294,7 +294,9 @@ int main(int argc, char** argv) {
     // LoRA workers apply nested parallelism limits only to their own threads.
     at::init_num_threads();
 
-    spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
+    // Every line carries its full date: the log appends across runs, and a time alone
+    // matches the same minute of every earlier day.
+    spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v");
     // StageProfile journal (redesign P1): every stage execution persists its
     // measured working set to data/profiles/, which is what the Planner's
     // cost model reads instead of static constants. Relative to the launch

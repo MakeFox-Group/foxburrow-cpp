@@ -736,6 +736,13 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   - The upscaler's sizes: height and width symbols (modulus the unshuffle factor), batch a key count. Its
     tile candidates (the longer side halved, or the override) and each candidate's tile-batch halvings are
     structure: keyed as lists, computed from the request's sizes outside the trace.
+- DONE (12-16) upscaler templated (the DESIGN entry above, acc62941 and f9b25151): ModelPlanSize and
+  ModelPlanBuilder; the four exact standalone builders wrap their plans in drafts_of; the upscaler's plan is
+  rrdbnet_tiled_forward itself under each alternative's scopes (its own replay deleted), then the clamp, the
+  flag and the encoder's copy as before; plan.forward_count starts at 0 (count_forwards adds the forward's).
+  The weight and loader reads go through the weight readers; realesrgan.cpp and upscaler_cache.cpp are S1
+  files. Also converted: MOSS latent_extent is one public rule (the decomposer's two copies and the warm
+  check's).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

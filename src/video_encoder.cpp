@@ -950,6 +950,9 @@ struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     int h = 0;
     int max_width = 0, max_height = 0;
     bool pooled = false, leased = false;
+    // (to be closed by the card's cleanup task: VideoEncoderPool::close_idle;
+    // a video that reuses it first cancels the close. Under the pool's mutex.)
+    bool closing = false;
     std::atomic<bool> healthy{true};
     // The arena's standing charge for what the driver allocated for this
     // session beyond its input surfaces (VmmSpace::charge_standing), given back
@@ -1065,9 +1068,11 @@ struct VideoEncoderPool {
     static void initialize(int device, int width, int height, int count);
     static bool supports(int device, int width, int height);
     static bool has_idle(int device, int width, int height);
-    // Closes the card's idle sessions that hold none of `videos` (width, height);
-    // an empty list closes them all.
+    // Marks for closing the card's idle sessions that hold none of `videos`
+    // (width, height); an empty list marks them all. close_marked closes them.
     static std::size_t close_idle(int device, const std::vector<std::pair<int, int>>& videos) noexcept;
+    static bool has_marked(int device) noexcept;
+    static std::size_t close_marked(int device) noexcept;
     static bool shutdown() noexcept;
 private:
     static Impl* open(const VideoEncodeParams& params, int device);
@@ -1395,6 +1400,7 @@ VideoEncoderPool::Impl* VideoEncoderPool::acquire(const VideoEncodeParams& param
                 selected = session;
         if (selected) {
             selected->leased = true;
+            selected->closing = false;   // (wanted again before its close ran)
         } else {
             const auto open_now = std::count_if(pool.sessions.begin(), pool.sessions.end(),
                 [device](const Impl* session) { return session->device_index == device; });
@@ -1478,24 +1484,51 @@ bool VideoEncoderPool::has_idle(int device, int width, int height) {
             && session->max_width >= width && session->max_height >= height) return true;
     return false;
 }
+// ONLY MARKED HERE, NEVER CLOSED: the caller is the scheduler, and a close
+// frees the session's frames, which waits for everything queued on its card.
+// A large LTX decode on the 5080 held the scheduler in that free for its whole
+// 58-89 s, five times in an afternoon (glucose, 2026-12-15). The card's own
+// cleanup task closes them (close_marked, from the daemon's tick); until then
+// each still counts toward the card's sessions, and a video may reuse it.
 std::size_t VideoEncoderPool::close_idle(int device, const std::vector<std::pair<int, int>>& videos) noexcept {
     auto& pool = instance();
-    std::vector<Impl*> idle;
+    std::lock_guard lock(pool.mutex);
+    std::size_t marked = 0;
+    for (auto* session : pool.sessions)
+        if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
+            && !session->closing
+            && std::none_of(videos.begin(), videos.end(), [&](const auto& video) {
+                   return session->max_width >= video.first && session->max_height >= video.second;
+               })) {
+            session->closing = true;
+            ++marked;
+        }
+    return marked;
+}
+bool VideoEncoderPool::has_marked(int device) noexcept {
+    auto& pool = instance();
+    std::lock_guard lock(pool.mutex);
+    return std::any_of(pool.sessions.begin(), pool.sessions.end(), [device](const Impl* session) {
+        return session->device_index == device && session->closing && !session->leased;
+    });
+}
+std::size_t VideoEncoderPool::close_marked(int device) noexcept {
+    auto& pool = instance();
+    std::vector<Impl*> marked;
     {
         std::lock_guard lock(pool.mutex);
+        if (pool.stopping) return 0;   // (shutdown closes what is left)
         for (auto* session : pool.sessions)
-            if (session->device_index == device && session->healthy.load(std::memory_order_acquire) && !session->leased
-                && std::none_of(videos.begin(), videos.end(), [&](const auto& video) {
-                       return session->max_width >= video.first && session->max_height >= video.second;
-                   }))
-                idle.push_back(session);
-        for (auto* session : idle) std::erase(pool.sessions, session);
+            if (session->device_index == device && session->closing && !session->leased)
+                marked.push_back(session);
+        for (auto* session : marked) std::erase(pool.sessions, session);
     }
     std::size_t closed = 0;
-    for (auto* session : idle) {
+    for (auto* session : marked) {
         if (close(session)) { ++closed; continue; }
         // (not closed now -- a capture in progress -- or quarantined: a
-        // quarantined one is not reused; one merely not closed goes back)
+        // quarantined one is not reused; one merely not closed goes back,
+        // still marked, for the next tick)
         if (session->healthy.load(std::memory_order_acquire) && session->pooled) {
             std::lock_guard lock(pool.mutex);
             pool.sessions.push_back(session);
@@ -1551,6 +1584,12 @@ std::size_t close_idle_video_encoders(int device) noexcept {
 std::size_t close_idle_video_encoders_fitting_none(int device,
                                                    const std::vector<std::pair<int, int>>& videos) noexcept {
     return VideoEncoderPool::close_idle(device, videos);
+}
+bool video_encoder_closes_pending(int device) noexcept {
+    return VideoEncoderPool::has_marked(device);
+}
+std::size_t close_marked_video_encoders(int device) noexcept {
+    return VideoEncoderPool::close_marked(device);
 }
 bool shutdown_video_encoder_pool() noexcept {
     return VideoEncoderPool::shutdown();

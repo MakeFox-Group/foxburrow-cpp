@@ -382,12 +382,17 @@ int main(int argc, char** argv) {
                     // External cleanup may flush an encoder. Run it on an
                     // owned task per device so neither allocation nor the
                     // event reaper waits for a different card's GPU work.
-                    if (a->has_deferred_releases() && !a->failed_completion() &&
+                    // (and the NVENC sessions the scheduler marked to close:
+                    // a close waits for the card's queued work, which the
+                    // scheduler must never do)
+                    if ((a->has_deferred_releases() || foxburrow::video_encoder_closes_pending(d))
+                        && !a->failed_completion() &&
                         !fb::VmmSpace::capture_gate_up() &&
                         !external_cleanup_running[d].exchange(true, std::memory_order_acq_rel)) {
                         try {
                             external_cleanup_tasks.start([a, d, &external_cleanup_running] {
                                 a->settle_deferred_releases();
+                                (void)foxburrow::close_marked_video_encoders(d);
                                 external_cleanup_running[d].store(false, std::memory_order_release);
                             });
                         } catch (...) {

@@ -3256,7 +3256,16 @@ void Gpu::start_pulse(int hang_seconds) {
             // never returns from it either)
             state->beat_started_ms.store(pulse_now_ms(), std::memory_order_release);
             cudaError_t error = cudaSetDevice(device);
-            if (error == cudaSuccess) error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            // THE GREATEST PRIORITY. A busy card is not a dead one: an LTX decode on the
+            // 5080 kept its launch queue full for 84 s, and a beat on an ordinary stream
+            // shared a hardware queue with it and waited behind that backlog for 31 s,
+            // so the card was taken offline mid-job (glucose, 2026-12-15). A beat on the
+            // highest-priority stream is dispatched ahead of all pending lower-priority
+            // work, so it answers whenever the card can still run anything.
+            int least_priority = 0, greatest_priority = 0;
+            if (error == cudaSuccess) error = cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority);
+            if (error == cudaSuccess)
+                error = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest_priority);
             if (error == cudaSuccess) error = cudaMalloc(&bytes, 4096);
             state->beat_started_ms.store(0, std::memory_order_release);
             if (error != cudaSuccess) {

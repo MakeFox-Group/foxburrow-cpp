@@ -17,6 +17,7 @@
 // Multi-arch: compiled for sm_89 and sm_120 (see CMAKE_CUDA_ARCHITECTURES),
 // though NVFP4 only runs where has_nvfp4_tensorcores() is true (Blackwell).
 
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include <algorithm>
@@ -170,12 +171,14 @@ __global__ void pack_kernel(const __nv_bfloat16* __restrict__ x,
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
 quant_activation_cuda(const at::Tensor& x_bf16) {
     if (x_bf16.is_meta()) {
-        const auto width = x_bf16.size(-1);
-        const auto input = x_bf16.reshape({-1, width}).contiguous();
-        const auto rows = input.size(0), blocks = width / 16;
-        const auto packed = at::empty({rows, width / 2}, input.options().dtype(at::kByte));
-        const auto scales = at::empty({rows, blocks}, input.options().dtype(c10::kFloat8_e4m3fn));
-        const auto amax = at::empty({rows, blocks}, input.options().dtype(at::kFloat));
+        // (sizes as Dims: formulas inside a PlanTrace, plain numbers otherwise)
+        const auto width = fb::dim(x_bf16, -1);
+        const auto rows = foxburrow::plan::floordiv(fb::numel(x_bf16), width);
+        const auto blocks = foxburrow::plan::floordiv(width, 16);
+        const auto input = fb::reshape(x_bf16, {rows, width}).contiguous();
+        const auto packed = fb::empty({rows, foxburrow::plan::floordiv(width, 2)}, input.options().dtype(at::kByte));
+        const auto scales = fb::empty({rows, blocks}, input.options().dtype(c10::kFloat8_e4m3fn));
+        const auto amax = fb::empty({rows, blocks}, input.options().dtype(at::kFloat));
         const auto global = at::empty({1}, input.options().dtype(at::kFloat));
         const auto bits = at::zeros({1}, input.options().dtype(at::kInt));
         return {packed, scales, global};

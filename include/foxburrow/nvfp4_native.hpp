@@ -24,6 +24,9 @@ std::shared_ptr<const LinearPlan> prepare_linear(int cuda_index,
     std::int64_t m, std::int64_t n, std::int64_t k, bool with_bias,
     std::size_t workspace_limit);
 
+// Registers the "nvfp4_linear" operator use (plan_operator.hpp): called once by install_meta_operator_planning.
+void register_nvfp4_use();
+
 // True iff the device has NVFP4 tensor cores
 // (compute capability >= 10.0: sm_100 datacentre, sm_120 consumer Blackwell).
 bool has_nvfp4_tensorcores(torch::Device device);

@@ -1,5 +1,6 @@
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/convolution_plan.hpp"
 #include "foxburrow/convolution_layout.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
@@ -393,6 +394,7 @@ void install_meta_operator_planning() {
     std::call_once(installed, [] {
         plan::register_operator_kind("convolution", prepare_convolution_use);
         register_attention_use();
+        nvfp4::register_nvfp4_use();
         implementation->impl("resize_", TORCH_FN(resize_meta));
         implementation->impl("convolution", TORCH_FN(convolution_meta));
         implementation->impl("index_select", TORCH_FN(index_select_meta));

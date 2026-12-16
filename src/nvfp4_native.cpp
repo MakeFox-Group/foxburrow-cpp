@@ -1,3 +1,5 @@
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_operator.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -13,6 +15,7 @@
 #include <array>
 #include <mutex>
 #include <map>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 
@@ -94,16 +97,19 @@ void configure_operation(Matmul& operation, bool with_bias) {
 
 // Hardware block scales are arranged in 128-row by 4-column tiles.
 at::Tensor to_blocked(const at::Tensor& scale) {
-    const int64_t rows = scale.size(0), cols = scale.size(1);
-    const int64_t row_blocks = (rows + 127) / 128, col_blocks = (cols + 3) / 4;
-    const int64_t padded_rows = row_blocks * 128, padded_cols = col_blocks * 4;
+    using plan::ceildiv;
+    using plan::Dim;
+    const auto rows = fb::dim(scale, 0), cols = fb::dim(scale, 1);
+    const auto row_blocks = ceildiv(rows, 128), col_blocks = ceildiv(cols, 4);
+    const auto padded_rows = row_blocks * 128, padded_cols = col_blocks * 4;
     auto padded = scale;
     if (rows != padded_rows || cols != padded_cols) {
-        padded = torch::zeros({padded_rows, padded_cols}, scale.options());
-        padded.narrow(0, 0, rows).narrow(1, 0, cols).copy_(scale);
+        padded = fb::zeros({padded_rows, padded_cols}, scale.options());
+        fb::narrow(fb::narrow(padded, 0, 0, rows), 1, 0, cols).copy_(scale);
     }
-    return padded.view({row_blocks, 128, col_blocks, 4}).permute({0, 2, 1, 3})
-        .reshape({-1, 4, 32, 4}).transpose(1, 2).reshape({padded_rows, padded_cols}).contiguous();
+    const auto blocked = fb::reshape(fb::view(padded, {row_blocks, 128, col_blocks, 4}).permute({0, 2, 1, 3}),
+                                     {row_blocks * col_blocks, 4, 32, 4});
+    return fb::reshape(blocked.transpose(1, 2), {padded_rows, padded_cols}).contiguous();
 }
 }
 
@@ -166,6 +172,26 @@ std::shared_ptr<const LinearPlan> prepare_linear(int device, std::int64_t m,
     return plan;
 }
 
+// The "nvfp4_linear" operator use: geometry [m, n, k]; flags [bias, workspace limit]. Planned on Meta it adds
+// no invocations or compute (as before the operator cache).
+void register_nvfp4_use() {
+    plan::register_operator_kind("nvfp4_linear", [](int cuda_index, std::span<const std::int64_t> g,
+                                                    std::span<const std::int64_t> f) {
+        if (g.size() != 3 || f.size() != 2) throw std::invalid_argument("nvfp4_linear use: malformed geometry");
+        const auto selected = prepare_linear(cuda_index, g[0], g[1], g[2], f[0] != 0, static_cast<std::size_t>(f[1]));
+        plan::PreparedUse use;
+        use.workspaces = {selected->workspace_bytes};
+        use.invocations = 0;
+        use.attach = [selected](StageResourcePlan& plan) {
+            auto& declarations = plan.nvfp4_plans;
+            if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
+                declarations.push_back(selected);
+        };
+        use.handle = selected;
+        return use;
+    });
+}
+
 bool has_nvfp4_tensorcores(torch::Device device) {
     if (device.is_meta()) {
         const auto* scope = MetaOperatorPlanningScope::current();
@@ -188,21 +214,21 @@ at::Tensor nvfp4_linear(const at::Tensor& input, const at::Tensor& weight,
     if (input.is_meta()) {
         auto* scope = MetaOperatorPlanningScope::current();
         TORCH_CHECK(scope, "NVFP4 metadata execution requires a native planning scope");
-        const auto k = input.size(-1), n = weight.size(0), m = input.numel() / k;
-        const auto selected = prepare_linear(scope->cuda_index(), m, n, k,
-            bias.defined() && bias.numel(), scope->workspace_limit());
-        auto& declarations = scope->plan().nvfp4_plans;
-        if (std::find(declarations.begin(), declarations.end(), selected) == declarations.end())
-            declarations.push_back(selected);
+        const auto k = fb::dim(input, -1);
+        const auto n = plan::Dim(weight.size(0));
+        const auto m = plan::floordiv(fb::numel(input), k);
+        plan::OperatorUseScope use("nvfp4_linear", {m, n, k},
+            {bias.defined() && bias.numel() ? 1 : 0, static_cast<std::int64_t>(scope->workspace_limit())});
+        const auto selected = std::static_pointer_cast<const LinearPlan>(use.prepared().handle);
         auto [packed, scales, global] = quant_activation_cuda(input);
         const auto blocked = to_blocked(scales);
         const auto alpha = (global * weight_global.to(torch::kFloat32)).contiguous();
         const auto beta = torch::zeros({1}, alpha.options());
-        auto result = torch::empty({m, n}, input.options());
+        auto result = fb::empty({m, n}, input.options());
         const auto bias_value = bias.defined() ? bias.to(torch::kBFloat16).contiguous() : at::Tensor();
         const auto workspace = scope->workspace(selected->workspace_bytes);
-        auto shape = input.sizes().vec(); shape.back() = n;
-        return result.reshape(shape);
+        auto shape = fb::shape(input); shape.back() = n;
+        return fb::reshape(result, shape);
     }
     TORCH_CHECK(input.is_cuda() && input.scalar_type() == torch::kBFloat16 && input.dim() >= 2,
                 "nvfp4: input must be a CUDA bf16 tensor of rank >= 2");

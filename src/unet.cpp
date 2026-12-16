@@ -1053,9 +1053,9 @@ void SDXLUNetImpl::begin_stream_session(torch::Device device, c10::ScalarType dt
         const auto collect = [&](auto entries) {
             for (const auto& entry : entries) {
                 const auto& target = entry.value();
-                if (!target.defined() || !target.numel()) continue;
+                if (!target.defined() || !fb::weight_bytes(target)) continue;
                 const auto* resident = stream_host ? stream_host->get(prefix + entry.key()) : nullptr;
-                if (stream_host && (!resident || resident->sizes() != target.sizes() || resident->scalar_type() != target.scalar_type()))
+                if (stream_host && (!resident || fb::weight_sizes(*resident) != fb::weight_sizes(target) || resident->scalar_type() != target.scalar_type()))
                     throw std::logic_error("UNet streaming source differs: " + prefix + entry.key());
                 tensors.emplace_back(target, prefix + entry.key());
             }
@@ -1066,7 +1066,7 @@ void SDXLUNetImpl::begin_stream_session(torch::Device device, c10::ScalarType dt
             [tensors, device](const Weights& weights) {
                 for (const auto& [target, key] : tensors) {
                     const auto* source = weights.get(key);
-                    if (!source || source->sizes() != target.sizes() || source->scalar_type() != target.scalar_type())
+                    if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target) || source->scalar_type() != target.scalar_type())
                         throw std::logic_error("stream block lease differs from its exact representation: " + key);
                     bind_inference_tensor(target, transfer_prepared_tensor(*source, device));
                 }
@@ -1074,8 +1074,9 @@ void SDXLUNetImpl::begin_stream_session(torch::Device device, c10::ScalarType dt
             [tensors] {
                 for (const auto& [target, key] : tensors) {
                     (void)key;
-                    bind_inference_tensor(target, at::empty_strided(target.sizes(), target.strides(),
-                        target.options().device(at::kMeta)));
+                    // (a dense weight: preserve keeps its exact strides)
+                    bind_inference_tensor(target, at::empty_like(target, target.options().device(at::kMeta),
+                        at::MemoryFormat::Preserve));
                 }
             }});
     }

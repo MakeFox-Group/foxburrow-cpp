@@ -1,0 +1,295 @@
+#include "foxburrow/plan_access.hpp"
+
+#include "foxburrow/plan_rules.hpp"
+#include "foxburrow/plan_trace.hpp"
+#include "foxburrow/size_class.hpp"
+
+#include <c10/core/StorageImpl.h>
+
+#include <stdexcept>
+#include <unordered_set>
+
+namespace fb {
+
+using foxburrow::plan::AtomKind;
+using foxburrow::plan::AtomRef;
+using foxburrow::plan::PlanField;
+using foxburrow::plan::PlanTrace;
+using foxburrow::plan::stash_dim;
+using foxburrow::plan::stash_shape;
+using foxburrow::plan::traced_values;
+
+namespace {
+
+constexpr std::int64_t kDeviceAlign = 512;   // aligned_device_tensor_bytes (size_class.cpp)
+
+std::size_t wrap(std::int64_t i, std::size_t rank) {
+    const auto r = static_cast<std::int64_t>(rank);
+    const auto k = i < 0 ? i + r : i;
+    if (k < 0 || k >= r) throw std::out_of_range("fb: dimension " + std::to_string(i) + " of a rank " +
+                                                 std::to_string(rank) + " tensor");
+    return static_cast<std::size_t>(k);
+}
+
+void stash_all(std::initializer_list<std::string_view> ops, const Shape& shape) {
+    for (const auto op : ops) stash_shape(op, shape);
+}
+void stash_all(std::initializer_list<std::string_view> ops, const Dim& d) {
+    for (const auto op : ops) stash_dim(op, d);
+}
+
+// The Dim of a traced value: symbolic over `atom` inside a recording trace, else the plain number.
+Dim atom_dim(PlanTrace* trace, std::int64_t value, AtomRef atom) {
+    if (!trace) return Dim(value);
+    return Dim::symbolic(value, trace->pool().atom(atom));
+}
+
+}  // namespace
+
+// ---- reading sizes -----------------------------------------------------------------------------------------
+
+Dim dim(const at::Tensor& t, std::int64_t i) {
+    if (auto* trace = PlanTrace::active()) {
+        auto layout = trace->layout_of(t);
+        return layout.sizes.at(wrap(i, layout.sizes.size()));
+    }
+    return Dim(t.size(i));
+}
+
+Shape shape(const at::Tensor& t) {
+    if (auto* trace = PlanTrace::active()) return trace->layout_of(t).sizes;
+    return foxburrow::plan::constant_shape(t.sizes().vec());
+}
+
+Dim numel(const at::Tensor& t) { return foxburrow::plan::product(shape(t)); }
+
+Dim stride(const at::Tensor& t, std::int64_t i) {
+    if (auto* trace = PlanTrace::active()) {
+        auto layout = trace->layout_of(t);
+        return layout.strides.at(wrap(i, layout.strides.size()));
+    }
+    return Dim(t.stride(i));
+}
+
+std::int64_t raw_size(const at::Tensor& t, std::int64_t i) { return dim(t, i).value(); }
+
+// ---- shape-taking operators ---------------------------------------------------------------------------------
+// Each hands its Dims to the rule of every operator the call may reach (the stash matches by value and is
+// cleared when the outermost operator ends, so an entry no rule takes costs nothing).
+
+at::Tensor view(const at::Tensor& t, const Shape& sizes) {
+    stash_all({"aten::view"}, sizes);
+    return t.view(traced_values(sizes));
+}
+
+at::Tensor reshape(const at::Tensor& t, const Shape& sizes) {
+    stash_all({"aten::reshape", "aten::view", "aten::_reshape_alias", "aten::_unsafe_view"}, sizes);
+    return t.reshape(traced_values(sizes));
+}
+
+at::Tensor expand(const at::Tensor& t, const Shape& sizes) {
+    stash_all({"aten::expand"}, sizes);
+    return t.expand(traced_values(sizes));
+}
+
+at::Tensor unflatten(const at::Tensor& t, std::int64_t d, const Shape& sizes) {
+    auto full = shape(t);
+    const auto k = wrap(d, full.size());
+    full.erase(full.begin() + static_cast<std::ptrdiff_t>(k));
+    full.insert(full.begin() + static_cast<std::ptrdiff_t>(k), sizes.begin(), sizes.end());
+    stash_all({"aten::unflatten"}, sizes);
+    stash_all({"aten::view", "aten::reshape", "aten::_reshape_alias", "aten::_unsafe_view"}, full);
+    return t.unflatten(d, traced_values(sizes));
+}
+
+at::Tensor repeat(const at::Tensor& t, const Shape& repeats) {
+    stash_all({"aten::repeat"}, repeats);
+    return t.repeat(traced_values(repeats));
+}
+
+at::Tensor narrow(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& length) {
+    stash_all({"aten::narrow"}, start);
+    stash_all({"aten::narrow"}, length);
+    stash_all({"aten::slice"}, start);
+    stash_all({"aten::slice"}, start + length);
+    return t.narrow(d, start.traced_value(), length.traced_value());
+}
+
+at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& end, std::int64_t step) {
+    stash_all({"aten::slice"}, start);
+    stash_all({"aten::slice"}, end);
+    return t.slice(d, start.traced_value(), end.traced_value(), step);
+}
+
+at::Tensor empty(const Shape& sizes, const at::TensorOptions& options) {
+    stash_all({"aten::empty"}, sizes);
+    return at::empty(traced_values(sizes), options);
+}
+
+at::Tensor zeros(const Shape& sizes, const at::TensorOptions& options) {
+    stash_all({"aten::zeros", "aten::empty"}, sizes);
+    return at::zeros(traced_values(sizes), options);
+}
+
+at::Tensor ones(const Shape& sizes, const at::TensorOptions& options) {
+    stash_all({"aten::ones", "aten::empty"}, sizes);
+    return at::ones(traced_values(sizes), options);
+}
+
+at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOptions& options) {
+    stash_all({"aten::full", "aten::empty"}, sizes);
+    return at::full(traced_values(sizes), value, options);
+}
+
+at::Tensor randn(const Shape& sizes, const at::TensorOptions& options) {
+    stash_all({"aten::randn", "aten::empty"}, sizes);
+    return at::randn(traced_values(sizes), options);
+}
+
+at::Tensor arange(const Dim& end, const at::TensorOptions& options) {
+    stash_all({"aten::arange", "aten::empty"}, end);
+    return at::arange(end.traced_value(), options);
+}
+
+at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode, double value) {
+    stash_all({"aten::pad", "aten::constant_pad_nd", "aten::reflection_pad1d", "aten::reflection_pad2d",
+               "aten::reflection_pad3d", "aten::replication_pad1d", "aten::replication_pad2d",
+               "aten::replication_pad3d"},
+              pads);
+    if (mode == "constant") return at::pad(t, traced_values(pads), mode, value);
+    if (mode == "reflect" || mode == "replicate") return at::pad(t, traced_values(pads), mode, std::nullopt);
+    throw std::invalid_argument("fb::pad: unknown mode " + mode);
+}
+
+at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode) {
+    if (size.size() != 2) throw std::invalid_argument("fb::interpolate: two output sizes expected");
+    const auto values = traced_values(size);
+    if (mode == "nearest") {
+        stash_all({"aten::upsample_nearest2d"}, size);
+        return at::upsample_nearest2d(t, values, std::nullopt, std::nullopt);
+    }
+    if (mode == "bilinear") {
+        stash_all({"aten::upsample_bilinear2d"}, size);
+        return at::upsample_bilinear2d(t, values, false, std::nullopt, std::nullopt);
+    }
+    throw std::invalid_argument("fb::interpolate: unknown mode " + mode);
+}
+
+// ---- loops and regions -------------------------------------------------------------------------------------
+
+void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body) {
+    const auto passes = count.traced_value();
+    auto* trace = PlanTrace::active();
+    if (!trace) {
+        for (std::int64_t pass = 0; pass < passes; ++pass) body(pass);
+        return;
+    }
+    const auto id = trace->begin_repeat(name, count);
+    try {
+        for (std::int64_t pass = 0; pass < passes; ++pass) {
+            body(pass);
+            trace->end_pass(id);
+        }
+    } catch (...) {
+        trace->fail("plan: repeat " + name + " ended by an exception");
+        throw;
+    }
+    trace->end_repeat(id);
+}
+
+void plan_region(const std::string& name, const std::function<void()>& body) {
+    auto* trace = PlanTrace::active();
+    if (!trace) {
+        body();
+        return;
+    }
+    const auto id = trace->begin_region(name);
+    try {
+        body();
+    } catch (...) {
+        trace->fail("plan: region " + name + " ended by an exception");
+        throw;
+    }
+    trace->end_region(id);
+}
+
+// ---- finish_trace ------------------------------------------------------------------------------------------
+
+Dim output_bytes(const std::vector<at::Tensor>& outputs) {
+    auto* trace = PlanTrace::active();
+    std::unordered_set<const c10::StorageImpl*> seen;
+    Dim total(0);
+    for (const auto& t : outputs) {
+        if (!t.defined() || !t.numel()) continue;
+        if (!seen.insert(t.storage().unsafeGetStorageImpl()).second) continue;
+        const auto nbytes = static_cast<std::int64_t>(t.storage().nbytes());
+        if (!trace) {
+            total += Dim(static_cast<std::int64_t>(foxburrow::aligned_device_tensor_bytes(t.storage().nbytes())));
+            continue;
+        }
+        // The storage's formula: the allocation that made it, else the tensor's own span when it covers the
+        // whole storage. Never a plain number in its place (that would pin a shape-dependent size).
+        if (const auto id = foxburrow::plan::detail::traced_allocation_id(t)) {
+            const auto& a = trace->allocations().at(*id);
+            if (a.formula != foxburrow::plan::kNoExpr) {
+                total += align_up(Dim::symbolic(a.asked, a.formula), kDeviceAlign);
+                continue;
+            }
+        }
+        const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
+        if (span.traced_value() != nbytes) {
+            trace->fail("plan: an output whose storage (" + std::to_string(nbytes) + " bytes) is neither a traced "
+                        "allocation nor spanned by the tensor (" + std::to_string(span.traced_value()) + ")");
+            total += Dim(static_cast<std::int64_t>(foxburrow::aligned_device_tensor_bytes(t.storage().nbytes())));
+            continue;
+        }
+        total += align_up(span, kDeviceAlign);
+    }
+    return total;
+}
+
+void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
+                  const std::vector<at::Tensor>& outputs, const Dim& retained_input) {
+    auto* trace = PlanTrace::active();
+    const auto output = output_bytes(outputs);
+    Dim pool(static_cast<std::int64_t>(scope.graph_pool_bytes()));
+    Dim peak(static_cast<std::int64_t>(scope.peak_bytes()));
+    Dim library(static_cast<std::int64_t>(draft.plan.library_workspace_bytes));
+    if (trace) {
+        const auto body = trace->body_of(scope);
+        pool = atom_dim(trace, pool.traced_value(), AtomRef{AtomKind::Pool, body, 0});
+        peak = atom_dim(trace, peak.traced_value(), AtomRef{AtomKind::Peak, body, 0});
+        if (draft.traced_plan) {
+            // The largest of this alternative's operator uses, each the sum of its workspaces (what
+            // MetaOperatorPlanningScope::workspaces charges for one call).
+            library = Dim(0);
+            const auto& uses = trace->uses();
+            for (std::uint32_t u = 0; u < uses.size(); ++u) {
+                if (uses[u].plan != draft.traced_plan) continue;
+                Dim sum(0);
+                for (std::uint32_t k = 0; k < uses[u].workspaces.size(); ++k) {
+                    const auto& a = trace->allocations().at(uses[u].workspaces[k]);
+                    sum += atom_dim(trace, a.asked, AtomRef{AtomKind::Workspace, u, k});
+                }
+                library = max(library, sum);
+            }
+        }
+    }
+    if (retained_input.is_symbolic() || retained_input.traced_value() != 0)
+        draft.set(PlanField::retained_input_bytes,
+                  Dim(static_cast<std::int64_t>(draft.plan.retained_input_bytes)) + retained_input);
+    draft.set(PlanField::output_bytes, output);
+    draft.set(PlanField::workspace_reuse_bytes, pool);
+    draft.set(PlanField::library_workspace_bytes, library);
+    draft.set(PlanField::activation_bytes, max(peak - output - library, Dim(0)));
+    draft.plan.complete = true;
+}
+
+foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan) {
+    foxburrow::plan::PlanDraft draft;
+    draft.plan = plan;
+    draft.traced_plan = &plan;
+    return draft;
+}
+
+}  // namespace fb

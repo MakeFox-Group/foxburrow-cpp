@@ -620,6 +620,32 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   others (plan_repeat); row reads carry the reader's own first/last (a Strip), not a guard comparing sizes;
   flux2_vae.cpp, moss_dit.cpp, qwen35_encoder.cpp and row_streaming.hpp are S1-checked; the mask contiguity
   key dropped again (the trace and Gemma both require a contiguous mask: the key changed nothing).
+- DESIGN (12-16) MOSS templating (§11 item 5, MOSS):
+  - **Templated ops:** text encode (each prompt's token count a symbol: the packed text's length and every
+    prompt's offset are formulas of them), DiT base and hires (the latent's sides and the prompts' counts),
+    VAE decode (the latent's sides), hires encode (the upscaled picture's sides), init latent from noise and
+    hires latent (the request's latent sides, and the hires target's, as symbols). **Exact tier:** every
+    op that reads a CPU-prepared source picture (reference encode, enhance encode and source, inpaint encode,
+    init latent from an image, the decode's full-resolution inpaint paste) and a DiT with reference pictures
+    (the reference pass is counted once per stage, not per forward: below).
+  - **One source of sizes in the stages:** the stages read the latent and hires sides and each prompt's
+    length and offset through MossPipeline::Impl, which holds the request's values at run time and the
+    trace's symbols in a plan (`MossStageSizes`); every other size is read from the stage's inputs (Dims).
+  - **The step count stays a key constant and the replay stays two steps (four with the first-block cache).**
+    Its work is scaled to the full run in the plan's `finish` (PlanRequest::finish runs on every answer, a
+    fresh trace's and a template's alike, so both scale the same numbers the same way): the draft carries the
+    replay's own compute and invocations and, as its forward count, the replay's DiT forwards (a key constant);
+    finish multiplies by full forwards / replayed forwards and sets the full forward count. Scaling inside the
+    trace (as before) would break every template: evaluation replaces the uses' traced share of compute by
+    the evaluated uses' (plan_template.cpp), so a pre-scaled number mixes scaled and unscaled parts. With
+    reference pictures the replay's once-per-stage reference pass is not scaled: that path keeps the in-trace
+    formula and is exact.
+  - **The builder returns drafts** (MossPipeline::resource_plans): each tiling candidate is its own
+    MetaAllocationTraceScope; the streamed alternatives copy the resident draft and change plain fields only;
+    a pending merge raises the activation through draft.set (plan::max), never behind its expression.
+  - **Keys:** the image family's width/height counts and the generic input keying are replaced, for templated
+    MOSS ops, by the symbols above; the tiling candidates (a list computed per job from the sides) are key
+    counts; the latents' batch and channels are key counts.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

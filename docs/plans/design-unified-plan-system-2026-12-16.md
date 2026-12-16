@@ -44,9 +44,28 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     conditionings), as the key's structure has them. (An earlier comparison said these differed; that was
     the analysis tool hashing with Python's per-process randomised string hash. Fixed: signatures are now
     stable digests.)
-  - **The allocator replay is exact:** `prove.py qsim` replays the engine's Meta allocator (512 alignment,
-    best-fit graph-pool slots, lora.cpp) from the traced sizes and gets every SDXL denoise trace's recorded
-    peak and pool to the byte (all ops: being run).
+  - **The allocator replay is exact, for every op:** `prove.py qsim` replays the engine's Meta allocator
+    (512 alignment, best-fit graph-pool slots, lora.cpp) from the traced sizes and reproduces the recorded
+    peak AND pool of all 420 traces, every op, to the byte. (This replaces §1's earlier claim, which was
+    checked with the wrong free numbering.)
+  - **Determinism:** 86 stages were planned on both of Glucose's cards. 61 pairs are identical event for
+    event; all 25 that differ are 5080 against 5090, and differ in card-dependent workspace sizes (e.g. a
+    128 MiB against a 64 MiB workspace `empty`) and LTX's streaming choice. The card model is in `PlanKey`
+    (§5.6), so these are separate keys, as designed. (No pair on one card model differed.)
+  - **Loops, as they are in the traces** (`prove.py ql`): repeated stretches are of three kinds. Balanced
+    (every pass leaves live bytes unchanged); growing by the same bytes every pass (outputs kept: tile
+    results, saved hidden states, per-block caches), common in the VAEs (e.g. SDXL VAE decode: 280 growing
+    against 435 balanced) and LTX; and structural repeats whose passes allocate different sizes (different
+    blocks of one shape, streamed weights), which are not loops and are simply replayed. **§5.2a's
+    `plan_repeat` needs a second form, a growing repeat** (each pass leaves the same bytes live, so live and
+    peak rise by a formula per pass); this is added to §5.2a.
+  - **The exact loop shortcut (Q-F):** the allocator's state at a pass boundary (live bytes, peak, pool,
+    the free-slot multiset and the live allocations' sizes) stops changing after 1 to 3 passes of a
+    balanced loop. From there every further pass is the same transition, so the evaluator replays passes
+    until the state repeats and skips the rest, freeing a skipped pass's allocations as the last pass that
+    ran. Verified to give the whole trace's peak and pool EXACTLY on the largest SDXL (12 steps), H3 DiT and
+    H3 VAE decode traces (all ops: being run). It leaves 41% (SDXL 12 steps), 5.6% (H3 DiT), 11.7% (LTX DiT)
+    and 11.5% (H3 VAE decode) of the events to replay: from the timings above, about 0.7, 0.5, 1.4 and 3.5 ms.
   - **Q-F first measurement: evaluation time with NO loop shortcut** (tools/testset/plan_paths/evalbench.cpp,
     Glucose, -O2; every allocation's size from a three-node formula, then the engine's allocator replayed
     over the whole event list; median of 20):

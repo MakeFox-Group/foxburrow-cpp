@@ -19,6 +19,11 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
        whether it is balanced or grows by the same bytes every pass, and whether replaying it with only
        two passes (the rest removed) gives the same peak and pool as the whole trace (the evaluation
        shortcut of plan_repeat).
+  qfix The exact loop shortcut: for each outermost repeat whose passes allocate identical sizes, the
+       allocator state at each pass boundary (live bytes, the free-slot multiset, the sizes of the live
+       allocations); the pass after which it stops changing (balanced) or changes only by the same live
+       bytes and the same peak rise every pass (growing), after which the rest can be skipped or
+       extrapolated exactly. Prints the share of events an evaluation would still replay.
   qdet Determinism: builds of one op at identical sizes must give identical traces.
 
 Usage: prove.py <trace dir> <question> [op substring]"""
@@ -83,7 +88,7 @@ def qa():
     totals = collections.defaultdict(lambda: [0, 0, collections.Counter(), collections.Counter()])
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
-        if only and only not in op: continue
+        if only and only not in path.name: continue
         for _, traces in parse(path):
             for t in traces:
                 direct, _, unexplained = attribution(t)
@@ -154,7 +159,7 @@ def qd():
     rows = collections.defaultdict(lambda: [0, 0, 0, 0, [], 0])   # repeats, balanced, events covered, events, bad
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
-        if only and only not in op: continue
+        if only and only not in path.name: continue
         for _, traces in parse(path):
             for t in traces:
                 tokens, live = tokens_and_live(t)
@@ -235,7 +240,7 @@ def qc():
     groups = collections.defaultdict(list)     # (model, op, position, signature) -> [(symbols, trace)]
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
-        if only and only not in op: continue
+        if only and only not in path.name: continue
         m = _re.match(r"testset-[0-9a-f]+-(\d+)", path.name)
         job = jobs[int(m[1])] if m and int(m[1]) < len(jobs) else {}
         for header, traces in parse(path):
@@ -286,7 +291,7 @@ def qsim():
     rows = collections.defaultdict(lambda: [0, 0, []])
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
-        if only and only not in op: continue
+        if only and only not in path.name: continue
         for _, traces in parse(path):
             for t in traces:
                 if t.peak is None: continue
@@ -334,7 +339,7 @@ def ql():
     examples = collections.defaultdict(list)
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
-        if only and only not in op: continue
+        if only and only not in path.name: continue
         for _, traces in parse(path):
             for t in traces:
                 if t.peak is None: continue
@@ -374,7 +379,7 @@ def qdet():
     seen = collections.defaultdict(dict)
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
-        if only and only not in op: continue
+        if only and only not in path.name: continue
         stage = path.name.split(".")[0]
         where = ".".join(p for p in path.name.split(".") if p.startswith("cuda") or p == "ahead")
         for header, traces in parse(path):
@@ -393,6 +398,101 @@ def qdet():
         print(f"DIFFERENT: {op} {wa} vs {wb}: traces {len(a)}/{len(b)} events {sum(map(len, ea))}/{sum(map(len, eb))} {detail}")
     print(f"one stage planned twice -> identical traces: {same}; different: {differ}")
 
+def states(stream, capture, marks):
+    """simulate_stream, returning (live, peak, pool, free slots, live sizes) at each position in marks."""
+    free_slots, pool, live, peak, held, out = [], 0, 0, 0, [], {}
+    wanted = set(marks)
+    for pos, ev in enumerate(stream):
+        if pos in wanted:
+            out[pos] = (live, peak, pool, tuple(sorted(free_slots)), tuple(b for b in held if b is not None))
+        if ev is None: continue
+        if ev[0] == "a":
+            b = ev[1]
+            if capture and b:
+                fits = [x for x in free_slots if x >= b]
+                if fits: b = min(fits); free_slots.remove(b)
+                else: pool += b
+            held.append(b); live += b; peak = max(peak, live)
+        else:
+            i = len(held) - 1 - ev[1]
+            if 0 <= i < len(held) and held[i] is not None:
+                b = held[i]; held[i] = None; live -= b
+                if capture and b: free_slots.append(b)
+    if len(stream) in wanted:
+        out[len(stream)] = (live, peak, pool, tuple(sorted(free_slots)), tuple(b for b in held if b is not None))
+    return out
+
+def skip_and_replay(trace, cuts):
+    """The allocator replayed with the passes in cuts [(from, to) event positions, each a whole number of
+    passes of period L ending where the loop ends] left out, as an evaluator would: allocations are named
+    by number, and a free of an allocation made in a skipped pass frees the same allocation of the last
+    pass that ran (the state at the cut equals the state at the loop's end, pass for pass)."""
+    events, numbers = trace.events, [e[3] if e[0] == "a" else None for e in trace.events]
+    alias, skip = {}, set()
+    for a, b, L in cuts:
+        last = [n for n in numbers[a - L:a] if n is not None]           # the last pass that runs
+        for j in range(a, b, L):
+            for k, n in enumerate(n for n in numbers[j:j + L] if n is not None):
+                alias[n] = last[k]
+        skip.update(range(a, b))
+    capture = bool(trace.pool)
+    free_slots, pool, live, peak, held = [], 0, 0, 0, {}
+    for pos, e in enumerate(events):
+        if pos in skip: continue
+        if e[0] == "a":
+            b = e[1]
+            if capture and b:
+                fits = [x for x in free_slots if x >= b]
+                if fits: b = min(fits); free_slots.remove(b)
+                else: pool += b
+            held[e[3]] = b; live += b; peak = max(peak, live)
+        elif e[0] == "f":
+            n = alias.get(e[1], e[1])
+            if n in held:
+                b = held.pop(n); live -= b
+                if capture and b: free_slots.append(b)
+    return peak, pool
+
+def qfix():
+    rows = collections.defaultdict(lambda: collections.Counter())
+    replayed = collections.defaultdict(lambda: [0, 0])
+    for path in sorted(trace_dir.glob("*.trace")):
+        op = op_of(path)
+        if only and only not in path.name: continue
+        for _, traces in parse(path):
+            for t in traces:
+                if t.peak is None: continue
+                tokens, live = tokens_and_live(t)
+                stream = stream_of(t)
+                kept, cuts = len(stream), []
+                for start, L, c in repeats(tokens):
+                    passes = [[ev[1] for ev in stream[start + j * L:start + (j + 1) * L] if ev and ev[0] == "a"]
+                              for j in range(c)]
+                    if c < 3 or any(p != passes[0] for p in passes):
+                        rows[op]["sizes differ or under 3 passes: replayed whole"] += 1; continue
+                    marks = [start + j * L for j in range(c + 1)]
+                    st = states(stream, bool(t.pool), marks)
+                    seq = [st[m] for m in marks]
+                    fixed = next((j for j in range(1, c) if seq[j] == seq[j - 1]), None)
+                    if fixed is not None:
+                        rows[op][f"balanced: fixed after pass {min(fixed, 4)}{'+' if fixed >= 4 else ''}"] += 1
+                        kept -= (c - fixed - 1) * L
+                        cuts.append((start + (fixed + 1) * L, start + c * L, L)); continue
+                    d = [tuple(seq[j + 1][k] - seq[j][k] for k in (0, 1, 2)) + (seq[j + 1][3] == seq[j][3],) for j in range(c)]
+                    lin = next((j for j in range(1, c - 1) if all(d[i] == d[j] for i in range(j, c))), None)
+                    if lin is not None and d[lin][3]:
+                        rows[op][f"growing: linear after pass {min(lin, 4)}"] += 1
+                        kept -= (c - lin - 2) * L
+                    else:
+                        rows[op]["no exact shortcut: replayed whole"] += 1
+                replayed[op][0] += kept; replayed[op][1] += len(stream)
+                if cuts:      # the balanced passes skipped: the result must be the whole trace's, exactly
+                    exact = skip_and_replay(t, cuts) == simulate(t, {e[3]: e[1] for e in t.events if e[0] == "a"})
+                    rows[op]["skip verified exact" if exact else "SKIP CHANGED THE RESULT"] += 1
+    for op in sorted(rows):
+        r = replayed[op]
+        print(f"{op} | {dict(rows[op])} | events still replayed: {100 * r[0] / max(1, r[1]):.1f}%")
+
 def dump():
     """For evalbench.cpp: the largest trace of each file named (sys.argv[3:]) as int64 pairs, kind 0 an
     allocation of <requested bytes>, kind 1 a free of allocation <number>; written beside a temp name."""
@@ -408,4 +508,4 @@ def dump():
                 elif e[0] == "f": f.write(struct.pack("<qq", 1, e[1]))
         print(out)
 
-{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet, "dump": dump}[question]()
+{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet, "qfix": qfix, "dump": dump}[question]()

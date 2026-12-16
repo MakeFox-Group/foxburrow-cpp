@@ -224,6 +224,21 @@ work" at the end of this section.
    last gap), and 864x480 (h3_tiling_ab_short_seam.jsonl) at 864 x 480, a 32 px last gap on both axes. If the
    seam shows there, the fix is in `split_tiles`, not `tile_starts` (the canvas decodes have no such cut).
    Minor findings fixed in 6716034f.
+   *Equal-stride runs (2026-12-16, fd47004a and eff409ef, against a5aa59b7 and a613099f):* all 6 passed.
+   Whole-video PSNR against the baseline: 536x536 38.7 dB, 704x416 37.9, 488x592 38.9, 440x648 39.3,
+   864x480 38.9; 1008x1008 identical, because a two-pass canvas snaps to multiples of 64 and decodes at
+   1024, where the old split already gave equal starts (0, 192, 384, 576, 768). The difference is spread over
+   the whole frame and follows edges (mean 1.4-1.8 levels away from every seam against 2.0-2.5 in the seam
+   bands): any change makes H.264 choose differently everywhere, so most of it is the encoder, not the tiles.
+   **Seam steps** (the jump between neighbouring rows or columns at a tile boundary, divided by the mean jump
+   of the 16 rows around it; measured on the two sizes whose canvas is the request itself, 704x416 and
+   864x480, since a snapped canvas is cropped): at ordinary 64 px seams old and new are equal (within 0.03).
+   At 864x480's short seams the new split's ratio is slightly higher (row 192: 1.09 against 1.01; row 224:
+   1.08 against 1.03; column 608: 1.20 against 1.10), and at the old split's own short seam (row 112) the OLD
+   was higher (1.32 against 1.20). The 4x close-up of the short seams (frame 57) shows no visible step in
+   either. **Measured: no visible quality loss; slight measurable steps at short seams in both splits, in
+   different places.** The owner's visual judgement of the stills is what closes Q-H. Not yet recorded:
+   the decode's planned peak and time (item 1's last part).
 2. **Evaluation time, measured properly** (Q-F): evalbench extended with loop skipping, real formula
    trees from a trace, guards and arm selection, reported at the 99th percentile; the H3 VAE decode with
    equal-stride tiles included. The bar is 2 ms at p99 (§12).

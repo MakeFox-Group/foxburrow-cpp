@@ -23,6 +23,7 @@
 
 #include "foxburrow/lora.hpp"
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/plan_dim.hpp"
 
 #include <torch/torch.h>
 
@@ -115,7 +116,7 @@ struct MossTimeOverride {
 struct MossReferenceCache {
     struct Block { torch::Tensor keys, values; };   // [1, heads, R, head_width], model dtype
     std::vector<Block> blocks;                       // one per DiT block
-    int64_t tokens = 0;                              // R: every reference's tokens together
+    plan::Dim tokens = 0;                            // R: every reference's tokens together
     // Where the references sit on the rotary f axis against the picture and
     // its text. false: at the text's start (Moss-Image-Edit: the picture at
     // f = text length, text token t at f = t, references at f = 0). true: at
@@ -237,13 +238,15 @@ TORCH_MODULE(MossDiT);
 // The four rotary axes' phases for one sequence, fp32 [N, head_width/2] each:
 // image tokens (h, w grid, centred) first, then `text_length` text tokens.
 // (`f_offset`: added to every token's f coordinate, MossReferenceCache::at_image_frame)
-std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
-                                                         int64_t head_width, double base, torch::Device device,
-                                                         int64_t f_offset = 0);
+// (Dims: a plan's trace builds Meta tables at its formulas; the run builds the values)
+std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(const plan::Dim& height, const plan::Dim& width,
+                                                         const plan::Dim& text_length, int64_t head_width,
+                                                         double base, torch::Device device,
+                                                         const plan::Dim& f_offset = 0);
 // The same for reference pictures alone, each `shapes` entry one's (height,
 // width) in tokens: reference i at (i + 1, 0, row, column), centred.
 std::pair<torch::Tensor, torch::Tensor> moss_reference_rope_tables(
-    const std::vector<std::pair<int64_t, int64_t>>& shapes, int64_t head_width, double base, torch::Device device);
+    const std::vector<std::pair<plan::Dim, plan::Dim>>& shapes, int64_t head_width, double base, torch::Device device);
 
 // The rotary tables of one denoise, built once per (grid, text length) instead
 // of once per forward: a stage walks the same two or three sequences a hundred
@@ -256,7 +259,7 @@ public:
     ~MossRopeScope();
     MossRopeScope(const MossRopeScope&) = delete;
     MossRopeScope& operator=(const MossRopeScope&) = delete;
-    struct Entry { int64_t height, width, text_length, f_offset; torch::Tensor cosine, sine; };
+    struct Entry { plan::Dim height, width, text_length, f_offset; torch::Tensor cosine, sine; };
     std::vector<Entry> entries;
 private:
     MossRopeScope* previous_;

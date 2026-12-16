@@ -40,8 +40,9 @@ torch::Tensor run_linear(nn::Linear& linear, const torch::Tensor& input) {
     const auto found = adapters->find(linear.get());
     if (found == adapters->end()) return out;
     const auto& group = found->second;
-    auto in2 = input.reshape({-1, input.size(-1)});
-    auto out2 = out.view({-1, out.size(-1)});
+    // (the features: the linear's own widths)
+    auto in2 = input.reshape({-1, fb::raw_size(input, -1)});
+    auto out2 = out.view({-1, fb::raw_size(out, -1)});
     if (group.A.defined()) {
         // Two GEMMs for the whole stack on this linear: x A^T, then into the
         // whole (contiguous) output in place.
@@ -50,7 +51,7 @@ torch::Tensor run_linear(nn::Linear& linear, const torch::Tensor& input) {
         if (input.is_meta())
             fb::count_work(fb::dim(in2, 0) * (2 * fb::weight_sizes(group.A)[0] *
                                               (fb::raw_size(in2, 1) + fb::raw_size(out2, 1))), 2);
-        if (group.B.defined() && low.scalar_type() == out2.scalar_type() && out2.is_contiguous()) {
+        if (group.B.defined() && low.scalar_type() == out2.scalar_type() && fb::is_contiguous(out2)) {
             out2.addmm_(low, group.B.transpose(0, 1));
         } else {
             for (const auto& slice : group.slices) {
@@ -75,14 +76,13 @@ torch::Tensor run_linear(nn::Linear& linear, const torch::Tensor& input) {
 
 // [1, H, N, D] attention output back to [N, H*D] rows.
 torch::Tensor merge_heads(const torch::Tensor& attended) {
-    const auto heads = attended.size(1), tokens = attended.size(2), width = attended.size(3);
-    return attended.squeeze(0).transpose(0, 1).reshape({tokens, heads * width});
+    const auto shape = fb::shape(attended);   // [1, heads, tokens, width]
+    return fb::reshape(attended.squeeze(0).transpose(0, 1), {shape[2], shape[1] * shape[3]});
 }
 
 // v of a fused qkv output, [N, 3*dim] -> [1, H, N, D] (a strided view).
 torch::Tensor value_heads(const torch::Tensor& qkv, int64_t dim, int64_t heads) {
-    const auto tokens = qkv.size(0);
-    return qkv.narrow(1, 2 * dim, dim).view({tokens, heads, dim / heads}).permute({1, 0, 2}).unsqueeze(0);
+    return fb::view(qkv.narrow(1, 2 * dim, dim), {fb::dim(qkv, 0), heads, dim / heads}).permute({1, 0, 2}).unsqueeze(0);
 }
 
 torch::Tensor situ_split(const torch::Tensor& hidden, const torch::Tensor& gate) {
@@ -99,7 +99,8 @@ torch::Tensor situ_split(const torch::Tensor& hidden, const torch::Tensor& gate)
 void shell_int8(nn::Linear& linear) {
     torch::NoGradGuard no_grad;
     const auto meta = torch::TensorOptions().device(torch::kMeta);
-    const auto n = linear->weight.size(0), k = linear->weight.size(1);
+    const auto sizes = fb::weight_sizes(linear->weight);
+    const auto n = sizes.at(0), k = sizes.at(1);
     linear->use_int8_convrot(torch::empty({n, k}, meta.dtype(torch::kInt8)),
                              torch::empty({n, 1}, meta.dtype(torch::kFloat32)), int8cr::kGroupSize);
     linear->use_int8_gemm(int8cr::Int8Gemm::HandWritten);
@@ -213,14 +214,17 @@ namespace {
 // The rotary tables of tokens at the given (r, f, h, w) coordinates, fp32
 // [N, head_width/2] each. The reference builds the bands in fp32 on the CPU
 // (1 / base**(i/n)) and the phases in fp32: same order of operations here.
-std::pair<torch::Tensor, torch::Tensor> rope_of_coordinates(int64_t tokens, int64_t head_width, double base,
-    torch::Device device, const std::function<void(const std::function<void(int64_t, const float[4])>&)>& each) {
+std::pair<torch::Tensor, torch::Tensor> rope_of_coordinates(const plan::Dim& token_count, int64_t head_width,
+    double base, torch::Device device,
+    const std::function<void(const std::function<void(int64_t, const float[4])>&)>& each) {
     const int64_t bands = head_width / 8;           // per axis; four axes, sin and cos halves
     const int64_t half = head_width / 2;
     if (device.is_meta()) {
         const auto options = torch::TensorOptions().device(device).dtype(torch::kFloat32);
-        return {torch::empty({tokens, half}, options), torch::empty({tokens, half}, options)};
+        return {fb::empty({token_count, half}, options), fb::empty({token_count, half}, options)};
     }
+    // (the run's tables: no trace builds values)
+    const auto tokens = token_count.value();
     std::vector<float> band(static_cast<std::size_t>(bands));
     for (int64_t i = 0; i < bands; ++i)
         band[static_cast<std::size_t>(i)] = 1.0f / std::pow(static_cast<float>(base),
@@ -241,10 +245,13 @@ std::pair<torch::Tensor, torch::Tensor> rope_of_coordinates(int64_t tokens, int6
 }
 }  // namespace
 
-std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t width, int64_t text_length,
-                                                         int64_t head_width, double base, torch::Device device,
-                                                         int64_t f_offset) {
-    return rope_of_coordinates(height * width + text_length, head_width, base, device, [&](const auto& fill) {
+std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(const plan::Dim& height_dim, const plan::Dim& width_dim,
+                                                         const plan::Dim& text_dim, int64_t head_width, double base,
+                                                         torch::Device device, const plan::Dim& f_dim) {
+    return rope_of_coordinates(height_dim * width_dim + text_dim, head_width, base, device, [&](const auto& fill) {
+        // (the run's values: called only off Meta)
+        const auto height = height_dim.value(), width = width_dim.value(), text_length = text_dim.value();
+        const auto f_offset = f_dim.value();
         for (int64_t y = 0; y < height; ++y)
             for (int64_t x = 0; x < width; ++x) {
                 const float coords[4] = {0.f, static_cast<float>(text_length + f_offset),
@@ -260,13 +267,13 @@ std::pair<torch::Tensor, torch::Tensor> moss_rope_tables(int64_t height, int64_t
 }
 
 std::pair<torch::Tensor, torch::Tensor> moss_reference_rope_tables(
-    const std::vector<std::pair<int64_t, int64_t>>& shapes, int64_t head_width, double base, torch::Device device) {
-    int64_t tokens = 0;
+    const std::vector<std::pair<plan::Dim, plan::Dim>>& shapes, int64_t head_width, double base, torch::Device device) {
+    plan::Dim tokens = 0;
     for (const auto& [height, width] : shapes) tokens += height * width;
     return rope_of_coordinates(tokens, head_width, base, device, [&](const auto& fill) {
         int64_t offset = 0;
         for (std::size_t index = 0; index < shapes.size(); ++index) {
-            const auto [height, width] = shapes[index];
+            const auto height = shapes[index].first.value(), width = shapes[index].second.value();   // (off Meta only)
             for (int64_t y = 0; y < height; ++y)
                 for (int64_t x = 0; x < width; ++x) {
                     const float coords[4] = {static_cast<float>(index + 1), 0.f,
@@ -284,9 +291,9 @@ MossRopeScope::~MossRopeScope() { g_rope = previous_; }
 
 namespace {
 // The stage's tables for this sequence, built on first use (MossRopeScope).
-std::pair<torch::Tensor, torch::Tensor> rope_tables(int64_t height, int64_t width, int64_t text_length,
-                                                    int64_t head_width, double base, torch::Device device,
-                                                    int64_t f_offset = 0) {
+std::pair<torch::Tensor, torch::Tensor> rope_tables(const plan::Dim& height, const plan::Dim& width,
+                                                    const plan::Dim& text_length, int64_t head_width, double base,
+                                                    torch::Device device, const plan::Dim& f_offset = 0) {
     auto* scope = g_rope;
     if (!scope) return moss_rope_tables(height, width, text_length, head_width, base, device, f_offset);
     for (const auto& e : scope->entries)
@@ -302,12 +309,12 @@ std::pair<torch::Tensor, torch::Tensor> rope_tables(int64_t height, int64_t widt
 MossTextTokens MossDiTImpl::embed_text(const torch::Tensor& context, const torch::Tensor& emphasis) {
     torch::NoGradGuard no_grad;
     const auto dtype = text_embedder->proj->weight.scalar_type();
-    auto states = context.dim() == 3 ? context.squeeze(0) : context;
-    const auto length = states.size(0);
+    auto states = fb::rank(context) == 3 ? context.squeeze(0) : context;
+    const auto length = fb::dim(states, 0);
     if (length == 0) throw std::invalid_argument("MOSS text conditioning has no tokens");
     auto [cosine, sine] = rope_tables(0, 0, length, config.head_width(), config.rope_base, states.device());
     std::optional<torch::Tensor> mask;
-    if (emphasis.defined()) mask = emphasis.to(states.device(), torch::kFloat32).reshape({1, 1, 1, length});
+    if (emphasis.defined()) mask = fb::reshape(emphasis.to(states.device(), torch::kFloat32), {1, 1, 1, length});
     auto x = run_linear(text_embedder->proj, states.to(dtype));
     for (std::size_t i = 0; i < text_embedder->blocks->size(); ++i) {
         auto block = text_embedder->blocks->ptr<MossTextBlockImpl>(i);
@@ -433,19 +440,19 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
         throw std::logic_error("streamed MOSS reference pass has no execution session");
     const auto device = latents.front().device();
     const auto dtype = video_embedder->weight.scalar_type();
-    std::vector<std::pair<int64_t, int64_t>> shapes;
+    std::vector<std::pair<plan::Dim, plan::Dim>> shapes;
     std::vector<torch::Tensor> rows;
     for (const auto& latent : latents) {
-        if (latent.dim() != 4 || latent.size(0) != 1 || latent.size(1) != config.latent)
-            throw std::logic_error("MOSS reference latent is not [1, " + std::to_string(config.latent) + ", h, w]");
-        shapes.emplace_back(latent.size(2), latent.size(3));
+        TORCH_CHECK(latent.dim() == 4 && latent.size(0) == 1 && latent.size(1) == config.latent,
+                    "MOSS reference latent is not [1, ", config.latent, ", h, w]");
+        shapes.emplace_back(fb::dim(latent, 2), fb::dim(latent, 3));
         rows.push_back(latent.flatten(2).transpose(1, 2).squeeze(0).to(dtype));
     }
     MossReferenceCache cache;
     cache.at_image_frame = at_image_frame;
     auto video = (rows.size() == 1 ? rows.front() : at::cat(rows, 0)).contiguous();
     rows.clear();
-    cache.tokens = video.size(0);
+    cache.tokens = fb::dim(video, 0);
     // (fp32, as the picture's residual is: the gates carry it in fp32)
     auto residual = run_linear(video_embedder, video).to(torch::kFloat32);
     video = torch::Tensor{};
@@ -467,10 +474,10 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
     // measured 2026-12-01, against 2 GB of keys and values).
     const auto lay_out = [&](std::vector<MossReferenceCache::Block>& blocks, const std::vector<std::size_t>& indices) {
         if (indices.empty()) return;
-        const std::vector<int64_t> shape{static_cast<int64_t>(indices.size()), 1, config.heads, cache.tokens,
-                                         config.head_width()};
+        const plan::Shape shape{static_cast<int64_t>(indices.size()), 1, config.heads, cache.tokens,
+                                config.head_width()};
         const auto options = torch::TensorOptions().dtype(dtype).device(device);
-        auto keys = torch::empty(shape, options), values = torch::empty(shape, options);
+        auto keys = fb::empty(shape, options), values = fb::empty(shape, options);
         for (std::size_t slot = 0; slot < indices.size(); ++slot) {
             blocks[indices[slot]].keys = keys.select(0, static_cast<int64_t>(slot));
             blocks[indices[slot]].values = values.select(0, static_cast<int64_t>(slot));
@@ -534,25 +541,25 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
     const auto device = x.device();
     if (device.is_meta()) ++metadata_forward_count;
     const auto dtype = video_embedder->weight.scalar_type();
-    const int64_t height = x.size(2), width = x.size(3), grid = height * width;
-    const int64_t length = text.tokens.size(0), tokens = grid + length;
+    const auto height = fb::dim(x, 2), width = fb::dim(x, 3), grid = height * width;
+    const auto length = fb::dim(text.tokens, 0), tokens = grid + length;
     const int64_t dim = config.dim;
 
     auto [modulation, head] = modulation_at(timestep, device, time_override);
 
     // [image | text] in fp32: the reference's fp32 gates carry the residual in fp32.
     auto video = x.flatten(2).transpose(1, 2).squeeze(0).to(dtype).contiguous();
-    auto residual = torch::empty({tokens, dim}, video.options().dtype(torch::kFloat32));
-    residual.narrow(0, 0, grid).copy_(run_linear(video_embedder, video));
-    residual.narrow(0, grid, length).copy_(text.tokens);
+    auto residual = fb::empty({tokens, dim}, video.options().dtype(torch::kFloat32));
+    fb::narrow(residual, 0, 0, grid).copy_(run_linear(video_embedder, video));
+    fb::narrow(residual, 0, grid, length).copy_(text.tokens);
     // (references read at the picture's f: the picture and its text move to meet them, where they were keyed)
     auto [cosine, sine] = rope_tables(height, width, length, config.head_width(), config.rope_base, device,
-                                      references && references->at_image_frame ? -length : 0);
+                                      references && references->at_image_frame ? plan::Dim(0) - length : plan::Dim(0));
     std::optional<torch::Tensor> mask;
     if (text.bias.defined()) {
         // (the references' keys, after the text's, are not biased)
-        auto bias = torch::zeros({1, 1, 1, tokens + (references ? references->tokens : 0)}, residual.options());
-        bias.narrow(3, grid, length).copy_(text.bias.reshape({1, 1, 1, length}));
+        auto bias = fb::zeros({1, 1, 1, tokens + (references ? references->tokens : plan::Dim(0))}, residual.options());
+        fb::narrow(bias, 3, grid, length).copy_(fb::reshape(text.bias, {1, 1, 1, length}));
         mask = bias;
     }
     for (const int layer : skip)
@@ -592,10 +599,10 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         run_blocks(0, layers->size());
     }
 
-    auto normed = moss::rms_norm_modulate(residual.narrow(0, 0, grid).contiguous(), final_norm_video->weight,
+    auto normed = moss::rms_norm_modulate(fb::narrow(residual, 0, 0, grid).contiguous(), final_norm_video->weight,
                                           head[1], head[0], kNormEps, dtype);
     auto out = run_linear(final_linear_video, normed).to(torch::kFloat32);   // [grid, latent]
-    return out.transpose(0, 1).reshape({1, config.latent, height, width});
+    return fb::reshape(out.transpose(0, 1), {1, config.latent, height, width});
 }
 
 void MossDiTImpl::set_streaming_source(std::shared_ptr<const Weights> host, torch::Device device,
@@ -709,17 +716,17 @@ MossAdapterScope::Records moss_adapter_records(MossDiTImpl& model, const Prepare
         // place. An fp32 stack (the distillation adapter, rank 128) keeps each
         // record's own B: its products are fp32 and added per record anyway.
         const bool fold = dtype != torch::kFloat32;
-        const int64_t outputs = linear->weight_int8.defined() && linear->weight_int8.numel()
-            ? linear->weight_int8_scale.numel() : linear->weight.size(0);
+        const int64_t outputs = linear->weight_int8.defined() && fb::weight_numel(linear->weight_int8)
+            ? fb::weight_numel(linear->weight_int8_scale) : fb::weight_sizes(linear->weight).at(0);
         std::vector<torch::Tensor> as;
         int64_t rank = 0;
-        for (const auto* f : entries) { as.push_back(upload(f->A).to(dtype)); rank += f->A.size(0); }
+        for (const auto* f : entries) { as.push_back(upload(f->A).to(dtype)); rank += fb::weight_sizes(f->A).at(0); }
         group.A = as.size() == 1 ? as.front().contiguous() : at::cat(as, 0);
         as.clear();
         if (fold) group.B = torch::zeros({outputs, rank}, torch::TensorOptions().device(device).dtype(dtype));
         int64_t offset = 0;
         for (const auto* f : entries) {
-            const auto r = f->A.size(0);
+            const auto r = fb::weight_sizes(f->A).at(0);
             auto b = upload(f->B);
             // Out of place: the upload may alias the prepared factor.
             if (f->scale != 1.0f) b = b.to(torch::kFloat32).mul(f->scale);

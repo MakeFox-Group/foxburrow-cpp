@@ -14,6 +14,7 @@
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/plan_dim.hpp"
 #include "foxburrow/plan_template.hpp"
+#include "foxburrow/tile_starts.hpp"
 
 #include <ATen/ATen.h>
 
@@ -76,6 +77,19 @@ void plan_region(const std::string& name, const std::function<void()>& body);
 // `chunk` may itself be a formula (a piece size that follows the job's sizes).
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body);
+
+// One tile of a tiled axis (tile_starts.hpp TileAxis), as plan_tiles hands it to its body.
+struct TileStep {
+    std::int64_t index = 0;            // which tile (its traced position)
+    bool first = true, last = true;
+    Dim start, length;
+    Dim before{0}, after{0};           // the overlap with the tile before it and with the tile after it
+};
+// Runs body over the tiles of `axis`: the tiles before the last as one repeat (its first pass the head, the
+// one before the last its tail: the last seam overlaps more), then the last tile on its own. One tile: one
+// call. Each step's position is told without a guard; every size in it is a formula of the extent.
+void plan_tiles(const std::string& name, const foxburrow::TileAxis& axis,
+                const std::function<void(const TileStep&)>& body);
 
 // ---- the one finish_trace (§5.4) -----------------------------------------------------------------------------
 // The output bytes (each distinct storage once, at the device tensor alignment), the trace's graph pool, and

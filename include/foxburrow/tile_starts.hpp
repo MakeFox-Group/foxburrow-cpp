@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/plan_dim.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <vector>
@@ -27,6 +29,40 @@ inline std::vector<std::int64_t> tile_starts(std::int64_t extent, std::int64_t t
     }
     if (starts.size() >= 2 && starts[starts.size() - 1] == starts[starts.size() - 2]) starts.pop_back();
     return starts;
+}
+
+// The same rule with the extent a formula (a plan traces a tiled decode once for every size). For an extent
+// past one tile, the regular starts are i*stride while they are below `extent - tile`, then the last start
+// `extent - tile`: ceildiv(extent - tile, stride) + 1 tiles, which is tile_starts' count (its dedup never
+// fires: the regular starts stay below the last). One tile covers an extent of `tile` or less.
+struct TileAxis {
+    plan::Dim extent;
+    std::int64_t tile = 0, stride = 1;
+    bool single = true;            // decided by a guarded comparison of the extent with the tile
+    plan::Dim count{1};
+    // Tile i's start: i*stride for every tile but the last, which starts at extent - tile (0 when single).
+    plan::Dim start(std::int64_t i, bool last) const {
+        if (single) return plan::Dim(0);
+        return last ? extent - tile : plan::Dim(i * stride);
+    }
+    plan::Dim length() const { return single ? extent : plan::Dim(tile); }
+    // How far the tile after tile i reaches back into it: tile - stride at every seam but the last, which
+    // overlaps more (the last tile moved back to end on the edge).
+    // (the last seam's is a formula in the count: the tile before the last starts at (count - 2) * stride)
+    plan::Dim overlap_after(bool last_seam) const {
+        if (!last_seam) return plan::Dim(tile - stride);
+        return (count - 2) * stride + tile - (extent - tile);
+    }
+};
+inline TileAxis tile_axis(const plan::Dim& extent, std::int64_t tile, std::int64_t overlap,
+                          std::int64_t min_stride) {
+    TileAxis a;
+    a.extent = extent;
+    a.tile = tile;
+    a.stride = std::max<std::int64_t>({1, min_stride, tile - overlap});
+    a.single = extent <= tile;
+    a.count = a.single ? plan::Dim(1) : plan::ceildiv(extent - tile, a.stride) + 1;
+    return a;
 }
 
 }  // namespace foxburrow

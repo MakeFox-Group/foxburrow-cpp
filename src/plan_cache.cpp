@@ -108,7 +108,8 @@ PlanSize PlanRequest::size(std::string_view name, std::int64_t value, std::int64
     return PlanSize{static_cast<std::int32_t>(symbols.size() - 1), value};
 }
 
-std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tensor& tensor) {
+std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tensor& tensor,
+                                          std::initializer_list<std::int64_t> key_dims) {
     std::vector<PlanSize> out;
     const std::string n(name);
     key.flag(n + ".defined", tensor.defined());
@@ -116,7 +117,15 @@ std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tenso
     key.count(n + ".dtype", static_cast<std::int64_t>(tensor.scalar_type()));
     key.count(n + ".rank", tensor.dim());
     key.flag(n + ".contiguous", tensor.is_contiguous());
-    for (std::int64_t d = 0; d < tensor.dim(); ++d) out.push_back(size(n + "." + std::to_string(d), tensor.size(d)));
+    for (std::int64_t d = 0; d < tensor.dim(); ++d) {
+        const auto dim_name = n + "." + std::to_string(d);
+        if (std::find(key_dims.begin(), key_dims.end(), d) != key_dims.end()) {
+            key.count(dim_name, tensor.size(d));
+            out.push_back(PlanSize{-1, tensor.size(d)});
+        } else {
+            out.push_back(size(dim_name, tensor.size(d)));
+        }
+    }
     return out;
 }
 

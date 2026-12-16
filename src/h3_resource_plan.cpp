@@ -225,13 +225,13 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         // which produced that latent.
         if (inputs.size() != 1) throw std::logic_error("H3 video decode input geometry missing");
         key_layout(key, "video_vae", prepared->bundle.vae);
-        const auto latent_sizes = request.tensor("latent", inputs.front());
+        // (the latent's frames are structure: the decoder's temporal windows loop over them in plain numbers)
+        const auto latent_sizes = request.tensor("latent", inputs.front(), {2});
         const auto output_frames = request.size("output_frames", geometry.output_frames);
         const auto out_width = request.size("out_width", geometry.out_width);
         const auto out_height = request.size("out_height", geometry.out_height);
         const auto width = request.size("width", geometry.width);
         const auto height = request.size("height", geometry.height);
-        request.templated = false;   // (the video VAE's code is not on Dims yet: exact tier)
         request.alignment = 512;
         request.graph_pool = true;
         finish_component(ModelSubkind::H3VideoVae, false, false);
@@ -311,22 +311,30 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         key_layout(key, "video_vae", prepared->bundle.vae);
         key_layout(key, "dit", prepared->bundle.primary);
         key.flag("two_pass", static_cast<bool>(cpu.refine));
+        struct PassSizes {
+            std::vector<std::vector<plan::PlanSize>> keyframes, references, reference_noise;
+            std::vector<plan::PlanSize> condition_noise;
+        };
         const auto declare_pass = [&](const PreparedH3Inputs& pass, const std::string& name) {
+            PassSizes sizes;
             key.count(name + ".keyframes", static_cast<std::int64_t>(pass.keyframes.size()));
             for (std::size_t i = 0; i < pass.keyframes.size(); ++i)
-                (void)request.tensor(name + ".keyframe." + std::to_string(i), pass.keyframes[i]);
-            (void)request.tensor(name + ".condition_noise", pass.condition_noise);
+                sizes.keyframes.push_back(request.tensor(name + ".keyframe." + std::to_string(i), pass.keyframes[i]));
+            sizes.condition_noise = request.tensor(name + ".condition_noise", pass.condition_noise);
             key.count(name + ".references", static_cast<std::int64_t>(pass.references.size()));
             for (std::size_t i = 0; i < pass.references.size(); ++i) {
-                (void)request.tensor(name + ".reference." + std::to_string(i), pass.references[i]);
-                (void)request.tensor(name + ".reference_noise." + std::to_string(i), pass.reference_noise.at(i));
+                sizes.references.push_back(request.tensor(name + ".reference." + std::to_string(i), pass.references[i]));
+                sizes.reference_noise.push_back(
+                    request.tensor(name + ".reference_noise." + std::to_string(i), pass.reference_noise.at(i)));
             }
+            return sizes;
         };
-        declare_pass(cpu, "first");
-        if (cpu.refine) declare_pass(*cpu.refine, "second");
-        request.templated = false;   // (the video VAE's code is not on Dims yet: exact tier)
+        const auto first_sizes = declare_pass(cpu, "first");
+        const auto second_sizes = cpu.refine ? declare_pass(*cpu.refine, "second") : PassSizes{};
+        request.alignment = 512;
+        request.graph_pool = true;
         finish_component(ModelSubkind::H3VideoVae, false, false);
-        request.trace = [&](std::span<const plan::Dim>) {
+        request.trace = [&](std::span<const plan::Dim> symbols) {
             torch::NoGradGuard no_grad;
             StageResourcePlan plan;
             plan.representation = op + ":prepared";
@@ -343,22 +351,22 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             plan.resident_load_layouts.push_back({"h3-video-vae", layout.hash, layout.bytes});
             std::vector<torch::Tensor> rows;
             const auto config = MinimaxH3DiTImpl::config_from_source(prepared->bundle.primary);
-            const auto encode_pass = [&](const PreparedH3Inputs& pass) {
-                for (const auto& frame : pass.keyframes) {
-                    auto encoded = model->encode(frame.to(meta));
+            const auto encode_pass = [&](const PreparedH3Inputs& pass, const PassSizes& sizes) {
+                for (std::size_t i = 0; i < pass.keyframes.size(); ++i) {
+                    auto encoded = model->encode(plan_input(pass.keyframes[i], sizes.keyframes[i], symbols));
                     auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
-                    auto noise = pass.condition_noise.to(meta, row.scalar_type());
+                    auto noise = plan_input(pass.condition_noise, sizes.condition_noise, symbols).to(row.scalar_type());
                     rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
                 }
                 for (std::size_t i = 0; i < pass.references.size(); ++i) {
-                    auto encoded = model->encode(pass.references[i].to(meta));
+                    auto encoded = model->encode(plan_input(pass.references[i], sizes.references[i], symbols));
                     auto row = minimax_h3_patchify_video(encoded.to(torch::kFloat32), config);
-                    auto noise = pass.reference_noise.at(i).to(meta, row.scalar_type());
+                    auto noise = plan_input(pass.reference_noise.at(i), sizes.reference_noise[i], symbols).to(row.scalar_type());
                     rows.push_back(row * MinimaxH3Geom::kVisualCondTimestep + noise * (1.0 - MinimaxH3Geom::kVisualCondTimestep));
                 }
             };
-            encode_pass(cpu);
-            if (cpu.refine) encode_pass(*cpu.refine);
+            encode_pass(cpu, first_sizes);
+            if (cpu.refine) encode_pass(*cpu.refine, second_sizes);
             auto output = rows.size() == 1 ? rows.front() : torch::cat(rows, 0);
             plan.initial_h2d_bytes = plan.resident_weights_bytes;
             auto draft = fb::draft_of(plan);

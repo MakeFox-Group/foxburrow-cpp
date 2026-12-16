@@ -670,6 +670,7 @@ add_custom_command(TARGET foxburrowd POST_BUILD
 set(FB_PLAN_CHECKED_SOURCES
     src/minimax_h3_dit.cpp
     src/minimax_h3_audio_vae.cpp
+    src/minimax_h3_vae.cpp
 )
 find_program(FB_CLANG_QUERY clang-query)
 if(FB_CLANG_QUERY)

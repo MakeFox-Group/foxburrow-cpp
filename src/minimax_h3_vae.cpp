@@ -4,6 +4,7 @@
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/minimax_h3_vae.hpp"
 #include "foxburrow/tile_starts.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/h3_vae_load.hpp"
 #include "foxburrow/int8_convrot.hpp"
 
@@ -24,7 +25,7 @@ using torch::indexing::Slice;
 torch::Tensor rms_norm_affine(const torch::Tensor& x, const torch::Tensor& w, double eps) {
     auto f = x.to(torch::kFloat32);
     auto n = f * torch::rsqrt(reduce_fp32(f.pow(2), static_cast<int>(f.dim()) - 1, Fp32Reduction::Mean, true) + eps);
-    if (w.defined() && w.numel() > 0) n = n * w.to(torch::kFloat32);
+    if (w.defined() && fb::numel(w) > 0) n = n * w.to(torch::kFloat32);
     return n.to(x.scalar_type());
 }
 
@@ -36,28 +37,28 @@ torch::Tensor layer_norm_affine(const torch::Tensor& x, const torch::Tensor& w,
     const auto normalized = [&] {
         if (f.is_meta()) {
             const auto input = f.contiguous();
-            const auto output = at::empty(input.sizes(), input.options());
-            const auto rows = input.numel() / input.size(-1);
-            [[maybe_unused]] const auto mean = at::empty({rows}, input.options());
-            [[maybe_unused]] const auto rstd = at::empty({rows}, input.options());
+            const auto output = fb::empty(fb::shape(input), input.options());
+            const auto rows = foxburrow::plan::floordiv(fb::numel(input), fb::dim(input, -1));
+            [[maybe_unused]] const auto mean = fb::empty({rows}, input.options());
+            [[maybe_unused]] const auto rstd = fb::empty({rows}, input.options());
             return output;
         }
-        return at::layer_norm(f, {f.size(-1)}, weight, bias, eps, /*cudnn_enable=*/true);
+        return at::layer_norm(f, {fb::raw_size(f, -1)}, weight, bias, eps, /*cudnn_enable=*/true);
     }();
     return normalized.to(x.scalar_type());
 }
 
 }  // namespace
 
-std::vector<torch::Tensor> minimax_h3_vae_rope(int64_t t, int64_t h, int64_t w,
+std::vector<torch::Tensor> minimax_h3_vae_rope(const plan::Dim& t, const plan::Dim& h, const plan::Dim& w,
                                                int64_t suffix, int64_t rope_dim,
                                                double theta, torch::Device dev,
                                                c10::ScalarType dt) {
-    // create_token_ids: cell CENTRES normalised to [-1, 1] per axis.
-    auto axis = [&](int64_t n) {
-        auto c = torch::arange(0.5, static_cast<double>(n), 1.0,
-                               torch::TensorOptions().dtype(torch::kFloat32).device(dev));
-        return 2.0 * (c / static_cast<double>(n)) - 1.0;
+    // create_token_ids: cell CENTRES normalised to [-1, 1] per axis (i + 0.5 is exact in fp32, as
+    // arange(0.5, n, 1) computes it).
+    auto axis = [&](const plan::Dim& n) {
+        auto c = fb::arange(n, torch::TensorOptions().dtype(torch::kFloat32).device(dev)) + 0.5;
+        return 2.0 * (c / n.scalar().as_double()) - 1.0;
     };
     auto mesh = torch::meshgrid({axis(t), axis(h), axis(w)}, "ij");
     auto ids = torch::stack({mesh[0].reshape(-1), mesh[1].reshape(-1), mesh[2].reshape(-1)}, -1);
@@ -115,10 +116,10 @@ void H3VaeAttentionImpl::reset() {
 
 torch::Tensor H3VaeAttentionImpl::forward(const torch::Tensor& x,
                                           const std::vector<torch::Tensor>& rope) {
-    const int64_t b = x.size(0), s = x.size(1);
+    const auto b = fb::dim(x, 0), s = fb::dim(x, 1);
     // The reference views qkv as [B, S, heads, 3*dim_head] and chunks the LAST
     // dim — so q/k/v are interleaved PER HEAD, not three contiguous blocks.
-    auto qkv = to_qkv->forward(x).view({b, s, heads_, 3 * dim_head_});
+    auto qkv = fb::view(to_qkv->forward(x), {b, s, heads_, 3 * dim_head_});
     auto q = qkv.narrow(-1, 0, dim_head_);
     auto k = qkv.narrow(-1, dim_head_, dim_head_);
     auto v = qkv.narrow(-1, 2 * dim_head_, dim_head_);
@@ -128,9 +129,9 @@ torch::Tensor H3VaeAttentionImpl::forward(const torch::Tensor& x,
     k = rms_norm_affine(k, torch::Tensor{}, eps_);
 
     if (rope.size() == 2 && rope[0].defined()) {
-        const int64_t half = rope[0].size(-1);      // rope covers 2*half channels
-        auto c  = rope[0].view({1, s, 1, half});
-        auto sn = rope[1].view({1, s, 1, half});
+        const int64_t half = fb::raw_size(rope[0], -1);      // rope covers 2*half channels (a constant)
+        auto c  = fb::view(rope[0], {1, s, 1, half});
+        auto sn = fb::view(rope[1], {1, s, 1, half});
         // Same fix as the DiT's RoPE: write the rotation straight into the
         // destination with fused multiply-adds rather than building both halves
         // and cat()ing them with the tail. Four half-width temporaries plus a
@@ -158,7 +159,7 @@ torch::Tensor H3VaeAttentionImpl::forward(const torch::Tensor& x,
 
     auto o = foxburrow::managed_attention(q.transpose(1, 2), k.transpose(1, 2),
                                               v.transpose(1, 2));
-    o = o.transpose(1, 2).reshape({b, s, heads_ * dim_head_});
+    o = fb::reshape(o.transpose(1, 2), {b, s, heads_ * dim_head_});
     // The reference nan_to_num_s here: the zero sink row can produce NaN under
     // some attention kernels, and one NaN propagates to the whole frame.
     return to_out->forward(torch::nan_to_num(o, 0.0));
@@ -210,10 +211,10 @@ torch::Tensor H3CausalConv3dImpl::forward(const torch::Tensor& x_in) {
 
     // Spatial reflect first: it is a property of the frame, not of time.
     auto x = at::pad(x_in, {pad_s_, pad_s_, pad_s_, pad_s_, 0, 0}, "reflect");
-    if (x.size(2) == 1) {
+    if (fb::dim(x, 2) == 1) {
         // Single frame: every causal tap but the last would read zeros, so drop
         // them rather than convolving padding.
-        return at::conv3d(x, weight.narrow(2, weight.size(2) - 1, 1), bias, s);
+        return at::conv3d(x, weight.narrow(2, fb::raw_size(weight, 2) - 1, 1), bias, s);
     }
     x = at::pad(x, {0, 0, 0, 0, pad_t_ * 2, 0}, "constant", 0);
     return at::conv3d(x, weight, bias, s);
@@ -223,12 +224,11 @@ torch::Tensor h3_temporal_isolated_group_norm(const torch::Tensor& x,
                                               const torch::Tensor& w,
                                               const torch::Tensor& b,
                                               int64_t groups, double eps) {
-    if (x.dim() != 5) return at::group_norm(x, groups, w, b, eps);
-    const int64_t B = x.size(0), C = x.size(1), T = x.size(2),
-                  H = x.size(3), W = x.size(4);
-    auto f = x.permute({0, 2, 1, 3, 4}).contiguous().view({B * T, C, 1, H, W});
+    if (fb::rank(x) != 5) return at::group_norm(x, groups, w, b, eps);
+    const auto B = fb::dim(x, 0), C = fb::dim(x, 1), T = fb::dim(x, 2), H = fb::dim(x, 3), W = fb::dim(x, 4);
+    auto f = fb::view(x.permute({0, 2, 1, 3, 4}).contiguous(), {B * T, C, 1, H, W});
     f = at::group_norm(f, groups, w, b, eps);
-    return f.view({B, T, C, H, W}).permute({0, 2, 1, 3, 4}).contiguous();
+    return fb::view(f, {B, T, C, H, W}).permute({0, 2, 1, 3, 4}).contiguous();
 }
 
 H3VaeResnetBlockImpl::H3VaeResnetBlockImpl(int64_t in_ch, int64_t out_ch)
@@ -491,13 +491,14 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
 torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z_raw) {
     torch::NoGradGuard ng;
     auto z = post_quant_conv->forward(z_raw.to(post_quant_conv->weight.scalar_type()));
-    const int64_t B = z.size(0), T = z.size(2), H = z.size(3), W = z.size(4);
-    const int64_t patches = T * H * W;
+    const auto B = fb::dim(z, 0), T = fb::dim(z, 2), H = fb::dim(z, 3), W = fb::dim(z, 4);
+    const auto patches = T * H * W;
     const int64_t suffix = cfg_.register_tokens + 1;   // registers + one zero sink
 
     // [B,C,T,H,W] -> [B, T*H*W, C]
     auto h = x_embedder->forward(z.flatten(2).transpose(1, 2));
-    auto regs = register_tokens.to(h.dtype()).expand({B, -1, -1});
+    auto regs = fb::expand(register_tokens.to(h.dtype()),
+                           {B, fb::dim(register_tokens, 1), fb::dim(register_tokens, 2)});
     auto sink = torch::zeros_like(h.narrow(1, 0, 1));
     h = torch::cat({h, regs, sink}, 1);
 
@@ -509,12 +510,12 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z_raw) {
     for (auto& b : blocks_) h = b->forward(h, rope);
 
     auto out = proj_out->forward(layer_norm_affine(h, norm_out_w, norm_out_b, cfg_.eps));
-    out = out.narrow(1, 0, patches);   // drop the 5 non-pixel rows
+    out = fb::narrow(out, 1, 0, patches);   // drop the 5 non-pixel rows
 
     // [B, T,H,W, C, pt, ph, pw] -> [B, C, T*pt, H*ph, W*pw]
-    out = out.view({B, T, H, W, cfg_.out_ch, cfg_.patch_t, cfg_.patch, cfg_.patch});
+    out = fb::view(out, {B, T, H, W, cfg_.out_ch, cfg_.patch_t, cfg_.patch, cfg_.patch});
     out = out.permute({0, 4, 1, 5, 2, 6, 3, 7}).contiguous();
-    return out.reshape({B, cfg_.out_ch, T * cfg_.patch_t, H * cfg_.patch, W * cfg_.patch});
+    return fb::reshape(out, {B, cfg_.out_ch, T * cfg_.patch_t, H * cfg_.patch, W * cfg_.patch});
 }
 
 namespace {
@@ -531,8 +532,8 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in,
     torch::NoGradGuard ng;
     TORCH_CHECK(spatial_tile_pixels >= 0,
                 "minimax-h3 vae spatial tile must be non-negative");
-    const bool needs_windows = z_in.size(3) * cfg_.vae_ratio > cfg_.tile_size
-                            || z_in.size(4) * cfg_.vae_ratio > cfg_.tile_size;
+    const bool needs_windows = fb::dim(z_in, 3) * cfg_.vae_ratio > cfg_.tile_size
+                            || fb::dim(z_in, 4) * cfg_.vae_ratio > cfg_.tile_size;
     TORCH_CHECK(spatial_tile_pixels == cfg_.tile_size
                 || (!needs_windows && spatial_tile_pixels == 0),
                 "minimax-h3 vae requires its trained spatial window geometry");
@@ -542,10 +543,9 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in,
     auto z = z_in * ls + lm;
 
     torch::Tensor dec;
-    if (z.size(2) == 1) {
-        dec = (spatial_tile_pixels
-            ? decode_tiles(z, spatial_tile_pixels)
-            : decode_chunk(z)).narrow(2, -1, 1);
+    if (fb::dim(z, 2) == 1) {
+        dec = spatial_tile_pixels ? decode_tiles(z, spatial_tile_pixels) : decode_chunk(z);
+        dec = fb::narrow(dec, 2, fb::dim(dec, 2) - 1, 1);
     } else {
         dec = decode_temporal(z, spatial_tile_pixels);
     }
@@ -562,18 +562,19 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in,
 // Linear cross-fade of `extent` rows along `dim`: the tail of `a` into the head
 // of `b`, returning the blended head followed by the rest of `b`.
 static torch::Tensor h3_blend(const torch::Tensor& a, const torch::Tensor& b,
-                              int64_t extent, int64_t dim) {
-    extent = std::min({a.size(dim), b.size(dim), extent});
+                              plan::Dim extent, int64_t dim) {
+    extent = plan::min(plan::min(fb::dim(a, dim), fb::dim(b, dim)), extent);
     if (extent <= 0) return b;
-    auto pos = torch::arange(extent, b.options().dtype(b.scalar_type()));
-    std::vector<int64_t> shape(static_cast<std::size_t>(a.dim()), 1);
-    shape[static_cast<std::size_t>(dim < 0 ? a.dim() + dim : dim)] = extent;
-    auto wa = (1.0 - pos / static_cast<double>(extent)).view(shape);
-    auto wb = (pos / static_cast<double>(extent)).view(shape);
-    auto blended = a.narrow(dim, a.size(dim) - extent, extent) * wa
-                 + b.narrow(dim, 0, extent) * wb;
-    if (extent < b.size(dim))
-        return torch::cat({blended, b.narrow(dim, extent, b.size(dim) - extent)}, dim);
+    auto pos = fb::arange(extent, b.options().dtype(b.scalar_type()));
+    const auto rank = static_cast<std::size_t>(fb::rank(a));
+    plan::Shape shape(rank, plan::Dim(1));
+    shape[static_cast<std::size_t>(dim < 0 ? static_cast<int64_t>(rank) + dim : dim)] = extent;
+    auto wa = fb::view(1.0 - pos / extent.scalar().as_double(), shape);
+    auto wb = fb::view(pos / extent.scalar().as_double(), shape);
+    auto blended = fb::narrow(a, dim, fb::dim(a, dim) - extent, extent) * wa
+                 + fb::narrow(b, dim, 0, extent) * wb;
+    if (extent < fb::dim(b, dim))
+        return torch::cat({blended, fb::narrow(b, dim, extent, fb::dim(b, dim) - extent)}, dim);
     return blended;
 }
 
@@ -613,79 +614,57 @@ int64_t MinimaxH3VideoVAEImpl::temporal_frame_plan(int64_t z_len, int64_t num_ch
     return total + final_overlap - temporal_pad_frames(z_len, pad_tokens);
 }
 
-static torch::Tensor h3_blend(const torch::Tensor&, const torch::Tensor&, int64_t, int64_t);
+static torch::Tensor h3_blend(const torch::Tensor&, const torch::Tensor&, plan::Dim, int64_t);
 
 // The spatial tiles follow the one tiling rule of every tiled decode (tile_starts.hpp): every tile
 // `tile_size_pixels` long, a stride of `tile - tile_overlap_min`, the last tile moved back to end on
-// the edge. overlap[i] is how far tile i+1 reaches back into tile i: `tile_overlap_min` at every
-// seam but the last, which overlaps more. Every tile but the edge ones is then the same work, which
-// a plan can hold as one repeated body (design Q-H, accepted 2026-12-16 subject to a visual A/B).
+// the edge. A seam's overlap is how far the next tile reaches back: `tile_overlap_min` at every seam
+// but the last, which overlaps more. Every tile but the edge ones is then the same work, which a plan
+// holds as one repeated body (fb::plan_tiles; design Q-H, accepted 2026-12-16 subject to a visual A/B).
 // It replaced a split that spread the slack over the seams (unequal overlaps, every tile's tails a
-// different size).
-MinimaxH3VideoVAEImpl::TileSplit
-MinimaxH3VideoVAEImpl::split_tiles(int64_t input_len, int64_t tile_size_pixels) const {
-    TileSplit s;
-    const int64_t ts = tile_size_pixels;
-    TORCH_CHECK(ts >= cfg_.vae_ratio && ts % cfg_.vae_ratio == 0,
-                "minimax-h3 vae tile must align to the latent grid");
-    if (ts >= input_len) {
-        s.start = {0};
-        s.len   = {input_len};
-        return s;                       // single tile, no overlaps
-    }
-    s.start = tile_starts(input_len, ts, cfg_.tile_overlap_min, cfg_.vae_ratio);
-    s.len.assign(s.start.size(), ts);
-    for (std::size_t i = 0; i + 1 < s.start.size(); ++i)
-        s.overlap.push_back(s.start[i] + ts - s.start[i + 1]);
-    return s;
-}
-
+// different size). A tile is written at its own start: the rows (columns) before it, each trimmed by
+// its seam, add up to exactly that start.
 torch::Tensor MinimaxH3VideoVAEImpl::decode_tiles(const torch::Tensor& z,
                                                   int64_t tile_size_pixels) {
     torch::NoGradGuard ng;
     const int64_t R = cfg_.vae_ratio;
-    const int64_t height = z.size(3) * R, width = z.size(4) * R;
-    const auto ys = split_tiles(height, tile_size_pixels);
-    const auto xs = split_tiles(width, tile_size_pixels);
-    if (ys.start.size() == 1 && xs.start.size() == 1) return decode_chunk(z);
+    TORCH_CHECK(tile_size_pixels >= R && tile_size_pixels % R == 0,
+                "minimax-h3 vae tile must align to the latent grid");
+    const auto height = fb::dim(z, 3) * R, width = fb::dim(z, 4) * R;
+    const auto ys = tile_axis(height, tile_size_pixels, cfg_.tile_overlap_min, R);
+    const auto xs = tile_axis(width, tile_size_pixels, cfg_.tile_overlap_min, R);
+    if (ys.single && xs.single) return decode_chunk(z);
 
     torch::Tensor canvas;
     std::vector<torch::Tensor> row_tails, new_tails;
-    int64_t out_y = 0;
-    for (std::size_t i = 0; i < ys.start.size(); ++i) {
-        const int64_t zi = ys.start[i] / R, zl = ys.len[i] / R;
+    fb::plan_tiles("h3_vae_rows", ys, [&](const fb::TileStep& y) {
         new_tails.clear();
         torch::Tensor left_tail;
-        int64_t out_x = 0;
-        torch::Tensor tile;
-        for (std::size_t j = 0; j < xs.start.size(); ++j) {
-            const int64_t zj = xs.start[j] / R, zw = xs.len[j] / R;
-            tile = decode_chunk(z.narrow(3, zi, zl).narrow(4, zj, zw));
+        std::size_t column = 0;
+        fb::plan_tiles("h3_vae_columns", xs, [&](const fb::TileStep& x) {
+            auto tile = decode_chunk(fb::narrow(fb::narrow(z, 3, plan::floordiv(y.start, R), plan::floordiv(y.length, R)),
+                                                4, plan::floordiv(x.start, R), plan::floordiv(x.length, R)));
             // Stash the tails BEFORE blending trims them — they are what the
             // next row/column blends against.
-            if (i + 1 < ys.start.size())
-                new_tails.push_back(tile.narrow(3, tile.size(3) - ys.overlap[i],
-                                                ys.overlap[i]).clone());
+            if (!y.last) new_tails.push_back(fb::narrow(tile, 3, fb::dim(tile, 3) - y.after, y.after).clone());
             torch::Tensor next_left;
-            if (j + 1 < xs.start.size())
-                next_left = tile.narrow(4, tile.size(4) - xs.overlap[j], xs.overlap[j]).clone();
-            if (i > 0) tile = h3_blend(row_tails[j], tile, ys.overlap[i - 1], 3);
-            if (j > 0) tile = h3_blend(left_tail, tile, xs.overlap[j - 1], 4);
+            if (!x.last) next_left = fb::narrow(tile, 4, fb::dim(tile, 4) - x.after, x.after).clone();
+            if (!y.first) tile = h3_blend(row_tails.at(column), tile, y.before, 3);
+            if (!x.first) tile = h3_blend(left_tail, tile, x.before, 4);
             left_tail = next_left;
-            if (i + 1 < ys.start.size()) tile = tile.narrow(3, 0, tile.size(3) - ys.overlap[i]);
-            if (j + 1 < xs.start.size()) tile = tile.narrow(4, 0, tile.size(4) - xs.overlap[j]);
+            if (!y.last) tile = fb::narrow(tile, 3, 0, fb::dim(tile, 3) - y.after);
+            if (!x.last) tile = fb::narrow(tile, 4, 0, fb::dim(tile, 4) - x.after);
             if (!canvas.defined()) {
-                auto shape = tile.sizes().vec();
+                auto shape = fb::shape(tile);
                 shape[3] = height;
                 shape[4] = width;
-                canvas = nn::construction_empty(shape, tile.options());
+                canvas = fb::empty(shape, tile.options());
             }
-            canvas.narrow(3, out_y, tile.size(3)).narrow(4, out_x, tile.size(4)).copy_(tile);
-            out_x += tile.size(4);
-        }
+            fb::narrow(fb::narrow(canvas, 3, y.start, fb::dim(tile, 3)), 4, x.start, fb::dim(tile, 4)).copy_(tile);
+            ++column;
+        });
         row_tails = new_tails;
-        out_y += tile.size(3);
-    }
+    });
     return canvas;
 }
 
@@ -700,7 +679,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in,
 
     // The encoder dropped `token_drop` tokens off the tail, so the chunk grid is
     // aligned against the PRE-drop length; ignoring that shifts every boundary.
-    int64_t pseudo = z_in.size(2) + cfg_.token_drop;
+    int64_t pseudo = fb::raw_size(z_in, 2) + cfg_.token_drop;
     int64_t pad_tokens = 0;
     if (const int64_t rem = pseudo % chunk; rem != 0) {
         pad_tokens = chunk - rem;
@@ -713,35 +692,35 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in,
     }
     auto z = z_in;
     if (pad_tokens > 0)
-        z = torch::cat({z, z.narrow(2, z.size(2) - 1, 1).repeat({1, 1, pad_tokens, 1, 1})}, 2);
+        z = torch::cat({z, z.narrow(2, fb::raw_size(z, 2) - 1, 1).repeat({1, 1, pad_tokens, 1, 1})}, 2);
 
-    const int64_t out_frames = temporal_frame_plan(z.size(2), num_chunks, pad_tokens);
+    const int64_t out_frames = temporal_frame_plan(fb::raw_size(z, 2), num_chunks, pad_tokens);
 
     torch::Tensor dec, dec_overlap;
     int64_t write_pos = 0;
     auto write_part = [&](const torch::Tensor& part) {
-        if (part.size(2) <= 0) return;
+        if (fb::raw_size(part, 2) <= 0) return;
         if (!dec.defined()) {
-            auto shape = part.sizes().vec();
-            shape[2] = out_frames;
-            dec = nn::construction_empty(shape, part.options());
+            auto shape = fb::shape(part);
+            shape[2] = plan::Dim(out_frames);
+            dec = fb::empty(shape, part.options());
         }
-        const int64_t n = std::min(part.size(2), std::max<int64_t>(0, out_frames - write_pos));
+        const int64_t n = std::min(fb::raw_size(part, 2), std::max<int64_t>(0, out_frames - write_pos));
         if (n <= 0) return;
         dec.narrow(2, write_pos, n).copy_(part.narrow(2, 0, n));
         write_pos += n;
     };
 
     for (int64_t i = 0; i < num_chunks; ++i) {
-        const int64_t t0 = std::min(i * chunk, z.size(2));
-        const int64_t t1 = std::min(t0 + chunk + ov, z.size(2));
+        const int64_t t0 = std::min(i * chunk, fb::raw_size(z, 2));
+        const int64_t t1 = std::min(t0 + chunk + ov, fb::raw_size(z, 2));
         auto clip_latent = z.narrow(2, t0, t1 - t0);
         auto clip_dec = spatial_tile_pixels
             ? decode_tiles(clip_latent, spatial_tile_pixels)
             : decode_chunk(clip_latent);
         for (int64_t j = 0; j < splits; ++j) {
             const int64_t f0 = j * chunk_dec;
-            const int64_t f1 = std::min(f0 + chunk_dec, clip_dec.size(2));
+            const int64_t f1 = std::min(f0 + chunk_dec, fb::raw_size(clip_dec, 2));
             if (f1 - f0 <= pre) continue;
             auto part = clip_dec.narrow(2, f0 + pre, f1 - f0 - pre);
             if (j == 0) {
@@ -764,7 +743,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in,
 
 torch::Tensor MinimaxH3VideoVAEImpl::encode(const torch::Tensor& x_in) {
     torch::NoGradGuard ng;
-    auto x = x_in.dim() == 4 ? x_in.unsqueeze(2) : x_in;
+    auto x = fb::rank(x_in) == 4 ? x_in.unsqueeze(2) : x_in;
     const auto wdt = encoder->conv_in->weight.scalar_type();
     // [-1,1] -> [0,1] -> ImageNet-normalised, in the encoder's own dtype.
     x = ((x.to(torch::kFloat32) + 1.0) * 0.5 - transfer_prepared_tensor(pixel_mean, x.device()))
@@ -772,27 +751,27 @@ torch::Tensor MinimaxH3VideoVAEImpl::encode(const torch::Tensor& x_in) {
     x = x.to(wdt);
 
     torch::Tensor moments;
-    if (x.size(2) == 1) {
+    if (fb::raw_size(x, 2) == 1) {
         // Single frame — the keyframe path. Taking the LAST temporal row is not
         // cosmetic: the causal stack emits one row here and the reference reads
         // it from the end, which is what makes a keyframe latent line up with
         // the same frame seen inside a clip.
         moments = quant_conv->forward(encoder->forward(x));
-        moments = moments.narrow(2, moments.size(2) - 1, 1);
+        moments = moments.narrow(2, fb::raw_size(moments, 2) - 1, 1);
     } else {
         // Whole clips encode in clip_length windows, repeat-padded to a multiple.
         auto xs = x;
-        if (const int64_t rem = xs.size(2) % cfg_.clip_length; rem != 0) {
+        if (const int64_t rem = fb::raw_size(xs, 2) % cfg_.clip_length; rem != 0) {
             const int64_t pad = cfg_.clip_length - rem;
-            xs = torch::cat({xs, xs.narrow(2, xs.size(2) - 1, 1).repeat({1, 1, pad, 1, 1})}, 2);
+            xs = torch::cat({xs, xs.narrow(2, fb::raw_size(xs, 2) - 1, 1).repeat({1, 1, pad, 1, 1})}, 2);
         }
         std::vector<torch::Tensor> zs;
-        for (int64_t s = 0; s < xs.size(2); s += cfg_.clip_length)
+        for (int64_t s = 0; s < fb::raw_size(xs, 2); s += cfg_.clip_length)
             zs.push_back(quant_conv->forward(
                 encoder->forward(xs.narrow(2, s, cfg_.clip_length))));
         moments = zs.size() == 1 ? zs[0] : torch::cat(zs, 2);
         if (cfg_.token_drop > 0)
-            moments = moments.narrow(2, 0, moments.size(2) - cfg_.token_drop);
+            moments = moments.narrow(2, 0, fb::raw_size(moments, 2) - cfg_.token_drop);
     }
 
     // Posterior MEAN only — the first half of the doubled channel axis.

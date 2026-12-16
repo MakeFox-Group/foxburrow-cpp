@@ -1,4 +1,5 @@
 #pragma once
+#include "foxburrow/plan_dim.hpp"
 
 // MiniMaxH3VideoVAE — decode half of H3's visual autoencoder.
 //
@@ -241,11 +242,6 @@ public:
     // split_tiles/tiled_decode for the supplied tile geometry.
     torch::Tensor decode_tiles(const torch::Tensor& z, int64_t tile_size_pixels);
 
-    // Tile starts / lengths / overlaps along one PIXEL axis.
-    struct TileSplit {
-        std::vector<int64_t> start, len, overlap;
-    };
-    TileSplit split_tiles(int64_t input_len, int64_t tile_size_pixels) const;
 
     // Overlapping-window decode for multi-frame latents. The window bookkeeping
     // is the reference's exactly, because it is not a smoothing heuristic: the
@@ -287,7 +283,7 @@ TORCH_MODULE(MinimaxH3VideoVAE);
 
 // [T,H,W] patch grid -> normalised [-1,1] coords, then the 3D rope pair.
 // Coordinates are cell CENTRES (arange(0.5, n) / n), not corners.
-std::vector<torch::Tensor> minimax_h3_vae_rope(int64_t t, int64_t h, int64_t w,
+std::vector<torch::Tensor> minimax_h3_vae_rope(const plan::Dim& t, const plan::Dim& h, const plan::Dim& w,
                                                int64_t suffix, int64_t rope_dim,
                                                double theta, torch::Device dev,
                                                c10::ScalarType dt);

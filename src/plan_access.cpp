@@ -316,6 +316,28 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
     draft.plan.complete = true;
 }
 
+void plan_tiles(const std::string& name, const foxburrow::TileAxis& axis,
+                const std::function<void(const TileStep&)>& body) {
+    if (axis.single) {
+        body(TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)});
+        return;
+    }
+    const auto count = axis.count.traced_value();   // (positions only: every size below is a formula)
+    plan_repeat(name, axis.count - 1, [&](std::int64_t i) {
+        TileStep step;
+        step.index = i;
+        step.first = i == 0;
+        step.last = false;
+        step.start = axis.start(i, false);
+        step.length = axis.length();
+        step.before = i == 0 ? Dim(0) : axis.overlap_after(false);
+        step.after = axis.overlap_after(i + 2 == count);
+        body(step);
+    });
+    const auto i = count - 1;
+    body(TileStep{i, false, true, axis.start(i, true), axis.length(), axis.overlap_after(true), Dim(0)});
+}
+
 foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan) {
     foxburrow::plan::PlanDraft draft;
     draft.plan = plan;

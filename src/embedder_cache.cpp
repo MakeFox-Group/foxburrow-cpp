@@ -160,23 +160,26 @@ StageResourcePlan embedder_resource_plan(const std::shared_ptr<ModelBase>& prepa
     if (patches_high <= 0 || patches_wide <= 0 || patches_high % gemma4::kVisionPool || patches_wide % gemma4::kVisionPool)
         throw std::logic_error("embed planning requires a grid of whole 3x3 patch blocks");
     const auto source = model->master();
+    // The patch grid's sides are the template's symbols (whole 3x3 blocks: their residue mod 3 is 0).
     auto plans = shared_model_plans("embed", "gemma4_vision", prepared, card,
-        {{"patches_high", patches_high}, {"patches_wide", patches_wide}}, [&](std::size_t limit, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
+        {{"patches_high", patches_high, gemma4::kVisionPool}, {"patches_wide", patches_wide, gemma4::kVisionPool}},
+        [&](std::size_t limit, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced) {
             torch::NoGradGuard no_grad;
-            StageResourcePlan plan;
+            auto& plan = traced.emplace_back();
             plan.representation = "gemma4-vision-bf16";
             auto tower = shape_tower();
             {
+                // (the tower's layout: constant work of the key's weights, never the trace)
+                const plan::PlanTracePause untraced;
                 MetaAllocationTraceScope weights(512);
                 const auto loaded = restore_module_from_host(*tower, *source, torch::kMeta, c10::kBFloat16);
-                TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
-                            "vision tower prepared source does not match its module");
+                if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+                    throw std::logic_error("vision tower prepared source does not match its module");
                 plan.resident_weights_bytes = weights.live_bytes();
             }
             plan.initial_h2d_bytes = source->bytes();
-            gemma4::plan_vision_encode(plan, tower->weights(), card.cuda_index(), patches_high, patches_wide, limit);
-            plan.complete = true;
-            return plan::drafts_of(std::vector<StageResourcePlan>{std::move(plan)});
+            return std::vector<plan::PlanDraft>{
+                gemma4::plan_vision_encode(plan, tower->weights(), card.cuda_index(), sizes[0], sizes[1], limit)};
         });
     return std::move(plans.front());
 }

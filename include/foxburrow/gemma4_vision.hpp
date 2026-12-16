@@ -5,6 +5,7 @@
 // encoder, the 3x3 pooler and the standardisation. The output is the tower's
 // native width, bf16 [soft tokens, 1152]; the LLM card applies the projector.
 
+#include "foxburrow/plan_dim.hpp"
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -17,6 +18,8 @@
 namespace foxburrow {
 struct StageResourcePlan;
 }
+
+namespace foxburrow::plan { struct PlanDraft; }
 
 namespace foxburrow::gemma4 {
 
@@ -42,8 +45,11 @@ struct VisionInput {
     // x, 36-71 with y, by the same 18 frequencies (made on the host, so the
     // encode needs no host round trip).
     torch::Tensor rope_cos, rope_sin;
-    std::int64_t patches_high = 0, patches_wide = 0;
-    std::int64_t tokens() const { return patches_high * patches_wide / (kVisionPool * kVisionPool); }
+    // (Dims: a plan's trace hands its symbols; preprocessing the picture's own)
+    plan::Dim patches_high{0}, patches_wide{0};
+    std::int64_t tokens() const {
+        return patches_high.traced_value() * patches_wide.traced_value() / (kVisionPool * kVisionPool);
+    }
 };
 
 // The size (height, width) Gemma4ImageProcessor resizes an image to: the
@@ -124,12 +130,11 @@ std::string vision_encoder_identity_of_checkpoint(const std::filesystem::path& d
 torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input,
                            std::vector<torch::Tensor>* trace = nullptr, bool planned = true);
 
-// Fills `plan`'s activation, workspace, output and attention plans for
-// encoding a grid of patches on `cuda_index`, by replaying the encode over
-// shape-only weights (`meta`, from a tower built under
-// ShapeModuleConstructionScope) on the meta device. Weight bytes are the
-// caller's: they come from the host master.
-void plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
-                        std::int64_t patches_high, std::int64_t patches_wide, std::size_t workspace_limit);
+// The draft of encoding a grid of patches on `cuda_index` (its activation, workspace, output and attention
+// plans, traced into `plan`, which must outlive the draft's plan_stage: draft_of), by replaying the encode over
+// shape-only weights (`meta`, from a tower built under ShapeModuleConstructionScope) on the meta device. The
+// grid's sides may be a template's symbols. Weight bytes are the caller's: they come from the host master.
+plan::PlanDraft plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
+                        const plan::Dim& patches_high, const plan::Dim& patches_wide, std::size_t workspace_limit);
 
 }  // namespace foxburrow::gemma4

@@ -595,8 +595,8 @@ public:
         image_.reset();
         auto storage = std::make_shared<PreparedHostStorage>();
         storage->owners.push_back(global_embedder_cache().prepare(model_ref().label));
-        target->set_geometry(rgb.size(0), rgb.size(1), input.patches_high * gemma4::kVisionPatch,
-                             input.patches_wide * gemma4::kVisionPatch);
+        target->set_geometry(rgb.size(0), rgb.size(1), input.patches_high.traced_value() * gemma4::kVisionPatch,
+                             input.patches_wide.traced_value() * gemma4::kVisionPatch);
         target->set_host_preparation(std::move(storage));
         const torch::Device cpu(torch::kCPU);
         bus.publish(id(), 0, std::move(input.patches), cpu);

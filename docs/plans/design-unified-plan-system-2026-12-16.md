@@ -772,6 +772,12 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   - The tagger's sizes: the token grid's rows and columns (symbols; only the position embedding's resize
     reads them); the sequence length, the architecture and the layout are constants of the key. The seat
     sizing evaluates the one template per grid (tagger_seat_budget) instead of tracing about 5,000 grids.
+- DONE (12-16) the vision embedder templated (§11 table, Embedder): encode_image on Dims (the patch count
+  fb::dim, the grid's sides VisionInput Dims, the views, the reshape and the pooling's view by fb::view /
+  fb::reshape and plan::floordiv); the grid check plain and unguarded; plan_vision_encode returns its draft
+  (its plan in shared_model_plans' deque); the sides are symbols with modulus 3 (whole 3x3 blocks); the tower's
+  weight measurement under PlanTracePause and its check a plain exception. (gemma4_vision.cpp is not an S1
+  file: its host preprocessing reads picture sizes on purpose.)
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

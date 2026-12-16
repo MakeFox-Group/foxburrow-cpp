@@ -365,14 +365,15 @@ VisionInput preprocess_image(const torch::Tensor& rgb, int max_soft_tokens) {
     // Rescale by 1/255 in float32; no normalisation.
     const auto pixels = image[0].to(torch::kFloat32) * static_cast<float>(1.0 / 255.0);
     VisionInput in;
-    in.patches_high = th / kVisionPatch;
-    in.patches_wide = tw / kVisionPatch;
-    in.patches = pixels.reshape({3, in.patches_high, kVisionPatch, in.patches_wide, kVisionPatch})
+    const std::int64_t rows = th / kVisionPatch, columns = tw / kVisionPatch;
+    in.patches_high = rows;
+    in.patches_wide = columns;
+    in.patches = pixels.reshape({3, rows, kVisionPatch, columns, kVisionPatch})
                      .permute({1, 3, 2, 4, 0})
-                     .reshape({in.patches_high * in.patches_wide, 3 * kVisionPatch * kVisionPatch})
+                     .reshape({rows * columns, 3 * kVisionPatch * kVisionPatch})
                      .contiguous();
-    const auto ys = torch::arange(in.patches_high, torch::kInt64).unsqueeze(1).expand({in.patches_high, in.patches_wide});
-    const auto xs = torch::arange(in.patches_wide, torch::kInt64).unsqueeze(0).expand({in.patches_high, in.patches_wide});
+    const auto ys = torch::arange(rows, torch::kInt64).unsqueeze(1).expand({rows, columns});
+    const auto xs = torch::arange(columns, torch::kInt64).unsqueeze(0).expand({rows, columns});
     in.positions = torch::stack({xs.reshape(-1), ys.reshape(-1)}, 1).contiguous();
     // Gemma4VisionRotaryEmbedding: inv_freq = 1 / 100^(2i/36), i in 0..17,
     // angles in fp32, laid out [x, x, y, y] by 18s.
@@ -533,9 +534,13 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
                            bool planned) {
     torch::NoGradGuard no_grad;
     const auto device = w.patch_proj.device();
-    const auto P = input.patches.size(0);
+    const auto P = fb::dim(input.patches, 0);
     const auto C = kVisionWidth, NH = w.heads, D = w.head_dim;
-    if (P != input.patches_high * input.patches_wide || input.patches_high % kVisionPool || input.patches_wide % kVisionPool)
+    const auto& ph = input.patches_high;
+    const auto& pw = input.patches_wide;
+    // (the caller's invariant, as traced: no guard; a plan's sides keep their residue, PlanRequest::size)
+    if (P.traced_value() != ph.traced_value() * pw.traced_value() || ph.traced_value() % kVisionPool ||
+        pw.traced_value() % kVisionPool)
         throw std::invalid_argument("gemma4 vision: patches do not form a grid of whole 3x3 blocks");
 
     // Patch embedding: Linear on 2 (p - 0.5), plus the x and y position rows.
@@ -561,15 +566,15 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
     const double eps = w.rms_eps;
     for (const auto& L : w.layers) {
         auto h = ops::rms_norm(x, L.input_norm, eps);
-        auto q = rope(ops::rms_norm(torch::matmul(h, L.q.t()).view({P, NH, D}), L.q_norm, eps));
-        auto k = rope(ops::rms_norm(torch::matmul(h, L.k.t()).view({P, NH, D}), L.k_norm, eps));
-        auto v = ops::rms_norm(torch::matmul(h, L.v.t()).view({P, NH, D}), torch::Tensor(), eps);
+        auto q = rope(ops::rms_norm(fb::view(torch::matmul(h, L.q.t()), {P, NH, D}), L.q_norm, eps));
+        auto k = rope(ops::rms_norm(fb::view(torch::matmul(h, L.k.t()), {P, NH, D}), L.k_norm, eps));
+        auto v = ops::rms_norm(fb::view(torch::matmul(h, L.v.t()), {P, NH, D}), torch::Tensor(), eps);
         // Bidirectional over the image's patches, scale 1 (q and k are normed),
         // through the attention the stage's plan committed to.
         const auto qh = q.transpose(0, 1).unsqueeze(0), kh = k.transpose(0, 1).unsqueeze(0), vh = v.transpose(0, 1).unsqueeze(0);
         auto attn = planned ? managed_attention(qh, kh, vh, {}, 0.0, false, 1.0)
                             : at::scaled_dot_product_attention(qh, kh, vh, std::nullopt, 0.0, false, 1.0);
-        attn = attn.squeeze(0).transpose(0, 1).reshape({P, NH * D});
+        attn = fb::reshape(attn.squeeze(0).transpose(0, 1), {P, NH * D});
         x = x + ops::rms_norm(torch::matmul(attn, L.o.t()), L.post_attention_norm, eps);
         h = ops::rms_norm(x, L.pre_ffw_norm, eps);
         const auto act = torch::gelu(torch::matmul(h, L.gate.t()), "tanh") * torch::matmul(h, L.up.t());
@@ -580,10 +585,11 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
     // Pooler: each 3x3 block of patches averaged in fp32 and returned in the
     // working dtype, then scaled by sqrt(1152) and standardised in fp32, then
     // cast to bf16 (Gemma4VisionPooler, Gemma4VisionModel.forward).
-    const auto ph = input.patches_high, pw = input.patches_wide;
-    auto pooled = x.view({ph / kVisionPool, kVisionPool, pw / kVisionPool, kVisionPool, C})
+    const auto pooled_high = plan::floordiv(ph, plan::Dim(kVisionPool));
+    const auto pooled_wide = plan::floordiv(pw, plan::Dim(kVisionPool));
+    auto pooled = fb::view(x, {pooled_high, kVisionPool, pooled_wide, kVisionPool, C})
                       .to(torch::kFloat32).sum({1, 3}) / static_cast<float>(kVisionPool * kVisionPool);
-    pooled = pooled.reshape({-1, C}).to(x.scalar_type()).to(torch::kFloat32) * static_cast<float>(std::sqrt(static_cast<double>(C)));
+    pooled = fb::reshape(pooled, {pooled_high * pooled_wide, C}).to(x.scalar_type()).to(torch::kFloat32) * static_cast<float>(std::sqrt(static_cast<double>(C)));
     pooled = (pooled - w.std_bias.to(torch::kFloat32)) * w.std_scale.to(torch::kFloat32);
     return pooled.to(torch::kBFloat16).contiguous();
 }
@@ -610,8 +616,8 @@ std::string vision_encoder_identity_of_checkpoint(const std::filesystem::path& d
     });
 }
 
-void plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
-                        std::int64_t patches_high, std::int64_t patches_wide, std::size_t workspace_limit) {
+plan::PlanDraft plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int cuda_index,
+                        const plan::Dim& patches_high, const plan::Dim& patches_wide, std::size_t workspace_limit) {
     torch::NoGradGuard no_grad;
     const auto P = patches_high * patches_wide;
     const auto f32 = torch::TensorOptions().device(torch::kMeta).dtype(torch::kFloat32);
@@ -621,14 +627,14 @@ void plan_vision_encode(StageResourcePlan& plan, const VisionWeights& meta, int 
     VisionInput input;
     input.patches_high = patches_high;
     input.patches_wide = patches_wide;
-    input.patches = torch::empty({P, 3 * kVisionPatch * kVisionPatch}, f32);
-    input.positions = torch::empty({P, 2}, f32.dtype(torch::kInt64));
-    input.rope_cos = torch::empty({P, 1, kVisionHeadDim}, f32);
-    input.rope_sin = torch::empty({P, 1, kVisionHeadDim}, f32);
+    input.patches = fb::empty({P, 3 * kVisionPatch * kVisionPatch}, f32);
+    input.positions = fb::empty({P, 2}, f32.dtype(torch::kInt64));
+    input.rope_cos = fb::empty({P, 1, kVisionHeadDim}, f32);
+    input.rope_sin = fb::empty({P, 1, kVisionHeadDim}, f32);
     const auto output = encode_image(meta, input);
     auto draft = fb::draft_of(plan);
     fb::finish_trace(draft, trace, {output});
-    plan = std::move(draft.plan);
+    return draft;
 }
 
 }  // namespace foxburrow::gemma4

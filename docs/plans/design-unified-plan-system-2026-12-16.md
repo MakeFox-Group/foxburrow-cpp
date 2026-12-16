@@ -198,6 +198,10 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
      against today's output before it could be accepted.
   Until it is closed, the H3 VAE decode would be served by the exact tier (a full trace per new key), which
   is what happens today.
+  **OWNER DECISION 2026-12-16: way 2 ("b is acceptable if visual testing shows no quality loss").** The H3
+  VAE decode moves onto §5.8's `tile_starts` model (equal stride, every tile identical) IF a visual A/B of
+  decoded videos, today's tiling against equal-stride tiling at the same seeds, shows no quality loss
+  (seams included). If it does show a loss, way 1 is used instead.
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.
   - **2026-12-16, coverage run** (`tools/testset/plan_paths/coverage.jsonl`, run e09c9c3c, Glucose, tracing

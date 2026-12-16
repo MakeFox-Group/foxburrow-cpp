@@ -1,11 +1,12 @@
 # Foxburrow
 
 Foxburrow is the native inference backend for MakeFox. Its daemon,
-`foxburrowd`, runs image generation, video generation, and related image
-operations across the NVIDIA GPUs in one Linux host. It uses C++ and libtorch;
-inference runs in one process without a Python runtime.
+`foxburrowd`, runs image generation and editing, video generation, LoRA
+training, a local LLM with image input, embeddings, and related image
+operations across the NVIDIA GPUs in one Linux host. It uses C++, libtorch and
+its own CUDA kernels; everything runs in one process without a Python runtime.
 
-[makefoxbot](https://github.com/Hinoserm/makefoxbot) contains `makefoxsrv`, the
+makefoxbot (a private repository) contains `makefoxsrv`, the
 production client. That service owns the user-facing queue and chooses which
 Foxburrow host receives a job. Foxburrow owns execution within that host:
 loading models, placing stages, managing memory, and returning results and
@@ -78,10 +79,14 @@ implements it.
 | --- | --- |
 | SDXL | Text-to-image, image-to-image, inpainting, hires, LoRAs, regional prompting, and optional DeepCache. |
 | Anima | Cosmos-based image generation, image-to-image and hires, with family-specific attention, quantization, and caching options. |
+| MOSS-Image | Image generation and hires with a Qwen3.5 text encoder, 5B DiT (INT8 weights) and FLUX.2 VAE; LoRAs merged into the weights and kept warm, and an `edit` job kind with reference pictures for edit LoRAs. |
 | Z-Image-Turbo | Image generation using Qwen3, S3-DiT, and a Flux VAE; block-streamed DiT support. |
 | FLUX.2 Klein | Image generation with the Klein pipeline, Qwen3 text encoder, and FLUX.2 VAE. |
-| LTX-2.3 | Text-to-video and image-to-video, with video and audio processing. |
-| MiniMax-H3 | Text-to-video and image-conditioned video with audio; per-request text-encoder and FBCache overrides. |
+| LTX-2.3 | Text-to-video and image-to-video, with video and audio processing; H.264 output through NVENC. |
+| MiniMax-H3 | Text-to-video and image-conditioned video with audio; per-request text-encoder and FBCache overrides; LoRAs. |
+| LoRA training | SDXL and Anima LoRA training (`train` job kind), with optional per-picture masks taken from the pictures' alpha channel. |
+| LLM | A native Gemma 4 engine (`[llm]`): OpenAI-style chat completions with streaming, tool calls, `response_format` JSON constraints, and image input through the Gemma 4 vision encoder. |
+| Embeddings | Image encodings for the LLM, Qwen3 text embeddings, and SDXL prompt embeddings (textual inversion files). |
 | Upscaling | Native RealESRGAN/RRDBNet with tiled execution. |
 | Background removal | RMBG/BiRefNet implementations. |
 | Tagging | JTP/Hydra tagging. |
@@ -89,8 +94,7 @@ implements it.
 Z-Image and FLUX.2 currently reject input-image requests. SD 1.5 names remain
 in registry and capability code, but there is no runnable SD 1.5 pipeline in
 the dispatcher. Wan and the VLM captioner (JoyCaption, Qwen2.5-VL) have been
-removed. TensorRT is not part of the current
-build or upscaling path.
+removed. TensorRT is not part of the current build or upscaling path.
 
 Use the live inventory and `samplers_available` advertisement to discover
 model names and sampler/scheduler combinations. Do not infer support from a
@@ -135,8 +139,7 @@ whose boundary moves with demand. Slots and rings support weight reuse and
 streaming; their ownership and stream-completion fences govern when storage
 may be reused. A watchdog reconciles driver pressure and can return backing
 memory to the driver. The [execution manual](docs/html/execution.html) and
-[open ledger](TOFIX.txt) describe allocation and graph-capture lifetime work;
-these mechanisms have not received runtime validation for the current repairs.
+[open ledger](TOFIX.txt) describe allocation and graph-capture lifetime work.
 
 The scheduler also uses image/draining/video card modes to coordinate heavy
 video work with image traffic. Older plans for unrestricted image/video
@@ -180,10 +183,9 @@ the default, with optimization, line information, frame pointers, and LTO
 when supported. The executable uses shared libraries; it is not a standalone
 static binary. No model weights are downloaded by the build.
 
-Warnings remain errors under the shared build policy, including vendored
+Warnings are errors under the shared build policy, including vendored
 headers and the SageAttention3 target. Warning sources must be corrected
-without suppressions or target exemptions. The policy has been reviewed in
-source; a warning-clean build of these repairs has not been established.
+without suppressions or target exemptions.
 
 ## Configure and run
 
@@ -300,6 +302,7 @@ All routes use `/api/v1`; the default port is `15888`.
 | `GET /api/v1/vram`, `/vram/map`, `/host_cache` | Memory accounting, allocator layout, and host-master cache state. |
 | `/api/v1/jobs` and `/api/v1/jobs/<id>` | Job inspection; `DELETE /api/v1/jobs/<id>` requests cancellation. |
 | `/api/v1/jobs/<kind>` | Tooling submission paths for generation and image operations. |
+| `GET /api/v1/llm/models`, `POST /api/v1/llm/tokenize`, `POST /api/v1/llm/chat/completions` | The local LLM, OpenAI-style. |
 
 The production exchange starts with `welcome`, inventory pages, and status
 updates. makefoxsrv reads models, limits, warm residency, and `slots_v2`
@@ -400,27 +403,19 @@ describe the active dispatch protocol.
 preserve design intent and incident history. Their completion labels,
 hardware measurements, and operating instructions are dated records. They
 contain superseded mechanisms and should not be treated as current setup
-instructions or proof that a feature works. The API blueprint, scheduler
-guide, and model README linked by the previous README are absent from this
-checkout.
+instructions or proof that a feature works.
 
-The audit's historical baseline is daemon `e778d93`, with makefoxbot
-`73f012a6` as its integration reference. Repairs made afterward were reviewed
-on 7 September 2026 through source reading and mental execution only. No
-builds, tests, probes, or live validation were performed for these repairs;
-historical checks do not validate the repaired revision.
+[docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) holds the standing requirements
+the code is held to. [docs/LLM_DESIGN.md](docs/LLM_DESIGN.md) describes the
+LLM engine. [TOFIX.txt](TOFIX.txt) contains open work only; corrected findings
+are removed with their repair commits, and earlier evidence remains in Git
+history. The [HTML manual](docs/html/index.html) describes mechanisms and
+known limits, and the [remediation re-audit](docs/html/remediation-audit.html)
+is a dated record of one audit round.
 
-[TOFIX.txt](TOFIX.txt) contains open work only. Corrected findings are removed
-with their repair commits; earlier evidence remains in Git history. The
-[remediation re-audit](docs/html/remediation-audit.html) reviewed daemon
-`a741262` and makefoxbot `80fb5721` and found six regressions or integration
-gaps: VLM reload sources, registry name collisions, malformed fingerprint
-recovery, LoRA admission/residency identity, and two large-result delivery
-failures. All six have now been repaired and removed from the open ledger.
-The report preserves the original failure traces and records the repairs and
-their source review, including registry promotion and fused-job follow-ups.
-The [HTML manual](docs/html/index.html) describes mechanisms and known limits
-without claiming build or runtime correctness.
+Changes are validated by building and running production-shaped workloads
+(the WebSocket testset below) on a dedicated test host before they are rolled
+out to the production hosts.
 
 The repository includes focused diagnostic tools such as `vmm_check`,
 `layout_check`, and `fp8_layout_check`, plus WebSocket workload tooling under

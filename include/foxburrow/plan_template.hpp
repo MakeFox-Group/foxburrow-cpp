@@ -141,6 +141,9 @@ struct ProgramUse {
     std::vector<ExprId> geometry;
     std::vector<std::int64_t> flags;
     std::uint32_t draft = kNoIndex;     // the alternative it belongs to
+    // The workspaces the operator made at the trace. A geometry whose prepared operator makes another
+    // number (a kernel choice: split-KV buffers, a cuBLASLt algorithm) is not served by this variant.
+    std::uint32_t workspace_count = 0;
 };
 
 struct Program {

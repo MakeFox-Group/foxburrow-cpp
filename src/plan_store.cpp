@@ -26,7 +26,7 @@ namespace foxburrow::plan::store {
 
 namespace {
 
-constexpr std::uint32_t kFormat = 1;
+constexpr std::uint32_t kFormat = 2;
 
 // ---- canonical little-endian fields ----------------------------------------------------------------------------
 
@@ -296,6 +296,7 @@ std::string encode_variant(const PlanVariant& v) {
         w.list(u.geometry, [&](ExprId e) { w.u64(e); });
         w.list(u.flags, [&](std::int64_t f) { w.i64(f); });
         w.u64(u.draft);
+        w.u64(u.workspace_count);
     });
     w.list(p.trace_use_site, [&](std::uint32_t s) { w.u64(s); });
     w.list(p.sims, [&](const TraceBody& b) { w.u64(b.serial); w.u64(b.alignment); w.u64(b.capture); });
@@ -379,6 +380,7 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         r.list([&] { u.geometry.push_back(expr()); });
         r.list([&] { u.flags.push_back(r.i64()); });
         u.draft = r.u32();
+        u.workspace_count = r.u32();
         p.uses.push_back(std::move(u));
     });
     r.list([&] { p.trace_use_site.push_back(r.u32()); });

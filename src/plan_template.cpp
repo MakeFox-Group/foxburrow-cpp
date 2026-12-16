@@ -581,6 +581,7 @@ private:
         for (const auto& d : u.geometry)
             use.geometry.push_back(d.is_symbolic() ? d.expr() : out_.pool_.constant(d.traced_value()));
         use.flags = u.flags;
+        use.workspace_count = static_cast<std::uint32_t>(u.workspaces.size());
         for (std::size_t k = 0; k < out_.drafts_.size(); ++k)
             if (out_.drafts_[k].traced_plan && out_.drafts_[k].traced_plan == u.plan)
                 use.draft = static_cast<std::uint32_t>(k);
@@ -1060,6 +1061,11 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         for (const auto e : use.geometry) geometry.push_back(values.at(e));
         prepared[u] = prepare_use(use.kind, cuda_index, geometry, use.flags);
         workspaces[u] = prepared[u]->workspaces;
+        if (workspaces[u].size() != use.workspace_count) {
+            result.reason = "operator " + use.kind + " makes " + std::to_string(workspaces[u].size()) +
+                            " workspaces at this geometry, " + std::to_string(use.workspace_count) + " at the trace";
+            return result;
+        }
     }
     Replay replay(*this, values, workspaces);
     replay.run();

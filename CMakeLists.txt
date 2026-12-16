@@ -681,11 +681,13 @@ set(FB_PLAN_CHECKED_SOURCES
     src/sdxl_helpers.cpp
     src/tiled_vae.cpp
     src/vae.cpp
+    src/ltx_vae.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).
 set(FB_PLAN_CHECKED_HEADERS
     include/foxburrow/no_init_layers.hpp
+    include/foxburrow/video_frames.hpp
 )
 # AUTO: runs where clang-query is installed, warns where it is not. ON: a host without it fails to configure
 # (the dev host's builds set ON, so the check can never be silently off there).

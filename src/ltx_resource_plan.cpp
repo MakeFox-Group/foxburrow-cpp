@@ -20,6 +20,7 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/safetensors.hpp"
+#include <optional>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <deque>
@@ -281,12 +282,9 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                           std::to_string(geometry.out_height) + " frames=" + std::to_string(request.frames);
     key.count("dtype", static_cast<std::int64_t>(dtype));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-        (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
-        // (an input's whole storage is what the stage retains: retained_input_bytes; a view may use less)
-        key.count("input." + std::to_string(i) + ".storage",
-                  inputs[i].defined() ? static_cast<std::int64_t>(fb::weight_storage_bytes(inputs[i])) : 0);
-    }
+    // (the VAE decode keys its input itself: its spatial sizes are the template's symbols)
+    if (op != "ltx_vae_decode")
+        for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
 
     if (op == "ltx_text_encode") {
@@ -387,19 +385,64 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         if (inputs.size() != 1 || !inputs.front().defined())
             throw std::logic_error("LTX VAE plan has no declared tensor input");
         const bool encode = op == "ltx_image_encode";
+        const auto& input = inputs.front();
+        const auto shape = fb::weight_sizes(input);   // (the job's tensor)
+        if (input.dim() != 5 || shape[0] <= 0 || shape[1] <= 0 || shape[3] <= 0 || shape[4] <= 0 ||
+            shape[2] != (encode ? 3 : LtxVideoVAEImpl::kLatentChannels) || input.scalar_type() != dtype)
+            throw std::invalid_argument("invalid LTX VAE input declaration");
         plan::key_source(key, "vae", prepared->bundle.vae);
-        key.flag("base_guide", encode && geometry.two_stage());
-        if (!encode) key.count("out_height", geometry.out_height).count("out_width", geometry.out_width);
-        plan_request.trace = [&](std::span<const plan::Dim>) {
-            return ltx_vae_plan_drafts(prepared->bundle.vae, card, inputs.front(), dtype, encode,
-                                       encode && geometry.two_stage(),
-                                       encode ? 0 : geometry.out_height, encode ? 0 : geometry.out_width, traced);
+        const bool base_guide = encode && geometry.two_stage();
+        key.flag("base_guide", base_guide);
+        torch::NoGradGuard no_grad;
+        std::optional<LtxVaeShape> vae;   // (made once per call, only when some lookup traces)
+        const auto model = [&]() -> const LtxVaeShape& {
+            if (!vae) vae.emplace(ltx_vae_shape(prepared->bundle.vae, dtype));
+            return *vae;
         };
-        plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
+        const auto finish = [&](std::vector<StageResourcePlan>& plans) {
             const auto component = component_key(stage, prepared->bundle.vae.content_tag() + ":ltx_vae", dtype,
                                                  ModelSubkind::LtxTae, "ltx_tae");
             for (auto& plan : plans) plan.retained_components = {component};
         };
+        // (what the stage retains of its input: its whole storage, a formula of the sizes when it spans it)
+        const auto retained = [&](const at::Tensor& meta) {
+            return plan::spans_storage(input) ? fb::output_bytes({meta})
+                : plan::Dim(static_cast<std::int64_t>(aligned_device_tensor_bytes(fb::weight_storage_bytes(input))));
+        };
+        if (encode) {
+            // (the guide encode: one picture, exact)
+            (void)plan_request.strided_tensor("input.0", input);
+            plan_request.finish = finish;
+            plan_request.trace = [&](std::span<const plan::Dim>) {
+                const auto meta = fb::meta_like(input);
+                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, retained(meta), true,
+                                                                       base_guide, 0, 0, {}, traced.emplace_back())};
+            };
+            return plan::plan_stage(plan_request);
+        }
+        // The decode: each tiling candidate looked up on its own (the tiling in its key), templated on the
+        // latent's spatial sizes and the crop (the model code is on Dims; the frames are the key's, as H3's).
+        std::vector<StageResourcePlan> alternatives;
+        for (const auto tiling : ltx_vae_tilings(input)) {
+            auto request = plan_request;
+            request.key.count("tile", tiling.tile).count("tail_frames", tiling.frames);
+            request.detail += " tile=" + std::to_string(tiling.tile) + " tail=" + std::to_string(tiling.frames);
+            // ([1, T, 128, h, w]: the batch, the frames and the channels are structure)
+            const auto sizes = request.strided_tensor("input.0", input, {0, 1, 2});
+            const auto out_height = request.size("out_height", geometry.out_height);
+            const auto out_width = request.size("out_width", geometry.out_width);
+            // (a strided latent is traced with its own strides: plain sizes, the exact tier)
+            request.templated = input.is_contiguous();
+            request.finish = finish;
+            request.trace = [&](std::span<const plan::Dim> symbols) {
+                const auto meta = input.is_contiguous() ? fb::meta_input(input, plan::dims_of(sizes, symbols))
+                                                        : fb::meta_like(input);
+                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, retained(meta), false,
+                    false, out_height.in(symbols), out_width.in(symbols), tiling, traced.emplace_back())};
+            };
+            for (auto& plan : plan::plan_stage(request)) alternatives.push_back(std::move(plan));
+        }
+        return alternatives;
     } else {
         throw std::logic_error("unknown LTX stage resource plan: " + op);
     }

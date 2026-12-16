@@ -301,6 +301,26 @@ void exact_only(const std::string& why) {
     if (auto* trace = PlanTrace::active()) trace->fail(std::string(PlanTrace::kExactByDesign) + why);
 }
 
+void plan_time_windows(const std::string& name, const Dim& total, const Dim& window, std::int64_t halo,
+                       const std::function<void(const TimeWindow&)>& body, RepeatPasses kind) {
+    const auto step = window - Dim(2 * halo);
+    if (step.traced_value() <= 0 || total.traced_value() <= window.traced_value())
+        throw std::invalid_argument("plan_time_windows: requires total > window > 2 halo");
+    const auto last = foxburrow::plan::ceildiv(total - window, step);   // windows after the first
+    const auto count = last + Dim(1);
+    const auto passes = count.traced_value();
+    plan_repeat(name, count, [&](std::int64_t pass) {
+        TimeWindow w;
+        w.first = pass == 0;
+        w.last = pass + 1 == passes;
+        w.window_begin = w.last ? last * step : Dim(pass) * step;
+        w.begin = w.first ? Dim(0) : w.window_begin + Dim(halo);
+        w.window_end = w.last ? total : w.window_begin + window;
+        w.end = w.last ? total : w.window_end - Dim(halo);
+        body(w);
+    }, kind);
+}
+
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body, RepeatPasses kind) {
     if (chunk.traced_value() <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");

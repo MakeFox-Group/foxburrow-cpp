@@ -11,6 +11,8 @@
 // second clip for the length of the copy, and at 1920x1080 that second clip
 // is what no longer fit a 32 GiB card.
 
+#include "foxburrow/plan_access.hpp"
+
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -20,25 +22,29 @@ namespace foxburrow {
 
 // frames: [T, 3, H, W], contiguous. Returns [T, 3, out_height, out_width] over
 // the same storage (frames itself when the size is already that, or when
-// either target is 0). The caller must not read `frames` afterwards.
-inline torch::Tensor crop_frames_in_place(const torch::Tensor& frames, int64_t out_height, int64_t out_width) {
-    if (frames.dim() != 4) throw std::logic_error("crop_frames_in_place: expected [T, C, H, W]");
-    const auto count = frames.size(0), channels = frames.size(1), h = frames.size(2), w = frames.size(3);
+// either target is 0). The caller must not read `frames` afterwards. The sizes
+// are Dims (a plan's trace: the decode's; T is its key's constant), the frames
+// one repeat (each frame's piece is made and freed alike).
+inline torch::Tensor crop_frames_in_place(const torch::Tensor& frames, const plan::Dim& out_height,
+                                          const plan::Dim& out_width) {
+    if (fb::rank(frames) != 4) throw std::logic_error("crop_frames_in_place: expected [T, C, H, W]");
+    const auto count = fb::raw_size(frames, 0);
+    const auto channels = fb::dim(frames, 1), h = fb::dim(frames, 2), w = fb::dim(frames, 3);
     if (out_height <= 0 || out_width <= 0 || (out_height == h && out_width == w)) return frames;
     if (out_height > h || out_width > w)
         throw std::logic_error("crop_frames_in_place: the target is larger than the frames");
-    if (!frames.is_contiguous()) throw std::logic_error("crop_frames_in_place: frames must be contiguous");
-    const auto top = (h - out_height) / 2, left = (w - out_width) / 2;
+    if (!fb::is_contiguous(frames)) throw std::logic_error("crop_frames_in_place: frames must be contiguous");
+    const auto top = plan::floordiv(h - out_height, 2), left = plan::floordiv(w - out_width, 2);
     const auto kept = channels * out_height * out_width;
-    auto flat = frames.view({-1});
+    auto flat = fb::view(frames, {fb::numel(frames)});
     // Front to back: frame t lands in [t*kept, (t+1)*kept), which ends at or
     // before frame t+1's own data begins, and frame t's kept region is copied
     // out before its place is written.
-    for (int64_t t = 0; t < count; ++t) {
-        const auto piece = frames[t].narrow(1, top, out_height).narrow(2, left, out_width).clone();
-        flat.narrow(0, t * kept, kept).copy_(piece.view({-1}));
-    }
-    return flat.narrow(0, 0, count * kept).view({count, channels, out_height, out_width});
+    fb::plan_repeat("crop_frames", count, [&](std::int64_t t) {
+        const auto piece = fb::narrow(fb::narrow(frames.select(0, t), 1, top, out_height), 2, left, out_width).clone();
+        fb::narrow(flat, 0, kept * t, kept).copy_(fb::view(piece, {kept}));
+    }, fb::RepeatPasses::InPlace);
+    return fb::view(fb::narrow(flat, 0, 0, kept * count), {count, channels, out_height, out_width});
 }
 
 }  // namespace foxburrow

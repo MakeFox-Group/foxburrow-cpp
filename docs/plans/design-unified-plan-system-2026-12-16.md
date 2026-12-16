@@ -556,6 +556,18 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   ResourceLiveness::finish for the four simulated builders (the tagger's library workspace was counted twice:
   in the simulation and in library_workspace_bytes); every non-MOSS text stage goes through the one
   diffusion_text_resource_plans entry (the Anima text plan was cached and traced under two keys).
+- DONE (12-16) LTX VAE decode on Dims and templated (§11): ltx_vae.cpp is a checked source (S1), with
+  video_frames.hpp a checked header. Spatial sizes are fb::dim; the frames, channels and batch are the key's
+  (fb::raw_size, as H3's). The windows in time are fb::plan_time_windows, a new primitive beside plan_chunks
+  (window k from k(window - 2 halo); the last window's length a formula of the window count; the window
+  length max(2^30 / frame bytes, 4 halo) a formula of the spatial sizes; "fits one window" a guard).
+  decode_tiled's core-and-halo grid is two nested plan_chunks (rows, columns: the core's start and length;
+  every window the same shape), the in-place crop a plan_repeat over the frames, PixelNorm's Meta output
+  fb::empty. The planner looks each tiling candidate up on its own (LtxVaeTiling in the key, ltx_vae_tilings
+  per job), templated on the latent's h and w and the crop's height and width; a strided latent and the
+  guide encode stay exact. The VAE's Meta module is built once per planning call (LtxVaeShape).
+  PlanRequest::strided_tensor keys an input's storage bytes only when the tensor does not span its storage
+  (plan::spans_storage; the stage retains the whole storage: a formula of the sizes when spanned).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -53,7 +53,10 @@ at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front, int back) {
         TORCH_CHECK(input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                     "LTX PixelNorm metadata requires contiguous NCDHW input");
         fb::count_work(fb::numel(input) * 8, 1);
-        return at::empty(output_shape, input.options());
+        // (the output's sizes as formulas: a plan's trace sees the time axis grow by the padding)
+        auto shape = fb::shape(input);
+        shape[2] = shape[2] + foxburrow::plan::Dim(front + back);
+        return fb::empty(shape, input.options());
     }
     TORCH_CHECK(input.is_cuda() && input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                 "LTX PixelNorm requires contiguous CUDA NCDHW input");

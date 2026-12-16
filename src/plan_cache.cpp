@@ -139,10 +139,21 @@ std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tenso
 std::vector<PlanSize> PlanRequest::strided_tensor(std::string_view name, const at::Tensor& tensor,
                                                   std::initializer_list<std::int64_t> key_dims) {
     auto out = (*this).tensor(name, tensor, key_dims);
-    if (tensor.defined() && !tensor.is_contiguous())
+    if (!tensor.defined()) return out;
+    if (!tensor.is_contiguous())
         for (std::int64_t d = 0; d < tensor.dim(); ++d)
             key.count(std::string(name) + ".stride." + std::to_string(d), tensor.stride(d));
+    // (the whole storage is what a stage retains of an input, retained_input_bytes: a formula of the sizes when
+    // the tensor spans it, else a constant of the key)
+    const bool spans = spans_storage(tensor);
+    key.flag(std::string(name) + ".spans_storage", spans);
+    if (!spans) key.count(std::string(name) + ".storage", static_cast<std::int64_t>(tensor.storage().nbytes()));
     return out;
+}
+
+bool spans_storage(const at::Tensor& tensor) {
+    return tensor.defined() && tensor.is_contiguous() && tensor.storage_offset() == 0 &&
+           tensor.storage().nbytes() == static_cast<std::size_t>(tensor.numel()) * tensor.element_size();
 }
 
 std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols) {

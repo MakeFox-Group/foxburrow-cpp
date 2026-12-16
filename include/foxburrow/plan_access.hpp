@@ -119,6 +119,16 @@ void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body,
                  RepeatPasses kind = RepeatPasses::Kept);
 
+// Overlapping windows over [0, total) (LTX's decode in time, ltx_vae.cpp): every window `window` long but the
+// last, with `halo` extra at each end that is not an end of the range. Window k begins at k x (window - 2 halo)
+// and keeps [begin, end): the first keeps from 0, the last runs to `total`. Requires total > window > 2 halo
+// (the caller's branch: a range that fits one window is the caller's own whole pass). As a repeat: the first
+// window is its head, the last its tail (its length a formula in the window count), the middle ones alike.
+struct TimeWindow { Dim begin, end, window_begin, window_end; bool first = true, last = true; };
+void plan_time_windows(const std::string& name, const Dim& total, const Dim& window, std::int64_t halo,
+                       const std::function<void(const TimeWindow&)>& body,
+                       RepeatPasses kind = RepeatPasses::Kept);
+
 // One tile of a tiled axis (tile_starts.hpp TileAxis), as plan_tiles hands it to its body.
 struct TileStep {
     std::int64_t index = 0;            // which tile (its traced position)

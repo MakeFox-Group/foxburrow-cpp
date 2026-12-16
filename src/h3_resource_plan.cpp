@@ -571,6 +571,10 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         {
             const plan::PlanTracePause untraced;
             const MetaAllocationTracePause unpooled;
+            // (the load asks the card's hardware, NVFP4 tensor cores, through a planning scope; its operators
+            // are not the forward's, so they go to a plan of their own that is dropped)
+            StageResourcePlan load_plan;
+            MetaOperatorPlanningScope load_operators(card.cuda_index(), load_plan, workspace);
             { ShapeModuleConstructionScope shape; model = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(weights)); }
             model->load(weights, source.path(), meta, dtype);
             Storage base_storage;

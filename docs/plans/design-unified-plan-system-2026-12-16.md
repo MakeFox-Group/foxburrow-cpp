@@ -354,9 +354,28 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   narrow) needs its own rule, or its nested view would pin the product (S2); the design's transparent list
   named linear/matmul/meshgrid/expand_as transparent, and they are ruled. Dim wrappers hand their Dims to
   the next rule through a stash (`stash_shape`, `stash_dim`), cleared after each ruled operator.
-- NEXT `plan_template.hpp/.cpp` (§5.4, evaluation, loop skip, arms), operator cache (§5.5),
-  `plan_cache.hpp/.cpp` (§5.6, R3 signatures, memo, periodic checks, §8 store), `plan_family.hpp` (§5.7), then
-  the families (§11 step 6) and the deletions (§9).
+- DONE `plan_template.hpp/.cpp` (§5.4, §5.2a): PoolSimulation, PlanField X-macro, PlanDraft, the compiler
+  (loops as head / one middle body / tail; frees as references), Replay with exact middle-pass skipping,
+  `evaluate`. Whole-trace variants (at most 8) stand in for regions/arms for now.
+- DONE `plan_operator.hpp/.cpp` (§5.5): register_operator_kind, the 4,096-per-kind LRU, `OperatorUseScope`
+  (the use stays open while the operator's own Meta execution makes its workspaces in native order) and
+  `trace_use` (its short form). `PreparedUse::choice` is the kernel choice; a variant declines a geometry
+  whose prepared operator chooses otherwise, or makes another number of (nonzero) workspaces.
+- DONE `plan_cache.hpp/.cpp` (§5.6): PlanKey, memo with generations, R3 entries and coverage, R4 one-sided
+  comparison, periodic checks through DeferredPlanChecks, R5 discards to the exact tier, one build per key.
+- DONE `plan_store.hpp/.cpp` (§8): build hash, flocked per-build directory, FBPL frames, background writes,
+  validated decode (format 3). Configured at startup beside the other per-host tables.
+- DONE `plan_access.hpp/.cpp` (§5.2, §5.4): fb::dim/shape/numel/stride/raw_size, Dim-taking wrappers
+  (view, reshape, expand, unflatten, repeat, narrow, slice, empty, zeros, ones, full, randn, arange, pad,
+  interpolate), plan_repeat/plan_region, output_bytes, the one finish_trace, draft_of.
+- DONE library operators through operator uses: convolution, attention (Math/Empty backends fail a recording
+  trace: plain-size loops), NVFP4 linear.
+- FINDING (12-16): every custom kernel's Meta branch that sizes its outputs from plain integers
+  (`at::empty(x.sizes())`, `shape = x.sizes().vec()`, `{rows, cols}` from `size()`) would be explained as a
+  constant and pin the template; R3/R4 catch it (sound) but the key ends exact-only. Each such branch is
+  converted to fb:: wrappers. Sweep in progress: fused_norm done; int8_convrot, fp8_quant, anima_fused,
+  group_norm_nhwc, moss_kernels, train_*, and the model files' Meta branches next.
+- NEXT: the sweep above, Sage, reductions, `plan_family.hpp` (§5.7), the families (§11 step 6), §9 deletions.
 Testing starts only when all code is written (owner).
 
 ## What the plan system is for

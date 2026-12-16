@@ -18,6 +18,7 @@
 // are stored in: converting them to fp32 first was an allocation and a launch
 // per operand on every call.
 
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/fused_norm.hpp"
 #include "foxburrow/cuda_block_sum.cuh"
 
@@ -484,8 +485,8 @@ torch::Tensor geglu_fused(const torch::Tensor& h, int64_t ffn)
 {
     TORCH_CHECK(h.dim() > 0 && ffn > 0 && ffn <= INT_MAX / 2 && h.size(-1) == 2 * ffn,
                 "geglu_fused: expected [..., 2*ffn] tensor");
-    auto shape = h.sizes().vec();
-    shape.back() = ffn;
+    auto shape = fb::shape(h);   // (Dims: formulas inside a PlanTrace)
+    shape.back() = foxburrow::plan::Dim(ffn);
     // The CPU path is used for host execution only, never CUDA admission.
     if (!h.is_meta() && !h.is_cuda()) {
         return h.narrow(-1, 0, ffn) * torch::gelu(h.narrow(-1, ffn, ffn));
@@ -493,7 +494,7 @@ torch::Tensor geglu_fused(const torch::Tensor& h, int64_t ffn)
     c10::cuda::OptionalCUDAGuard guard;
     if (h.is_cuda()) guard.set_device(h.device());
     auto input = h.contiguous();
-    auto output = torch::empty(shape, h.options());
+    auto output = fb::empty(shape, h.options());
     if (h.is_meta() || output.numel() == 0) return output;
     const auto stream = at::cuda::getCurrentCUDAStream(h.get_device());
     const auto total = output.numel();
@@ -523,10 +524,10 @@ torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
 {
     if (h.is_meta()) {
         auto input = h.contiguous();
-        auto shape = input.sizes().vec();
-        TORCH_CHECK(!shape.empty() && shape.back() == 2 * ffn, "SwiGLU shape mismatch");
-        shape.back() = ffn;
-        return torch::empty(shape, input.options());
+        auto shape = fb::shape(input);
+        TORCH_CHECK(!shape.empty() && shape.back().traced_value() == 2 * ffn, "SwiGLU shape mismatch");
+        shape.back() = foxburrow::plan::Dim(ffn);
+        return fb::empty(shape, input.options());
     }
     TORCH_CHECK(h.is_cuda() && h.size(-1) == 2 * ffn,
                 "swiglu_fused: expected [..., 2*ffn] CUDA tensor");

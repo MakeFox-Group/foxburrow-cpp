@@ -443,8 +443,11 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
     std::vector<std::pair<plan::Dim, plan::Dim>> shapes;
     std::vector<torch::Tensor> rows;
     for (const auto& latent : latents) {
-        TORCH_CHECK(latent.dim() == 4 && latent.size(0) == 1 && latent.size(1) == config.latent,
-                    "MOSS reference latent is not [1, ", config.latent, ", h, w]");
+        // (an invariant of the caller's, not a card fault: a plain exception, as c10::Error would be read as one;
+        // the sizes as traced, no guard: the check decides nothing a plan reads)
+        const auto sizes = plan::traced_values(fb::shape(latent));
+        if (sizes.size() != 4 || sizes[0] != 1 || sizes[1] != config.latent)
+            throw std::logic_error("MOSS reference latent is not [1, " + std::to_string(config.latent) + ", h, w]");
         shapes.emplace_back(fb::dim(latent, 2), fb::dim(latent, 3));
         rows.push_back(latent.flatten(2).transpose(1, 2).squeeze(0).to(dtype));
     }

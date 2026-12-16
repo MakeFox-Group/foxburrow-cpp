@@ -1776,9 +1776,8 @@ StageResourcePlan video_encoder_resource_plan(const std::vector<torch::Tensor>& 
                 "video encoder requires positive even geometry in the native dimension range");
     TORCH_CHECK(VideoEncoderPool::supports(device, width, height), "video geometry exceeds the NVENC cap");
     StageResourcePlan plan; plan.representation = "nvenc-h264";
-    for (const auto& input : inputs)
-        if (input.defined()) plan.retained_input_bytes = checked_resource_add(plan.retained_input_bytes,
-            aligned_device_tensor_bytes(input.nbytes()));
+    // (the frames it holds: Stage::resource_plans_for_inputs adds every input, retained on the card or copied
+    // to it, as for every stage; counted here too, they were counted twice)
     plan.activation_bytes = frames.scalar_type() == torch::kUInt8 ? 0 : aligned_device_tensor_bytes(sizeof(std::int32_t));
     if (!frames.is_contiguous()) plan.activation_bytes = checked_resource_add(plan.activation_bytes,
         aligned_device_tensor_bytes(frames.nbytes()));

@@ -620,6 +620,13 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   others (plan_repeat); row reads carry the reader's own first/last (a Strip), not a guard comparing sizes;
   flux2_vae.cpp, moss_dit.cpp, qwen35_encoder.cpp and row_streaming.hpp are S1-checked; the mask contiguity
   key dropped again (the trace and Gemma both require a contiguous mask: the key changed nothing).
+- DONE (12-16) audit of the MOSS DiT and Qwen3.5 conversions (ea589c5b, 5ced94d6, 2499fa4a), every finding fixed:
+  the video encoder's own retained-input term removed (Stage::resource_plans_for_inputs counts every input:
+  the frames were counted twice); Qwen3.5's token count is checked against its ids before the Meta branch,
+  without a guard; caller invariants turned TORCH_CHECK in this work are plain exceptions again (LTX image
+  encode, MOSS reference latents, LTX real tokens): gpu_runner reads a c10::Error as the card's, so a
+  withdrawn job's missing preparation was charged to the card; such checks read sizes as traced
+  (plan::traced_values), recording no guard. A configured MOSS edit adapter that is missing is logged too.
 - DESIGN (12-16) MOSS templating (§11 item 5, MOSS):
   - **Templated ops:** text encode (each prompt's token count a symbol: the packed text's length and every
     prompt's offset are formulas of them), DiT base and hires (the latent's sides and the prompts' counts),

@@ -923,9 +923,12 @@ std::shared_ptr<const PreparedLtxImage> LtxPipeline::prepare_image(
 torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams&, const Geometry& geo,
                                               const torch::Tensor& image) {
     torch::NoGradGuard no_grad;
-    TORCH_CHECK(image.device() == device_ && image.scalar_type() == dtype_ &&
-                image.sizes() == torch::IntArrayRef({1, 1, 3, geo.lh * 32, geo.lw * 32}),
-                "LTX image encode requires its prepared stage input");
+    // (a missing preparation is the caller's, never a card fault: a plain exception, which a withdrawn job's
+    // runner takes as its cancel, where a c10::Error is read as the card's. The sizes as traced: the check
+    // decides nothing a plan reads, so it records no guard.)
+    if (image.device() != device_ || image.scalar_type() != dtype_ ||
+        plan::traced_values(fb::shape(image)) != std::vector<std::int64_t>{1, 1, 3, geo.lh * 32, geo.lw * 32})
+        throw std::logic_error("LTX image encode requires its prepared stage input");
     set_stage_model(ltx_vae_path().filename().string());
     struct Release { LtxPipeline& pipeline; ~Release() { pipeline.unload_tae(); } } release{*this};
     auto vae = load_tae();

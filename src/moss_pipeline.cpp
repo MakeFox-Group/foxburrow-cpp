@@ -255,18 +255,18 @@ std::string moss_full_precision_identity(const MossFullPrecision& full) {
 bool moss_edit_available() {
     const auto& settings = moss_settings();
     if (settings.dir.empty() || settings.edit_adapter.empty()) return false;
-    // (an unreadable path is an absent adapter, never a throw: plan keys ask too; but never silently: each
-    // distinct fault is logged once)
+    // (an unreadable or missing adapter is an absent one, never a throw: plan keys ask too; but never
+    // silently: a configured adapter that is not there, or not readable, is logged once per cause)
     std::error_code error;
     const auto path = settings.dir / settings.edit_adapter;
     const bool found = std::filesystem::exists(path, error);
-    if (error && error != std::errc::no_such_file_or_directory) {
+    if (!found) {
         static std::mutex mutex;
         static std::set<std::string> logged;
-        const auto message = path.string() + ": " + error.message();
+        const auto message = path.string() + ": " + (error ? error.message() : std::string("not found"));
         std::lock_guard lock(mutex);
         if (logged.insert(message).second)
-            spdlog::error("[moss] the edit adapter cannot be read, so MOSS /edit is unavailable: {}", message);
+            spdlog::error("[moss] the configured edit adapter is unavailable, so MOSS /edit is off: {}", message);
     }
     return found;
 }

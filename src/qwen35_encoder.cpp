@@ -167,6 +167,8 @@ void Qwen35TextEncoderImpl::set_embedding_source(std::shared_ptr<const Weights> 
 
 torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, const plan::Dim& tokens,
                                            torch::Device device, c10::ScalarType dtype) const {
+    // (the count stands for the ids: no guard, it decides nothing a plan reads)
+    TORCH_CHECK(tokens.traced_value() == static_cast<int64_t>(ids.size()), "Qwen3.5 token count differs from its ids");
     if (device.is_meta()) {
         if (config.representation == "I8" || config.representation == "W4A8") {
             // The gathered INT8 rows and scales upload, then dequantise in fp32.
@@ -178,12 +180,12 @@ torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, cons
         }
         return fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(dtype));
     }
-    TORCH_CHECK(tokens.value() == static_cast<int64_t>(ids.size()), "Qwen3.5 token count differs from its ids");
     if (!embedding_) throw std::logic_error("Qwen3.5 text encoder has no embedding source");
     const auto* table = embedding_->get("embed_tokens.weight");
     if (!table || !table->defined()) throw std::logic_error("Qwen3.5 master has no embedding table");
+    const auto vocabulary = fb::weight_sizes(*table).at(0);
     for (const auto id : ids)
-        if (id < 0 || id >= fb::weight_sizes(*table).at(0))
+        if (id < 0 || id >= vocabulary)
             throw std::invalid_argument("Qwen3.5 token id outside the vocabulary");
     const auto index = torch::from_blob(const_cast<int64_t*>(ids.data()), {static_cast<int64_t>(ids.size())},
                                         torch::TensorOptions().dtype(torch::kInt64));

@@ -38,6 +38,7 @@
 #include <chrono>
 #include <functional>
 #include <string_view>
+#include <utility>
 #include <type_traits>
 #include <unordered_map>
 #include <spdlog/spdlog.h>

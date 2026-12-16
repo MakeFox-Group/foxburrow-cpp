@@ -259,11 +259,23 @@ public:
     }
 
     // (bounded: a key forgotten here is read again from the disk store the next time it is asked for, with
-    // its variants and verification state; a caller still holding the old entry finishes with it)
+    // its variants and verification state. One key never has two live entries: while a caller still holds a
+    // forgotten entry, that entry is the one handed out again, so no two copies diverge and persist over
+    // each other)
     std::shared_ptr<TemplateEntry> entry(const std::string& key) {
         std::lock_guard lock(mu_);
         if (auto* e = templates_.find(key)) return *e;
-        return templates_.put(key, std::make_shared<TemplateEntry>());
+        std::shared_ptr<TemplateEntry> e;
+        if (const auto it = held_.find(key); it != held_.end()) e = it->second.lock();
+        if (!e) e = std::make_shared<TemplateEntry>();
+        held_[key] = e;
+        if (held_.size() > 2 * kTemplateEntries) {
+            for (auto it = held_.begin(); it != held_.end();) {
+                if (it->second.expired()) it = held_.erase(it);
+                else ++it;
+            }
+        }
+        return templates_.put(key, std::move(e));
     }
 
     std::optional<Memo> memo(const std::string& key) {
@@ -335,6 +347,7 @@ private:
     static constexpr std::size_t kMemoEntries = 4096;
     static constexpr std::size_t kTemplateEntries = 2048;
     LruMap<std::string, std::shared_ptr<TemplateEntry>> templates_{kTemplateEntries};
+    std::unordered_map<std::string, std::weak_ptr<TemplateEntry>> held_;   // every entry still alive
     LruMap<std::string, Memo> memo_{kMemoEntries};
 };
 
@@ -556,9 +569,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 verify_reason = r3_missing(entry->variants[used_index], used_signature, request.bindings, used->pool());
             else
                 verify_reason = "variant replaced";
-        } catch (...) {
-            end_check();   // (a check this call holds is never left open)
-            throw;
+        } catch (const std::exception& e) {
+            // (a verification state that cannot be read asks for verification: the full trace below)
+            verify_reason = std::string("R3 coverage could not be read: ") + e.what();
         }
     }
     if (!answer || !verify_reason.empty() || check_due) {

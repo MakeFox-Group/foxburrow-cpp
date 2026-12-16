@@ -149,11 +149,11 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
         const auto output = fb::empty(out_sizes, out_options);
         torch::Tensor lse;
         if (want_lse) {
-            const auto heads = h.traced_value(), kv_heads = kh.traced_value();   // (model constants)
+            // (the head counts pinned: a guard, so a template never serves another grouping)
             const auto lse2 = fb::empty({b, h, ql}, f32);
-            const auto expanded = heads == kv_heads ? mean : mean.repeat_interleave(heads / kv_heads, 1);
+            const auto expanded = h == kh ? mean : mean.repeat_interleave(h.value() / kh.value(), 1);
             const auto shift = torch::matmul(q.to(torch::kFloat32), expanded.to(torch::kFloat32).unsqueeze(-1))
-                .squeeze(-1) * (sm_scale_in > 0 ? sm_scale_in : 1.0 / std::sqrt(static_cast<double>(d.traced_value())));
+                .squeeze(-1) * (sm_scale_in > 0 ? sm_scale_in : 1.0 / std::sqrt(d.scalar().as_double()));
             lse = lse2 * static_cast<float>(M_LN2) + shift;
         }
         return {output, lse};

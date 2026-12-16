@@ -1612,7 +1612,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // ---- embed -----------------------------------------------------------
     auto video_rows = minimax_h3_patchify_video(video_latent.to(torch::kFloat32), cfg_);
     auto audio_rows = minimax_h3_pack_audio(audio_in.to(torch::kFloat32));
-    auto all_video_rows = cond_rows.defined() && cond_rows.numel() > 0
+    auto all_video_rows = cond_rows.defined() && fb::numel(cond_rows) > 0
         ? torch::cat({cond_rows.to(torch::kFloat32), video_rows}, 0)
         : video_rows;
 

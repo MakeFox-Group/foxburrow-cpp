@@ -44,10 +44,6 @@ public:
     std::size_t workspace_bytes() const noexcept;
     const std::vector<std::int64_t>& output_shape() const noexcept;
     const ConvolutionGeometry& geometry() const noexcept;
-    // What it was prepared with (prepare_convolution): the workspace limit, and whether inside a measuring
-    // kernel_tuning::Scope -- so a plan kept on disk is prepared again as it was (plan_cache_store).
-    std::size_t workspace_limit() const noexcept;
-    bool tuned() const noexcept;
     bool matches(int cuda_index, const ConvolutionGeometry& geometry) const;
     at::Tensor execute(const at::Tensor& input, const at::Tensor& weight) const;
     ~ConvolutionPlan();

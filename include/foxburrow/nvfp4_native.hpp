@@ -14,7 +14,6 @@ struct LinearPlan {
     std::int64_t m = 0, n = 0, k = 0;
     bool with_bias = false;
     std::size_t workspace_bytes = 0;
-    std::size_t workspace_limit = 0;   // what it was prepared under (a plan kept on disk is prepared again)
     std::shared_ptr<const void> algorithm;
 };
 

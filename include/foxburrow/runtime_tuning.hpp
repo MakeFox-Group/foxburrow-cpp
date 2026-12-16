@@ -144,6 +144,9 @@ struct RuntimeTuning {
     std::string checkpoints_dir;
     AnimaTuning anima;
     SdxlTuning  sdxl;
+    // [scheduler] cotenancy_trial (config.hpp): the exclusions lifted for a measurement.
+    bool cotenancy_images = false;   // image jobs beside video on one card
+    bool cotenancy_video = false;    // two video jobs on one card
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
     // [defaults] safetensors_read_threads / safetensors_read_chunk_mib —
     // the cold-read shape, read by SafetensorsFile::open, which cannot reach

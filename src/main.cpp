@@ -1163,6 +1163,11 @@ int main(int argc, char** argv) {
             rt.nvenc_min_width = ini.defaults.nvenc_min_width;
             rt.nvenc_min_height = ini.defaults.nvenc_min_height;
             rt.thermal_trace_path           = ini.defaults.thermal_trace;
+            rt.cotenancy_images = ini.scheduler.cotenancy_trial == "images" || ini.scheduler.cotenancy_trial == "all";
+            rt.cotenancy_video = ini.scheduler.cotenancy_trial == "video" || ini.scheduler.cotenancy_trial == "all";
+            if (ini.scheduler.cotenancy_trial != "off")
+                spdlog::warn("[scheduler] cotenancy_trial={}: video's exclusions lifted for a measurement",
+                             ini.scheduler.cotenancy_trial);
             rt.always_stream                = ini.defaults.always_stream;
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;
             rt.h3_dit                       = ini.minimax_h3.dit;

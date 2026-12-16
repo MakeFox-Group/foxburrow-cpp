@@ -1200,7 +1200,10 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // alike. Stages of jobs already reserved here finish. A card held for EMBED
     // as well takes its EMBEDs, which are what the hold waits on: refusing them
     // would hold the card for neither (the hold refuses the video meanwhile).
+    const bool trial_images = runtime_tuning().cotenancy_images;
+    const bool trial_video = runtime_tuning().cotenancy_video;
     if (video_demanded() && !incoming_video && family != "train"
+        && !(trial_images && family_is_image(incoming_family))
         && !(family == "embed" && embed_exclusive()) && !all_reserved) {
         reason = "card is draining for queued video work";
         return false;
@@ -1208,7 +1211,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     // Kept for a video's next stage (set_video_awaited_by): no other video
     // starts here before it.
     // (every member new to the card must be a job it is kept for)
-    if (incoming_video && !all_reserved && !video_awaited_by_.empty()
+    if (incoming_video && !all_reserved && !trial_video && !video_awaited_by_.empty()
         && std::any_of(claim_members.begin(), claim_members.end(), [&](const auto& member) {
                return !job_reservations_.count(member.job + "@" + std::to_string(member.attempt))
                    && !std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), member.job);
@@ -1245,8 +1248,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         if (is_member_reservation(key)) continue;
         const auto held_family = family_from_string(held.family);
         const bool held_video = family_is_video(held_family);
-        if ((incoming_video && family_is_image(held_family))
-            || (family_is_image(incoming_family) && held_video)) {
+        if (!trial_images && ((incoming_video && family_is_image(held_family))
+            || (family_is_image(incoming_family) && held_video))) {
             reason = "video and image generation are mutually exclusive on one card";
             return false;
         }
@@ -1254,6 +1257,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     auto at_limit = [&](const std::string& type, bool grouped) {
         auto limit = max_parallel_.find(type);
         if (limit == max_parallel_.end() || limit->second < 0) return false;
+        // (the trial lets two videos share the card; the config holds video to 1)
+        if (grouped && type == "video" && trial_video) return false;
         std::size_t jobs = 0;
         for (const auto& [key, held] : job_reservations_) {
             const bool matches = grouped
@@ -2438,12 +2443,15 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     // 2026-10-16: switch to video as fast as possible), the Unknown family
     // included; jobs already reserved here finish. On a card also held for
     // EMBED, EMBED passes: the hold waits on it.
+    const bool trial_images = runtime_tuning().cotenancy_images;
+    const bool trial_video = runtime_tuning().cotenancy_video;
     if (video_demanded() && !family_is_video(family)
+        && !(trial_images && family_is_image(family))
         && !(embed_exclusive() && !not_embed)
         && (own.empty() || !job_reservations_.count(own))) return false;
     // Kept for a video's next stage (set_video_awaited_by): no other video
     // starts here before it.
-    if (family_is_video(family) && !video_awaited_by_.empty()
+    if (family_is_video(family) && !trial_video && !video_awaited_by_.empty()
         && (own.empty() || (!job_reservations_.count(own)
                             && !std::binary_search(video_awaited_by_.begin(), video_awaited_by_.end(), job))))
         return false;
@@ -2461,7 +2469,7 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     const auto family_name = std::string(family_to_string(family));
     // Draining stops new jobs. Existing image owners must finish their DAGs
     // before video can acquire the mutually exclusive whole-job reservation.
-    if (family_is_image(family) && video_demanded()
+    if (family_is_image(family) && video_demanded() && !trial_images
         && (own.empty() || !job_reservations_.count(own))) return false;
     // Draining for an image family of higher priority (image_family_demanded).
     if (family_is_image(family) && (own.empty() || !job_reservations_.count(own))
@@ -2481,8 +2489,8 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
     for (const auto& [key, held] : job_reservations_) {
         if (!own.empty() && key == own) continue;
         const auto held_family = family_from_string(held.family);
-        if ((family_is_video(family) && family_is_image(held_family))
-            || (family_is_image(family) && family_is_video(held_family)))
+        if (!trial_images && ((family_is_video(family) && family_is_image(held_family))
+            || (family_is_image(family) && family_is_video(held_family))))
             return false;
         if (held.family == family_name) ++same_family;
         if (family_is_video(family) && family_is_video(held_family)) ++same_group;
@@ -2491,7 +2499,7 @@ bool Gpu::accepts_job_family(ModelFamily family, const std::string& job,
         limit != max_parallel_.end() && limit->second >= 0
         && same_family >= static_cast<std::size_t>(limit->second))
         return false;
-    if (family_is_video(family)) {
+    if (family_is_video(family) && !trial_video) {
         if (const auto limit = max_parallel_.find("video");
             limit != max_parallel_.end() && limit->second >= 0
             && same_group >= static_cast<std::size_t>(limit->second))

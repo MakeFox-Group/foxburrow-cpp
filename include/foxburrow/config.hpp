@@ -1206,6 +1206,15 @@ struct SchedulerConfig {
     // (and the look-ahead deferral built on it) is measured on the 8-10 GPU / 8-12 GB fleet.
     bool use_predicted_free_ms = false;
 
+    // A MEASUREMENT TRIAL, off everywhere but a test burrow (owner, 2026-12-16:
+    // overlap is allowed where it has no downside or gains over 20%, and that
+    // is to be measured). "images": image jobs may run on a card that runs or
+    // drains for video. "video": two video jobs may share a card (their
+    // stages overlap). "all": both. Memory plans, lanes and per-family caps
+    // still decide; only the exclusions between video and other work are
+    // lifted. "off" keeps them.
+    std::string cotenancy_trial = "off";
+
     // §S.3.1 imminent_free look-ahead window (ms, 0 = OFF). When >0, a stage whose best FREE card would
     // evict-to-load its model defers if a BUSY card holds that model and predicted_free_ms < this window
     // — waiting for the warm card instead of evicting. Needs use_predicted_free_ms data; tuned on the fleet.

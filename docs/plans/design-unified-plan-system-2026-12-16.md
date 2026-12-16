@@ -182,6 +182,9 @@ work" at the end of this section.
    steps, 121 frames, 5 prod sizes including 1008x1008). Today's build twice (proves generation is
    deterministic, so only tiling differs), then the equal-stride build at the same seeds; frame-by-frame
    difference over the whole frame and in the seam strips, and still frames side by side for the owner.
+   *Determinism: DONE.* Runs a5aa59b7 and 3853071e: all 5 videos' decoded frames identical (PSNR infinite on
+   Y, U and V); 3 of the 5 files differ only in the container, not the pixels. The equal-stride build is
+   next.
 2. **H3 VAE decode evaluation time** with equal-stride tiles (Q-F), against the 2 ms bar.
 3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN

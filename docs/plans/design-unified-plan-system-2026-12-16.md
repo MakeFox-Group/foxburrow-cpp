@@ -128,7 +128,25 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     each a size or its floor or ceiling division, then an integer multiple plus a constant, or a ceiling or
     floor division of the product), 5,187 of 5,223 allocations have every dimension a formula across 8
     sizes; e.g. the fused group norm's per-chunk statistics `[B, 32, ceil(C/32 x H x W / 4096), 3]`. The
-    rest are the byte workspaces above (all ops: being run).
+    rest are the byte workspaces above.
+  - **Q-B, every op (2026-12-16, the 420 traces of the first run):** every dimension a formula, apart from
+    library workspaces, for LTX DiT (16,378 allocations, 49 structures), LTX connect, LTX VAE decode, MOSS VAE
+    decode, MOSS text encode and SDXL denoise. LTX text encode: 0.7% unfitted (a token count of 15 or 201:
+    prompt length, a symbol the fit did not have). **Not yet answered, and why:**
+    - *MOSS and Anima DiT* (67% and 3% unfitted): the values are image tokens PLUS text tokens (MOSS
+      1048 = 1024 + 24, 4120 = 4096 + 24). §5.1's language has sums; the fit only tried one product plus a
+      constant. The fitter is being widened to sums of products.
+    - *Tiled ops* (SDXL, Anima and H3 VAE decode, upscale): the unfitted values are tile edges (138, 202,
+      394, 522), computed per job by the tiling code (§5.2a: candidates are plain code). And the tool
+      groups traces by their exact operator sequence, so a different tile COUNT splits the group: every
+      H3 VAE decode size is its own group. Folding the outer loop alone merges lengths (536x536 at 121
+      and 241 frames fold to one structure); the inner tile loop needs nested folding, as §5.2a describes.
+      The tool is being extended to fold nested loops.
+    - *H3 DiT*: only one structure at 4 or more sizes. **H3 and LTX were not traced at enough sizes**:
+      H3 fl2va nvfp4 at 6 sizes, ref2va at 3, every other H3 and LTX model at 1. A video coverage run
+      from prod's shapes is being traced (`coverage_video.jsonl`: H3 fl2va nvfp4 and LTX nvfp4 at 10 sizes at
+      121 frames plus 241 and 481 frames, ref2va at 8). Prod in the shape snapshot: H3 3,026 videos, LTX
+      1,401; lengths mostly 121, 241 and 481 frames.
   - **Q-C, SDXL denoise (xavier_v10, 8 sizes, 512x512 to 2048x2048 and 1000x1304), leave one size out**
     (`prove.py qc`): formulas fitted on 7 sizes, the 8th predicted and the allocator replayed on the
     prediction. **7 of 8 held-out sizes: the predicted peak equals the traced peak to the byte** (41,784

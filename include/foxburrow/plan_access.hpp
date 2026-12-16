@@ -49,6 +49,9 @@ at::Tensor ones(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOptions& options);
 at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor arange(const Dim& end, const at::TensorOptions& options);
+// A plan's input: a contiguous Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside
+// a trace). Throws when `sizes` are not `like`'s sizes at the trace's values (the family declared them wrong).
+at::Tensor meta_input(const at::Tensor& like, const Shape& sizes);
 // pads: the last dimension first, as at::pad. mode: "constant", "reflect", "replicate".
 at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode = "constant", double value = 0.0);
 // nearest or bilinear (align_corners false) to an explicit size of the last two dimensions.

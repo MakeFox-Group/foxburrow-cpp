@@ -126,6 +126,12 @@ at::Tensor empty(const Shape& sizes, const at::TensorOptions& options) {
     return at::empty(traced_values(sizes), options);
 }
 
+at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
+    if (traced_values(sizes) != like.sizes().vec())
+        throw std::logic_error("plan: a declared input shape does not match the job's tensor");
+    return empty(sizes, like.options().device(at::kMeta));
+}
+
 at::Tensor zeros(const Shape& sizes, const at::TensorOptions& options) {
     stash_all({"aten::zeros", "aten::empty"}, sizes);
     return at::zeros(traced_values(sizes), options);

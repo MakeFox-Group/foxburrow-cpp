@@ -22,7 +22,7 @@ struct ForceDecision {
 // ---- code_design [value-scorer] F0-F4 forced ladder (ForcedKey, §7.12.1) ----
 // Target-aware forcing ranks feasible-at-D_force GPUs by the ForcedKey lexicographic
 // tuple (argmin switch_externality is the F1 driver): F0 hard-deadline class (higher
-// urgency first), F1 time_to_progress=D+E_contended+spill_self (lower first), F2 ε-band
+// urgency first), F1 time_to_progress=D+E_contended+spill_self+run (lower first), F2 ε-band
 // = max(2.0, 0.001·max(urgency,ttp)), F3 last-warm custody (prefer NOT last-warm),
 // F4 lowest GPU UUID then ascending stage_id. The caller fills the fields from the
 // forced-path ValueScorer (switch_externality via reload_ext-on-forced) + keeper state.
@@ -31,7 +31,7 @@ struct ForcedCandidateD {
     int d_force = 0;                      // §F.3.1 min D feasible at REQ=Forcer
     double switch_externality_ms = 0;     // reload_ext-on-forced-path
     double hard_deadline_ms = 0;          // F0: true urgency under T_tick (higher = first)
-    double time_to_progress_ms = 0;       // F1: D + E_contended + spill_self (lower = first)
+    double time_to_progress_ms = 0;       // F1: D + E_contended + spill_self + run (lower = first)
     bool   last_warm_custody = false;     // F3: holds the last warm copy (deprioritize)
     unsigned long long gpu_uuid_lo = 0;   // F4 tiebreak
     int    stage_id = 0;                  // F4 final tiebreak

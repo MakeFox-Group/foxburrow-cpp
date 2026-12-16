@@ -1429,14 +1429,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     }
 
     // § FORCING CONSTRAINT: a job that has waited into the forcing phase MUST run
-    // — re-select the argmin-EXTERNALITY feasible GPU (friendliest victim set) via
-    // the forced ladder, overriding value(). Reject only stands if NO GPU is
-    // feasible at all (forcing cannot conjure capacity that isn't there).
-    // § FORCING via the code_design F0..F4 forced ladder (§7.12.1): build the ForcedKey
-    // candidates from the feasible set and pick by the F0..F4 ladder (F1 time_to_progress
-    // = forced-placement cost; F4 lowest-UUID then stage_id tiebreak). Behaviour matches
-    // the prior argmin-externality (all reached candidates are horizon-feasible), now in
-    // the explicit F0..F4 form.
+    // — re-select among the feasible idle GPUs by the forced ladder, overriding
+    // value(). Reject only stands if NO GPU is feasible at all (forcing cannot
+    // conjure capacity that isn't there). The F0..F4 ladder (§7.12.1): F1
+    // time_to_progress = the eviction it triggers + the bytes it must move + its
+    // queue + its own run on the card; F4 lowest-UUID then stage_id tiebreak.
     foxburrow::ForceDecision fdec;
     if (urg.phase == foxburrow::UrgencyPhase::Forcing && !fcands.empty()) {
         std::vector<foxburrow::ForcedCandidateD> fdcands;

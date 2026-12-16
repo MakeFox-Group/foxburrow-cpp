@@ -33,6 +33,8 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <fstream>
+#include <set>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -62,13 +64,25 @@ std::unordered_map<int, double> arithmetic_priors;
 // memory bound or a claim that kernel dispatch itself has been separately
 // measured.
 std::map<std::string, double> operator_priors;
+// (compute_fit_mu) The card types whose operator prior this run has measured:
+// a prior read from the table stands only until then.
+std::set<std::string> operators_measured;
 std::filesystem::path compute_fits_file;   // (compute_fit_mu) empty: kept in memory only
 std::string card_type(int device) {
+    // (asked for every plan priced: made once per device and thread)
+    thread_local std::vector<std::string> known;
+    if (device >= 0 && static_cast<std::size_t>(device) < known.size() && !known[device].empty())
+        return known[device];
     const auto* properties = at::cuda::getDeviceProperties(static_cast<c10::DeviceIndex>(device));
-    return "sm" + std::to_string(properties->major) + std::to_string(properties->minor)
+    auto type = "sm" + std::to_string(properties->major) + std::to_string(properties->minor)
         + " x" + std::to_string(properties->multiProcessorCount)
         + ' ' + std::to_string(properties->totalGlobalMem >> 20) + "MiB"
         + ' ' + std::to_string(properties->memoryBusWidth) + "bit";
+    if (device >= 0) {
+        if (known.size() <= static_cast<std::size_t>(device)) known.resize(device + 1);
+        known[device] = type;
+    }
+    return type;
 }
 ComputeFitKey compute_fit_key(int device, const std::string& representation) {
     return {card_type(device), representation};
@@ -81,40 +95,69 @@ std::vector<std::string> fit_line(const ComputeFitKey& key, const ComputeFit& fi
 std::vector<std::string> operator_line(const std::string& model, double ms) {
     return {"operator", measurement_table::cuda_versions(), model, exact(ms)};
 }
+// A whole field as a finite number (a line cut short mid-number is no number).
+std::optional<double> number(const std::string& field) {
+    std::size_t used = 0;
+    const double value = std::stod(field, &used);
+    if (used != field.size() || !std::isfinite(value)) return std::nullopt;
+    return value;
+}
 }
 
 void configure_compute_fits(const std::filesystem::path& file) {
     std::lock_guard lock(compute_fit_mu);
     compute_fits_file = file;
     if (file.empty()) return;
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec) && !std::ifstream(file)) {
+        // (never compacted from nothing: a table that cannot be read is left as it is)
+        spdlog::warn("[compute-fits] cannot read {}: every card is priced from its hardware until it measures",
+                     file.string());
+        return;
+    }
     const auto version = measurement_table::cuda_versions();
-    std::size_t other = 0;
+    std::vector<std::vector<std::string>> kept;   // another CUDA's lines, kept as they are
+    // (the line of most observations wins: each holds all its fit's sums so far, and two stages ending
+    // together may append theirs in either order)
+    std::map<ComputeFitKey, double> counts;
     for (const auto& fields : measurement_table::read(file)) {
         if (fields.size() < 2 || (fields[0] != "fit" && fields[0] != "operator")) continue;
-        if (fields[1] != version) { ++other; continue; }
+        if (fields[1] != version) { kept.push_back(fields); continue; }
         try {
             if (fields[0] == "fit" && fields.size() == 10) {
+                const auto work2 = number(fields[5]), calls2 = number(fields[6]), cross = number(fields[7]),
+                    work_time = number(fields[8]), calls_time = number(fields[9]);
+                const auto n = number(fields[4]);
+                if (!work2 || !calls2 || !cross || !work_time || !calls_time || !n || !(*n >= 1.0)) continue;
+                // AN EARLIER RUN'S FIT COUNTS AS ONE OBSERVATION: its sums are
+                // divided by its count, which leaves its answer exactly as it was
+                // and weighs it as one stage. A restart starts from what was
+                // measured, and this run's own stages outweigh it from the second
+                // on: a deploy that changed a stage's speed is learned at once,
+                // never against all that came before it.
+                auto& count = counts[{fields[2], fields[3]}];
+                if (*n < count) continue;
+                count = *n;
                 ComputeFit fit;
-                fit.n = std::stoull(fields[4]);
-                fit.work2 = std::stod(fields[5]); fit.calls2 = std::stod(fields[6]); fit.cross = std::stod(fields[7]);
-                fit.work_time = std::stod(fields[8]); fit.calls_time = std::stod(fields[9]);
-                const bool finite = std::isfinite(fit.work2) && std::isfinite(fit.calls2) && std::isfinite(fit.cross)
-                    && std::isfinite(fit.work_time) && std::isfinite(fit.calls_time);
-                if (finite && fit.n) compute_fits[{fields[2], fields[3]}] = fit;   // (a later line wins)
+                fit.n = 1;
+                fit.work2 = *work2 / *n; fit.calls2 = *calls2 / *n; fit.cross = *cross / *n;
+                fit.work_time = *work_time / *n; fit.calls_time = *calls_time / *n;
+                compute_fits[{fields[2], fields[3]}] = fit;
             } else if (fields[0] == "operator" && fields.size() == 4) {
-                const double ms = std::stod(fields[3]);
-                if (std::isfinite(ms) && ms > 0.0) operator_priors[fields[2]] = ms;
+                const auto ms = number(fields[3]);
+                if (ms && *ms > 0.0) operator_priors[fields[2]] = *ms;
             }
         } catch (const std::exception&) {}
     }
-    // (one line per measurement left: the file holds only the latest of each, under this CUDA)
-    std::vector<std::vector<std::string>> lines;
+    // (one line per measurement of this CUDA left, the latest)
+    auto lines = std::move(kept);
+    const auto other = lines.size();
     for (const auto& [model, ms] : operator_priors) lines.push_back(operator_line(model, ms));
     for (const auto& [key, fit] : compute_fits) lines.push_back(fit_line(key, fit));
     measurement_table::rewrite(file, lines, "compute-fits");
     spdlog::info("[compute-fits] table {}: {} stage compute fits, {} operator priors{}", file.string(),
                  compute_fits.size(), operator_priors.size(),
-                 other ? ", " + std::to_string(other) + " lines for another CUDA dropped" : std::string{});
+                 other ? ", " + std::to_string(other) + " lines for another CUDA kept" : std::string{});
 }
 
 std::vector<ComponentTransferDemand> Stage::cached_component_transfer_demand(
@@ -541,7 +584,11 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
     const double work = plan.compute_operations / 1e9;
     const double calls = static_cast<double>(plan.operator_invocations);
     const auto key = compute_fit_key(device, plan.representation);
-    std::lock_guard lock(compute_fit_mu);
+    // (written once the lock is let go: the scheduler prices plans under it)
+    std::vector<std::vector<std::string>> lines;
+    std::filesystem::path file;
+    std::unique_lock lock(compute_fit_mu);
+    file = compute_fits_file;
     // A plan that runs captured graphs counts one invocation for a whole
     // replayed step: thousands of launches. That is no price of an operator.
     // (As the first observation on a card it was the card's only one, 125 ms
@@ -549,10 +596,13 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
     // stage finished.)
     if (calls > 0.0 && !plan.graph_storage_bytes) {
         const auto per_operator = elapsed_compute_ms / calls;
+        // (an earlier run's prior stands until this run measures the card type: a minimum carried
+        // across deploys forever would never rise again)
+        const bool first = operators_measured.insert(key.first).second;
         const auto [found, fresh] = operator_priors.try_emplace(key.first, per_operator);
-        if (fresh || per_operator < found->second) {
+        if (fresh || first || per_operator < found->second) {
             found->second = per_operator;
-            measurement_table::append(compute_fits_file, operator_line(key.first, per_operator), "compute-fits");
+            lines.push_back(operator_line(key.first, per_operator));
         }
     }
     auto& fit = compute_fits[key];
@@ -565,8 +615,9 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
     // Kept at the 1st, 2nd, 4th, 8th... observation: a line for each doubling of
     // what is known, so the file grows by the logarithm of the stages run, and a
     // restart keeps at least half of every fit.
-    if (std::has_single_bit(fit.n))
-        measurement_table::append(compute_fits_file, fit_line(key, fit), "compute-fits");
+    if (std::has_single_bit(fit.n)) lines.push_back(fit_line(key, fit));
+    lock.unlock();
+    for (const auto& line : lines) measurement_table::append(file, line, "compute-fits");
 }
 
 double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {

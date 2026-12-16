@@ -383,7 +383,20 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - OWED for §9 (duplication the audit found): lora.cpp's and resource_liveness.hpp's best-fit pools become
   PoolSimulation; model_cache.cpp's residency list may use LruMap where its semantics allow;
   ResourcePlanCache (and its promise/future build and check bookkeeping) is deleted for plan_cache.
-- NEXT: the sweep above, Sage, reductions, `plan_family.hpp` (§5.7), the families (§11 step 6), §9 deletions.
+- DONE sweep of the kernels' Meta branches: fused_norm, fp8_quant, int8_convrot, anima_fused, group_norm_nhwc,
+  moss_kernels, nvfp4 quant. Sage (`"sage"` use) and reductions (`"reduction"` use) are operator uses; the
+  reductions' three storage walks (Meta replay, ResourceLiveness, workspace peak) are one `walk_storage`.
+  Training kernels (train_loss, train_adapter_gemm) stay plain-int: training is the exact tier (§7).
+- FINDING (12-16): a preparer runs Meta operators of its own (the reduction preparer builds a Meta iterator)
+  while the model's PlanTrace records on the same thread. `PlanTracePause` (plan_trace.hpp) hides them;
+  `prepare_use` runs every preparer under it and MetaAllocationTracePause.
+- DECISION (12-16, §5.7): `PlanRequest` IS the PlanFamily interface. Its key and symbols are `spec`, its
+  `trace` and `finish` are the two hooks, and `templated` is `templated()`. A virtual class beside it would
+  be a second copy of the same contract, so no plan_family.hpp is written. A family's site builds a
+  PlanRequest and calls plan_stage.
+- NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
+  fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
+  family's model code onto Dim as it moves; then §9 deletions.
 Testing starts only when all code is written (owner).
 
 ## What the plan system is for

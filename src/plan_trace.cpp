@@ -61,7 +61,22 @@ struct Frame {
     std::vector<c10::IValue> inputs;
     std::vector<std::vector<Layout>> input_layouts;
     std::vector<std::uint32_t> pending;     // allocations made inside, not yet explained
+    bool unknown = false;                   // no rule: a failure only if it touches a Meta tensor
+    bool meta_input = false;                // a Meta tensor among its inputs
 };
+
+bool any_meta(const c10::IValue& value) {
+    const auto meta = [](const at::Tensor& t) { return t.defined() && t.device().is_meta(); };
+    if (value.isTensor()) return meta(value.toTensor());
+    if (value.isTensorList()) {
+        for (const auto& t : value.toTensorVector()) if (meta(t)) return true;
+        return false;
+    }
+    if (value.isList()) {
+        for (const auto& item : value.toListRef()) if (item.isTensor() && meta(item.toTensor())) return true;
+    }
+    return false;
+}
 
 }  // namespace
 
@@ -208,11 +223,14 @@ std::unique_ptr<at::ObserverContext> on_begin(const at::RecordFunction& function
             case RuleKind::Ruled: frame.kind = FrameKind::Owner; break;
             case RuleKind::Transparent: frame.kind = FrameKind::Transparent; break;
             case RuleKind::Unknown:
-                state->fail(std::string("operator ") + function.name() + " has no shape rule");
+                frame.unknown = true;
                 frame.kind = FrameKind::Transparent;
                 break;
         }
     }
+    // (CPU work beside the trace, such as a scheduler's sigma table, never reaches the Meta allocator: an
+    // operator is ruled, or its missing rule counted, only when it touches a Meta tensor)
+    for (const auto& input : function.inputs()) frame.meta_input = frame.meta_input || any_meta(input);
     if (frame.kind == FrameKind::Owner) {
         const auto inputs = function.inputs();
         frame.inputs.assign(inputs.begin(), inputs.end());
@@ -232,7 +250,11 @@ void on_end(const at::RecordFunction& function, at::ObserverContext*) {
     state->frames.pop_back();
     state->push(EventKind::OpEnd, frame.name);
     auto* trace = state->owner;
-    if (frame.kind == FrameKind::Owner && trace) {
+    bool touches_meta = frame.meta_input;
+    for (const auto& output : function.outputs()) touches_meta = touches_meta || any_meta(output);
+    if (frame.unknown && touches_meta)
+        state->fail(std::string("operator ") + function.name() + " has no shape rule");
+    if (frame.kind == FrameKind::Owner && trace && touches_meta) {
         RuleCall call(function.name(), *trace, std::move(frame.inputs), std::move(frame.input_layouts));
         const auto outputs = function.outputs();
         call.outputs.assign(outputs.begin(), outputs.end());

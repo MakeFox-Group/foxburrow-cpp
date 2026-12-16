@@ -18,6 +18,7 @@
 // ConvRot-rotated, so they are dequantised (rotated back) on the card. The LM
 // head, the MTP head and the vision tower are never loaded.
 
+#include "foxburrow/plan_dim.hpp"
 #include "foxburrow/no_init_layers.hpp"
 
 #include <torch/torch.h>
@@ -113,14 +114,18 @@ struct Qwen35TextEncoderImpl : torch::nn::Module {
     void set_embedding_source(std::shared_ptr<const Weights> host);
 
     // [1, T, hidden] in the model dtype: the last layer through the final norm.
-    torch::Tensor encode(const std::vector<int64_t>& ids, torch::Device device, c10::ScalarType dtype);
+    // `tokens` is ids.size() (a plan's trace: the prompt's length as a formula;
+    // the ids themselves are read off Meta only).
+    torch::Tensor encode(const std::vector<int64_t>& ids, const plan::Dim& tokens, torch::Device device,
+                         c10::ScalarType dtype);
 
     Qwen35Config config;
     torch::nn::ModuleList layers{nullptr};
     Qwen35Norm norm{nullptr};
 
 private:
-    torch::Tensor embed(const std::vector<int64_t>& ids, torch::Device device, c10::ScalarType dtype) const;
+    torch::Tensor embed(const std::vector<int64_t>& ids, const plan::Dim& tokens, torch::Device device,
+                        c10::ScalarType dtype) const;
     std::shared_ptr<const Weights> embedding_;
 };
 TORCH_MODULE(Qwen35TextEncoder);

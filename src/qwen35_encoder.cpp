@@ -9,6 +9,7 @@
 
 #include "foxburrow/rope_ops.hpp"
 #include "foxburrow/qwen35_encoder.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/int8_convrot.hpp"
@@ -34,7 +35,8 @@ torch::Tensor rms_one_plus(const torch::Tensor& x, const torch::Tensor& weight, 
 void shell_linear(nn::Linear& linear, const std::string& representation, int64_t w4_group) {
     torch::NoGradGuard no_grad;
     const auto meta = torch::TensorOptions().device(torch::kMeta);
-    const auto n = linear->weight.size(0), k = linear->weight.size(1);
+    const auto sizes = fb::weight_sizes(linear->weight);
+    const auto n = sizes.at(0), k = sizes.at(1);
     if (representation == "I8") {
         // [N, K], as the file stores and the prepared master holds it; the
         // hand-written s8 GEMM multiplies (int8_convrot.hpp).
@@ -163,26 +165,27 @@ void Qwen35TextEncoderImpl::set_embedding_source(std::shared_ptr<const Weights> 
     embedding_ = std::move(host);
 }
 
-torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, torch::Device device,
-                                           c10::ScalarType dtype) const {
-    const auto tokens = static_cast<int64_t>(ids.size());
+torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, const plan::Dim& tokens,
+                                           torch::Device device, c10::ScalarType dtype) const {
     if (device.is_meta()) {
         if (config.representation == "I8" || config.representation == "W4A8") {
             // The gathered INT8 rows and scales upload, then dequantise in fp32.
-            auto rows = torch::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(torch::kInt8));
-            auto scales = torch::empty({tokens, 1}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
-            auto wide = torch::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
-            auto rotated = torch::empty({tokens, config.hidden}, wide.options());
-            return torch::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(dtype));
+            auto rows = fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(torch::kInt8));
+            auto scales = fb::empty({tokens, 1}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
+            auto wide = fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
+            auto rotated = fb::empty({tokens, config.hidden}, wide.options());
+            return fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(dtype));
         }
-        return torch::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(dtype));
+        return fb::empty({tokens, config.hidden}, torch::TensorOptions().device(device).dtype(dtype));
     }
+    TORCH_CHECK(tokens.value() == static_cast<int64_t>(ids.size()), "Qwen3.5 token count differs from its ids");
     if (!embedding_) throw std::logic_error("Qwen3.5 text encoder has no embedding source");
     const auto* table = embedding_->get("embed_tokens.weight");
     if (!table || !table->defined()) throw std::logic_error("Qwen3.5 master has no embedding table");
     for (const auto id : ids)
-        if (id < 0 || id >= table->size(0)) throw std::invalid_argument("Qwen3.5 token id outside the vocabulary");
-    const auto index = torch::from_blob(const_cast<int64_t*>(ids.data()), {tokens},
+        if (id < 0 || id >= fb::weight_sizes(*table).at(0))
+            throw std::invalid_argument("Qwen3.5 token id outside the vocabulary");
+    const auto index = torch::from_blob(const_cast<int64_t*>(ids.data()), {static_cast<int64_t>(ids.size())},
                                         torch::TensorOptions().dtype(torch::kInt64));
     auto rows = table->index_select(0, index);
     if (rows.scalar_type() == torch::kInt8) {
@@ -195,33 +198,38 @@ torch::Tensor Qwen35TextEncoderImpl::embed(const std::vector<int64_t>& ids, torc
     return transfer_prepared_tensor(rows, device).to(dtype);
 }
 
-torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, torch::Device device,
-                                            c10::ScalarType dtype) {
+torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, const plan::Dim& tokens,
+                                            torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard no_grad;
     if (ids.empty()) throw std::invalid_argument("Qwen3.5 encode needs at least one token");
-    const auto tokens = static_cast<int64_t>(ids.size());
-    auto x = embed(ids, device, dtype);                                   // [T, hidden]
+    auto x = embed(ids, tokens, device, dtype);                           // [T, hidden]
 
     // Rotary tables for the first `rotary` dims of each head (text-only
     // positions: Qwen3.5's interleaved M-RoPE reduces to plain RoPE).
     torch::Tensor cosine, sine;
-    {
+    if (device.is_meta()) {
+        // (a plan's tables: their sizes; the values are the run's)
+        const auto options = torch::TensorOptions().device(device).dtype(torch::kFloat32);
+        cosine = fb::empty({tokens, config.rotary}, options).to(dtype);
+        sine = fb::empty({tokens, config.rotary}, options).to(dtype);
+    } else {
         const auto half = config.rotary / 2;
-        auto host_cos = torch::empty({tokens, config.rotary}, torch::TensorOptions().dtype(torch::kFloat32));
-        auto host_sin = torch::empty({tokens, config.rotary}, torch::TensorOptions().dtype(torch::kFloat32));
+        const auto count = tokens.value();
+        auto host_cos = torch::empty({count, config.rotary}, torch::TensorOptions().dtype(torch::kFloat32));
+        auto host_sin = torch::empty({count, config.rotary}, torch::TensorOptions().dtype(torch::kFloat32));
         float* c = host_cos.data_ptr<float>();
         float* s = host_sin.data_ptr<float>();
         for (int64_t i = 0; i < half; ++i) {
             const float inverse = 1.0f / std::pow(static_cast<float>(config.rope_theta),
                 static_cast<float>(2 * i) / static_cast<float>(config.rotary));
-            for (int64_t t = 0; t < tokens; ++t) {
+            for (int64_t t = 0; t < count; ++t) {
                 const float phase = static_cast<float>(t) * inverse;
                 c[t * config.rotary + i] = c[t * config.rotary + i + half] = std::cos(phase);
                 s[t * config.rotary + i] = s[t * config.rotary + i + half] = std::sin(phase);
             }
         }
-        cosine = (device.is_meta() ? host_cos.to(device) : transfer_prepared_tensor(host_cos, device)).to(dtype);
-        sine = (device.is_meta() ? host_sin.to(device) : transfer_prepared_tensor(host_sin, device)).to(dtype);
+        cosine = transfer_prepared_tensor(host_cos, device).to(dtype);
+        sine = transfer_prepared_tensor(host_sin, device).to(dtype);
     }
 
     for (std::size_t index = 0; index < layers->size(); ++index) {
@@ -230,11 +238,11 @@ torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, tor
         torch::Tensor update;
         if (layer->full) {
             auto& attn = layer->self_attn;
-            auto qg = attn->q_proj->forward(h).view({tokens, config.heads, 2 * config.head_dim});
+            auto qg = fb::view(attn->q_proj->forward(h), {tokens, config.heads, 2 * config.head_dim});
             auto q = qg.narrow(2, 0, config.head_dim);
-            auto gate = qg.narrow(2, config.head_dim, config.head_dim).reshape({tokens, config.heads * config.head_dim});
-            auto k = attn->k_proj->forward(h).view({tokens, config.kv_heads, config.head_dim});
-            auto v = attn->v_proj->forward(h).view({tokens, config.kv_heads, config.head_dim});
+            auto gate = fb::reshape(qg.narrow(2, config.head_dim, config.head_dim), {tokens, config.heads * config.head_dim});
+            auto k = fb::view(attn->k_proj->forward(h), {tokens, config.kv_heads, config.head_dim});
+            auto v = fb::view(attn->v_proj->forward(h), {tokens, config.kv_heads, config.head_dim});
             q = rms_one_plus(q, attn->q_norm->weight, config.eps).transpose(0, 1).unsqueeze(0);   // [1,H,T,D]
             k = rms_one_plus(k, attn->k_norm->weight, config.eps).transpose(0, 1).unsqueeze(0);
             v = v.transpose(0, 1).unsqueeze(0);
@@ -247,7 +255,7 @@ torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, tor
             q = rope(q);
             k = rope(k);
             auto attended = managed_attention(q, k, v.contiguous(), {}, 0.0, /*causal=*/true, {}, /*gqa=*/true);
-            auto merged = attended.squeeze(0).transpose(0, 1).reshape({tokens, config.heads * config.head_dim});
+            auto merged = fb::reshape(attended.squeeze(0).transpose(0, 1), {tokens, config.heads * config.head_dim});
             update = attn->o_proj->forward(merged * torch::sigmoid(gate));
         } else {
             auto& lin = layer->linear_attn;

@@ -1888,7 +1888,7 @@ torch::Tensor MossPipeline::stage_text_encode(const GenerateParams& req) {
     auto packed = torch::empty({1, text.tokens, model->config.hidden},
         torch::TensorOptions().device(impl_->device).dtype(impl_->dtype));
     for (const auto& prompt : text.prompts) {
-        auto hidden = model->encode(prompt.ids, impl_->device, impl_->dtype);
+        auto hidden = model->encode(prompt.ids, static_cast<int64_t>(prompt.ids.size()), impl_->device, impl_->dtype);
         packed.narrow(1, prompt.offset, static_cast<int64_t>(prompt.ids.size())).copy_(hidden);
     }
     release_text();

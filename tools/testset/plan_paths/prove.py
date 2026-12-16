@@ -212,7 +212,7 @@ def features(xs):
         values = [x[i] for x in xs]
         if len(set(values)) < 2: continue
         out.append((f"s{i}", values, (lambda i: lambda v: v[i])(i)))
-        for d in (2, 3, 4, 5, 8, 16, 32, 64):
+        for d in (2, 3, 4, 5, 8, 16, 32, 64, 128, 256, 512, 1024, 4096, 8192):
             out.append((f"ceil(s{i}/{d})", [-(-v // d) for v in values], (lambda i, d: lambda v: -(-v[i] // d))(i, d)))
             out.append((f"floor(s{i}/{d})", [v // d for v in values], (lambda i, d: lambda v: v[i] // d)(i, d)))
     seen, unique = set(), []
@@ -299,10 +299,24 @@ def _fit_sum(terms, products, ys):
                 return lambda v, a_=a_, b_=b_, c_=c_, prod=prod, xf=xf: a_ * prod(v) + b_ * xf(v) + c_
     return None
 
-def symbols_of(header, job):
+def symbols_of(header, job, trace=None, entry_ops=24):
+    """The job's width, height, frames and steps, every integer in the trace header's inputs, and (given
+    the trace) every integer in the shapes entering its first `entry_ops` operators. A header can hide the
+    family's real inputs (H3's DiT header shows only the text; its row count -- video + audio + text
+    tokens -- appears first in the operators' inputs), and the fit needs the real ones (§13.2)."""
     own = [int((job or {}).get(k, 0) or 0) for k in ("width", "height", "frames", "steps")]
     import re as _re
-    return own + [int(v) for v in _re.findall(r"\d+", header.get("inputs", ""))]
+    out = own + [int(v) for v in _re.findall(r"\d+", header.get("inputs", ""))]
+    if trace is not None:
+        seen, n = set(out), 0
+        for e in trace.events:
+            if e[0] != "op": continue
+            n += 1
+            if n > entry_ops: break
+            for shape in _re.findall(r"(\d+(?:x\d+)*):\d", e[2]):
+                for v in map(int, shape.split("x")):
+                    if v > 1 and v not in seen: seen.add(v); out.append(v)
+    return out
 
 _runs = {}
 def job_of(path):
@@ -326,15 +340,15 @@ def qc():
         job = job_of(path)
         for header, traces in parse(path):
             for position, t in enumerate(traces):
-                if t.peak is None: continue
-                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job), t))
+                if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
+                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job, t), t))
     print("model / op / trace | sizes | allocations predicted | peak predicted - traced, MiB, per held-out size "
           "(never under, at most 32 over is the bar)")
     verdict = collections.Counter()
     for (model, op, position, _), samples in sorted(groups.items(), key=lambda kv: kv[0][:3]):
         distinct = {}
         for sym, t in samples: distinct.setdefault(tuple(sym), t)
-        if len(distinct) < 3: continue
+        if len(distinct) < 5: continue          # (with fewer, a held-out fit has too few points to mean anything)
         items = list(distinct.items())
         tied = [tensor_of_each_allocation(t) for _, t in items]
         numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
@@ -389,8 +403,8 @@ def qb():
         job = job_of(path)
         for header, traces in parse(path):
             for position, t in enumerate(traces):
-                if t.peak is None: continue
-                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job), t))
+                if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
+                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job, t), t))
     totals = collections.defaultdict(lambda: [0, 0, 0, collections.Counter()])
     for (model, op, position, _), samples in groups.items():
         distinct = {}

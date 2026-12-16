@@ -286,7 +286,7 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
     return plan::plan_stage(request);
 }
 
-void key_generate_request(plan::PlanKey& key, const GenerateParams& r) {
+void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool sizes) {
     const auto real = [&](std::string_view name, float value) { key.real(name, static_cast<double>(value)); };
     const auto picture = [&](std::string_view name, const EncodedImageBytes& image) { key.flag(name, !image.empty()); };
     key.choice("vae_dtype", r.vae_dtype);
@@ -298,8 +298,9 @@ void key_generate_request(plan::PlanKey& key, const GenerateParams& r) {
         for (const auto& name : r.embeddings) names.field(name);
         key.digest("embedding_names", names.finish());
     }
-    key.count("width", r.width).count("height", r.height).count("frames", r.frames).count("fps", r.fps)
-       .count("video_cq", r.video_cq);
+    key.flag("sizes", sizes);
+    if (sizes) key.count("width", r.width).count("height", r.height);
+    key.count("frames", r.frames).count("fps", r.fps).count("video_cq", r.video_cq);
     real("flow_shift", r.flow_shift);
     key.count("passes", r.passes).count("refine_steps", r.refine_steps);
     real("refine_sigma", r.refine_sigma);
@@ -328,7 +329,8 @@ void key_generate_request(plan::PlanKey& key, const GenerateParams& r) {
        .count("vae_tile_batch", r.vae_tile_batch).count("vae_enc_tile_batch", r.vae_enc_tile_batch)
        .count("upscale_tile_batch", r.upscale_tile_batch);
     real("hires_upscale", r.hires_upscale);
-    key.count("hires_width", r.hires_width).count("hires_height", r.hires_height).count("hires_steps", r.hires_steps);
+    if (sizes) key.count("hires_width", r.hires_width).count("hires_height", r.hires_height);
+    key.flag("hires_target", r.hires_width > 0 && r.hires_height > 0).count("hires_steps", r.hires_steps);
     real("hires_denoise", r.hires_denoise);
     key.choice("hires_upscaler", r.hires_upscaler);
     key.count("cache_interval", r.cache_interval).count("cache_branch_id", r.cache_branch_id)

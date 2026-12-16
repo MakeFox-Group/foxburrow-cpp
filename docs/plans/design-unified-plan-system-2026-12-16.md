@@ -653,6 +653,21 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   - **Keys:** the image family's width/height counts and the generic input keying are replaced, for templated
     MOSS ops, by the symbols above; the tiling candidates (a list computed per job from the sides) are key
     counts; the latents' batch and channels are key counts.
+- DONE (12-16) MOSS templated (the 12-16 MOSS design): MossStageSizes (moss_pipeline.hpp) holds the request's
+  patched latent sides, its hires target's patched sides (/16; the VAE's /8 sides are twice them, so no
+  modulus) and each prompt's tokens, with offset(i) the prefix sum; MossPipeline::request_sizes is the one
+  source of the run's, Impl::plan_sizes the plan's (every stage reads sizes(req)). Stages on Dims: text encode
+  (packed [1, Σtokens, hidden]), patch/unpatch, init latent from noise, the sampler's per-prompt conditioning
+  and bias, the decode (its tiling guard), hires latent and encode. The source-picture paths call exact_only.
+  resource_plans returns drafts traced into the caller's deque (each tile candidate its own scope, the loads
+  paused); a denoise draft keeps its replay's compute, invocations and forwards, and the plan's finish scales
+  them (scale_denoise_plans), but with reference pictures the builder scales in the trace (exact tier).
+  The family planner (moss_template_inputs) decides per op which sizes are symbols and the inputs' sizes in
+  them, checks those against the stage's real inputs (a mismatch: logged, exact), and keys the rest
+  (unused sizes as counts, the decode's pass, the text width, dtypes and ranks, the VAE tile list);
+  key_generate_request and key_moss_text leave the sizes out for it. decode_pastes_inpaint is one test for
+  the stage and the planner. moss_pipeline.cpp joins the S1 list: its weight, bake and host code read
+  through the weight readers. The pixel-ceiling probe reads the drafts' plans (bytes only).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

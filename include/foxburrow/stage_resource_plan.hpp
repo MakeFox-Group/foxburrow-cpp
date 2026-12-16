@@ -257,8 +257,9 @@ namespace plan { class PlanKey; }
 // plan::key_loras). A plan whose shape follows the prompt or a picture keys that through its own inputs.
 // Over-specific for any one op, never wrong; a family narrows it to what its op reads as its model code
 // moves to Dims. A new GenerateParams field must be added here: left out, two jobs differing only in it
-// would share a plan.
-void key_generate_request(plan::PlanKey& key, const GenerateParams& request);
+// would share a plan. `sizes` false: the picture's and the hires target's width and height are left out, for
+// a family whose template takes them as symbols (PlanRequest::size).
+void key_generate_request(plan::PlanKey& key, const GenerateParams& request, bool sizes = true);
 
 class Gpu;
 class ModelBase;

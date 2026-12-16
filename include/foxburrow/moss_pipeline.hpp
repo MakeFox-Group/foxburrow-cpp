@@ -32,9 +32,11 @@
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/plan_template.hpp"
 
 #include <torch/torch.h>
 
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -304,6 +306,16 @@ struct MossDistillSpace {
 };
 const MossDistillSpace& moss_distill_space();
 
+// The sizes a MOSS stage reads from its request and prepared prompt rather than from its inputs: the patched
+// latent's sides (/16 pixels) of the request and of its hires target, and each prepared prompt's token count
+// (PreparedMossText::prompts order; the packed text's length and every offset are their sums). The request's
+// at run time (MossPipeline::request_sizes); a plan's trace hands its symbols to resource_plans (design §11).
+struct MossStageSizes {
+    plan::Dim latent_h, latent_w, hires_h, hires_w;
+    std::vector<plan::Dim> prompt_tokens;
+    plan::Dim offset(std::size_t prompt) const;   // the prompt's row in the packed text (prompt_tokens.size(): its length)
+};
+
 // ---- the pipeline -------------------------------------------------------------
 class MossPipeline : public Pipeline {
 public:
@@ -314,8 +326,25 @@ public:
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
 
-    static std::vector<StageResourcePlan> resource_plans(const Stage& stage, const Gpu& card,
-        const std::vector<torch::Tensor>& inputs, const GenerateParams& request, int width, int height);
+    // One draft per alternative. `inputs`: the stage's inputs on Meta (fb::meta_input at the template's sizes,
+    // or fb::meta_like); `sizes`: the trace's MossStageSizes (null: the request's own). `traced`: the plans
+    // the drafts were traced into, alive until plan_stage returns (draft_of). A denoise draft's compute and
+    // invocations are its replay's, and its forward count the replay's forwards: the plan's finish scales
+    // them to the run (scale_denoise_plans), but with reference pictures, which scale here (exact tier).
+    static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
+        const std::vector<torch::Tensor>& inputs, const MossStageSizes* sizes, const GenerateParams& request,
+        int width, int height, std::deque<StageResourcePlan>& traced);
+    // A denoise plan's replay scaled to the run (resource_plans): its compute and invocations by the run's
+    // forwards over the replay's (its forward_count), and the run's forward count.
+    static void scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request, bool hires);
+    // The request's MossStageSizes (its prompts: the prepared host's MOSS text; none without one).
+    static MossStageSizes request_sizes(const GenerateParams& req);
+    // Whether the decode pastes its picture into the source (inpaint "only masked"; stage_vae_decode).
+    static bool decode_pastes_inpaint(const GenerateParams& req);
+    // The VAE tile sizes a decode or encode of a picture width x height tries (0: whole), in order, and the
+    // largest tile batch (resource_plans; keyed by the planner).
+    static std::vector<int> vae_tiles(const GenerateParams& request, int width, int height);
+    static int vae_tile_batch(const GenerateParams& request, bool encode);
 
     torch::Device device() const;
 

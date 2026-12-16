@@ -369,8 +369,8 @@ const MossDistillSpace& moss_distill_space() {
     MossDistillSpace space;
     space.mix = file->materialize("latent_mix.Q").to(torch::kFloat32).clone();
     const auto codes = file->materialize("step_codes").to(torch::kFloat32).contiguous();
-    for (int64_t i = 0; i < codes.numel(); ++i) space.step_codes.push_back(codes.data_ptr<float>()[i]);
-    if (space.mix.sizes() != at::IntArrayRef({128, 128}) || space.step_codes.empty())
+    for (int64_t i = 0; i < fb::weight_numel(codes); ++i) space.step_codes.push_back(codes.data_ptr<float>()[i]);
+    if (fb::weight_sizes(space.mix) != std::vector<std::int64_t>{128, 128} || space.step_codes.empty())
         throw std::runtime_error("MOSS distillation data space has unexpected geometry");
     cached = std::move(space);
     return *cached;
@@ -698,9 +698,9 @@ Qwen35TextEncoder shape_text(const Qwen35Config& config) {
 std::vector<std::pair<std::string, torch::Tensor>> module_tensors(torch::nn::Module& module) {
     std::vector<std::pair<std::string, torch::Tensor>> out;
     for (const auto& kv : module.named_parameters(true))
-        if (kv.value().defined() && kv.value().numel()) out.emplace_back(kv.key(), kv.value());
+        if (kv.value().defined() && fb::weight_numel(kv.value())) out.emplace_back(kv.key(), kv.value());
     for (const auto& kv : module.named_buffers(true))
-        if (kv.value().defined() && kv.value().numel()) out.emplace_back(kv.key(), kv.value());
+        if (kv.value().defined() && fb::weight_numel(kv.value())) out.emplace_back(kv.key(), kv.value());
     return out;
 }
 
@@ -780,7 +780,7 @@ Weights alias_master(const std::string& label, torch::nn::Module& shape, Pick&& 
             if (!entry || stored != torch::kInt8)
                 throw std::runtime_error("MOSS " + label + ": INT8 weight missing: " + file_key);
         }
-        if (!entry || entry->shape != like.sizes().vec())
+        if (!entry || entry->shape != fb::weight_sizes(like))
             throw std::runtime_error("MOSS " + label + ": tensor missing or of the wrong shape: " + file_key);
         auto tensor = file->materialize_ready(file_key, stored);
         weights->retain_storage(file->storage_for(tensor.const_data_ptr()));
@@ -864,25 +864,25 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
             const auto* scale = find(m.name + ".weight_int8_scale");
             if (!scale) throw std::logic_error("MOSS LoRA bake: " + m.name + " has an INT8 weight without its scale");
             m.int8 = true;
-            m.out = scale->numel();
-            if (q->dim() != 2 || q->size(0) != m.out || q->size(1) != m.in)
+            m.out = fb::weight_numel(*scale);
+            if (fb::weight_sizes(*q) != std::vector<std::int64_t>{m.out, m.in})
                 throw std::logic_error("MOSS LoRA bake: " + m.name + " is not the [N, K] weight of its targets");
             if (m.in % int8cr::kGroupSize)
                 throw std::logic_error("MOSS LoRA bake: " + m.name + " input width is not whole rotation groups");
-            weight_bytes = static_cast<std::size_t>(q->numel());
-            scale_bytes = scale->nbytes();
+            weight_bytes = static_cast<std::size_t>(fb::weight_numel(*q));
+            scale_bytes = fb::weight_bytes(*scale);
         } else if (const auto* w = find(m.name + ".weight")) {
-            if (w->dim() != 2 || w->size(1) != m.in)
+            if (fb::weight_sizes(*w).size() != 2 || fb::weight_sizes(*w)[1] != m.in)
                 throw std::logic_error("MOSS LoRA bake: " + m.name + " weight does not match its targets");
-            m.out = w->size(0);
-            weight_bytes = w->nbytes();
+            m.out = fb::weight_sizes(*w)[0];
+            weight_bytes = fb::weight_bytes(*w);
         } else {
             throw std::logic_error("MOSS LoRA bake: no DiT weight for LoRA target " + m.name);
         }
         if (m.bias) {
             const auto* b = find(m.name + ".bias");
             if (!b) throw std::runtime_error("MOSS LoRA bake: the LoRA changes the bias of " + m.name + ", which has none");
-            bias_bytes = b->nbytes();
+            bias_bytes = fb::weight_bytes(*b);
         }
         m.destination = placed_bytes(weight_bytes) + placed_bytes(scale_bytes) + placed_bytes(bias_bytes);
         if (m.int8) {
@@ -908,8 +908,8 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
 torch::Tensor rotate_rows(const torch::Tensor& x, std::int64_t in) {
     const auto& h = int8cr::hadamard_regular(int8cr::kGroupSize, x.device(), torch::kFloat32);
     const auto rows = x.to(torch::kFloat32).contiguous();
-    return at::matmul(rows.reshape({rows.size(0), in / int8cr::kGroupSize, int8cr::kGroupSize}), h)
-        .reshape({rows.size(0), in});
+    return at::matmul(rows.reshape({fb::weight_sizes(rows)[0], in / int8cr::kGroupSize, int8cr::kGroupSize}), h)
+        .reshape({fb::weight_sizes(rows)[0], in});
 }
 
 struct BakedModule { torch::Tensor weight, scale, bias; };
@@ -1022,12 +1022,12 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
         if (f->bias_delta.defined()) {
             if (!bias.defined()) throw std::logic_error("MOSS LoRA bake: unplanned bias delta on " + m.name);
             auto part = f->row_size > 0 ? bias.narrow(0, f->row_offset, f->row_size) : bias;
-            part.add_(up(f->bias_delta).to(torch::kFloat32).reshape(part.sizes()), f->scale);
+            part.add_(up(f->bias_delta).to(torch::kFloat32).reshape(fb::weight_sizes(part)), f->scale);
         }
     }
     if (m.int8) {
-        if (linear.weight_int8.dim() != 2 || linear.weight_int8.size(0) != m.out ||
-            linear.weight_int8.size(1) != m.in || linear.weight_int8_scale.numel() != m.out)
+        if (fb::weight_sizes(linear.weight_int8) != std::vector<std::int64_t>{m.out, m.in} ||
+            fb::weight_numel(linear.weight_int8_scale) != m.out)
             throw std::logic_error("MOSS LoRA bake: resident " + m.name + " is not its [N, K] INT8 weight");
         if (!full) throw std::logic_error("MOSS LoRA bake: " + m.name + " has no full-precision source to merge into");
         const auto scales = linear.weight_int8_scale.view({m.out});
@@ -1079,11 +1079,11 @@ BakedModule pull_module(nn::LinearImpl& linear, const MossBakeModule& m, Weights
     // (PinnedStagingRing::copy_d2h): DMA into pinned buffers, copied out by the
     // ring's workers. A plain copy_ is a synchronous pageable transfer.
     const auto pull = [&](const torch::Tensor& source) {
-        auto host = baked.allocate_host(source.sizes(), source.scalar_type());
-        if (!source.is_contiguous() || !host.is_contiguous() || host.nbytes() != source.nbytes())
+        auto host = baked.allocate_host(fb::weight_sizes(source), source.scalar_type());
+        if (!fb::is_contiguous(source) || !fb::is_contiguous(host) || fb::weight_bytes(host) != fb::weight_bytes(source))
             throw std::logic_error("MOSS LoRA bake: " + m.name + " is not dense storage to pull back");
-        if (source.nbytes())
-            PinnedStagingRing::instance().copy_d2h(host.data_ptr(), source.const_data_ptr(), source.nbytes(),
+        if (fb::weight_bytes(source))
+            PinnedStagingRing::instance().copy_d2h(host.data_ptr(), source.const_data_ptr(), fb::weight_bytes(source),
                 at::cuda::getCurrentCUDAStream(source.device().index()).stream(), source.device().index());
         return host;
     };
@@ -1409,7 +1409,7 @@ std::shared_ptr<PreparedMossWeights> load_moss_baked_dit(const PreparedGenerateH
             for (const auto& name : replaced_names(m)) {
                 const auto* like = source.get(name);
                 const auto* tensor = stored->get(name);
-                if (!like || !tensor || tensor->sizes() != like->sizes() || tensor->scalar_type() != like->scalar_type())
+                if (!like || !tensor || fb::weight_sizes(*tensor) != fb::weight_sizes(*like) || tensor->scalar_type() != like->scalar_type())
                     refuse("does not hold " + name + " as this DiT does");
                 replaced.emplace(name, *tensor);
             }
@@ -1472,7 +1472,7 @@ std::shared_ptr<PreparedMossWeights> prepare_moss_text_weights(const PreparedGen
             const auto blob = file->materialize_ready(std::string(kQwen35Prefix) + "embed_tokens.comfy_quant",
                                                       c10::kByte).contiguous();
             const auto group = int8cr::convrot_group_from_json(reinterpret_cast<const char*>(blob.const_data_ptr()),
-                static_cast<std::size_t>(blob.numel()), "moss embed_tokens");
+                static_cast<std::size_t>(fb::weight_numel(blob)), "moss embed_tokens");
             if (group != int8cr::kGroupSize)
                 throw std::runtime_error("MOSS text encoder embedding ConvRot group is not 256");
         }
@@ -1618,6 +1618,12 @@ Weights vae_master(const ModelSource& source) {
 struct MossPipeline::Impl {
     torch::Device device;
     c10::ScalarType dtype;
+    // MossStageSizes: a plan's (resource_plans sets its trace's symbols), else the request's own. Every size a
+    // stage takes from its request or prepared prompt is read through it.
+    std::optional<MossStageSizes> plan_sizes;
+    MossStageSizes sizes(const GenerateParams& req) const {
+        return plan_sizes ? *plan_sizes : MossPipeline::request_sizes(req);
+    }
     // A planning replay's count of the reference pass (prepare_references):
     // it runs once a stage, so the plan scales the forwards around it and adds
     // it once (resource_plans).
@@ -1771,7 +1777,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     if (streamed)
         for (const auto& key : master->weights.keys())
             if (key.starts_with("layers.")) streamed_bytes = checked_resource_add(streamed_bytes,
-                master->weights.get(key)->nbytes());
+                fb::weight_bytes(*master->weights.get(key)));
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("MOSS-DiT"));
     auto loaded = moss_dit_cache().get(payload, impl_->device, impl_->dtype, "moss_dit",
         stage_model_or("MOSS-DiT"), 0.5, prepared.bundle.primary.path(),
@@ -1825,11 +1831,11 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
             for (const auto& [key, target] : module_tensors(*model)) {
                 if (key.starts_with("layers.")) continue;
                 const auto* source = host->get(key);
-                if (!source || source->sizes() != target.sizes())
+                if (!source || fb::weight_sizes(*source) != fb::weight_sizes(target))
                     throw std::logic_error("MOSS streamed DiT source differs: " + key);
-                bind_inference_tensor(target, at::empty(source->sizes(), source->options().device(device)));
+                bind_inference_tensor(target, at::empty(fb::weight_sizes(*source), source->options().device(device)));
                 PinnedStagingRing::instance().copy_h2d(target.data_ptr(), source->const_data_ptr(),
-                    source->nbytes(), at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
+                    fb::weight_bytes(*source), at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
             }
             model->set_streaming_source(host, device, dtype, fb::WeightTenantScope::current());
         }, "moss", nullptr, {}, {}, streamed_bytes,
@@ -1885,11 +1891,13 @@ torch::Tensor MossPipeline::stage_text_encode(const GenerateParams& req) {
     auto model = load_text(*req.prepared_host);
     SharedModuleGuard guard(impl_->text_mu, impl_->device, SharedModuleGuard::Mode::Shared);
     record_module_stream(*model, impl_->device);
-    auto packed = torch::empty({1, text.tokens, model->config.hidden},
+    const auto sizes = impl_->sizes(req);
+    auto packed = fb::empty({1, sizes.offset(text.prompts.size()), model->config.hidden},
         torch::TensorOptions().device(impl_->device).dtype(impl_->dtype));
-    for (const auto& prompt : text.prompts) {
-        auto hidden = model->encode(prompt.ids, static_cast<int64_t>(prompt.ids.size()), impl_->device, impl_->dtype);
-        packed.narrow(1, prompt.offset, static_cast<int64_t>(prompt.ids.size())).copy_(hidden);
+    for (std::size_t index = 0; index < text.prompts.size(); ++index) {
+        const auto& tokens = sizes.prompt_tokens.at(index);
+        auto hidden = model->encode(text.prompts[index].ids, tokens, impl_->device, impl_->dtype);
+        fb::narrow(packed, 1, sizes.offset(index), tokens).copy_(hidden);
     }
     release_text();
     return packed;
@@ -1921,12 +1929,14 @@ std::int64_t request_seed(const GenerateParams& req) {
 
 // [1,128,h,w] patched latent <-> [1,32,2h,2w] VAE latent (the 2x2 patch).
 torch::Tensor unpatch(const torch::Tensor& z) {
-    const auto b = z.size(0), c = z.size(1) / 4, h = z.size(2), w = z.size(3);
-    return z.reshape({b, c, 2, 2, h, w}).permute({0, 1, 4, 2, 5, 3}).reshape({b, c, h * 2, w * 2});
+    const auto shape = fb::shape(z);
+    const auto b = shape[0], c = plan::floordiv(shape[1], 4), h = shape[2], w = shape[3];
+    return fb::reshape(fb::reshape(z, {b, c, 2, 2, h, w}).permute({0, 1, 4, 2, 5, 3}), {b, c, h * 2, w * 2});
 }
 torch::Tensor patch(const torch::Tensor& z) {
-    const auto b = z.size(0), c = z.size(1), h = z.size(2) / 2, w = z.size(3) / 2;
-    return z.reshape({b, c, h, 2, w, 2}).permute({0, 1, 3, 5, 2, 4}).reshape({b, c * 4, h, w});
+    const auto shape = fb::shape(z);
+    const auto b = shape[0], c = shape[1], h = plan::floordiv(shape[2], 2), w = plan::floordiv(shape[3], 2);
+    return fb::reshape(fb::reshape(z, {b, c, h, 2, w, 2}).permute({0, 1, 3, 5, 2, 4}), {b, c * 4, h, w});
 }
 }  // namespace
 
@@ -1973,12 +1983,18 @@ torch::Tensor MossPipeline::stage_ref_encode(const GenerateParams& req) {
 
 MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GenerateParams& req) {
     torch::NoGradGuard no_grad;
-    const int h = latent_extent(req.height), w = latent_extent(req.width);
+    const auto sizes = impl_->sizes(req);
+    const auto& latent_w = sizes.latent_w;
+    const auto& latent_h = sizes.latent_h;
     auto generator = make_job_generator(impl_->device, static_cast<std::uint64_t>(request_seed(req)));
-    auto noise = build_init_noise_for(generator, req.subseed, req.subseed_strength, {1, 128, h, w}, impl_->device);
+    auto noise = build_init_noise_for(generator, req.subseed, req.subseed_strength, {1, 128, latent_h, latent_w},
+                                      impl_->device);
     if (req.init_image.empty()) return {noise, {}};
     if (distilled_request(req))
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not take a source image");
+    // (the source picture is CPU-prepared at the job's own size: its plan is the exact tier's)
+    fb::exact_only("a MOSS init latent from a source picture");
+    const int h = static_cast<int>(latent_h.value()), w = static_cast<int>(latent_w.value());
     InpaintConditioning inpaint;
     if (!req.init_mask.empty()) inpaint = stage_inpaint_encode(req, w * kLatentStride, h * kLatentStride);
     const auto& pixels = image_inputs(req, w * kLatentStride, h * kLatentStride);
@@ -1993,7 +2009,7 @@ MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GeneratePar
     if (!req.init_mask.empty() && (req.inpaint_fill == 2 || req.inpaint_fill == 3) && repaint.defined()) {
         auto mask = torch::nn::functional::interpolate(repaint, torch::nn::functional::InterpolateFuncOptions()
             .size(std::vector<int64_t>{h, w}).mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(z0.dtype());
-        auto seed = req.inpaint_fill == 2 ? at::randn(z0.sizes(), generator, z0.options()) : torch::zeros_like(z0);
+        auto seed = req.inpaint_fill == 2 ? fb::randn(fb::shape(z0), generator, z0.options()) : torch::zeros_like(z0);
         z0 = z0 * (1.0 - mask) + seed * mask;
     }
     const double sigma = moss_schedule(req, false).front();
@@ -2040,20 +2056,24 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         adapters = moss_adapter_records(*dit, *factors, impl_->device);
     MossAdapterScope adapter_scope(adapters.empty() ? nullptr : &adapters);
 
-    if (text.dim() != 3 || text.size(1) != prepared.tokens)
+    // (the preparation's invariant: a plain exception, as traced, no guard)
+    if (fb::rank(text) != 3 || fb::dim(text, 1).traced_value() != prepared.tokens)
         throw std::logic_error("MOSS prepared text layout disagrees with execution");
     std::vector<std::optional<MossTextTokens>> tokens(prepared.prompts.size());
     const auto conditioning = [&](std::size_t index) -> const MossTextTokens& {
         auto& slot = tokens.at(index);
         if (!slot) {
             const auto& prompt = prepared.prompts.at(index);
+            const auto& length = sizes.prompt_tokens.at(index);
             torch::Tensor bias;
             if (!prompt.bias.empty()) {
-                auto host = torch::from_blob(const_cast<float*>(prompt.bias.data()),
-                    {static_cast<int64_t>(prompt.bias.size())}, torch::TensorOptions().dtype(torch::kFloat32));
-                bias = meta ? host.to(impl_->device) : transfer_prepared_tensor(host, impl_->device);
+                // (one per token: a plan's is its length's, the values the run's)
+                bias = meta ? fb::empty({length}, torch::TensorOptions().device(impl_->device).dtype(torch::kFloat32))
+                    : transfer_prepared_tensor(torch::from_blob(const_cast<float*>(prompt.bias.data()),
+                          {static_cast<int64_t>(prompt.bias.size())}, torch::TensorOptions().dtype(torch::kFloat32)),
+                          impl_->device);
             }
-            slot = dit->embed_text(text.narrow(1, prompt.offset, static_cast<int64_t>(prompt.ids.size())), bias);
+            slot = dit->embed_text(fb::narrow(text, 1, sizes.offset(index), length), bias);
         }
         return *slot;
     };
@@ -2207,13 +2227,15 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         // What the references' keys and values hold on the card for the whole stage.
         std::size_t bytes = 0, negative_bytes = 0;
         for (const auto& block : reference_cache.blocks)
-            bytes += (block.keys.defined() ? block.keys.nbytes() : 0) + (block.values.defined() ? block.values.nbytes() : 0);
+            bytes += (block.keys.defined() ? fb::weight_bytes(block.keys) : 0) +
+                     (block.values.defined() ? fb::weight_bytes(block.values) : 0);
         for (std::size_t i = 0; i < negative_reference_cache.blocks.size(); ++i) {
             const auto& block = negative_reference_cache.blocks[i];
             // (the blocks before the first skipped one are the other cache's own)
             if (block.keys.defined() && i < reference_cache.blocks.size()
                 && block.keys.unsafeGetTensorImpl() == reference_cache.blocks[i].keys.unsafeGetTensorImpl()) continue;
-            negative_bytes += (block.keys.defined() ? block.keys.nbytes() : 0) + (block.values.defined() ? block.values.nbytes() : 0);
+            negative_bytes += (block.keys.defined() ? fb::weight_bytes(block.keys) : 0) +
+                              (block.values.defined() ? fb::weight_bytes(block.values) : 0);
         }
         spdlog::info("[moss] {} reference picture(s), {} tokens, read by every forward: {} MiB of keys and values ({}){}",
                      references.size(), refs->tokens.scalar().as_scalar_argument(), bytes >> 20,
@@ -2274,7 +2296,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
         const double fraction = count > 1 ? static_cast<double>(index) / (count - 1) : 0.0;
         torch::Tensor input = x;
         if (inpaint_active) {
-            auto noise = at::randn(inpaint.clean.sizes(), inpaint_generator, inpaint.clean.options());
+            auto noise = fb::randn(fb::shape(inpaint.clean), inpaint_generator, inpaint.clean.options());
             auto noised = inpaint.clean * (1.0 - sigma) + noise * sigma;
             input = x * (1.0 - inpaint.keep) + noised * inpaint.keep;
         }
@@ -2364,14 +2386,18 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
     const auto mean = vae->bn->running_mean.reshape({1, -1, 1, 1}).to(torch::kFloat32);
     const auto std = torch::sqrt(vae->bn->running_var.reshape({1, -1, 1, 1}).to(torch::kFloat32) + Flux2VAEImpl::bn_eps);
     auto z32 = unpatch(latent.to(torch::kFloat32) * std + mean);
-    set_stage_kind(tiles.tile_size > 0 && (tiles.tile_size < z32.size(2) || tiles.tile_size < z32.size(3))
+    // (guards: the tile against the latent decides the tiling, as the tile list the key holds does)
+    set_stage_kind(tiles.tile_size > 0 && (plan::Dim(tiles.tile_size) < fb::dim(z32, 2)
+                                           || plan::Dim(tiles.tile_size) < fb::dim(z32, 3))
         ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
     auto decoded = tiled_vae_decode(vae, z32, tiles.tile_size, moss_vae_overlap(tiles.tile_size),
         tiles.tile_batch).clamp(-1.0f, 1.0f);
     // Inpaint "only masked": paste the processed box back into the original.
-    const int height = static_cast<int>(latent.size(2)) * kLatentStride;
-    const int width = static_cast<int>(latent.size(3)) * kLatentStride;
-    if (!req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f) {
+    if (decode_pastes_inpaint(req)) {
+        // (the original picture is CPU-prepared at the job's own size: the exact tier's)
+        fb::exact_only("the MOSS decode's inpaint paste");
+        const int height = static_cast<int>(fb::raw_size(latent, 2)) * kLatentStride;
+        const int width = static_cast<int>(fb::raw_size(latent, 3)) * kLatentStride;
         const auto& pixels = image_inputs(req, width, height);
         if (pixels.box.full_res) {
             namespace F = torch::nn::functional;
@@ -2397,9 +2423,10 @@ GeneratedImage MossPipeline::stage_pack_image(const GenerateParams&, const torch
     auto bytes = transfer_prepared_tensor(normalized.to(torch::kByte), torch::kCPU);
     bytes = bytes.squeeze(0).permute({1, 2, 0}).contiguous();
     GeneratedImage out;
-    out.height = static_cast<int>(bytes.size(0));
-    out.width = static_cast<int>(bytes.size(1));
-    out.rgb.assign(bytes.data_ptr<uint8_t>(), bytes.data_ptr<uint8_t>() + bytes.numel());
+    const auto sizes = fb::weight_sizes(bytes);   // (the host picture's)
+    out.height = static_cast<int>(sizes.at(0));
+    out.width = static_cast<int>(sizes.at(1));
+    out.rgb.assign(bytes.data_ptr<uint8_t>(), bytes.data_ptr<uint8_t>() + fb::weight_numel(bytes));
     return out;
 }
 
@@ -2420,7 +2447,7 @@ torch::Tensor MossPipeline::stage_esrgan_upscale(const GenerateParams& req, cons
     auto result = esrgan_tiled_upscale(device, device.is_cuda() ? &Gpus::instance().card(device.index()) : nullptr,
         slot, net, image01, {}, 0, 1, 10, false);
     auto up = result.img01;
-    if (static_cast<int>(up.size(2)) != hr_h || static_cast<int>(up.size(3)) != hr_w) {
+    if (fb::dim(up, 2) != hr_h || fb::dim(up, 3) != hr_w) {
         namespace F = torch::nn::functional;
         up = F::interpolate(up, F::InterpolateFuncOptions().size(std::vector<int64_t>{hr_h, hr_w})
             .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
@@ -2433,23 +2460,22 @@ torch::Tensor MossPipeline::stage_hires_encode(const GenerateParams& req, const 
     auto z = encode_pixels(upscaled.to(impl_->device, torch::kFloat32).contiguous());
     auto generator = make_job_generator(impl_->device,
         static_cast<std::uint64_t>(request_seed(req)) ^ 0x9E3779B97F4A7C15ULL);
-    auto noise = torch::randn(z.sizes(), generator, z.options());
+    auto noise = fb::randn(fb::shape(z), generator, z.options());
     const double sigma = moss_schedule(req, true).front();
     return static_cast<float>(sigma) * noise + static_cast<float>(1.0 - sigma) * z;
 }
 
 torch::Tensor MossPipeline::stage_hires_init(const GenerateParams& req, const torch::Tensor& base_latent) {
     torch::NoGradGuard no_grad;
-    const auto [hr_w, hr_h] = hires_size(req);
+    const auto sizes = impl_->sizes(req);
     // Interpolate the VAE's own 32-channel /8 latent (the batch norm is a
     // per-channel affine map, so it commutes), then patch again.
-    namespace F = torch::nn::functional;
-    auto z32 = F::interpolate(unpatch(base_latent.to(torch::kFloat32)), F::InterpolateFuncOptions()
-        .size(std::vector<int64_t>{hr_h / 8, hr_w / 8}).mode(torch::kBilinear).align_corners(false));
+    auto z32 = fb::interpolate(unpatch(base_latent.to(torch::kFloat32)), {sizes.hires_h * 2, sizes.hires_w * 2},
+                               "bilinear");
     auto z = patch(z32);
     auto generator = make_job_generator(impl_->device,
         static_cast<std::uint64_t>(request_seed(req)) ^ 0x9E3779B97F4A7C15ULL);
-    auto noise = torch::randn(z.sizes(), generator, z.options());
+    auto noise = fb::randn(fb::shape(z), generator, z.options());
     const double sigma = moss_schedule(req, true).front();
     return static_cast<float>(sigma) * noise + static_cast<float>(1.0 - sigma) * z;
 }
@@ -2464,30 +2490,99 @@ torch::Tensor MossPipeline::stage_encode_init_only(const GenerateParams& req) {
 // ---- resource planning ------------------------------------------------------------
 
 namespace {
-std::size_t module_bytes(torch::nn::Module& module) {
-    std::size_t bytes = 0;
-    for (const auto& [key, tensor] : module_tensors(module))
-        bytes = checked_resource_add(bytes, aligned_device_tensor_bytes(tensor.nbytes()));
-    return bytes;
-}
-
 std::size_t master_bytes(const Weights& weights, const std::function<bool(const std::string&)>& include) {
     std::size_t bytes = 0;
     for (const auto& key : weights.keys())
-        if (!include || include(key)) bytes = checked_resource_add(bytes, weights.get(key)->nbytes());
+        if (!include || include(key)) bytes = checked_resource_add(bytes, fb::weight_bytes(*weights.get(key)));
     return bytes;
 }
 
+// The run's DiT forwards of a denoise stage: every step's branches (one prompt, or each composed part), and the
+// negative branch on the steps inside the guidance interval (run_sampler: step i's fraction is i / steps).
+std::uint64_t denoise_forwards(const GenerateParams& request, bool hires) {
+    const auto& text = *request.prepared_host->moss_text;
+    const auto& schedule = hires ? text.hires : text.base;
+    const std::uint64_t branches = text.composable ? text.composable_prompts.size() : 1;
+    const bool guided = std::abs(moss_cfg(request) - 1.0f) > 1e-3f && !distilled_request(request);
+    const auto steps = static_cast<std::uint64_t>(std::max(1, schedule.steps));
+    std::uint64_t guided_steps = 0;
+    if (guided) {
+        const auto settings = moss_settings();
+        for (std::uint64_t i = 0; i < steps; ++i) {
+            const double fraction = static_cast<double>(i) / static_cast<double>(steps);
+            if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) ++guided_steps;
+        }
+    }
+    return steps * branches + guided_steps;
+}
 }  // namespace
 
-std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
-    const std::vector<torch::Tensor>& inputs, const GenerateParams& request, int width, int height) {
+plan::Dim MossStageSizes::offset(std::size_t prompt) const {
+    plan::Dim offset = 0;   // (packed in order: PreparedMossPrompt::offset)
+    for (std::size_t i = 0; i < prompt; ++i) offset += prompt_tokens.at(i);
+    return offset;
+}
+
+MossStageSizes MossPipeline::request_sizes(const GenerateParams& req) {
+    MossStageSizes sizes;
+    sizes.latent_w = latent_extent(req.width);
+    sizes.latent_h = latent_extent(req.height);
+    const auto [hires_w, hires_h] = hires_size(req);
+    sizes.hires_w = hires_w / kLatentStride;
+    sizes.hires_h = hires_h / kLatentStride;
+    if (req.prepared_host && req.prepared_host->moss_text)
+        for (const auto& prompt : req.prepared_host->moss_text->prompts)
+            sizes.prompt_tokens.emplace_back(static_cast<std::int64_t>(prompt.ids.size()));
+    return sizes;
+}
+
+bool MossPipeline::decode_pastes_inpaint(const GenerateParams& req) {
+    return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f;
+}
+
+std::vector<int> MossPipeline::vae_tiles(const GenerateParams& request, int width, int height) {
+    if (request.vae_tile_size > 0) return {request.vae_tile_size};
+    const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);
+    const int latent_h = std::max(1, (height > 0 ? height : request.height) / 8);
+    // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
+    // fits most of the time and gives the untiled result. Tiles are the fallback, never below 32 latent units
+    // (256 px): every tile still has its own GroupNorm statistics and middle block, so many small tiles show
+    // more seams.
+    std::vector<int> tiles{0};
+    for (int tile = std::max(latent_w, latent_h) / 2; tile >= kMossMinVaeTile; tile /= 2) tiles.push_back(tile);
+    return tiles;
+}
+
+int MossPipeline::vae_tile_batch(const GenerateParams& request, bool encode) {
+    if (encode && request.vae_enc_tile_batch > 0) return request.vae_enc_tile_batch;
+    if (request.vae_tile_batch > 0) return request.vae_tile_batch;
+    const auto* dispatcher = dispatcher_for_generate();
+    return dispatcher ? std::max(1, dispatcher->defaults().vae_tile_batch) : 1;
+}
+
+void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request,
+                                       bool hires) {
+    const auto forwards = denoise_forwards(request, hires);
+    for (auto& plan : plans) {
+        const auto replayed = plan.forward_count;
+        if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
+        const double scale = static_cast<double>(forwards) / static_cast<double>(replayed);
+        plan.compute_operations *= scale;
+        plan.operator_invocations = static_cast<std::uint64_t>(static_cast<double>(plan.operator_invocations) * scale);
+        plan.forward_count = forwards;
+    }
+}
+
+std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
+    const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
+    int width, int height, std::deque<StageResourcePlan>& traced) {
     if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto op = stage.op_tag();
     const auto dtype = c10::kBFloat16;
     const bool text = op == "moss_text_encode";
     const bool denoise = op.find("dit_sample") != std::string::npos;
+    const bool hires = op.find("hires") != std::string::npos;
     const bool decode = op.find("vae_decode") != std::string::npos;
     const bool is_reference = reference_index(op) >= 0;
     const bool encode = op == "moss_hires_encode" || op == "moss_enhance_encode" || op == "moss_inpaint_encode" ||
@@ -2499,9 +2594,6 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         height = request.prepared_anima_image->height;
     }
     const bool vae = decode || encode;
-    std::vector<torch::Tensor> metadata;
-    for (const auto& value : inputs)
-        metadata.push_back(fb::meta_like(value));
 
     auto dit_master = prepared.moss_dit_weights ? prepared.moss_dit_weights->snapshot() : nullptr;
     const auto text_master = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
@@ -2521,102 +2613,93 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
     const auto dit_identity = !denoise ? ContentKey{} : merging ? pending_bake->plan.key : dit_master->key();
     if (text && !text_master) throw std::logic_error("MOSS text planning preceded weight preparation");
 
-    const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);
-    const int latent_h = std::max(1, (height > 0 ? height : request.height) / 8);
-    std::vector<int> tiles{0};
-    if (vae && request.vae_tile_size > 0) tiles = {request.vae_tile_size};
-    else if (vae) {
-        const int extent = std::max(latent_w, latent_h);
-        // The whole picture first: the streamed VAE (row_streaming.hpp) needs
-        // only a few full activations, so it fits most of the time and gives
-        // the untiled result. Tiles are the fallback, never below 32 latent
-        // units (256 px): every tile still has its own GroupNorm statistics
-        // and middle block, so many small tiles show more seams.
-        for (int tile = extent / 2; tile >= kMossMinVaeTile; tile /= 2) tiles.push_back(tile);
-    }
+    const std::vector<int> tiles = vae ? vae_tiles(request, width, height) : std::vector<int>{0};
+    const int maximum_batch = vae_tile_batch(request, encode);
     const auto* dispatcher = dispatcher_for_generate();
-    int maximum_batch = request.vae_tile_batch > 0 ? request.vae_tile_batch
-        : (dispatcher ? std::max(1, dispatcher->defaults().vae_tile_batch) : 1);
-    if (encode && request.vae_enc_tile_batch > 0) maximum_batch = request.vae_enc_tile_batch;
 
-    // Weights are the same for every tile candidate: measured once on Meta.
+    // Weights are the same for every tile candidate: measured once on Meta, constant work of the key's layouts
+    // (never the stage's trace or pool: paused, as every family's loads are).
     std::size_t text_resident = 0, text_upload = 0;
     std::size_t dit_resident = 0, dit_upload = 0, dit_blocks = 0, dit_block_upload = 0;
     std::size_t vae_resident = 0, vae_upload = 0;
     MossDitConfig dit_config;
     std::vector<StreamingLayoutPlan> block_layouts;
-    if (text) {
-        MetaAllocationTraceScope weights(512);
-        auto shape = shape_text(text_config_of(prepared.bundle.text_encoder));
-        const auto loaded = restore_module_from_host(*shape, text_master->weights, torch::kMeta, dtype);
-        if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
-            throw std::logic_error("MOSS text master does not match its module");
-        text_resident = weights.live_bytes();
-        text_upload = master_bytes(text_master->weights, [](const std::string& key) {
-            return !key.starts_with("embed_tokens."); });
-    }
-    if (denoise) {
-        dit_config = dit_config_of(prepared.bundle.primary);
-        // A daemon config fault, refused before any GPU work (not a request error).
-        const auto skip_settings = moss_settings();
-        for (const auto* layers : {&skip_settings.uncond_skip_layers, &skip_settings.edit_uncond_skip_layers})
-            for (const int layer : *layers)
-                if (layer >= static_cast<int>(dit_config.layers))
-                    throw std::runtime_error("MOSS config: [moss] uncond_skip_layers / edit_uncond_skip_layers block " +
-                                             std::to_string(layer) + " is outside the DiT's " +
-                                             std::to_string(dit_config.layers) + " blocks");
-        MetaAllocationTraceScope weights(512);
-        auto shape = shape_dit(dit_config);
-        const auto loaded = restore_module_from_host(*shape, dit_master->weights, torch::kMeta, dtype);
-        if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
-            throw std::logic_error("MOSS DiT master does not match its module");
-        dit_resident = weights.live_bytes();
-        dit_upload = master_bytes(dit_master->weights, {});
-        dit_block_upload = master_bytes(dit_master->weights, [](const std::string& key) { return key.starts_with("layers."); });
-        for (std::size_t index = 0; index < shape->layers->size(); ++index) {
-            const auto layout = module_layout(*shape->layers[index], dtype);
-            dit_blocks = checked_resource_add(dit_blocks, layout.bytes);
-            if (std::none_of(block_layouts.begin(), block_layouts.end(),
-                             [&](const auto& existing) { return existing.layout_hash == layout.hash; }))
-                block_layouts.push_back({"moss-block-" + std::to_string(index), layout.hash, layout.bytes});
+    {
+        const plan::PlanTracePause untraced;
+        if (text) {
+            MetaAllocationTraceScope weights(512);
+            auto shape = shape_text(text_config_of(prepared.bundle.text_encoder));
+            const auto loaded = restore_module_from_host(*shape, text_master->weights, torch::kMeta, dtype);
+            if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+                throw std::logic_error("MOSS text master does not match its module");
+            text_resident = weights.live_bytes();
+            text_upload = master_bytes(text_master->weights, [](const std::string& key) {
+                return !key.starts_with("embed_tokens."); });
         }
-    }
-    if (vae) {
-        ShapeModuleConstructionScope shape;
-        Flux2VAE model;
-        for (const auto& [key, tensor] : module_tensors(*model)) {
-            const auto source = prepared.bundle.vae.get(key);
-            if (!source || source->shape != tensor.sizes().vec())
-                throw std::logic_error("MOSS VAE source differs from module: " + key);
-            const auto bytes = ResourceLiveness::bytes(tensor.sizes().vec(), torch::kFloat32);
-            vae_resident = checked_resource_add(vae_resident, aligned_device_tensor_bytes(bytes));
-            vae_upload = checked_resource_add(vae_upload, bytes);
+        if (denoise) {
+            dit_config = dit_config_of(prepared.bundle.primary);
+            // A daemon config fault, refused before any GPU work (not a request error).
+            const auto skip_settings = moss_settings();
+            for (const auto* layers : {&skip_settings.uncond_skip_layers, &skip_settings.edit_uncond_skip_layers})
+                for (const int layer : *layers)
+                    if (layer >= static_cast<int>(dit_config.layers))
+                        throw std::runtime_error("MOSS config: [moss] uncond_skip_layers / edit_uncond_skip_layers block " +
+                                                 std::to_string(layer) + " is outside the DiT's " +
+                                                 std::to_string(dit_config.layers) + " blocks");
+            MetaAllocationTraceScope weights(512);
+            auto shape = shape_dit(dit_config);
+            const auto loaded = restore_module_from_host(*shape, dit_master->weights, torch::kMeta, dtype);
+            if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+                throw std::logic_error("MOSS DiT master does not match its module");
+            dit_resident = weights.live_bytes();
+            dit_upload = master_bytes(dit_master->weights, {});
+            dit_block_upload = master_bytes(dit_master->weights, [](const std::string& key) { return key.starts_with("layers."); });
+            for (std::size_t index = 0; index < shape->layers->size(); ++index) {
+                const auto layout = module_layout(*shape->layers[index], dtype);
+                dit_blocks = checked_resource_add(dit_blocks, layout.bytes);
+                if (std::none_of(block_layouts.begin(), block_layouts.end(),
+                                 [&](const auto& existing) { return existing.layout_hash == layout.hash; }))
+                    block_layouts.push_back({"moss-block-" + std::to_string(index), layout.hash, layout.bytes});
+            }
+        }
+        if (vae) {
+            ShapeModuleConstructionScope shape;
+            Flux2VAE model;
+            for (const auto& [key, tensor] : module_tensors(*model)) {
+                const auto source = prepared.bundle.vae.get(key);
+                const auto sizes = fb::weight_sizes(tensor);
+                if (!source || source->shape != sizes)
+                    throw std::logic_error("MOSS VAE source differs from module: " + key);
+                const auto bytes = ResourceLiveness::bytes(sizes, torch::kFloat32);
+                vae_resident = checked_resource_add(vae_resident, aligned_device_tensor_bytes(bytes));
+                vae_upload = checked_resource_add(vae_upload, bytes);
+            }
         }
     }
 
-    std::vector<StageResourcePlan> alternatives;
+    std::vector<plan::PlanDraft> alternatives;
     for (const auto tile : tiles) {
       for (int batch = tile ? maximum_batch : 1;; batch = std::max(1, batch / 2)) {
-        auto plan = std::make_shared<StageResourcePlan>();
-        plan->representation = "moss:" + op + ":" + std::to_string(tile) + ":" + std::to_string(batch);
-        plan->tile_width = plan->tile_height = tile;
-        plan->tile_batch = batch;
-        plan->complete = true;
-        if (vae) plan->forward_count = 0;
+        auto& plan = traced.emplace_back();
+        plan.representation = "moss:" + op + ":" + std::to_string(tile) + ":" + std::to_string(batch);
+        plan.tile_width = plan.tile_height = tile;
+        plan.tile_batch = batch;
+        plan.complete = true;
+        if (vae) plan.forward_count = 0;
         auto reference = stage.model_ref();
         if (text) {
             reference.subkind = ModelSubkind::MossText;
-            plan->retained_components.push_back({reference,
+            plan.retained_components.push_back({reference,
                 component_representation_hash(text_master->key().hash, dtype, "moss_text")});
-            plan->resident_weights_bytes = text_resident;
-            plan->initial_h2d_bytes = text_upload;
+            plan.resident_weights_bytes = text_resident;
+            plan.initial_h2d_bytes = text_upload;
         }
         if (denoise) {
             reference.subkind = ModelSubkind::MossDit;
-            plan->retained_components.push_back({reference,
+            plan.retained_components.push_back({reference,
                 component_representation_hash(dit_identity.hash, dtype, "moss_dit")});
-            plan->resident_weights_bytes = dit_resident;
-            plan->initial_h2d_bytes = dit_upload;
+            plan.resident_weights_bytes = dit_resident;
+            plan.initial_h2d_bytes = dit_upload;
             if (factors) {
                 // Factors upload per stage, to fold on the card at run time or
                 // to merge as the DiT loads: the replay's trace prices the fold's
@@ -2625,21 +2708,25 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
                 for (const auto& record : factors->records)
                     for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
                         if (tensor.defined())
-                            plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, tensor.nbytes());
+                            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, fb::weight_bytes(tensor));
             }
         }
         if (vae) {
             reference.subkind = ModelSubkind::MossVae;
-            plan->retained_components.push_back({reference,
+            plan.retained_components.push_back({reference,
                 component_representation_hash(vae_payload(prepared.bundle.vae), torch::kFloat32, "moss_vae")});
-            plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes, vae_resident);
-            plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, vae_upload);
+            plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, vae_resident);
+            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, vae_upload);
         }
 
         MossPipeline pipeline(torch::Device(torch::kMeta), dtype);
         pipeline.set_bundle(prepared.bundle);
+        pipeline.impl_->plan_sizes = sizes ? std::optional<MossStageSizes>(*sizes) : std::nullopt;
         {
-            // The components the replay runs, shape-only, bound to Meta storage.
+            // The components the replay runs, shape-only, bound to Meta storage: constant work of the key's
+            // layouts (paused: never the stage's trace or pool).
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
             ShapeModuleConstructionScope shape;
             if (text) {
                 pipeline.impl_->text = shape_text(text_config_of(prepared.bundle.text_encoder));
@@ -2659,14 +2746,14 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         // The replay's loaders read the prepared masters from the committed
         // plan, as execution does; the cached declaration carries none (the
         // caller attaches them per attempt).
-        auto replay_plan = std::make_shared<StageResourcePlan>(*plan);
+        auto replay_plan = std::make_shared<StageResourcePlan>(plan);
         if (text) replay_plan->prepared_models.push_back(text_master);
         if (denoise) {
             replay_plan->prepared_models.push_back(dit_master);
             if (factors) replay_plan->prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
         }
         StageResourcePlanScope selection(replay_plan);
-        MetaOperatorPlanningScope operators(card.cuda_index(), *plan, card.total_vram_bytes());
+        MetaOperatorPlanningScope operators(card.cuda_index(), plan, card.total_vram_bytes());
         torch::AutoGradMode grad(false);
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor output;
@@ -2680,7 +2767,7 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
             InpaintConditioning inpaint;
             if (has_inpaint) inpaint = {metadata[2], metadata[3]};
             const std::vector<torch::Tensor> references(metadata.begin() + static_cast<std::ptrdiff_t>(fixed), metadata.end());
-            output = op.find("hires") != std::string::npos
+            output = hires
                 ? pipeline.stage_dit_sample_hires(meta_request, metadata[0], metadata[1], inpaint, references)
                 : pipeline.stage_dit_sample(meta_request, metadata[0], metadata[1], inpaint, references);
         } else if (text) output = pipeline.stage_text_encode(meta_request);
@@ -2698,78 +2785,73 @@ std::vector<StageResourcePlan> MossPipeline::resource_plans(const Stage& stage, 
         } else if (op == "moss_hires_latent") output = pipeline.stage_hires_init(meta_request, metadata.at(0));
         else if (op == "moss_enhance_source") output = pipeline.stage_decode_init_pixels(meta_request);
         else throw std::logic_error("MOSS operation has no resource implementation: " + op);
-        {
-            // (the one output / pool / activation arithmetic; each storage once)
-            auto draft = fb::draft_of(*plan);
-            fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
-            draft.plan.complete = plan->complete;
-            *plan = std::move(draft.plan);
-        }
+        // (the one output / pool / activation arithmetic; each storage once)
+        auto draft = fb::draft_of(plan);
+        fb::finish_trace(draft, trace, {output, inpaint_output.clean, inpaint_output.keep});
         // The merge runs as the DiT loads, before any forward: the larger of the two.
-        if (merging) plan->activation_bytes = std::max(plan->activation_bytes, pending_bake->plan.device_bytes);
+        if (merging)
+            draft.set(plan::PlanField::activation_bytes,
+                      plan::max(draft.get(plan::PlanField::activation_bytes),
+                                plan::Dim(static_cast<std::int64_t>(pending_bake->plan.device_bytes))));
         if (denoise) {
-            // The replay ran two steps (each allocates alike); every forward is priced.
-            const auto& moss_text = *request.prepared_host->moss_text;
-            const auto& schedule = op.find("hires") != std::string::npos ? moss_text.hires : moss_text.base;
-            const std::uint64_t branches = moss_text.composable ? moss_text.composable_prompts.size() : 1;
-            const bool guided = std::abs(moss_cfg(request) - 1.0f) > 1e-3f && !distilled_request(request);
-            const auto steps = static_cast<std::uint64_t>(std::max(1, schedule.steps));
-            std::uint64_t guided_steps = 0;
-            if (guided) {
-                // As run_sampler: step i's fraction is i / steps over the schedule's points.
-                const auto settings = moss_settings();
-                for (std::uint64_t i = 0; i < steps; ++i) {
-                    const double fraction = static_cast<double>(i) / static_cast<double>(steps);
-                    if (fraction >= settings.cfg_interval_low && fraction <= settings.cfg_interval_high) ++guided_steps;
-                }
-            }
-            plan->forward_count = steps * branches + guided_steps;
             const auto replayed = pipeline.impl_->dit->metadata_forward_count;
             if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
-            // (the reference pass is not a forward: once a stage, whatever the step count)
-            const double once = pipeline.impl_->reference_operations;
-            const auto once_calls = pipeline.impl_->reference_invocations;
-            plan->compute_operations = (plan->compute_operations - once)
-                * static_cast<double>(plan->forward_count) / static_cast<double>(replayed) + once;
-            plan->operator_invocations = static_cast<std::uint64_t>(
-                static_cast<double>(plan->operator_invocations - once_calls) * plan->forward_count / replayed) + once_calls;
+            if (request.ref_images.empty()) {
+                // The replay's own work and forwards: scale_denoise_plans scales them to the run in the plan's
+                // finish, a fresh trace's and a template's answer alike.
+                draft.plan.forward_count = replayed;
+            } else {
+                // The reference pass is once a stage, not a forward: the forwards around it are scaled and it
+                // is added once (the exact tier: the key is never templated with reference pictures).
+                const auto forwards = denoise_forwards(request, hires);
+                const double once = pipeline.impl_->reference_operations;
+                const auto once_calls = pipeline.impl_->reference_invocations;
+                auto& counted = draft.plan;
+                counted.forward_count = forwards;
+                counted.compute_operations = (counted.compute_operations - once)
+                    * static_cast<double>(forwards) / static_cast<double>(replayed) + once;
+                counted.operator_invocations = static_cast<std::uint64_t>(
+                    static_cast<double>(counted.operator_invocations - once_calls) * forwards / replayed) + once_calls;
+            }
         }
-        if (text) plan->forward_count = request.prepared_host->moss_text->prompts.size();
+        if (text) draft.plan.forward_count = request.prepared_host->moss_text->prompts.size();
         if (denoise && factors)
             spdlog::info("[moss-bake] plan {} on cuda:{}: merging={} merged={} resident={:.1f} MiB activation={:.1f} MiB "
                          "merge_working_set={:.1f} MiB h2d={:.1f} MiB",
-                         plan->representation, card.cuda_index(), merging, pipeline.impl_->dit_merged,
-                         plan->resident_weights_bytes / 1048576.0, plan->activation_bytes / 1048576.0,
+                         draft.plan.representation, card.cuda_index(), merging, pipeline.impl_->dit_merged,
+                         draft.plan.resident_weights_bytes / 1048576.0, draft.plan.activation_bytes / 1048576.0,
                          merging ? pending_bake->plan.device_bytes / 1048576.0 : 0.0,
-                         plan->initial_h2d_bytes / 1048576.0);
-        alternatives.push_back(*plan);
+                         draft.plan.initial_h2d_bytes / 1048576.0);
         // A merge runs on the resident DiT (the whole of it, as it loads): never streamed.
         const bool stream_dit = denoise && runtime_tuning().stream_always("moss_dit") && !merging;
-        if (stream_dit) {
+        if (!stream_dit) {
+            alternatives.push_back(std::move(draft));
+        } else {
             if (dit_config.int8)
                 throw std::runtime_error("MOSS: always_stream moss_dit requires the dense DiT (INT8 streams are not implemented)");
-            alternatives.pop_back();
             const int max_depth = std::min(static_cast<int>(dit_config.layers),
                 std::max(1, dispatcher ? dispatcher->defaults().prefetch_depth : 1));
             for (int depth = 1; depth <= max_depth; ++depth) {
-                auto streamed = *plan;
-                streamed.compute_reference = plan->representation;
-                streamed.representation += ":streamed:" + std::to_string(depth);
-                streamed.streamed = true;
-                streamed.prefetch_depth = depth;
-                streamed.streaming_layouts = block_layouts;
-                streamed.resident_weights_bytes -= std::min(streamed.resident_weights_bytes, dit_blocks);
-                streamed.initial_h2d_bytes -= std::min(streamed.initial_h2d_bytes, dit_block_upload);
+                // (plain fields only: the resident draft's expressions carry over)
+                auto streamed = draft;
+                auto& p = streamed.plan;
+                p.compute_reference = draft.plan.representation;
+                p.representation += ":streamed:" + std::to_string(depth);
+                p.streamed = true;
+                p.prefetch_depth = depth;
+                p.streaming_layouts = block_layouts;
+                p.resident_weights_bytes -= std::min(p.resident_weights_bytes, dit_blocks);
+                p.initial_h2d_bytes -= std::min(p.initial_h2d_bytes, dit_block_upload);
                 // (the reference pass walks the blocks once before the first forward)
                 if (!request.ref_images.empty())
-                    streamed.initial_h2d_bytes = checked_resource_add(streamed.initial_h2d_bytes, dit_block_upload);
-                streamed.h2d_bytes_per_forward = dit_block_upload;
-                streamed.streaming_ring_bytes = 0;
+                    p.initial_h2d_bytes = checked_resource_add(p.initial_h2d_bytes, dit_block_upload);
+                p.h2d_bytes_per_forward = dit_block_upload;
+                p.streaming_ring_bytes = 0;
                 for (const auto& layout : block_layouts)
-                    streamed.streaming_ring_bytes = checked_resource_add(streamed.streaming_ring_bytes,
+                    p.streaming_ring_bytes = checked_resource_add(p.streaming_ring_bytes,
                         checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
                 auto ref = stage.model_ref(); ref.subkind = ModelSubkind::MossDit;
-                streamed.retained_components = {{ref, component_representation_hash(
+                p.retained_components = {{ref, component_representation_hash(
                     dit_payload(dit_master->key(), true, depth), dtype, "moss_dit")}};
                 alternatives.push_back(std::move(streamed));
             }

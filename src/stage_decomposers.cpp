@@ -3195,10 +3195,14 @@ static void request_moss_pixel_ceiling(const Stage& stage, const Gpu& card,
                 metadata.push_back(torch::empty(sizes,
                     torch::TensorOptions().dtype(shapes[index].dtype).device(torch::kMeta)));
             }
-            const auto plans = MossPipeline::resource_plans(*held, on, metadata, sized, w, h);
+            // (the drafts' plans hold their traced numbers: the bytes need no template or scaling)
+            std::deque<StageResourcePlan> traced;
+            const auto drafts = MossPipeline::resource_plans(*held, on, metadata, nullptr, sized, w, h, traced);
             std::size_t smallest = 0;
-            for (const auto& plan : plans)
+            for (const auto& draft : drafts) {
+                const auto& plan = draft.plan;
                 if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();
+            }
             return smallest;
         };
         request_pixel_ceiling(std::move(asking));

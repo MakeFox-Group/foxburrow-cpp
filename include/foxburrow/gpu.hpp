@@ -523,8 +523,8 @@ public:
     }
     void mark_job_reservation_terminal(const std::string& job, std::uint64_t attempt);
     void mark_job_reservation_weights_done(const std::string& job, std::uint64_t attempt);
-    // A finished video's encode was refused here for good (see
-    // try_claim_stage): this card stops keeping its last idle lane for it.
+    // A finished video's encode was refused a claim here (try_claim_stage, on
+    // its way out): this card stops keeping its last idle lane for it.
     void note_encode_refused(const std::string& job, std::uint64_t attempt);
     void release_job_reservation(const std::string& job, std::uint64_t attempt);
 
@@ -1052,9 +1052,8 @@ private:
         // left. The reservation still admits the job's own stages, but holds
         // no lane and counts in no exclusion or max_parallel limit.
         bool weights_done = false;
-        // Its encode was refused here for good (no lane may run it, a failed
-        // arena: Gpu::note_encode_refused): the card keeps no lane for it any
-        // more (see try_claim_stage).
+        // Its encode was refused a claim here (Gpu::note_encode_refused): the
+        // card keeps no lane for it any more (see try_claim_stage).
         bool encode_refused = false;
     };
     // Per-card job ownership outlives individual stage claims. In particular,

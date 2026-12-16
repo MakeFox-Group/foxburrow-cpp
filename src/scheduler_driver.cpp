@@ -2029,6 +2029,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // other stage is placed this pass on a lane it may run on, so none takes
     // the lane it is about to need (the last replay wakes the next pass).
     // It holds every lane it may run on; placement picks one afterwards.
+    // (A finished video's encode, sorted ahead of it, may still take one such
+    // lane for the tenths of a second it runs.)
     std::set<int> priority_held;
     for (const auto& item : pending) {
         auto stage = item.stage;

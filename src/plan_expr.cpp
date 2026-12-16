@@ -478,7 +478,7 @@ std::string ExprPool::to_string(ExprId id) const {
         case ExprOp::Symbol: return symbols_.at(static_cast<std::size_t>(n.k)).name;
         case ExprOp::Atom: {
             const auto& a = atoms_.at(static_cast<std::size_t>(n.k));
-            static const char* kinds[] = {"Peak", "Pool", "Slot", "Workspace"};
+            static const char* kinds[] = {"Peak", "Pool", "Slot", "Workspace", "Funding"};
             return std::string(kinds[static_cast<int>(a.kind)]) + "(" + std::to_string(a.body) +
                    (a.kind == AtomKind::Slot ? "," + std::to_string(a.index) : "") + ")";
         }

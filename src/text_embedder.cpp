@@ -14,6 +14,8 @@
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/module_bytes.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_trace.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/resource_liveness.hpp"
@@ -415,29 +417,35 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
     if (tokens <= 0 || tokens > kTextEmbedMaxTokens || batch <= 0)
         throw std::logic_error("text embed planning requires 1 to kTextEmbedMaxTokens tokens and a batch");
     const auto source = model->master();
+    // The batch and the tokens are the template's symbols (a size of 1 a key count, PlanRequest::size).
     auto plans = shared_model_plans("embed", "qwen3_text", prepared, card,
-        {{"batch", batch}, {"tokens", tokens}}, [&](std::size_t, std::span<const plan::Dim>, std::deque<StageResourcePlan>&) {
+        {{"batch", batch, 1}, {"tokens", tokens, 1}},
+        [&](std::size_t, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced) {
             torch::NoGradGuard no_grad;
-            StageResourcePlan plan;
+            const auto& rows_in = sizes[0];
+            const auto& length = sizes[1];
+            auto& plan = traced.emplace_back();
             plan.representation = model->shape().int8 ? "qwen3-text-embedder-int8-convrot" : "qwen3-text-embedder-bf16";
             {
+                // (the model's layout: constant work of the key's weights, never the trace)
+                const plan::PlanTracePause untraced;
                 auto shape = shape_model(model->shape());
                 MetaAllocationTraceScope weights(512);
                 const auto loaded = restore_module_from_host(*shape, *source, torch::kMeta, c10::kBFloat16);
-                TORCH_CHECK(loaded.missing.empty() && loaded.shape_mismatches.empty(),
-                            "text embedder prepared source does not match its module");
+                if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+                    throw std::logic_error("text embedder prepared source does not match its module");
                 // (held as materialise holds them: an INT8 weight transposed and padded)
                 if (model->shape().int8)
                     for (auto& [name, linear] : decoder_linears(shape)) linear->hold_int8_transposed();
                 plan.resident_weights_bytes = weights.live_bytes();
             }
             plan.initial_h2d_bytes = source->bytes();
+            const auto& g = model->shape().geometry;
+            const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
             if (model->shape().int8) {
                 // (the load's own transient: hold_int8_transposed builds a linear's
                 // held form before its [N, K] form is freed, the largest linear's
                 // weight twice for that moment)
-                const auto& g = model->shape().geometry;
-                const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
                 plan.transient_load_bytes = std::max(plan.transient_load_bytes, aligned_device_tensor_bytes(
                     static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
             }
@@ -445,21 +453,23 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
             // replays Qwen3Model), then each row's last-token vector (gathered, then in
             // fp32), its length, and the unit vectors: the stage's output.
             ResourceLiveness memory(true);
-            const auto ids = memory.tensor({batch, tokens}, c10::kLong);
-            const auto last_index = memory.tensor({batch}, c10::kLong);
-            std::size_t output = 0;
+            plan::Dim output(0);
             {
-                const auto hidden = plan_qwen3_text_forward(memory, plan, card.cuda_index(), model->shape().geometry, batch,
-                                                            tokens, c10::kBFloat16, {}, /*final_norm=*/true);
-                const auto rows = memory.tensor({batch}, c10::kLong);
-                const auto gathered = memory.tensor({batch, model->shape().geometry.hidden}, c10::kBFloat16);
-                const auto last = memory.tensor({batch, model->shape().geometry.hidden}, c10::kFloat);
-                const auto length = memory.tensor({batch, 1}, c10::kFloat);
-                const auto clamped = memory.like(length);
+                const auto ids = memory.tensor({rows_in, length}, c10::kLong);
+                const auto last_index = memory.tensor({rows_in}, c10::kLong);
+                const auto hidden = plan_qwen3_text_forward(memory, plan, card.cuda_index(), g, rows_in, length,
+                                                            c10::kBFloat16, {}, /*final_norm=*/true);
+                const auto rows = memory.tensor({rows_in}, c10::kLong);
+                const auto gathered = memory.tensor({rows_in, g.hidden}, c10::kBFloat16);
+                const auto last = memory.tensor({rows_in, g.hidden}, c10::kFloat);
+                const auto norms = memory.tensor({rows_in, 1}, c10::kFloat);
+                const auto clamped = memory.like(norms);
                 const auto unit = memory.like(last);
-                output = unit.bytes();
+                output = plan::align_up(ResourceLiveness::shape_bytes(unit.shape, unit.dtype),
+                                        static_cast<std::int64_t>(ResourceLiveness::kAlignment));
             }
-            memory.finish(plan, output);
+            auto draft = fb::draft_of(plan);
+            memory.finish(draft, output);
             if (model->shape().int8) {
                 // An INT8 linear's own temporaries beside what the trace counts (its
                 // output), int8_convrot_linear's with its weight held transposed: the
@@ -470,30 +480,25 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                 // linear makes contiguous (counted for every linear: the trace's
                 // reshapes do not say which). Added at the largest linear's, one
                 // linear's live at a time.
-                const auto& g = model->shape().geometry;
-                const std::int64_t rows = batch * tokens, padded = (rows + 31) / 32 * 32;
-                const auto pad8 = [](std::int64_t v) { return (v + 7) / 8 * 8; };
+                const auto align = [](const plan::Dim& bytes) {
+                    return plan::align_up(bytes, static_cast<std::int64_t>(ResourceLiveness::kAlignment));
+                };
+                const auto rows = rows_in * length, padded = plan::align_up(rows, 32);
                 const std::vector<std::pair<std::int64_t, std::int64_t>> linears{
                     {g.hidden, g.heads * g.head_width}, {g.hidden, g.kv_heads * g.head_width}, {g.hidden, g.intermediate},
                     {g.intermediate, g.hidden}, {g.heads * g.head_width, g.hidden}};
-                std::size_t extra = 0;
-                for (const auto& [k, n] : linears) {
-                    const std::size_t bytes = aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k * 2)) +
-                        aligned_device_tensor_bytes(static_cast<std::size_t>(rows * k)) +
-                        aligned_device_tensor_bytes(static_cast<std::size_t>(rows * 4)) +
-                        aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(k))) +
-                        aligned_device_tensor_bytes(static_cast<std::size_t>(padded * pad8(n) * 4)) +
-                        aligned_device_tensor_bytes(static_cast<std::size_t>(rows * n * 4));
-                    extra = std::max(extra, bytes);
-                }
-                plan.activation_bytes = checked_resource_add(plan.activation_bytes, extra);
+                plan::Dim extra(0);
+                for (const auto& [k, n] : linears)
+                    extra = plan::max(extra, align(rows * (k * 2)) + align(rows * k) + align(rows * 4) +
+                                                 align(padded * pad8(k)) + align(padded * (pad8(n) * 4)) +
+                                                 align(rows * (n * 4)));
+                draft.set(plan::PlanField::activation_bytes, draft.get(plan::PlanField::activation_bytes) + extra);
             }
-            plan.complete = true;
             spdlog::info("[text-embed-plan] {} cuda={} {}x{} tokens: activations {:.1f} MiB, output {:.1f} MiB, "
-                         "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), batch, tokens,
-                         plan.activation_bytes / 1048576.0, plan.output_bytes / 1048576.0,
-                         plan.workspace_reuse_bytes / 1048576.0);
-            return plan::drafts_of(std::vector<StageResourcePlan>{std::move(plan)});
+                         "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), rows_in.traced_value(),
+                         length.traced_value(), draft.plan.activation_bytes / 1048576.0,
+                         draft.plan.output_bytes / 1048576.0, draft.plan.workspace_reuse_bytes / 1048576.0);
+            return std::vector<plan::PlanDraft>{std::move(draft)};
         });
     return std::move(plans.front());
 }

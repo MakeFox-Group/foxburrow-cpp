@@ -32,14 +32,15 @@ using Dim = plan::Dim;
 class TextTrace {
 public:
     TextTrace(ResourceLiveness& memory, StageResourcePlan& plan, int device,
-              const Qwen3Geometry& model, std::int64_t batch, std::int64_t tokens,
+              const Qwen3Geometry& model, const Dim& batch, const Dim& tokens,
               c10::ScalarType dtype, std::int64_t query_tile, const PreparedLoraFactors* factors)
         : memory(memory), plan(plan), device(device), model(model), batch(batch), tokens(tokens), dtype(dtype),
           query_tile(query_tile) {
-        geometry.batch = batch;
+        // (its flags; the sizes are the use's, from the shapes)
+        geometry.batch = batch.traced_value();
         geometry.heads = model.heads;
         geometry.kv_heads = model.kv_heads;
-        geometry.query_tokens = geometry.key_tokens = tokens;
+        geometry.query_tokens = geometry.key_tokens = tokens.traced_value();
         geometry.query_width = geometry.value_width = model.head_width;
         geometry.dtype = dtype;
         geometry.causal = true;
@@ -183,7 +184,7 @@ public:
     StageResourcePlan& plan;
     int device;
     const Qwen3Geometry& model;
-    std::int64_t batch, tokens;
+    Dim batch, tokens;
     c10::ScalarType dtype;
     std::int64_t query_tile;
     AttentionGeometry geometry;
@@ -194,10 +195,11 @@ public:
 
 ResourceLiveness::Value plan_qwen3_text_forward(
     ResourceLiveness& memory, StageResourcePlan& plan, int cuda_index,
-    const Qwen3Geometry& model, std::int64_t batch, std::int64_t tokens,
+    const Qwen3Geometry& model, const plan::Dim& batch, const plan::Dim& tokens,
     c10::ScalarType dtype, const std::vector<int>& capture_layers,
     bool final_norm, std::int64_t attention_query_tile, const PreparedLoraFactors* factors) {
-    if (batch <= 0 || tokens <= 0 || model.layers <= 0 || model.hidden <= 0 ||
+    // (a precondition, as traced: never a guard)
+    if (batch.traced_value() <= 0 || tokens.traced_value() <= 0 || model.layers <= 0 || model.hidden <= 0 ||
         model.intermediate <= 0 || model.head_width <= 0 || model.head_width % 2 ||
         model.kv_heads <= 0 || model.heads % model.kv_heads)
         throw std::invalid_argument("invalid diffusion text resource geometry");
@@ -218,7 +220,7 @@ ResourceLiveness::Value plan_qwen3_text_forward(
     }
     if (!captures.empty())
         return memory.tensor({batch, tokens,
-            model.hidden * static_cast<std::int64_t>(captures.size())}, dtype);
+            plan::Dim(model.hidden * static_cast<std::int64_t>(captures.size()))}, dtype);
     return final_norm ? trace.rms(hidden) : hidden;
 }
 

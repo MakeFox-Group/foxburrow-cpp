@@ -19,10 +19,11 @@ struct Qwen3Geometry {
 Qwen3Geometry diffusion_qwen3_geometry(ModelFamily family);
 
 // Replays the tensor ownership of Qwen3Model's diffusion text encoders. The
-// caller owns weights, streamed conversions and inputs in its stage plan.
+// caller owns weights, streamed conversions and inputs in its stage plan. The
+// batch and tokens are Dims: a template's symbols when a PlanTrace records.
 ResourceLiveness::Value plan_qwen3_text_forward(
     ResourceLiveness& memory, StageResourcePlan& plan, int cuda_index,
-    const Qwen3Geometry& model, std::int64_t batch, std::int64_t tokens,
+    const Qwen3Geometry& model, const plan::Dim& batch, const plan::Dim& tokens,
     c10::ScalarType dtype, const std::vector<int>& capture_layers = {},
     bool final_norm = false, std::int64_t attention_query_tile = 0,
     const PreparedLoraFactors* factors = nullptr);

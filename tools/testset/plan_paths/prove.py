@@ -9,6 +9,12 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
        allocations and frees, a free written as the age of what it frees), and whether each is balanced
        (live bytes equal at every repetition's start), as plan_repeat requires.
 
+  qc   Prediction at an unseen size: within traces of one op and one structure, each allocation's tensor
+       (from qa's attribution) has its dimensions fitted as formulas of the job's sizes on all sizes but
+       one; the held-out size's allocations are predicted, the engine's Meta allocator (lora.cpp: 512
+       alignment, best-fit graph-pool slots when the trace has a pool) is replayed on them, and the
+       predicted peak is compared with the held-out trace's recorded peak.
+
 Usage: prove.py <trace dir> <question> [op substring]"""
 import collections, math, pathlib, sys
 
@@ -49,6 +55,23 @@ def attribution(trace):
     for name, asked in stack:                    # (an operator still open at the end)
         unexplained += [(name, a, ()) for a in asked]
     return direct, enclosing, unexplained
+
+def tensor_of_each_allocation(trace):
+    """-> {allocation number: (sizes, item)} for allocations tied to a returned tensor (qa's rule)."""
+    stack, out = [], {}
+    for e in trace.events:
+        if e[0] == "op": stack.append([e[1], []])
+        elif e[0] == "a" and stack: stack[-1][1].append((e[1], e[3]))
+        elif e[0] == "end" and stack:
+            name, made = stack.pop()
+            outs = tensors(e[1])
+            left = []
+            for asked, k in made:
+                t = next((t for t in outs if nbytes(t) == asked), None)
+                if t is not None: out[k] = t
+                else: left.append((asked, k))
+            if stack: stack[-1][1] += left
+    return out
 
 def qa():
     totals = collections.defaultdict(lambda: [0, 0, collections.Counter(), collections.Counter()])
@@ -141,4 +164,132 @@ def qd():
     for op, (n, ok, covered, total, bad, traces) in sorted(rows.items()):
         print(f"{op} | {traces} | {n} | {ok} ({100 * ok / max(1, n):.1f}%) | {100 * covered / max(1, total):.1f}% | {'; '.join(bad)}")
 
-{"qa": qa, "qd": qd}[question]()
+def simulate(trace, sizes):
+    """The engine's Meta allocator replayed (lora.cpp PreparationMetaAllocator): sizes {allocation number:
+    requested bytes}; best-fit graph-pool slots when the trace was captured (its pool is not zero).
+    -> (peak, pool)"""
+    capture = bool(trace.pool)
+    free_slots, pool, live, peak, held = [], 0, 0, 0, {}
+    for e in trace.events:
+        if e[0] == "a":
+            b = sizes[e[3]]
+            if capture and b:
+                fits = [x for x in free_slots if x >= b]
+                if fits:
+                    b = min(fits); free_slots.remove(b)
+                else:
+                    pool += b
+            held[e[3]] = b; live += b; peak = max(peak, live)
+        elif e[0] == "f" and e[1] in held:
+            b = held.pop(e[1]); live -= b
+            if capture and b: free_slots.append(b)
+    return peak, pool
+
+TRANSFORMS = [("x", lambda x: x)] + [(f"ceil(x/{d})", (lambda d: lambda x: -(-x // d))(d)) for d in
+              (2, 3, 4, 8, 16, 32, 64, 128, 256, 512)] + [(f"floor(x/{d})", (lambda d: lambda x: x // d)(d)) for d in
+              (2, 3, 4, 8, 16, 32, 64, 128, 256, 512)]
+
+def fit_value(xs, ys):
+    """An integer formula y = a*f(x_i) [* g(x_j)] + c over the symbol vectors xs that gives every y. The
+    simplest first. -> callable(symbol vector) or None"""
+    if len(set(ys)) == 1: return lambda v, y=ys[0]: y
+    width = min(len(x) for x in xs)
+    varying = [i for i in range(width) if len({x[i] for x in xs}) > 1]
+    def solve(fs):
+        (f0, y0), (f1, y1) = fs[0], next(((f, y) for f, y in fs if f != fs[0][0]), (None, None))
+        if f1 is None or (y1 - y0) % (f1 - f0): return None
+        a = (y1 - y0) // (f1 - f0); c = y0 - a * f0
+        return (a, c) if a and all(a * f + c == y for f, y in fs) else None
+    for i in varying:
+        for _, f in TRANSFORMS:
+            ac = solve([(f(x[i]), y) for x, y in zip(xs, ys)])
+            if ac: return lambda v, i=i, f=f, a=ac[0], c=ac[1]: a * f(v[i]) + c
+    for i in varying:
+        for j in varying:
+            if j < i: continue
+            for _, f in TRANSFORMS[:11]:
+                for _, g in TRANSFORMS[:11]:
+                    ac = solve([(f(x[i]) * g(x[j]), y) for x, y in zip(xs, ys)])
+                    if ac: return lambda v, i=i, j=j, f=f, g=g, a=ac[0], c=ac[1]: a * f(v[i]) * g(v[j]) + c
+    return None
+
+def symbols_of(header, job):
+    own = [int((job or {}).get(k, 0) or 0) for k in ("width", "height", "frames", "steps")]
+    import re as _re
+    return own + [int(v) for v in _re.findall(r"\d+", header.get("inputs", ""))]
+
+def load_jobs():
+    import json
+    fixture = pathlib.Path(__file__).parent.parent / "fb_plan_paths.jsonl"
+    return [json.loads(l) for l in fixture.read_text().splitlines() if l.strip()]
+
+def qc():
+    import re as _re
+    jobs = load_jobs()
+    groups = collections.defaultdict(list)     # (model, op, position, signature) -> [(symbols, trace)]
+    for path in sorted(trace_dir.glob("*.trace")):
+        op = op_of(path)
+        if only and only not in op: continue
+        m = _re.match(r"testset-[0-9a-f]+-(\d+)", path.name)
+        job = jobs[int(m[1])] if m and int(m[1]) < len(jobs) else {}
+        for header, traces in parse(path):
+            for position, t in enumerate(traces):
+                if t.peak is None: continue
+                groups[(job.get("model", "?"), op, position, t.signature)].append((symbols_of(header, job), t))
+    print("model / op / trace | sizes | allocations predicted | peak predicted - traced, MiB, per held-out size "
+          "(never under, at most 32 over is the bar)")
+    verdict = collections.Counter()
+    for (model, op, position, _), samples in sorted(groups.items(), key=lambda kv: kv[0][:3]):
+        distinct = {}
+        for sym, t in samples: distinct.setdefault(tuple(sym), t)
+        if len(distinct) < 3: continue
+        items = list(distinct.items())
+        tied = [tensor_of_each_allocation(t) for _, t in items]
+        numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
+        results, predicted_all, total_all = [], 0, 0
+        for h in range(len(items)):
+            train = [i for i in range(len(items)) if i != h]
+            sym_h, t_h = items[h]
+            sizes, predicted = {}, 0
+            for k in numbers:
+                xs = [list(items[i][0]) for i in train]
+                if all(k in tied[i] for i in train) and len({len(tied[i][k][0]) for i in train}) == 1:
+                    dims = []
+                    for d in range(len(tied[train[0]][k][0])):
+                        f = fit_value(xs, [tied[i][k][0][d] for i in train])
+                        if f is None: dims = None; break
+                        dims.append(f(list(sym_h)))
+                    if dims is not None:
+                        sizes[k] = nbytes((tuple(dims), tied[train[0]][k][1])); predicted += 1; continue
+                f = fit_value(xs, [next(e[1] for e in items[i][1].events if e[0] == "a" and e[3] == k) for i in train])
+                if f is not None:
+                    sizes[k] = -(-max(0, f(list(sym_h))) // 512) * 512; predicted += 1; continue
+                sizes[k] = None
+            total_all += len(numbers); predicted_all += predicted
+            if any(v is None for v in sizes.values()):
+                results.append("unpredicted"); verdict["unpredicted"] += 1; continue
+            peak, _ = simulate(t_h, sizes)
+            delta = (peak - t_h.peak) / 2**20
+            results.append(f"{delta:+.1f}")
+            verdict["under" if delta < -0.001 else "over32" if delta > 32 else "ok"] += 1
+        print(f"{model} / {op} / {position} | {len(items)} | {predicted_all}/{total_all} | {' '.join(results)}")
+    print("held-out predictions:", dict(verdict))
+
+def qsim():
+    """The simulator against the recorded peaks and pools, with the traced sizes."""
+    rows = collections.defaultdict(lambda: [0, 0, []])
+    for path in sorted(trace_dir.glob("*.trace")):
+        op = op_of(path)
+        if only and only not in op: continue
+        for _, traces in parse(path):
+            for t in traces:
+                if t.peak is None: continue
+                sizes = {e[3]: e[1] for e in t.events if e[0] == "a"}
+                peak, pool = simulate(t, sizes)
+                r = rows[op]; r[0] += 1
+                if peak == t.peak and (not t.pool or pool == t.pool): r[1] += 1
+                elif len(r[2]) < 3: r[2].append(f"peak {peak - t.peak:+d} pool {pool - (t.pool or 0):+d}")
+    for op, (n, ok, bad) in sorted(rows.items()):
+        print(f"{op} | {n} traces | simulator == recorded peak and pool: {ok} | {'; '.join(bad)}")
+
+{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim}[question]()

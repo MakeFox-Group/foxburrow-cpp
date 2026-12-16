@@ -89,6 +89,7 @@ def parse_cached(path, cache_dir=None):
     builds = parse(path)
     for _, traces in builds:
         for t in traces: t._open = None
-    with open(cached + ".tmp", "wb") as f: pickle.dump(builds, f, protocol=pickle.HIGHEST_PROTOCOL)
-    os.replace(cached + ".tmp", cached)
+    temporary = f"{cached}.{os.getpid()}.tmp"     # (two processes may parse one file at once)
+    with open(temporary, "wb") as f: pickle.dump(builds, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(temporary, cached)
     return builds

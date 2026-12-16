@@ -8,6 +8,13 @@ the owner signs off.** Every discovery is written into this file the moment it i
 Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-16) unless a run is named.
 - **Q-A Attribution.** Is every allocation the storage of a tensor the allocating operator returns, so its
   formula can come from that tensor's layout (§5.3)? Which allocations are not, and from which operators?
+  **ANSWERED 2026-12-16: yes, every one.** `prove.py qa` over all 420 traces: 7,330,000 allocations across
+  31 ops (every SDXL, Anima, MOSS, H3 and LTX op traced, the ESRGAN upscalers, background removal), and
+  **every allocation is `align512(elements x item size)` of a tensor returned by the operator that made it,
+  or by an operator enclosing it** (a temporary a composite makes and returns from an inner call). None is
+  unexplained: no workspace, no hidden scratch. §5.3's attribution through the returned tensor's layout
+  therefore covers every allocation the engine makes on Meta today, including our own Meta kernels'
+  temporaries (they are created through `at::empty` and returned by it).
 - **Q-B Formulas for every op.** Is every allocation of every op (not only SDXL denoise) a formula in the
   §5.1 language of the job's sizes?
 - **Q-C Prediction at an unseen size.** Formulas taken from some sizes, evaluated at a held-out size, and the

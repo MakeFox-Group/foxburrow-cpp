@@ -452,11 +452,19 @@ The research is plain that a template per code path is the weak form (§2). A te
 
 - **Loops: `fb::plan_repeat(count, body)`**, for a loop whose iterations are identical in shape. The sampling
   loop of every family is one (its count the step count), and so is H3's 8,192-row chunking (§1).
-  - The body is traced once. The trace checks it is balanced (live bytes equal before and after); an
-    unbalanced body is an error.
-  - The template records the body and `count` as a formula. Evaluation replays the body once for memory (a
-    balanced body leaves the pool as it found it) and multiplies its operator invocations and compute by
-    `count`.
+  - The body is traced once and stored once, with `count` as a formula. Two kinds are accepted, both
+    measured in the traces (Open questions, Q-D): a **balanced** body (live bytes equal before and after a
+    pass) and a **growing** body (every pass leaves the same allocations live: a tile's result, a saved
+    hidden state). A body whose passes leave different amounts live is an error.
+  - **Evaluation replays passes until the allocator's state repeats, then skips the rest exactly.** The
+    state is live bytes, peak, pool, the free-slot multiset and the live allocations' sizes. Best-fit slot
+    reuse makes the first passes differ (a balanced pass can take different slots than the one before it),
+    so replaying one pass and multiplying is NOT exact; the traces show the state settles after 1 to 3
+    passes, after which every pass is the same transition. A free of an allocation made in a skipped pass
+    frees the same allocation of the last pass replayed. For a growing body the per-pass rise of live,
+    peak and pool is measured once settled and extrapolated over the remaining passes (live and pool rise
+    by the kept bytes per pass). Operator invocations and compute are multiplied by `count`. Verified exact
+    on the largest SDXL, H3 DiT and H3 VAE decode traces (Q-F).
   - A loop with a different last iteration is two calls: the full iterations, then the remainder.
 - **Regions: `fb::plan_region(name, body)`**, a stretch of the trace that is planned on its own.
   - Each alternative of a plan (each tiling candidate, each query-tile setting) is a region, and so is each
@@ -522,7 +530,8 @@ the guards, and the one copy of the live/peak/graph-pool simulation.
      not yet stored means this job is traced, and its trace adds the arm);
   2. evaluates the operator uses' geometries, and takes their prepared operators and workspace bytes from the
      process-wide operator cache (§5.5);
-  3. evaluates the events and replays the simulation once per body, giving `Peak`, `Pool`, `Slot`;
+  3. evaluates the events and replays the simulation over them (loops replayed until their state repeats,
+     then skipped exactly, §5.2a), giving `Peak`, `Pool`, `Slot`;
   4. evaluates each alternative's fields into a `StageResourcePlan`.
   The result has the same fields a full trace produces, operator plans included.
 

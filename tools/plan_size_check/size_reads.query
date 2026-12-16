@@ -2,7 +2,9 @@
 # strides and layout only through fb:: (plan_access.hpp), which keep each size's formula or record its guard.
 # A validity check inside TORCH_CHECK aborts and decides nothing a plan depends on, so it is allowed.
 set output diag
-match cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("size", "sizes", "sym_size", "sym_sizes", "numel", "sym_numel", "nbytes", "dim", "ndimension", "stride", "strides", "sym_stride", "sym_strides", "is_contiguous", "storage_offset", "sym_storage_offset", "is_non_overlapping_and_dense", "suggest_memory_format"), ofClass(cxxRecordDecl(anyOf(hasName("::at::TensorBase"), hasName("::at::Tensor"), hasName("::c10::TensorImpl")))))), unless(isExpandedFromMacro("TORCH_CHECK")), isExpansionInMainFile())
+match cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("size", "sizes", "sym_size", "sym_sizes", "numel", "sym_numel", "nbytes", "sym_nbytes", "is_same_size", "dim", "ndimension", "stride", "strides", "sym_stride", "sym_strides", "is_contiguous", "storage_offset", "sym_storage_offset", "is_non_overlapping_and_dense", "suggest_memory_format"), ofClass(cxxRecordDecl(anyOf(hasName("::at::TensorBase"), hasName("::at::Tensor"), hasName("::c10::TensorImpl")))))), unless(isExpandedFromMacro("TORCH_CHECK")), isExpansionInMainFile())
 match callExpr(callee(functionDecl(hasAnyName("::at::size", "::at::numel", "::at::stride"))), unless(isExpandedFromMacro("TORCH_CHECK")), isExpansionInMainFile())
+# A storage's bytes (a view's storage may be larger than its sizes say).
+match cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("nbytes", "sym_nbytes"), ofClass(cxxRecordDecl(anyOf(hasName("::c10::Storage"), hasName("::c10::StorageImpl")))))), unless(isExpandedFromMacro("TORCH_CHECK")), isExpansionInMainFile())
 # A size taken as a scalar argument (Dim::scalar) must not be unwrapped straight into a shape argument.
 match callExpr(callee(functionDecl(hasAnyName("narrow", "arange", "repeat_interleave", "topk", "full", "linspace", "empty", "zeros", "ones", "view", "reshape", "expand"))), hasAnyArgument(hasDescendant(cxxMemberCallExpr(callee(cxxMethodDecl(hasName("as_scalar_argument")))))), isExpansionInMainFile())

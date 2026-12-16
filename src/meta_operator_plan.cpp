@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/kernel_tuning.hpp"
@@ -164,7 +165,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_meta(
             auto b = at::empty({n, c}, accumulation);
         }
     }
-    if (auto* scope = MetaOperatorPlanningScope::current()) ++scope->plan().operator_invocations;
+    fb::count_work(fb::Dim(0), 1);
     return {std::move(output), std::move(mean), std::move(rstd)};
 }
 std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
@@ -191,7 +192,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
     auto statistics_shape = input.sizes().vec();
     for (std::size_t axis = statistics_shape.size() - shape.size(); axis < statistics_shape.size(); ++axis)
         statistics_shape[axis] = 1;
-    if (auto* scope = MetaOperatorPlanningScope::current()) ++scope->plan().operator_invocations;
+    fb::count_work(fb::Dim(0), 1);
     return {std::move(output), mean.view(statistics_shape), rstd.view(statistics_shape)};
 }
 at::Tensor flip_meta(const at::Tensor& input, at::IntArrayRef dimensions) {

@@ -40,13 +40,6 @@ torch::Tensor Gemma3NormImpl::forward(const torch::Tensor& x) {
 // ---------------------------------------------------------------------------
 namespace {
 
-// Standard rotate-half RoPE. cos/sin are [T, head_dim] with the second half a
-// copy of the first, which makes this equivalent to the reference's explicit
-// two-slice formulation.
-torch::Tensor apply_rope(const torch::Tensor& x, const torch::Tensor& cos,
-                         const torch::Tensor& sin) {
-    return apply_split_half_rope(x, cos, sin);
-}
 
 }  // namespace
 
@@ -73,8 +66,8 @@ torch::Tensor Gemma3AttentionImpl::forward(const torch::Tensor& x, const torch::
     // Per-head normalisation happens BEFORE the rotary, not after.
     q = q_norm->forward(q);
     k = k_norm->forward(k);
-    q = apply_rope(q, cos, sin);
-    k = apply_rope(k, cos, sin);
+    q = apply_split_half_rope(q, cos, sin);
+    k = apply_split_half_rope(k, cos, sin);
 
     // GQA: 8 kv heads feeding 16 q heads. At T<=1024 the explicit expansion
     // costs less than the branchiness of a grouped kernel path.

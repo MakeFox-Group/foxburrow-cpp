@@ -1,3 +1,4 @@
+#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/attention_plan.hpp"
 // cosmos_dit.cpp — Anima (Cosmos-Predict2-2B MiniTrainDIT + llm_adapter). See cosmos_dit.hpp.
 //
@@ -50,10 +51,7 @@ torch::Tensor cosmos_apply_rope_split_half(const torch::Tensor& x,
                                            const torch::Tensor& sin) {
     const auto orig = x.scalar_type();
     auto xf = x.to(torch::kFloat32);
-    const int64_t Dh = xf.size(-1);
-    auto x1 = xf.narrow(-1, 0, Dh / 2);
-    auto x2 = xf.narrow(-1, Dh / 2, Dh / 2);
-    auto rot = torch::cat({-x2, x1}, -1);                 // rotate_half
+    auto rot = rotate_half(xf);
     auto c = cos.to(torch::kFloat32).unsqueeze(0).unsqueeze(2);   // [1, L, 1, Dh]
     auto s = sin.to(torch::kFloat32).unsqueeze(0).unsqueeze(2);
     return (xf * c + rot * s).to(orig);

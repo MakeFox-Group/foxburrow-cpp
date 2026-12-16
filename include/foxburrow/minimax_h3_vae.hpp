@@ -239,7 +239,7 @@ public:
     torch::Tensor decode_chunk(const torch::Tensor& z);
 
     // Spatially tiled decode with blended overlaps, matching the reference's
-    // split_tiles/tiled_decode for the supplied tile geometry.
+    // tiled_decode for the supplied tile geometry (TileAxis, tile_starts.hpp).
     torch::Tensor decode_tiles(const torch::Tensor& z, int64_t tile_size_pixels);
 
 

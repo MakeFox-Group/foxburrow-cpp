@@ -403,7 +403,7 @@ void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
                                 .to(torch::kCPU).contiguous();
                 gs = foxburrow::int8cr::convrot_group_from_json(
                     reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
-                    static_cast<std::size_t>(fb::numel(blob).value()), base);
+                    fb::weight_bytes(blob), base);   // (uint8: its bytes are its length)
             }
             l->use_int8_convrot(upload_h3_vae_weight(f.materialize(base + ".weight"), device),
                                 upload_h3_vae_weight(f.materialize(base + ".weight_scale").to(torch::kFloat32), device), gs);

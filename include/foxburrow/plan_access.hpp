@@ -40,6 +40,7 @@ std::int64_t raw_size(const at::Tensor& t, std::int64_t i);
 // host-side preparation). Never for an activation: that is what fb::dim / fb::shape are for.
 std::vector<std::int64_t> weight_sizes(const at::Tensor& t);
 std::size_t weight_bytes(const at::Tensor& t);
+std::size_t weight_storage_bytes(const at::Tensor& t);   // its whole storage's (a view may use less)
 // The rank: structure, never a symbol (an input's rank is in its key, PlanRequest::tensor), so no guard.
 std::int64_t rank(const at::Tensor& t);
 
@@ -64,6 +65,13 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes);
 at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode = "constant", double value = 0.0);
 // nearest or bilinear (align_corners false) to an explicit size of the last two dimensions.
 at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode);
+
+// ---- the work a Meta kernel stands for --------------------------------------------------------------------
+// Its compute (operations) and kernel launches, counted as an operator use of kind "work": a template
+// re-counts it at the evaluated sizes and multiplies it by its repeats, as it does a library operator's.
+// Outside MetaOperatorPlanningScope, nothing. Every Meta branch counts its work through this, never by adding
+// to the scope's plan (a direct addition stays at the traced size: audit 4, 12-16).
+void count_work(const Dim& compute, std::int64_t invocations);
 
 // ---- code a template does not cover ----------------------------------------------------------------------------
 // Inside a recording trace, fails it with `why`: the trace still runs (its concrete plan is right) and the key

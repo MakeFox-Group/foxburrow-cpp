@@ -229,9 +229,7 @@ at::Tensor flash_training(const at::Tensor& q, const at::Tensor& k, const at::Te
                     auto temporary = scope->workspaces({
                         bytes({g.batch, g.heads, rounded_queries}, sizeof(float)),
                         bytes({g.batch, rounded_queries, g.heads, rounded_width}, sizeof(float))});
-                    ++scope->plan().operator_invocations;
-                    scope->plan().compute_operations += 8.0 * g.batch * g.heads * g.query_tokens
-                        * g.key_tokens * g.query_width;
+                    fb::count_work(fb::Dim(8 * g.batch * g.heads * g.query_tokens * g.key_tokens * g.query_width), 1);
                     return {dq, dk, dv};
                 }
                 auto result = at::_scaled_dot_product_flash_attention_backward(
@@ -465,9 +463,8 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
                     if (saved->q.is_meta()) {
                         auto* scope = MetaOperatorPlanningScope::current();
                         if (!scope) throw std::logic_error("metadata efficient backward requires native planning");
-                        ++scope->plan().operator_invocations;
-                        scope->plan().compute_operations += 8.0 * geometry.batch * geometry.heads
-                            * geometry.query_tokens * geometry.key_tokens * geometry.query_width;
+                        fb::count_work(fb::Dim(8 * geometry.batch * geometry.heads * geometry.query_tokens
+                                               * geometry.key_tokens * geometry.query_width), 1);
                         // What the native operator allocates, in its order
                         // and for as long (K-12): the output gradient made
                         // dense in its [batch, tokens, heads, width] view,

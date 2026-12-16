@@ -582,6 +582,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         } catch (const std::exception& e) {
             // (a verification state that cannot be read asks for verification: the full trace below)
             verify_reason = std::string("R3 coverage could not be read: ") + e.what();
+        } catch (...) {
+            end_check();   // (anything else is not ours to recover from: the check this call holds ends)
+            throw;
         }
     }
     if (!answer || !verify_reason.empty() || check_due) {

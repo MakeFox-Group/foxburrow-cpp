@@ -404,8 +404,9 @@ torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q_in, const torch::Tensor&
         const double tiles = static_cast<double>(S / 128), video = static_cast<double>(num_video_tiles);
         const double listed = static_cast<double>(tile_index.size(2));
         const double pairs = video * (listed + (tiles - video)) + (tiles - video) * tiles;
-        scope->plan().compute_operations += 4.0 * static_cast<double>(h) * pairs * 128.0 * 128.0 * static_cast<double>(head_dim);
-        scope->plan().operator_invocations += 6;
+        // (the tile lists are contents: a constant of this trace, whose path is planned exactly)
+        fb::count_work(fb::Dim(static_cast<std::int64_t>(std::llround(
+            4.0 * static_cast<double>(h) * pairs * 128.0 * 128.0 * static_cast<double>(head_dim)))), 6);
         return o.squeeze(0);
     }
     quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);

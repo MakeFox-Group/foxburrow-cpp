@@ -455,7 +455,8 @@ torch::Tensor rope(const torch::Tensor& x, const torch::Tensor& positions, const
     const auto freqs = positions.to(torch::kFloat32).unsqueeze(1) * inv_freq.unsqueeze(0);   // [T, D/2]
     const auto emb = torch::cat({freqs, freqs}, -1).unsqueeze(1);                            // [T, 1, D]
     const auto xf = x.to(torch::kFloat32);
-    return apply_split_half_rope(xf, emb.cos(), emb.sin()).to(x.scalar_type());
+    const auto rotated = rotate_half(xf);   // (before cos and sin, as it always was)
+    return (xf * emb.cos() + rotated * emb.sin()).to(x.scalar_type());
 }
 
 torch::Tensor sliding_inv_freq(const TextConfig& c, torch::Device device) {

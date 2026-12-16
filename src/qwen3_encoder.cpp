@@ -453,25 +453,6 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
 
 }  // namespace
 
-namespace {
-
-// HF GPT-style rotary embedding: split last dim into two halves and rotate
-// pairwise. We split last dim into half-1 + half-2, and rotate
-//   out_a = x_a * cos - x_b * sin
-//   out_b = x_a * sin + x_b * cos
-// Where (x_a, x_b) = x.split(half, dim=-1).
-torch::Tensor apply_rope(const torch::Tensor& x,
-                         const torch::Tensor& cos,
-                         const torch::Tensor& sin)
-{
-    // x: [B, H, T, D]. cos/sin: [T, D].
-    auto cos_b = cos.unsqueeze(0).unsqueeze(0);  // [1, 1, T, D]
-    auto sin_b = sin.unsqueeze(0).unsqueeze(0);
-    return apply_split_half_rope(x, cos_b, sin_b);
-}
-
-}  // namespace
-
 // ---------- Qwen3Attention ----------
 
 Qwen3AttentionImpl::Qwen3AttentionImpl(int hidden_size, int num_heads,
@@ -511,8 +492,8 @@ torch::Tensor Qwen3AttentionImpl::forward(const torch::Tensor& x,
     v = v.transpose(1, 2);
 
     // RoPE on q and k.
-    q = apply_rope(q, cos, sin);
-    k = apply_rope(k, cos, sin);
+    q = apply_split_half_rope(q, cos, sin);
+    k = apply_split_half_rope(k, cos, sin);
 
     // SDPA (no causal mask — encoding doesn't need causality for our use).
     // Actually: Qwen3 was trained as a causal LM. For text encoding for

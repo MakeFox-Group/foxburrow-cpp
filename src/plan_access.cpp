@@ -1,5 +1,8 @@
 #include "foxburrow/plan_access.hpp"
 
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_operator.hpp"
+
 #include "foxburrow/plan_rules.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/size_class.hpp"
@@ -75,8 +78,25 @@ std::int64_t raw_size(const at::Tensor& t, std::int64_t i) { return dim(t, i).va
 
 std::int64_t rank(const at::Tensor& t) { return t.dim(); }
 
+void count_work(const Dim& compute, std::int64_t invocations) {
+    if (!foxburrow::MetaOperatorPlanningScope::current()) return;
+    static const bool registered = [] {
+        foxburrow::plan::register_operator_kind("work",
+            [](int, std::span<const std::int64_t> geometry, std::span<const std::int64_t>) {
+                foxburrow::plan::PreparedUse work;
+                work.compute_operations = static_cast<double>(geometry[0]);
+                work.invocations = static_cast<std::uint64_t>(geometry[1]);
+                return work;
+            });
+        return true;
+    }();
+    (void)registered;
+    (void)foxburrow::plan::trace_use("work", {compute, Dim(invocations)}, {});
+}
+
 std::vector<std::int64_t> weight_sizes(const at::Tensor& t) { return t.sizes().vec(); }
 std::size_t weight_bytes(const at::Tensor& t) { return t.nbytes(); }
+std::size_t weight_storage_bytes(const at::Tensor& t) { return t.storage().nbytes(); }
 
 // ---- shape-taking operators ---------------------------------------------------------------------------------
 // Each hands its Dims to the rule of every operator the call may reach (the stash matches by value and is
@@ -291,7 +311,8 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
         if (draft.traced_plan) {
             // The largest of this alternative's operator uses, each the sum of its workspaces (what
             // MetaOperatorPlanningScope::workspaces charges for one call), or what the operator asks funded
-            // when that is more (PreparedUse::funding).
+            // when that is more (PreparedUse::funding), or its funding alone when that is the peak of
+            // workspaces not held at once (PreparedUse::funding_is_peak).
             library = Dim(0);
             const auto& uses = trace->uses();
             for (std::uint32_t u = 0; u < uses.size(); ++u) {

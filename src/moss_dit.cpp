@@ -3,6 +3,7 @@
 // comfy_kitchen fuses them (adaLN norm, q/k norm + RoPE, SITU), and the text
 // embedder runs once per prompt rather than once per forward.
 
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/moss_dit.hpp"
 
 #include "foxburrow/attention_plan.hpp"
@@ -47,11 +48,8 @@ torch::Tensor run_linear(nn::Linear& linear, const torch::Tensor& input) {
         const auto low = at::mm(in2.scalar_type() == group.A.scalar_type() ? in2 : in2.to(group.A.scalar_type()),
                                 group.A.transpose(0, 1));
         if (input.is_meta())
-            if (auto* scope = MetaOperatorPlanningScope::current()) {
-                scope->plan().compute_operations += 2.0 * static_cast<double>(in2.size(0)) * group.A.size(0) *
-                    static_cast<double>(in2.size(1) + out2.size(1));
-                scope->plan().operator_invocations += 2;
-            }
+            fb::count_work(fb::dim(in2, 0) * (2 * fb::weight_sizes(group.A)[0] *
+                                              (fb::raw_size(in2, 1) + fb::raw_size(out2, 1))), 2);
         if (group.B.defined() && low.scalar_type() == out2.scalar_type() && out2.is_contiguous()) {
             out2.addmm_(low, group.B.transpose(0, 1));
         } else {

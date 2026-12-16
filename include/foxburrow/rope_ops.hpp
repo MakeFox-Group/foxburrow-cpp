@@ -16,8 +16,11 @@ inline at::Tensor rotate_half(const at::Tensor& x) {
 }
 
 // x * cos + rotate_half(x) * sin, with cos and sin broadcast to x.
+// (the rotation is made first, as every copy this replaced did: the allocation order is fixed, not the
+// compiler's order of evaluating the two products)
 inline at::Tensor apply_split_half_rope(const at::Tensor& x, const at::Tensor& cos, const at::Tensor& sin) {
-    return x * cos + rotate_half(x) * sin;
+    const auto rotated = rotate_half(x);
+    return x * cos + rotated * sin;
 }
 
 }  // namespace foxburrow

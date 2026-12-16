@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <limits>
 #include <vector>
 
 namespace foxburrow::plan {
@@ -89,7 +90,10 @@ struct PlanDraft {
     // The field as set (its expression when it has one), else the plan's plain value. Throws when the
     // plan's number was changed behind the expression (a direct write to `plan` after set: lost on evaluation).
     Dim get(PlanField field) const;
-    std::vector<std::int64_t> set_values;   // the traced number each `fields` entry was set with (traces only)
+    // The traced number each `fields` entry was set with (traces only); kNotSet for an entry this draft did not
+    // set itself (a stored draft's), which get() never compares.
+    static constexpr std::int64_t kNotSet = std::numeric_limits<std::int64_t>::min();
+    std::vector<std::int64_t> set_values;
     // The part of the plan's invocations and compute its uses added at the trace (filled by compile).
     std::uint64_t traced_use_invocations = 0;
     double traced_use_compute = 0.0;

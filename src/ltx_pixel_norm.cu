@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -51,10 +52,7 @@ at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front, int back) {
     if (input.is_meta()) {
         TORCH_CHECK(input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                     "LTX PixelNorm metadata requires contiguous NCDHW input");
-        if (auto* scope = MetaOperatorPlanningScope::current()) {
-            ++scope->plan().operator_invocations;
-            scope->plan().compute_operations += 8.0 * input.numel();
-        }
+        fb::count_work(fb::numel(input) * 8, 1);
         return at::empty(output_shape, input.options());
     }
     TORCH_CHECK(input.is_cuda() && input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,

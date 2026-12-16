@@ -186,7 +186,7 @@ torch::Tensor factorized_block(const Reader& w, torch::Tensor x, const std::stri
 
 std::size_t H3LatentUpscaler::bytes() const {
     std::size_t total = 0;
-    for (const auto& [key, tensor] : weights) total += static_cast<std::size_t>(fb::numel(tensor).value()) * tensor.element_size();
+    for (const auto& [key, tensor] : weights) total += fb::weight_bytes(tensor);
     return total;
 }
 

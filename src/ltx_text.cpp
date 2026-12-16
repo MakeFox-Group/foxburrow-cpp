@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -45,8 +46,7 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
     const auto rows = plan->linear_output_tile;
     const auto weight = layer->weight, bias = layer->bias;
     if (metadata) {
-        metadata->plan().compute_operations += 2.0 * input.numel() * weight.size(0);
-        ++metadata->plan().operator_invocations;
+        fb::count_work(fb::numel(input) * (2 * fb::weight_sizes(weight)[0]), 1);
     }
     if (rows == 0) {
         TORCH_CHECK(weight.device() == input.device(), "LTX resident projection has no resident weights");

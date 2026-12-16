@@ -1,5 +1,6 @@
 #pragma once
 #include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/group_norm_nhwc.hpp"
 #include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/train_adapter.hpp"
@@ -277,10 +278,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (input_raw.is_meta()) {
             auto* scope = MetaOperatorPlanningScope::current();
             TORCH_CHECK(scope, "linear metadata execution requires a native planning scope");
-            const auto outputs = weight_fp4.defined() && weight_fp4.numel() ? weight_fp4.size(0)
-                : (weight_fp8.defined() && weight_fp8.numel() ? weight_fp8.size(0) : out_features_);
-            scope->plan().compute_operations += 2.0 * input_raw.numel() * outputs;
-            ++scope->plan().operator_invocations;
+            const std::int64_t outputs = weight_fp4.defined() && fb::weight_bytes(weight_fp4) ? fb::weight_sizes(weight_fp4)[0]
+                : (weight_fp8.defined() && fb::weight_bytes(weight_fp8) ? fb::weight_sizes(weight_fp8)[0] : out_features_);
+            (void)scope;
+            fb::count_work(fb::numel(input_raw) * (2 * outputs), 1);
         }
         const torch::Tensor input = pre_quant_scale.defined()
             ? input_raw * pre_quant_scale.to(input_raw.scalar_type())

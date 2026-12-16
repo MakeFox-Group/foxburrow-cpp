@@ -675,16 +675,26 @@ set(FB_PLAN_CHECKED_SOURCES
     src/minimax_h3_text.cpp
     src/qwen3_encoder.cpp
 )
+# Headers whose inline code is on the traced path, checked through every checked source that includes them
+# (a regex of their paths for clang-query's isExpansionInFileMatching).
+set(FB_PLAN_CHECKED_HEADERS "")
+# AUTO: runs where clang-query is installed, warns where it is not. ON: a host without it fails to configure
+# (the dev host's builds set ON, so the check can never be silently off there).
+set(FB_PLAN_SIZE_CHECK AUTO CACHE STRING "S1 plan size check: ON, OFF or AUTO")
 find_program(FB_CLANG_QUERY clang-query)
-if(FB_CLANG_QUERY)
+if(FB_PLAN_SIZE_CHECK STREQUAL "ON" AND NOT FB_CLANG_QUERY)
+    message(FATAL_ERROR "FB_PLAN_SIZE_CHECK=ON but clang-query is not installed (clang-tools-extra)")
+endif()
+if(FB_CLANG_QUERY AND NOT FB_PLAN_SIZE_CHECK STREQUAL "OFF")
     set(_fb_plan_stamps "")
+    string(REPLACE ";" "|" _fb_header_regex "${FB_PLAN_CHECKED_HEADERS}")
     foreach(_fb_source ${FB_PLAN_CHECKED_SOURCES})
-        get_filename_component(_fb_name ${_fb_source} NAME)
+        string(REPLACE "/" "_" _fb_name ${_fb_source})
         set(_fb_stamp ${CMAKE_BINARY_DIR}/plan_size_check/${_fb_name}.stamp)
         add_custom_command(OUTPUT ${_fb_stamp}
             COMMAND bash ${CMAKE_SOURCE_DIR}/tools/plan_size_check/check_size_reads.sh
                     ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/tools/plan_size_check/size_reads.query
-                    ${CMAKE_SOURCE_DIR}/${_fb_source}
+                    ${CMAKE_SOURCE_DIR}/${_fb_source} "${_fb_header_regex}"
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/plan_size_check
             COMMAND ${CMAKE_COMMAND} -E touch ${_fb_stamp}
             DEPENDS ${CMAKE_SOURCE_DIR}/${_fb_source}
@@ -695,8 +705,9 @@ if(FB_CLANG_QUERY)
         list(APPEND _fb_plan_stamps ${_fb_stamp})
     endforeach()
     add_custom_target(plan_size_check ALL DEPENDS ${_fb_plan_stamps})
-else()
-    message(WARNING "clang-query not found: the plan size check (S1) does not run on this host")
+elseif(NOT FB_PLAN_SIZE_CHECK STREQUAL "OFF")
+    message(WARNING "clang-query not found: the plan size check (S1) does not run on this host "
+                    "(-DFB_PLAN_SIZE_CHECK=ON makes that an error)")
 endif()
 
 # Export the dynamic symbol table so the std::set_terminate handler's

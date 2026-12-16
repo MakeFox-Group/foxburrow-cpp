@@ -182,8 +182,9 @@ MinimaxH3VisionImpl::preprocess(const torch::Tensor& image_hwc,
     constexpr double kMinPixels = 3136.0;
     constexpr double kMaxPixels = 12845056.0;
     const int64_t factor = cfg.patch_size * cfg.merge_size;
-    const double H = static_cast<double>(fb::weight_sizes(image_hwc)[0]);
-    const double W = static_cast<double>(fb::weight_sizes(image_hwc)[1]);
+    const auto picture = fb::weight_sizes(image_hwc);   // (a host picture: preparation, never traced)
+    const double H = static_cast<double>(picture[0]);
+    const double W = static_cast<double>(picture[1]);
 
     auto snap = [&](double v) { return std::llround(v / factor) * factor; };
     int64_t hb = snap(H), wb = snap(W);
@@ -754,8 +755,8 @@ ModuleLayout h3_text_resident_layout(const torch::nn::Module& model) {
         if (!tensor.defined() || fb::weight_bytes(tensor) == 0 ||
             !storage.insert(tensor.storage().unsafeGetStorageImpl()).second) return;
         auto shape = fb::weight_sizes(tensor);
-        if (tensor.storage().nbytes() != fb::weight_bytes(tensor))
-            shape = {static_cast<int64_t>(tensor.storage().nbytes() / tensor.element_size())};
+        if (fb::weight_storage_bytes(tensor) != fb::weight_bytes(tensor))
+            shape = {static_cast<int64_t>(fb::weight_storage_bytes(tensor) / tensor.element_size())};
         tensors.push_back({name, tensor.scalar_type(), std::move(shape), 0, 0});
     };
     for (const auto& tensor : model.named_parameters(true)) add(tensor.key(), tensor.value());

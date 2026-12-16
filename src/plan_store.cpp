@@ -12,10 +12,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -194,11 +196,18 @@ std::string compute_build_hash() {
     return d.finish();
 }
 
-// The background writer: the latest state per key.
-std::mutex write_mu;
-std::condition_variable write_cv;
-std::map<std::string, StoredKey> pending;
-bool writer_started = false;
+// The background writer: the latest state per key. (Never destroyed: the detached writer may still be
+// waiting on them while static objects are torn down at exit.)
+struct WriterState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<std::string, StoredKey> pending;
+    bool started = false;
+};
+WriterState& writer_state() {
+    static auto* state = new WriterState;
+    return *state;
+}
 
 void write_now(const std::string& key, const StoredKey& state) {
     std::filesystem::path dir;
@@ -245,14 +254,15 @@ void write_now(const std::string& key, const StoredKey& state) {
 }
 
 void writer() {
+    auto& w = writer_state();
     for (;;) {
         std::pair<std::string, StoredKey> job;
         {
-            std::unique_lock lock(write_mu);
-            write_cv.wait(lock, [] { return !pending.empty(); });
-            auto it = pending.begin();
+            std::unique_lock lock(w.mu);
+            w.cv.wait(lock, [&] { return !w.pending.empty(); });
+            auto it = w.pending.begin();
             job = {it->first, std::move(it->second)};
-            pending.erase(it);
+            w.pending.erase(it);
         }
         try {
             write_now(job.first, job.second);
@@ -429,6 +439,54 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
     for (const auto s : p.trace_use_site) check(s == kNoIndex || s < p.uses.size());
     for (const auto& u : p.uses) check(u.draft == kNoIndex || u.draft < v->drafts_.size());
     check(!p.bodies.empty());
+    // The structure the replay walks without further checks.
+    for (const auto& b : p.sims) check(b.alignment > 0);
+    for (const auto& site : p.sites)
+        if (site.use != kNoIndex) check(site.workspace < p.uses[site.use].workspace_count);
+    for (const auto& ref : p.refs) {
+        check(ref.shared <= ref.levels.size());
+        for (std::size_t i = 0; i < ref.levels.size(); ++i) {
+            const auto kind = ref.levels[i].kind;
+            if (i < ref.shared)
+                check(kind == LevelRef::Kind::Same || (kind == LevelRef::Kind::Rel && i + 1 == ref.shared));
+            else
+                check(kind != LevelRef::Kind::Same && kind != LevelRef::Kind::Rel);
+        }
+    }
+    for (const auto& body : p.bodies)
+        for (const auto& op : body) {
+            if (op.kind != ProgramOp::Kind::FreeRange) continue;
+            const auto& levels = p.refs[op.a].levels;
+            check(std::any_of(levels.begin(), levels.end(), [](const LevelRef& l) {
+                return l.kind == LevelRef::Kind::RangeAsc || l.kind == LevelRef::Kind::RangeDesc;
+            }));
+        }
+    for (const auto& l : p.loops) {
+        check(l.count < node_count);
+        check(l.bodies.size() == l.head + (l.has_middle ? 1u + l.tail : 0u));
+        check(l.count_lo <= l.count_hi && l.count_lo <= l.traced_count && l.traced_count <= l.count_hi);
+        if (l.has_middle) {
+            std::size_t allocs = 0;
+            for (const auto& op : p.bodies[l.bodies[l.head]]) allocs += op.kind == ProgramOp::Kind::Alloc ? 1 : 0;
+            check(l.kept.size() == allocs);
+        }
+    }
+    // (no body reaches itself through its loops: the replay would recurse without end)
+    std::vector<std::uint8_t> state(p.bodies.size(), 0);   // 0 unvisited, 1 on the path, 2 done
+    const std::function<void(std::uint32_t)> visit = [&](std::uint32_t b) {
+        check(state[b] != 1);
+        if (state[b] == 2) return;
+        state[b] = 1;
+        for (const auto& op : p.bodies[b])
+            if (op.kind == ProgramOp::Kind::Loop)
+                for (const auto inner : p.loops[op.a].bodies) visit(inner);
+        state[b] = 2;
+    };
+    visit(0);
+    for (const auto d : v->divisions_) {
+        const auto& node = v->pool_.node(d);
+        check((node.op == ExprOp::FloorDiv || node.op == ExprOp::Mod) && v->pool_.operands(d).size() == 2);
+    }
     return v;
 }
 
@@ -449,11 +507,14 @@ void configure(const std::filesystem::path& cache_directory) {
     lock_fd = ::open((dir / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0 || ::flock(lock_fd, LOCK_SH) != 0) {
         spdlog::warn("[plan-store] cannot lock {}; templates are kept in memory only", dir.string());
+        if (lock_fd >= 0) ::close(lock_fd);
+        lock_fd = -1;
         return;
     }
     // Every other build's directory whose lock can be taken (no process holds it) is removed.
     for (const auto& other : std::filesystem::directory_iterator(root, ec)) {
-        if (!other.is_directory() || other.path() == dir) continue;
+        std::error_code type;
+        if (!other.is_directory(type) || other.path() == dir) continue;
         const int fd = ::open((other.path() / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0) continue;
         if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
@@ -522,13 +583,14 @@ void save(const std::string& key, StoredKey state) {
         std::lock_guard lock(mu);
         if (directory.empty()) return;
     }
-    std::lock_guard lock(write_mu);
-    pending.insert_or_assign(key, std::move(state));
-    if (!writer_started) {
-        writer_started = true;
+    auto& w = writer_state();
+    std::lock_guard lock(w.mu);
+    w.pending.insert_or_assign(key, std::move(state));
+    if (!w.started) {
+        w.started = true;
         std::thread(writer).detach();
     }
-    write_cv.notify_one();
+    w.cv.notify_one();
 }
 
 }  // namespace foxburrow::plan::store

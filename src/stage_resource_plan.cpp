@@ -125,15 +125,14 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
             lock.unlock();
             auto plans = builder();
             require_no_host_owners(plans);
-            if (lookup) *lookup = Lookup{true, false, false, 0};
+            if (lookup) *lookup = Lookup{true, false, 0};
             return plans;
         }
         if (const auto found = entries_.find(key); found != entries_.end()) {
             entry = found->second;
             entry->used = ++clock_;
-            found_as.reused = entry->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
             found_as.generation = entry->generation;
-            if (found_as.reused) {
+            if (entry->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 ++entry->reuses;
                 if (may_check && !entry->checking && entry->reuses >= entry->next_check) {
                     entry->checking = true;
@@ -166,8 +165,17 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
     if (lookup) *lookup = found_as;
     if (producer) {
         try {
+            const auto started = std::chrono::steady_clock::now();
             auto plans = builder();
             require_no_host_owners(plans);
+            // (a check rebuilds the plan on a plan-build worker, and the stage waits for it: a plan
+            // that took a second or more to build -- LTX's large decode takes 13-16 s -- is first
+            // checked at its 64th reuse, not its first, so the second job of each shape does not
+            // pay its whole build again)
+            if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(1)) {
+                std::lock_guard lock(mu_);
+                entry->next_check = 64;
+            }
             producer->set_value(std::make_shared<const Plans>(std::move(plans)));
         } catch (...) {
             // (forgotten before its waiters hear: a caller arriving now builds anew, never inheriting this error)
@@ -183,14 +191,13 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
     return *entry->ready.get();
 }
 
-void ResourcePlanCache::finish_check(const std::string& key, std::uint64_t generation, bool matched) {
+void ResourcePlanCache::finish_check(const std::string& key, std::uint64_t generation) {
     std::lock_guard lock(mu_);
     const auto found = entries_.find(key);
     // (an entry evicted, or replaced by a newer one, since: nothing of this check applies to it)
     if (found == entries_.end() || found->second->generation != generation) return;
     auto& entry = *found->second;
     entry.checking = false;
-    entry.checked = entry.checked || matched;
     entry.next_check = entry.reuses + 64;
 }
 
@@ -217,13 +224,20 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
     auto plans = cache.get(cache_key, builder, &lookup, PlanWorkerScope::active());
     // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan. Checked
     // on a plan-build worker only (a rebuild can take seconds: LTX's large
-    // decode 13-16 s), one check at a time per key: its first reuse there,
-    // then every 64th after its last check. A mismatch means the key is too
+    // decode 13-16 s), one check at a time per key: its first reuse there
+    // (its 64th for a plan that took a second or more to build), then every
+    // 64th after its last check. A mismatch means the key is too
     // loose: log it loudly, use the fresh build, never share that key again.
     // (A builder whose plan follows live state -- the video encoder's NVENC
     // pool -- is never a shared plan: it would mismatch with a correct key.)
     std::string_view outcome = lookup.built ? "build" : "reuse";
     if (lookup.check) {
+        // (the check ends however this block is left, a throw included: a key left "checking" would
+        // never be checked again)
+        struct CheckEnd {
+            ResourcePlanCache& cache; const std::string& key; std::uint64_t generation;
+            ~CheckEnd() { cache.finish_check(key, generation); }
+        } check_end{cache, cache_key, lookup.generation};
         std::optional<std::vector<StageResourcePlan>> fresh;
         try {
             fresh = builder();
@@ -275,16 +289,17 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
                 outcome = "reuse+mismatch";
             }
         }
-        cache.finish_check(cache_key, lookup.generation, matched);
     }
-    // (a plain reuse is the common case: said at debug, as the five standalone models' caches never said it)
-    if (outcome == "reuse")
+    const auto elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+    // (a plain reuse is the common case: said at debug, as the five standalone models' caches never said
+    // it -- unless it waited on another caller's build of the key)
+    if (outcome == "reuse" && elapsed_ms < 250.0)
         spdlog::debug("[resource-template] family={} op={} cuda={}{}{} plans={} outcome=reuse",
             name.family, name.op, name.cuda_index, name.detail.empty() ? "" : " ", name.detail, plans.size());
     else
         spdlog::info("[resource-template] family={} op={} cuda={}{}{} plans={} outcome={} elapsed_ms={:.3f}",
             name.family, name.op, name.cuda_index, name.detail.empty() ? "" : " ", name.detail, plans.size(),
-            outcome, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
+            outcome, elapsed_ms);
     return plans;
 }
 

@@ -317,10 +317,15 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     // (the LoRAs' contents and the prepared masters' identities, not only the LoRAs' names: a file replaced
     // under its name changes the plans, which also name the masters in their component keys)
     key << ":loras:" << resolved_stack_sig(prepared->loras);
-    if (const auto master = prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr)
-        key << ":anima-dit:" << master->key().hash.digest.hex();
-    if (const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr)
-        key << ":moss-text-master:" << master->key().hash.digest.hex();
+    // (each only for the stages whose plans read it: another stage's key would change, and miss, as the
+    // master is published or released mid-job)
+    const bool text_op = stage.op_tag().find("text_encode") != std::string::npos;
+    if (stage.op_tag().find("dit_sample") != std::string::npos)
+        if (const auto master = prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr)
+            key << ":anima-dit:" << master->key().hash.digest.hex();
+    if (text_op)
+        if (const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr)
+            key << ":moss-text-master:" << master->key().hash.digest.hex();
     // (the [anima] settings the replay reads, reloadable live, and the library settings the convolution
     // plans are chosen under)
     const auto& anima = runtime_tuning().anima;
@@ -333,7 +338,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     // attempt's own cache without it.
     const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
     const bool reads_job = prepared->family == ModelFamily::Moss
-        || (prepared->family == ModelFamily::Anima && stage.op_tag().find("text_encode") == std::string::npos);
+        || (prepared->family == ModelFamily::Anima && !text_op);
     if (!owner && reads_job) throw std::logic_error("image resource planning lost its owning job");
     if (owner) key << ":request:" << generate_plan_signature(owner->params());
     if (prepared->anima_text) key_anima_text(key, *prepared->anima_text);

@@ -216,17 +216,16 @@ public:
     ResourcePlanCache& operator=(const ResourcePlanCache&) = delete;
     struct Lookup {
         bool built = false;          // this call ran the builder
-        bool reused = false;         // the plans were already built when this call found them
         bool check = false;          // this call is to check the plans against a rebuild (finish_check after)
         std::uint64_t generation = 0;   // which entry of the key this call found
     };
-    // `may_check`: this caller can afford a rebuild (a plan-build worker). A key's first reuse by such a
-    // caller checks it, and then every 64th reuse after the last check; one check at a time per key.
+    // `may_check`: this caller can afford a rebuild (a plan-build worker). One check at a time per key:
+    // at its first reuse by such a caller when its build took under a second, else at its 64th reuse;
+    // then 64 reuses after each check ends.
     Plans get(const std::string& key, const std::function<Plans()>& builder, Lookup* lookup = nullptr,
               bool may_check = false);
-    // A check ended: `matched` when the rebuild equalled the cached plans (a failed rebuild is not a match,
-    // and waits its 64 reuses too).
-    void finish_check(const std::string& key, std::uint64_t generation, bool matched);
+    // A check ended, whatever its result (a failed rebuild too): the next is due 64 reuses on.
+    void finish_check(const std::string& key, std::uint64_t generation);
     // The key does not determine its plans: forgotten, and never cached again (until as many other keys
     // have been unshared as the cache holds entries: then the oldest is forgotten, and found again).
     void unshare(const std::string& key);
@@ -237,7 +236,7 @@ private:
         std::uint64_t generation = 0;
         std::uint64_t reuses = 0;
         std::uint64_t next_check = 1;   // the reuse at which a check is next due
-        bool checking = false, checked = false;
+        bool checking = false;
     };
     std::mutex mu_;
     std::unordered_map<std::string, std::shared_ptr<Entry>> entries_;

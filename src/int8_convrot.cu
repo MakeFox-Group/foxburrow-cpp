@@ -1,3 +1,4 @@
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 // INT8 W8A8 + ConvRot. See include/foxburrow/int8_convrot.hpp for the format and
 // why the rotation is mathematically free.
@@ -366,8 +367,9 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
                 "int8-convrot: input features ", K, " not divisible by group size ", group_size);
 
     auto xc = x.contiguous();
-    auto q     = at::empty({M, K}, xc.options().dtype(torch::kInt8));
-    auto scale = at::empty({M, 1}, xc.options().dtype(torch::kFloat32));
+    const auto dim_m = fb::dim(x, 0), dim_k = fb::dim(x, 1);   // (formulas inside a PlanTrace)
+    auto q     = fb::empty({dim_m, dim_k}, xc.options().dtype(torch::kInt8));
+    auto scale = fb::empty({dim_m, 1}, xc.options().dtype(torch::kFloat32));
     if (M == 0 || x.is_meta()) return {q, scale};
 
     const c10::cuda::CUDAGuard guard(xc.device());
@@ -483,10 +485,12 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     TORCH_CHECK(input.size(-1) == K,
                 "int8-convrot: input features ", input.size(-1), " != weight K ", K);
 
-    auto shape = input.sizes().vec();
-    auto x2d = input.reshape({-1, K});
+    using foxburrow::plan::Dim;
+    auto shape = fb::shape(input);
+    auto x2d = fb::reshape(input, {foxburrow::plan::floordiv(fb::numel(input), K), K});
     const int64_t M = x2d.size(0);
-    if (M == 0) { shape.back() = N; return at::empty({0, N}, input.options()).reshape(shape); }   // a 0-block launch is invalid, not empty
+    const auto dim_m = fb::dim(x2d, 0);
+    if (M == 0) { shape.back() = N; return fb::reshape(fb::empty({0, N}, input.options()), shape); }   // a 0-block launch is invalid, not empty
 
     // Named rather than a structured binding: these are captured by the dispatch
     // lambdas below, which is only legal for structured bindings from C++20.
@@ -519,7 +523,7 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                                    std::string(c10::toString(dtype)) + "), not " +
                                    std::string(c10::toString(bias.scalar_type())));
         auto column_scale = weight_scale.to(torch::kFloat32).reshape({-1}).contiguous();
-        auto out = at::empty({M, N}, input.options());
+        auto out = fb::empty({dim_m, N}, input.options());
         torch::Tensor bias_out;
         if (biased) bias_out = bias.contiguous();
         if (!input.is_meta()) {
@@ -542,7 +546,7 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
             }
         }
         shape.back() = N;
-        return out.reshape(shape);
+        return fb::reshape(out, shape);
     }
 
     // at::_int_mm is cuBLASLt's int8 GEMM. It is picky about shapes -- M a
@@ -550,23 +554,24 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     // path. The padding rows/cols are dropped before the epilogue, and zeros
     // contribute nothing to the dot products that survive.
     const int64_t Mp = ((M + 31) / 32) * 32;
+    const auto dim_mp = foxburrow::plan::align_up(dim_m, 32);
     const int64_t Kp = ((K + 7) / 8) * 8;
     const int64_t Np = ((N + 7) / 8) * 8;
     auto qa = q;
     auto wb = weight_transposed ? weight : weight.t();   // [K, N]
-    if (Mp != M || Kp != K)
-        qa = at::pad(qa, {0, Kp - K, 0, Mp - M});
+    if (dim_mp != dim_m || Kp != K)
+        qa = fb::pad(qa, {0, Kp - K, 0, dim_mp - dim_m});
     if (!weight_transposed && (Kp != K || Np != N))
         wb = at::pad(wb, {0, Np - N, 0, Kp - K});
     auto acc = [&] {
         auto qa_dense = qa.contiguous();
         auto wb_dense = wb.contiguous();
         return input.is_meta()
-            ? at::empty({Mp, Np}, input.options().dtype(at::kInt))
+            ? fb::empty({dim_mp, Np}, input.options().dtype(at::kInt))
             : at::_int_mm(qa_dense, wb_dense);
     }();
-    if (Mp != M || Np != N)
-        acc = acc.narrow(0, 0, M).narrow(1, 0, N);
+    if (dim_mp != dim_m || Np != N)
+        acc = fb::narrow(fb::narrow(acc, 0, 0, dim_m), 1, 0, N);
     acc = acc.contiguous();
 
     auto cs = weight_scale.to(torch::kFloat32).reshape({-1}).contiguous();
@@ -575,11 +580,11 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
                 cs.numel(), " for N=", N);
     if (cs.numel() == 1) cs = cs.expand({N}).contiguous();
 
-    auto out = at::empty({M, N}, input.options());
+    auto out = fb::empty({dim_m, N}, input.options());
     torch::Tensor bf;
     if (bias.defined() && bias.numel() > 0) bf = bias.to(torch::kFloat32).contiguous();
 
-    if (input.is_meta()) { shape.back() = N; return out.reshape(shape); }
+    if (input.is_meta()) { shape.back() = N; return fb::reshape(out, shape); }
     const c10::cuda::CUDAGuard guard(input.device());
     auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
     const int64_t total = M * N;
@@ -610,7 +615,7 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     AT_CUDA_CHECK(cudaGetLastError());
 
     shape.back() = N;
-    return out.reshape(shape);
+    return fb::reshape(out, shape);
 }
 
 const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,

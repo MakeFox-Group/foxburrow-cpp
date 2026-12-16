@@ -1,6 +1,7 @@
 // Fused fp8 (E4M3) activation quantisation. See fp8_quant.hpp for why this replaced an
 // ATen chain, and nvfp4_quant.cu for the same story told about NVFP4.
 
+#include "foxburrow/plan_access.hpp"
 #include <torch/types.h>
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -193,7 +194,7 @@ int blocks_for(int64_t n) {
 }
 
 at::Tensor make_out(const at::Tensor& x) {
-    return at::empty(x.sizes(), x.options().dtype(at::kFloat8_e4m3fn));
+    return fb::empty(fb::shape(x), x.options().dtype(at::kFloat8_e4m3fn));
 }
 
 void check_in(const at::Tensor& x) {
@@ -238,7 +239,7 @@ at::Tensor quantize_static(const at::Tensor& x_in, float inv_scale) {
 DynQuant quantize_dynamic(const at::Tensor& x_in) {
     if (x_in.is_meta()) {
         const auto x = x_in.contiguous();
-        const auto out = at::empty(x.sizes(), x.options().dtype(c10::kFloat8_e4m3fn));
+        const auto out = fb::empty(fb::shape(x), x.options().dtype(c10::kFloat8_e4m3fn));
         const auto scratch = at::empty({kPartialBlocks + 1}, x.options().dtype(at::kFloat));
         return {out, scratch.narrow(0, kPartialBlocks, 1)};
     }
@@ -418,10 +419,12 @@ DynQuant layer_norm_dynamic(const at::Tensor& x, const at::Tensor& gamma, const 
     // outputs below: the plan covers the LayerNorm step's peak either way. Over the whole
     // block, the replay and the run take the same path: the caller's predicates are the same
     // on both.)
+    // (sizes as Dims: formulas inside a PlanTrace)
+    const auto dim_c = fb::dim(x, -1), dim_rows = foxburrow::plan::floordiv(fb::numel(x), dim_c);
     at::Tensor unfused;
-    if (x.is_meta()) unfused = at::empty({rows, C}, x.options());
-    const auto out = at::empty({rows, C}, x.options().dtype(c10::kFloat8_e4m3fn));
-    const auto stats = at::empty({rows, 2}, f32);
+    if (x.is_meta()) unfused = fb::empty({dim_rows, dim_c}, x.options());
+    const auto out = fb::empty({dim_rows, dim_c}, x.options().dtype(c10::kFloat8_e4m3fn));
+    const auto stats = fb::empty({dim_rows, 2}, f32);
     auto scratch = at::empty({kPartialBlocks + 1}, f32);
     auto scale = scratch.narrow(0, kPartialBlocks, 1);
     if (x.is_meta()) return {out, scale};
@@ -550,10 +553,11 @@ DynQuant rows_s8(const at::Tensor& x, const at::Tensor* gamma, const at::Tensor*
                         "s8 LayerNorm rows: fp16 affine parameters of the row's width");
     // (The LayerNorm form's metadata replay also declares the unfused path's fp16 output, as
     // layer_norm_dynamic's does: the plan covers the step's peak either way.)
+    const auto dim_c = fb::dim(x, -1), dim_rows = foxburrow::plan::floordiv(fb::numel(x), dim_c);
     at::Tensor unfused;
-    if (gamma && x.is_meta()) unfused = at::empty({rows, C}, x.options());
-    const auto out = at::empty({rows, C}, x.options().dtype(at::kChar));
-    const auto scale = at::empty({rows}, x.options().dtype(at::kFloat));
+    if (gamma && x.is_meta()) unfused = fb::empty({dim_rows, dim_c}, x.options());
+    const auto out = fb::empty({dim_rows, dim_c}, x.options().dtype(at::kChar));
+    const auto scale = fb::empty({dim_rows}, x.options().dtype(at::kFloat));
     if (x.is_meta()) return {out, scale};
     TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.const_data_ptr()) % 16 == 0, "s8 rows: 16-byte aligned input");
     const c10::cuda::CUDAGuard g(x.device());
@@ -584,7 +588,7 @@ DynQuant quantize_with_amax(const at::Tensor& x_in, const at::Tensor& amax) {
     // block reduction over one value is that value, so the scale and every byte are what
     // the two launches give over the same tensor.
     const auto x = x_in.contiguous();
-    const auto out = at::empty(x.sizes(), x.options().dtype(c10::kFloat8_e4m3fn));
+    const auto out = fb::empty(fb::shape(x), x.options().dtype(c10::kFloat8_e4m3fn));
     // (The metadata replay declares quantize_dynamic's scratch, not just the scale: a real
     // run whose producer did not supply the maximum falls back to quantize_dynamic, and the
     // plan must cover either.)
@@ -655,7 +659,7 @@ at::Tensor decode_e4m3(const at::Tensor& values, c10::ScalarType dtype) {
     TORCH_CHECK(values.scalar_type() == at::kFloat8_e4m3fn, "fp8::decode_e4m3: expected an e4m3 tensor");
     TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf, "fp8::decode_e4m3: unsupported dtype ", dtype);
     const auto in = values.contiguous();
-    auto out = at::empty(in.sizes(), in.options().dtype(dtype));
+    auto out = fb::empty(fb::shape(in), in.options().dtype(dtype));
     if (in.is_meta() || in.numel() == 0) return out;
     TORCH_CHECK(in.is_cuda(), "fp8::decode_e4m3: expected a CUDA tensor");
     const c10::cuda::CUDAGuard g(in.device());

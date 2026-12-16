@@ -413,8 +413,29 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   pipeline reads the pack's Dims with `value()`.
 - FINDING (12-16, out of scope, owner told): VDN's kernels (h3_vdn_kernels.cu) have no Meta branch and
   `tconv_act2` requires CUDA, so planning H3 with the VDN INI switch on throws. VDN is off in prod.
-- OWED (§11 step 1): the size-read AST check (S1) was not written yet: a clang-query CMake target over the
-  traced files, failing on `.size(`/`.sizes()` reads outside fb:: and validity-only TORCH_CHECKs.
+- DONE (12-16) the size-read AST check (S1): tools/plan_size_check/size_reads.query and check_size_reads.sh,
+  the ALL target `plan_size_check` over `FB_PLAN_CHECKED_SOURCES` (a stamp per file). It fails on a plain
+  `.size(`/`.sizes()`/`.numel()`/`.dim()`/`.nbytes()` read outside fb::; TORCH_CHECK reads are allowed;
+  clang-query gets `-Wno-error` (the gcc flags' -Werror diagnostics are not ours). CUDA files are not parsed
+  (the .cu sites were converted by hand). Checked: the H3 DiT, audio VAE, video VAE, latent upscaler, text
+  encoder and Qwen3.
+- DONE (12-16) `fb::weight_sizes` / `weight_bytes`: the explicit plain read of a weight's or host tensor's
+  layout (loaders, host preparation), a constant of the key; never for an activation.
+- DONE (12-16) `TileAxis` / `tile_axis()` (tile_starts.hpp: extent, tile, stride, count, start, length,
+  last-seam overlap as a formula in the count, never the traced pass) and `fb::plan_tiles` (the tiles before
+  the last one repeat, the last on its own). The H3 video VAE's `split_tiles` is deleted onto it; SDXL's
+  tiled_vae.cpp moves onto it with SDXL.
+- DONE (12-16) `PlanRequest::tensor(name, t, key_dims)`: the listed dimensions are key counts (a structural
+  size: a latent's frame axis, a picture's patch grid), the rest go through `size`.
+- DONE (12-16) every H3 op templated: the audio VAE, video VAE (decode tiles through plan_tiles), latent
+  upscaler (on Dims, so the second-pass DiT template follows the base size) and the text encoder (the vision
+  tower's grid and the visual rows are key counts, the text pieces and positions symbols; the planner traces a
+  Meta copy of the prepared text). Qwen3 is on Dims, which every Qwen3 family inherits.
+- DONE (12-16) duplication: one `rotate_half` / `apply_split_half_rope` (rope_ops.hpp) replaces six copies
+  (Qwen3, Qwen3.5, Gemma 3, Gemma 4 text and vision, H3 vision); the H3 text and VAE layer norms lose their
+  hand-written Meta branches (the installed native_layer_norm kernel is the one copy).
+- DONE (12-16) audit 3 fixes: R3 coverage read errors name the reason; the H3 planner rewrite compiles by
+  construction. To verify at the first build: the CUDA sources at C++20 under -Werror.
 - DONE (12-16) shared key helpers: `LayoutHash::add(header)` / `add(Weights)` (every tensor's name, shape,
   dtype, in name order); `PlanRequest::size` (S3 as one rule: 0 and 1 are key counts, anything else a symbol)
   and `PlanRequest::tensor` (dtype, rank, contiguity in the key; each size through `size`), read back in the
@@ -424,8 +445,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   are zero). The DiT is templated: its inputs are `meta_input`s at the symbols, its pack is built on Meta from
   the symbols (text run ends, LT/LH/LW, audio length, reference grids), the weights load under
   PlanTracePause + MetaAllocationTracePause (constant work, never in the stage's pool, as before). The video
-  VAE decode, image encode, audio decode and text encode keep their traces and are on the exact tier with
-  complete keys (every size a binding) until their model code is on Dims. `prewarm_h3_dit_resource_plan` and
+  VAE decode, image encode, audio decode and text encode followed onto templates (entries below). `prewarm_h3_dit_resource_plan` and
   its stage wiring are deleted. `h3_keyframe_frames` is the one copy of the keyframe rule.
 - DECISION (12-16): the short-video "stay resident when it fits" rule and the retained-component identity
   are per job and run in `finish`; `placeable_vram` (a live card figure) left the key. The trace always

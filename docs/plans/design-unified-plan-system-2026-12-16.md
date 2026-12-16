@@ -716,6 +716,26 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   decomposer's image-preparation sizes are the families' own (request_sizes, latent_size); the real-token
   range is checked once (Gemma's encode_all_hidden, plain and unguarded; the LTX caller's copy removed); the
   Qwen3.5 count check is plain.
+- DESIGN (12-16) upscaler and the standalone models templated (§11 table: SDXL upscale; tagger; embedders).
+  The design includes searching every bit of code for duplication and correcting it.
+  - shared_model_plans is the one planner of the standalone models (upscaler, tagger, background remover,
+    vision and text embedders). Its sizes become ModelPlanSize{name, value, modulus}: modulus 0 a key count,
+    else a PlanRequest::size symbol whose residue mod `modulus` is fixed (the guards on `% unshuffle`); the
+    request is templated when any size is a symbol. The builder is handed the sizes as Dims (symbols or
+    constants, in order) and a deque its plans live in until plan_stage returns, and returns drafts (an exact
+    caller wraps its plans in plan::drafts_of). Its component work (shape modules, weight measurement) runs
+    under PlanTracePause.
+  - The RRDB tiled forward is the plan's replay (two copies before: the planner wrote its own replay of
+    rrdbnet_tiled_forward). rrdb_tile_grid on Dims: an RRDB axis is a TileAxis over the reflect-padded picture
+    (extent count*core + 2*margin, tile core + 2*margin, stride core: the last tile's start extent - tile is
+    then (count - 1) * core, the TileAxis rule), so the groups are fb::plan_tile_groups; the group is
+    fb::empty plus narrow copies (was a cat of the slices: the same one buffer). RRDBNet::forward on Dims
+    (pixel unshuffle by fb::view, the unshuffle pad by plan::mod and fb::pad replicate, the 2x nearest
+    upsamples by fb::interpolate to twice the size, the crop by fb::narrow). Forwards counted by
+    fb::count_forwards.
+  - The upscaler's sizes: height and width symbols (modulus the unshuffle factor), batch a key count. Its
+    tile candidates (the longer side halved, or the override) and each candidate's tile-batch halvings are
+    structure: keyed as lists, computed from the request's sizes outside the trace.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

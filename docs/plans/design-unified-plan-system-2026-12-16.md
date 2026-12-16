@@ -212,6 +212,23 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     936x1096) at 121 frames, 4 of them at 241 and 3 at 481; LTX nvfp4 at 10 prod sizes (488x592 to 1280x720
     and 944x1280) at 121, 3 at 241 and 3 at 481; ref2va at 8 sizes. Q-B and Q-C on every H3 and LTX op:
     being run.
+  - **Video results so far (2026-12-16):**
+    - *Exact at every held-out size*: LTX DiT (every structure seen at 24 sizes: 1,178 held-out predictions,
+      to the byte), LTX connect (50 of 50), LTX VAE decode's main structure (23 sizes), LTX text encode's
+      first and third traces (23 sizes), H3 audio decode (5 of 5). Q-B: LTX DiT 61,334 allocations fit, 192
+      not (0.3%); LTX VAE, LTX connect, H3 audio 100% (workspaces apart).
+    - *Groups with 3 to 5 sizes* gave misses both ways (LTX VAE decode's later traces, three LTX DiT
+      groups): with 3 sizes a held-out fit has 2 points. The tool no longer judges a group under 5 sizes;
+      those structures need more sizes, not a verdict.
+    - *H3 DiT: the first result was empty.* The H3 DiT's plans are "ahead" plans whose first trace is empty,
+      and the prediction test counted those as passes. Fixed: an empty trace proves nothing. The real
+      trace's unfitted sizes (2929, 3484, 1708, ...) are **H3's 8,192-row chunk loop's last pass, `rows mod
+      8192`**, checked at all 19 H3 sizes and lengths (e.g. 11,121 rows -> 2,929). The rows are video tokens +
+      audio tokens (414, 810, 1,604 at 121, 241, 481 frames) + text tokens (14). Sizes of 1008x1008 and over
+      run two passes (base and refine), each by the same rule. All of it is §5.1's language (a floor
+      division); the fit missed it because the trace header shows only the text input, not the row count,
+      and the divisors stopped at 64. Fixed in the tool: symbols also come from the shapes entering the
+      trace's first operators, and divisors include code-sized ones up to 8,192. Rerun: in progress.
 
 
 Owner's orders, 2026-12-16:

@@ -139,6 +139,10 @@ Asked of the 420 whole traces of the plan-paths test (logs/plan_traces, 2026-12-
     does not do: its formulas come from the operator rules, which know which rounding the code uses. R3
     also covers it (the first job bringing a new value is traced in full and compared). A second model
     with only 3 sizes (willysNoobRealism) cannot be judged this way (two points fit too many formulas).
+    **With the coverage run's 4 more sizes (12 in all, 4 of them with latents that are not multiples of 8):
+    12 of 12 held-out sizes predicted to the byte, 1000x1304 included** (62,676 allocations, none
+    unpredicted): given sizes that separate them, the fit picks the right rounding, confirming the miss
+    above was missing evidence, not a formula the language cannot hold.
     Every op: being run.
 - **Q-G Coverage.** Every model and op in its common shapes: the test's failures (MOSS and Anima at
   1000x1304, ref2va before 0a304c2e) and the ops not traced (tagger, embedder, Z-Image, training) answered.

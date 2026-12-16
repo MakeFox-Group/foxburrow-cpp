@@ -619,8 +619,10 @@ std::chrono::steady_clock::time_point stage_waiting_since(const Stage& stage, co
             if (!member) continue;
             const auto state = member->state();
             if (state == StageState::Done || state == StageState::Failed || state == StageState::Cancelled) continue;
-            const auto owner = member->job_id() == job.id() ? nullptr : WorkQueue::instance().get_job(member->job_id());
-            const auto since = own_waiting_since(*member, owner ? *owner : job);
+            // (its own current job; a member whose job is gone waits for nothing)
+            const auto owner = WorkQueue::instance().get_job_for_stage(member->id());
+            if (!owner) continue;
+            const auto since = own_waiting_since(*member, *owner);
             if (since.time_since_epoch().count() != 0
                 && (earliest.time_since_epoch().count() == 0 || since < earliest))
                 earliest = since;

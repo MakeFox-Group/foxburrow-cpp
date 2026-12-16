@@ -203,6 +203,21 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
     trace->end_repeat(id);
 }
 
+void plan_chunks(const std::string& name, const Dim& total, std::int64_t chunk,
+                 const std::function<void(const Dim& start, const Dim& length)>& body) {
+    if (chunk <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");
+    const auto count = foxburrow::plan::ceildiv(total, Dim(chunk));
+    const auto passes = count.traced_value();
+    plan_repeat(name, count, [&](std::int64_t pass) {
+        if (pass + 1 == passes) {
+            const auto start = (count - Dim(1)) * Dim(chunk);
+            body(start, total - start);
+        } else {
+            body(Dim(pass * chunk), Dim(chunk));
+        }
+    });
+}
+
 void plan_region(const std::string& name, const std::function<void()>& body) {
     auto* trace = PlanTrace::active();
     if (!trace) {

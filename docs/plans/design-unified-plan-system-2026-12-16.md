@@ -10,8 +10,9 @@ service. Every discovery is written into this file the moment it is made (owner,
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
 (run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,
-`qdet` and `qfix` were first run over the 420 and are being rerun over all 610 (Remaining work); `qb` and
-`qc` were run over all 610. Card index: cuda0 is the RTX 5090, cuda1 the RTX 5080 (CUDA orders cards fastest first, unlike nvidia-smi;
+`qdet` and `qfix` were first run over the 420; `qsim` has been rerun over all 610 files (**4,396 traces, every
+one exact, peak and pool**), and `qa`, `qdet`, `qfix` are being rerun (Remaining work 8); `qb` and `qc` were run
+over all 610. Card index: cuda0 is the RTX 5090, cuda1 the RTX 5080 (CUDA orders cards fastest first, unlike nvidia-smi;
 the daemon's "registering worker ... on cuda:0 (5090-1)" line is the authority) (13.1 says how traces are
 captured, 13.2 how each question is run). **Every number below is current; superseded measurements are noted where they once stood.**
 
@@ -86,8 +87,12 @@ work" at the end of this section.
     7 of 8 to the byte, the 8th 10.4 MiB over (inside the bar).
   - LTX DiT: **1,176 of 1,176 held-out predictions to the byte** (every structure seen at 24 sizes). LTX
     connect 50 of 50; LTX VAE decode's main structure 23 of 23; LTX text encode's even traces 23 of 23.
-  - These H3 and LTX results were measured on the peak only, before e46643aa; their rerun with the pool and
-    the card split is Remaining work 8.
+  - **Rerun with e46643aa (peak AND pool, zero tolerance, split by card), 2026-12-16:** H3 DiT 19 of 19
+    held-out sizes ok (fl2va 11 of 11 to the byte with 11,000 of 152,592 allocations workspaces from the
+    trace; ref2va 7 of 8 to the byte, the 8th +10.4 MiB on both peak and pool, inside the bar; all cuda0, the
+    5090). LTX DiT **1,568 of 1,568 to the byte on peak and pool** (98 structures at 15 or 17 sizes on cuda1,
+    the 5080: the card split gives each structure fewer sizes than the earlier 24, and every one still
+    passes).
   - **Small groups (5-7 sizes):** LTX VAE decode's later traces gave two predictions over the bar (+40.8 and
     +98.4 MiB, over, so safe, but outside 32 MiB). H3 audio decode (5 sizes) gave one prediction 146.3 MiB
     UNDER after the symbols were widened (it was 5 of 5 exact before): with more candidate symbols and only 4
@@ -262,8 +267,8 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    Glucose test config that allows them; the tagger's seat sizing must open the trace scope. Then every
    question on them. Whether any burrow serves Z-Image decides whether it needs a template at all.
 7. **Code audit** of commit 04269546: DONE (see item 1); its minor findings fixed in 6716034f.
-8. **Reruns with the corrected tools:** `qc` on H3 and LTX with the pool compared and the card split
-   (e46643aa); `qa`, `qsim`, `qdet` and `qfix` over all 610 traces; H3 audio decode and LTX VAE decode's
+8. **Reruns with the corrected tools:** `qc` on H3 and LTX with the pool and the card split: DONE (Q-C);
+   `qsim` over all 610: DONE (4,396 of 4,396 exact); `qa`, `qdet` and `qfix` over all 610: running; H3 audio decode and LTX VAE decode's
    later traces (5-7 sizes today: one 146 MiB under, two over the bar) traced at 8 or more sizes and settled.
 9. **Step counts and samplers:** the sets run 1-2 steps; trace SDXL, Anima and MOSS at prod's 20/30/40/50
    steps with each sampler class and cache interval, and video at 8, and confirm loop skipping (Q-D) and
@@ -1221,7 +1226,7 @@ prefer one op (a substring) at a time, which takes seconds to minutes.
 | `qsim` | The replica of the engine's Meta allocator (512 alignment, best-fit graph-pool slots) reproduces each trace's peak and pool | equal to the byte on every trace | 420 of 420 |
 | `qdet` | The same stage at the same sizes gives the same trace | identical within one card model | 61 of 86 pairs identical; all 25 differences are 5080 vs 5090 |
 | `qb` | Within one structure seen at 4 or more sizes, every dimension of every allocated tensor is a formula in §5.1's language | everything fits except library byte workspaces (§5.5) | 100% for SDXL denoise, H3 DiT, LTX DiT/connect/VAE, H3 audio, MOSS VAE/text (Q-B); tiled decodes not yet measurable |
-| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peak AND pool (zero tolerance). Groups by card; groups under 5 sizes and empty traces are not judged, 5-7 sizes are printed "indicative". Library byte workspaces are taken from the trace and counted. `--why` lists mispredicted allocations | never under, at most 32 MiB over, at 8 or more sizes | SDXL denoise 12 of 12 to the byte, peak and pool; H3 DiT 11 of 11 and LTX DiT 1,176 of 1,176 on the peak (pool rerun: Remaining work 8) |
+| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peak AND pool (zero tolerance). Groups by card; groups under 5 sizes and empty traces are not judged, 5-7 sizes are printed "indicative". Library byte workspaces are taken from the trace and counted. `--why` lists mispredicted allocations | never under, at most 32 MiB over, at 8 or more sizes | to the byte on peak and pool: SDXL denoise 12 of 12, H3 DiT fl2va 11 of 11 (ref2va 7 of 8, the 8th +10.4 MiB), LTX DiT 1,568 of 1,568 |
 | `qfix` | Exact loop skipping: the allocator state settles after 1-3 passes, and skipping the rest gives the same peak and pool | 0 "SKIP CHANGED THE RESULT" | 0 failures on every op; prints the share of events still replayed |
 | `qd`, `ql` | Earlier loop reports | (superseded by `qfix`: `ql`'s two-pass column cut passes by age and is invalid) | |
 | `dump` | Writes the largest trace of each named file as events for `evalbench` | | |

@@ -127,6 +127,8 @@ public:
     // object: any attempt to materialize through it throws, so a helper that
     // secretly reads bytes fails loudly here rather than reading a null base.
     const SafetensorsFile& header() const { return *hdr(); }
+    // The same header as a shared handle (an identity that outlives the call: plan::layout_of memoizes on it).
+    std::shared_ptr<const SafetensorsFile> header_handle() const { return hdr(); }
 
     // Execution only: obtain the already-prepared selected storage. This
     // cannot reopen, hash or stat a source. The active stage owns its lifetime.

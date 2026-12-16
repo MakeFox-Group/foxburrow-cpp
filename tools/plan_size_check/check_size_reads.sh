@@ -5,8 +5,11 @@
 set -euo pipefail
 build="$1"; query="$2"; source="$3"; headers="${4:-}"
 if [ -n "$headers" ]; then
+    case "$headers" in *'"'*) echo "plan size check: a header regex cannot hold a double quote" >&2; exit 1;; esac
+    # (escaped for sed's replacement text: \, & and the # delimiter are special there)
+    replacement="$(printf '%s' "$headers" | sed -e 's/[\\&#]/\\&/g')"
     scratch="$(mktemp)"; trap 'rm -f "$scratch"' EXIT
-    sed "s#isExpansionInMainFile()#anyOf(isExpansionInMainFile(), isExpansionInFileMatching(\"${headers}\"))#g" \
+    sed "s#isExpansionInMainFile()#anyOf(isExpansionInMainFile(), isExpansionInFileMatching(\"${replacement}\"))#g" \
         "$query" > "$scratch"
     query="$scratch"
 fi

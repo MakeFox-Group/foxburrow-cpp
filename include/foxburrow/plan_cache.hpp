@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -66,6 +67,16 @@ public:
 private:
     std::uint64_t h_ = 0xcbf29ce484222325ULL;
 };
+
+// A layout hash worked out once per owner object and remembered while the owner lives (keyed by its address and
+// `what`, checked through a weak reference: a freed owner's address reused by another object is recomputed).
+// For hashes over immutable things (a header, host weights, a prepared representation) that a placement pass
+// would otherwise redo on every call: a UNet layout costs a module build.
+std::uint64_t memo_layout(const std::shared_ptr<const void>& owner, std::string_view what,
+                          const std::function<std::uint64_t()>& compute);
+// A weights file's (header) or host weights' layout, through memo_layout. An empty handle: the empty hash.
+std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header);
+std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights);
 
 // A job size as the trace reads it back (PlanRequest::size).
 struct PlanSize {

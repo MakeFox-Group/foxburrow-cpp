@@ -137,6 +137,42 @@ std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim
     return out;
 }
 
+std::uint64_t memo_layout(const std::shared_ptr<const void>& owner, std::string_view what,
+                          const std::function<std::uint64_t()>& compute) {
+    if (!owner) return compute();
+    struct Entry { std::weak_ptr<const void> owner; std::uint64_t value = 0; };
+    static std::mutex mu;
+    static std::unordered_map<std::string, Entry> entries;
+    auto key = std::to_string(reinterpret_cast<std::uintptr_t>(owner.get())) + ":" + std::string(what);
+    {
+        std::lock_guard lock(mu);
+        if (const auto it = entries.find(key); it != entries.end() && it->second.owner.lock() == owner)
+            return it->second.value;
+    }
+    const auto value = compute();   // (outside the lock: a module build; two racing callers agree)
+    std::lock_guard lock(mu);
+    if (entries.size() >= 1024)
+        std::erase_if(entries, [](const auto& e) { return e.second.owner.expired(); });
+    entries.insert_or_assign(std::move(key), Entry{owner, value});
+    return value;
+}
+
+std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header) {
+    return memo_layout(header, "header", [&] {
+        LayoutHash h;
+        if (header) h.add(*header);
+        return h.value();
+    });
+}
+
+std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights) {
+    return memo_layout(weights, "weights", [&] {
+        LayoutHash h;
+        if (weights) h.add(*weights);
+        return h.value();
+    });
+}
+
 void LayoutHash::add(std::string_view name, std::uint64_t value) {
     const auto mix = [&](std::uint64_t v) { h_ = (h_ ^ v) * 0x100000001b3ULL; };
     for (const char c : name) mix(static_cast<unsigned char>(c));
@@ -288,17 +324,19 @@ public:
         return templates_.put(key, std::move(e));
     }
 
-    std::optional<Memo> memo(const std::string& key) {
+    // `untemplated`: a request that is never templated (PlanRequest::templated false) keeps its answers apart,
+    // so keys that are unique per job (a digest of a request's text) never evict another family's memo.
+    std::optional<Memo> memo(const std::string& key, bool untemplated = false) {
         std::lock_guard lock(mu_);
-        const auto* hit = memo_.find(key);
+        const auto* hit = (untemplated ? untemplated_memo_ : memo_).find(key);
         if (!hit) return std::nullopt;
         ++stats_.memo_hits;
         return *hit;
     }
 
-    void remember(const std::string& key, Memo memo) {
+    void remember(const std::string& key, Memo memo, bool untemplated = false) {
         std::lock_guard lock(mu_);
-        memo_.put(key, std::move(memo));
+        (untemplated ? untemplated_memo_ : memo_).put(key, std::move(memo));
     }
 
     // One build per key at a time: a caller asking for what another is building waits for it.
@@ -341,7 +379,7 @@ public:
             std::lock_guard lock(mu_);
             s = stats_;
             s.keys = templates_.size();
-            s.memo_entries = memo_.size();
+            s.memo_entries = memo_.size() + untemplated_memo_.size();
             entries.reserve(templates_.size());
             templates_.for_each([&](const std::string&, const std::shared_ptr<TemplateEntry>& e) { entries.push_back(e); });
         }
@@ -359,6 +397,7 @@ private:
     LruMap<std::string, std::shared_ptr<TemplateEntry>> templates_{kTemplateEntries};
     std::unordered_map<std::string, std::weak_ptr<TemplateEntry>> held_;   // every entry still alive
     LruMap<std::string, Memo> memo_{kMemoEntries};
+    LruMap<std::string, Memo> untemplated_memo_{kMemoEntries / 4};
 };
 
 std::string bindings_text(const std::vector<std::int64_t>& bindings) {
@@ -468,8 +507,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         const auto m = std::max<std::int64_t>(1, s.modulus);
         exact = v < s.lo || v > s.hi || floor_mod(v, m) != floor_mod(s.residue, m);
     }
-    auto entry = cache.entry(key);
-    {
+    // (an untemplated key has no template: no entry, no store read)
+    const bool untemplated = !request.templated;
+    auto entry = untemplated ? nullptr : cache.entry(key);
+    if (entry) {
         std::lock_guard lock(entry->mu);
         if (!entry->loaded) {
             entry->loaded = true;
@@ -487,7 +528,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         bool built_here = false;
         auto plans = cache.once<std::vector<StageResourcePlan>>(cache.exact_flights, memo_key, [&] {
             // (a templated answer of the same bindings is not exact; a full trace's is)
-            if (auto memo = cache.memo(memo_key); memo && (memo->generation == 0 || memo->traced)) {
+            if (auto memo = cache.memo(memo_key, untemplated); memo && (memo->generation == 0 || memo->traced)) {
                 {
                     std::lock_guard lock(cache.mu_);
                     ++cache.stats_.exact_hits;
@@ -495,7 +536,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 return memo->plans;
             }
             auto built = exact_trace(request);
-            cache.remember(memo_key, Memo{0, built, 0, true});
+            cache.remember(memo_key, Memo{0, built, 0, true}, untemplated);
             built_here = true;
             return built;
         });

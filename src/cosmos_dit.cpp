@@ -51,10 +51,9 @@ torch::Tensor cosmos_apply_rope_split_half(const torch::Tensor& x,
                                            const torch::Tensor& sin) {
     const auto orig = x.scalar_type();
     auto xf = x.to(torch::kFloat32);
-    auto rot = rotate_half(xf);
     auto c = cos.to(torch::kFloat32).unsqueeze(0).unsqueeze(2);   // [1, L, 1, Dh]
     auto s = sin.to(torch::kFloat32).unsqueeze(0).unsqueeze(2);
-    return (xf * c + rot * s).to(orig);
+    return apply_split_half_rope(xf, c, s).to(orig);
 }
 
 // Affine-free LayerNorm — shared with the Z-Image S3 DiT via dit_common. The unused

@@ -142,9 +142,7 @@ std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind compon
 
 // A weights file's layout in the key (names, shapes, dtypes: never its contents or label).
 void key_layout(plan::PlanKey& key, std::string_view name, const ModelSource& source) {
-    plan::LayoutHash h;
-    if (source) h.add(source.header());
-    key.layout(name, h.value());
+    key.layout(name, source ? plan::layout_of(source.header_handle()) : plan::LayoutHash{}.value());
 }
 
 // A templated input: a Meta tensor sized by the declared sizes (checked against the job's tensor).
@@ -487,9 +485,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     key_layout(key, "dit", prepared->bundle.primary);
     key.count("loras", static_cast<std::int64_t>(prepared->loras.size()));
     for (std::size_t i = 0; i < prepared->loras.size(); ++i) {
-        plan::LayoutHash h;
-        h.add(*prepared->loras[i].first);
-        key.layout("lora." + std::to_string(i), h.value());
+        key.layout("lora." + std::to_string(i), plan::layout_of(prepared->loras[i].first));
         key.flag("lora." + std::to_string(i) + ".zero", prepared->loras[i].second == 0.0f);
     }
     key_layout(key, "adaln_curve_grid", prepared->bundle.h3_adaln_curve_grid);

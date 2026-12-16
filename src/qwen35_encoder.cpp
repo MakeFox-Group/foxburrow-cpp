@@ -242,7 +242,7 @@ torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, tor
             const auto rope = [&](const torch::Tensor& t) {
                 auto rot = t.narrow(-1, 0, rotary);
                 auto rest = t.narrow(-1, rotary, config.head_dim - rotary);
-                return torch::cat({rot * cosine + rotate_half(rot) * sine, rest}, -1);
+                return torch::cat({apply_split_half_rope(rot, cosine, sine), rest}, -1);
             };
             q = rope(q);
             k = rope(k);

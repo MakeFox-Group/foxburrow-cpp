@@ -676,18 +676,30 @@ set(FB_PLAN_CHECKED_SOURCES
     src/qwen3_encoder.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
-# (a regex of their paths for clang-query's isExpansionInFileMatching).
-set(FB_PLAN_CHECKED_HEADERS "include/foxburrow/no_init_layers\\.hpp")
+# (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).
+set(FB_PLAN_CHECKED_HEADERS
+    include/foxburrow/no_init_layers.hpp
+)
 # AUTO: runs where clang-query is installed, warns where it is not. ON: a host without it fails to configure
 # (the dev host's builds set ON, so the check can never be silently off there).
 set(FB_PLAN_SIZE_CHECK AUTO CACHE STRING "S1 plan size check: ON, OFF or AUTO")
+set_property(CACHE FB_PLAN_SIZE_CHECK PROPERTY STRINGS ON OFF AUTO)
+string(TOUPPER "${FB_PLAN_SIZE_CHECK}" FB_PLAN_SIZE_CHECK)
+if(NOT FB_PLAN_SIZE_CHECK MATCHES "^(ON|OFF|AUTO)$")
+    message(FATAL_ERROR "FB_PLAN_SIZE_CHECK must be ON, OFF or AUTO, not '${FB_PLAN_SIZE_CHECK}'")
+endif()
 find_program(FB_CLANG_QUERY clang-query)
 if(FB_PLAN_SIZE_CHECK STREQUAL "ON" AND NOT FB_CLANG_QUERY)
     message(FATAL_ERROR "FB_PLAN_SIZE_CHECK=ON but clang-query is not installed (clang-tools-extra)")
 endif()
 if(FB_CLANG_QUERY AND NOT FB_PLAN_SIZE_CHECK STREQUAL "OFF")
     set(_fb_plan_stamps "")
-    string(REPLACE ";" "|" _fb_header_regex "${FB_PLAN_CHECKED_HEADERS}")
+    set(_fb_header_paths "")
+    foreach(_fb_header ${FB_PLAN_CHECKED_HEADERS})
+        list(APPEND _fb_header_paths ${CMAKE_SOURCE_DIR}/${_fb_header})
+    endforeach()
+    string(REPLACE "." "\\." _fb_header_regex "${FB_PLAN_CHECKED_HEADERS}")
+    string(REPLACE ";" "|" _fb_header_regex "${_fb_header_regex}")
     foreach(_fb_source ${FB_PLAN_CHECKED_SOURCES})
         string(REPLACE "/" "_" _fb_name ${_fb_source})
         set(_fb_stamp ${CMAKE_BINARY_DIR}/plan_size_check/${_fb_name}.stamp)
@@ -700,6 +712,7 @@ if(FB_CLANG_QUERY AND NOT FB_PLAN_SIZE_CHECK STREQUAL "OFF")
             DEPENDS ${CMAKE_SOURCE_DIR}/${_fb_source}
                     ${CMAKE_SOURCE_DIR}/tools/plan_size_check/size_reads.query
                     ${CMAKE_SOURCE_DIR}/tools/plan_size_check/check_size_reads.sh
+                    ${_fb_header_paths}
             COMMENT "plan size check (S1): ${_fb_source}"
             VERBATIM)
         list(APPEND _fb_plan_stamps ${_fb_stamp})

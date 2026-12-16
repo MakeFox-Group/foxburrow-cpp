@@ -128,10 +128,13 @@ void key_prepared_inpaint(plan::PlanKey& key, const GenerateParams& request) {
 }
 
 // The SDXL VAE's layout: the names, shapes and dtype of the tensors the module binds (never the contents).
+// (each source's hash remembered while it lives: plan::layout_of)
 std::uint64_t sdxl_vae_layout(const PreparedSdxlWeights& prepared) {
     plan::LayoutHash h;
-    if (!prepared.embedded_vae && prepared.verified_vae_source) h.add(prepared.verified_vae_source.header());
-    else if (prepared.checkpoint && prepared.checkpoint->vae) h.add(*prepared.checkpoint->vae);
+    if (!prepared.embedded_vae && prepared.verified_vae_source)
+        h.add("source", plan::layout_of(prepared.verified_vae_source.header_handle()));
+    else if (prepared.checkpoint && prepared.checkpoint->vae)
+        h.add("source", plan::layout_of(std::shared_ptr<const Weights>(prepared.checkpoint->vae)));
     else throw std::logic_error("VAE planning preceded prepared source metadata");
     h.add("dtype", static_cast<std::uint64_t>(prepared.vae_dtype));
     return h.value();
@@ -226,6 +229,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             (void)plan_request.size("height", height);
             (void)plan_request.size("tile", tile);
             (void)plan_request.size("batch", batch);
+            // (the full-res paste-back scales by the decoded size over the request's)
+            (void)plan_request.size("request_width", request.width);
+            (void)plan_request.size("request_height", request.height);
             // The source: a bus latent keeps its strides on the same card (cross-card transport makes it
             // contiguous); a prepared CPU picture; or the hires pass's HWC bytes of width x height.
             torch::Tensor source;
@@ -238,7 +244,8 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             key.flag("local", local);
             if (source.defined()) {
                 (void)plan_request.tensor("source", source);
-                if (local && !source.is_contiguous())
+                // (a copy to Meta keeps the strides, local or not: they pick the convolution's memory format)
+                if (!fb::is_contiguous(source))
                     for (std::int64_t d = 0; d < source.dim(); ++d)
                         key.count("source.stride." + std::to_string(d), fb::stride(source, d).value());
             }
@@ -565,10 +572,8 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     // The encoders' layouts and dtype, whether the stack is baked, which alternatives exist, and the prompts'
     // structure: every chunk is 77 tokens, so the structure is the chunk counts and, per chunk, whether it
     // carries textual-inversion overrides and whether its emphasis reads the token rows. Never the text.
-    plan::LayoutHash left, right;
-    left.add(*prepared.checkpoint->clip_l);
-    right.add(*prepared.checkpoint->clip_g);
-    key.layout("clip_l", left.value()).layout("clip_g", right.value());
+    key.layout("clip_l", plan::layout_of(std::shared_ptr<const Weights>(prepared.checkpoint->clip_l)))
+       .layout("clip_g", plan::layout_of(std::shared_ptr<const Weights>(prepared.checkpoint->clip_g)));
     key.count("dtype", static_cast<std::int64_t>(prepared.inference_dtype));
     key.flag("complete", prepared.baked || prepared.stack.empty());
     const bool streamed = runtime_tuning().stream_always("sdxl_clip");
@@ -648,7 +653,15 @@ namespace foxburrow {
 namespace {
 // Every SdxlTuning field picks code or a weights representation: all of them are in the key. A field added to
 // the struct fails this assertion until it is keyed below.
-static_assert(sizeof(SdxlTuning) == 24, "a new SdxlTuning field must be added to key_sdxl_tuning");
+// Its field count: an aggregate takes at most as many initialisers as it has fields, so a new field of any type
+// trips this (a sizeof check missed a bool landing in padding: audit 5).
+struct AnyField { template <class T> operator T() const; };
+template <class T, class... A> concept BraceInitialisable = requires { T{std::declval<A>()...}; };
+static_assert(BraceInitialisable<SdxlTuning, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField,
+                                 AnyField, AnyField, AnyField, AnyField, AnyField> &&
+              !BraceInitialisable<SdxlTuning, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField,
+                                  AnyField, AnyField, AnyField, AnyField, AnyField, AnyField>,
+              "a new SdxlTuning field must be added to key_sdxl_tuning (and this count of 12)");
 void key_sdxl_tuning(plan::PlanKey& key, const SdxlTuning& t) {
     key.flag("fp8", t.fp8_enabled).flag("fp8_per_channel", t.fp8_per_channel)
        .flag("fp8_protect_ffn_down", t.fp8_protect_ffn_down)
@@ -663,6 +676,17 @@ SDXLUNet sdxl_unet_shape(const PreparedSdxlWeights& prepared) {
     return prepared.unet_blocks
         ? make_sdxl_unet_shape(*prepared.unet_blocks, prepared.inference_dtype, prepared.unet_tuning)
         : make_sdxl_unet_shape(*prepared.unet_representation, prepared.inference_dtype, prepared.unet_tuning);
+}
+
+// The UNet's layout hash: a module build (sdxl_unet_shape), so worked out once per representation, dtype and
+// tuning and remembered while the representation lives (every placement pass asks for it: audit 5).
+std::uint64_t sdxl_unet_layout_hash(const PreparedSdxlWeights& prepared) {
+    plan::PlanKey tuning("sdxl", "unet_layout", -1, 0);
+    tuning.count("dtype", static_cast<std::int64_t>(prepared.inference_dtype));
+    key_sdxl_tuning(tuning, prepared.unet_tuning);
+    const std::shared_ptr<const void> owner = prepared.unet_blocks
+        ? std::shared_ptr<const void>(prepared.unet_blocks) : std::shared_ptr<const void>(prepared.unet_representation);
+    return plan::memo_layout(owner, tuning.text(), [&] { return sdxl_unet_layout(sdxl_unet_shape(prepared)).hash; });
 }
 }
 
@@ -689,9 +713,12 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     // The weights: the UNet's layout (every SDXL UNet of one layout runs the same kernels on the same shapes,
     // whatever checkpoint or baked LoRA stack fills it: maltose 2026-09-21 built 1,590 plans for 310 reuses
     // keyed on contents), its representation settings, the checkpoint markers the request inherits.
-    key.layout("unet", sdxl_unet_layout(sdxl_unet_shape(prepared)).hash);
+    key.layout("unet", sdxl_unet_layout_hash(prepared));
     key.count("dtype", static_cast<std::int64_t>(prepared.inference_dtype));
     key_sdxl_tuning(key, prepared.unet_tuning);
+    // (the UNet's forward reads these two from the live settings, not the snapshot: unet.cpp)
+    key.flag("live_sage", runtime_tuning().sdxl.sage_enabled)
+       .flag("live_fp8_conv_probe", runtime_tuning().sdxl.fp8_conv_probe);
     const bool v_pred = request.prediction == PredictionType::VPrediction
         || (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred);
     key.count("prediction", static_cast<std::int64_t>(request.prediction)).flag("v_pred", v_pred);
@@ -899,7 +926,7 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
     (void)card;   // (every card is worked out, not only the one whose plan build asked)
     const auto text_weight = conditioning.by_text.size();
     const auto architecture = [prepared] {
-        return std::to_string(sdxl_unet_layout(sdxl_unet_shape(*prepared)).hash) + ":"
+        return std::to_string(sdxl_unet_layout_hash(*prepared)) + ":"
              + std::to_string(static_cast<int>(prepared->inference_dtype));
     };
     // THE FIRST PASS AND THE HIRES PASS, each with its own figure. A hires

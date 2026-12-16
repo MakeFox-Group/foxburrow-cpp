@@ -264,20 +264,26 @@ def symbols_of(header, job):
     import re as _re
     return own + [int(v) for v in _re.findall(r"\d+", header.get("inputs", ""))]
 
-def load_jobs():
-    import json
-    fixture = pathlib.Path(__file__).parent.parent / "fb_plan_paths.jsonl"
-    return [json.loads(l) for l in fixture.read_text().splitlines() if l.strip()]
+_runs = {}
+def job_of(path):
+    """The job a trace came from: its name is testset-<run>-<index>..., and each test-set run records the
+    jobs it ran, in order, in logs/testset/<run>/selected_jobs.jsonl."""
+    import json, re as _re
+    m = _re.match(r"testset-([0-9a-f]+)-(\d+)", path.name)
+    if not m: return {}
+    if m[1] not in _runs:
+        f = trace_dir.parent / "testset" / m[1] / "selected_jobs.jsonl"
+        _runs[m[1]] = [json.loads(l) for l in f.read_text().splitlines() if l.strip()] if f.exists() else []
+    jobs = _runs[m[1]]
+    return jobs[int(m[2])] if int(m[2]) < len(jobs) else {}
 
 def qc():
     import re as _re
-    jobs = load_jobs()
     groups = collections.defaultdict(list)     # (model, op, position, signature) -> [(symbols, trace)]
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
         if only and only not in path.name: continue
-        m = _re.match(r"testset-[0-9a-f]+-(\d+)", path.name)
-        job = jobs[int(m[1])] if m and int(m[1]) < len(jobs) else {}
+        job = job_of(path)
         for header, traces in parse(path):
             for position, t in enumerate(traces):
                 if t.peak is None: continue
@@ -336,13 +342,11 @@ def qb():
     """Q-B: within each structure (one op, one trace position, one structure) seen at >= 4 sizes, is every
     dimension of every allocation's tensor a formula of the sizes (fit_value on ALL sizes)?"""
     import re as _re
-    jobs = load_jobs()
     groups = collections.defaultdict(list)
     for path in sorted(trace_dir.glob("*.trace")):
         op = op_of(path)
         if only and only not in path.name: continue
-        m = _re.match(r"testset-[0-9a-f]+-(\d+)", path.name)
-        job = jobs[int(m[1])] if m and int(m[1]) < len(jobs) else {}
+        job = job_of(path)
         for header, traces in parse(path):
             for position, t in enumerate(traces):
                 if t.peak is None: continue

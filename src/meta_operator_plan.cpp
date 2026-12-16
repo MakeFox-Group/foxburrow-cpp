@@ -31,6 +31,12 @@
 
 namespace foxburrow {
 namespace {
+// A temporary an operator makes inside itself, contiguous at `sizes` (no output: R2 explains it by its layout,
+// as convolution's normalising copies are).
+void explain_scratch(const at::Tensor& tensor, const plan::Shape& sizes) {
+    if (auto* trace = plan::PlanTrace::active())
+        trace->explain_internal(tensor, plan::Layout{sizes, plan::contiguous_strides(sizes), plan::Dim(0)});
+}
 const at::Tensor& resize_meta(const at::Tensor& input, c10::SymIntArrayRef shape,
                              std::optional<at::MemoryFormat> memory_format) {
     auto storage = input.storage();
@@ -58,10 +64,7 @@ at::Tensor pow_scalar_meta(const at::Scalar& base, const at::Tensor& exponent) {
         // redispatches to Tensor_Tensor. The stock Meta kernel stops after
         // the output; even that missing scalar changes later best-fit reuse.
         const auto scalar = at::native::wrapped_scalar_tensor(base, exponent.device());
-        // (one element whatever the job: explained as the constant it is, no output's storage)
-        if (auto* trace = plan::PlanTrace::active())
-            trace->explain_internal(scalar, plan::Layout{plan::constant_shape(scalar.sizes().vec()),
-                                                         plan::constant_shape(scalar.strides().vec()), plan::Dim(0)});
+        explain_scratch(scalar, {});   // (one element whatever the job)
         at::pow_out(output, scalar, exponent);
     }
     return output;
@@ -121,6 +124,7 @@ at::Tensor& abs_out_meta(const at::Tensor& input, at::Tensor& output) {
                     "absolute value cannot cast its result to the output dtype");
         auto intermediate = at::empty({0}, input.options());
         auto iterator = at::TensorIterator::unary_op(intermediate, input);
+        explain_scratch(intermediate, fb::shape(input));
         at::native::resize_output(output, intermediate.sizes());
         output.copy_(at::real(intermediate));
     } else {
@@ -165,11 +169,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_meta(
     if (n != 0) {
         const bool low_precision = input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16;
         const auto accumulation = input.options().dtype(low_precision ? at::kFloat : input.scalar_type());
+        const auto in = fb::shape(input);   // ([N, C, ...]: the batch and channels as the trace has them)
         auto mean_acc = low_precision ? at::empty(mean.sizes(), accumulation) : mean;
         auto rstd_acc = low_precision ? at::empty(rstd.sizes(), accumulation) : rstd;
+        if (low_precision) {
+            explain_scratch(mean_acc, {in[0], plan::Dim(groups)});
+            explain_scratch(rstd_acc, {in[0], plan::Dim(groups)});
+        }
         if (spatial != 1 && (gamma.defined() || beta.defined())) {
             auto a = at::empty({n, c}, accumulation);
             auto b = at::empty({n, c}, accumulation);
+            explain_scratch(a, {in[0], in[1]});
+            explain_scratch(b, {in[0], in[1]});
         }
     }
     fb::count_work(fb::Dim(0), 1);
@@ -192,6 +203,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_meta(
     const auto contiguous = input.contiguous();
     const auto gamma = affine_weight.defined() ? affine_weight.contiguous() : at::Tensor();
     const auto beta = affine_bias.defined() ? affine_bias.contiguous() : at::Tensor();
+    if (!contiguous.is_same(input)) explain_scratch(contiguous, fb::shape(input));
+    if (gamma.defined() && !gamma.is_same(affine_weight)) explain_scratch(gamma, plan::constant_shape(gamma.sizes().vec()));
+    if (beta.defined() && !beta.is_same(affine_bias)) explain_scratch(beta, plan::constant_shape(beta.sizes().vec()));
     auto output = at::empty_like(contiguous, {}, at::MemoryFormat::Contiguous);
     const auto options = input.options().dtype(at::toAccumulateType(input.scalar_type(), true));
     auto mean = at::empty({rows}, options);
@@ -228,7 +242,10 @@ at::Tensor reflection_pad2d_meta(const at::Tensor& input, c10::SymIntArrayRef pa
                 "reflection_pad2d output dimensions are invalid");
     // Installed CUDA creates the contiguous output before normalizing input.
     auto output = at::empty(shape, input.options(), at::MemoryFormat::Contiguous);
-    if (output.numel()) { auto contiguous = input.contiguous(); }
+    if (output.numel()) {
+        auto contiguous = input.contiguous();
+        if (!contiguous.is_same(input)) explain_scratch(contiguous, fb::shape(input));
+    }
     return output;
 }
 at::Tensor index_select_meta(const at::Tensor& input, std::int64_t dim,

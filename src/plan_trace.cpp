@@ -457,6 +457,7 @@ bool PlanTrace::has_layout(const at::Tensor& tensor) const { return find_entry(*
 void PlanTrace::set_layout(const at::Tensor& tensor, Layout layout) { set_entry(*state_, tensor, std::move(layout)); }
 
 void PlanTrace::explain_internal(const at::Tensor& tensor, Layout layout) {
+    if (recording_state != state_) return;   // (paused: the temporary is not this trace's)
     if (!same_values(layout.sizes, tensor.sizes()) || !same_values(layout.strides, tensor.strides()))
         return fail("plan: an internal temporary's declared layout is not the tensor's");
     if (const auto id = detail::traced_allocation_id(tensor)) {
@@ -749,6 +750,9 @@ Dim RuleCall::dim_argument(std::size_t i) {
         if (it->op != op || it->position != static_cast<int>(i)) continue;
         if (it->dim.traced_value() != value)
             throw RuleUnsupported("the size stashed for argument " + std::to_string(i) + " is not its value");
+        for (auto other = std::next(it); other != stashed_dims.end(); ++other)
+            if (other->op == op && other->position == it->position)
+                throw RuleUnsupported("two sizes stashed for argument " + std::to_string(i));
         Dim d = it->dim;
         stashed_dims.erase(it);
         return d;

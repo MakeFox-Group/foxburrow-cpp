@@ -882,6 +882,14 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   template; the Meta path's entry 0 records the traced backend's own tensors). To investigate on glucose.
   (f) traced_plan pointers of H3 and SDXL CLIP drafts pointed at lambda locals compared after the trace
   returned: their plans now live in a deque until plan_stage returns.
+- 12-16 audit of the testset-2 fixes: the Meta kernels' own temporaries are explained by their layouts through
+  one helper (explain_scratch, meta_operator_plan.cpp): group norm's fp32 accumulators [N, groups] and affine
+  scratch [N, C] (every fp16/bf16 GroupNorm failed R2: the VAEs, the SDXL UNet), layer norm's and reflection
+  pad's contiguous copies, complex abs's intermediate, pow's scalar. explain_internal does nothing while the
+  trace is paused. A positional stash with a second entry for its argument fails the rule (a stale stash
+  never silently wins). KNOWN LIMIT (unchanged): a template traced where a resized-from-empty size is 0 (an
+  arange of a symbol at 0) lacks the replacement allocation; S3 keeps 0 and 1 out of the symbols, so only a
+  derived expression at 0 reaches it, and R4 sees the nonzero-count difference whenever it verifies.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

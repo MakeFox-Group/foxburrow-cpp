@@ -340,16 +340,16 @@ namespace {
 class ClipStorageTrace {
 public:
     std::size_t block_resident_bytes = 0, block_initial_upload = 0, block_stage_upload = 0;
-    ClipStorageTrace(StageResourcePlan& plan, const PreparedSdxlWeights& prepared, const Gpu& card)
-        : plan(plan), dtype(prepared.inference_dtype), card(card),
+    ClipStorageTrace(StageResourcePlan& plan, const PreparedSdxlWeights& prepared)
+        : plan(plan), dtype(prepared.inference_dtype),
           left(*prepared.checkpoint->clip_l), right(*prepared.checkpoint->clip_g) {
         register_clip(false);
         register_clip(true);
     }
     ResourceLiveness memory{true};
+    // (the work counted as operator uses, fb::count_work, under the MetaOperatorPlanningScope of `plan`)
     PlannedValue pointwise(const PlannedValue& input) {
-        ++plan.operator_invocations;
-        plan.compute_operations += ResourceLiveness::bytes(input.shape, c10::kByte);
+        fb::count_work(plan::product(input.shape), 1);
         return memory.like(input);
     }
     PlannedValue norm(const PlannedValue& input, const Weights&, const std::string&) {
@@ -357,25 +357,23 @@ public:
         const auto rows = input.shape[0] * input.shape[1];
         const auto mean = memory.tensor({rows}, c10::kFloat);
         const auto rstd = memory.tensor({rows}, c10::kFloat);
-        ++plan.operator_invocations;
-        plan.compute_operations += ResourceLiveness::bytes(input.shape, c10::kByte) * 8.0;
+        fb::count_work(plan::product(input.shape) * 8, 1);
         return result;
     }
     PlannedValue linear(const PlannedValue& input, const Weights& weights, const std::string& name,
                          bool fused = false) {
         const auto& shape = weight(weights, name + (fused ? "_weight" : ".weight"));
-        if (shape.size() != 2 || shape[1] != input.shape.back())
+        if (shape.size() != 2 || shape[1] != input.shape.back().traced_value())
             throw std::logic_error("CLIP linear representation mismatch: " + name);
         auto out_shape = input.shape;
-        out_shape.back() = shape[0];
+        out_shape.back() = plan::Dim(shape[0]);
         auto output = memory.tensor(out_shape, dtype);
-        ++plan.operator_invocations;
-        plan.compute_operations += ResourceLiveness::bytes(out_shape, c10::kByte) * shape[1] * 2.0;
+        fb::count_work(plan::product(out_shape) * (shape[1] * 2), 1);
         return output;
     }
     PlannedValue attention(const PlannedValue& input, const Weights& weights,
                            const std::string& name, bool g) {
-        const auto hidden = input.shape.back();
+        const auto hidden = input.shape.back().traced_value();
         const auto heads = hidden / 64;
         PlannedValue fused, q, k, v;
         if (g) {
@@ -386,23 +384,12 @@ public:
             k = linear(input, weights, name + ".k_proj");
             v = linear(input, weights, name + ".v_proj");
         }
-        AttentionGeometry geometry;
-        geometry.batch = 1; geometry.heads = geometry.kv_heads = heads;
-        geometry.query_tokens = geometry.key_tokens = input.shape[1];
-        geometry.query_width = geometry.value_width = 64;
+        AttentionGeometry geometry;   // (its flags; the sizes are the use's)
         geometry.dtype = dtype; geometry.causal = true;
-        geometry.normalize_inputs = false;
-        const auto selected = prepare_attention(card.cuda_index(), geometry);
-        plan.attention_plans.push_back(selected);
-        plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, selected->workspace_bytes());
-        ++plan.operator_invocations;
-        plan.compute_operations += 4.0 * heads * input.shape[1] * input.shape[1] * 64;
-        auto output = memory.like(input);
-        {
-            std::vector<PlannedValue> scratch;
-            for (const auto bytes : selected->storage_allocations())
-                scratch.push_back(memory.tensor({static_cast<std::int64_t>(bytes)}, c10::kByte));
-        }
+        // (the "attention" use, its output [1, H, T, 64] the size of the input, its storage held through the call)
+        const plan::Shape heads_major{1, heads, input.shape[1], 64};
+        auto output = simulated_attention(memory, geometry, heads_major, heads_major, heads_major);
+        output = memory.reshape(output, input.shape);
         output = memory.like(output); // transpose then contiguous
         return linear(output, weights, name + ".out_proj");
     }
@@ -458,18 +445,15 @@ public:
         const auto batch = memory.tensor({1}, c10::kLong);
         const auto selected = memory.tensor({1, hidden}, dtype);
         const auto pooled = memory.like(selected);
-        ++plan.operator_invocations;
-        plan.compute_operations += hidden * hidden * 2.0;
+        fb::count_work(plan::Dim(hidden * hidden * 2), 1);
         return {sequence, pooled};
     }
     PlannedValue emphasis(const PlannedValue& input, bool token_rows) {
         const auto weights = memory.tensor({input.shape[1]}, c10::kFloat);
         const auto fp32 = memory.cast(input, c10::kFloat);
-        const auto workspace = fp32_reduction_workspace(card.cuda_index(), input.shape, -1);
-        plan.library_workspace_bytes = std::max(plan.library_workspace_bytes, workspace);
         const auto reduce = [&] {
             const auto scalar = memory.tensor({}, c10::kFloat);
-            trace_reduction_storage(memory, card.cuda_index(), input.shape, -1, c10::kFloat);
+            simulated_reduction(memory, input.shape, -1, c10::kFloat);
         };
         reduce();
         auto weighted = pointwise(fp32);
@@ -477,9 +461,7 @@ public:
         if (token_rows) {
             // The token rows' sums (apply_emphasis reads them on the host).
             const auto rows = memory.tensor({input.shape[0], input.shape[1]}, c10::kFloat);
-            plan.library_workspace_bytes = std::max(plan.library_workspace_bytes,
-                fp32_reduction_workspace(card.cuda_index(), input.shape, 2));
-            trace_reduction_storage(memory, card.cuda_index(), input.shape, 2, c10::kFloat);
+            simulated_reduction(memory, input.shape, 2, c10::kFloat);
         }
         weighted = pointwise(weighted);
         if (dtype == c10::kHalf) {
@@ -564,7 +546,6 @@ private:
     }
     StageResourcePlan& plan;
     c10::ScalarType dtype;
-    const Gpu& card;
     const Weights& left;
     const Weights& right;
     int left_layers = 0, right_layers = 0;
@@ -620,8 +601,12 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     request.trace = [&](std::span<const plan::Dim>) {
         StageResourcePlan plan;
         plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
-        ClipStorageTrace trace(plan, prepared, card);
-        for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
+        ClipStorageTrace trace(plan, prepared);
+        {
+            // (its library operators and work as operator uses of `plan`: a hand-written plan's, §5.3)
+            MetaOperatorPlanningScope operators(card.cuda_index(), plan, static_cast<std::size_t>(INT64_MAX));
+            for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
+        }
         trace.memory.finish(plan, 0);   // (the conditioning is counted in the activation)
         plan.complete = prepared.baked || prepared.stack.empty();
         std::vector<plan::PlanDraft> alternatives;

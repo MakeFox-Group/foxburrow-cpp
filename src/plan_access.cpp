@@ -541,6 +541,15 @@ std::vector<ResourceLiveness::Value> ResourceLiveness::workspaces(std::span<cons
     return made;
 }
 
+void ResourceLiveness::finish(StageResourcePlan& plan, std::size_t output) const {
+    plan::PlanDraft draft;
+    draft.plan = plan;
+    finish(draft, plan::Dim(static_cast<std::int64_t>(output)));
+    const bool complete = plan.complete;
+    plan = std::move(draft.plan);
+    plan.complete = complete;
+}
+
 void ResourceLiveness::finish(plan::PlanDraft& draft, const plan::Dim& output) const {
     fb::finish_simulation(draft, state_->serial, kAlignment, state_->pool.capture(), state_->pool.peak(),
                           state_->pool.pool(), output);

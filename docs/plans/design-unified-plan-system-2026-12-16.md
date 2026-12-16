@@ -797,6 +797,30 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   rrdb_tile_grid in the trace recorded the same guards at another site). Verified, not changed: the last tile
   group's cell loop runs its traced length's count of narrow + in-place copy_ passes, which allocate nothing,
   so the recorded allocations follow the group's length formula alone (plan_chunks), as tiled_vae's do.
+- DONE (12-16) the hand-written plans on PlanTrace (the DESIGN entry above), every hand planner converted:
+  - PlanTrace: detail::on_planned_allocate records a simulation's tensor (its aligned bytes' formula, explained
+    by construction, in the simulation's own body; frees by the existing on_meta_free); note_workspace by
+    allocation id. MetaAllocationTraceScope::new_serial is the one serial counter both number bodies with.
+  - ResourceLiveness: plan::Shape values; every tensor recorded; workspaces(bytes) holds a library operator's
+    workspaces as the open use's (and charges library_workspace_bytes as MetaOperatorPlanningScope::workspaces
+    does); ONE finish (fb::finish_simulation and finish_trace share finish_body: activation = peak - output -
+    library, the library from the plan's uses in a template) for drafts and, via a draft, exact plans.
+    Accounting change (deliberate, the Meta path's): a hand plan's library workspace is now held in its
+    simulation and subtracted once, where before it was never simulated.
+  - simulated_attention (attention_plan.cpp), simulated_reduction (reduction_plan.cu: the kernel's steps walked
+    on paused Meta descriptors, each step's buffers held then freed, as replay_meta_storage),
+    simulated_convolution (meta_operator_plan.cpp, convolution_meta_impl's use) — the one way a hand plan
+    reaches a library operator; trace_reduction_storage removed (its last callers converted); work counted by
+    fb::count_work (a "work" use: a formula in a template) where plan.compute_operations was added by hand.
+  - Converted: qwen3 text (TextTrace), SDXL CLIP (ClipStorageTrace; its attention now funds the normalising
+    copies the native plan reserves — before, normalize_inputs=false left a non-contiguous run unfunded: it
+    threw), the tagger (templated: the grid's sides symbols with modulus 1; a side of 1 a key count). The
+    unused plan_sage_attention removed. The SDXL tiled-attention dominance probe (sdxl_resource_plan.cpp)
+    stays a direct prepare_attention: it compares, it plans nothing.
+  - PlanRequest::memoize (shared_model_plans' last argument): false for the tagger seat's sweep, which now
+    evaluates each grid from its key's template (a template's answer may exceed a trace's by up to 32 MiB:
+    a seat sized from traces could be short of the plans jobs get). Its cost (about 5,000 evaluations) is to
+    be measured on glucose; the old sweep traced them in about 640 ms.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -125,17 +125,13 @@ public:
     // the plan's library workspace at least, as MetaOperatorPlanningScope::workspaces (plan_access.cpp).
     std::vector<Value> workspaces(std::span<const std::size_t> bytes);
     std::size_t graph_pool_bytes() const noexcept { return state_->pool.pool(); }
-    // The one finish of a simulated plan (fb::finish_trace's for a traced one): `output` bytes of the peak are
-    // the stage's output, the rest its activation; the pool is the plan's reuse workspace. Library workspace is
-    // never simulated here: it is the plan's library_workspace_bytes alone.
-    void finish(StageResourcePlan& plan, std::size_t output) const {
-        plan.output_bytes = output;
-        plan.activation_bytes = state_->pool.peak() > output ? state_->pool.peak() - output : 0;
-        plan.workspace_reuse_bytes = state_->pool.pool();
-    }
-    // The same into a draft: expressions of this simulation's body (its Peak and Pool atoms) when a trace
-    // records, else numbers (defined in plan_access.cpp).
+    // The one finish of a simulated plan (fb::finish_simulation, finish_trace's): `output` bytes of the peak
+    // are the stage's output, the library workspace (its operators' workspaces, held in this simulation) the
+    // plan's library_workspace_bytes, the rest its activation; the pool is the plan's reuse workspace. Into a
+    // draft: expressions of this simulation's body (its Peak and Pool atoms) when a trace records, else numbers.
+    // Into a plan (an exact plan): the same numbers, its `complete` left as it was. (plan_access.cpp)
     void finish(plan::PlanDraft& draft, const plan::Dim& output) const;
+    void finish(StageResourcePlan& plan, std::size_t output) const;
     std::size_t peak_bytes() const noexcept { return state_->pool.peak(); }
 private:
     std::shared_ptr<State> state_ = std::make_shared<State>();

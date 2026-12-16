@@ -325,7 +325,7 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
                 if (!scale || ResourceLiveness::bytes(scale->shape, c10::kByte) != 1)
                     throw std::logic_error("diffusion text FP8 weight requires one prepared scalar scale");
                 ResourceLiveness conversion;
-                auto packed = conversion.tensor(tensor.sizes, c10::kFloat8_e4m3fn);
+                auto packed = conversion.tensor(plan::constant_shape(tensor.sizes), c10::kFloat8_e4m3fn);
                 auto fp32 = conversion.cast(packed, c10::kFloat);
                 auto bf16 = conversion.cast(fp32, c10::kBFloat16);
                 storage.conversion_peak = std::max(storage.conversion_peak, conversion.peak_bytes());

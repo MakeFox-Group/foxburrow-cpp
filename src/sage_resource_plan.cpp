@@ -1,7 +1,6 @@
 #include "foxburrow/sage_resource_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/sage_attention.hpp"
-#include <algorithm>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -45,46 +44,5 @@ std::shared_ptr<const SageAttentionPlan> prepare_sage_attention(
             if (it->second.expired()) it = cache.erase(it); else ++it;
     }
     return plan;
-}
-std::pair<ResourceLiveness::Value, ResourceLiveness::Value> plan_sage_attention(
-    ResourceLiveness& memory, StageResourcePlan& stage,
-    const std::shared_ptr<const SageAttentionPlan>& plan) {
-    if (!plan) throw std::invalid_argument("empty Sage attention plan");
-    if (std::find(stage.sage_plans.begin(), stage.sage_plans.end(), plan) == stage.sage_plans.end())
-        stage.sage_plans.push_back(plan);
-    stage.library_workspace_bytes = std::max(stage.library_workspace_bytes, plan->reduction_workspace);
-    const auto& g = plan->geometry;
-    const auto tensor = [&](std::vector<std::int64_t> shape, c10::ScalarType dtype) {
-        return memory.tensor(std::move(shape), dtype);
-    };
-    // Inputs reach this wrapper as head-major views in the supported callers;
-    // each contiguous normalization has its own allocation and lifetime.
-    const auto q = tensor({g.batch, g.heads, g.query_tokens, g.query_width}, g.dtype);
-    const auto k = tensor({g.batch, g.kv_heads, g.key_tokens, g.query_width}, g.dtype);
-    const auto v = tensor(k.shape, g.dtype);
-    const auto mean = tensor({g.batch, g.kv_heads, g.query_width}, g.dtype);
-    trace_reduction_storage(memory, plan->cuda_index, k.shape, 2, g.dtype);
-    const auto q8 = tensor(q.shape, c10::kChar), k8 = tensor(k.shape, c10::kChar);
-    const auto qs = tensor({g.batch, g.heads, (g.query_tokens + 127) / 128 * 4}, c10::kFloat);
-    const auto ks = tensor({g.batch, g.kv_heads, (g.key_tokens + 63) / 64}, c10::kFloat);
-    const auto vp = tensor({g.batch, g.kv_heads, g.query_width, (g.key_tokens + 63) / 64 * 64}, g.dtype);
-    const auto v8 = tensor(vp.shape, c10::kFloat8_e4m3fn);
-    const auto vs = tensor({g.batch, g.kv_heads, g.query_width}, c10::kFloat);
-    const auto output = tensor(q.shape, g.dtype);
-    ResourceLiveness::Value lse;
-    if (plan->return_lse) {
-        const auto lse2 = tensor({g.batch, g.heads, g.query_tokens}, c10::kFloat);
-        const auto mean_expanded = g.heads == g.kv_heads ? mean
-            : tensor({g.batch, g.heads, g.query_width}, g.dtype);
-        const auto q32 = memory.cast(q, c10::kFloat);
-        const auto mean32 = memory.cast(mean_expanded, c10::kFloat);
-        auto shift = tensor(lse2.shape, c10::kFloat);
-        shift = memory.like(shift);
-        const auto natural = memory.like(lse2);
-        lse = memory.like(natural);
-    }
-    stage.compute_operations += 4.0 * g.batch * g.heads * g.query_tokens * g.key_tokens * g.query_width;
-    stage.operator_invocations += plan->return_lse ? 18 : 10;
-    return {output, lse};
 }
 }

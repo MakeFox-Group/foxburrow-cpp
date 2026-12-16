@@ -7,6 +7,7 @@
 // (moss_kernels.cu), the full-attention layers through managed attention with
 // a causal mask.
 
+#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/qwen35_encoder.hpp"
 
 #include "foxburrow/attention_plan.hpp"
@@ -29,10 +30,6 @@ torch::Tensor rms_one_plus(const torch::Tensor& x, const torch::Tensor& weight, 
     return (x32 * inverse * (1.0 + weight.to(torch::kFloat32))).to(x.scalar_type());
 }
 
-torch::Tensor rotate_half(const torch::Tensor& x) {
-    const auto half = x.size(-1) / 2;
-    return torch::cat({-x.narrow(-1, half, half), x.narrow(-1, 0, half)}, -1);
-}
 
 void shell_linear(nn::Linear& linear, const std::string& representation, int64_t w4_group) {
     torch::NoGradGuard no_grad;

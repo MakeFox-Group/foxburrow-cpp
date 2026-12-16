@@ -1,3 +1,4 @@
+#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/gemma4_model.hpp"
 
 #include "foxburrow/fused_norm.hpp"
@@ -454,9 +455,7 @@ torch::Tensor rope(const torch::Tensor& x, const torch::Tensor& positions, const
     const auto freqs = positions.to(torch::kFloat32).unsqueeze(1) * inv_freq.unsqueeze(0);   // [T, D/2]
     const auto emb = torch::cat({freqs, freqs}, -1).unsqueeze(1);                            // [T, 1, D]
     const auto xf = x.to(torch::kFloat32);
-    const auto half = xf.size(-1) / 2;
-    const auto rotated = torch::cat({-xf.narrow(-1, half, half), xf.narrow(-1, 0, half)}, -1);
-    return (xf * emb.cos() + rotated * emb.sin()).to(x.scalar_type());
+    return apply_split_half_rope(xf, emb.cos(), emb.sin()).to(x.scalar_type());
 }
 
 torch::Tensor sliding_inv_freq(const TextConfig& c, torch::Device device) {

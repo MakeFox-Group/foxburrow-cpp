@@ -1,3 +1,4 @@
+#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -465,12 +466,7 @@ torch::Tensor apply_rope(const torch::Tensor& x,
     // x: [B, H, T, D]. cos/sin: [T, D].
     auto cos_b = cos.unsqueeze(0).unsqueeze(0);  // [1, 1, T, D]
     auto sin_b = sin.unsqueeze(0).unsqueeze(0);
-    const auto D = x.size(-1);
-    auto x_a = x.slice(-1, 0, D / 2);
-    auto x_b = x.slice(-1, D / 2, D);
-    // rotate_half(x) == cat([-x_b, x_a], -1)
-    auto rotated = torch::cat({-x_b, x_a}, /*dim=*/-1);
-    return x * cos_b + rotated * sin_b;
+    return apply_split_half_rope(x, cos_b, sin_b);
 }
 
 }  // namespace

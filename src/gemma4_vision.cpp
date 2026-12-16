@@ -1,3 +1,4 @@
+#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/gemma4_vision.hpp"
 
 #include "foxburrow/attention_plan.hpp"
@@ -550,10 +551,7 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
         const auto f = t.to(torch::kFloat32);
         const auto parts = f.split(half, -1);
         std::vector<torch::Tensor> rotated;
-        for (const auto& part : parts) {
-            const auto pair = part.split(half / 2, -1);
-            rotated.push_back(torch::cat({-pair[1], pair[0]}, -1));
-        }
+        for (const auto& part : parts) rotated.push_back(rotate_half(part));
         return (f * rope_cos + torch::cat(rotated, -1) * rope_sin).to(t.scalar_type());
     };
 

@@ -34,18 +34,8 @@ torch::Tensor layer_norm_affine(const torch::Tensor& x, const torch::Tensor& w,
     const auto f = x.to(torch::kFloat32);
     const auto weight = w.to(torch::kFloat32);
     const auto bias = b.to(torch::kFloat32);
-    const auto normalized = [&] {
-        if (f.is_meta()) {
-            const auto input = f.contiguous();
-            const auto output = fb::empty(fb::shape(input), input.options());
-            const auto rows = foxburrow::plan::floordiv(fb::numel(input), fb::dim(input, -1));
-            [[maybe_unused]] const auto mean = fb::empty({rows}, input.options());
-            [[maybe_unused]] const auto rstd = fb::empty({rows}, input.options());
-            return output;
-        }
-        return at::layer_norm(f, {fb::raw_size(f, -1)}, weight, bias, eps, /*cudnn_enable=*/true);
-    }();
-    return normalized.to(x.scalar_type());
+    // (on Meta: the installed native_layer_norm kernel, CUDA's allocations; meta_operator_plan.cpp)
+    return at::layer_norm(f, {fb::raw_size(f, -1)}, weight, bias, eps, /*cudnn_enable=*/true).to(x.scalar_type());
 }
 
 }  // namespace

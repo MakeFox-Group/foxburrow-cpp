@@ -1,3 +1,4 @@
+#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -42,29 +43,10 @@ torch::Tensor upload_h3_weight(const torch::Tensor& source, torch::Device device
 
 torch::Tensor layer_norm_affine(const torch::Tensor& x, const torch::Tensor& w,
                                 const torch::Tensor& b, double eps) {
-    if (x.is_meta()) {
-        const auto input = x.contiguous();
-        const auto output = at::empty(input.sizes(), input.options());
-        const auto rows = input.numel() / input.size(-1);
-        const auto options = input.options().dtype(input.scalar_type() == at::kDouble ? at::kDouble : at::kFloat);
-        [[maybe_unused]] const auto mean = at::empty({rows}, options);
-        [[maybe_unused]] const auto rstd = at::empty({rows}, options);
-        return output;
-    }
-    return at::layer_norm(x, {x.size(-1)}, w, b, eps, /*cudnn_enable=*/true);
+    // (on Meta: the installed native_layer_norm kernel, CUDA's allocations; meta_operator_plan.cpp)
+    return at::layer_norm(x, {fb::raw_size(x, -1)}, w, b, eps, /*cudnn_enable=*/true);
 }
 
-// Split-half rope over the FULL last dim: cos/sin are [S, D] and x is [..., S, D]
-// with the halves rotating into each other.
-torch::Tensor apply_split_half_rope(const torch::Tensor& x,
-                                    const torch::Tensor& cos,
-                                    const torch::Tensor& sin) {
-    const int64_t D = x.size(-1);
-    auto a = x.narrow(-1, 0, D / 2);
-    auto b = x.narrow(-1, D / 2, D / 2);
-    auto rotated = torch::cat({-b, a}, -1);
-    return x * cos + rotated * sin;
-}
 
 }  // namespace
 

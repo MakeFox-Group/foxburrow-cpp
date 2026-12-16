@@ -1,3 +1,4 @@
+#include "foxburrow/rope_ops.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -44,10 +45,7 @@ namespace {
 // two-slice formulation.
 torch::Tensor apply_rope(const torch::Tensor& x, const torch::Tensor& cos,
                          const torch::Tensor& sin) {
-    const int64_t half = x.size(-1) / 2;
-    auto x1 = x.narrow(-1, 0, half), x2 = x.narrow(-1, half, half);
-    auto rot = torch::cat({-x2, x1}, -1);
-    return x * cos + rot * sin;
+    return apply_split_half_rope(x, cos, sin);
 }
 
 }  // namespace

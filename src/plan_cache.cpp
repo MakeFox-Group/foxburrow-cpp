@@ -194,11 +194,12 @@ public:
         return cache;
     }
 
+    // (bounded: a key forgotten here is read again from the disk store the next time it is asked for, with
+    // its variants and verification state; a caller still holding the old entry finishes with it)
     std::shared_ptr<TemplateEntry> entry(const std::string& key) {
         std::lock_guard lock(mu_);
-        auto& e = templates_[key];
-        if (!e) e = std::make_shared<TemplateEntry>();
-        return e;
+        if (auto* e = templates_.find(key)) return *e;
+        return templates_.put(key, std::make_shared<TemplateEntry>());
     }
 
     std::optional<Memo> memo(const std::string& key) {
@@ -256,7 +257,7 @@ public:
             s.keys = templates_.size();
             s.memo_entries = memo_.size();
             entries.reserve(templates_.size());
-            for (const auto& [k, e] : templates_) entries.push_back(e);
+            templates_.for_each([&](const std::string&, const std::shared_ptr<TemplateEntry>& e) { entries.push_back(e); });
         }
         for (const auto& e : entries) {
             std::lock_guard el(e->mu);
@@ -268,7 +269,8 @@ public:
 
 private:
     static constexpr std::size_t kMemoEntries = 4096;
-    std::unordered_map<std::string, std::shared_ptr<TemplateEntry>> templates_;
+    static constexpr std::size_t kTemplateEntries = 2048;
+    LruMap<std::string, std::shared_ptr<TemplateEntry>> templates_{kTemplateEntries};
     LruMap<std::string, Memo> memo_{kMemoEntries};
 };
 
@@ -393,7 +395,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (exact) {
         auto plans = cache.once<std::vector<StageResourcePlan>>(cache.exact_flights, memo_key, [&] {
             // (a templated answer of the same bindings is not exact; a full trace's is)
-            if (auto memo = cache.memo(memo_key); memo && (memo->generation == 0 || memo->traced)) return memo->plans;
+            if (auto memo = cache.memo(memo_key); memo && (memo->generation == 0 || memo->traced)) {
+                {
+                    std::lock_guard lock(cache.mu_);
+                    ++cache.stats_.exact_hits;
+                }
+                return memo->plans;
+            }
             auto built = exact_trace(request);
             cache.remember(memo_key, Memo{0, built, 0, true});
             return built;

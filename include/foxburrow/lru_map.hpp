@@ -1,11 +1,13 @@
 #pragma once
 
 // A map bounded by count that forgets its least recently used entry first. Not thread-safe: the owner
-// locks around it. Used by the plan system's memo (plan_cache.cpp) and operator cache (plan_operator.cpp).
+// locks around it. Used by the plan system's memo and template entries (plan_cache.cpp) and operator cache
+// (plan_operator.cpp).
 
 #include <cstddef>
 #include <functional>
 #include <list>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -14,7 +16,9 @@ namespace foxburrow {
 template <class Key, class Value, class Hash = std::hash<Key>, class Equal = std::equal_to<Key>>
 class LruMap {
 public:
-    explicit LruMap(std::size_t capacity) : capacity_(capacity) {}
+    explicit LruMap(std::size_t capacity) : capacity_(capacity) {
+        if (capacity_ == 0) throw std::invalid_argument("LruMap: capacity must be positive");
+    }
 
     // The value, made the most recent; null when absent.
     Value* find(const Key& key) {
@@ -41,6 +45,12 @@ public:
     }
 
     std::size_t size() const noexcept { return order_.size(); }
+
+    // Visits every entry (most recent first) without touching the order.
+    template <class Visit>
+    void for_each(Visit&& visit) const {
+        for (const auto& [key, value] : order_) visit(key, value);
+    }
 
 private:
     std::size_t capacity_;

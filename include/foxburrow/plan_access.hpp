@@ -1,0 +1,76 @@
+#pragma once
+
+// How model code carries formulas (design-unified-plan-system-2026-12-16.md §5.2, §5.2a, §5.4).
+//
+// Traced code reads sizes only through fb::dim / fb::shape / fb::numel (Dims, keeping the formula) or
+// fb::raw_size (a plain number, recorded as the guard "this size equals this value"). Shape-taking operators
+// have thin wrappers that take Dims and hand the formulas to the operator's rule. Outside a PlanTrace all of
+// them are the plain LibTorch calls: no observer, no allocation beyond LibTorch's own.
+//
+// fb::plan_repeat marks a loop whose passes are identical in shape (stored once, its count a formula);
+// fb::plan_region marks a stretch planned on its own. fb::finish_trace is the one copy of the plan
+// builders' "output, pool, activation" arithmetic.
+
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/plan_dim.hpp"
+#include "foxburrow/plan_template.hpp"
+
+#include <ATen/ATen.h>
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace fb {
+
+using foxburrow::plan::Dim;
+using foxburrow::plan::Shape;
+
+// ---- reading sizes ---------------------------------------------------------------------------------------
+Dim dim(const at::Tensor& t, std::int64_t i);
+Shape shape(const at::Tensor& t);
+Dim numel(const at::Tensor& t);
+Dim stride(const at::Tensor& t, std::int64_t i);
+// A plain number; inside a trace it pins the template to this value (records the equality guard).
+std::int64_t raw_size(const at::Tensor& t, std::int64_t i);
+
+// ---- shape-taking operators -----------------------------------------------------------------------------
+at::Tensor view(const at::Tensor& t, const Shape& sizes);
+at::Tensor reshape(const at::Tensor& t, const Shape& sizes);
+at::Tensor expand(const at::Tensor& t, const Shape& sizes);
+at::Tensor unflatten(const at::Tensor& t, std::int64_t d, const Shape& sizes);
+at::Tensor repeat(const at::Tensor& t, const Shape& repeats);
+at::Tensor narrow(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& length);
+at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& end, std::int64_t step = 1);
+at::Tensor empty(const Shape& sizes, const at::TensorOptions& options);
+at::Tensor zeros(const Shape& sizes, const at::TensorOptions& options);
+at::Tensor ones(const Shape& sizes, const at::TensorOptions& options);
+at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOptions& options);
+at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
+at::Tensor arange(const Dim& end, const at::TensorOptions& options);
+// pads: the last dimension first, as at::pad. mode: "constant", "reflect", "replicate".
+at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode = "constant", double value = 0.0);
+// nearest or bilinear (align_corners false) to an explicit size of the last two dimensions.
+at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode);
+
+// ---- loops and regions (§5.2a) ----------------------------------------------------------------------------
+// Runs body(pass) for pass in [0, count). Every pass must allocate and free alike (frees of earlier passes'
+// tensors included); the first and last passes may differ (they become the loop's head and tail).
+void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body);
+void plan_region(const std::string& name, const std::function<void()>& body);
+
+// ---- the one finish_trace (§5.4) -----------------------------------------------------------------------------
+// The output bytes (each distinct storage once, at the device tensor alignment), the trace's graph pool, and
+// the activation bytes (peak minus output minus library workspace, never negative), for an alternative traced
+// in `scope`; written into the draft as expressions when a PlanTrace records, else as plain numbers.
+// `retained_input` is added to retained_input_bytes (0: unchanged).
+void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAllocationTraceScope& scope,
+                  const std::vector<at::Tensor>& outputs, const Dim& retained_input = Dim(0));
+// The same output bytes, as a Dim (for builders that need them apart).
+Dim output_bytes(const std::vector<at::Tensor>& outputs);
+// A draft for a plan the family fills through MetaOperatorPlanningScope: remembers the plan object, whose
+// library operator uses belong to this alternative. Call after the trace that filled `plan`.
+foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan);
+
+}  // namespace fb

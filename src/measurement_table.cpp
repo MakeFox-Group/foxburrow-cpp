@@ -45,9 +45,9 @@ void append(const std::filesystem::path& path, const std::vector<std::string>& f
     write_line(out, fields);
 }
 
-void rewrite(const std::filesystem::path& path, const std::vector<std::vector<std::string>>& lines,
+bool rewrite(const std::filesystem::path& path, const std::vector<std::vector<std::string>>& lines,
              std::string_view table) {
-    if (path.empty()) return;
+    if (path.empty()) return false;
     std::lock_guard lock(file_mutex);
     auto part = path;
     part += ".part";
@@ -55,17 +55,18 @@ void rewrite(const std::filesystem::path& path, const std::vector<std::vector<st
         std::ofstream out(part, std::ios::trunc);
         if (!out) {
             spdlog::warn("[{}] cannot write {}", table, part.string());
-            return;
+            return false;
         }
         for (const auto& fields : lines) write_line(out, fields);
         if (!out.flush()) {
             spdlog::warn("[{}] cannot write {}", table, part.string());
-            return;
+            return false;
         }
     }
     std::error_code ec;
     std::filesystem::rename(part, path, ec);
     if (ec) spdlog::warn("[{}] cannot replace {}: {}", table, path.string(), ec.message());
+    return !ec;
 }
 
 std::string cuda_versions() {

@@ -34,7 +34,6 @@
 #include <limits>
 #include <map>
 #include <fstream>
-#include <set>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -64,9 +63,11 @@ std::unordered_map<int, double> arithmetic_priors;
 // memory bound or a claim that kernel dispatch itself has been separately
 // measured.
 std::map<std::string, double> operator_priors;
-// (compute_fit_mu) The card types whose operator prior this run has measured:
-// a prior read from the table stands only until then.
-std::set<std::string> operators_measured;
+// (compute_fit_mu) This run's own operator observations per card type: how
+// many, and the fastest. A prior read from the table may fall at once, and
+// is replaced by this run's fastest, even when higher, from this run's second
+// observation (the first after a start may carry its lazy kernel loads).
+std::map<std::string, std::pair<std::uint64_t, double>> operators_measured;
 std::filesystem::path compute_fits_file;   // (compute_fit_mu) empty: kept in memory only
 std::string card_type(int device) {
     // (asked for every plan priced: made once per device and thread)
@@ -111,8 +112,9 @@ void configure_compute_fits(const std::filesystem::path& file) {
     std::error_code ec;
     if (std::filesystem::exists(file, ec) && !std::ifstream(file)) {
         // (never compacted from nothing: a table that cannot be read is left as it is)
-        spdlog::warn("[compute-fits] cannot read {}: every card is priced from its hardware until it measures",
-                     file.string());
+        spdlog::warn("[compute-fits] cannot read {}: kept in memory only, every card priced from its "
+                     "hardware until it measures", file.string());
+        compute_fits_file.clear();
         return;
     }
     const auto version = measurement_table::cuda_versions();
@@ -127,8 +129,12 @@ void configure_compute_fits(const std::filesystem::path& file) {
             if (fields[0] == "fit" && fields.size() == 10) {
                 const auto work2 = number(fields[5]), calls2 = number(fields[6]), cross = number(fields[7]),
                     work_time = number(fields[8]), calls_time = number(fields[9]);
-                const auto n = number(fields[4]);
-                if (!work2 || !calls2 || !cross || !work_time || !calls_time || !n || !(*n >= 1.0)) continue;
+                // (a count is a whole number: written by to_string, anything else is a damaged line)
+                std::size_t used = 0;
+                const auto whole = std::stoull(fields[4], &used);
+                const std::optional<double> n = used == fields[4].size() && whole >= 1
+                    ? std::optional<double>(static_cast<double>(whole)) : std::nullopt;
+                if (!work2 || !calls2 || !cross || !work_time || !calls_time || !n) continue;
                 // AN EARLIER RUN'S FIT COUNTS AS ONE OBSERVATION: its sums are
                 // divided by its count, which leaves its answer exactly as it was
                 // and weighs it as one stage. A restart starts from what was
@@ -154,7 +160,9 @@ void configure_compute_fits(const std::filesystem::path& file) {
     const auto other = lines.size();
     for (const auto& [model, ms] : operator_priors) lines.push_back(operator_line(model, ms));
     for (const auto& [key, fit] : compute_fits) lines.push_back(fit_line(key, fit));
-    measurement_table::rewrite(file, lines, "compute-fits");
+    // (a table left uncompacted would hold an earlier run's long fit, and the line of most
+    // observations wins: this run then keeps its fits in memory only)
+    if (!measurement_table::rewrite(file, lines, "compute-fits")) compute_fits_file.clear();
     spdlog::info("[compute-fits] table {}: {} stage compute fits, {} operator priors{}", file.string(),
                  compute_fits.size(), operator_priors.size(),
                  other ? ", " + std::to_string(other) + " lines for another CUDA kept" : std::string{});
@@ -596,13 +604,15 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
     // stage finished.)
     if (calls > 0.0 && !plan.graph_storage_bytes) {
         const auto per_operator = elapsed_compute_ms / calls;
-        // (an earlier run's prior stands until this run measures the card type: a minimum carried
-        // across deploys forever would never rise again)
-        const bool first = operators_measured.insert(key.first).second;
+        // (a minimum carried across deploys forever would never rise again: see operators_measured)
+        auto& [seen, fastest] = operators_measured[key.first];
+        fastest = seen ? std::min(fastest, per_operator) : per_operator;
+        ++seen;
         const auto [found, fresh] = operator_priors.try_emplace(key.first, per_operator);
-        if (fresh || first || per_operator < found->second) {
-            found->second = per_operator;
-            lines.push_back(operator_line(key.first, per_operator));
+        const double wanted = seen >= 2 ? fastest : std::min(found->second, per_operator);
+        if (fresh || wanted != found->second) {
+            found->second = wanted;
+            lines.push_back(operator_line(key.first, wanted));
         }
     }
     auto& fit = compute_fits[key];
@@ -613,8 +623,8 @@ void observe_stage_resource_cost(int device, const StageResourcePlan& plan,
     fit.work_time += work * elapsed_compute_ms;
     fit.calls_time += calls * elapsed_compute_ms;
     // Kept at the 1st, 2nd, 4th, 8th... observation: a line for each doubling of
-    // what is known, so the file grows by the logarithm of the stages run, and a
-    // restart keeps at least half of every fit.
+    // what is known, so the file grows by the logarithm of the stages run. (A
+    // restart reads the latest as one observation: configure_compute_fits.)
     if (std::has_single_bit(fit.n)) lines.push_back(fit_line(key, fit));
     lock.unlock();
     for (const auto& line : lines) measurement_table::append(file, line, "compute-fits");
@@ -634,7 +644,11 @@ double stage_compute_cost_ms(const Gpu& card, const StageResourcePlan& plan) {
         if (found != compute_fits.end()) {
             const auto& fit = found->second;
             const double determinant = fit.work2 * fit.calls2 - fit.cross * fit.cross;
-            if (determinant > std::numeric_limits<double>::epsilon() * fit.work2 * fit.calls2) {
+            // (independent geometries, beyond rounding: identical observations
+            // leave a determinant of a few ulps, which a machine-epsilon test
+            // passed about one time in five, and then two coefficients drawn
+            // from rounding priced every other geometry)
+            if (determinant > 1e-9 * fit.work2 * fit.calls2) {
                 double arithmetic = (fit.work_time * fit.calls2 - fit.calls_time * fit.cross) / determinant;
                 double dispatch = (fit.calls_time * fit.work2 - fit.work_time * fit.cross) / determinant;
                 if (arithmetic < 0.0) { arithmetic = 0.0; dispatch = fit.calls_time / fit.calls2; }

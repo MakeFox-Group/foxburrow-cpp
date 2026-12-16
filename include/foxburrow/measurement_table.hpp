@@ -22,8 +22,9 @@ std::vector<std::vector<std::string>> read(const std::filesystem::path& path);
 // `table` names the table in the warning when the file cannot be written.
 void append(const std::filesystem::path& path, const std::vector<std::string>& fields, std::string_view table);
 
-// Replaces `path` whole with `lines` (written beside it, then renamed over it).
-void rewrite(const std::filesystem::path& path, const std::vector<std::vector<std::string>>& lines,
+// Replaces `path` whole with `lines` (written beside it, then renamed over it); false (and said)
+// when it could not.
+bool rewrite(const std::filesystem::path& path, const std::vector<std::vector<std::string>>& lines,
              std::string_view table);
 
 // The CUDA runtime and driver this process runs: the version of a table whose

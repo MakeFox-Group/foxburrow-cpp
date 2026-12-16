@@ -1060,7 +1060,9 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         geometry.reserve(use.geometry.size());
         for (const auto e : use.geometry) geometry.push_back(values.at(e));
         prepared[u] = prepare_use(use.kind, cuda_index, geometry, use.flags);
-        workspaces[u] = prepared[u]->workspaces;
+        // (a zero-byte workspace makes no allocation, so the trace never recorded one)
+        for (const auto bytes : prepared[u]->workspaces)
+            if (bytes) workspaces[u].push_back(bytes);
         if (workspaces[u].size() != use.workspace_count) {
             result.reason = "operator " + use.kind + " makes " + std::to_string(workspaces[u].size()) +
                             " workspaces at this geometry, " + std::to_string(use.workspace_count) + " at the trace";

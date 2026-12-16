@@ -203,6 +203,10 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
     trace->end_repeat(id);
 }
 
+void exact_only(const std::string& why) {
+    if (auto* trace = PlanTrace::active()) trace->fail("plan: " + why);
+}
+
 void plan_chunks(const std::string& name, const Dim& total, std::int64_t chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body) {
     if (chunk <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");

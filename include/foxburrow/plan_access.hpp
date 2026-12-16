@@ -57,6 +57,12 @@ at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode =
 // nearest or bilinear (align_corners false) to an explicit size of the last two dimensions.
 at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode);
 
+// ---- code a template does not cover ----------------------------------------------------------------------------
+// Inside a recording trace, fails it with `why`: the trace still runs (its concrete plan is right) and the key
+// is served by the exact tier (§4 S8). Outside a trace, nothing. For paths planned with plain sizes on purpose
+// (experiment settings, data-dependent sparse kernels, a library backend with no operator use).
+void exact_only(const std::string& why);
+
 // ---- loops and regions (§5.2a) ----------------------------------------------------------------------------
 // Runs body(pass) for pass in [0, count). Every pass must allocate and free alike (frees of earlier passes'
 // tensors included); the first and last passes may differ (they become the loop's head and tail).

@@ -580,12 +580,10 @@ std::vector<std::int64_t> attention_use_flags(const AttentionGeometry& g, std::i
 // The Math and Empty backends plan with plain sizes (a query-tile loop, zero tokens): a recording trace is
 // failed with the reason, and the key is served by exact traces.
 void check_templatable(const AttentionPlan& native) {
-    auto* trace = plan::PlanTrace::active();
-    if (!trace) return;
     if (native.backend() == AttentionBackend::Math)
-        trace->fail("plan: the math attention backend is planned with plain sizes");
+        fb::exact_only("the math attention backend is planned with plain sizes");
     else if (native.backend() == AttentionBackend::Empty)
-        trace->fail("plan: empty attention is planned with plain sizes");
+        fb::exact_only("empty attention is planned with plain sizes");
 }
 
 plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int64_t> geo,

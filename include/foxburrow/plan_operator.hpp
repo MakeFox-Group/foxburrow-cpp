@@ -33,6 +33,9 @@ struct PreparedUse {
     // The library workspace one execution must have funded, when more than its workspaces' aligned sum
     // (managed_flash_attention_lse funds the native operator's whole storage); 0: the sum.
     std::size_t funding = 0;
+    // true: the workspaces are not all held at once (a reduction frees each sub-iterator's buffers before the
+    // next), and `funding` is what one execution holds at its fullest: it replaces their sum.
+    bool funding_is_peak = false;
     // Adds the prepared operator to a plan (once: a plan lists each prepared operator one time).
     std::function<void(StageResourcePlan&)> attach;
     // The prepared operator itself (ConvolutionPlan, AttentionPlan, ...), for the caller that executes on

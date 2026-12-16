@@ -144,6 +144,7 @@ plan::PreparedUse prepare_reduction_use(int cuda_index, std::span<const std::int
         auto output = at::empty(output_shape(sizes, static_cast<int>(f[4])), meta.dtype(in));
         auto iter = at::TensorIterator::reduce_op(output, self);
         walk_reduction_storage(iter, in, collect);
+        use.funding = workspace_for(iter, in);
     } else {
         std::vector<std::int64_t> dims;
         if (f[4] >= 0) dims.assign(f.begin() + 5, f.end());
@@ -159,7 +160,10 @@ plan::PreparedUse prepare_reduction_use(int cuda_index, std::span<const std::int
         at::Tensor read;
         auto iter = stock_iterator(self, output, dim, keepdim, read);
         walk_reduction_storage(iter, read.scalar_type(), collect);
+        use.funding = workspace_for(iter, read.scalar_type());
     }
+    // (the accumulator and the largest sub-iterator's buffers: each sub-iterator's are freed before the next)
+    use.funding_is_peak = true;
     return use;
 }
 

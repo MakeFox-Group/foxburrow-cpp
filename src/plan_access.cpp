@@ -296,9 +296,11 @@ void finish_trace(foxburrow::plan::PlanDraft& draft, const foxburrow::MetaAlloca
                     const auto& a = trace->allocations().at(uses[u].workspaces[k]);
                     sum += atom_dim(trace, a.asked, AtomRef{AtomKind::Workspace, u, k});
                 }
-                if (uses[u].funding)
-                    sum = max(sum, atom_dim(trace, static_cast<std::int64_t>(uses[u].funding),
-                                            AtomRef{AtomKind::Funding, u, 0}));
+                if (uses[u].funding) {
+                    const auto funding = atom_dim(trace, static_cast<std::int64_t>(uses[u].funding),
+                                                  AtomRef{AtomKind::Funding, u, 0});
+                    sum = uses[u].funding_is_peak ? funding : max(sum, funding);
+                }
                 library = max(library, sum);
             }
         }

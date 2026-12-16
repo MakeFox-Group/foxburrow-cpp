@@ -2,6 +2,7 @@
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/model_base.hpp"
 #include <ATen/Context.h>
+#include <ATen/cuda/CUDAContext.h>
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
@@ -42,9 +43,11 @@
 namespace foxburrow {
 namespace {
 thread_local std::shared_ptr<const StageResourcePlan> current_plan;
-// A stage representation's measured compute on one card MODEL (every card of
-// a model shares it, as the kernel choices do: kernel_tuning::card_model),
-// kept across restarts in compute_fits.tsv (configure_compute_fits).
+// A stage representation's measured compute on one card TYPE: its model
+// (name, architecture, SM count: kernel_tuning::card_model) and its memory
+// size, as one name is sold with several sizes and memory buses (an RTX 3060
+// of 8 or 12 GB). Every card of a type shares it, kept across restarts in
+// compute_fits.tsv (configure_compute_fits).
 struct ComputeFit {
     std::uint64_t n = 0;   // observations
     double work2 = 0.0, calls2 = 0.0, cross = 0.0, work_time = 0.0, calls_time = 0.0;
@@ -59,8 +62,12 @@ std::unordered_map<int, double> arithmetic_priors;
 // measured.
 std::map<std::string, double> operator_priors;
 std::filesystem::path compute_fits_file;   // (compute_fit_mu) empty: kept in memory only
+std::string card_type(int device) {
+    const auto* properties = at::cuda::getDeviceProperties(static_cast<c10::DeviceIndex>(device));
+    return kernel_tuning::card_model(device) + ' ' + std::to_string(properties->totalGlobalMem >> 20) + "MiB";
+}
 ComputeFitKey compute_fit_key(int device, const std::string& representation) {
-    return {kernel_tuning::card_model(device), representation};
+    return {card_type(device), representation};
 }
 std::string exact(double value) { return fmt::format("{:.17g}", value); }
 std::vector<std::string> fit_line(const ComputeFitKey& key, const ComputeFit& fit) {
@@ -719,7 +726,7 @@ std::optional<StagePlanSelection> select_stage_resource_plan(const Gpu& card,
     bool priced_operators;
     {
         std::lock_guard lock(compute_fit_mu);
-        priced_operators = operator_priors.count(kernel_tuning::card_model(card.cuda_index())) != 0;
+        priced_operators = operator_priors.count(card_type(card.cuda_index())) != 0;
     }
     const auto residency = card.residency_snapshot();
     // The queued stages' certain next uses of this card's residents, counted once per decision

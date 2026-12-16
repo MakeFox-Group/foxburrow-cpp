@@ -47,8 +47,6 @@ __global__ void pixel_norm_silu_kernel(const T* input, T* output,
 
 at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front, int back) {
     TORCH_CHECK(input.dim() == 5 && front >= 0 && back >= 0, "invalid LTX normalization padding");
-    auto output_shape = input.sizes().vec();
-    output_shape[2] += front + back;
     if (input.is_meta()) {
         TORCH_CHECK(input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                     "LTX PixelNorm metadata requires contiguous NCDHW input");
@@ -60,6 +58,8 @@ at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front, int back) {
     }
     TORCH_CHECK(input.is_cuda() && input.dim() == 5 && input.is_contiguous() && input.size(1) > 0,
                 "LTX PixelNorm requires contiguous CUDA NCDHW input");
+    auto output_shape = input.sizes().vec();
+    output_shape[2] += front + back;
     const c10::cuda::CUDAGuard device(input.device());
     auto* arena = fb::FbCudaAllocator::instance().arena(input.get_device());
     TORCH_CHECK(arena, "LTX PixelNorm has no physical device arena");

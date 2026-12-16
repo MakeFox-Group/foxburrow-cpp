@@ -44,7 +44,7 @@ std::vector<LtxVaeTiling> ltx_vae_tilings(const torch::Tensor& latent) {
 }
 
 plan::PlanDraft ltx_vae_plan_draft(const LtxVaeShape& shape, const Gpu& card, const torch::Tensor& input,
-    const plan::Dim& retained, bool encode, bool base_guide, const plan::Dim& out_height, const plan::Dim& out_width,
+    bool encode, bool base_guide, const plan::Dim& out_height, const plan::Dim& out_width,
     LtxVaeTiling tiling, StageResourcePlan& plan) {
     torch::NoGradGuard no_grad;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
@@ -63,13 +63,13 @@ plan::PlanDraft ltx_vae_plan_draft(const LtxVaeShape& shape, const Gpu& card, co
             ? model.decode_tiled(input, tiling.tile, tiling.frames)
             : model.decode(input);
         output = ltx_crop_frames(pixels.squeeze(0), out_height, out_width).contiguous();
-        // The trace already executes every tile, so forward_count remains
-        // one; multiplying it again would double-charge tiled compute.
+        // forward_count stays one: the tiles' compute is the trace's own (a recording trace runs every tile;
+        // an exact plan counts the repeating ones, plan_repeat), so multiplying would double-charge it.
     }
     const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));   // (the stage's finite check)
     (void)flag;
     auto draft = fb::draft_of(plan);
-    fb::finish_trace(draft, trace, {output}, retained);
+    fb::finish_trace(draft, trace, {output});
     spdlog::info("[ltx-vae-plan] cuda={} encode={} input={} tile={}x{} weights_mib={:.1f} workspace_mib={:.1f} "
                  "peak_mib={:.1f} output_mib={:.1f} library_mib={:.1f}",
                  card.cuda_index(), encode, fb::sizes_text(input), tiling.tile, tiling.frames,

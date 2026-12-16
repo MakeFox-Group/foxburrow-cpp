@@ -106,8 +106,10 @@ void exact_only(const std::string& why);
 // Runs body(pass) for pass in [0, count). Every pass must allocate and free alike (frees of earlier passes'
 // tensors included); the first and last passes may differ (they become the loop's head and tail).
 // Kept: a pass may leave tensors behind (outputs gathered for a later cat). InPlace: a pass writes its results
-// only into tensors made before the loop, so an exact plan may count, rather than run, the passes that repeat
-// an unchanged Meta pool (plan_repeat's no-trace path; a recording trace runs every pass).
+// only into tensors made before the loop or by its first pass (a result allocated on the first pass: that pass
+// always runs, and its allocation changes the pool, so it is never the one counted), so an exact plan may count,
+// rather than run, the passes that repeat an unchanged Meta pool (plan_repeat's no-trace path; a recording trace
+// runs every pass).
 enum class RepeatPasses { Kept, InPlace };
 void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
                  RepeatPasses kind = RepeatPasses::Kept);

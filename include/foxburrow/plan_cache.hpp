@@ -139,9 +139,6 @@ struct PlanRequest {
     std::vector<PlanSize> strided_tensor(std::string_view name, const at::Tensor& tensor,
                                          std::initializer_list<std::int64_t> key_dims = {});
 };
-// Whether a tensor spans its whole storage (contiguous, at offset 0, its storage no larger): then the storage a
-// stage retains of it is a formula of its sizes; otherwise PlanRequest::strided_tensor keys the storage's bytes.
-bool spans_storage(const at::Tensor& tensor);
 // The Dims of sizes made by PlanRequest::tensor.
 std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols);
 

@@ -255,7 +255,8 @@ std::string moss_full_precision_identity(const MossFullPrecision& full) {
 bool moss_edit_available() {
     const auto& settings = moss_settings();
     if (settings.dir.empty() || settings.edit_adapter.empty()) return false;
-    return std::filesystem::exists(settings.dir / settings.edit_adapter);
+    std::error_code error;   // (an unreadable path is an absent adapter, never a throw: plan keys ask too)
+    return std::filesystem::exists(settings.dir / settings.edit_adapter, error);
 }
 
 int moss_baked_steps(const ModelSource& dit) {

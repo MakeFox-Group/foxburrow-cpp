@@ -566,14 +566,19 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   fb::empty. The planner looks each tiling candidate up on its own (LtxVaeTiling in the key, ltx_vae_tilings
   per job), templated on the latent's h and w and the crop's height and width; a strided latent and the
   guide encode stay exact. The VAE's Meta module is built once per planning call (LtxVaeShape).
-  PlanRequest::strided_tensor keys an input's storage bytes only when the tensor does not span its storage
-  (plan::spans_storage; the stage retains the whole storage: a formula of the sizes when spanned).
 - DONE (12-16) audit 9 (every finding fixed): the exact tier's check compares remembered against fresh with
   its own PlanComparison (kExactComparison: only a fresh plan larger than the remembered is a mismatch;
   compare_plans names its two sides), counts every use on any thread, checks first at the second reuse, keeps
   unshared keys for the process (and a late build never re-remembers one); the MOSS key takes the replay's
   own moss_edit_available(); key_file stamps a file by device, inode, size, mtime and ctime; the unused
   pick_rrdbnet_tile_size and its two estimates are removed.
+- DONE (12-16) audit 10 (every finding fixed): LTX's three builders no longer add their inputs' bytes to
+  retained_input_bytes (Stage::resource_plans_for_inputs adds every input's storage per job: LTX counted it
+  twice since 09-14), so strided_tensor's storage keying and plan::spans_storage are gone again; the VAE's
+  Meta module is built under PlanTracePause + MetaAllocationTracePause (constant work, as H3's DiT load); the
+  image encode's input is keyed once; RepeatPasses::InPlace allows a result made by the first pass (that pass
+  always runs and changes the pool); PixelNorm's Meta branch reads no plain sizes; moss_edit_available never
+  throws (error_code); key_file's message without strerror.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -16,7 +16,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -24,6 +23,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -148,17 +148,7 @@ std::vector<PlanSize> PlanRequest::strided_tensor(std::string_view name, const a
     if (!tensor.is_contiguous())
         for (std::int64_t d = 0; d < tensor.dim(); ++d)
             key.count(std::string(name) + ".stride." + std::to_string(d), tensor.stride(d));
-    // (the whole storage is what a stage retains of an input, retained_input_bytes: a formula of the sizes when
-    // the tensor spans it, else a constant of the key)
-    const bool spans = spans_storage(tensor);
-    key.flag(std::string(name) + ".spans_storage", spans);
-    if (!spans) key.count(std::string(name) + ".storage", static_cast<std::int64_t>(tensor.storage().nbytes()));
     return out;
-}
-
-bool spans_storage(const at::Tensor& tensor) {
-    return tensor.defined() && tensor.is_contiguous() && tensor.storage_offset() == 0 &&
-           tensor.storage().nbytes() == static_cast<std::size_t>(tensor.numel()) * tensor.element_size();
 }
 
 std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols) {
@@ -214,7 +204,8 @@ void key_file(PlanKey& key, std::string_view name, const std::filesystem::path& 
     const auto text = path.string();
     struct stat st {};
     if (::stat(text.c_str(), &st) != 0)
-        throw std::runtime_error("plan: weights file " + text + " cannot be read: " + std::strerror(errno));
+        throw std::runtime_error("plan: weights file " + text + " cannot be read: " +
+                                 std::error_code(errno, std::generic_category()).message());
     const Stamp stamp{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino),
                       static_cast<std::uint64_t>(st.st_size), st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
                       st.st_ctim.tv_sec, st.st_ctim.tv_nsec};

@@ -19,6 +19,7 @@
 #include "foxburrow/meta_pool_state.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/plan_trace.hpp"
 #include "foxburrow/safetensors.hpp"
 #include <optional>
 #include <spdlog/spdlog.h>
@@ -36,12 +37,6 @@ ContentKey component_key(const Stage& stage, const std::string& payload,
                          c10::ScalarType dtype, ModelSubkind subkind, const std::string& slot) {
     auto reference = stage.model_ref(); reference.subkind = subkind;
     return {reference, component_representation_hash(payload_hash_of(payload), dtype, slot)};
-}
-std::size_t retained_bytes(const std::vector<torch::Tensor>& inputs) {
-    std::size_t bytes = 0;
-    for (const auto& input : inputs)
-        if (input.defined()) bytes = checked_resource_add(bytes, aligned_device_tensor_bytes(input.nbytes()));
-    return bytes;
 }
 // The resident load of a model's weights, measured on Meta.
 template <class Load>
@@ -135,7 +130,7 @@ std::vector<plan::PlanDraft> connector_drafts(const Gpu& card, const PreparedGen
     const auto output = torch::cat({video, audio}, 2).contiguous();
     const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
     auto draft = fb::draft_of(plan);
-    fb::finish_trace(draft, trace, {output}, plan::Dim(static_cast<std::int64_t>(retained_bytes({input}))));
+    fb::finish_trace(draft, trace, {output});
     return {std::move(draft)};
 }
 
@@ -179,7 +174,7 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
             refine ? &*refine : nullptr);
         const auto flag = torch::empty({1}, output.options().dtype(torch::kInt32));
         traced = fb::draft_of(plan);
-        fb::finish_trace(*traced, trace, {output}, plan::Dim(static_cast<std::int64_t>(retained_bytes(inputs))));
+        fb::finish_trace(*traced, trace, {output});
         // What the run holds at its fullest against what the reuse pool grows
         // to holding it (the pool never splits a block).
         spdlog::info("[ltx] DiT plan on cuda:{}: {}x{} latent, {} latent frames{}, live peak {:.1f} MiB, "
@@ -274,7 +269,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     // The plans are the burrow's, shared by every job whose key matches (plan_stage): the key names what the
     // builders read. The weights through their layouts (the component keys, which name the contents and the
     // stage's model reference, are finish's, per job); the stage's inputs (sizes, dtypes, strides); the
-    // settings each op's code reads. LTX's model code is not on Dims yet: the exact tier.
+    // settings each op's code reads. (What a stage retains of its inputs is the stage layer's, per job:
+    // Stage::resource_plans_for_inputs.) The exact tier unless an op says otherwise.
     plan::PlanRequest plan_request{plan::PlanKey("ltx", op, card.cuda_index(), workspace)};
     auto& key = plan_request.key;
     plan_request.templated = false;
@@ -282,8 +278,8 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                           std::to_string(geometry.out_height) + " frames=" + std::to_string(request.frames);
     key.count("dtype", static_cast<std::int64_t>(dtype));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
-    // (the VAE decode keys its input itself: its spatial sizes are the template's symbols)
-    if (op != "ltx_vae_decode")
+    // (the VAE ops key their input themselves: the decode's spatial sizes are the template's symbols)
+    if (op != "ltx_vae_decode" && op != "ltx_image_encode")
         for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
 
@@ -396,7 +392,12 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         torch::NoGradGuard no_grad;
         std::optional<LtxVaeShape> vae;   // (made once per call, only when some lookup traces)
         const auto model = [&]() -> const LtxVaeShape& {
-            if (!vae) vae.emplace(ltx_vae_shape(prepared->bundle.vae, dtype));
+            if (!vae) {
+                // (the weights: constant work of the key's layouts, never the stage's trace or pool)
+                const plan::PlanTracePause untraced;
+                const MetaAllocationTracePause unpooled;
+                vae.emplace(ltx_vae_shape(prepared->bundle.vae, dtype));
+            }
             return *vae;
         };
         const auto finish = [&](std::vector<StageResourcePlan>& plans) {
@@ -404,18 +405,13 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                                                  ModelSubkind::LtxTae, "ltx_tae");
             for (auto& plan : plans) plan.retained_components = {component};
         };
-        // (what the stage retains of its input: its whole storage, a formula of the sizes when it spans it)
-        const auto retained = [&](const at::Tensor& meta) {
-            return plan::spans_storage(input) ? fb::output_bytes({meta})
-                : plan::Dim(static_cast<std::int64_t>(aligned_device_tensor_bytes(fb::weight_storage_bytes(input))));
-        };
         if (encode) {
             // (the guide encode: one picture, exact)
             (void)plan_request.strided_tensor("input.0", input);
             plan_request.finish = finish;
             plan_request.trace = [&](std::span<const plan::Dim>) {
                 const auto meta = fb::meta_like(input);
-                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, retained(meta), true,
+                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, true,
                                                                        base_guide, 0, 0, {}, traced.emplace_back())};
             };
             return plan::plan_stage(plan_request);
@@ -437,7 +433,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             request.trace = [&](std::span<const plan::Dim> symbols) {
                 const auto meta = input.is_contiguous() ? fb::meta_input(input, plan::dims_of(sizes, symbols))
                                                         : fb::meta_like(input);
-                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, retained(meta), false,
+                return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, false,
                     false, out_height.in(symbols), out_width.in(symbols), tiling, traced.emplace_back())};
             };
             for (auto& plan : plan::plan_stage(request)) alternatives.push_back(std::move(plan));

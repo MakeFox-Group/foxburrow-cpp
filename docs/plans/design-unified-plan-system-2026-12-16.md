@@ -854,6 +854,14 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     keep their own linear/norm/rms (each mirrors a different module's forward, whose kernels and counts
     differ); the text embedder's output is the requested aligned bytes (a formula), not the best-fit slot it
     was charged (output + activation still sum to the same peak).
+- 12-16 glucose testset 1 (first build): (a) LTX's plan trace/finish lambdas captured their op block's locals
+  by reference while plan_stage ran after the block: dead stack (garbage input shapes, one SIGSEGV in
+  dims_of). Rule: plan_stage runs inside the block that owns everything its lambdas capture (swept: only LTX
+  broke it). (b) R2 failed Anima's DiT: ATen's arange/linspace make `empty({0})` and resize it in their
+  out-variant; the zero-byte allocation is freed inside the operator and is no output. A zero-byte
+  allocation freed inside its operator is explained as constant 0 (explain_zero, shared with note_workspace).
+  (c) The tagger seat sweep verified every grid on the first boot (ascending grids leave R3's verified range
+  each time: 2168 x 0.7 ms = 2.0 s); persisted, the next boot evaluates. Its per-grid lines are debug now.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

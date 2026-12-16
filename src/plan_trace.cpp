@@ -232,6 +232,14 @@ void explain(PlanTrace::State& state, ExprPool& pool, std::uint32_t id, const Di
     a.explained = true;
 }
 
+// A zero-byte allocation explained as a constant 0: one that holds nothing (a zero-byte workspace; an
+// operator's `empty({0})` replaced by its out-variant's resize, as arange's and linspace's, freed inside it).
+void explain_zero(PlanTrace::State& state, ExprPool& pool, std::uint32_t id) {
+    auto& a = state.allocations.at(id);
+    a.formula = pool.constant(0);
+    a.explained = true;
+}
+
 std::unique_ptr<at::ObserverContext> on_begin(const at::RecordFunction& function) {
     auto state = recording_state;
     if (!state || !state->recording || state->in_rule) return nullptr;
@@ -338,6 +346,10 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
     // makes is returned by the composite around it), or fails R2 at the outermost level.
     for (const auto id : frame.pending) {
         if (state->allocations.at(id).explained) continue;
+        if (state->allocations[id].asked == 0 && state->allocations[id].freed && trace) {
+            explain_zero(*state, trace->pool(), id);
+            continue;
+        }
         if (!state->frames.empty()) state->frames.back().pending.push_back(id);
         else state->fail("R2: allocation " + std::to_string(id) + " (" + std::to_string(state->allocations[id].asked) +
                          " bytes) made by " + state->names.at(state->allocations[id].maker) +
@@ -500,8 +512,7 @@ void PlanTrace::note_workspace(std::uint32_t id) {
     // the use: the evaluator counts and indexes a use's NONZERO workspaces (plan_template.cpp evaluate), so
     // it is explained as a constant 0 and left out of the list.
     if (a.asked == 0) {
-        a.explained = true;
-        a.formula = pool_.constant(0);
+        explain_zero(*state_, pool_, id);
         return;
     }
     if (state_->open_uses.empty()) {

@@ -275,7 +275,8 @@ public:
     // a stage can be cancelled or reaped after the runner dequeued it.
     bool        set_state(StageState s);
     // When the stage first became Ready (its inputs all there): epoch for none
-    // yet. A claim rolled back to Ready keeps it -- it has waited since then.
+    // yet. A claim rolled back to Ready keeps it -- it has waited since then;
+    // a run given back to Ready (an OOM requeue) waits afresh.
     std::chrono::steady_clock::time_point ready_since() const {
         return std::chrono::steady_clock::time_point(
             std::chrono::steady_clock::duration(ready_since_.load(std::memory_order_acquire)));

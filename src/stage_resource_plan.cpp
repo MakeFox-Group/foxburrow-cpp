@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <limits>
@@ -131,8 +132,9 @@ void configure_compute_fits(const std::filesystem::path& file) {
                     work_time = number(fields[8]), calls_time = number(fields[9]);
                 // (a count is a whole number: written by to_string, anything else is a damaged line)
                 std::size_t used = 0;
-                const auto whole = std::stoull(fields[4], &used);
-                const std::optional<double> n = used == fields[4].size() && whole >= 1
+                const bool digits = !fields[4].empty() && std::isdigit(static_cast<unsigned char>(fields[4][0]));
+                const auto whole = digits ? std::stoull(fields[4], &used) : 0ull;
+                const std::optional<double> n = digits && used == fields[4].size() && whole >= 1
                     ? std::optional<double>(static_cast<double>(whole)) : std::nullopt;
                 if (!work2 || !calls2 || !cross || !work_time || !calls_time || !n) continue;
                 // AN EARLIER RUN'S FIT COUNTS AS ONE OBSERVATION: its sums are

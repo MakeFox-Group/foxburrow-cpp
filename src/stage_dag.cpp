@@ -25,6 +25,17 @@ std::unique_ptr<JobResult> Stage::take_job_result() {
 bool Stage::set_state(StageState s) {
     // Cancellation and completion compete for one terminal transition.
     StageState cur = state_.load(std::memory_order_acquire);
+    // (written before Ready is published, so nobody sees the stage Ready without
+    // it: its first Ready, or a run given back to Ready (an OOM requeue), which
+    // waits afresh from now -- its run was no waiting)
+    if (s == StageState::Ready) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (cur == StageState::Running) ready_since_.store(now, std::memory_order_release);
+        else {
+            std::chrono::steady_clock::rep unset = 0;
+            (void)ready_since_.compare_exchange_strong(unset, now, std::memory_order_acq_rel);
+        }
+    }
     for (;;) {
         if (cur == StageState::Done || cur == StageState::Failed
             || cur == StageState::Cancelled)
@@ -32,11 +43,6 @@ bool Stage::set_state(StageState s) {
         if (state_.compare_exchange_weak(cur, s,
                                          std::memory_order_acq_rel,
                                          std::memory_order_acquire)) {
-            if (s == StageState::Ready) {
-                std::chrono::steady_clock::rep unset = 0;
-                (void)ready_since_.compare_exchange_strong(unset,
-                    std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_acq_rel);
-            }
             return true;
         }
     }

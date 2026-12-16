@@ -22,10 +22,10 @@ namespace foxburrow::plan {
 std::size_t PoolSimulation::allocate(std::size_t asked) {
     std::size_t charged = asked;
     if (capture_ && asked) {
-        const auto it = free_.lower_bound(asked);   // best fit: the smallest free slot that holds it
+        const auto it = std::lower_bound(free_.begin(), free_.end(), asked);   // best fit
         if (it == free_.end()) {
             pool_ = checked_resource_add(pool_, asked);
-            slot_sizes_.push_back(asked);
+            add_slots({asked});
         } else {
             charged = *it;
             free_.erase(it);
@@ -36,17 +36,31 @@ std::size_t PoolSimulation::allocate(std::size_t asked) {
     return charged;
 }
 
+void PoolSimulation::add_slots(const std::vector<std::size_t>& sizes) {
+    slot_sizes_.insert(slot_sizes_.end(), sizes.begin(), sizes.end());
+    free_.reserve(slot_sizes_.size());
+}
+
 void PoolSimulation::release(std::size_t charged) {
     if (charged > live_) throw std::logic_error("plan: a replayed free exceeds the live bytes");
-    live_ -= charged;
-    if (charged && capture_) free_.insert(charged);
+    release_owned(charged);
+}
+
+void PoolSimulation::release_owned(std::size_t charged) noexcept {
+    live_ -= std::min(charged, live_);
+    // (within the capacity add_slots reserved: no allocation)
+    if (charged && capture_) free_.insert(std::upper_bound(free_.begin(), free_.end(), charged), charged);
+}
+
+void PoolSimulation::touch(std::size_t transient) {
+    peak_ = std::max(peak_, checked_resource_add(live_, transient));
 }
 
 void PoolSimulation::extrapolate(std::size_t live_rise, std::size_t pool_rise,
                                  const std::vector<std::size_t>& new_slots, std::size_t peak) {
     live_ = checked_resource_add(live_, live_rise);
     pool_ = checked_resource_add(pool_, pool_rise);
-    slot_sizes_.insert(slot_sizes_.end(), new_slots.begin(), new_slots.end());
+    add_slots(new_slots);
     peak_ = std::max({peak_, peak, live_});
 }
 
@@ -817,7 +831,7 @@ struct Frame {
 // A simulation's numbers after one middle pass, for the settle test.
 struct SimState {
     std::size_t live, window_peak, pool;
-    std::multiset<std::size_t> free;
+    std::vector<std::size_t> free;   // ascending
     std::vector<std::size_t> new_slots;
 };
 struct PassState {

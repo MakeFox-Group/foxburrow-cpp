@@ -3,6 +3,7 @@
 #include "foxburrow/stage_resource_plan.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/pool_simulation.hpp"
 #include <c10/core/ScalarType.h>
 
 #include <algorithm>
@@ -19,9 +20,7 @@ namespace foxburrow {
 // the same C++ evaluation and scope rules as execution.
 class ResourceLiveness {
     struct State {
-        std::size_t live = 0, peak = 0, graph_pool = 0, graph_slots = 0;
-        bool capture = false;
-        std::vector<std::size_t> free_slots;
+        plan::PoolSimulation pool;   // live, peak and the best-fit graph pool (the one simulation)
         // (the trace's structure, with no sizes in it: PlanStructureRecord)
         PlanStructureRecord structure{0, 0, 0, 0x9e3779b97f4a7c15ULL, 0};
     };
@@ -33,13 +32,12 @@ class ResourceLiveness {
             ++state->structure.frees;
             if (PlanStructureScope::tracing()) PlanStructureScope::raw("q" + std::to_string(index));
             state->structure.sequence = plan_structure_mix(state->structure.sequence, 0x4600000000000000ULL | index);
-            assert(state->live >= bytes);
-            state->live -= bytes;
-            if (bytes && state->capture) state->free_slots.push_back(bytes);
+            assert(state->pool.live() >= bytes);
+            state->pool.release_owned(bytes);
         }
     };
 public:
-    explicit ResourceLiveness(bool capture = false) { state_->capture = capture; }
+    explicit ResourceLiveness(bool capture = false) { state_->pool = plan::PoolSimulation(capture); }
     ~ResourceLiveness() { if (state_->structure.allocations) PlanStructureScope::record(state_->structure); }
     struct Value {
         std::vector<std::int64_t> shape;
@@ -59,27 +57,11 @@ public:
         auto count = aligned_device_tensor_bytes(bytes(shape, dtype));
         const auto requested = count;   // (before a pooled slot replaces it)
         auto storage = std::make_shared<Allocation>();
+        count = state_->pool.allocate(count);   // (a free list with room for every slot: destructors never throw)
         storage->state = state_;
+        storage->bytes = count;
         storage->index = state_->structure.allocations++;
         state_->structure.sequence = plan_structure_mix(state_->structure.sequence, 0x41);
-        if (state_->capture && count) {
-            auto selected = state_->free_slots.end();
-            for (auto it = state_->free_slots.begin(); it != state_->free_slots.end(); ++it)
-                if (*it >= count && (selected == state_->free_slots.end() || *it < *selected)) selected = it;
-            if (selected != state_->free_slots.end()) {
-                count = *selected;
-                state_->free_slots.erase(selected);
-            } else {
-                // Every later destructor has a reserved no-allocation return
-                // slot, matching graph storage reuse without destructor throws.
-                state_->free_slots.reserve(state_->graph_slots + 1);
-                state_->graph_pool = checked_resource_add(state_->graph_pool, count);
-                ++state_->graph_slots;
-            }
-        }
-        state_->live = checked_resource_add(state_->live, count);
-        storage->bytes = count;
-        state_->peak = std::max(state_->peak, state_->live);
         if (PlanStructureScope::tracing()) {
             std::string token = "r" + std::to_string(requested) + "/" + std::to_string(count) + ";";
             for (std::size_t at = 0; at < shape.size(); ++at) token += (at ? "x" : "") + std::to_string(shape[at]);
@@ -102,17 +84,16 @@ public:
         return {std::move(shape), source.dtype, source.storage};
     }
     void scratch(std::size_t count) {
-        if (state_->capture) {
+        if (state_->pool.capture()) {
             if (count > static_cast<std::size_t>(INT64_MAX))
                 throw std::overflow_error("graph scratch extent overflow");
             (void)tensor({static_cast<std::int64_t>(count)}, c10::kByte);
         } else {
-            state_->peak = std::max(state_->peak, checked_resource_add(state_->live,
-                aligned_device_tensor_bytes(count)));
+            state_->pool.touch(aligned_device_tensor_bytes(count));
         }
     }
-    std::size_t graph_pool_bytes() const noexcept { return state_->graph_pool; }
-    std::size_t peak_bytes() const noexcept { return state_->peak; }
+    std::size_t graph_pool_bytes() const noexcept { return state_->pool.pool(); }
+    std::size_t peak_bytes() const noexcept { return state_->pool.peak(); }
 private:
     std::shared_ptr<State> state_ = std::make_shared<State>();
 };

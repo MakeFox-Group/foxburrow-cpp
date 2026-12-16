@@ -1,5 +1,6 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/meta_pool_state.hpp"
+#include "foxburrow/pool_simulation.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/lora_keys.hpp"
 #include "foxburrow/host_parallel.hpp"
@@ -59,11 +60,8 @@
 namespace foxburrow {
 struct MetaAllocationTraceState {
     std::uint64_t serial = 0;   // MetaAllocationTraceScope::serial
-    std::size_t live = 0, peak = 0, alignment = 1, allocations = 0, allocated = 0;
-    std::size_t graph_pool = 0, graph_slots = 0;
-    bool capture = false;
-    std::vector<std::size_t> free_slots;
-    std::vector<std::size_t> slot_sizes;   // every slot the pool has grown, for diagnostics
+    std::size_t alignment = 1, allocations = 0, allocated = 0;
+    plan::PoolSimulation pool;   // live, peak and the best-fit graph pool (the one simulation)
     // The trace's structure, with no sizes in it (PlanStructureRecord).
     std::size_t frees = 0, operators = 0;
     const void* build = nullptr;   // the PlanStructureScope this trace was made under
@@ -116,8 +114,7 @@ public:
             // (a free of the trace now open is f<n>; of an earlier trace of this build, g<trace>.<n>;
             // of a trace of another build, nothing: it is not this file's)
             PlanStructureScope::freed(trace->build, trace->ordinal, trace.get() == active_meta_trace.get(), index);
-            trace->live -= bytes;
-            if (bytes && trace->capture) trace->free_slots.push_back(bytes);
+            trace->pool.release_owned(bytes);
         }
     };
 public:
@@ -128,39 +125,32 @@ public:
         if (bytes > SIZE_MAX - (trace.alignment - 1)) throw std::overflow_error("Meta allocation alignment overflow");
         bytes = (bytes + trace.alignment - 1) / trace.alignment * trace.alignment;
         const std::size_t requested = bytes;   // (before a pooled slot replaces it: the trace file's a<requested>/<charged>)
-        if (trace.capture && bytes) {
-            auto selected = trace.free_slots.end();
-            for (auto it = trace.free_slots.begin(); it != trace.free_slots.end(); ++it)
-                if (*it >= bytes && (selected == trace.free_slots.end() || *it < *selected)) selected = it;
-            if (selected == trace.free_slots.end()) {
-                trace.free_slots.reserve(trace.graph_slots + 1);
-                if (bytes > SIZE_MAX - trace.graph_pool) throw std::overflow_error("Meta graph pool overflow");
-                trace.graph_pool += bytes;
-                ++trace.graph_slots;
-                trace.slot_sizes.push_back(bytes);
-                spdlog::debug("[meta-pool] trace={} grow={} total={} live={} slots={}",
-                    static_cast<const void*>(&trace), bytes, trace.graph_pool, trace.live, trace.graph_slots);
-                if (const auto threshold = pool_growth_trace_bytes.load(std::memory_order_relaxed);
-                    threshold && bytes >= threshold)
-                    spdlog::info("[pool-growth] side=plan bytes={} slots={} stack:\n{}", bytes,
-                                 trace.graph_slots, c10::get_backtrace(1, 40));
-            } else {
-                bytes = *selected;
-                trace.free_slots.erase(selected);
-            }
+        const auto pool_before = trace.pool.pool();
+        bytes = trace.pool.allocate(bytes);
+        if (trace.pool.pool() != pool_before) {
+            spdlog::debug("[meta-pool] trace={} grow={} total={} live={} slots={}",
+                static_cast<const void*>(&trace), bytes, trace.pool.pool(), trace.pool.live(),
+                trace.pool.slot_sizes().size());
+            if (const auto threshold = pool_growth_trace_bytes.load(std::memory_order_relaxed);
+                threshold && bytes >= threshold)
+                spdlog::info("[pool-growth] side=plan bytes={} slots={} stack:\n{}", bytes,
+                             trace.pool.slot_sizes().size(), c10::get_backtrace(1, 40));
         }
-        if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
+        std::unique_ptr<Allocation> allocation;
+        try {
+            if (bytes > SIZE_MAX - trace.allocated) throw std::overflow_error("Meta allocation total overflow");
+            auto link = plan::detail::on_meta_allocate(requested, trace.serial, trace.alignment, trace.pool.capture());
+            allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
+            allocation->plan_link = std::move(link);
+        } catch (...) {
+            trace.pool.release_owned(bytes);   // (charged above; no allocation will free it)
+            throw;
+        }
         trace.allocated += bytes;
-        ++trace.allocations;
+        allocation->index = ++trace.allocations;   // (1-based: the structure trace's numbering)
         trace.note(0x41);
         if (PlanStructureScope::tracing())
             PlanStructureScope::raw("a" + std::to_string(requested) + "/" + std::to_string(bytes));
-        if (bytes > SIZE_MAX - trace.live) throw std::overflow_error("LoRA preparation peak overflow");
-        auto link = plan::detail::on_meta_allocate(requested, trace.serial, trace.alignment, trace.capture);
-        auto allocation = std::make_unique<Allocation>(active_meta_trace, bytes);
-        allocation->plan_link = std::move(link);
-        trace.live += bytes;
-        trace.peak = std::max(trace.peak, trace.live);
         return {nullptr, allocation.release(), &delete_allocation, c10::Device(c10::DeviceType::Meta)};
     }
     static void delete_allocation(void* p) { delete static_cast<Allocation*>(p); }
@@ -1193,7 +1183,7 @@ MetaAllocationTraceScope::MetaAllocationTraceScope(std::size_t alignment, bool g
     static std::atomic<std::uint64_t> next_serial{1};
     state_->serial = next_serial.fetch_add(1, std::memory_order_relaxed);
     state_->alignment = alignment;
-    state_->capture = graph_pool;
+    state_->pool = plan::PoolSimulation(graph_pool);
     active_meta_trace = state_;
     PlanStructureScope::begun(state_->build, state_->ordinal);
     if (graph_pool)
@@ -1204,7 +1194,7 @@ MetaAllocationTraceScope::~MetaAllocationTraceScope() {
     if (active_plan_structure && (state_->allocations || state_->operators))
         active_plan_structure->records_.push_back(state_->structure());
     if (PlanStructureScope::tracing())
-        PlanStructureScope::raw("E " + std::to_string(state_->peak) + " " + std::to_string(state_->graph_pool));
+        PlanStructureScope::raw("E " + std::to_string(state_->pool.peak()) + " " + std::to_string(state_->pool.pool()));
     active_meta_trace = previous_;
 }
 namespace {
@@ -1354,27 +1344,25 @@ void PlanStructureScope::log(const std::string& stage, const std::string& op, in
                  stage, op, cuda, job, ahead ? 1 : 0, elapsed_ms, shapes, records_.size(), total.allocations,
                  total.frees, total.operators, total.sequence, total.operator_set, each);
 }
-std::size_t MetaAllocationTraceScope::live_bytes() const noexcept { return state_->live; }
-std::size_t MetaAllocationTraceScope::peak_bytes() const noexcept { return state_->peak; }
+std::size_t MetaAllocationTraceScope::live_bytes() const noexcept { return state_->pool.live(); }
+std::size_t MetaAllocationTraceScope::peak_bytes() const noexcept { return state_->pool.peak(); }
 std::size_t MetaAllocationTraceScope::allocation_count() const noexcept { return state_->allocations; }
 std::size_t MetaAllocationTraceScope::allocated_bytes() const noexcept { return state_->allocated; }
 
-std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->graph_pool; }
+std::size_t MetaAllocationTraceScope::graph_pool_bytes() const noexcept { return state_->pool.pool(); }
 std::uint64_t MetaAllocationTraceScope::serial() const noexcept { return state_->serial; }
 std::size_t MetaAllocationTraceScope::alignment() const noexcept { return state_->alignment; }
-bool MetaAllocationTraceScope::graph_pool() const noexcept { return state_->capture; }
+bool MetaAllocationTraceScope::graph_pool() const noexcept { return state_->pool.capture(); }
 MetaPoolState current_meta_pool_state() {
-    if (!active_meta_trace || !active_meta_trace->capture)
+    if (!active_meta_trace || !active_meta_trace->pool.capture())
         throw std::logic_error("tile replay requires a managed Meta workspace pool");
-    MetaPoolState state{active_meta_trace->graph_pool, active_meta_trace->live,
-        active_meta_trace->free_slots};
-    std::sort(state.free_slots.begin(), state.free_slots.end());
-    return state;
+    const auto& pool = active_meta_trace->pool;
+    return {pool.pool(), pool.live(), pool.free_slots()};   // (free slots kept ascending)
 }
 
 std::vector<std::size_t> current_meta_pool_slot_sizes() {
-    if (!active_meta_trace || !active_meta_trace->capture) return {};
-    return active_meta_trace->slot_sizes;
+    if (!active_meta_trace || !active_meta_trace->pool.capture()) return {};
+    return active_meta_trace->pool.slot_sizes();
 }
 
 MetaAllocationTracePause::MetaAllocationTracePause() : previous_(active_meta_trace) { active_meta_trace.reset(); }
@@ -2332,7 +2320,7 @@ HostBakeComponentPlan plan_host_bake_component(const Weights& clean, const std::
             MetaTraceScope trace;
             auto result = bake_host_row(metadata, key, prefix, stack, clip_g);
             row.touched = result.defined();
-            row.scratch_peak = trace.trace->peak;
+            row.scratch_peak = trace.trace->pool.peak();
         }
         g_tl_bake = {};
         if (row.touched) {
@@ -3000,7 +2988,7 @@ LoraFactorPlan plan_lora_factors(ComponentPayloadHash clean_identity,
                 }
                 row.records.push_back(std::move(layout));
             }
-            row.scratch_peak = trace.trace->peak;
+            row.scratch_peak = trace.trace->pool.peak();
         }
         // Rows with no matching LoRA never enter physical reconstruction.
         if (!row.records.empty()) {

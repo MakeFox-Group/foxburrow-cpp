@@ -533,6 +533,11 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   its plan: three copies before); the RRDB planner's own group skip became fb::plan_chunks(InPlace) and its
   arithmetic fb::finish_trace (it counted the output inside the activation too). ConvolutionPlan's
   workspace_limit/tuned and LinearPlan::workspace_limit removed.
+- DONE (12-16) §9: one allocation simulation. plan::PoolSimulation (pool_simulation.hpp; free slots an ascending
+  vector whose capacity covers every slot, so an owned free never allocates or throws) is what the Meta
+  allocator (MetaAllocationTraceState in lora.cpp), ResourceLiveness and the template evaluator count with:
+  three best-fit copies before. The Meta allocator rolls its charge back if recording the allocation throws.
+  The training segment schedule and validation replays share SettledReplays (meta_pool_state.hpp).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

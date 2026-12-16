@@ -12,6 +12,7 @@
 // its draft's expressions.
 
 #include "foxburrow/plan_trace.hpp"
+#include "foxburrow/pool_simulation.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <cstddef>
@@ -27,32 +28,6 @@
 #include <vector>
 
 namespace foxburrow::plan {
-
-// ---- the one simulation (§5.3) ---------------------------------------------------------------------------
-// Live bytes, peak, and the best-fit graph pool: a freed slot is reused by the smallest free slot that holds
-// the request; with none, the pool grows by the request. The Meta allocator (lora.cpp) and ResourceLiveness
-// count with it; the evaluator replays it.
-class PoolSimulation {
-public:
-    explicit PoolSimulation(bool capture = false) : capture_(capture) {}
-    // `asked` is already aligned. Returns the bytes charged (a reused slot's size when one is taken).
-    std::size_t allocate(std::size_t asked);
-    void release(std::size_t charged);
-    std::size_t live() const noexcept { return live_; }
-    std::size_t peak() const noexcept { return peak_; }
-    std::size_t pool() const noexcept { return pool_; }
-    bool capture() const noexcept { return capture_; }
-    const std::vector<std::size_t>& slot_sizes() const noexcept { return slot_sizes_; }
-    const std::multiset<std::size_t>& free_slots() const noexcept { return free_; }
-    // A pass of a growing loop body skipped: live and pool rise, slots are added, the peak rises to `peak`.
-    void extrapolate(std::size_t live_rise, std::size_t pool_rise, const std::vector<std::size_t>& new_slots,
-                     std::size_t peak);
-private:
-    bool capture_;
-    std::size_t live_ = 0, peak_ = 0, pool_ = 0;
-    std::multiset<std::size_t> free_;
-    std::vector<std::size_t> slot_sizes_;
-};
 
 // ---- drafts (§5.4) ---------------------------------------------------------------------------------------
 // Every integer field of StageResourcePlan a trace can make shape-dependent.

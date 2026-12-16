@@ -635,6 +635,19 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         digest.field(generate_plan_signature(request));
         digest.field(request.positive_prompt);
         digest.field(request.negative_prompt);
+        // A full-resolution inpaint's crop follows the mask's content (its box), not the settings: the prepared
+        // pictures' box and sizes.
+        digest.integer(request.prepared_inpaint != nullptr);
+        if (const auto& inpaint = request.prepared_inpaint) {
+            for (const auto value : {int(inpaint->active), int(inpaint->full_res), inpaint->x1, inpaint->y1,
+                                     inpaint->x2, inpaint->y2})
+                digest.integer(static_cast<std::uint64_t>(static_cast<std::int64_t>(value)));
+            for (const auto* t : {&inpaint->orig_img, &inpaint->overlay_mask, &inpaint->img_proc_hwc,
+                                  &inpaint->mask_proc, &inpaint->encode_image}) {
+                digest.integer(t->defined());
+                if (t->defined()) for (const auto d : fb::weight_sizes(*t)) digest.integer(static_cast<std::uint64_t>(d));
+            }
+        }
         std::vector<std::string> texts;
         for (const auto& [text, encoded] : conditioning.by_text) texts.push_back(text);
         std::sort(texts.begin(), texts.end());
@@ -644,7 +657,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             digest.integer(static_cast<std::uint64_t>(encoded.num_chunks));
             for (const auto* t : {&encoded.sequence, &encoded.pooled}) {
                 digest.integer(t->defined());
-                if (t->defined()) for (const auto d : t->sizes()) digest.integer(static_cast<std::uint64_t>(d));
+                if (t->defined()) for (const auto d : fb::weight_sizes(*t)) digest.integer(static_cast<std::uint64_t>(d));
             }
         }
         key.digest("request", digest.finish());

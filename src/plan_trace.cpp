@@ -446,6 +446,18 @@ bool PlanTrace::has_layout(const at::Tensor& tensor) const { return find_entry(*
 
 void PlanTrace::set_layout(const at::Tensor& tensor, Layout layout) { set_entry(*state_, tensor, std::move(layout)); }
 
+void PlanTrace::explain_internal(const at::Tensor& tensor, Layout layout) {
+    if (!same_values(layout.sizes, tensor.sizes()) || !same_values(layout.strides, tensor.strides()))
+        return fail("plan: an internal temporary's declared layout is not the tensor's");
+    if (const auto id = detail::traced_allocation_id(tensor)) {
+        const auto spanned = storage_bytes(layout, tensor.element_size());
+        if (spanned.traced_value() != static_cast<std::int64_t>(tensor.storage().nbytes()))
+            return fail("R2: an internal temporary's layout does not span its storage");
+        explain(*state_, pool_, *id, spanned);
+    }
+    set_entry(*state_, tensor, std::move(layout));
+}
+
 std::uint32_t PlanTrace::begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags,
                                    const void* plan) {
     const auto id = static_cast<std::uint32_t>(state_->uses.size());

@@ -289,6 +289,13 @@ at::Tensor convolution_meta_impl(const at::Tensor& input, const at::Tensor& weig
                 order.push_back(0);
                 in_strides = plan::dense_strides_in_order(in_sizes, order);
             }
+            // (the copies are this operator's temporaries: explained by their layouts, the weight's constant)
+            if (normalized.unsafeGetTensorImpl() != input.unsafeGetTensorImpl())
+                trace->explain_internal(normalized, plan::Layout{in_sizes, in_strides, plan::Dim(0)});
+            if (normalized_weight.unsafeGetTensorImpl() != weight.unsafeGetTensorImpl())
+                trace->explain_internal(normalized_weight, plan::Layout{plan::constant_shape(normalized_weight.sizes().vec()),
+                                                                        plan::constant_shape(normalized_weight.strides().vec()),
+                                                                        plan::Dim(0)});
         } else {
             in_sizes = plan::constant_shape(input.sizes().vec());
             in_strides = plan::constant_shape(normalized.strides().vec());

@@ -134,6 +134,9 @@ public:
     Layout layout_of(const at::Tensor& tensor) const;
     bool has_layout(const at::Tensor& tensor) const;
     void set_layout(const at::Tensor& tensor, Layout layout);
+    // A temporary an operator makes inside itself (no output: convolution's normalised input copy), whose
+    // layout the operator knows: its allocation is explained by that layout's span (R2 checks the number).
+    void explain_internal(const at::Tensor& tensor, Layout layout);
 
     // Library operator uses (§5.3, §5.5). Workspaces made between begin and end belong to the use.
     std::uint32_t begin_use(std::string kind, Shape geometry, std::vector<std::int64_t> flags,

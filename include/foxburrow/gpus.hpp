@@ -94,10 +94,6 @@ public:
     void mark_job_reservations_terminal(const std::string& job, std::uint64_t attempt);
     // (Job::weights_done: the job's reservations stop holding lanes and slots)
     void mark_job_reservations_weights_done(const std::string& job, std::uint64_t attempt);
-    // A finished video's encode can never be claimed on some card (policy,
-    // offline, failed arena): no card keeps a lane for it any more
-    // (Gpu::note_encode_refused).
-    void note_encode_refused(const std::string& job, std::uint64_t attempt);
     void move_job_reservation(const std::string& job, std::uint64_t attempt, int cuda_index);
 
 private:

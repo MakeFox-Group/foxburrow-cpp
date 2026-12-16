@@ -2008,15 +2008,20 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // Urgency is applied to every stage, including tails and auxiliary work.
     // Stable ordering preserves FIFO when urgency ties. A PRIORITY job's
     // stages (Job::priority) come before all others, whatever their urgency.
+    // Before those, a finished video's encode (Job::weights_done): tenths of a
+    // second that hand a user their video, and a lane its card keeps for it
+    // (Gpu::try_claim_stage) until it is claimed -- claimed first, the moment
+    // its card has the room.
     std::stable_sort(pending.begin(), pending.end(), [&](const auto& a, const auto& b) {
         auto rank = [&](const auto& item) {
             const auto job = wq.get_job_for_stage(item.stage->id());
-            if (!job) return std::tuple{false, false, 0.0};
+            if (!job) return std::tuple{false, false, false, 0.0};
+            const bool encode = job->weights_done() && !item.stage->uses_model_weights();
             auto anchor = stage_waiting_since(*item.stage, *job);
             if (anchor.time_since_epoch().count() == 0) anchor = item.enqueued_at;
             const auto wait = std::chrono::duration<double, std::milli>(now - anchor).count();
             const auto urgency = broker_instance().urgency(wait, job->service_tier(), job->urgency_budget_ms());
-            return std::tuple{job->priority(), urgency.force, urgency.bonus_ms + wait};
+            return std::tuple{encode, job->priority(), urgency.force, urgency.bonus_ms + wait};
         };
         return rank(a) > rank(b);
     });

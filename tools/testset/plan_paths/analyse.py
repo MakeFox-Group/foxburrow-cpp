@@ -20,6 +20,9 @@ the design is shown to be the wrong direction.
 Usage: analyse.py <trace dir> <fixture jsonl> [--once]"""
 import collections, itertools, json, math, pathlib, re, sys, time
 
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from traces import parse
+
 trace_dir, fixture = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 once = "--once" in sys.argv
 jobs = [json.loads(line) for line in fixture.read_text().splitlines() if line.strip()]
@@ -27,51 +30,6 @@ jobs = [json.loads(line) for line in fixture.read_text().splitlines() if line.st
 def job_of(stage):
     match = re.match(r"testset-[0-9a-f]+-(\d+)", stage)
     return jobs[int(match[1])] if match and int(match[1]) < len(jobs) else None
-
-class Trace:
-    __slots__ = ("ops", "allocs", "signature", "peak", "pool", "replay", "frees", "_live")
-def parse(path):
-    """-> list of builds: (header dict, [Trace])"""
-    builds, names = [], {}
-    header, traces, current = None, [], None
-    open_allocs = {}
-    for raw in path.read_text(errors="replace").splitlines():
-        if raw.startswith("H "):
-            if header is not None: builds.append((header, traces))
-            header = dict(kv.split("=", 1) for kv in re.findall(r"(\w+=\[[^\]]*\]|\w+=\S+)", raw[2:]))
-            traces, names, current = [], {}, None
-        elif raw.startswith("D "):
-            _, ident, text = raw.split(" ", 2)
-            names[ident] = text
-        elif raw.startswith("T "):
-            current = Trace(); current.ops, current.allocs, current.frees = [], [], 0
-            current.peak = current.pool = None; current.replay = 0
-            live = [0]; current._live = live; traces.append(current); open_allocs = {}
-        elif current is None:
-            continue
-        elif raw.startswith("E "):
-            _, peak, pool = raw.split()
-            current.peak, current.pool = int(peak), int(pool)
-            current.signature = hash(tuple(current.ops))
-        elif raw[0] == "a" or raw[0] == "r":
-            asked, charged = raw[1:].split(";")[0].split("/")
-            current.allocs.append((int(asked), current.ops[-1] if current.ops else "-"))
-            current.ops.append("A")
-            open_allocs[len(current.allocs) - 1] = int(charged)
-            current._live[0] += int(charged); current.replay = max(current.replay, current._live[0])
-        elif raw[0] in "fq":
-            index = int(raw[1:])
-            current.ops.append("F%d" % index); current.frees += 1
-            current._live[0] -= open_allocs.pop(index, 0)
-        elif raw[0] == "g":
-            continue
-        elif raw[0] == "x":
-            continue
-        else:
-            text = names.get(raw, "?")
-            current.ops.append(text.split("|", 1)[0])
-    if header is not None: builds.append((header, traces))
-    return builds
 
 def dims(inputs, job=None):
     # The job's own size first (a stage such as SDXL denoise has no tensor inputs: it reads the job),

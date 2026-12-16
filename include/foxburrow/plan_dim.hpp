@@ -11,6 +11,7 @@
 
 #include "foxburrow/plan_expr.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <string>

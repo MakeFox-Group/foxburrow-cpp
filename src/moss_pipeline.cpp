@@ -2588,7 +2588,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
 
     // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
     // fits most of the time and gives the untiled result; tiles are the fallback.
-    const std::vector<int> tiles = vae ? vae_tile_halvings(request, width, height, min_vae_tile(false)) : std::vector<int>{0};
+    const std::vector<int> tiles = vae ? vae_tile_halvings(request, width, height, min_vae_tile(encode)) : std::vector<int>{0};
     const int maximum_batch = vae_tile_batch_limit(request, card, encode);
     const auto* dispatcher = dispatcher_for_generate();
 

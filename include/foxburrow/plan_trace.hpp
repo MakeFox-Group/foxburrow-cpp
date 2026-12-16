@@ -228,6 +228,11 @@ AllocationLink on_meta_allocate(std::size_t asked, std::uint64_t body_serial, st
 // records: its aligned bytes as a Dim (explained by construction), counted in the body `body_serial` names.
 AllocationLink on_planned_allocate(const Dim& aligned, std::uint64_t body_serial, std::size_t alignment, bool capture);
 void on_meta_free(const AllocationLink& link) noexcept;
+// A Meta resize replacing `tensor`'s empty storage with a new allocation (ATen's arange and linspace make an
+// `empty({0})` and resize it in their out-variant): that zero-byte allocation, never an output's storage, is
+// explained as constant 0. Only an empty storage replaced this way is: any other unexplained allocation, a
+// zero-byte one included, still fails R2.
+void on_meta_storage_replaced(const at::Tensor& tensor);
 // Whether `state` is the trace recording on this thread now (an allocation of an ended or another thread's
 // trace is not this trace's).
 bool is_current(const std::shared_ptr<PlanTrace::State>& state) noexcept;

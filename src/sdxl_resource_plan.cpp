@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <deque>
 #include <optional>
 #include <atomic>
 #include <charconv>
@@ -560,6 +561,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         throw std::logic_error("CLIP resource plan preceded host weights");
     plan::PlanRequest request{plan::PlanKey("sdxl", "text_encode", card.cuda_index(),
                                             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))};
+    std::deque<StageResourcePlan> traced;   // (the trace's plan: its draft points at it until plan_stage returns)
     auto& key = request.key;
     // The encoders' layouts and dtype, whether the stack is baked, which alternatives exist, and the prompts'
     // structure: every chunk is 77 tokens, so the structure is the chunk counts and, per chunk, whether it
@@ -600,7 +602,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         }
     };
     request.trace = [&](std::span<const plan::Dim>) {
-        StageResourcePlan plan;
+        auto& plan = traced.emplace_back();
         plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
         ClipStorageTrace trace(plan, prepared);
         {

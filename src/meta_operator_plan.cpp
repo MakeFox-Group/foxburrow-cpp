@@ -45,6 +45,7 @@ const at::Tensor& resize_meta(const at::Tensor& input, c10::SymIntArrayRef shape
         auto* allocator = storage.allocator();
         TORCH_CHECK(allocator, "metadata storage growth has no allocator");
         auto replacement = allocator->allocate(required_bytes);
+        if (previous_bytes == 0) plan::detail::on_meta_storage_replaced(input);
         storage.set_data_ptr(std::move(replacement));
     }
     return input;

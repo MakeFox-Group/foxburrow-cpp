@@ -27,6 +27,7 @@
 #include "foxburrow/work_queue.hpp"
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <span>
@@ -190,6 +191,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     }
 
     plan::PlanRequest request{plan::PlanKey("h3", op, card.cuda_index(), workspace)};
+    // The traces' plan objects: their drafts point at them (draft_of), and PlanVariant::compile reads those
+    // pointers after the trace returns, so they live until plan_stage does.
+    std::deque<StageResourcePlan> traced;
     auto& key = request.key;
     request.detail = "width=" + std::to_string(refining ? geometry.width : base.width) +
                      " height=" + std::to_string(refining ? geometry.height : base.height);
@@ -276,7 +280,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         finish_component(ModelSubkind::H3AudioVae, false, false);
         request.trace = [&](std::span<const plan::Dim> symbols) {
             torch::NoGradGuard no_grad;
-            StageResourcePlan plan;
+            auto& plan = traced.emplace_back();
             plan.representation = op + ":prepared";
             MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
             const auto& source = prepared->bundle.audio_vae;
@@ -329,7 +333,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         finish_component(ModelSubkind::H3VideoVae, false, false);
         request.trace = [&](std::span<const plan::Dim> symbols) {
             torch::NoGradGuard no_grad;
-            StageResourcePlan plan;
+            auto& plan = traced.emplace_back();
             plan.representation = op + ":prepared";
             MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
             const auto& source = prepared->bundle.vae;
@@ -409,7 +413,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             meta_text.tags = plan_input(text.tags, tag_sizes, symbols);
             meta_text.visual_mask = plan_input(text.visual_mask, mask_sizes, symbols);
             torch::NoGradGuard no_grad;
-            StageResourcePlan plan;
+            auto& plan = traced.emplace_back();
             plan.representation = op + ":prepared";
             MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
             plan.required_absent_subkinds = {"h3_dit"};
@@ -436,7 +440,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             fb::finish_trace(resident, trace, {output.states, output.tags});
             // Ring loaders never seed the execution workspace with resident scale-conversion buffers. Trace
             // the forward from an empty pool; best-fit reuse depends on that initial allocation history.
-            StageResourcePlan streamed_plan = plan;
+            auto& streamed_plan = traced.emplace_back(plan);
             std::optional<plan::PlanDraft> streamed_workspace;
             {
                 MetaOperatorPlanningScope forward_operators(card.cuda_index(), streamed_plan, workspace);
@@ -555,7 +559,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     finish_component(ModelSubkind::H3Dit, true, tuning.stream_always("h3_dit"));
     request.trace = [&](std::span<const plan::Dim> symbols) {
         torch::NoGradGuard no_grad;
-        StageResourcePlan plan;
+        auto& plan = traced.emplace_back();
         plan.representation = op + ":prepared";
         plan.required_absent_subkinds = {"h3_text"};
         // The weights and LoRAs: constant work of the key's layouts, out of the plan trace (its load was

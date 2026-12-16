@@ -504,23 +504,23 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         // latent's spatial sizes and the crop (the model code is on Dims; the frames are the key's, as H3's).
         std::vector<StageResourcePlan> alternatives;
         for (const auto tiling : ltx_vae_tilings(input)) {
-            auto request = plan_request;
-            request.key.count("tile", tiling.tile).count("tail_frames", tiling.frames);
-            request.detail += " tile=" + std::to_string(tiling.tile) + " tail=" + std::to_string(tiling.frames);
+            auto tiling_request = plan_request;
+            tiling_request.key.count("tile", tiling.tile).count("tail_frames", tiling.frames);
+            tiling_request.detail += " tile=" + std::to_string(tiling.tile) + " tail=" + std::to_string(tiling.frames);
             // ([1, T, 128, h, w]: the batch, the frames and the channels are structure)
-            const auto sizes = request.strided_tensor("input.0", input, {0, 1, 2});
-            const auto out_height = request.size("out_height", geometry.out_height);
-            const auto out_width = request.size("out_width", geometry.out_width);
+            const auto sizes = tiling_request.strided_tensor("input.0", input, {0, 1, 2});
+            const auto out_height = tiling_request.size("out_height", geometry.out_height);
+            const auto out_width = tiling_request.size("out_width", geometry.out_width);
             // (a strided latent is traced with its own strides: plain sizes, the exact tier)
-            request.templated = input.is_contiguous();
-            request.finish = finish;
-            request.trace = [&](std::span<const plan::Dim> symbols) {
+            tiling_request.templated = input.is_contiguous();
+            tiling_request.finish = finish;
+            tiling_request.trace = [&](std::span<const plan::Dim> symbols) {
                 const auto meta = input.is_contiguous() ? fb::meta_input(input, plan::dims_of(sizes, symbols))
                                                         : fb::meta_like(input);
                 return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, false,
                     false, out_height.in(symbols), out_width.in(symbols), tiling, traced.emplace_back())};
             };
-            for (auto& plan : plan::plan_stage(request)) alternatives.push_back(std::move(plan));
+            for (auto& plan : plan::plan_stage(tiling_request)) alternatives.push_back(std::move(plan));
         }
         return alternatives;
     }

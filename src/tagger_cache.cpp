@@ -779,6 +779,8 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         // (one input shape, whatever the picture: one plan)
         hold({1, 1});
         remember();
+        spdlog::info("[tagger] seat cuda={} jtp_pilot2: one grid; durable {} MiB, working {} MiB, external {} MiB",
+                     card.cuda_index(), budget.bytes[0] >> 20, budget.bytes[1] >> 20, budget.bytes[2] >> 20);
         return budget;
     }
     // EVERY TOKEN GRID A PICTURE CAN MAKE, not a few shapes taken to be the

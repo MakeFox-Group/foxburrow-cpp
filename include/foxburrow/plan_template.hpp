@@ -59,7 +59,7 @@ void set_plan_field(StageResourcePlan& plan, PlanField field, std::int64_t value
 struct PlanDraft {
     StageResourcePlan plan;
     const void* traced_plan = nullptr;   // the plan object MetaOperatorPlanningScope filled (OperatorUse::plan)
-    std::vector<std::pair<PlanField, ExprId>> fields;
+    std::vector<std::pair<PlanField, ExprId>> fields{};
     // Its library operators come from the uses made while this plan was MetaOperatorPlanningScope's
     // (OperatorUse::plan) and are prepared again for the evaluated geometry.
     void set(PlanField field, const Dim& value);   // also writes the traced value into `plan`
@@ -69,7 +69,7 @@ struct PlanDraft {
     // The traced number each `fields` entry was set with (traces only); kNotSet for an entry this draft did not
     // set itself (a stored draft's), which get() never compares.
     static constexpr std::int64_t kNotSet = std::numeric_limits<std::int64_t>::min();
-    std::vector<std::int64_t> set_values;
+    std::vector<std::int64_t> set_values{};
     // The part of the plan's invocations and compute its uses added at the trace (filled by compile).
     std::uint64_t traced_use_invocations = 0;
     double traced_use_compute = 0.0;

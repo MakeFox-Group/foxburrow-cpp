@@ -1,6 +1,7 @@
 // Training job stages. See train_job.hpp for how a training job relates to a
 // generation job, and train_state.hpp for the trainable state.
 
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/train_job.hpp"
 

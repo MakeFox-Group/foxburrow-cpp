@@ -341,6 +341,7 @@ torch::Tensor situ(const torch::Tensor& hg) {
     if (hg.is_meta() || !out.numel()) return out;
     TORCH_CHECK(hg.is_cuda(), "situ: CUDA only");
     c10::cuda::CUDAGuard guard(hg.device());
+    const long long width = input.size(-1) / 2;
     const long long rows = input.numel() / (2 * width);
     const long long total = rows * width;
     const int threads = 256;

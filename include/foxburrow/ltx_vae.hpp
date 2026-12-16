@@ -70,25 +70,6 @@ at::Tensor ltx_pixel_norm_silu(const at::Tensor& input, int front = 0, int back 
 // that, or when either is 0). The decode stage and its plan both run this.
 torch::Tensor ltx_crop_frames(const torch::Tensor& frames, const plan::Dim& out_height, const plan::Dim& out_width);
 
-// Planning (ltx_vae_resource_plan.cpp). The VAE on Meta, built once per planning call (only when some candidate
-// is traced): the module and its resident bytes.
-struct LtxVaeShape {
-    LtxVideoVAE model{nullptr};
-    std::size_t resident = 0;
-};
-LtxVaeShape ltx_vae_shape(const ModelSource& source, c10::ScalarType dtype);
-// A decode's tiling candidates for `latent` ([1, T, 128, h, w], the job's: plain arithmetic per job, §5.2a), the
-// whole decode first: spatial tiles of `tile` latents (0: none), the last stage in windows keeping `frames`
-// frames (0: none). Each is looked up on its own, the tiling in its key.
-struct LtxVaeTiling { int tile = 0, frames = 0; };
-std::vector<LtxVaeTiling> ltx_vae_tilings(const torch::Tensor& latent);
-// One alternative, filling `plan` (which outlives the plan_stage call: draft_of). `input`: the trace's Meta
-// input (fb::meta_input with the template's sizes, or fb::meta_like). An encode (`base_guide`: also the
-// half-size guide of a two-stage request, ltx_encode_guide) takes no tiling and no crop; a decode's frames
-// are cropped to out_height x out_width (ltx_crop_frames; 0: not).
-plan::PlanDraft ltx_vae_plan_draft(const LtxVaeShape& shape, const Gpu& card, const torch::Tensor& input,
-    bool encode, bool base_guide, const plan::Dim& out_height, const plan::Dim& out_width,
-    LtxVaeTiling tiling, StageResourcePlan& plan);
 
 
 // act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,
@@ -186,6 +167,26 @@ private:
     torch::Tensor mean_of_means_, std_of_means_;
 };
 TORCH_MODULE(LtxVideoVAE);
+
+// Planning (ltx_vae_resource_plan.cpp). The VAE on Meta, built once per planning call (only when some candidate
+// is traced): the module and its resident bytes.
+struct LtxVaeShape {
+    LtxVideoVAE model{nullptr};
+    std::size_t resident = 0;
+};
+LtxVaeShape ltx_vae_shape(const ModelSource& source, c10::ScalarType dtype);
+// A decode's tiling candidates for `latent` ([1, T, 128, h, w], the job's: plain arithmetic per job, §5.2a), the
+// whole decode first: spatial tiles of `tile` latents (0: none), the last stage in windows keeping `frames`
+// frames (0: none). Each is looked up on its own, the tiling in its key.
+struct LtxVaeTiling { int tile = 0, frames = 0; };
+std::vector<LtxVaeTiling> ltx_vae_tilings(const torch::Tensor& latent);
+// One alternative, filling `plan` (which outlives the plan_stage call: draft_of). `input`: the trace's Meta
+// input (fb::meta_input with the template's sizes, or fb::meta_like). An encode (`base_guide`: also the
+// half-size guide of a two-stage request, ltx_encode_guide) takes no tiling and no crop; a decode's frames
+// are cropped to out_height x out_width (ltx_crop_frames; 0: not).
+plan::PlanDraft ltx_vae_plan_draft(const LtxVaeShape& shape, const Gpu& card, const torch::Tensor& input,
+    bool encode, bool base_guide, const plan::Dim& out_height, const plan::Dim& out_width,
+    LtxVaeTiling tiling, StageResourcePlan& plan);
 
 // The image-to-video guide of a prepared picture [1, 1, 3, H, W]: the first
 // latent frame of its encode, flattened. A two-stage request (`base_too`)

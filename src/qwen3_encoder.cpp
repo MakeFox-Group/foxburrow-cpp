@@ -645,7 +645,6 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
             }
             h = layer->forward(h, cos, sin);
         }
-        (void)B;
         return h;
     }
 
@@ -687,7 +686,6 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
         stream_unload_qwen_layer(*layers[i]);
     }
     prefetcher_->synchronize();
-    (void)B;
     return h;
 }
 

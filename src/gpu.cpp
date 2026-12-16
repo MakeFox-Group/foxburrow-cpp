@@ -1152,6 +1152,29 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     const bool encoding_only = !member_lanes.empty()
         && std::all_of(member_lanes.begin(), member_lanes.end(),
                        [](const auto& member) { return member.weights_done; });
+    // The finished videos here whose encode is ready to run on this card now
+    // (see "A LANE FOR A FINISHED VIDEO'S ENCODE" below). Read before the claim
+    // lock: the work queue is not asked under it.
+    std::set<std::string> encodes_ready;
+    if (!encoding_only) {
+        std::vector<std::pair<std::string, std::uint64_t>> encoding;
+        {
+            std::lock_guard held(stage_claim_mu_);
+            for (const auto& [key, reservation] : job_reservations_)
+                if (reservation.weights_done) encoding.emplace_back(reservation.job, reservation.attempt);
+        }
+        auto& queue = WorkQueue::instance();
+        for (const auto& [job, attempt] : encoding) {
+            const auto owner = queue.get_job(job);
+            if (!owner || owner->attempt_id() != attempt) continue;
+            for (const auto& waiting : queue.stages_of(job))
+                if (waiting->role() != StageRole::Prep && !waiting->uses_model_weights()
+                    && waiting->state() == StageState::Ready && !waiting->oom_devices().count(cuda_index_)) {
+                    encodes_ready.insert(job + "@" + std::to_string(attempt));
+                    break;
+                }
+        }
+    }
     std::unique_lock lk(stage_claim_mu_);
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
     // THE TAGGER COMES FIRST. A tagging card whose tagger is to be seated (at
@@ -1284,13 +1307,16 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
     }
     // A LANE FOR A FINISHED VIDEO'S ENCODE. A video in its encode holds no lane
     // (Job::weights_done), but its encode still runs on one of this card's lane
-    // threads: until it has been claimed, nothing else takes the card's last
-    // idle lane, so the encode (tenths of a second) never waits behind another
-    // job's whole stage. The other job's host work goes on meanwhile.
-    if (!encoding_only) {
+    // threads: while it is ready to run here and not yet claimed, nothing else
+    // takes the card's last idle lane, so the encode (tenths of a second) never
+    // waits behind another job's whole stage. The other job's host work goes on
+    // meanwhile. (Not while the encode is not ready -- its prep still running,
+    // or requeued away from this card after running out of memory here.)
+    if (!encoding_only && !encodes_ready.empty()) {
         const bool encode_pending = std::any_of(job_reservations_.begin(), job_reservations_.end(),
             [&](const auto& item) {
-                if (!item.second.weights_done || is_member_reservation(item.first)) return false;
+                if (!item.second.weights_done || is_member_reservation(item.first)
+                    || !encodes_ready.count(item.first)) return false;
                 return std::none_of(stage_claims_.begin(), stage_claims_.end(), [&](const auto& claimed) {
                     return std::any_of(claimed.second.members.begin(), claimed.second.members.end(),
                         [&](const auto& member) {

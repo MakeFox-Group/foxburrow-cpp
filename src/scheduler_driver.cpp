@@ -2637,6 +2637,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             for (const auto& member : stage->execution_members())
                 Gpus::instance().move_job_reservation(
                     member.job, member.attempt, card.cuda_index());
+            // A finished video's encode is claimed: the lane kept for it
+            // (Gpu::try_claim_stage) is free for the stages it refused this
+            // pass, so another pass comes at once instead of at the next event.
+            if (owner && owner->weights_done()) wake();
             struct ClaimRollback {
                 Gpu& card;
                 const Stage& stage;

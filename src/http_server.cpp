@@ -8513,6 +8513,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
         nlohmann::json extra;
         extra["weights_done"] = true;
+        // (which attempt, as on progress frames: a client that has started the
+        // job again tells this frame from the new attempt's by it)
+        {
+            std::lock_guard<std::mutex> fence_lock(g_claim_fence_mu);
+            if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
+                extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
+        }
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "",
                       -1, "", -1, -1.0, -1.0, extra));

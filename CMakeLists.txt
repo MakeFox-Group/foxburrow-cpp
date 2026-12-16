@@ -692,6 +692,8 @@ set(FB_PLAN_CHECKED_SOURCES
     src/moss_dit.cpp
     src/qwen35_encoder.cpp
     src/moss_pipeline.cpp
+    src/cosmos_dit.cpp
+    src/qwenimage_vae.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).

@@ -3,6 +3,7 @@
 // Reference: comfy/ldm/wan/vae.py. See qwenimage_vae.hpp for the overview.
 
 #include "foxburrow/qwenimage_vae.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/module_load.hpp"
@@ -74,7 +75,7 @@ torch::Tensor CausalConv3dImpl::forward(const torch::Tensor& x) {
     // and the heavier 3D conv. Valid only for "same-padding" causal convs
     // (front == kt-1); the stride-2 temporal `time_conv`s never reach here — they
     // are never invoked on the image pipeline.
-    if (x.size(2) == 1) {
+    if (fb::dim(x, 2) == 1) {
         TORCH_INTERNAL_ASSERT(2 * padding_[0] == kernel_[0] - 1,
             "CausalConv3d T=1 fast path requires a same-padding causal conv");
         auto w2d = weight.select(2, -1).contiguous();        // [O,I,kh,kw]
@@ -147,22 +148,23 @@ void WanAttentionBlockImpl::reset() {
 
 torch::Tensor WanAttentionBlockImpl::forward(const torch::Tensor& x) {
     auto id = x;
-    const int64_t B = x.size(0), C = x.size(1), T = x.size(2), H = x.size(3), W = x.size(4);
+    const auto shape = fb::shape(x);
+    const auto &B = shape[0], &C = shape[1], &T = shape[2], &H = shape[3], &W = shape[4];
     // 'b c t h w -> (b t) c h w'
-    auto y = x.permute({0, 2, 1, 3, 4}).reshape({B * T, C, H, W});
+    auto y = fb::reshape(x.permute({0, 2, 1, 3, 4}), {B * T, C, H, W});
     y = norm->forward(y);
     auto qkv = to_qkv->forward(y);              // [BT, 3C, H, W]
     auto parts = qkv.chunk(3, /*dim=*/1);
-    const int64_t BT = B * T, HW = H * W;
+    const auto BT = B * T, HW = H * W;
     auto to_heads = [&](const torch::Tensor& t) {
         // [BT, C, H, W] -> [BT, 1, HW, C]  (single head, head_dim=C)
-        return t.reshape({BT, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
+        return fb::reshape(t, {BT, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
     };
     auto q = to_heads(parts[0]), k = to_heads(parts[1]), v = to_heads(parts[2]);
     auto out = foxburrow::managed_attention(q, k, v);   // [BT,1,HW,C], scale 1/sqrt(C)
-    out = out.squeeze(1).permute({0, 2, 1}).reshape({BT, C, H, W});
+    out = fb::reshape(out.squeeze(1).permute({0, 2, 1}), {BT, C, H, W});
     out = proj->forward(out);
-    out = out.reshape({B, T, C, H, W}).permute({0, 2, 1, 3, 4});
+    out = fb::reshape(out, {B, T, C, H, W}).permute({0, 2, 1, 3, 4});
     return out + id;
 }
 
@@ -190,20 +192,21 @@ void WanResampleImpl::reset() {
 }
 
 torch::Tensor WanResampleImpl::forward(const torch::Tensor& x) {
-    const int64_t B = x.size(0), C = x.size(1), T = x.size(2), H = x.size(3), W = x.size(4);
+    const auto shape = fb::shape(x);
+    const auto &B = shape[0], &C = shape[1], &T = shape[2], &H = shape[3], &W = shape[4];
     auto conv = std::dynamic_pointer_cast<foxburrow::nn::Conv2dImpl>(resample->ptr(1));
     // 'b c t h w -> (b t) c h w'   (time_conv skipped: T=1 image path)
-    auto y = x.permute({0, 2, 1, 3, 4}).reshape({B * T, C, H, W});
+    auto y = fb::reshape(x.permute({0, 2, 1, 3, 4}), {B * T, C, H, W});
     if (mode_ == 0 || mode_ == 1) {
-        y = at::upsample_nearest2d(y, {2 * H, 2 * W});   // nearest == nearest-exact for 2×
+        y = fb::interpolate(y, {H * 2, W * 2}, "nearest");   // nearest == nearest-exact for 2×
         y = conv->forward(y);
-        const int64_t C2 = C / 2;
-        y = y.reshape({B, T, C2, 2 * H, 2 * W}).permute({0, 2, 1, 3, 4});
+        const auto C2 = plan::floordiv(C, 2);
+        y = fb::reshape(y, {B, T, C2, H * 2, W * 2}).permute({0, 2, 1, 3, 4});
     } else {
-        y = torch::constant_pad_nd(y, {0, 1, 0, 1});     // ZeroPad2d((0,1,0,1))
+        y = fb::pad(y, {0, 1, 0, 1});                    // ZeroPad2d((0,1,0,1))
         y = conv->forward(y);
-        const int64_t Ho = y.size(2), Wo = y.size(3);
-        y = y.reshape({B, T, C, Ho, Wo}).permute({0, 2, 1, 3, 4});
+        const auto Ho = fb::dim(y, 2), Wo = fb::dim(y, 3);
+        y = fb::reshape(y, {B, T, C, Ho, Wo}).permute({0, 2, 1, 3, 4});
     }
     return y;
 }
@@ -342,9 +345,9 @@ torch::Tensor QwenImageVAEImpl::decode(const torch::Tensor& z) {
     // Accept [B,16,h,w] (T=1 image) or [B,16,1,h,w]; promote 4D → 5D with T=1.
     torch::NoGradGuard ng;
     torch::Tensor z5;
-    if (z.dim() == 4) {
+    if (fb::rank(z) == 4) {
         z5 = z.unsqueeze(2);                       // [B,16,1,h,w]
-    } else if (z.dim() == 5) {
+    } else if (fb::rank(z) == 5) {
         // T > 1 is VIDEO (Wan 2.1 VAE, 4x temporal / 8x spatial). Every conv here is
         // a genuine causal Conv3d, so a whole-clip forward is correct as written —
         // frame t only ever sees frames <= t. The per-chunk feature cache the 2.2
@@ -361,16 +364,16 @@ torch::Tensor QwenImageVAEImpl::decode(const torch::Tensor& z) {
     if (stream_session) stream_session->run(0, blocks.size(), step);
     else for (std::size_t i = 0; i < blocks.size(); ++i) step(i);
     // Preserve the still-image contract (4D in -> 4D out) and hand video back 5D.
-    return (z.dim() == 4 || x.size(2) == 1) ? x.squeeze(2) : x;
+    return (fb::rank(z) == 4 || fb::dim(x, 2) == 1) ? x.squeeze(2) : x;
 }
 
 torch::Tensor QwenImageVAEImpl::encode(const torch::Tensor& x) {
     // Accept [B,3,H,W] (T=1 image) or [B,3,1,H,W]; promote 4D → 5D with T=1.
     torch::NoGradGuard ng;
     torch::Tensor x5;
-    if (x.dim() == 4) {
+    if (fb::rank(x) == 4) {
         x5 = x.unsqueeze(2);                       // [B,3,1,H,W]
-    } else if (x.dim() == 5) {
+    } else if (fb::rank(x) == 5) {
         // T > 1 = video; see decode() for why a single causal pass is correct.
         x5 = x;
     } else {
@@ -384,7 +387,7 @@ torch::Tensor QwenImageVAEImpl::encode(const torch::Tensor& x) {
     else for (std::size_t i = 0; i < blocks.size(); ++i) step(i);
     auto mu = h.chunk(2, /*dim=*/1)[0]; // first 16 channels = mean (deterministic)
     // Still image in -> 4D out (Anima's contract); video in -> keep the time axis.
-    return (x.dim() == 4 || mu.size(2) == 1) ? mu.squeeze(2) : mu;
+    return (fb::rank(x) == 4 || fb::dim(mu, 2) == 1) ? mu.squeeze(2) : mu;
 }
 
 LoadStats QwenImageVAEImpl::load(SafetensorsFile& weights, torch::Device device,

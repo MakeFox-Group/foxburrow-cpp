@@ -668,6 +668,29 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   key_generate_request and key_moss_text leave the sizes out for it. decode_pastes_inpaint is one test for
   the stage and the planner. moss_pipeline.cpp joins the S1 list: its weight, bake and host code read
   through the weight readers. The pixel-ceiling probe reads the drafts' plans (bytes only).
+- DONE (12-16) Anima model code on Dims: the Cosmos DiT (attention views, patch embed returning Dim grid
+  sides, both RoPE tables via fb::arange/zeros/expand, the adapter's pad to 512 a guard, unpatchify) and the
+  QwenImage (Wan) VAE (attention block, resample via fb::interpolate nearest and fb::pad, the T=1 tests as
+  guards). Regional cross-attention calls exact_only (its masks are host tensors at the job's grid); the
+  training live-block probe reads raw sizes only when probing. Both files join the S1 list.
+- DESIGN (12-16) Anima templating (§11 item 5, Anima). The design includes searching every bit of code for
+  duplication and correcting it: the family planner's MOSS template description (moss_template_inputs, its
+  symbol/key/meta-input code) becomes one routine both families use, each family giving only its sizes and
+  its inputs' shapes in them.
+  * AnimaStageSizes {grid_h, grid_w, hires_grid_h, hires_grid_w; qwen_tokens[], t5_tokens[]}: the patch
+    grid (latent / 2; the latent is snapped even, so the grid is exact), the hires grid (hires pixels / 16,
+    from width·hires_upscale as stage_esrgan_upscale computes it, one helper), each prompt's Qwen3 and T5
+    token counts (offsets are prefix sums, PreparedAnimaPrompt order). AnimaPipeline::request_sizes is the
+    run's; Impl::plan_sizes the plan's. Symbols are grid sides so Cosmos's patch view and unpatchify need no
+    divisibility proof (latent = 2·grid).
+  * Templated: the DiT (base, hires) without inpaint conditioning and not regional; the VAE decode without
+    the inpaint paste; hires encode; hires latent; init latent from noise. Exact tier: init latent from a
+    picture, inpaint encode, enhance encode and source, regional (exact_only in the sampler's regional branch
+    and the cross-attention).
+  * The denoise replay walks every step (forward_count is the replay's own; steps keyed): no finish scaling.
+  * component_drafts returns drafts into the caller's deque (each tile candidate its own scope, loads
+    paused); component_plans keeps its signature for training (exact tier: the drafts' plans).
+  * The Anima text stage stays on diffusion_text_resource_plans (ResourceLiveness, exact): out of this item.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

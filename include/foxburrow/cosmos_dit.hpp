@@ -23,6 +23,7 @@
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/qwen3_encoder.hpp"   // RMSNorm
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/plan_dim.hpp"
 
 #include <torch/torch.h>
 
@@ -110,7 +111,7 @@ TORCH_MODULE(CosmosProj);
 struct CosmosPatchEmbedImpl : torch::nn::Module {
     CosmosPatchEmbedImpl(int in_channels_patched, int dim, int patch_spatial);
     // x: [B, C(=17), T(=1), H, W] -> tokens [B, H'*W', dim]  (H'=H/ps, W'=W/ps)
-    torch::Tensor forward(const torch::Tensor& x, int64_t& out_Hp, int64_t& out_Wp);
+    torch::Tensor forward(const torch::Tensor& x, foxburrow::plan::Dim& out_Hp, foxburrow::plan::Dim& out_Wp);
     CosmosProj proj{nullptr};
     int patch_spatial_;
 };
@@ -183,7 +184,7 @@ struct LLMAdapterImpl : torch::nn::Module {
     torch::Tensor forward(const torch::Tensor& qwen_hidden,
                           const torch::Tensor& t5_ids,
                           const torch::Tensor& t5_weights);
-    void build_rope(int64_t L, torch::Device device,
+    void build_rope(const foxburrow::plan::Dim& L, torch::Device device,
                     torch::Tensor& cos, torch::Tensor& sin) const;
     foxburrow::nn::Embedding embed{nullptr};   // [32128, target_dim]
     torch::nn::ModuleList blocks{nullptr};     // AdapterBlock x num_layers
@@ -247,7 +248,7 @@ struct AnimaDiTImpl : torch::nn::Module {
 
     // Build the [L, head_dim] duplicated cos/sin 3D-RoPE tables for a Hp x Wp
     // (T=1) latent grid, on `device`, in fp32.
-    void build_rope(int64_t Hp, int64_t Wp, torch::Device device,
+    void build_rope(const foxburrow::plan::Dim& Hp, const foxburrow::plan::Dim& Wp, torch::Device device,
                     torch::Tensor& cos, torch::Tensor& sin) const;
 
     // fp8 promotion of the big projections (self-attn q/k/v/out, cross-attn q/out, MLP both)

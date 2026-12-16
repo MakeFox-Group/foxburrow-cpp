@@ -6,6 +6,7 @@
 // Image-only (temporal patch T=1). Runs in bf16; returns fp32 velocity.
 
 #include "foxburrow/cosmos_dit.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/anima_fused.hpp"
 #include "foxburrow/dit_common.hpp"
@@ -91,9 +92,9 @@ static void report_fused_check(const char* what, const torch::Tensor& got, const
     const auto difference = (a - b).abs();
     spdlog::info("[anima-fused-check] {} shape={} max_abs_diff={:.3e} reference_max={:.3e} "
                  "mean_abs_diff={:.3e} differing={:.4f}%",
-                 what, c10::str(got.sizes()), difference.max().item<float>(), b.abs().max().item<float>(),
+                 what, fb::sizes_text(got), difference.max().item<float>(), b.abs().max().item<float>(),
                  difference.mean().item<float>(),
-                 100.0 * (a != b).sum().item<double>() / static_cast<double>(std::max<int64_t>(1, a.numel())));
+                 100.0 * (a != b).sum().item<double>() / static_cast<double>(std::max<int64_t>(1, fb::weight_numel(a))));
 }
 
 // The operator chains the kernels replace, for the check.
@@ -239,50 +240,54 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
         // grid==Lq so only the image cross-attn composites region masks.
         if (auto* rs = foxburrow::current_regional_state();
             rs && rs->active && rs->region_embeds.defined()
-            && rs->grid_h > 0 && rs->grid_h * rs->grid_w == x.size(1)) {
-            const int64_t B = x.size(0), Lq = x.size(1);
+            && rs->grid_h > 0 && fb::dim(x, 1) == rs->grid_h * rs->grid_w) {
+            // (the region masks are host tensors at the job's own grid: the exact tier's)
+            fb::exact_only("Anima regional cross-attention");
+            const auto B = fb::dim(x, 0), Lq = fb::dim(x, 1);
             const auto& re = rs->region_embeds;                 // [N, Lk, dim]
-            const int64_t N = re.size(0), Lk = re.size(1);
+            const auto N = fb::dim(re, 0), Lk = fb::dim(re, 1);
             // The normalized query over the FULL image is the same for every region
             // and for the ADDBASE branch below: computed ONCE (B==1 on this path).
-            TORCH_CHECK(B == 1, "regional cross-attention takes one sample, got ", B);
+            if (B != 1) throw std::logic_error("regional cross-attention takes one sample");
             const auto q = q_norm->forward(
-                    q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}))
+                    fb::view(q_proj->forward(x), {B, Lq, n_heads_, head_dim_}))
                 .transpose(1, 2).contiguous();                                        // [1,H,Lq,Dh]
-            const auto k = k_norm->forward(k_proj->forward(re).view({N, Lk, n_heads_, head_dim_}))
+            const auto k = k_norm->forward(fb::view(k_proj->forward(re), {N, Lk, n_heads_, head_dim_}))
                 .transpose(1, 2).contiguous();                                        // [N,H,Lk,Dh]
-            const auto v = v_proj->forward(re).view({N, Lk, n_heads_, head_dim_})
+            const auto v = fb::view(v_proj->forward(re), {N, Lk, n_heads_, head_dim_})
                 .transpose(1, 2).contiguous();
             // One region at a time, composited by the spatial masks (shared with
             // the SDXL UNet: regional_attend).
-            auto composed = regional_attend(q, k, v, rs->mask_for_seq_len(Lq));          // [1,Lq,inner]
+            auto composed = regional_attend(q, k, v, rs->mask_for_seq_len(Lq.value()));  // [1,Lq,inner]
             // ADDBASE: a FULL-IMAGE (unmasked) SDPA against the base context, blended into
             // the mask-composited regional output at base_ratio (NOT a masked region).
             if (rs->base_embeds.defined() && rs->base_ratio > 0.0f) {
                 const int64_t inner = static_cast<int64_t>(n_heads_) * head_dim_;
-                const int64_t Lb = rs->base_embeds.size(1);
+                const auto Lb = fb::dim(rs->base_embeds, 1);
                 auto kb = k_norm->forward(
-                              k_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_}))
+                              fb::view(k_proj->forward(rs->base_embeds), {1, Lb, n_heads_, head_dim_}))
                               .transpose(1, 2).contiguous();
-                auto vb = v_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_})
+                auto vb = fb::view(v_proj->forward(rs->base_embeds), {1, Lb, n_heads_, head_dim_})
                               .transpose(1, 2).contiguous();
                 auto ob = foxburrow::managed_attention(q, kb, vb);                    // [1,H,Lq,Dh]
-                const auto ob_m = ob.transpose(1, 2).contiguous().reshape({1, Lq, inner});
+                const auto ob_m = fb::reshape(ob.transpose(1, 2).contiguous(), {1, Lq, inner});
                 composed = composed * (1.0f - rs->base_ratio) + ob_m * rs->base_ratio;
             }
             return out_proj->forward(composed);
         }
     }
     const auto& kv = context.defined() ? context : x;
-    const int64_t B = x.size(0), Lq = x.size(1), Lk = kv.size(1);
-    const std::size_t probe_bytes = static_cast<std::size_t>(Lk) * n_heads_ * head_dim_ * x.element_size();
+    const auto B = fb::dim(x, 0), Lq = fb::dim(x, 1), Lk = fb::dim(kv, 1);
     const bool probe = context.defined() && at::GradMode::is_enabled();
+    // (training's live-block probe only: a training step is the exact tier's)
+    const std::size_t probe_bytes = probe
+        ? static_cast<std::size_t>(fb::raw_size(kv, 1)) * n_heads_ * head_dim_ * x.element_size() : 0;
     if (probe) train::probe_live_blocks("cross:enter", x, probe_bytes);
-    auto q = q_proj->forward(x).view({B, Lq, n_heads_, head_dim_});
+    auto q = fb::view(q_proj->forward(x), {B, Lq, n_heads_, head_dim_});
     if (probe) train::probe_live_blocks("cross:q_proj", x, probe_bytes);
-    auto k = k_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
+    auto k = fb::view(k_proj->forward(kv), {B, Lk, n_heads_, head_dim_});
     if (probe) train::probe_live_blocks("cross:k_proj", x, probe_bytes);
-    auto v = v_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
+    auto v = fb::view(v_proj->forward(kv), {B, Lk, n_heads_, head_dim_});
     if (probe) train::probe_live_blocks("cross:v_proj", x, probe_bytes);
     if (anima_fused_enabled() && fused::qk_norm_rope_supported(q)
         && q_norm->weight.scalar_type() == q.scalar_type()) {
@@ -322,7 +327,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
         o = foxburrow::managed_attention(q, k, v);   // [B, H, Lq, Dh]
     }
     if (probe) train::probe_live_blocks("cross:attention", x, probe_bytes);
-    o = o.transpose(1, 2).reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
+    o = fb::reshape(o.transpose(1, 2), {B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
     auto result = out_proj->forward(o);
     if (probe) train::probe_live_blocks("cross:out_proj", x, probe_bytes);
     return result;
@@ -378,16 +383,17 @@ CosmosPatchEmbedImpl::CosmosPatchEmbedImpl(int in_channels_patched, int dim, int
 
 // Rearrange "b c (t r)(h m)(w n) -> b t h w (c r m n)" (r=1) then Linear.
 torch::Tensor CosmosPatchEmbedImpl::forward(const torch::Tensor& x,
-                                            int64_t& out_Hp, int64_t& out_Wp) {
-    const int64_t B = x.size(0), C = x.size(1), T = x.size(2), H = x.size(3), W = x.size(4);
+                                            fb::Dim& out_Hp, fb::Dim& out_Wp) {
+    const auto shape = fb::shape(x);
+    const auto &B = shape[0], &C = shape[1], &T = shape[2], &H = shape[3], &W = shape[4];
     const int64_t ps = patch_spatial_;
-    const int64_t Hp = H / ps, Wp = W / ps;
+    const auto Hp = plan::floordiv(H, ps), Wp = plan::floordiv(W, ps);
     out_Hp = Hp; out_Wp = Wp;
     // [B, C, T, Hp, ps, Wp, ps]  (dims b0 c1 t2 hp3 m4 wp5 n6)
-    auto v = x.view({B, C, T, Hp, ps, Wp, ps});
+    auto v = fb::view(x, {B, C, T, Hp, ps, Wp, ps});
     // -> [B, T, Hp, Wp, C, m, n]  (gather order c,r(=t),m,n)
     v = v.permute({0, 2, 3, 5, 1, 4, 6}).contiguous();
-    auto tokens = v.view({B, T * Hp * Wp, C * ps * ps});   // [B, L, 68]
+    auto tokens = fb::view(v, {B, T * Hp * Wp, C * ps * ps});   // [B, L, 68]
     return proj->forward(tokens);
 }
 
@@ -421,7 +427,7 @@ torch::Tensor CosmosBlockImpl::forward(const torch::Tensor& x_in,
     torch::Tensor x = x_in;
     torch::Tensor undef;
 
-    if (anima_fused_enabled() && fused::anima_fused_supported(x) && x.dim() == 3
+    if (anima_fused_enabled() && fused::anima_fused_supported(x) && fb::rank(x) == 3
         && emb.scalar_type() == x.scalar_type()) {
         // mod = {shift, scale, gate}, each [B, 1, D].
         const auto self_mod = (adaln_modulation_self_attn->forward(emb) + adaln_lora).chunk(3, -1);
@@ -563,13 +569,13 @@ LLMAdapterImpl::LLMAdapterImpl(int source_dim, int target_dim, int model_dim,
 }
 
 // 1-D rotate_half RoPE (theta 1e4), duplicated -> [L, head_dim].
-void LLMAdapterImpl::build_rope(int64_t L, torch::Device device,
+void LLMAdapterImpl::build_rope(const fb::Dim& L, torch::Device device,
                                 torch::Tensor& cos, torch::Tensor& sin) const {
     const int Dh = head_dim_;
     auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device);
     auto inv = torch::arange(0, Dh, 2, opts).div(static_cast<double>(Dh));   // [Dh/2]
     inv = torch::pow(rope_theta_, inv).reciprocal();
-    auto pos = torch::arange(L, opts);
+    auto pos = fb::arange(L, opts);
     auto freqs = pos.unsqueeze(1) * inv.unsqueeze(0);    // [L, Dh/2]
     auto emb = torch::cat({freqs, freqs}, -1);           // [L, Dh]
     cos = torch::cos(emb).to(torch::kFloat32);
@@ -581,7 +587,7 @@ torch::Tensor LLMAdapterImpl::forward(const torch::Tensor& qwen_hidden,
                                       const torch::Tensor& t5_weights) {
     auto context = qwen_hidden;                          // [B, Nq, source_dim]
     auto x = embed->forward(t5_ids);                     // [B, Nt, model_dim]
-    const int64_t Nt = x.size(1), Nq = context.size(1);
+    const auto Nt = fb::dim(x, 1), Nq = fb::dim(context, 1);
     torch::Tensor tc, ts, sc, ss;
     build_rope(Nt, x.device(), tc, ts);
     build_rope(Nq, x.device(), sc, ss);
@@ -613,7 +619,7 @@ torch::Tensor LLMAdapterImpl::forward(const torch::Tensor& qwen_hidden,
         x = xw.to(x.scalar_type());
     }
     if (Nt < pad_to_) {
-        auto pad = torch::zeros({x.size(0), pad_to_ - Nt, x.size(2)}, x.options());
+        auto pad = fb::zeros({fb::dim(x, 0), fb::Dim(pad_to_) - Nt, fb::dim(x, 2)}, x.options());
         x = torch::cat({x, pad}, 1);                     // pad tokens up to 512
     }
     return x;
@@ -652,7 +658,7 @@ AnimaDiTImpl::AnimaDiTImpl(int model_channels, int num_blocks, int num_heads,
 
 // 3-D RoPE (VideoRopePosition3DEmb) for a single frame (T=1). Freq order [t,h,w];
 // t angles are 0 (identity) for T=1. Returns duplicated [L, head_dim] cos/sin in fp32.
-void AnimaDiTImpl::build_rope(int64_t Hp, int64_t Wp, torch::Device device,
+void AnimaDiTImpl::build_rope(const fb::Dim& Hp, const fb::Dim& Wp, torch::Device device,
                               torch::Tensor& cos, torch::Tensor& sin) const {
     const int dim = head_dim_;               // 128
     const int dim_h = dim / 6 * 2;           // 42
@@ -674,15 +680,15 @@ void AnimaDiTImpl::build_rope(int64_t Hp, int64_t Wp, torch::Device device,
     auto h_freqs = torch::pow(h_theta, sp_range).reciprocal();       // [21]
     auto w_freqs = torch::pow(w_theta, sp_range).reciprocal();       // [21]
 
-    auto h_pos = torch::arange(Hp, opts);
-    auto w_pos = torch::arange(Wp, opts);
+    auto h_pos = fb::arange(Hp, opts);
+    auto w_pos = fb::arange(Wp, opts);
     auto h_ang = h_pos.unsqueeze(1) * h_freqs.unsqueeze(0);          // [Hp, 21]
     auto w_ang = w_pos.unsqueeze(1) * w_freqs.unsqueeze(0);          // [Wp, 21]
 
-    auto tt = torch::zeros({Hp, Wp, dim_t / 2}, opts);              // t=0 -> 0
-    auto hh = h_ang.unsqueeze(1).expand({Hp, Wp, dim_h / 2});
-    auto ww = w_ang.unsqueeze(0).expand({Hp, Wp, dim_w / 2});
-    auto ang = torch::cat({tt, hh, ww}, -1).reshape({Hp * Wp, dim / 2});   // [L, 64], order [t,h,w]
+    auto tt = fb::zeros({Hp, Wp, dim_t / 2}, opts);                 // t=0 -> 0
+    auto hh = fb::expand(h_ang.unsqueeze(1), {Hp, Wp, dim_h / 2});
+    auto ww = fb::expand(w_ang.unsqueeze(0), {Hp, Wp, dim_w / 2});
+    auto ang = fb::reshape(torch::cat({tt, hh, ww}, -1), {Hp * Wp, dim / 2});   // [L, 64], order [t,h,w]
     auto emb = torch::cat({ang, ang}, -1);                          // [L, 128] duplicated
     cos = torch::cos(emb).to(torch::kFloat32);
     sin = torch::sin(emb).to(torch::kFloat32);
@@ -735,21 +741,22 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
     if (stream_host_ && !streamed_blocks_)
         throw std::logic_error("streamed Anima forward has no execution session");
     if (device.is_meta()) ++metadata_forward_count;
-    const int64_t B = x.size(0), H = x.size(2), W = x.size(3);
+    const auto B = fb::dim(x, 0), H = fb::dim(x, 2), W = fb::dim(x, 3);
     const auto cdt = final_layer->linear->weight.scalar_type();
 
     // patchify: [B,16,H,W] -> [B,17,1,H,W] (concat padding-mask channel) -> tokens
     auto x5 = x.unsqueeze(2);                                        // [B,16,1,H,W]
     if (concat_padding_mask_) {
-        auto mask = torch::zeros({B, 1, 1, H, W}, x5.options());
+        auto mask = fb::zeros({B, 1, 1, H, W}, x5.options());
         x5 = torch::cat({x5, mask}, 1);                             // [B,17,1,H,W]
     }
     x5 = x5.to(cdt);
-    int64_t Hp = 0, Wp = 0;
+    fb::Dim Hp = 0, Wp = 0;
     auto tokens = x_embedder->forward(x5, Hp, Wp);                  // [B, Hp*Wp, D]
     // Publish the true patch grid so regional attn resizes its masks to this exact [Hp, Wp]
     // (a non-square grid can't be recovered from the scalar seq_len). No-op when not regional.
-    if (auto* rs = foxburrow::current_regional_state()) rs->set_grid(Hp, Wp);
+    // (plain numbers, guarded: a regional job is the exact tier's)
+    if (auto* rs = foxburrow::current_regional_state()) rs->set_grid(Hp.value(), Wp.value());
 
     // timestep embedding (fed sigma directly): normed sincos + adaLN-LoRA
     auto sincos = sinusoidal_timestep_embedding(sigma, model_channels_).to(cdt);   // [B, D]
@@ -806,10 +813,10 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
 
     // unpatchify: [B, Hp*Wp, (p1 p2 t C)] -> [B, C, H, W]
     const int64_t ps = patch_spatial_;
-    auto v = out.view({B, Hp, Wp, ps, ps, 1, static_cast<int64_t>(out_channels_)});
+    auto v = fb::view(out, {B, Hp, Wp, ps, ps, 1, static_cast<int64_t>(out_channels_)});
     // -> [B, C, t, Hp, p1, Wp, p2]
     v = v.permute({0, 6, 5, 1, 3, 2, 4}).contiguous();
-    v = v.reshape({B, static_cast<int64_t>(out_channels_), H, W});
+    v = fb::reshape(v, {B, static_cast<int64_t>(out_channels_), H, W});
     return v.to(torch::kFloat32);
 }
 

@@ -602,6 +602,11 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   each prompt's padded length and real-token count are symbols, the embedding's width and the masks' layout
   structure. LtxTextEncoderImpl::encode_context is the one copy of the stage's positive/negative join (the
   stage and its plan each had one). The streamed projection's Meta path sizes its result by Dims.
+- DONE (12-16) audit of the LTX text templating (8d1f3b8a), every finding fixed: `aten::tril_` is ruled
+  (Gemma's sliding-window bias, prompts padded past 1024 tokens, failed every such trace); Gemma's device copies
+  of a plan's Meta stand-ins are clones (transfer_prepared_tensor is the identity on Meta: the copies were
+  uncharged); the streamed projection's Meta tiles are one plan_chunks repeat (96 unrolled passes); the
+  negative join decides each prompt's padding once; the mask's contiguity is keyed; one real-token check.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

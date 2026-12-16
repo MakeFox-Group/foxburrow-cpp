@@ -303,7 +303,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         struct PromptSizes { std::vector<plan::PlanSize> embedding; plan::PlanSize real_tokens; };
         const auto key_prompt = [&](const std::string& name, const PreparedLtxPrompt& p) {
             key.count(name + ".mask.dtype", static_cast<std::int64_t>(p.mask.scalar_type()))
-               .count(name + ".mask.rank", p.mask.dim());
+               .count(name + ".mask.rank", p.mask.dim()).flag(name + ".mask.contiguous", p.mask.is_contiguous());
             return PromptSizes{plan_request.tensor(name + ".embedding", p.embedding, {0, 2}),
                                plan_request.size(name + ".real_tokens", p.real_tokens)};
         };

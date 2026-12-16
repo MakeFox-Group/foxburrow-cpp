@@ -56,13 +56,13 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
     auto shape = fb::shape(input); shape.back() = out_features;
     auto result = fb::empty(shape, input.options());
     if (input.is_meta()) {
-        for (std::int64_t offset = 0; offset < out_features; offset += rows) {
-            const auto count = std::min(rows, out_features - offset);
+        fb::plan_chunks("ltx_text_projection_tiles", out_features, rows, [&](const plan::Dim& offset, const plan::Dim& count) {
             // The declared streaming ring owns these weights outside the
             // transient trace, just as a resident module owns its parameters.
-            const auto tile = torch::nn::functional::linear(input, weight.narrow(0, offset, count), bias.narrow(0, offset, count));
-            result.narrow(-1, offset, count).copy_(tile);
-        }
+            const auto tile = torch::nn::functional::linear(input, fb::narrow(weight, 0, offset, count),
+                                                            fb::narrow(bias, 0, offset, count));
+            fb::narrow(result, -1, offset, count).copy_(tile);
+        }, fb::RepeatPasses::InPlace);
         return result;
     }
     TORCH_CHECK(weight.device().is_cpu() && bias.device().is_cpu() && weight.is_contiguous() && bias.is_contiguous(),
@@ -354,9 +354,7 @@ LtxTextEncoderImpl::encode(const LtxPromptTensors& prompt, torch::Device device,
                            c10::ScalarType dtype, BlockPrefetcher* projections) {
     torch::NoGradGuard ng;
     if (!gemma) throw std::runtime_error("ltx-text: encode() before load()");
-    const auto T = fb::dim(prompt.embedding, 1);
-    if (prompt.real_tokens < 1 || prompt.real_tokens > T)
-        throw std::logic_error("LTX prepared text has an invalid real-token count");
+    const auto T = fb::dim(prompt.embedding, 1);   // (real_tokens is checked by encode_all_hidden)
     auto hidden = gemma->encode_all_hidden(prompt.embedding, prompt.mask,
                                            prompt.real_tokens, device, dtype);
     // (log only: no guard)
@@ -381,12 +379,15 @@ torch::Tensor LtxTextEncoderImpl::encode_context(const LtxPromptTensors& positiv
     auto [video, audio] = branch(positive);
     if (negative) {
         auto [negative_video, negative_audio] = branch(*negative);
-        const auto tokens = plan::max(fb::dim(video, 1), fb::dim(negative_video, 1));
-        const auto pad = [&tokens](const torch::Tensor& tensor) {
-            return fb::dim(tensor, 1) == tokens ? tensor : fb::pad(tensor, {0, 0, 0, tokens - fb::dim(tensor, 1)});
+        // (the two decisions once each: the video and audio contexts share their prompt's length)
+        const auto positive_tokens = fb::dim(video, 1), negative_tokens = fb::dim(negative_video, 1);
+        const auto tokens = plan::max(positive_tokens, negative_tokens);
+        const bool pad_positive = positive_tokens != tokens, pad_negative = negative_tokens != tokens;
+        const auto pad = [&tokens](const torch::Tensor& tensor, bool short_prompt) {
+            return short_prompt ? fb::pad(tensor, {0, 0, 0, tokens - fb::dim(tensor, 1)}) : tensor;
         };
-        video = torch::cat({pad(video), pad(negative_video)}, 0);
-        audio = torch::cat({pad(audio), pad(negative_audio)}, 0);
+        video = torch::cat({pad(video, pad_positive), pad(negative_video, pad_negative)}, 0);
+        audio = torch::cat({pad(audio, pad_positive), pad(negative_audio, pad_negative)}, 0);
     }
     return torch::cat({video, audio}, 2).contiguous();
 }

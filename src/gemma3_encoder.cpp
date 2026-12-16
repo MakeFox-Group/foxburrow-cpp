@@ -167,10 +167,14 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                 embedding.size(2) == cfg_.hidden && host(mask) && mask.dim() == 2 &&
                 mask.scalar_type() == torch::kInt64 && mask.is_contiguous() &&
                 mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1),
-                "Gemma requires prepared CPU embedding and mask tensors");
+                "Gemma requires prepared CPU embedding and mask tensors (Meta stand-ins in a plan's trace)");
     const auto B = fb::dim(embedding, 0), T = fb::dim(embedding, 1);
     TORCH_CHECK(real_tokens > 0 && real_tokens <= T, "Gemma has an invalid real-token suffix");
-    auto x = transfer_prepared_tensor(embedding, device).to(dtype);
+    // The device copies the run makes (a plan's stand-ins are Meta already: copied, as the host tensors are).
+    const auto to_device = [&](const torch::Tensor& t) {
+        return t.is_meta() ? t.clone() : transfer_prepared_tensor(t, device);
+    };
+    auto x = to_device(embedding).to(dtype);
     // Gemma scales the embedding by sqrt(hidden). Do it in fp32: sqrt(3840) is
     // ~62 and bf16 has 8 mantissa bits.
     x = (x.to(torch::kFloat32) * std::sqrt(static_cast<double>(cfg_.hidden))).to(dtype);
@@ -178,7 +182,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     // Additive bias: padding + causal, then (for sliding layers) the window.
     const auto neg = std::numeric_limits<float>::lowest() / 4.0;
     auto fopt = torch::TensorOptions().dtype(dtype).device(device);
-    auto m = fb::expand(fb::view(transfer_prepared_tensor(mask, device).to(dtype), {B, 1, 1, T}), {B, 1, T, T}).clone();
+    auto m = fb::expand(fb::view(to_device(mask).to(dtype), {B, 1, 1, T}), {B, 1, T, T}).clone();
     m = (1.0 - m).masked_fill((1.0 - m).to(torch::kBool), neg);
     auto causal = fb::full({T, T}, neg, fopt).triu_(1);
     auto full_mask = m + causal;

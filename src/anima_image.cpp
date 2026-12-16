@@ -70,7 +70,7 @@ public:
     AnimaImageBox box;
 };
 AnimaImageBox prepare_box(const GenerateParams& req, const ImageDecodePlan& decode, int width, int height) {
-    if (!req.inpaint_full_res || req.hires_upscale > 1.001f) return {};
+    if (!inpaint_only_masked(req)) return {};
     auto key = image_key(req,width,height,true);
     auto& pool = ModelCache::system().pool_for(key.type());
     auto base = pool.get_or_prepare(key,[&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {

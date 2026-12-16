@@ -60,6 +60,12 @@
 
 namespace foxburrow {
 
+std::pair<int, int> hires_ratio_size(const GenerateParams& req, int grid) {
+    return {static_cast<int>(std::lround(req.width * req.hires_upscale / static_cast<double>(grid)) * grid),
+            static_cast<int>(std::lround(req.height * req.hires_upscale / static_cast<double>(grid)) * grid)};
+}
+
+
 namespace {
 
 // Separable Gaussian blur of a [1,C,H,W] float mask/image, matching Forge's
@@ -137,7 +143,7 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
                             .contiguous().unsqueeze(0).to(device, torch::kFloat32);
     p.img_proc_hwc = img_hwc;
     p.mask_proc    = m;
-    if (req.inpaint_full_res && req.hires_upscale <= 1.001f) {
+    if (inpaint_only_masked(req)) {
         int x1, y1, x2, y2;
         if (crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) {
             expand_region(x1, y1, x2, y2, W, H, W, H);
@@ -1704,8 +1710,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // the latent (image/8) divisible by 8, else the upsample skip-cat
         // size-mismatches (168 vs 167) and crashes. See the matching note in
         // stage_decomposers.cpp.
-        const int hr_width  = static_cast<int>(std::round(req.width  * req.hires_upscale / 64.0)) * 64;
-        const int hr_height = static_cast<int>(std::round(req.height * req.hires_upscale / 64.0)) * 64;
+        const auto [hr_width, hr_height] = hires_ratio_size(req, 64);
         const int64_t H_lat_hr = hr_height / 8;
         const int64_t W_lat_hr = hr_width  / 8;
         const int hr_steps = (req.hires_steps > 0) ? req.hires_steps : req.steps;
@@ -2309,10 +2314,7 @@ SDXLPipeline::generate_hires_batch_no_decode(
     const auto device = this->device();
     const auto dtype = inference_dtype();
     const int64_t batch = static_cast<int64_t>(items.size());
-    const int hr_width = static_cast<int>(
-        std::round(first_request->width * first_request->hires_upscale / 64.0)) * 64;
-    const int hr_height = static_cast<int>(
-        std::round(first_request->height * first_request->hires_upscale / 64.0)) * 64;
+    const auto [hr_width, hr_height] = hires_ratio_size(*first_request, 64);
     const int64_t h = hr_height / 8, w = hr_width / 8;
 
     auto hold = ensure_vram_for_stage(0, {ComponentKind::UNet});
@@ -2695,8 +2697,7 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
     // /64, matching the decomposer + hires denoise (latent must be /8 through
     // the UNet's 3 downsamples). Must agree with stage_decomposers.cpp's hw/hh
     // or the vae_encode_hires "resume image dimensions" check mismatches.
-    const int hr_width  = static_cast<int>(std::round(req.width  * req.hires_upscale / 64.0)) * 64;
-    const int hr_height = static_cast<int>(std::round(req.height * req.hires_upscale / 64.0)) * 64;
+    const auto [hr_width, hr_height] = hires_ratio_size(req, 64);
 
     // base image (uint8 H×W×3) → device tensor [1,3,H,W] in [0,1] in dtype.
     if (base.height != req.height || base.width != req.width) {
@@ -2740,8 +2741,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
 {
     SDXLPipeline::HandleScope handles{this};
     apply_vae_dtype(req);
-    const int width = static_cast<int>(std::round(req.width * req.hires_upscale / 64.0)) * 64;
-    const int height = static_cast<int>(std::round(req.height * req.hires_upscale / 64.0)) * 64;
+    const auto [width, height] = hires_ratio_size(req, 64);
     if (req.hires_upscale <= 1.001f || width != upscaled.width || height != upscaled.height)
         throw std::invalid_argument("hires VAE encode image does not match requested geometry");
     if (upscaled.rgb.size() != static_cast<std::size_t>(width) * height * 3)

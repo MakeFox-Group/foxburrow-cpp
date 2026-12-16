@@ -708,7 +708,7 @@ private:
         use.choice = u.choice;
         for (std::size_t k = 0; k < out_.drafts_.size(); ++k)
             if (out_.drafts_[k].traced_plan && out_.drafts_[k].traced_plan == u.plan)
-                use.draft = static_cast<std::uint32_t>(k);
+                use.drafts.push_back(static_cast<std::uint32_t>(k));
         p_.uses.push_back(std::move(use));
         site = static_cast<std::uint32_t>(p_.uses.size() - 1);
         return site;
@@ -775,10 +775,10 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
     for (std::size_t t = 0; t < trace.uses().size(); ++t) {
         const auto site = v->program_.trace_use_site.at(t);
         if (site == kNoIndex) continue;
-        const auto k = v->program_.uses[site].draft;
-        if (k == kNoIndex) continue;
-        v->drafts_[k].traced_use_invocations += trace.uses()[t].invocations;
-        v->drafts_[k].traced_use_compute += trace.uses()[t].compute_operations;
+        for (const auto k : v->program_.uses[site].drafts) {
+            v->drafts_[k].traced_use_invocations += trace.uses()[t].invocations;
+            v->drafts_[k].traced_use_compute += trace.uses()[t].compute_operations;
+        }
     }
     // Every library operator a draft's plan holds must come from one of its uses (else evaluation could not
     // prepare it for another geometry).
@@ -787,7 +787,7 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
         const auto operators = plan.convolution_plans.size() + plan.nvfp4_plans.size() + plan.attention_plans.size() +
                                plan.sage_plans.size();
         bool has_use = false;
-        for (const auto& u : v->program_.uses) has_use = has_use || u.draft == k;
+        for (const auto& u : v->program_.uses) has_use = has_use || u.serves(k);
         if (operators && !has_use)
             throw TemplateUnsupported("alternative " + std::to_string(k) + " (" + plan.representation +
                                       ") holds library operators planned without an operator use");
@@ -1325,7 +1325,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         std::uint64_t evaluated_invocations = 0;
         double evaluated_compute = 0.0;
         for (std::size_t u = 0; u < program_.uses.size(); ++u) {
-            if (program_.uses[u].draft != k) continue;
+            if (!program_.uses[u].serves(k)) continue;
             if (prepared[u]->attach) prepared[u]->attach(plan);
             evaluated_invocations += executions[u] * prepared[u]->invocations;
             evaluated_compute += static_cast<double>(executions[u]) * prepared[u]->compute_operations;

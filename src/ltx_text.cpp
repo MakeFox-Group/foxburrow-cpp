@@ -354,11 +354,7 @@ LtxTextEncoderImpl::encode(const LtxPromptTensors& prompt, torch::Device device,
                            c10::ScalarType dtype, BlockPrefetcher* projections) {
     torch::NoGradGuard ng;
     if (!gemma) throw std::runtime_error("ltx-text: encode() before load()");
-    const auto T = fb::dim(prompt.embedding, 1);
-    // (the preparation's invariant: a plain exception, never a c10::Error, which a withdrawn job's runner reads
-    // as the card's; as traced, no guard)
-    if (prompt.real_tokens.traced_value() < 1 || prompt.real_tokens.traced_value() > T.traced_value())
-        throw std::logic_error("LTX prepared text has an invalid real-token count");
+    const auto T = fb::dim(prompt.embedding, 1);   // (the real-token range: encode_all_hidden's check)
     auto hidden = gemma->encode_all_hidden(prompt.embedding, prompt.mask,
                                            prompt.real_tokens, device, dtype);
     // (log only: no guard)

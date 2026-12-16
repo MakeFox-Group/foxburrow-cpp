@@ -365,13 +365,9 @@ std::pair<int, int> AnimaPipeline::latent_size(const GenerateParams& req) {
 
 std::pair<int, int> AnimaPipeline::hires_size(const GenerateParams& req) {
     // Even latent ⇒ pixels a multiple of 16 (patch_spatial=2).
-    return {static_cast<int>(std::lround(req.width * req.hires_upscale / 16.0) * 16),
-            static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16)};
+    return hires_ratio_size(req, 16);
 }
 
-bool AnimaPipeline::decode_pastes_inpaint(const GenerateParams& req) {
-    return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f;
-}
 
 AnimaStageSizes AnimaPipeline::request_sizes(const GenerateParams& req) {
     AnimaStageSizes sizes;
@@ -1739,8 +1735,8 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     // composites in the latent, but full_res processed just the mask box upscaled to the canvas —
     // use the prepared crop coordinates to feather-composite into the original so the unmasked
     // region stays byte-exact original. No-op for whole-frame / non-inpaint (box.full_res == false).
-    if (decode_pastes_inpaint(req)) fb::exact_only("the Anima decode's inpaint paste");
-    if (const auto box = decode_pastes_inpaint(req)
+    if (inpaint_only_masked(req)) fb::exact_only("the Anima decode's inpaint paste");
+    if (const auto box = inpaint_only_masked(req)
             ? anima_image_inputs(req, static_cast<int>(Wlat.value()) * 8, static_cast<int>(Hlat.value()) * 8).box
             : AnimaImageBox{};
         box.full_res) {

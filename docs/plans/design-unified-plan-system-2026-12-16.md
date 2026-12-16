@@ -698,13 +698,24 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   bookkeeping read weights through the weight readers (fb::weight_dense added for the buffers' density test).
   component_drafts returns drafts (each candidate's plan in the caller's deque, the component builds paused);
   component_plans keeps training's signature. The family planner's ImageTemplate is the one template routine:
-  moss_template and anima_template give each op's sizes, whether it reads them, its inputs' shapes, its counts
-  and its VAE tile list; the shared code checks the shapes against the real inputs, declares the symbols, keys
+  moss_template and anima_template give each op's sizes, its inputs' shapes, its counts and its VAE tile list; the shared code checks the shapes against the real inputs, declares the symbols, keys
   the rest and makes the trace's Meta inputs. key_anima_text leaves the lengths out for a template.
   Duplication found and converted (every site): the VAE tile batch limit (SDXL decomposer, SDXL training,
   MOSS, Anima) is vae_tile_batch_limit, its per-card part card_vae_tile_batch (keyed); the MOSS and Anima tile
   candidates are vae_tile_halvings (SDXL's ladder is a different algorithm). MOSS and Anima now take the
   card's lane setting (eff_vae_tile_batch) for their default batch, as SDXL always did.
+- DONE (12-16) MOSS audit fixes (77e76b03): run_sampler declares its sizes (a build break). An operator use
+  belongs to EVERY draft traced into its plan (ProgramUse::drafts; the store writes the list): the streamed
+  depths copy one draft, and only the last copy used to get the use, so the template failed ("holds library
+  operators planned without an operator use") for every always-stream key. Every ImageTemplate size is a symbol
+  (none a key count): an op that never reads a prompt's length or the other pass's sides shares one template
+  across them (a never-read symbol constrains nothing). Duplication converted (every site):
+  inpaint_only_masked (inpaint_common) is the one "only masked" test (SDXL preparation, the Anima image
+  preparation, both families' decodes and planners, the decomposer); hires_ratio_size(req, grid) the one hires
+  formula (SDXL's five sites at 64, Anima and MOSS at 16; MOSS still honours a client's exact target first); the
+  decomposer's image-preparation sizes are the families' own (request_sizes, latent_size); the real-token
+  range is checked once (Gemma's encode_all_hidden, plain and unguarded; the LTX caller's copy removed); the
+  Qwen3.5 count check is plain.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

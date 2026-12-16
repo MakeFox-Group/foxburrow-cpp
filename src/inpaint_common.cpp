@@ -1,5 +1,6 @@
 #include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/pipeline.hpp"
 #include <ATen/native/UpSample.h>
 
 #include <algorithm>
@@ -265,6 +266,10 @@ torch::Tensor apply_inpaint_blend(const torch::Tensor& denoised,
     auto desired_mag = (a_mag + b_mag).pow(1.0 / detail);
     auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());
     return image_interp * scale_t;
+}
+
+bool inpaint_only_masked(const GenerateParams& req) {
+    return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f;
 }
 
 }  // namespace foxburrow

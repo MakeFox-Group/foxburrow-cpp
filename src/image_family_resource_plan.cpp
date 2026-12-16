@@ -19,6 +19,8 @@
 #include "foxburrow/lora.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/inpaint_common.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -102,24 +104,22 @@ void key_moss_text(plan::PlanKey& key, const PreparedMossText& text, bool length
         key.flag("moss.prompt." + std::to_string(i) + ".bias", !text.prompts[i].bias.empty());
     }
 }
-// A templated image op (design §11, MOSS and Anima): its family's sizes in order (names, the request's values,
-// whether the op reads each: a symbol, else a key count and a constant, so a stray read is never unsound), its
-// inputs' shapes in those sizes, the counts no size holds, and the VAE tile list it keys (the candidates follow
-// the picture's size). Each family gives its own rules (moss_template, anima_template); not templated: the exact
+// A templated image op (design §11, MOSS and Anima): its family's sizes in order (names and the request's
+// values; every one a symbol, so an op that never reads a size shares its template across that size's values),
+// its inputs' shapes in those sizes, the counts no size holds, and the VAE tile list it keys (the candidates
+// follow the picture's size). Each family gives its own rules (moss_template, anima_template); not templated: the exact
 // tier's (a source or reference picture, CPU-prepared at the job's own size; an inpaint paste or conditioning;
 // MOSS reference pictures; Anima regional prompting).
 struct ImageTemplate {
     bool templated = false;
     std::vector<std::string> names;
     std::vector<std::int64_t> values;
-    std::vector<bool> read;
     std::function<std::vector<plan::Shape>(const std::vector<plan::Dim>&)> inputs;
     std::vector<std::pair<std::string, std::int64_t>> counts;
     std::vector<int> tiles;
-    void add(std::string name, const plan::Dim& value, bool reads) {
+    void add(std::string name, const plan::Dim& value) {
         names.push_back(std::move(name));
         values.push_back(value.value());
-        read.push_back(reads);
     }
 };
 
@@ -135,47 +135,44 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     const auto base = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.latent_h, s.latent_w}; };
     const auto high = [](const MossStageSizes& s) { return plan::Shape{1, 128, s.hires_h, s.hires_w}; };
     ImageTemplate t;
-    bool latent = false, hires = false, prompts = false;
     std::function<std::vector<plan::Shape>(const MossStageSizes&)> shapes = [](const MossStageSizes&) {
         return std::vector<plan::Shape>{};
     };
-    if (op == "moss_text_encode") t.templated = prompts = true;
-    else if (op == "moss_init_latent") t.templated = latent = request.init_image.empty();
+    if (op == "moss_text_encode") t.templated = true;
+    else if (op == "moss_init_latent") t.templated = request.init_image.empty();
     else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
         if (!request.ref_images.empty() || real.size() != 2 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
         const bool is_hires = op == "moss_dit_sample_hires";
-        t.templated = prompts = true;
-        (is_hires ? hires : latent) = true;
+        t.templated = true;
         t.counts.emplace_back("moss.text_hidden", hidden);
         shapes = [=](const MossStageSizes& s) {
             return std::vector<plan::Shape>{{1, s.offset(s.prompt_tokens.size()), hidden}, is_hires ? high(s) : base(s)};
         };
     } else if (op == "moss_vae_decode") {
-        if (MossPipeline::decode_pastes_inpaint(request) || real.size() != 1) return {};
+        if (inpaint_only_masked(request) || real.size() != 1) return {};
         const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
         t.templated = true;
-        (is_hires ? hires : latent) = true;
         t.counts.emplace_back("moss.decode_hires", is_hires);
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
         t.tiles = vae_tile_halvings(request, width, height, MossPipeline::kMinVaeTile);
     } else if (op == "moss_hires_encode") {
-        t.templated = hires = true;
+        t.templated = true;
         shapes = [](const MossStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_h * 16, s.hires_w * 16}};
         };
         t.tiles = vae_tile_halvings(request, width, height, MossPipeline::kMinVaeTile);
     } else if (op == "moss_hires_latent") {
-        t.templated = latent = hires = true;
+        t.templated = true;
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
     }
     if (!t.templated) return {};
-    t.add("moss.latent_h", sizes.latent_h, latent);
-    t.add("moss.latent_w", sizes.latent_w, latent);
-    t.add("moss.hires_h", sizes.hires_h, hires);
-    t.add("moss.hires_w", sizes.hires_w, hires);
+    t.add("moss.latent_h", sizes.latent_h);
+    t.add("moss.latent_w", sizes.latent_w);
+    t.add("moss.hires_h", sizes.hires_h);
+    t.add("moss.hires_w", sizes.hires_w);
     for (std::size_t i = 0; i < sizes.prompt_tokens.size(); ++i)
-        t.add("moss.prompt." + std::to_string(i) + ".tokens", sizes.prompt_tokens[i], prompts);
+        t.add("moss.prompt." + std::to_string(i) + ".tokens", sizes.prompt_tokens[i]);
     t.inputs = [shapes](const std::vector<plan::Dim>& flat) { return shapes(moss_sizes(flat)); };
     return t;
 }
@@ -198,49 +195,46 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
     const bool regional = request.prepared_host && request.prepared_host->anima_text
         && request.prepared_host->anima_text->regional;
     ImageTemplate t;
-    bool grid = false, hires = false, prompts = false;
     std::function<std::vector<plan::Shape>(const AnimaStageSizes&)> shapes = [](const AnimaStageSizes&) {
         return std::vector<plan::Shape>{};
     };
-    if (op == "anima_init_latent") t.templated = grid = request.init_image.empty();
+    if (op == "anima_init_latent") t.templated = request.init_image.empty();
     else if (op == "anima_dit_sample" || op == "anima_dit_sample_hires") {
         if (regional || real.size() != 4 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
         const bool is_hires = op == "anima_dit_sample_hires";
-        t.templated = prompts = true;
-        (is_hires ? hires : grid) = true;
+        t.templated = true;
         t.counts.emplace_back("anima.text_hidden", hidden);
         shapes = [=](const AnimaStageSizes& s) {
             const auto q = s.qwen_offset(s.qwen_tokens.size()), t5 = s.t5_offset(s.t5_tokens.size());
             return std::vector<plan::Shape>{{1, q, hidden}, {1, t5}, {1, t5}, is_hires ? high(s) : base(s)};
         };
     } else if (op == "anima_vae_decode") {
-        if (AnimaPipeline::decode_pastes_inpaint(request) || real.size() != 1) return {};
+        if (inpaint_only_masked(request) || real.size() != 1) return {};
         const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
         t.templated = true;
-        (is_hires ? hires : grid) = true;
         t.counts.emplace_back("anima.decode_hires", is_hires);
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
         t.tiles = vae_tile_halvings(request, width, height, AnimaPipeline::min_vae_tile(false));
     } else if (op == "anima_hires_encode") {
-        t.templated = hires = true;
+        t.templated = true;
         shapes = [](const AnimaStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_grid_h * 16, s.hires_grid_w * 16}};
         };
         t.tiles = vae_tile_halvings(request, width, height, AnimaPipeline::min_vae_tile(true));
     } else if (op == "anima_hires_latent") {
-        t.templated = grid = hires = true;
+        t.templated = true;
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
     }
     if (!t.templated) return {};
-    t.add("anima.grid_h", sizes.grid_h, grid);
-    t.add("anima.grid_w", sizes.grid_w, grid);
-    t.add("anima.hires_grid_h", sizes.hires_grid_h, hires);
-    t.add("anima.hires_grid_w", sizes.hires_grid_w, hires);
+    t.add("anima.grid_h", sizes.grid_h);
+    t.add("anima.grid_w", sizes.grid_w);
+    t.add("anima.hires_grid_h", sizes.hires_grid_h);
+    t.add("anima.hires_grid_w", sizes.hires_grid_w);
     for (std::size_t i = 0; i < sizes.qwen_tokens.size(); ++i)
-        t.add("anima.prompt." + std::to_string(i) + ".qwen", sizes.qwen_tokens[i], prompts);
+        t.add("anima.prompt." + std::to_string(i) + ".qwen", sizes.qwen_tokens[i]);
     for (std::size_t i = 0; i < sizes.t5_tokens.size(); ++i)
-        t.add("anima.prompt." + std::to_string(i) + ".t5", sizes.t5_tokens[i], prompts);
+        t.add("anima.prompt." + std::to_string(i) + ".t5", sizes.t5_tokens[i]);
     t.inputs = [shapes](const std::vector<plan::Dim>& flat) { return shapes(anima_sizes(flat)); };
     return t;
 }
@@ -563,14 +557,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             }
         }
         if (image_template.templated) {
-            for (std::size_t i = 0; i < image_template.names.size(); ++i) {
-                if (image_template.read[i])
-                    template_sizes.push_back(plan_request.size(image_template.names[i], image_template.values[i]));
-                else {
-                    key.count(image_template.names[i], image_template.values[i]);
-                    template_sizes.push_back({-1, image_template.values[i]});
-                }
-            }
+            for (std::size_t i = 0; i < image_template.names.size(); ++i)
+                template_sizes.push_back(plan_request.size(image_template.names[i], image_template.values[i]));
             for (const auto& [name, value] : image_template.counts) key.count(name, value);
             for (std::size_t i = 0; i < inputs.size(); ++i)
                 key.count("input." + std::to_string(i) + ".dtype", static_cast<std::int64_t>(inputs[i].scalar_type()))

@@ -81,4 +81,10 @@ torch::Tensor apply_inpaint_blend(const torch::Tensor& denoised,
                                   double scale,
                                   double detail);
 
+// Inpaint "only masked" (inpaint_full_res): the request inpaints a padded box of the mask, upscaled to the
+// canvas, and the decode pastes it back into the source. Off with hires (the hires pass replaces it). One
+// test for every family's preparation, decode and planner.
+struct GenerateParams;
+bool inpaint_only_masked(const GenerateParams& req);
+
 }  // namespace foxburrow

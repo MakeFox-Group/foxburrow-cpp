@@ -29,6 +29,7 @@
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_resource_plan.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
@@ -276,11 +277,14 @@ public:
             const std::string family = moss ? "moss_" : "anima_";
             const bool image_input = op == family + "init_latent" || op == family + "inpaint_encode" ||
                 op == family + "enhance_encode" || op == family + "enhance_source" ||
-                (op == family + "vae_decode" && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f);
+                (op == family + "vae_decode" && inpaint_only_masked(req));
             if (image_input) {
-                // Both families' latents are /16 pixels (the DiT's 2x2 patch; MOSS's VAE patches).
-                int height = moss ? std::max(1, (req.height + 8) / 16) * 16 : ((req.height / 8 + 1) / 2) * 16;
-                int width = moss ? std::max(1, (req.width + 8) / 16) * 16 : ((req.width / 8 + 1) / 2) * 16;
+                // Both families' latents are /16 pixels (the DiT's 2x2 patch; MOSS's VAE patches): each family's
+                // own size (MossPipeline::request_sizes, AnimaPipeline::latent_size).
+                const auto moss_sizes = moss ? MossPipeline::request_sizes(req) : MossStageSizes{};
+                const auto anima_latent = AnimaPipeline::latent_size(req);
+                int height = moss ? static_cast<int>(moss_sizes.latent_h.value()) * 16 : anima_latent.second * 8;
+                int width = moss ? static_cast<int>(moss_sizes.latent_w.value()) * 16 : anima_latent.first * 8;
                 if (op == family + "enhance_source") width = height = 0;
                 if (op == family + "inpaint_encode" || op == family + "vae_decode") {
                     auto refs = target->inputs();
@@ -1726,8 +1730,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // cat on the upsample path hits an odd/even size mismatch (e.g. 168 vs
     // 167) and crashes. /8 rounding let through odd latents at non-2×
     // upscales (e.g. 2048×1.3 = 2664 → latent 333).
-    const int hw = static_cast<int>(std::round(w * g.params().hires_upscale / 64.0)) * 64;
-    const int hh = static_cast<int>(std::round(h * g.params().hires_upscale / 64.0)) * 64;
+    const auto [hw, hh] = hires_ratio_size(g.params(), 64);
 
     std::optional<OutputRef> initial_latent;
     if (!enhance && !g.params().init_image.empty()) {

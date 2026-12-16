@@ -305,7 +305,7 @@ std::string encode_variant(const PlanVariant& v) {
         w.str(u.kind);
         w.list(u.geometry, [&](ExprId e) { w.u64(e); });
         w.list(u.flags, [&](std::int64_t f) { w.i64(f); });
-        w.u64(u.draft);
+        w.list(u.drafts, [&](std::uint32_t k) { w.u64(k); });
         w.u64(u.workspace_count);
         w.i64(u.choice);
     });
@@ -390,7 +390,7 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         u.kind = r.str();
         r.list([&] { u.geometry.push_back(expr()); });
         r.list([&] { u.flags.push_back(r.i64()); });
-        u.draft = r.u32();
+        r.list([&] { u.drafts.push_back(r.u32()); });
         u.workspace_count = r.u32();
         u.choice = r.i64();
         p.uses.push_back(std::move(u));
@@ -437,7 +437,8 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
     }
     for (const auto& l : p.loops) for (const auto b : l.bodies) check(b < p.bodies.size());
     for (const auto s : p.trace_use_site) check(s == kNoIndex || s < p.uses.size());
-    for (const auto& u : p.uses) check(u.draft == kNoIndex || u.draft < v->drafts_.size());
+    for (const auto& u : p.uses)
+        for (const auto k : u.drafts) check(k < v->drafts_.size());
     check(!p.bodies.empty());
     // The structure the replay walks without further checks.
     for (const auto& b : p.sims) check(b.alignment > 0);

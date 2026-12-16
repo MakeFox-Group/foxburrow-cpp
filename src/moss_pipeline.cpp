@@ -1907,8 +1907,7 @@ std::pair<int, int> MossPipeline::hires_size(const GenerateParams& req) {
     // both sides on the 16-pixel grid)
     if (req.hires_width > 0 && req.hires_height > 0)
         return {req.hires_width, req.hires_height};
-    return {static_cast<int>(std::lround(req.width * req.hires_upscale / 16.0) * 16),
-            static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16)};
+    return hires_ratio_size(req, 16);
 }
 
 namespace {
@@ -2058,6 +2057,7 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // (the preparation's invariant: a plain exception, as traced, no guard)
     if (fb::rank(text) != 3 || fb::dim(text, 1).traced_value() != prepared.tokens)
         throw std::logic_error("MOSS prepared text layout disagrees with execution");
+    const auto sizes = impl_->sizes(req);
     std::vector<std::optional<MossTextTokens>> tokens(prepared.prompts.size());
     const auto conditioning = [&](std::size_t index) -> const MossTextTokens& {
         auto& slot = tokens.at(index);
@@ -2392,7 +2392,7 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
     auto decoded = tiled_vae_decode(vae, z32, tiles.tile_size, moss_vae_overlap(tiles.tile_size),
         tiles.tile_batch).clamp(-1.0f, 1.0f);
     // Inpaint "only masked": paste the processed box back into the original.
-    if (decode_pastes_inpaint(req)) {
+    if (inpaint_only_masked(req)) {
         // (the original picture is CPU-prepared at the job's own size: the exact tier's)
         fb::exact_only("the MOSS decode's inpaint paste");
         const int height = static_cast<int>(fb::raw_size(latent, 2)) * kLatentStride;
@@ -2535,9 +2535,7 @@ MossStageSizes MossPipeline::request_sizes(const GenerateParams& req) {
     return sizes;
 }
 
-bool MossPipeline::decode_pastes_inpaint(const GenerateParams& req) {
-    return !req.init_image.empty() && !req.init_mask.empty() && req.inpaint_full_res && req.hires_upscale <= 1.001f;
-}
+
 
 void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request,
                                        bool hires) {
@@ -2648,10 +2646,10 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             Flux2VAE model;
             for (const auto& [key, tensor] : module_tensors(*model)) {
                 const auto source = prepared.bundle.vae.get(key);
-                const auto sizes = fb::weight_sizes(tensor);
-                if (!source || source->shape != sizes)
+                const auto shape = fb::weight_sizes(tensor);
+                if (!source || source->shape != shape)
                     throw std::logic_error("MOSS VAE source differs from module: " + key);
-                const auto bytes = ResourceLiveness::bytes(sizes, torch::kFloat32);
+                const auto bytes = ResourceLiveness::bytes(shape, torch::kFloat32);
                 vae_resident = checked_resource_add(vae_resident, aligned_device_tensor_bytes(bytes));
                 vae_upload = checked_resource_add(vae_upload, bytes);
             }

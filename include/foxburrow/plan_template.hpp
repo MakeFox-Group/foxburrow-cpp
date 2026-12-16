@@ -15,6 +15,7 @@
 #include "foxburrow/pool_simulation.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -123,7 +124,12 @@ struct ProgramUse {
     std::string kind;
     std::vector<ExprId> geometry;
     std::vector<std::int64_t> flags;
-    std::uint32_t draft = kNoIndex;     // the alternative it belongs to
+    // The alternatives it belongs to: every draft traced into the plan it was made for (a family that offers
+    // one replay as several alternatives, the streamed depths, copies the draft: each copy holds the use).
+    std::vector<std::uint32_t> drafts;
+    bool serves(std::size_t k) const {
+        return std::find(drafts.begin(), drafts.end(), static_cast<std::uint32_t>(k)) != drafts.end();
+    }
     // The workspaces the operator made at the trace. A geometry whose prepared operator makes another
     // number (a kernel choice: split-KV buffers, a cuBLASLt algorithm) is not served by this variant.
     std::uint32_t workspace_count = 0;

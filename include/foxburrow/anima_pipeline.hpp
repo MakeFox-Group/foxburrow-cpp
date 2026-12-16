@@ -111,8 +111,6 @@ public:
     // hires target in pixels (width, height; /16: width·hires_upscale on the 16-pixel grid).
     static std::pair<int, int> latent_size(const GenerateParams& req);
     static std::pair<int, int> hires_size(const GenerateParams& req);
-    // Whether the decode pastes its picture into the source (inpaint "only masked"; stage_vae_decode).
-    static bool decode_pastes_inpaint(const GenerateParams& req);
     // The smallest VAE tile edge an Anima decode or encode tries (vae_tile_halvings), /8 latent units.
     static constexpr int min_vae_tile(bool encode) { return encode ? 8 : 1; }
 

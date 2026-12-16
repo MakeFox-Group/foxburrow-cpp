@@ -326,21 +326,19 @@ public:
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
 
-    // One draft per alternative. `inputs`: the stage's inputs on Meta (fb::meta_input at the template's sizes,
+    // One draft per alternative. `metadata`: the stage's inputs on Meta (fb::meta_input at the template's sizes,
     // or fb::meta_like); `sizes`: the trace's MossStageSizes (null: the request's own). `traced`: the plans
     // the drafts were traced into, alive until plan_stage returns (draft_of). A denoise draft's compute and
     // invocations are its replay's, and its forward count the replay's forwards: the plan's finish scales
     // them to the run (scale_denoise_plans), but with reference pictures, which scale here (exact tier).
     static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
-        const std::vector<torch::Tensor>& inputs, const MossStageSizes* sizes, const GenerateParams& request,
+        const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
         int width, int height, std::deque<StageResourcePlan>& traced);
     // A denoise plan's replay scaled to the run (resource_plans): its compute and invocations by the run's
     // forwards over the replay's (its forward_count), and the run's forward count.
     static void scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request, bool hires);
     // The request's MossStageSizes (its prompts: the prepared host's MOSS text; none without one).
     static MossStageSizes request_sizes(const GenerateParams& req);
-    // Whether the decode pastes its picture into the source (inpaint "only masked"; stage_vae_decode).
-    static bool decode_pastes_inpaint(const GenerateParams& req);
     // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_halvings), in /8 latent units
     // (256 px): every tile still has its own GroupNorm statistics and middle block, so many small tiles
     // show more seams.

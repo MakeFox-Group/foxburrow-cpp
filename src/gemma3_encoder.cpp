@@ -169,7 +169,10 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                 mask.size(0) == embedding.size(0) && mask.size(1) == embedding.size(1),
                 "Gemma requires prepared CPU embedding and mask tensors (Meta stand-ins in a plan's trace)");
     const auto B = fb::dim(embedding, 0), T = fb::dim(embedding, 1);
-    TORCH_CHECK(real_tokens > 0 && real_tokens <= T, "Gemma has an invalid real-token suffix");
+    // (the preparation's invariant: a plain exception, never a c10::Error, which a withdrawn job's runner reads
+    // as the card's; as traced, no guard)
+    if (real_tokens.traced_value() < 1 || real_tokens.traced_value() > T.traced_value())
+        throw std::logic_error("Gemma has an invalid real-token suffix");
     // The device copies the run makes (a plan's stand-ins are Meta already: copied, as the host tensors are).
     const auto to_device = [&](const torch::Tensor& t) {
         return t.is_meta() ? t.clone() : transfer_prepared_tensor(t, device);

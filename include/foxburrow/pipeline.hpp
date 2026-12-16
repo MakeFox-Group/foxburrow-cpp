@@ -14,6 +14,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <utility>
 #include <unordered_set>
 #include <vector>
 
@@ -353,6 +354,11 @@ struct GenerateParams {
     // as a request for Karras.
     bool scheduler_requested = false;
 };
+
+// The hires pass's picture size: the request's sides times hires_upscale, each rounded to the nearest
+// multiple of `grid` (the family's pixel grid: SDXL 64, the UNet's three halvings of the /8 latent; Anima
+// and MOSS 16). One formula for every family's decomposer, stages and planner.
+std::pair<int, int> hires_ratio_size(const GenerateParams& req, int grid);
 std::shared_ptr<const PreparedInpaint> prepare_sdxl_inpaint_host(const GenerateParams& req, c10::ScalarType dtype);
 
 

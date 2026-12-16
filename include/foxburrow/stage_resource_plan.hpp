@@ -223,8 +223,9 @@ public:
     // `may_check`: this caller can afford a rebuild (a plan-build worker). One check at a time per key:
     // at its first reuse by such a caller when its build took under a second, else at its 64th reuse;
     // then 64 reuses after each check ends.
+    // `counted`: this call is a use of the plan (not a deferred check's repeat of one already counted).
     Plans get(const std::string& key, const std::function<Plans()>& builder, Lookup* lookup = nullptr,
-              bool may_check = false);
+              bool may_check = false, bool counted = true);
     // A check ended, whatever its result (a failed rebuild too): the next is due 64 reuses on.
     void finish_check(const std::string& key, std::uint64_t generation);
     // The key does not determine its plans: forgotten, and never cached again (until as many other keys
@@ -279,8 +280,8 @@ public:
     bool empty() const noexcept { return due_.empty(); }
     // `replay` asks for the same plans again; its checks are made inline.
     void run(const std::function<void()>& replay);
-    // The thread's current one, if any (shared_resource_plans).
-    static DeferredPlanChecks* current() noexcept;
+    // Inside run(): the replay that makes the checks.
+    bool running() const noexcept { return running_; }
     // A check fell due: noted for run() (true), or, inside run(), to be made now (false).
     bool note(const std::string& key, std::uint64_t generation);
     // Inside run(): whether this key's entry `generation` was noted (and no longer is).

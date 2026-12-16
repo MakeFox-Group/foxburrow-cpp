@@ -1417,7 +1417,9 @@ void SchedulerDriver::plan_worker() {
         std::shared_ptr<Stage> check_stage;
         std::vector<torch::Tensor> check_inputs;
         const int check_lane = task.lane;
-        if (!checks.empty() && failure.empty()) {
+        // (not a training segment's: its replay also decides whether the
+        // card's tagger is withheld, and its plan is never a shared one)
+        if (!checks.empty() && failure.empty() && task.stage->sched_class() != SchedulingClass::Train) {
             check_stage = task.stage;
             check_inputs = std::move(task.inputs);
         }
@@ -1468,9 +1470,22 @@ void SchedulerDriver::plan_worker() {
         if (wake_tick || check_stage) {
             lock.unlock();
             if (wake_tick) wake();
+            // Only for a stage still wanted, on a card still answering (as the
+            // replay it repeats: on one that has stopped, it would never end).
+            // Otherwise the checks end unchecked, and the stage and its
+            // inputs are let go at once.
+            if (check_stage) {
+                const auto still_owner = WorkQueue::instance().get_job_for_stage(check_stage->id());
+                if (!still_owner || terminal_job(still_owner)
+                    || Gpus::instance().lane(check_lane).card().power_status() != Gpu::Power::Online) {
+                    check_stage.reset();
+                    check_inputs.clear();
+                }
+            }
             if (check_stage) {
                 // (this thread is not idle meanwhile: a replay queued now
-                // starts another worker rather than wait for the check)
+                // starts another worker if the worker limit allows, else waits
+                // for this check like any replay before it)
                 const PlanWorkerScope worker;
                 checks.run([&] {
                     // (as the replay it repeats: one made ahead decides nothing that lasts)

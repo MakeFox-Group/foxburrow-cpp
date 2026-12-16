@@ -235,7 +235,6 @@ DeferredPlanChecks::~DeferredPlanChecks() {
         try { shared_plan_cache().finish_check(due.key, due.generation); } catch (...) {}
     }
 }
-DeferredPlanChecks* DeferredPlanChecks::current() noexcept { return deferred_checks; }
 bool DeferredPlanChecks::note(const std::string& key, std::uint64_t generation) {
     if (running_) return false;
     due_.push_back({key, generation});
@@ -269,7 +268,7 @@ void DeferredPlanChecks::run(const std::function<void()>& replay) {
 }
 
 ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const std::function<Plans()>& builder,
-                                                Lookup* lookup, bool may_check) {
+                                                Lookup* lookup, bool may_check, bool counted) {
     // The builder runs OUTSIDE the lock: placement replays one stage on every
     // candidate card in parallel (Scheduler::score_and_pick), and each card
     // is its own key. ONE KEY IS BUILT ONCE: a caller that asks for a key
@@ -297,7 +296,7 @@ ResourcePlanCache::Plans ResourcePlanCache::get(const std::string& key, const st
             entry->used = ++clock_;
             found_as.generation = entry->generation;
             if (entry->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                ++entry->reuses;
+                if (counted) ++entry->reuses;
                 if (may_check && !entry->checking && entry->reuses >= entry->next_check) {
                     entry->checking = true;
                     found_as.check = true;
@@ -383,7 +382,8 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
     const auto begin = std::chrono::steady_clock::now();
     const auto cache_key = std::string(name.family) + ':' + name.op + ':' + key;
     ResourcePlanCache::Lookup lookup;
-    auto plans = cache.get(cache_key, builder, &lookup, PlanWorkerScope::active());
+    const bool repeating = deferred_checks && deferred_checks->running();
+    auto plans = cache.get(cache_key, builder, &lookup, PlanWorkerScope::active(), !repeating);
     // SHAPE-EQUIVALENCE GUARD. The key claims two jobs share a plan. Checked
     // on a plan-build worker only (a rebuild can take seconds: LTX's large
     // decode 13-16 s), one check at a time per key: its first reuse there
@@ -454,10 +454,13 @@ std::vector<StageResourcePlan> shared_resource_plans(const SharedPlanName& name,
                 }
             }
             if (!matched) {
+                // (a deferred check's job was placed with the cached plan already: only later jobs are spared it)
                 spdlog::error("[resource-template] family={} op={} cuda={}: cached plan differs from a fresh build "
-                              "(key too loose) -- using the fresh plan and never sharing this key again; "
+                              "(key too loose) -- {} and never sharing this key again; "
                               "cached={} fresh={} alternatives; {}",
-                              name.family, name.op, name.cuda_index, plans.size(), fresh->size(), diff);
+                              name.family, name.op, name.cuda_index,
+                              repeating ? "the job that found it kept the cached plan" : "using the fresh plan",
+                              plans.size(), fresh->size(), diff);
                 cache.unshare(cache_key);
                 plans = std::move(*fresh);
                 outcome = "reuse+mismatch";

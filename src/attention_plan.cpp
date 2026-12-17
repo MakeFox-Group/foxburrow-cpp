@@ -670,6 +670,19 @@ plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int
 }
 }  // namespace
 
+namespace {
+std::string geometry_text(const AttentionGeometry& g) {
+    std::string mask;
+    for (const auto d : g.mask_shape) mask += (mask.empty() ? "" : "x") + std::to_string(d);
+    return "b" + std::to_string(g.batch) + " h" + std::to_string(g.heads) + "/" + std::to_string(g.kv_heads) +
+           " q" + std::to_string(g.query_tokens) + " k" + std::to_string(g.key_tokens) + " w" +
+           std::to_string(g.query_width) + "/" + std::to_string(g.value_width) + " " + c10::toString(g.dtype) +
+           (g.causal ? " causal" : "") + (g.has_mask ? " mask[" + mask + (g.boolean_mask ? " bool]" : "]") : "") +
+           (g.gqa ? " gqa" : "") + (g.normalize_inputs ? "" : " dense") + (g.requires_lse ? " lse" : "") +
+           (g.deterministic ? " deterministic" : "");
+}
+}  // namespace
+
 void register_attention_use() { plan::register_operator_kind("attention", prepare_attention_use); }
 
 at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
@@ -689,7 +702,12 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
     if (!stage) throw std::logic_error("attention has no committed stage resource plan");
     for (const auto& plan : stage->attention_plans)
         if (plan && plan->matches(q.get_device(), geometry)) return plan->execute(q, k, v, mask, scale);
-    throw std::logic_error("attention geometry was not declared before stage admission");
+    // (named in full: which geometry ran, and every one the plan declared)
+    std::string declared;
+    for (const auto& plan : stage->attention_plans)
+        if (plan) declared += (declared.empty() ? "" : "; ") + geometry_text(plan->geometry());
+    throw std::logic_error("attention geometry was not declared before stage admission: ran " + geometry_text(geometry) +
+                           " on cuda:" + std::to_string(q.get_device()) + ", declared [" + declared + "]");
 }
 
 std::pair<at::Tensor, at::Tensor> managed_flash_attention_lse(const at::Tensor& q,

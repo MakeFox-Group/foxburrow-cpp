@@ -100,5 +100,9 @@ TracedUse trace_use(const std::string& kind, const Shape& geometry, std::vector<
 
 // The operator uses a template evaluation prepared, for its log line.
 std::size_t operator_cache_entries();
+// The time this thread has spent preparing operators (prepare_use's misses: a new geometry's library queries,
+// which execution would need anyway and which are cached per geometry), in ms since the thread began: the plan
+// cache reports it apart from the evaluation it interrupts (GET /api/v1/plan, design §12 Q-F).
+double operator_preparation_ms() noexcept;
 
 }  // namespace foxburrow::plan

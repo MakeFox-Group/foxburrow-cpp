@@ -5,6 +5,7 @@
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/lru_map.hpp"
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weights.hpp"
@@ -554,7 +555,7 @@ public:
         PlanEvaluationQuantiles quantiles() const { return {count, quantile(0.5), quantile(0.99), max_ms}; }
     };
     struct OpRecord {
-        EvaluationHistogram answered, unanswered;
+        EvaluationHistogram answered, unanswered, preparation;
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
     };
     std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
@@ -574,6 +575,7 @@ public:
             s = stats_;
             for (const auto& [name, record] : op_records_)
                 s.ops.push_back({name.first, name.second, record.answered.quantiles(), record.unanswered.quantiles(),
+                                 record.preparation.quantiles(),
                                  {record.full_traces.begin(), record.full_traces.end()},
                                  {record.discards.begin(), record.discards.end()}});
             s.keys = templates_.size();
@@ -946,6 +948,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         variants_seen = variants.size();
         const auto evaluating = std::chrono::steady_clock::now();
+        const auto prepared_before = operator_preparation_ms();   // (preparation is reported apart)
         auto timing_key = std::pair{request.key.family(), request.key.op()};   // (made before mu_ is taken)
         for (std::size_t i = 0; i < variants.size() && !answer; ++i) {
             EvaluationResult r;
@@ -958,12 +961,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 continue;
             }
             if (!r.applies) continue;
+            const auto preparing = operator_preparation_ms() - prepared_before;
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluating)
-                                .count();
+                                .count() - preparing;
             {
                 std::lock_guard lock(cache.mu_);
                 ++cache.stats_.evaluations;
-                cache.op_records_[timing_key].answered.add(ms);
+                auto& record = cache.op_records_[timing_key];
+                record.answered.add(ms);
+                if (preparing > 0) record.preparation.add(preparing);
             }
             answer = std::move(r.plans);
             answer_nonzero = r.nonzero_allocations;
@@ -972,10 +978,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             used_signature = std::move(r.signature);
         }
         if (!answer && !variants.empty()) {
+            const auto preparing = operator_preparation_ms() - prepared_before;
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluating)
-                                .count();
+                                .count() - preparing;
             std::lock_guard lock(cache.mu_);
-            cache.op_records_[timing_key].unanswered.add(ms);
+            auto& record = cache.op_records_[timing_key];
+            record.unanswered.add(ms);
+            if (preparing > 0) record.preparation.add(preparing);
         }
     }
 

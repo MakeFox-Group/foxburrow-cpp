@@ -867,9 +867,29 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const auto begin = std::chrono::steady_clock::now();
     std::size_t grids = 0;
     try {
+        std::vector<std::pair<int, int>> order;
         for (int rows = 1; rows <= side; ++rows)
-            for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns, ++grids)
-                hold({rows, columns});
+            for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns)
+                order.emplace_back(rows, columns);
+        // Each side's extremes and eight values across its range first (the other side 1, which every row and
+        // column count allows): the template's verification (R3) then covers both symbols' ranges and values
+        // after a handful of full traces, where the rows-then-columns order put every new side past the range
+        // verified so far and traced each (2,164 traces in a 5,044-grid sweep, 12-17). The set of grids, and
+        // so the seat (each field's largest over every grid), are unchanged.
+        const int rows_max = std::min(side, kJTP3MaxSeqLen);
+        std::vector<std::pair<int, int>> first;
+        for (int i = 0; i < 8; ++i) {
+            const int value = 1 + static_cast<int>(static_cast<std::int64_t>(rows_max - 1) * i / 7);
+            first.emplace_back(value, 1);
+            first.emplace_back(1, value);
+        }
+        std::stable_partition(order.begin(), order.end(), [&](const std::pair<int, int>& grid) {
+            return std::find(first.begin(), first.end(), grid) != first.end();
+        });
+        for (const auto& grid : order) {
+            hold(grid);
+            ++grids;
+        }
         remember();
     } catch (const std::logic_error&) {
         // (a defect of the trace, remembered for this source: above)

@@ -6,6 +6,7 @@
 
 #include "foxburrow/lru_map.hpp"
 
+#include <chrono>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -64,6 +65,10 @@ bool operator_kind_registered(const std::string& kind) {
     return registry().count(kind) != 0;
 }
 
+namespace {
+thread_local double preparation_ms = 0;   // (operator_preparation_ms)
+}
+
 std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda_index,
                                                std::span<const std::int64_t> geometry,
                                                std::span<const std::int64_t> flags) {
@@ -86,6 +91,14 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
     {
         MetaAllocationTracePause allocations;
         PlanTracePause operators;
+        const auto started = std::chrono::steady_clock::now();
+        struct Timed {   // (counted however the preparation ends)
+            std::chrono::steady_clock::time_point started;
+            ~Timed() {
+                preparation_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+                                      .count();
+            }
+        } timed{started};
         prepared = std::make_shared<const PreparedUse>(preparer(cuda_index, geometry, flags));
     }
     std::lock_guard lock(registry_mutex);
@@ -93,6 +106,8 @@ std::shared_ptr<const PreparedUse> prepare_use(const std::string& kind, int cuda
     if (const auto* hit = k.prepared.find(key)) return *hit;
     return k.prepared.put(key, std::move(prepared));
 }
+
+double operator_preparation_ms() noexcept { return preparation_ms; }
 
 std::size_t operator_cache_entries() {
     std::lock_guard lock(registry_mutex);

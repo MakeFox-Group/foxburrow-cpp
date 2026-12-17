@@ -177,8 +177,8 @@ inline constexpr std::uint64_t kCheckInterval = 64;
 // The time template evaluation took per family and op since start, against §12's bar of 2 ms at the 99th
 // percentile (Q-F): `answered`, the variants evaluated until one applied (guards, formulas, arm selection,
 // loop skipping and the replay); `unanswered`, the variants evaluated before none applied and a full trace
-// answered (the cost paid for nothing). Each includes a variant's first evaluation, which prepares its
-// operators: the job pays it, so it is measured (a low count's p99 and max may be that first call). The
+// answered (the cost paid for nothing). Operator preparation for a new geometry (library queries execution
+// needs anyway, cached per geometry) is excluded from both and reported apart as `preparation`. The
 // quantiles come from geometric buckets (each 1.25x the last, from 10 us; HdrHistogram's and Prometheus's
 // scheme): an upper bound at most 25% high, never low, capped at the largest time seen.
 struct PlanEvaluationQuantiles {
@@ -192,6 +192,8 @@ struct PlanEvaluationQuantiles {
 struct PlanOpStats {
     std::string family, op;
     PlanEvaluationQuantiles answered, unanswered;
+    PlanEvaluationQuantiles preparation;   // (operators prepared for a new geometry during those evaluations,
+                                           //  excluded from both: execution needs them, and they are cached)
     std::vector<std::pair<std::string, std::uint64_t>> full_traces, discards;   // (reason, count)
 };
 // For tests and the log: the cache's counts.

@@ -8057,6 +8057,7 @@ void handle_one_request(
                 for (const auto& t : stats.ops)
                     j["ops"].push_back({{"family", t.family}, {"op", t.op},
                                         {"answered", quantiles(t.answered)}, {"unanswered", quantiles(t.unanswered)},
+                                        {"preparation", quantiles(t.preparation)},
                                         {"full_traces", counts(t.full_traces)}, {"discards", counts(t.discards)}});
                 if (!write_json(j)) break;
                 if (!req.keep_alive()) break;

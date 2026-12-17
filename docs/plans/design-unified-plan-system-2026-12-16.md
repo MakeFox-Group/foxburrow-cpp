@@ -373,7 +373,16 @@ Rules for this list (owner, 2026-12-16):
   most evaluations prepare their operators for a new geometry (counted by design); the denoise's 117 ms
   every time is to be split into preparation and evaluation before judging the 2 ms bar. Also: the tagger
   seat sweep brought 2,164 full traces for R3 coverage (762 range, 1,402 values) against 5,040 answers.
-  Status: OPEN, diagnosing.
+  DIAGNOSED: (1) every 117 ms denoise answer was a template+verify at a size new to the card (the log's
+  outcome lines), whose evaluation prepares the library operators for that geometry (prepare_use misses:
+  cuBLASLt heuristics, convolution algorithms, attention plans), work execution needs anyway and cached per
+  geometry; it was inside the measured time. FIX WRITTEN: prepare_use times its misses per thread
+  (operator_preparation_ms); plan_stage subtracts them from the answered and unanswered times and reports
+  them as their own `preparation` quantiles, so the 2 ms bar judges the evaluation. (2) the tagger sweep
+  went rows then columns, so every new side lay past the range verified so far and traced (5,044 grids in
+  2,061 ms at startup). FIX WRITTEN: the sweep visits each side's extremes and eight values across its range
+  first (the other side 1), then the rest; the same grids and seat (each field's largest over all), with
+  the verification covered after about 16 traces. Verify both with the next run.
 
 #### B. Keys marked exact-only (each a lost template)
 

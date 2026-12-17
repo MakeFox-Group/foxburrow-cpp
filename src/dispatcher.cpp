@@ -953,7 +953,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
         switch (family) {
             case ModelFamily::ZImage: {
                 if (!qwen_tok) throw std::runtime_error("Z-Image requested but Qwen3 tokenizer not loaded");
-                auto zip = std::make_unique<ZImagePipeline>(w->device, c10::kBFloat16, *qwen_tok);
+                auto zip = std::make_unique<ZImagePipeline>(w->device, family_compute_dtype(ModelFamily::ZImage, config_.inference_dtype), *qwen_tok);
                 // Per-card DiT block prefetch depth from INI ([GPU-...]
                 // prefetch_depth overrides [defaults] prefetch_depth).
                 // Stored on the pipeline so the next load_dit() picks
@@ -965,7 +965,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
             }
             case ModelFamily::Flux2: {
                 if (!qwen_tok) throw std::runtime_error("Flux2 requested but Qwen3 tokenizer not loaded");
-                auto fp = std::make_unique<Flux2Pipeline>(w->device, c10::kBFloat16, *qwen_tok);
+                auto fp = std::make_unique<Flux2Pipeline>(w->device, family_compute_dtype(ModelFamily::Flux2, config_.inference_dtype), *qwen_tok);
                 fp->set_dit_prefetch_depth(
                     eff_prefetch_depth(w->gpu, w->parent->config().defaults));
                 p = std::move(fp);
@@ -975,7 +975,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 if (!qwen_tok) throw std::runtime_error("Anima requested but Qwen3 tokenizer not loaded");
                 if (!t5_tok)   throw std::runtime_error("Anima requested but T5 tokenizer not loaded");
                 // Resident-load pipeline (no DiT streaming/prefetch).
-                auto ap = std::make_unique<AnimaPipeline>(w->device, c10::kBFloat16);
+                auto ap = std::make_unique<AnimaPipeline>(w->device, family_compute_dtype(ModelFamily::Anima, config_.inference_dtype));
                 // Share SDXL's host-RAM checkpoint pool so a baked DiT survives VRAM eviction.
                 p = std::move(ap);
                 break;
@@ -986,7 +986,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
             case ModelFamily::Moss: {
                 // Resident components from prepared host masters: the Qwen3.5
                 // encoder, the DiT and the FLUX.2 VAE, each its own resident.
-                p = std::make_unique<MossPipeline>(w->device, c10::kBFloat16);
+                p = std::make_unique<MossPipeline>(w->device, family_compute_dtype(ModelFamily::Moss, config_.inference_dtype));
                 break;
             }
             case ModelFamily::MinimaxH3: {

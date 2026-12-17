@@ -456,7 +456,7 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     const bool flux2 = prepared.family == ModelFamily::Flux2;
     if ((anima && !prepared.anima_text) || (!anima && prepared.text_tokens.empty()))
         throw std::logic_error("diffusion text resource planning preceded prompt preparation");
-    const auto dtype = anima ? c10::kBFloat16 : dispatcher->config().inference_dtype;
+    const auto dtype = family_compute_dtype(prepared.family, dispatcher->config().inference_dtype);
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared.text_lora_factors ? prepared.text_lora_factors->snapshot() : nullptr;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
@@ -623,8 +623,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (text_op && prepared->family != ModelFamily::Moss) return diffusion_text_resource_plans(stage, card, *prepared);
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("image resource planning has no dispatcher");
-    const auto dtype = prepared->family == ModelFamily::Anima || prepared->family == ModelFamily::Moss
-        ? c10::kBFloat16 : dispatcher->config().inference_dtype;
+    const auto dtype = family_compute_dtype(prepared->family, dispatcher->config().inference_dtype);
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
     const bool dit_op = op.find("dit_sample") != std::string::npos;

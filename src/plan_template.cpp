@@ -1963,9 +1963,10 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     std::vector<std::uint64_t> executions(program_.uses.size(), 0);
     for (std::size_t u = 0; u < program_.uses.size(); ++u)
         for (auto i = use_body_start_[u]; i < use_body_start_[u + 1]; ++i) executions[u] += body_times[use_bodies_[i]];
-    std::vector<std::uint8_t> attached;   // (per draft: which distinct prepared uses it has attached)
-    for (std::size_t k = 0; k < drafts_.size(); ++k) {
-        const auto& draft = drafts_[k];
+    // the drafts' plans, then one pass over the uses adding each to the drafts it serves (a use names its
+    // drafts: a pass per draft over every use, asking each whether it served, made the phase drafts x uses)
+    result.plans.reserve(drafts_.size());
+    for (const auto& draft : drafts_) {
         auto plan = draft.plan;
         for (const auto& [field, expr] : draft.fields)
             set_plan_field(plan, field, expr == kNoExpr ? get_plan_field(draft.plan, field) : values.at(expr));
@@ -1973,34 +1974,47 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         plan.nvfp4_plans.clear();
         plan.attention_plans.clear();
         plan.sage_plans.clear();
-        // invocations and compute: the trace's, with its uses' part replaced by the evaluated uses'
-        // (and the same for their once-a-stage part)
-        std::uint64_t evaluated_invocations = 0, evaluated_once_invocations = 0;
-        double evaluated_compute = 0.0, evaluated_once_compute = 0.0;
-        // (each distinct prepared use attached once: alike uses share one, and an attach searches the plan's
-        //  list, so attaching every use made the plans phase uses x distinct operators)
-        attached.assign(program_.uses.size(), 0);
-        for (std::size_t u = 0; u < program_.uses.size(); ++u) {
-            if (!program_.uses[u].serves(k)) continue;
-            if (prepared[u]->attach && !std::exchange(attached[use_first_[u]], std::uint8_t{1})) prepared[u]->attach(plan);
-            const auto invocations = executions[u] * prepared[u]->invocations;
-            const auto compute = static_cast<double>(executions[u]) * prepared[u]->compute_operations;
-            evaluated_invocations += invocations;
-            evaluated_compute += compute;
-            if (program_.uses[u].once) {
-                evaluated_once_invocations += invocations;
-                evaluated_once_compute += compute;
+        result.plans.push_back(std::move(plan));
+    }
+    // invocations and compute: the trace's, with its uses' part replaced by the evaluated uses' (and the same
+    // for their once-a-stage part)
+    struct UseSums {
+        std::uint64_t invocations = 0, once_invocations = 0;
+        double compute = 0.0, once_compute = 0.0;
+    };
+    std::vector<UseSums> sums(drafts_.size());
+    // (each distinct prepared use attached once a draft: alike uses share one, and an attach searches the
+    //  plan's list; per (draft, first alike use))
+    std::vector<std::uint8_t> attached(drafts_.size() * program_.uses.size(), 0);
+    for (std::size_t u = 0; u < program_.uses.size(); ++u) {
+        const auto& use = program_.uses[u];
+        const auto invocations = executions[u] * prepared[u]->invocations;
+        const auto compute = static_cast<double>(executions[u]) * prepared[u]->compute_operations;
+        for (const auto k : use.drafts) {   // (distinct, each a draft: compile, decode_variant)
+            if (prepared[u]->attach &&
+                !std::exchange(attached[k * program_.uses.size() + use_first_[u]], std::uint8_t{1}))
+                prepared[u]->attach(result.plans[k]);
+            auto& sum = sums[k];
+            sum.invocations += invocations;
+            sum.compute += compute;
+            if (use.once) {
+                sum.once_invocations += invocations;
+                sum.once_compute += compute;
             }
         }
+    }
+    for (std::size_t k = 0; k < drafts_.size(); ++k) {
+        const auto& draft = drafts_[k];
+        const auto& sum = sums[k];
+        auto& plan = result.plans[k];
         plan.operator_invocations = plan.operator_invocations -
                                     std::min(plan.operator_invocations, draft.traced_use_invocations) +
-                                    evaluated_invocations;
-        plan.compute_operations = plan.compute_operations - draft.traced_use_compute + evaluated_compute;
+                                    sum.invocations;
+        plan.compute_operations = plan.compute_operations - draft.traced_use_compute + sum.compute;
         plan.once_operator_invocations = plan.once_operator_invocations -
                                          std::min(plan.once_operator_invocations, draft.traced_once_use_invocations) +
-                                         evaluated_once_invocations;
-        plan.once_compute_operations = plan.once_compute_operations - draft.traced_once_use_compute + evaluated_once_compute;
-        result.plans.push_back(std::move(plan));
+                                         sum.once_invocations;
+        plan.once_compute_operations = plan.once_compute_operations - draft.traced_once_use_compute + sum.once_compute;
     }
     phase_end(3);
     result.applies = true;

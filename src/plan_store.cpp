@@ -467,8 +467,10 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
     }
     for (const auto& l : p.loops) for (const auto b : l.bodies) check(b < p.bodies.size());
     for (const auto s : p.trace_use_site) check(s == kNoIndex || s < p.uses.size());
+    // (a use's drafts ascending and distinct, as compiled: the plans phase adds a use once to each)
     for (const auto& u : p.uses)
-        for (const auto k : u.drafts) check(k < v->drafts_.size());
+        for (std::size_t i = 0; i < u.drafts.size(); ++i)
+            check(u.drafts[i] < v->drafts_.size() && (i == 0 || u.drafts[i - 1] < u.drafts[i]));
     check(!p.bodies.empty());
     // The structure the replay walks without further checks.
     for (const auto& b : p.sims) check(b.alignment > 0);

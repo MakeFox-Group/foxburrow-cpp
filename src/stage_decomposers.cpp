@@ -34,6 +34,7 @@
 #include "foxburrow/ltx_resource_plan.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -1479,10 +1480,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override {
         const auto latent = take_or_cached(bus, 0, lane.card().device());
-        auto resized = torch::nn::functional::interpolate(latent,
-            torch::nn::functional::InterpolateFuncOptions()
-                .size(std::vector<int64_t>{height_ / 8, width_ / 8})
-                .mode(torch::kBilinear).align_corners(false));
+        auto resized = fb::interpolate(latent, {height_ / 8, width_ / 8}, "bilinear");
         bus.publish(id(), kSlotImageBytes, std::move(resized), lane.card().device());
     }
 private:

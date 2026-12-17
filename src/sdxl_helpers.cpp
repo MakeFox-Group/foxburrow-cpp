@@ -153,12 +153,7 @@ torch::Tensor sdxl_bicubic_to_target(
     int target_w)
 {
     if (fb::dim(up, 2) == target_h && fb::dim(up, 3) == target_w) return up;
-    namespace F = torch::nn::functional;
-    return F::interpolate(up,
-        F::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{int64_t(target_h), int64_t(target_w)})
-            .mode(torch::kBicubic)
-            .align_corners(false))
+    return fb::interpolate(up, {target_h, target_w}, "bicubic")
         .clamp(0.0f, 1.0f);
 }
 

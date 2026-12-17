@@ -2006,8 +2006,7 @@ MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GeneratePar
     }
     auto z0 = inpaint.clean.defined() && req.inpaint_fill != 0 ? inpaint.clean : encode_pixels(image);
     if (!req.init_mask.empty() && (req.inpaint_fill == 2 || req.inpaint_fill == 3) && repaint.defined()) {
-        auto mask = torch::nn::functional::interpolate(repaint, torch::nn::functional::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{h, w}).mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(z0.dtype());
+        auto mask = fb::interpolate(repaint, {h, w}, "bicubic").clamp(0.0f, 1.0f).to(z0.dtype());
         auto seed = req.inpaint_fill == 2 ? fb::randn(fb::shape(z0), generator, z0.options()) : torch::zeros_like(z0);
         z0 = z0 * (1.0 - mask) + seed * mask;
     }
@@ -2025,8 +2024,7 @@ MossPipeline::InpaintConditioning MossPipeline::stage_inpaint_encode(const Gener
     result.clean = encode_pixels(transfer_prepared_tensor(pixels.cropped, impl_->device));
     auto repaint = transfer_prepared_tensor(pixels.mask_cropped, impl_->device);
     if (req.mask_blur > 0) repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
-    auto mask = torch::nn::functional::interpolate(repaint, torch::nn::functional::InterpolateFuncOptions()
-        .size(std::vector<int64_t>{h, w}).mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
+    auto mask = fb::interpolate(repaint, {h, w}, "bicubic").clamp(0.0f, 1.0f);
     result.keep = (1.0 - mask).to(impl_->device, result.clean.dtype()).contiguous();
     result.clean = result.clean.to(result.keep.dtype());
     return result;
@@ -2400,15 +2398,12 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
         const int width = static_cast<int>(fb::raw_size(latent, 3)) * kLatentStride;
         const auto& pixels = image_inputs(req, width, height);
         if (pixels.box.full_res) {
-            namespace F = torch::nn::functional;
             auto original = transfer_prepared_tensor(pixels.original, impl_->device);
             auto overlay = transfer_prepared_tensor(pixels.mask_original, impl_->device);
             if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));
             overlay = overlay.clamp(0.0f, 1.0f);
             const auto& box = pixels.box;
-            auto patched = F::interpolate(decoded.to(torch::kFloat32), F::InterpolateFuncOptions()
-                .size(std::vector<int64_t>{box.y2 - box.y1, box.x2 - box.x1}).mode(torch::kBicubic)
-                .align_corners(false)).clamp(-1.0f, 1.0f);
+            auto patched = fb::interpolate(decoded.to(torch::kFloat32), {box.y2 - box.y1, box.x2 - box.x1}, "bicubic").clamp(-1.0f, 1.0f);
             auto pasted = original.clone();
             pasted.slice(2, box.y1, box.y2).slice(3, box.x1, box.x2).copy_(patched);
             decoded = original * (1.0 - overlay) + pasted * overlay;
@@ -2448,9 +2443,7 @@ torch::Tensor MossPipeline::stage_esrgan_upscale(const GenerateParams& req, cons
         slot, net, image01, {}, 0, 1, 10, false);
     auto up = result.img01;
     if (fb::dim(up, 2) != hr_h || fb::dim(up, 3) != hr_w) {
-        namespace F = torch::nn::functional;
-        up = F::interpolate(up, F::InterpolateFuncOptions().size(std::vector<int64_t>{hr_h, hr_w})
-            .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
+        up = fb::interpolate(up, {hr_h, hr_w}, "bicubic").clamp(0.0f, 1.0f);
     }
     return up.mul(2.0f).sub(1.0f);
 }

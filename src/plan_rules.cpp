@@ -902,7 +902,8 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::constant_pad_nd", "aten::reflection_pad1d", "aten::reflection_pad2d",
                "aten::reflection_pad3d", "aten::replication_pad1d", "aten::replication_pad2d",
                "aten::replication_pad3d"}, pad_sides);
-        ruled({"aten::upsample_nearest2d", "aten::upsample_bilinear2d"}, upsample);
+        ruled({"aten::upsample_nearest2d", "aten::upsample_bilinear2d", "aten::upsample_bicubic2d",
+               "aten::_upsample_bilinear2d_aa", "aten::_upsample_bicubic2d_aa"}, upsample);
         ruled({"aten::pixel_shuffle"}, pixel_shuffle);
         ruled({"aten::repeat"}, repeat);
         ruled({"aten::index_select"}, index_select);

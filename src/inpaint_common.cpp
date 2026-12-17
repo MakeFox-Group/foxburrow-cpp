@@ -1,6 +1,7 @@
 #include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/plan_access.hpp"
 #include <ATen/native/UpSample.h>
 
 #include <algorithm>
@@ -41,15 +42,11 @@ torch::Tensor cpu_mask_bilinear(const torch::Tensor& input, int64_t height, int6
 }
 
 namespace {
-// The feather's coarse grid: the mask area-averaged down by a whole factor.
-// Area interpolation has no Meta kernel (it threw in the planning replay for
-// every mask_blur over 16: MOSS and Anima inpaint failed there), so a replay's
-// mask takes the pool of the same output shape, which has one.
+// The feather's coarse grid: the mask area-averaged down by a whole factor (fb::interpolate's area mode
+// stands in for the missing Meta kernel itself).
 torch::Tensor area_downsample(const torch::Tensor& mask, int64_t factor) {
-    if (mask.is_meta()) return at::avg_pool2d(mask, {factor, factor});
-    namespace F = torch::nn::functional;
-    return F::interpolate(mask, F::InterpolateFuncOptions()
-        .size(std::vector<int64_t>{mask.size(2) / factor, mask.size(3) / factor}).mode(torch::kArea));
+    return fb::interpolate(mask, {foxburrow::plan::floordiv(fb::dim(mask, 2), factor),
+                                 foxburrow::plan::floordiv(fb::dim(mask, 3), factor)}, "area");
 }
 }  // namespace
 
@@ -107,8 +104,7 @@ torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
     r = std::min<int>(r, static_cast<int>(std::min(Hd, Wd)) - 1);
     if (r < 1) {   // too small to blur — return (upsampled) as-is
         if (ds > 1)
-            mf = F::interpolate(mf, F::InterpolateFuncOptions()
-                     .size(std::vector<int64_t>{H, W}).mode(torch::kBilinear).align_corners(false));
+            mf = fb::interpolate(mf, {H, W}, "bilinear");
         return mf.to(m.dtype());
     }
     const int k = 2 * r + 1;
@@ -129,9 +125,7 @@ torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
                             /*padding=*/at::IntArrayRef{0, 0},
                             /*dilation=*/at::IntArrayRef{1, 1}, /*groups=*/C);
     if (ds > 1) {
-        by = F::interpolate(by, F::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{H, W})
-                 .mode(torch::kBilinear).align_corners(false));
+        by = fb::interpolate(by, {H, W}, "bilinear");
     }
     return by.to(m.dtype());
 }
@@ -215,9 +209,7 @@ torch::Tensor masking_fill(const torch::Tensor& img01,
     }
     torch::Tensor up = pim.back() / (pw.back() + eps);          // coarsest normalized estimate
     for (int i = static_cast<int>(pim.size()) - 2; i >= 0; --i) {
-        up = F::interpolate(up, F::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{pim[i].size(2), pim[i].size(3)})
-                 .mode(torch::kBilinear).align_corners(false));
+        up = fb::interpolate(up, {fb::dim(pim[i], 2), fb::dim(pim[i], 3)}, "bilinear");
         auto w    = pw[i].clamp(0.0, 1.0);
         auto fine = pim[i] / (pw[i] + eps);
         up = fine * w + up * (1.0 - w);                         // known where covered, else coarser

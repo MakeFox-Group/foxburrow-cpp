@@ -1,6 +1,7 @@
 #include "foxburrow/regional.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -393,11 +394,7 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
             " (published grid " + std::to_string(grid_h) + "x" + std::to_string(grid_w) + ")");
     }
 
-    auto resized = torch::nn::functional::interpolate(
-        region_masks,
-        torch::nn::functional::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{lh, lw})
-            .mode(torch::kNearest));
+    auto resized = fb::interpolate(region_masks, {lh, lw}, "nearest");
     auto s = (resized.device().is_cpu() ? resized.sum(0, true) : reduce_tensor(resized.contiguous(), 0, Fp32Reduction::Sum, true)).clamp_min(1e-8);
     resized = resized / s;
 

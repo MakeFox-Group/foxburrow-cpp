@@ -823,11 +823,7 @@ torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, in
     // Bilinear, matching the reference's upscale_method. Not lanczos: a sharper
     // kernel leaves ringing the model reads as detail and animates.
     auto chw = cropped.permute({2, 0, 1}).unsqueeze(0).to(torch::kFloat32);
-    auto out = torch::nn::functional::interpolate(
-        chw, torch::nn::functional::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{out_h, out_w})
-                 .mode(torch::kBilinear)
-                 .align_corners(false));
+    auto out = fb::interpolate(chw, {out_h, out_w}, "bilinear");
     return out.squeeze(0).clamp(0, 255).round().to(torch::kUInt8)
               .permute({1, 2, 0}).contiguous();
 }

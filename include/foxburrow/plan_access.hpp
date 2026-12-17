@@ -80,7 +80,13 @@ at::Tensor meta_like(const at::Tensor& tensor);
 // pads: the last dimension first, as at::pad. mode: "constant", "reflect", "replicate".
 at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode = "constant", double value = 0.0);
 // nearest or bilinear (align_corners false) to an explicit size of the last two dimensions.
-at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode);
+// torch::nn::functional::interpolate with an output size, the same operator and arguments (upsampling.h,
+// LibTorch 2.13: nearest, bilinear and bicubic upsample with no scales, the antialiased variants, area =
+// adaptive_avg_pool2d), so the pixels are the same. The sizes are Dims, so a plan follows them: LibTorch's
+// frontend computes a scale factor's output size in plain C++ the trace cannot see (the SDXL VAE constant,
+// 8d38d78b), and the S1 check refuses the frontend call in traced sources.
+at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode, bool align_corners = false,
+                       bool antialias = false);
 
 // ---- operators whose Meta decomposition differs from CUDA's ---------------------------------------------
 // LibTorch counts every Meta tensor as tensor-subclass-like (TensorSubclassLikeUtils.h: kTensorSubclassLike

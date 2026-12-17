@@ -4,6 +4,7 @@
 
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -97,15 +98,8 @@ torch::Tensor NaFlexEmbedsImpl::forward(const torch::Tensor& patches,
             pe_interp = pos_embed.view({kJTP3PosEmbedH * kJTP3PosEmbedW, kJTP3EmbedDim})
                                  .to(x.dtype());
         } else {
-            namespace F = torch::nn::functional;
-            auto pe_resized = F::interpolate(
-                pe_chw.to(torch::kFloat32),
-                F::InterpolateFuncOptions()
-                    .size(std::vector<int64_t>{y, x_grid})
-                    .mode(torch::kBilinear)
-                    .align_corners(false)
-                    .antialias(true)
-            );  // [1, 1152, y, x_grid]
+            auto pe_resized = fb::interpolate(pe_chw.to(torch::kFloat32), {y, x_grid}, "bilinear", false,
+                                              true);  // [1, 1152, y, x_grid]
             pe_interp = pe_resized
                 .permute({0, 2, 3, 1})              // [1, y, x_grid, 1152]
                 .reshape({n, kJTP3EmbedDim})

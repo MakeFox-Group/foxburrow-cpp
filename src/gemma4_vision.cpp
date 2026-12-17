@@ -356,12 +356,7 @@ VisionInput preprocess_image(const torch::Tensor& rgb, int max_soft_tokens) {
     // hands its resize for a decoded image; uint8 in, uint8 out, as there.
     auto image = rgb.contiguous().permute({2, 0, 1}).unsqueeze(0);
     if (th != H || tw != W) {
-        namespace F = torch::nn::functional;
-        image = F::interpolate(image, F::InterpolateFuncOptions()
-                                          .size(std::vector<std::int64_t>{th, tw})
-                                          .mode(torch::kBicubic)
-                                          .align_corners(false)
-                                          .antialias(true));
+        image = fb::interpolate(image, {th, tw}, "bicubic", false, true);
     }
     // Rescale by 1/255 in float32; no normalisation.
     const auto pixels = image[0].to(torch::kFloat32) * static_cast<float>(1.0 / 255.0);

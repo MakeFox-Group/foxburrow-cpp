@@ -152,10 +152,7 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
             auto ic = img_hwc.slice(0, y1, y2).slice(1, x1, x2).contiguous();
             p.img_proc_hwc = lanczos_resize_u8(ic, H, W);
             auto mc = m.slice(2, y1, y2).slice(3, x1, x2);
-            p.mask_proc = torch::nn::functional::interpolate(
-                              mc, torch::nn::functional::InterpolateFuncOptions()
-                                  .size(std::vector<int64_t>{H, W})
-                                  .mode(torch::kBilinear).align_corners(false)).clamp(0.0f, 1.0f);
+            p.mask_proc = fb::interpolate(mc, {H, W}, "bilinear").clamp(0.0f, 1.0f);
         }
     }
     if (!p.full_res) p.overlay_mask = (m * 2.0).clamp(0.0f, 1.0f);   // processing.py:1741
@@ -1247,11 +1244,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         //    proportionally. This removes the staircase without widening the masked
         //    region. The soft path was already fractional; this aligns binary to it.
         if (have_mask) {
-            auto latmask = torch::nn::functional::interpolate(
-                               mask_proc.to(device, torch::kFloat32),
-                               torch::nn::functional::InterpolateFuncOptions()
-                                   .size(std::vector<int64_t>{H_latent.value(), W_latent.value()})   // (inpaint: exact tier)
-                                   .mode(torch::kBicubic).align_corners(false))
+            auto latmask = fb::interpolate(mask_proc.to(device, torch::kFloat32), {H_latent, W_latent}, "bicubic")
                                .clamp(0.0f, 1.0f);
             inpaint_nmask  = (1.0 - latmask).to(device, dtype).contiguous();
             inpaint_active = true;
@@ -1802,11 +1795,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // creates it (from x_hr pre-noise). Gating on it meant the composite stayed dropped
         // on exactly the path that needed rebuilding.
         if (inpaint_active && mask_proc.defined()) {
-            auto latmask_hr = torch::nn::functional::interpolate(
-                                  mask_proc.to(device, torch::kFloat32),
-                                  torch::nn::functional::InterpolateFuncOptions()
-                                      .size(std::vector<int64_t>{H_lat_hr, W_lat_hr})
-                                      .mode(torch::kBicubic).align_corners(false))
+            auto latmask_hr = fb::interpolate(mask_proc.to(device, torch::kFloat32), {H_lat_hr, W_lat_hr}, "bicubic")
                                   .clamp(0.0f, 1.0f);
             inpaint_nmask = (1.0 - latmask_hr).to(device, dtype).contiguous();
             init_latent   = x_hr.to(device, dtype).clone();
@@ -2593,7 +2582,6 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
     if (req.hires_upscale <= 1.001f) {
         InpaintPrep ip = prepare_inpaint(req, img.device());
         if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
-            namespace F = torch::nn::functional;
             const auto Hout = fb::dim(img_01, 2), Wout = fb::dim(img_01, 3);
             auto to_out = [&](const torch::Tensor& t) {
                 if (fb::dim(t, 2) == Hout && fb::dim(t, 3) == Wout) return t;
@@ -2613,9 +2601,7 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
                 int oy1 = std::clamp((int)(ip.y1 * sy), 0, (int)out_h - 1);
                 int ox2 = std::clamp((int)(ip.x2 * sx), ox1 + 1, (int)out_w);
                 int oy2 = std::clamp((int)(ip.y2 * sy), oy1 + 1, (int)out_h);
-                auto patch = F::interpolate(img_01, F::InterpolateFuncOptions()
-                    .size(std::vector<int64_t>{oy2 - oy1, ox2 - ox1})
-                    .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(img_01.dtype());
+                auto patch = fb::interpolate(img_01, {oy2 - oy1, ox2 - ox1}, "bicubic").clamp(0.0f, 1.0f).to(img_01.dtype());
                 decoded_full = orig_o.clone();
                 decoded_full.slice(2, oy1, oy2).slice(3, ox1, ox2).copy_(patch);
             } else {

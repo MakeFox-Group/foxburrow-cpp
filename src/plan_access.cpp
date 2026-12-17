@@ -245,16 +245,45 @@ at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode, 
     throw std::invalid_argument("fb::pad: unknown mode " + mode);
 }
 
-at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode) {
+at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode, bool align_corners,
+                       bool antialias) {
     if (size.size() != 2) throw std::invalid_argument("fb::interpolate: two output sizes expected");
+    if (antialias && mode != "bilinear" && mode != "bicubic")
+        throw std::invalid_argument("fb::interpolate: antialias is for bilinear and bicubic only");
+    if (align_corners && (mode == "nearest" || mode == "area"))
+        throw std::invalid_argument("fb::interpolate: align_corners is for bilinear and bicubic only");
     const auto values = traced_values(size);
     if (mode == "nearest") {
         stash_all({"aten::upsample_nearest2d"}, size);
         return at::upsample_nearest2d(t, values, std::nullopt, std::nullopt);
     }
     if (mode == "bilinear") {
+        if (antialias) {
+            stash_all({"aten::_upsample_bilinear2d_aa"}, size);
+            return at::_upsample_bilinear2d_aa(t, values, align_corners, std::nullopt, std::nullopt);
+        }
         stash_all({"aten::upsample_bilinear2d"}, size);
-        return at::upsample_bilinear2d(t, values, false, std::nullopt, std::nullopt);
+        return at::upsample_bilinear2d(t, values, align_corners, std::nullopt, std::nullopt);
+    }
+    if (mode == "bicubic") {
+        if (antialias) {
+            stash_all({"aten::_upsample_bicubic2d_aa"}, size);
+            return at::_upsample_bicubic2d_aa(t, values, align_corners, std::nullopt, std::nullopt);
+        }
+        stash_all({"aten::upsample_bicubic2d"}, size);
+        return at::upsample_bicubic2d(t, values, align_corners, std::nullopt, std::nullopt);
+    }
+    if (mode == "area") {
+        if (t.is_meta()) {
+            // adaptive_avg_pool2d has no Meta kernel (it threw in MOSS and Anima inpaint replays): on Meta,
+            // its one allocation, the output, laid out as the CUDA kernel lays it (the input's suggested
+            // memory format).
+            Shape out = fb::shape(t);
+            out[out.size() - 2] = size[0];
+            out[out.size() - 1] = size[1];
+            return fb::empty(out, t.options().memory_format(t.suggest_memory_format()));
+        }
+        return at::adaptive_avg_pool2d(t, values);
     }
     throw std::invalid_argument("fb::interpolate: unknown mode " + mode);
 }

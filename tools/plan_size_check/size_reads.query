@@ -8,3 +8,12 @@ match callExpr(callee(functionDecl(hasAnyName("::at::size", "::at::numel", "::at
 match cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("nbytes", "sym_nbytes"), ofClass(cxxRecordDecl(anyOf(hasName("::c10::Storage"), hasName("::c10::StorageImpl")))))), unless(isExpandedFromMacro("TORCH_CHECK")), isExpansionInMainFile())
 # A size taken as a scalar argument (Dim::scalar) must not be unwrapped straight into a shape argument.
 match callExpr(callee(functionDecl(hasAnyName("narrow", "arange", "repeat_interleave", "topk", "full", "linspace", "empty", "zeros", "ones", "view", "reshape", "expand"))), hasAnyArgument(hasDescendant(cxxMemberCallExpr(callee(cxxMethodDecl(hasName("as_scalar_argument")))))), isExpansionInMainFile())
+# LibTorch's C++ frontend reads sizes inside its own inline code, out of the check's sight: interpolate turns a
+# scale factor into output sizes in plain C++ and hands the operator integers the trace takes as constants (the
+# SDXL VAE template, 8d38d78b; design C1). A frontend function is allowed only when it passes its arguments
+# through unread (read in LibTorch 2.13's headers): pad, conv2d, avg_pool2d, grid_sample. Everything else goes
+# through fb:: (fb::interpolate, fb::linear).
+match callExpr(callee(functionDecl(matchesName("^::torch::nn::functional::"), unless(cxxMethodDecl()), unless(hasAnyName("::torch::nn::functional::pad", "::torch::nn::functional::conv2d", "::torch::nn::functional::avg_pool2d", "::torch::nn::functional::grid_sample")))), isExpansionInMainFile())
+# A stock frontend module's forward is the same frontend code; containers and SiLU, Dropout (identity in
+# inference) and Identity read no sizes.
+match cxxMemberCallExpr(callee(cxxMethodDecl(hasName("forward"), ofClass(cxxRecordDecl(matchesName("^::torch::nn::"), unless(hasAnyName("::torch::nn::SequentialImpl", "::torch::nn::ModuleListImpl", "::torch::nn::AnyModule", "::torch::nn::SiLUImpl", "::torch::nn::DropoutImpl", "::torch::nn::IdentityImpl")))))), isExpansionInMainFile())

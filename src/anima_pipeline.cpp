@@ -1135,10 +1135,7 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
 
     // fill 2/3: seed the masked region in the LATENT (downsample the repaint mask to the latent grid).
     if (inpaint && (req.inpaint_fill == 2 || req.inpaint_fill == 3) && fill_repaint.defined()) {
-        auto latm = torch::nn::functional::interpolate(fill_repaint,
-                        torch::nn::functional::InterpolateFuncOptions()
-                            .size(std::vector<int64_t>{Hlat, Wlat})
-                            .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(z0.dtype());
+        auto latm = fb::interpolate(fill_repaint, {Hlat, Wlat}, "bicubic").clamp(0.0f, 1.0f).to(z0.dtype());
         // Latent noise from the JOB's generator, not the process-global one:
         // randn_like raced concurrent jobs and broke seed reproducibility.
         auto seed = (req.inpaint_fill == 2) ? fb::randn(fb::shape(z0), gen, z0.options())   // latent noise
@@ -1167,10 +1164,7 @@ AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(
     auto repaint = transfer_prepared_tensor(pixels.mask_cropped,impl_->device);
     if (req.mask_blur > 0)
         repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
-    auto latmask = torch::nn::functional::interpolate(repaint,
-                       torch::nn::functional::InterpolateFuncOptions()
-                           .size(std::vector<int64_t>{Hlat, Wlat})
-                           .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
+    auto latmask = fb::interpolate(repaint, {Hlat, Wlat}, "bicubic").clamp(0.0f, 1.0f);
     result.keep = (1.0 - latmask).to(impl_->device, result.clean.dtype()).contiguous();
     result.clean = result.clean.to(result.keep.dtype());
     spdlog::info("[anima] inpaint: mask→latent {}x{} (mask_blur={}, soft={})",
@@ -1549,11 +1543,7 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
 
     // Resize the ESRGAN result (scale·in) to the exact hires target, then back to [-1,1].
     if (fb::dim(up01, 2) != hr_h || fb::dim(up01, 3) != hr_w) {
-        namespace F = torch::nn::functional;
-        up01 = F::interpolate(up01,
-                   F::InterpolateFuncOptions()
-                       .size(std::vector<int64_t>{hr_h, hr_w})
-                       .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
+        up01 = fb::interpolate(up01, {hr_h, hr_w}, "bicubic").clamp(0.0f, 1.0f);
     }
     return up01.mul(2.0f).sub(1.0f);   // [1,3,hr_h,hr_w] in [-1,1]
 }
@@ -1733,7 +1723,6 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
             : AnimaImageBox{};
         box.full_res) {
         const int Himg = static_cast<int>(Hlat.value()) * 8, Wimg = static_cast<int>(Wlat.value()) * 8;
-        namespace F = torch::nn::functional;
         auto dev = impl_->device;
         const auto& pixels = anima_image_inputs(req,Wimg,Himg);
         auto orig = transfer_prepared_tensor(pixels.original,dev);
@@ -1741,9 +1730,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));
         overlay = overlay.clamp(0.0f, 1.0f);
         const int64_t bw = box.x2 - box.x1, bh = box.y2 - box.y1;
-        auto patch = F::interpolate(decoded.to(torch::kFloat32),
-                         F::InterpolateFuncOptions().size(std::vector<int64_t>{bh, bw})
-                             .mode(torch::kBicubic).align_corners(false)).clamp(-1.0f, 1.0f);
+        auto patch = fb::interpolate(decoded.to(torch::kFloat32), {bh, bw}, "bicubic").clamp(-1.0f, 1.0f);
         auto pasted = orig.clone();
         pasted.slice(2, box.y1, box.y2).slice(3, box.x1, box.x2).copy_(patch);
         decoded = orig * (1.0 - overlay) + pasted * overlay;   // unmasked → exact original

@@ -6,6 +6,7 @@
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/reduction_plan.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -123,12 +124,7 @@ torch::Tensor ASPPDeformableImpl::forward(const torch::Tensor& x) {
     x5 = global_avg_pool[1]->as<foxburrow::nn::Conv2dImpl>()->forward(x5);
     x5 = eval_bn(x5, *global_avg_pool[2]->as<torch::nn::BatchNorm2dImpl>());
     x5.relu_();
-    namespace F = torch::nn::functional;
-    x5 = F::interpolate(x5,
-        F::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{x1.size(2), x1.size(3)})
-            .mode(torch::kBilinear)
-            .align_corners(true));
+    x5 = fb::interpolate(x5, {fb::dim(x1, 2), fb::dim(x1, 3)}, "bilinear", true);
     parts.push_back(x5);
 
     auto y = torch::cat(parts, /*dim=*/1);   // [B, 256*5, H, W]
@@ -278,12 +274,7 @@ torch::Tensor get_patches_batch(const torch::Tensor& x, int Hp, int Wp) {
 }
 
 torch::Tensor interp_to(const torch::Tensor& x, int64_t H, int64_t W) {
-    namespace F = torch::nn::functional;
-    return F::interpolate(x,
-        F::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{H, W})
-            .mode(torch::kBilinear)
-            .align_corners(true));
+    return fb::interpolate(x, {H, W}, "bilinear", true);
 }
 
 }  // namespace
@@ -411,19 +402,11 @@ std::vector<torch::Tensor> BiRefNetImpl::forward(const torch::Tensor& x) {
     // that didn't.
     const int64_t half_h = x.size(2) / 2;
     const int64_t half_w = x.size(3) / 2;
-    auto x_half = torch::nn::functional::interpolate(
-        x, torch::nn::functional::InterpolateFuncOptions()
-              .size(std::vector<int64_t>{half_h, half_w})
-              .mode(torch::kBilinear)
-              .align_corners(true));
+    auto x_half = fb::interpolate(x, {half_h, half_w}, "bilinear", true);
     auto outs_half = bb->forward(x_half);
 
     auto upcat = [](const torch::Tensor& a, const torch::Tensor& b) {
-        auto b_up = torch::nn::functional::interpolate(
-            b, torch::nn::functional::InterpolateFuncOptions()
-                  .size(std::vector<int64_t>{a.size(2), a.size(3)})
-                  .mode(torch::kBilinear)
-                  .align_corners(true));
+        auto b_up = fb::interpolate(b, {fb::dim(a, 2), fb::dim(a, 3)}, "bilinear", true);
         return torch::cat({a, b_up}, /*dim=*/1);
     };
     auto x1 = upcat(outs_full[0], outs_half[0]);
@@ -435,11 +418,7 @@ std::vector<torch::Tensor> BiRefNetImpl::forward(const torch::Tensor& x) {
     // F.interpolate(x3, x4_size) and the existing x4 — order = the last
     // `len(cxt)=3` entries of `[x1, x2, x3]`, then x4.
     auto h_to_4 = [&](const torch::Tensor& t) {
-        return torch::nn::functional::interpolate(
-            t, torch::nn::functional::InterpolateFuncOptions()
-                  .size(std::vector<int64_t>{x4.size(2), x4.size(3)})
-                  .mode(torch::kBilinear)
-                  .align_corners(true));
+        return fb::interpolate(t, {fb::dim(x4, 2), fb::dim(x4, 3)}, "bilinear", true);
     };
     auto x4_cat = torch::cat({h_to_4(x1), h_to_4(x2), h_to_4(x3), x4}, /*dim=*/1);
 
@@ -473,12 +452,7 @@ torch::Tensor birefnet_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
     // Use libtorch's bilinear interpolate after a [C, H, W] float cast.
     auto x = rgb_u8.to(torch::kFloat32).div_(255.0f)
                    .permute({2, 0, 1}).unsqueeze(0).contiguous();
-    namespace F = torch::nn::functional;
-    x = F::interpolate(x,
-        F::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{1024, 1024})
-            .mode(torch::kBilinear)
-            .align_corners(false))
+    x = fb::interpolate(x, {1024, 1024}, "bilinear")
         .clamp(0.0f, 1.0f);
 
     // ImageNet normalize.
@@ -498,12 +472,7 @@ torch::Tensor birefnet_postprocess_alpha(const torch::Tensor& logit_2d,
     // logit_2d: [H_lat, W_lat] raw → sigmoid → [0, 1] → resize → uint8.
     auto p = logit_2d.to(torch::kFloat32).sigmoid().clamp(0.0f, 1.0f);
     if (p.dim() == 2) p = p.unsqueeze(0).unsqueeze(0);   // [1, 1, H, W]
-    namespace F = torch::nn::functional;
-    auto up = F::interpolate(p,
-        F::InterpolateFuncOptions()
-            .size(std::vector<int64_t>{orig_h, orig_w})
-            .mode(torch::kBilinear)
-            .align_corners(false));
+    auto up = fb::interpolate(p, {orig_h, orig_w}, "bilinear");
     auto u8 = (up * 255.0f).round().clamp(0.0f, 255.0f).to(torch::kUInt8).cpu();
     return u8.squeeze(0).squeeze(0).contiguous();   // [orig_h, orig_w]
 }

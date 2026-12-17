@@ -87,7 +87,7 @@ at::Tensor in(const Shape& s, const at::TensorOptions& o = kF) { return fb::empt
 
 std::vector<Case> cases() {
     std::vector<Case> c;
-    const std::vector<Symbol> abc{{"a", 2, 9}, {"b", 2, 9}, {"c", 2, 9}}   // (S3: a symbol is at least 2);
+    const std::vector<Symbol> abc{{"a", 2, 9}, {"b", 2, 9}, {"c", 2, 9}};   // (S3: a symbol is at least 2)
     using T = std::vector<at::Tensor>;
     using D = const std::vector<Dim>&;
     // Unary elementwise and their in-place forms.

@@ -800,9 +800,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     //  the 2 ms bar judges -- beside the stage's whole planning time, which includes operator preparation and
     //  any verification trace)
     double evaluation_ms = -1;
+    std::size_t evaluated_variant = 0, evaluated_of = 0;   // (the answering variant, of those tried in order)
     const auto log = [&](std::string_view outcome) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-        const auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f}", evaluation_ms) : std::string();
+        const auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f} variant={}/{}", evaluation_ms,
+                                                                evaluated_variant + 1, evaluated_of)
+                                                  : std::string();
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
         // (a template evaluation over the 2 ms bar is said, whatever the stage's whole time)
         if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||
@@ -1012,6 +1015,8 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 auto& record = cache.op_records_[timing_key];
                 record.answered.add(ms);
                 evaluation_ms = std::max(0.0, ms);
+                evaluated_variant = i;
+                evaluated_of = variants.size();
                 if (preparing > 0) record.preparation.add(preparing);
                 // (by phase; the uses' phase without the preparation, which is reported apart)
                 auto phases = r.phase_ms;

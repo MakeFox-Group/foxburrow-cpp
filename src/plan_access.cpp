@@ -434,6 +434,14 @@ at::Tensor arange(const Dim& end, const at::TensorOptions& options) {
     return at::arange(end.traced_value(), options);
 }
 
+at::Tensor arange(const Dim& start, const Dim& end, const at::TensorOptions& options) {
+    // (arange.start(start, end, ...): each bound by its position, the length for the storage)
+    stash_dim("aten::arange", start, 0);
+    stash_dim("aten::arange", end, 1);
+    stash_all({"aten::empty"}, end - start);
+    return at::arange(start.traced_value(), end.traced_value(), options);
+}
+
 at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode, double value) {
     stash_all({"aten::pad", "aten::constant_pad_nd", "aten::reflection_pad1d", "aten::reflection_pad2d",
                "aten::reflection_pad3d", "aten::replication_pad1d", "aten::replication_pad2d",

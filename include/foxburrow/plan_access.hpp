@@ -79,6 +79,7 @@ at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOpt
 at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor randn(const Shape& sizes, at::Generator generator, const at::TensorOptions& options);
 at::Tensor arange(const Dim& end, const at::TensorOptions& options);
+at::Tensor arange(const Dim& start, const Dim& end, const at::TensorOptions& options);
 // How a plan input's strides follow from its sizes (the one rule PlanRequest::tensor / key_layout key and
 // meta_input rebuilds), in the layout the input ARRIVES in on its stage's device (copy_stage_tensor: an input
 // already there keeps its layout; a card's tensor moved elsewhere is made contiguous first; a host tensor

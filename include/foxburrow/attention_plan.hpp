@@ -48,6 +48,7 @@ private:
     std::size_t workspace_ = 0, output_ = 0;
     std::vector<std::size_t> allocations_;
     std::int64_t query_tile_ = 0;
+    std::int64_t requested_tile_ = 0;   // the stage's query tile (0: none): the Math loop's tile on Dims
     friend std::shared_ptr<const AttentionPlan> prepare_attention(
         int, const AttentionGeometry&, std::int64_t);
 };

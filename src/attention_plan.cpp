@@ -290,6 +290,7 @@ std::shared_ptr<const AttentionPlan> prepare_attention(int device,
     auto plan = std::make_shared<AttentionPlan>();
     plan->device_ = device; plan->geometry_ = g;
     plan->query_tile_ = query_tile ? std::min(query_tile, g.query_tokens) : g.query_tokens;
+    plan->requested_tile_ = query_tile;
     const auto item = c10::elementSize(g.dtype);
     plan->output_ = aligned_device_tensor_bytes(bytes({g.batch, g.heads, g.query_tokens, g.value_width}, item));
     if (g.query_tokens == 0 || g.key_tokens == 0) {
@@ -381,8 +382,11 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     incoming.requires_lse = g.requires_lse;
     if (!(query.is_meta() ? same_geometry(g, incoming) : matches(query.get_device(), incoming)))
         throw std::logic_error("attention execution differs from its committed geometry");
-    if (backend_ == AttentionBackend::Empty)
-        return at::zeros({g.batch, g.heads, g.query_tokens, g.value_width}, query.options());
+    if (backend_ == AttentionBackend::Empty) {
+        // (on Dims: the backend is the prepared operator's choice for the evaluated geometry, B15)
+        const auto d = dim_geometry(query, value);
+        return fb::zeros({d.batch, d.heads, d.query_tokens, d.value_width}, query.options());
+    }
     const auto normalize = [&](const at::Tensor& input) {
         if (!needs_copy(backend_, false, input)) return input;
         if (!g.normalize_inputs) throw std::logic_error("attention input normalization is not funded");
@@ -517,17 +521,20 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     }
     if (backend_ == AttentionBackend::Efficient)
         return std::get<0>(at::_scaled_dot_product_efficient_attention(q, k, v, bias, false, 0.0, g.causal, scale));
-    auto output = at::empty({g.batch, g.heads, g.query_tokens, g.value_width}, query.options());
+    // The Math backend (B14): the query-tile loop on Dims, as a repeat whose passes write only into the output
+    // made before it (its tile a formula: the prepared tile is min(query tile, query tokens)).
+    const auto d = dim_geometry(query, value);
+    auto output = fb::empty({d.batch, d.heads, d.query_tokens, d.value_width}, query.options());
     const auto factor = scale.value_or(1.0 / std::sqrt(static_cast<double>(g.query_width)));
     at::Tensor columns;
-    if (g.causal) columns = at::arange(g.key_tokens, q.options().dtype(c10::ScalarType::Long));
-    for (std::int64_t offset = 0; offset < g.query_tokens; offset += query_tile_) {
-        const auto count = std::min(query_tile_, g.query_tokens - offset);
-        auto scores = fb::matmul(q.narrow(2, offset, count), k.transpose(2, 3));
+    if (g.causal) columns = fb::arange(d.key_tokens, q.options().dtype(c10::ScalarType::Long));
+    const auto tile = requested_tile_ ? plan::min(plan::Dim(requested_tile_), d.query_tokens) : d.query_tokens;
+    fb::plan_chunks("attention_math", d.query_tokens, tile, [&](const plan::Dim& offset, const plan::Dim& count) {
+        auto scores = fb::matmul(fb::narrow(q, 2, offset, count), k.transpose(2, 3));
         scores.mul_(factor);
-        if (bias) scores.add_(bias->narrow(2, offset, count));
+        if (bias) scores.add_(fb::narrow(*bias, 2, offset, count));
         if (g.causal) {
-            const auto rows = at::arange(offset, offset + count, columns.options());
+            const auto rows = fb::arange(offset, offset + count, columns.options());
             scores.masked_fill_(columns.unsqueeze(0) > rows.unsqueeze(1),
                 -std::numeric_limits<double>::infinity());
         }
@@ -536,8 +543,9 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
         // the out-of-place form.
         if (probabilities.requires_grad()) probabilities = probabilities.nan_to_num(0.0);
         else probabilities.nan_to_num_(0.0);
-        output.narrow(2, offset, count).copy_(fb::matmul(probabilities, v));
-    }
+        fb::narrow(output, 2, offset, count).copy_(fb::matmul(probabilities, v));
+    // (a recorded graph keeps each pass's softmax for its backward: those passes leave tensors behind)
+    }, train::needs_grad({q, k, v}) ? fb::RepeatPasses::Kept : fb::RepeatPasses::InPlace);
     return output;
 }
 
@@ -577,14 +585,6 @@ std::vector<std::int64_t> attention_use_flags(const AttentionGeometry& g, std::i
             g.requires_lse, g.deterministic, query_tile};
 }
 
-// The Math and Empty backends plan with plain sizes (a query-tile loop, zero tokens): a recording trace is
-// failed with the reason, and the key is served by exact traces.
-void check_templatable(const AttentionPlan& native) {
-    if (native.backend() == AttentionBackend::Math)
-        fb::exact_only("the math attention backend is planned with plain sizes");
-    else if (native.backend() == AttentionBackend::Empty)
-        fb::exact_only("empty attention is planned with plain sizes");
-}
 
 plan::PreparedUse prepare_attention_use(int cuda_index, std::span<const std::int64_t> geo,
                                         std::span<const std::int64_t> f) {
@@ -677,7 +677,6 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
         plan::OperatorUseScope use("attention", attention_use_geometry(q, k, v, mask),
                                    attention_use_flags(geometry, 0, scope->plan().attention_query_tile));
         const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
-        check_templatable(*native);
         return native->execute(q, k, v, mask, scale);
     }
     const auto stage = StageResourcePlanScope::current();
@@ -736,8 +735,6 @@ ResourceLiveness::Value simulated_attention(ResourceLiveness& live, const Attent
     };
     const auto geometry = attention_use_geometry_of(dense(q), dense(k), dense(v), mask);
     plan::OperatorUseScope use("attention", geometry, attention_use_flags(g, 2, query_tile));
-    const auto native = std::static_pointer_cast<const AttentionPlan>(use.prepared().handle);
-    check_templatable(*native);
     // (the native execution's whole storage, held through the call: the use's workspaces, entry 2. Its order
     // within the call is not modelled: everything is live at its end. The input copies stay funded though these
     // operands are dense: the run may match this plan with strided inputs, which execute copies)

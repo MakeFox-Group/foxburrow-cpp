@@ -195,6 +195,7 @@ struct PlanOpStats {
     PlanEvaluationQuantiles preparation;   // (operators prepared for a new geometry during those evaluations,
                                            //  excluded from both: execution needs them, and they are cached)
     std::vector<std::pair<std::string, std::uint64_t>> full_traces, discards;   // (reason, count)
+    std::size_t keys = 0, variants = 0;   // (the template keys of this op the cache holds now, their variants)
 };
 // For tests and the log: the cache's counts.
 struct PlanCacheStats {

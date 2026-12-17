@@ -364,6 +364,7 @@ struct VariantState {
 };
 
 struct TemplateEntry {
+    std::pair<std::string, std::string> op;   // (family, op): GET /plan counts keys and variants per op
     std::mutex mu;
     std::vector<VariantState> variants;
     bool exact_only = false;
@@ -437,12 +438,15 @@ public:
     // its variants and verification state. One key never has two live entries: while a caller still holds a
     // forgotten entry, that entry is the one handed out again, so no two copies diverge and persist over
     // each other)
-    std::shared_ptr<TemplateEntry> entry(const std::string& key) {
+    std::shared_ptr<TemplateEntry> entry(const std::string& key, const PlanKey& plan_key) {
         std::lock_guard lock(mu_);
         if (auto* e = templates_.find(key)) return *e;
         std::shared_ptr<TemplateEntry> e;
         if (const auto it = held_.find(key); it != held_.end()) e = it->second.lock();
-        if (!e) e = std::make_shared<TemplateEntry>();
+        if (!e) {
+            e = std::make_shared<TemplateEntry>();
+            e->op = {plan_key.family(), plan_key.op()};
+        }
         held_[key] = e;
         if (held_.size() > 2 * kTemplateEntries) {
             for (auto it = held_.begin(); it != held_.end();) {
@@ -577,17 +581,26 @@ public:
                 s.ops.push_back({name.first, name.second, record.answered.quantiles(), record.unanswered.quantiles(),
                                  record.preparation.quantiles(),
                                  {record.full_traces.begin(), record.full_traces.end()},
-                                 {record.discards.begin(), record.discards.end()}});
+                                 {record.discards.begin(), record.discards.end()}, 0, 0});   // (keys, variants: below)
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
             templates_.for_each([&](const std::string&, const std::shared_ptr<TemplateEntry>& e) { entries.push_back(e); });
         }
+        std::map<std::pair<std::string, std::string>, std::pair<std::size_t, std::size_t>> per_op;   // keys, variants
         for (const auto& e : entries) {
             std::lock_guard el(e->mu);
             s.variants += e->variants.size();
             s.exact_keys += e->exact_only ? 1 : 0;
+            auto& counted = per_op[e->op];
+            ++counted.first;
+            counted.second += e->variants.size();
         }
+        for (auto& op : s.ops)
+            if (const auto found = per_op.find({op.family, op.op}); found != per_op.end()) {
+                op.keys = found->second.first;
+                op.variants = found->second.second;
+            }
         return s;
     }
 
@@ -784,7 +797,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     // (an untemplated key has no template: no entry, no store read)
     const bool untemplated = !request.templated;
     const auto kind = request.per_stage ? MemoKind::Stage : untemplated ? MemoKind::Exact : MemoKind::Templated;
-    auto entry = untemplated ? nullptr : cache.entry(key);
+    auto entry = untemplated ? nullptr : cache.entry(key, request.key);
     if (entry) {
         std::lock_guard lock(entry->mu);
         if (!entry->loaded) {

@@ -521,6 +521,9 @@ Rules for this list (owner, 2026-12-16):
   AUDIT 21 (694c26ff, f97ad063): MEDIUM fixed: inplace_name took any trailing underscore for in-place, so
   aten::__and__ / __or__ (new tensors) got self's layout: a Python dunder is in-place only as __i...__.
   LOW fixed: the bitwise family completed (xor, not, the shifts; their dunders and in-place forms).
+  AUDIT 22 (5df17442): no HIGH/MEDIUM; the classification changes exactly the five out-of-place dunders.
+  Kept: inplace_name also accepts an unprefixed name (every caller passes aten::); a Scalar-first shift
+  rests on tensor_shapes skipping scalars, as every Scalar-first elementwise op does.
 
 #### B. Keys marked exact-only (each a lost template)
 

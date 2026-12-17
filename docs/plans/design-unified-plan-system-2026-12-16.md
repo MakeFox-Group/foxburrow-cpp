@@ -663,6 +663,17 @@ Rules for this list (owner, 2026-12-16):
   count is a symbol like the sizes: one template covers every step count of a sampler and schedule. To
   settle in the implementation: the scheduled prompt's switch step and img2img's truncated count are
   formulas of the steps symbol, or stay key fields where they are not.
+  REVISED (12-17, owner asked whether it is the best design and what recording every step gave): the
+  pass-class DECISION above is withdrawn as the first step. Recording every step proves the alike middle
+  from what ran; a declared class is a second description beside the code, which drifts when a sampler
+  or a denoise changes, and its backstop (a check trace) is sampled, so a wrong class serves wrong plans
+  until caught: slower-but-proven beats faster-but-asserted (the owner's rule: never fall back silently,
+  never guess). And the cost is bounded: about 8 traces a key (R3), about 10 s over its life, kept on disk.
+  ORDER now: (1) steps leave the key (one template for every step count: far fewer keys, no contract);
+  (2) the recording's per-step cost (a Meta UNet forward about 45 ms), every step still recorded, general
+  to every family; (3) only if (2) leaves too much: step skipping sound by construction (each sampler
+  step split into decide(i), its scalar choices, and run(i, choices), so the class IS the code's own
+  decisions, gated on a denoise proven per-step uniform), with check traces recording every pass.
 
 #### B. Keys marked exact-only (each a lost template)
 

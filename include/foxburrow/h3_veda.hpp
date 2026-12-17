@@ -293,6 +293,7 @@ struct VedaShapeNumbers {
     VedaTileShape shape;
     int64_t n_video = 0, n_ref = 0, n_global = 0;
     bool padding = false, empty = false;
+    bool slack = false;   // some slot holds no packed row (pad_slots is not empty)
     std::vector<int64_t> widths;
 };
 struct VedaNumbers {

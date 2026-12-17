@@ -4,7 +4,6 @@
 
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/meta_pool_state.hpp"
-#include "foxburrow/plan_operator.hpp"
 
 #include "foxburrow/plan_rules.hpp"
 #include "foxburrow/plan_trace.hpp"
@@ -13,8 +12,12 @@
 
 #include <utility>
 #include <c10/core/StorageImpl.h>
+#include <ATen/cuda/CUDAContext.h>
 
 #include <algorithm>
+#include <limits>
+#include <span>
+#include <tuple>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -109,6 +112,64 @@ at::Tensor gemm_rows(const at::Tensor& t, const Dim& columns) {
 }
 Dim leading_rows(const at::Tensor& t) { return foxburrow::plan::floordiv(fb::numel(t), fb::dim(t, -1)); }
 
+namespace {
+// PyTorch 2.13's CUDA topk (aten/src/ATen/native/cuda/TensorTopK.cu, TensorTopK.cpp, Sort.h at v2.13.0), what it
+// allocates through the caching allocator beyond its outputs. Geometry [slices, slice size, k]; flags [dtype,
+// sorted, dense input].
+//  - launch_gather_topk_kernel: `input.contiguous()` (a copy of a strided input), then, when
+//    should_use_multiblock, mbtopk::launch's seven buffers (kthValues, ks_to_find, desired, counts,
+//    digit_cum_sum, withinKCounts, kthCounts), all live through the launch; sbtopk allocates nothing.
+//  - the sort of a sorted result: sortKeyValueInplace (no allocation) while k <= 4096 (should_use_small_sort);
+//    above it the full sort path (cub radix or segmented sort, temp storage cub sizes itself), not planned.
+bool topk_multiblock(std::int64_t slices, std::int64_t slice) {   // (should_use_multiblock, verbatim)
+    if (slices > std::numeric_limits<std::uint32_t>::max() || slice > std::numeric_limits<std::uint32_t>::max())
+        return false;
+    return (slices <= 20 && slice >= 20000) || (slices > 20 && slices <= 40 && slice >= 10000) ||
+           (slices > 40 && slices <= 80 && slice >= 8000) || (slices > 80 && slices < 200 && slice >= 5000) ||
+           (slices >= 200 && slices < 800 && slice >= 3000) || (slices >= 800 && slices <= 4000 && slice >= 800) ||
+           (slices > 4000 && slice >= 400);
+}
+foxburrow::plan::PreparedUse prepare_topk_use(int cuda_index, std::span<const std::int64_t> g,
+                                              std::span<const std::int64_t> f) {
+    if (g.size() != 3 || f.size() != 3) throw std::invalid_argument("topk use: malformed geometry");
+    const auto slices = g[0], slice = g[1], k = g[2];
+    const auto dtype = static_cast<c10::ScalarType>(f[0]);
+    const bool sorted = f[1] != 0, dense = f[2] != 0;
+    const auto item = static_cast<std::size_t>(c10::elementSize(dtype));
+    foxburrow::plan::PreparedUse use;
+    use.invocations = 1;
+    use.compute_operations = static_cast<double>(slices) * static_cast<double>(slice);
+    if (slices <= 0 || slice <= 0 || k <= 0) return use;   // (no launch)
+    const auto u = [](std::int64_t v) { return static_cast<std::size_t>(v); };
+    if (!dense) use.workspaces.push_back(foxburrow::checked_resource_mul(u(slices) * u(slice), item));
+    if (topk_multiblock(slices, slice)) {
+        // get_items_per_thread (CUDA): 40 registers a thread, 256-thread blocks, items clamped to [4, 64]
+        constexpr std::int64_t kBlockThreads = 256, kRadixDigits = 256;
+        const auto* props = at::cuda::getDeviceProperties(cuda_index);
+        const std::int64_t blocks_per_mp = std::min<std::int64_t>(props->regsPerMultiprocessor / (40 * kBlockThreads),
+                                                                  props->maxBlocksPerMultiProcessor);
+        const std::int64_t threads = std::int64_t{props->multiProcessorCount} * blocks_per_mp * kBlockThreads;
+        const auto items = std::clamp<std::int64_t>((slice * slices + threads - 1) / threads, 4, 64);
+        const auto blocks = slices * ((slice + items * kBlockThreads - 1) / (items * kBlockThreads));
+        // (TopKTypeConfig's RadixType: 64-bit for 8-byte types, else 32-bit)
+        const std::size_t radix = item == 8 ? 8 : 4;
+        use.workspaces.push_back(u(slices) * item);                       // kthValues
+        use.workspaces.push_back(2 * u(slices) * sizeof(std::uint32_t));   // ks_to_find
+        use.workspaces.push_back(2 * u(slices) * radix);                   // desired
+        use.workspaces.push_back(u(blocks) * kRadixDigits * sizeof(short));   // counts
+        use.workspaces.push_back(u(slices) * kRadixDigits * sizeof(std::uint32_t));   // digit_cum_sum
+        use.workspaces.push_back(u(blocks) * sizeof(std::uint32_t));       // withinKCounts
+        use.workspaces.push_back(u(blocks) * sizeof(std::uint32_t));       // kthCounts
+    }
+    if (sorted && slices * k > 1 && k > 4096)
+        throw std::logic_error("topk use: a sorted k above 4096 takes LibTorch's full-sort path, whose cub "
+                               "workspace is not planned");
+    return use;
+}
+}  // namespace
+
+void register_topk_use() { foxburrow::plan::register_operator_kind("topk", prepare_topk_use); }
+
 void register_work_use() {
     foxburrow::plan::register_operator_kind("work",
         [](int, std::span<const std::int64_t> geometry, std::span<const std::int64_t>) {
@@ -202,6 +263,25 @@ at::Tensor as_strided(const at::Tensor& t, const Shape& sizes, const Shape& stri
 at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& end, std::int64_t step) {
     stash_bounds("aten::slice", start, end);
     return t.slice(d, start.traced_value(), end.traced_value(), step);
+}
+
+std::tuple<at::Tensor, at::Tensor> topk(const at::Tensor& t, const Dim& k, std::int64_t d, bool largest, bool sorted) {
+    if (!t.is_meta()) return at::topk(t, k.traced_value(), d, largest, sorted);
+    const auto shape = fb::shape(t);
+    if (shape.empty()) throw std::invalid_argument("fb::topk of a scalar");
+    const auto axis = static_cast<std::size_t>(d < 0 ? d + static_cast<std::int64_t>(shape.size()) : d);
+    const bool dense = fb::is_contiguous(t);   // (the kernel's input.contiguous(): a guarded decision)
+    stash_dim("aten::topk", k, 1);
+    auto result = at::topk(t, k.traced_value(), d, largest, sorted);
+    if (foxburrow::MetaOperatorPlanningScope::current()) {
+        // (after the outputs, as the structured kernel: its scratch is made and freed inside the launch)
+        Dim slices(1);
+        for (std::size_t i = 0; i < shape.size(); ++i)
+            if (i != axis) slices = slices * shape[i];
+        (void)foxburrow::plan::trace_use("topk", {slices, shape[axis], k},
+                                         {static_cast<std::int64_t>(t.scalar_type()), sorted, dense});
+    }
+    return result;
 }
 
 at::Tensor empty(const Shape& sizes, const at::TensorOptions& options) {

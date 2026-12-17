@@ -1,7 +1,8 @@
 // Veda's plans (design B12): every tensor a Veda attention call makes, declared on Meta at the planned
 // layout's Dims (VedaPlannedLayout: the planner's derived symbols), in the order the real call makes them
 // (h3_veda.cpp: veda_build_layout, veda_pool_video_tiles, veda_tile_logits, veda_select, h3_veda_attention).
-// Nothing is computed. S1-checked: every size is read through fb::.
+// Nothing is computed. The layout's host counts (n_video_tiles, seg1_width, the host vectors) stay 0 and empty:
+// the Meta branch of sage_attn_fp8_veda reads its counts from the tensors' Dims, never from those values. S1-checked: every size is read through fb::.
 #include "foxburrow/h3_veda.hpp"
 #include "foxburrow/plan_access.hpp"
 
@@ -76,6 +77,8 @@ VedaSelection select_plan(const torch::Tensor& scores, const VedaPlannedLayout& 
     std::vector<Block> blocks{{layout.n_video - layout.n_ref, &generated, layout.widths[0]}};
     if (layout.widths.size() == 2) blocks.push_back({layout.n_ref, &reference, layout.widths[1]});
 
+    // (veda_select's row numbers, alive through every block)
+    const auto rows = fb::arange(n_video, i64);
     std::vector<torch::Tensor> indices, counts;
     for (const auto& block : blocks) {
         if (block.budget->keeps_all()) {
@@ -85,12 +88,28 @@ VedaSelection select_plan(const torch::Tensor& scores, const VedaPlannedLayout& 
             continue;
         }
         auto s = fb::empty({heads, n_video, block.n_cols}, f32);
+        { auto unusable = fb::empty({block.n_cols}, flag); }   // (the empty key tiles' mask)
+        torch::Tensor own, col;
         {
-            auto fill = fb::empty({heads, n_video, 1}, f32), own = fb::empty({heads, n_video, 1}, f32);
-            auto diagonal = fb::empty({heads, n_video, 1}, f32);
+            auto from = fb::empty({n_video}, flag), to = fb::empty({n_video}, flag);
+            own = fb::empty({n_video}, flag);
         }
-        auto vals = fb::empty({heads, n_video, block.width}, f32);
-        auto idx = fb::empty({heads, n_video, block.width}, i64);
+        {
+            auto shifted = fb::empty({n_video}, i64);
+            col = fb::empty({n_video}, i64);
+        }
+        {
+            auto fill = fb::empty({heads, n_video, 1}, f32), gathered = fb::empty({heads, n_video, 1}, f32);
+            auto chosen = fb::empty({heads, n_video, 1}, f32);
+        }
+        // (the run's own call: its outputs, then the kernel's scratch, the "topk" operator use)
+        const auto [vals, idx] = fb::topk(s, block.width, -1, true, true);
+        torch::Tensor allowed;
+        {
+            auto extra = fb::empty({n_video}, i64);   // (bresenham_extra's upload)
+            allowed = fb::empty({n_video}, i64);
+        }
+        const auto position = fb::arange(block.width, i64);
         torch::Tensor keep;
         {
             auto within = fb::empty({1, n_video, block.width}, flag);

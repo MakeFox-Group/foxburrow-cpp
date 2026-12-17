@@ -67,6 +67,11 @@ at::Tensor narrow(const at::Tensor& t, std::int64_t d, const Dim& start, const D
 // A view at explicit sizes, strides and storage offset (all Dims: an overlapping window's formulas).
 at::Tensor as_strided(const at::Tensor& t, const Shape& sizes, const Shape& strides, const Dim& offset);
 at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& end, std::int64_t step = 1);
+// torch::topk with its `k` a Dim. Inside a planning scope it records the "topk" operator use: the CUDA kernel's
+// own scratch (the input's dense copy, the multi-block radix select's buffers: PyTorch 2.13 TensorTopK.cu),
+// prepared from the evaluated geometry.
+std::tuple<at::Tensor, at::Tensor> topk(const at::Tensor& t, const Dim& k, std::int64_t d = -1, bool largest = true,
+                                        bool sorted = true);
 at::Tensor empty(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor zeros(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor ones(const Shape& sizes, const at::TensorOptions& options);
@@ -168,6 +173,8 @@ void count_forwards(const Dim& forwards);
 // Registers the "work" operator use: called once by install_meta_operator_planning, with the other kinds (a stored
 // variant holding a "work" use must evaluate before any trace counted one).
 void register_work_use();
+// Registers the "topk" operator use (fb::topk), with the other kinds.
+void register_topk_use();
 
 // ---- code a template does not cover ----------------------------------------------------------------------------
 // Inside a recording trace, fails it with `why`: the trace still runs (its concrete plan is right) and the key

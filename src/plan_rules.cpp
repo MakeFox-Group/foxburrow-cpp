@@ -181,6 +181,18 @@ void reduction(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
+// topk(self, k, dim, largest, sorted): values and indices, `dim` replaced by k (fb::topk's Dim).
+void topk(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    if (in.empty()) throw RuleUnsupported("topk of a scalar");
+    Shape out = in;
+    out.at(static_cast<std::size_t>(wrap_dim(call.has_integer(2) ? call.integer(2) : -1, in.size()))) =
+        call.dim_argument(1);
+    const auto& outputs = call.output_tensors();
+    if (outputs.size() != 2) throw RuleUnsupported("topk without its two outputs");
+    call.result = {fresh(out, outputs[0]), fresh(out, outputs[1])};
+}
+
 void same_shape_fresh(RuleCall& call) { call.result = {fresh(call.layout(0).sizes, out_tensor(call))}; }
 
 void mm(RuleCall& call) {
@@ -884,6 +896,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
                "aten::fill_", "aten::zero_", "aten::normal_", "aten::triu_", "aten::tril_"},
               elementwise);
         ruled({"aten::sum", "aten::mean"}, reduction);
+        ruled({"aten::topk"}, topk);
         ruled({"aten::cumprod", "aten::_softmax", "aten::flip"}, same_shape_fresh);
         ruled({"aten::mm"}, mm);
         ruled({"aten::bmm"}, bmm);

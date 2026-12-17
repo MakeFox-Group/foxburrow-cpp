@@ -3,6 +3,8 @@
 // routine it mirrors (veda-sparse/Veda-on-ComfyUI, veda_comfy/core/*.py).
 #include "foxburrow/h3_veda.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/lru_map.hpp"
 
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sage_attention.hpp"
@@ -16,6 +18,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <system_error>
@@ -562,14 +565,24 @@ std::vector<VedaSelectionBlock> veda_selection_blocks(const VedaTileLayout& layo
     return blocks;
 }
 
-int64_t veda_block_width(const VedaSelectionBlock& block, const VedaTileLayout& layout) {
-    const int64_t n_cols = block.stop - block.start;
-    if (!block.budget->keeps_all())
-        return split_budget(block.budget->per_row(block.real_tokens, n_cols), n_cols).k_hi;
-    int64_t width = 0;
+namespace {
+// A keep-all block's tiles: every key tile of the block that has a real row.
+std::vector<int32_t> veda_kept_tiles(const VedaSelectionBlock& block, const VedaTileLayout& layout) {
+    std::vector<int32_t> every;
     for (int64_t tile = block.start; tile < block.stop; ++tile)
-        if (layout.host_valid_count[static_cast<std::size_t>(tile)] > 0) ++width;
-    return width;
+        if (layout.host_valid_count[static_cast<std::size_t>(tile)] > 0) every.push_back(static_cast<int32_t>(tile));
+    return every;
+}
+SplitBudget veda_block_split(const VedaSelectionBlock& block) {
+    const int64_t n_cols = block.stop - block.start;
+    return split_budget(block.budget->per_row(block.real_tokens, n_cols), n_cols);
+}
+}  // namespace
+
+// (the one width rule: veda_select allocates by it and the planner declares it, veda_numbers)
+int64_t veda_block_width(const VedaSelectionBlock& block, const VedaTileLayout& layout) {
+    if (block.budget->keeps_all()) return static_cast<int64_t>(veda_kept_tiles(block, layout).size());
+    return veda_block_split(block).k_hi;
 }
 
 VedaSelection veda_select(const torch::Tensor& scores, const VedaTileLayout& layout,
@@ -583,12 +596,9 @@ VedaSelection veda_select(const torch::Tensor& scores, const VedaTileLayout& lay
     double kept = 0.0;
     for (const auto& block : veda_selection_blocks(layout, generated, reference)) {
         const int64_t n_cols = block.stop - block.start;
+        const int64_t width = veda_block_width(block, layout);
         if (block.budget->keeps_all()) {
-            // Every key tile of the block that has a real row.
-            std::vector<int32_t> every;
-            for (int64_t tile = block.start; tile < block.stop; ++tile)
-                if (layout.host_valid_count[static_cast<std::size_t>(tile)] > 0) every.push_back(static_cast<int32_t>(tile));
-            const auto width = static_cast<int64_t>(every.size());   // (veda_block_width's count)
+            const auto every = veda_kept_tiles(block, layout);
             auto idx = torch::tensor(every, torch::TensorOptions().dtype(torch::kInt32)).to(device);
             indices.push_back(idx.view({1, 1, width}).expand({heads, n_video, width}).contiguous());
             counts.push_back(torch::full({heads, n_video}, width, torch::TensorOptions().dtype(torch::kInt64).device(device)));
@@ -602,15 +612,15 @@ VedaSelection veda_select(const torch::Tensor& scores, const VedaTileLayout& lay
         const auto own = (rows >= block.start).logical_and(rows < block.stop).view({1, n_video, 1});
         const auto col = (rows - block.start).clamp(0, n_cols - 1).view({1, n_video, 1}).expand({heads, n_video, 1});
         s.scatter_(-1, col, torch::where(own, torch::full_like(s.narrow(2, 0, 1), inf), s.gather(-1, col)));
-        const auto split = split_budget(block.budget->per_row(block.real_tokens, n_cols), n_cols);   // (k_hi: veda_block_width)
-        auto top = torch::topk(s, split.k_hi, -1, /*largest=*/true, /*sorted=*/true);
-        const auto vals = std::get<0>(top), idx = std::get<1>(top);
+        const auto split = veda_block_split(block);   // (its fraction and lower count; the width is k_hi)
+        // (fb::topk: the plan's twin records the same kernel scratch)
+        const auto [vals, idx] = fb::topk(s, width, -1, /*largest=*/true, /*sorted=*/true);
         // Sorted descending, so both conditions cut a prefix.
         int64_t rows_with_extra = 0;
         const auto allowed = bresenham_extra(n_video, split.frac, device, rows_with_extra) + split.k_lo;
         kept += static_cast<double>(heads) * static_cast<double>(n_video * split.k_lo + rows_with_extra);
-        const auto position = torch::arange(split.k_hi, torch::TensorOptions().dtype(torch::kInt64).device(device));
-        const auto keep = (position.view({1, 1, split.k_hi}) < allowed.view({1, n_video, 1}))
+        const auto position = torch::arange(width, torch::TensorOptions().dtype(torch::kInt64).device(device));
+        const auto keep = (position.view({1, 1, width}) < allowed.view({1, n_video, 1}))
             .logical_and(vals > -inf);
         indices.push_back((idx + block.start).to(torch::kInt32));
         counts.push_back(keep.sum(-1));
@@ -807,6 +817,22 @@ H3VedaGeometry h3_veda_geometry(const MinimaxH3Pack& pack, const MinimaxH3Config
 
 VedaNumbers veda_numbers(const std::filesystem::path& predictor, const H3VedaGeometry& geometry, int heads,
                          int64_t head_dim, int layers) {
+    // Memoised per predictor file version and geometry: a plan request (a plan-cache hit included) asks again
+    // for every job, and the answer rebuilds every used shape's layout on the CPU.
+    std::error_code error;
+    const auto version = FileVersion::read(predictor, error);
+    if (!version) throw std::system_error(error, "veda: the predictor " + predictor.string());
+    const auto memo_key = predictor.string() + "|" + version->token() + "|" +
+        std::to_string(geometry.seq_len) + ":" + std::to_string(geometry.text_len) + ":" +
+        std::to_string(geometry.cond_rows) + ":" + std::to_string(geometry.video_start) + ":" +
+        std::to_string(geometry.lat_t) + ":" + std::to_string(geometry.grid_h) + ":" + std::to_string(geometry.grid_w) +
+        "|" + std::to_string(heads) + ":" + std::to_string(head_dim) + ":" + std::to_string(layers);
+    static std::mutex memo_mutex;
+    static LruMap<std::string, VedaNumbers> memo(64);
+    {
+        const std::lock_guard lock(memo_mutex);
+        if (const auto* hit = memo.find(memo_key)) return *hit;
+    }
     H3VedaCtx ctx;
     (void)veda_arm(ctx, predictor, geometry, heads, head_dim, layers, torch::kCPU);
     VedaNumbers numbers;
@@ -823,11 +849,13 @@ VedaNumbers veda_numbers(const std::filesystem::path& predictor, const H3VedaGeo
         entry.n_global = layout.n_global_tiles;
         entry.padding = layout.pad_count_f.defined();
         entry.empty = layout.video_ok_f.defined();
+        entry.slack = layout.pad_slots.numel() > 0;
         for (const auto& block : veda_selection_blocks(layout, ctx.generated, ctx.reference))
             entry.widths.push_back(veda_block_width(block, layout));
         numbers.shapes.push_back(std::move(entry));
     }
-    return numbers;
+    const std::lock_guard lock(memo_mutex);
+    return memo.put(memo_key, std::move(numbers));
 }
 
 bool h3_veda_active(const H3VedaCtx* ctx) {
@@ -863,7 +891,7 @@ torch::Tensor h3_veda_attention(const torch::Tensor& q, const torch::Tensor& k,
             torch::Tensor scores;
             {
                 SectionTimer timer(ctx, H3VedaCtx::kScore);
-                // In this order: attention_plan declares the same tensors.
+                // In this order: veda_attention_plan (h3_veda_plan.cpp) declares the same tensors.
                 auto feats_q = veda_pool_video_tiles(q_t, layout);
                 auto feats_k = veda_pool_video_tiles(k_t, layout);
                 auto pq = proj_q.index_select(0, chunk);

@@ -274,8 +274,6 @@ RegionalPromptResult parse_regional_prompt(const std::string& positive,
 // Mask building
 // ---------------------------------------------------------------------------
 
-// Separable Gaussian blur over H,W of a [N,1,H,W] mask (each region blurred independently),
-// replicate-padded so edge regions keep their weight. sigma is in latent units.
 namespace {
 // The feather: sigma = kRegionFeather * min(h, w), radius = min(ceil(3 sigma), min(h, w) - 1). With the float
 // 0.12f in double arithmetic, ceil(3 sigma) equals ceil(9m/25) for every side m below 4,971,039 (checked
@@ -290,6 +288,8 @@ plan::Dim region_feather_radius(const plan::Dim& h, const plan::Dim& w) {
 }
 }  // namespace
 
+// Separable Gaussian blur over H,W of a [N,1,H,W] mask (each region blurred independently),
+// replicate-padded so edge regions keep their weight. sigma is in latent units.
 static torch::Tensor gaussian_blur_hw(const torch::Tensor& m, const plan::Dim& radius, double sigma) {
     if (radius < plan::Dim(1) || sigma <= 0.0) return m;
     const auto k = radius * 2 + 1;

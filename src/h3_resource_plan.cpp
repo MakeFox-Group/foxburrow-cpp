@@ -579,7 +579,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         key.choice("veda.plan", numbers.plan).count("veda.shapes", static_cast<std::int64_t>(numbers.shapes.size()));
         for (const auto& entry : numbers.shapes) {
             const auto name = "veda." + entry.shape.str();
+            // (.slack: whether pad_slots has a row; an empty one is no allocation, so it is structure)
             key.flag(name + ".padding", entry.padding).flag(name + ".empty", entry.empty)
+               .flag(name + ".slack", entry.slack)
                .count(name + ".blocks", static_cast<std::int64_t>(entry.widths.size()));
             VedaShapeSymbols declared{entry.shape, request.size(name + ".n_video", entry.n_video),
                                       request.size(name + ".n_ref", entry.n_ref),

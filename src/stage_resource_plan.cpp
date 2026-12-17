@@ -209,11 +209,16 @@ std::vector<StageResourcePlan> Stage::resource_plans(
 
 namespace {
 thread_local bool plan_worker = false;
+thread_local bool plan_no_trace = false;
 thread_local DeferredPlanChecks* deferred_checks = nullptr;
 }
 PlanWorkerScope::PlanWorkerScope() : previous_(plan_worker) { plan_worker = true; }
 PlanWorkerScope::~PlanWorkerScope() { plan_worker = previous_; }
 bool PlanWorkerScope::active() { return plan_worker; }
+
+PlanNoTraceScope::PlanNoTraceScope() : previous_(plan_no_trace) { plan_no_trace = true; }
+PlanNoTraceScope::~PlanNoTraceScope() { plan_no_trace = previous_; }
+bool PlanNoTraceScope::active() { return plan_no_trace; }
 
 DeferredPlanChecks::DeferredPlanChecks() : previous_(deferred_checks) { deferred_checks = this; }
 DeferredPlanChecks::~DeferredPlanChecks() {

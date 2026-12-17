@@ -664,6 +664,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         exact = exact || entry->exact_only;
     }
     if (exact) {
+        if (PlanNoTraceScope::active()) {
+            // (no trace here and no check: a remembered exact plan, or none yet)
+            const auto memo = cache.unshared(memo_key) ? std::nullopt : cache.memo(memo_key, kind);
+            if (!memo || !(memo->generation == 0 || memo->traced))
+                throw PlanNotBuilt("plan: " + request.key.op() + " is not built for these sizes on cuda " +
+                                   std::to_string(request.key.cuda_index()));
+            log("exact-memo");
+            return finished(request, memo->plans);
+        }
         if (cache.unshared(memo_key)) {
             auto own = exact_trace(request);
             log("exact-unshared");
@@ -811,6 +820,14 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
     }
 
+    if (PlanNoTraceScope::active()) {
+        // (no trace here: an answer stands, its verification left to a plan worker; none is "not built")
+        if (!answer)
+            throw PlanNotBuilt("plan: " + request.key.op() + " is not built for these sizes on cuda " +
+                               std::to_string(request.key.cuda_index()));
+        log(used ? "template" : "memo");
+        return finished(request, std::move(*answer));
+    }
     // A full trace: no variant applies, R3 asks for verification, or the periodic check is due.
     std::string verify_reason;
     if (answer && used) {

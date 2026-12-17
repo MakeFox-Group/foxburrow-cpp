@@ -937,6 +937,25 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   connected. Scheduler::place now takes plans_ready, and the driver passes plan_built for the pooled
   stage: a card the workers didn't build offers no plans ("not plannable yet"). Composites made at
   placement still replay there, as no worker plans them.
+- AUDIT of 96db5e10 + 851ce4c9: no critical or high findings. Fixed:
+  - (M) Composites still traced on the scheduler thread on cards no worker built. A composite now
+    places only on cards where every member's plan was built (PlacementPlans::ready).
+  - (M) plan_built is no cache-hit guarantee (a key can move after the build). Placement now reads plans
+    under PlanNoTraceScope: plan_stage answers from a memo or an applicable template, defers
+    verification to a worker, and throws PlanNotBuilt instead of tracing. The card then offers no plans
+    and SchedulerDriver::rebuild_plan asks it again (build.again), logged as [placement] ... rebuilt.
+  - (M) The R1 size-1 change is reverted to taking LibTorch's stride into the layout: operator
+    geometries (convolution, attention, reduction, LTX graph keys) read layout strides and must see the
+    real tensor's. A pinned constant costs only a guard or a refused template.
+  - (N) Removed the unused Scheduler::place_on.
+  ACCEPTED, recorded here:
+  - (M) A card the workers passed over (another job's reservation) offers no plans, so it reads as "not
+    plannable yet". "Won't fit" and the reroute wait until it frees and is asked. Temporary.
+  - (L) ask and placement can disagree about a card within one tick (a reservation released in
+    between): one extra pass.
+  - (L) keep_last can be longer than the compiler's tail limit of 4. If a long tail tokenizes
+    differently, the compile throws and the key goes exact (loud, safe).
+  - (N) The exact path now runs 2 settled passes plus a tail of 4 or more (cost only).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

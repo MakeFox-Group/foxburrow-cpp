@@ -204,6 +204,25 @@ struct StageResourcePlan {
     }
 };
 
+// PLACEMENT NEVER TRACES. On a thread inside this scope plan_stage answers only from what it remembers (a
+// memo, or a template that applies); where it would trace it throws PlanNotBuilt, and a verification it
+// would make is left to a plan worker. Placement reads plans the workers built (SchedulerDriver::plan_built),
+// but a key can move after the build (card state some plans key on): a trace there stopped every placement
+// for its length (an ESRGAN tile trace, glucose 2026-12-16 18:05 until its SIGTERM).
+class PlanNoTraceScope {
+public:
+    PlanNoTraceScope();
+    ~PlanNoTraceScope();
+    PlanNoTraceScope(const PlanNoTraceScope&) = delete;
+    PlanNoTraceScope& operator=(const PlanNoTraceScope&) = delete;
+    static bool active();
+private:
+    bool previous_;
+};
+struct PlanNotBuilt : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // Marks the calling thread as a plan-build worker (SchedulerDriver's), which may spend a rebuild checking
 // a cached plan (plan_cache's periodic checks). Every other thread, the scheduler's above all, never does.
 class PlanWorkerScope {

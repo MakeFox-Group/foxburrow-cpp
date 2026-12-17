@@ -641,23 +641,11 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     return place(stage, {});
 }
 
-PlacementDecision Scheduler::place_on(const Stage& stage, int gpu_index,
-                                      const std::set<int>& blocked_gpus,
-                                      bool quiet, const std::vector<torch::Tensor>& inputs) const {
-    if (!Gpus::initialised() || gpu_index < 0
-        || gpu_index >= static_cast<int>(Gpus::instance().lane_count()))
-        return RejectReason{"grouped placement target out of range"};
-    auto excluded = blocked_gpus;
-    for (std::size_t i = 0; i < Gpus::instance().lane_count(); ++i)
-        if (static_cast<int>(i) != gpu_index) excluded.insert(static_cast<int>(i));
-    return place(stage, excluded, quiet, inputs);
-}
-
 PlacementDecision Scheduler::place(const Stage& stage,
                                    const std::set<int>& blocked_gpus,
                                    bool quiet, const std::vector<torch::Tensor>& inputs,
                                    const std::set<int>& unplannable_gpus,
-                                   const std::function<bool(int cuda)>& plans_ready) const {
+                                   const PlacementPlans& plans) const {
     // Composite execution stages are scheduler-owned and therefore do not
     // have their synthetic physical ID in WorkQueue. Their job_id remains the
     // primary member's admitted owner, which is also the scheduling-policy
@@ -697,9 +685,18 @@ PlacementDecision Scheduler::place(const Stage& stage,
     if (waiting_since.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - waiting_since).count();
-    s.plans_for = [&stage, &inputs, &plans_ready](const Gpu& card) -> std::vector<StageResourcePlan> {
-        if (plans_ready && !plans_ready(card.cuda_index())) return {};   // (not built for this card yet)
-        return stage.resource_plans_for_inputs(card, inputs);
+    s.plans_for = [&stage, &inputs, &plans](const Gpu& card) -> std::vector<StageResourcePlan> {
+        if (plans.ready && !plans.ready(card.cuda_index())) return {};   // (not built for this card yet)
+        if (!plans.missed) return stage.resource_plans_for_inputs(card, inputs);
+        try {
+            const PlanNoTraceScope no_trace;
+            return stage.resource_plans_for_inputs(card, inputs);
+        } catch (const PlanNotBuilt& missing) {
+            spdlog::info("[placement] stage={} cuda={}: built plan not remembered, rebuilt by a plan worker: {}",
+                         stage.id(), card.cuda_index(), missing.what());
+            plans.missed(card.cuda_index());
+            return {};
+        }
     };
     s.output_pixels = stage.footprint_pixels();
     s.output_edge = stage.footprint_edge();

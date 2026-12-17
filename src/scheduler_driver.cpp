@@ -1923,6 +1923,21 @@ bool SchedulerDriver::plan_built(const StageId& stage, int cuda_index) {
     return card != found->second.cards.end() && card->second;
 }
 
+void SchedulerDriver::rebuild_plan(const StageId& stage, int cuda_index) {
+    {
+        std::lock_guard lock(plan_mu_);
+        const auto found = plan_builds_.find(stage);
+        if (found == plan_builds_.end()) return;
+        auto& build = found->second;
+        // (asked again by the next pass, as a replay that threw is: start_plan_builds' `again`)
+        if (const auto card = build.cards.find(cuda_index); card != build.cards.end() && card->second) {
+            build.cards.erase(card);
+            build.again.push_back(cuda_index);
+        }
+    }
+    wake();
+}
+
 bool SchedulerDriver::plan_given_up(const StageId& stage, int cuda_index) {
     std::lock_guard lock(plan_mu_);
     const auto found = plan_builds_.find(stage);
@@ -2486,13 +2501,23 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // Placement reads only plans the workers built. A card they were not asked for (one that takes
             // no work of this family now) is "not plannable yet" to it, never traced here: a trace on this
             // thread stops every placement for its length (an ESRGAN tile trace on lane 0, which held another
-            // job's reservation, stalled glucose from 18:05 to its SIGTERM, 2026-12-16). A composite made
-            // above is new, planned by no worker, and replayed here as before.
-            const auto pooled_id = original_stage->id();
-            const auto plans_ready = stage->id() == pooled_id
-                ? std::function<bool(int)>([this, pooled_id](int cuda) { return plan_built(pooled_id, cuda); })
-                : std::function<bool(int)>{};
-            auto decision = scheduler_.place(*stage, excluded, false, inputs, unplannable, plans_ready);
+            // job's reservation, stalled glucose from 18:05 to its SIGTERM, 2026-12-16). Read without tracing
+            // (PlanNoTraceScope): a built plan the cache no longer answers is built again by a worker. A
+            // composite made above is planned by no worker and replayed here, on cards where every member's
+            // plan was built (so never on a card the workers passed over).
+            PlacementPlans plans;
+            if (stage->id() == original_stage->id()) {
+                const auto pooled_id = original_stage->id();
+                plans.ready = [this, pooled_id](int cuda) { return plan_built(pooled_id, cuda); };
+                plans.missed = [this, pooled_id](int cuda) { rebuild_plan(pooled_id, cuda); };
+            } else {
+                std::vector<StageId> members;
+                for (const auto& member : cohort_members) members.push_back(member->id());
+                plans.ready = [this, members](int cuda) {
+                    return std::ranges::all_of(members, [&](const StageId& id) { return plan_built(id, cuda); });
+                };
+            }
+            auto decision = scheduler_.place(*stage, excluded, false, inputs, unplannable, plans);
             auto* placement = std::get_if<Placement>(&decision);
             if (!placement) {
                 // Avoid a card that already failed this stage, but never turn

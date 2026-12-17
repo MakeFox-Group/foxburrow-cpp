@@ -303,6 +303,9 @@ private:
     void plan_worker();
     // Whether a plan worker has replayed this stage on this card.
     bool plan_built(const StageId& stage, int cuda_index);
+    // Placement found the stage's built plan for that card no longer remembered (PlacementPlans::missed): the
+    // card is asked again by the next pass.
+    void rebuild_plan(const StageId& stage, int cuda_index);
     // Whether that card's replay for the stage kept throwing and was given up
     // (the stage is never placed there).
     bool plan_given_up(const StageId& stage, int cuda_index);

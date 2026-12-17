@@ -175,6 +175,14 @@ bool gpu_stage_allowed(int lane, const Stage& stage);
 void install_gpu_placement_preference(
     std::function<int(int, const std::string&, const ModelRef&)> fn);
 
+// Which plans placement may read (SchedulerDriver). A card `ready` refuses offers none ("not plannable yet").
+// With `missed` set, plans are read under PlanNoTraceScope: a key the cache does not remember is never traced
+// on the placing thread; the card offers none and `missed` asks the plan workers to build it again.
+struct PlacementPlans {
+    std::function<bool(int cuda)> ready;
+    std::function<void(int cuda)> missed;
+};
+
 class Scheduler {
 public:
     Scheduler();
@@ -189,14 +197,7 @@ public:
     PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus,
                             bool quiet = false, const std::vector<torch::Tensor>& inputs = {},
                             const std::set<int>& unplannable_gpus = {},
-                            // (when set: a card it refuses offers no plans, "not plannable yet"; see
-                            // SchedulerDriver::plan_built)
-                            const std::function<bool(int cuda)>& plans_ready = {}) const;
-    // A grouped drain may reuse a chosen lane only after EACH member passes
-    // the ordinary placement gates there. This does not override a user pin.
-    PlacementDecision place_on(const Stage& stage, int gpu_index,
-                               const std::set<int>& blocked_gpus,
-                               bool quiet = false, const std::vector<torch::Tensor>& inputs = {}) const;
+                            const PlacementPlans& plans = {}) const;
 
     // The shared scoring core. Public for tests; in production
     // called only by the two place() methods.

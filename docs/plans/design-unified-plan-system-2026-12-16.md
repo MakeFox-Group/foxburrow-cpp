@@ -389,6 +389,17 @@ Rules for this list (owner, 2026-12-16):
   first-forward picture is the old one whatever the visit order. Kept: preparation of variants that did not
   apply is reported with the answering call's (one sample a plan_stage call).
 
+- [ ] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
+  execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:
+  (a) [fb-alloc] dev=0 spans quarantined at 02:08:34: "a required retirement fence could not be recorded";
+  (b) templates still discarded "no template": sdxl text_encode 2, anima text_encode 2, moss hires_encode 2,
+  moss vae_decode 10; (c) no [sdxl-cohort] execution line although cohort_base planned 3 times; (d) tagger:
+  1,402 R3 "values" traces remain (range traces 762 -> 268); (e) evaluation p99 over the 2 ms bar with
+  preparation excluded: SDXL denoise_base 3.63 ms (p50 3.31), Anima DiT 3.66, MOSS DiT 4.76, MOSS text
+  4.28; under it: SDXL vae_decode p99 1.08 (628 answers), denoise_hires 2.81 (n=4, near), vae_encode 0.32,
+  tagger 0.12, moss init latent 0.03. Preparation (reported apart now): denoise_base p50 75 ms (26),
+  vae_decode 60 ms (17). Status: OPEN.
+
 #### B. Keys marked exact-only (each a lost template)
 
 - [x] **B1** moss_pipeline.cpp:1995 "a MOSS init latent from a source picture". WRITTEN f130dbe1.

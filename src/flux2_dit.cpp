@@ -15,6 +15,7 @@
 //     numerics.
 
 #include "foxburrow/flux2_dit.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // StreamedBlockSequence / run_blocks: the shared streamed walk
 
 #include "foxburrow/dit_common.hpp"
 
@@ -418,6 +419,9 @@ void Flux2DiTImpl::reset() {
         Flux2LastLayer(params_.hidden_size, params_.in_channels));
 }
 
+Flux2DiTImpl::~Flux2DiTImpl() = default;
+
+// The whole forward (precompute, then the step): what a single call needs.
 torch::Tensor Flux2DiTImpl::forward(
     const torch::Tensor& x,
     const torch::Tensor& x_ids,
@@ -426,114 +430,17 @@ torch::Tensor Flux2DiTImpl::forward(
     const torch::Tensor& ctx_ids,
     const torch::Tensor& guidance)
 {
-    const int64_t num_txt_tokens = ctx.size(1);
-
-    // Timestep + (optional) guidance embedding → adaLN conditioning vec.
-    // timestep_embedding now returns fp32 (full-precision sinusoid); downcast
-    // to the model dtype (x) before the time_in / guidance_in MLP weights.
-    auto time_emb = sinusoidal_timestep_embedding(timesteps, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
-    auto vec = time_in->forward(time_emb);
-    if (params_.use_guidance_embed) {
-        TORCH_CHECK(guidance.defined(), "Flux2DiT: guidance required when use_guidance_embed");
-        auto g_emb = sinusoidal_timestep_embedding(guidance, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
-        vec = vec + guidance_in->forward(g_emb);
-    }
-
-    // Modulation triples (computed once per forward, reused per block).
-    auto mod_img = double_stream_modulation_img->forward(vec);
-    auto mod_txt = double_stream_modulation_txt->forward(vec);
-    auto mod_sgl = single_stream_modulation->forward(vec).first;
-
-    auto img = img_in->forward(x);
-    auto txt = txt_in->forward(ctx);
-
-    auto pe_x   = pe_embedder.forward(x_ids);
-    auto pe_ctx = pe_embedder.forward(ctx_ids);
-
-    // ---- Double-stream stack ----
-    for (size_t i = 0; i < double_blocks->size(); ++i) {
-        auto* blk = double_blocks[i]->as<DoubleStreamBlockImpl>();
-        TORCH_CHECK(blk, "Flux2DiT: double_blocks[", i, "] not a DoubleStreamBlock");
-        auto r = blk->forward(img, txt, pe_x, pe_ctx, mod_img, mod_txt);
-        img = r.first;
-        txt = r.second;
-    }
-
-    // ---- Concat then single-stream stack (layout: [txt, img]) ----
-    auto stream = torch::cat({txt, img}, /*dim=*/1);
-    auto pe_full = torch::cat({pe_ctx, pe_x}, /*dim=*/2);
-
-    for (size_t i = 0; i < single_blocks->size(); ++i) {
-        auto* blk = single_blocks[i]->as<SingleStreamBlockImpl>();
-        TORCH_CHECK(blk, "Flux2DiT: single_blocks[", i, "] not a SingleStreamBlock");
-        stream = blk->forward(stream, pe_full, mod_sgl);
-    }
-
-    // Slice off the txt prefix → keep just the img tokens.
-    auto img_out = stream.slice(/*dim=*/1, num_txt_tokens);
-
-    // Final LayerNorm + adaLN-shift/scale + project to in_channels (velocity).
-    return final_layer->forward(img_out, vec);
+    return forward(x, timesteps, guidance, precompute(x_ids, ctx, ctx_ids));
 }
 
-// ---------------------------------------------------------------------------
-// Block streaming — moved verbatim off Flux2Pipeline::Impl so the CACHED,
-// content-shared DiT streams its OWN blocks during forward_streamed(). The
-// load/unload order, the set_data + non_blocking copy_, the per-call sync, and
-// the CPU 1-elem release are byte-identical to the old Impl methods.
-// ---------------------------------------------------------------------------
-void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
-                                     const std::string& block_prefix) {
-    torch::NoGradGuard ng;
-    TORCH_CHECK(streamer_.host, "flux2-dit: streaming requires a prepared host master");
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-        auto& dst = kv.value();
-        if (!dst.defined()) continue;
-        const std::string fkey = block_prefix + kv.key();
-        // HOST MASTER first. When present it is authoritative -- a miss is a
-        // real miss, NOT a reason to fall back to the file: falling back would
-        // silently reintroduce the disk read the master exists to remove and
-        // hide a mis-built master.
-        const auto* host = streamer_.host->get(fkey);
-        TORCH_CHECK(host && host->defined(), "flux2 dit block missing from host master: ", fkey);
-        auto cpu = *host;
-        dst.set_data(at::empty(cpu.sizes(),
-            at::TensorOptions().device(streamer_.device).dtype(streamer_.dtype)));
-        if (cpu.scalar_type() != streamer_.dtype) cpu = cpu.to(streamer_.dtype);
-        dst.data().copy_(cpu, /*non_blocking=*/true);
-    }
-    c10::cuda::CUDAGuard g(streamer_.device);
-    // Same-thread completion wait: both call sites are inline in the forward
-    // loop (no prefetch thread), so the copies above and the block's forward
-    // ride THIS thread's stream — the whole-card barrier was only ever
-    // waiting on peer lanes. Verified before narrowing (D19 sweep tail).
-    at::cuda::getCurrentCUDAStream(streamer_.device.index()).synchronize();
-}
-
-void Flux2DiTImpl::stream_unload_block(torch::nn::Module& block) {
-    torch::NoGradGuard ng;
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-        auto& dst = kv.value();
-        if (!dst.defined()) continue;
-        dst.set_data(at::empty({1},
-            at::TensorOptions().device(torch::kCPU).dtype(dst.scalar_type())));
-    }
-}
-
-// Streamed forward — same numerics as forward(), but each block is streamed in
-// immediately before its forward and unloaded immediately after. This is the
-// exact loop the pipeline used to run as Impl::dit_forward_streamed; the module
-// now drives it off its own streamer_ (file/device/dtype) and params_.
-// FINDING E: compute the step-INVARIANT inputs once. txt_in(ctx) and the two
-// RoPE embeds depend only on ctx / x_ids / ctx_ids — constant across a denoise
-// loop. Pulling them here lets the pipeline hoist them out of the per-step loop;
-// the math is byte-identical to computing them inline every step.
-Flux2DiTImpl::StreamedPrecompute Flux2DiTImpl::precompute_streamed(
+// FINDING E: the step-INVARIANT inputs, once. txt_in(ctx) and the two RoPE embeds depend only on ctx / x_ids /
+// ctx_ids — constant across a denoise loop; the math is byte-identical to computing them every step.
+Flux2DiTImpl::Precompute Flux2DiTImpl::precompute(
     const torch::Tensor& x_ids,
     const torch::Tensor& ctx,
     const torch::Tensor& ctx_ids)
 {
-    StreamedPrecompute pre;
+    Precompute pre;
     pre.num_txt = ctx.size(1);
     pre.txt     = txt_in->forward(ctx);
     pre.pe_x    = pe_embedder.forward(x_ids);
@@ -541,34 +448,23 @@ Flux2DiTImpl::StreamedPrecompute Flux2DiTImpl::precompute_streamed(
     return pre;
 }
 
-torch::Tensor Flux2DiTImpl::forward_streamed(
-    const torch::Tensor& x,
-    const torch::Tensor& x_ids,
-    const torch::Tensor& timesteps,
-    const torch::Tensor& ctx,
-    const torch::Tensor& ctx_ids,
-    const torch::Tensor& guidance)
-{
-    // Byte-identical legacy entry: precompute the step-invariant tensors in the
-    // SAME order they were computed inline before, then run the per-step body.
-    auto pre = precompute_streamed(x_ids, ctx, ctx_ids);
-    return forward_streamed(x, timesteps, guidance, pre);
-}
-
-torch::Tensor Flux2DiTImpl::forward_streamed(
+// One step's forward, resident or streamed: the double then the single blocks, each group a range of the one
+// walk (run_blocks: the shared StreamedBlockSequence when streaming, the blocks in place when resident).
+torch::Tensor Flux2DiTImpl::forward(
     const torch::Tensor& x,
     const torch::Tensor& timesteps,
     const torch::Tensor& guidance,
-    const StreamedPrecompute& pre)
+    const Precompute& pre)
 {
-    TORCH_CHECK(streamer_.enabled(),
-                "Flux2DiT::forward_streamed called without a streaming source");
+    // (a Meta resource replay counts its forwards: the plan's forward count, which streamed uploads scale by)
+    if (x.is_meta()) ++metadata_forward_count;
     const int64_t num_txt = pre.num_txt;
     // timestep_embedding returns fp32; downcast to the model dtype (x) before
     // the time_in / guidance_in MLP weights.
     auto time_emb = sinusoidal_timestep_embedding(timesteps, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
     auto vec = time_in->forward(time_emb);
     if (params_.use_guidance_embed) {
+        TORCH_CHECK(guidance.defined(), "Flux2DiT: guidance required when use_guidance_embed");
         auto g_emb = sinusoidal_timestep_embedding(guidance, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
         vec = vec + guidance_in->forward(g_emb);
     }
@@ -577,32 +473,42 @@ torch::Tensor Flux2DiTImpl::forward_streamed(
     auto mod_sgl = single_stream_modulation->forward(vec).first;
 
     auto img = img_in->forward(x);
-    const auto& txt    = pre.txt;
     const auto& pe_x   = pre.pe_x;
     const auto& pe_ctx = pre.pe_ctx;
 
+    // The streamed session (lazy, once per model lifetime, as its rings are): both block groups in one shared
+    // StreamedBlockSequence over the host master, each block loaded by its prefix and released by the walk.
+    if (streamer_.enabled() && !stream_session_) {
+        TORCH_CHECK(streamer_.host, "flux2-dit: streaming requires a prepared host master");
+        std::vector<StreamedBlockSequence::Block> sequence;
+        for (auto* group : {&double_blocks, &single_blocks}) {
+            const std::string kind = group == &double_blocks ? "double_blocks." : "single_blocks.";
+            for (std::size_t i = 0; i < (*group)->size(); ++i)
+                sequence.push_back({kind + std::to_string(i) + ".", (*group)[i], {}, {}, {}});
+        }
+        stream_session_ = std::make_unique<StreamedBlockSequence>(streamer_.host, streamer_.device, streamer_.dtype,
+                                                                  streamer_.tenant, std::move(sequence));
+    }
+
     // txt is mutated by the double-stream blocks below (r.second). Work on a
     // shallow copy of the precomputed handle so the per-step loop never
-    // clobbers the hoisted constant (the original inline code computed a fresh
-    // txt each step; this preserves that semantics while sharing the compute).
-    auto txt_run = txt;
-    for (size_t i = 0; i < double_blocks->size(); ++i) {
-        auto* blk = double_blocks[i]->as<DoubleStreamBlockImpl>();
-        const std::string prefix = "double_blocks." + std::to_string(i) + ".";
-        stream_load_block(*blk, prefix);
+    // clobbers the hoisted constant.
+    auto txt_run = pre.txt;
+    const auto doubles = double_blocks->size();
+    run_blocks(stream_session_.get(), 0, doubles, [&](std::size_t index) {
+        auto* blk = double_blocks[index]->as<DoubleStreamBlockImpl>();
+        TORCH_CHECK(blk, "Flux2DiT: double_blocks[", index, "] not a DoubleStreamBlock");
         auto r = blk->forward(img, txt_run, pe_x, pe_ctx, mod_img, mod_txt);
         img = r.first; txt_run = r.second;
-        stream_unload_block(*blk);
-    }
+    });
     auto stream = torch::cat({txt_run, img}, /*dim=*/1);
     auto pe_full = torch::cat({pe_ctx, pe_x}, /*dim=*/2);
-    for (size_t i = 0; i < single_blocks->size(); ++i) {
-        auto* blk = single_blocks[i]->as<SingleStreamBlockImpl>();
-        const std::string prefix = "single_blocks." + std::to_string(i) + ".";
-        stream_load_block(*blk, prefix);
+    run_blocks(stream_session_.get(), doubles, doubles + single_blocks->size(), [&](std::size_t index) {
+        auto* blk = single_blocks[index - doubles]->as<SingleStreamBlockImpl>();
+        TORCH_CHECK(blk, "Flux2DiT: single_blocks[", index - doubles, "] not a SingleStreamBlock");
         stream = blk->forward(stream, pe_full, mod_sgl);
-        stream_unload_block(*blk);
-    }
+    });
+    // Slice off the txt prefix → keep just the img tokens; the final LayerNorm + adaLN-shift/scale + projection.
     auto img_out = stream.slice(/*dim=*/1, num_txt);
     return final_layer->forward(img_out, vec);
 }

@@ -235,6 +235,12 @@ struct Flux2VAEImpl : torch::nn::Cloneable<Flux2VAEImpl> {
 
     // Latent z [B, 128, H/16, W/16] → image [B, 3, H, W] in [-1, 1].
     torch::Tensor decode(const torch::Tensor& z);
+    // decode()'s first half: the batch norm undone and the 2x2 patch unshuffled, [B,128,h,w] → the decoder's own
+    // [B,32,2h,2w] latent, which a tiled decode (tiled_vae_decode(Flux2VAE&)) tiles. In z's dtype.
+    torch::Tensor decoder_latent(const torch::Tensor& z);
+    // encode()'s last half: the encoder's [B,32,H/8,W/8] mean latent patched 2x2 and batch-normalised, → the
+    // [B,128,H/16,W/16] latent. In the latent's dtype.
+    torch::Tensor patched_latent(const torch::Tensor& mean);
 
     Flux2VAEBn                 bn{nullptr};
     static constexpr double    bn_eps = 1e-4;
@@ -244,5 +250,15 @@ struct Flux2VAEImpl : torch::nn::Cloneable<Flux2VAEImpl> {
     Flux2VAEDecoder            decoder{nullptr};
 };
 TORCH_MODULE(Flux2VAE);
+
+// The FLUX.2 VAE's 2x2 patch: [B,32,2h,2w] (the decoder's latent) <-> [B,128,h,w] (the patched latent).
+torch::Tensor flux2_patch(const torch::Tensor& z);
+torch::Tensor flux2_unpatch(const torch::Tensor& z);
+// The smallest tile edge a FLUX.2 VAE decode or encode tries (vae_tile_halvings), /8 latent units (256 px):
+// every tile still has its own GroupNorm statistics and middle block, so many small tiles show more seams
+// (MOSS and Flux2 alike).
+inline constexpr int kFlux2VaeMinTile = 32;
+// The tile overlap for a FLUX.2 VAE tile edge, latent units.
+constexpr int flux2_vae_tile_overlap(int tile) { return tile / 4 > 8 ? tile / 4 : 8; }
 
 }  // namespace foxburrow

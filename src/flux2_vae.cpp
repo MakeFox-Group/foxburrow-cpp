@@ -508,40 +508,42 @@ torch::Tensor Flux2VAEImpl::encode(const torch::Tensor& x_in) {
     auto h = encoder->forward(x_in);             // [B, 64, H/8, W/8]
     h = quant_conv->forward(h);                  // 64 → 64 (1×1)
     // Take mean only (drop logvar half).
-    auto mean = h.chunk(2, /*dim=*/1)[0];        // [B, 32, H/8, W/8]
-    // Pixel-shuffle 2×2: [B, 32, H/8, W/8] → [B, 128, H/16, W/16].
-    // einops: "... c (i pi) (j pj) -> ... (c pi pj) i j"  with pi=pj=2.
+    return patched_latent(h.chunk(2, /*dim=*/1)[0]);   // the mean half [B, 32, H/8, W/8] (logvar dropped)
+}
+
+torch::Tensor Flux2VAEImpl::patched_latent(const torch::Tensor& mean) {
+    // Pixel-shuffle 2×2: [B, 32, H/8, W/8] → [B, 128, H/16, W/16] (einops "... c (i pi) (j pj) -> ... (c pi pj) i j").
     TORCH_CHECK(mean.size(2) % 2 == 0 && mean.size(3) % 2 == 0,
-        "Flux2VAE::encode: encoder output spatial dims must be even (got ",
-        mean.size(2), "x", mean.size(3), ")");
-    const auto B = fb::dim(mean, 0), C = fb::dim(mean, 1);
-    const auto half_h = plan::floordiv(fb::dim(mean, 2), Dim(2)), half_w = plan::floordiv(fb::dim(mean, 3), Dim(2));
-    auto z = fb::reshape(fb::reshape(mean, {B, C, half_h, 2, half_w, 2})
-                 .permute({0, 1, 3, 5, 2, 4}),      // B, C, 2, 2, h, w
-                 {B, C * Dim(4), half_h, half_w});
+        "Flux2VAE::encode: encoder output spatial dims must be even (got ", mean.size(2), "x", mean.size(3), ")");
+    const auto z = flux2_patch(mean);
     // BN normalize: (x - mean) / sqrt(var + eps). affine=false → no scale/bias.
-    auto m = bn->running_mean.reshape({1, -1, 1, 1});
-    auto s = torch::sqrt(bn->running_var.reshape({1, -1, 1, 1}) + bn_eps);
+    const auto m = bn->running_mean.reshape({1, -1, 1, 1}).to(z.scalar_type());
+    const auto s = torch::sqrt(bn->running_var.reshape({1, -1, 1, 1}).to(z.scalar_type()) + bn_eps);
     return (z - m) / s;
 }
 
+torch::Tensor flux2_unpatch(const torch::Tensor& z) {
+    // [B, 4C, h, w] → reshape (B, C, 2, 2, h, w) → permute (B, C, h, 2, w, 2) → (B, C, 2h, 2w)
+    TORCH_CHECK(z.size(1) % 4 == 0, "flux2_unpatch: z must have C divisible by 4 (got ", z.size(1), ")");
+    const auto shape = fb::shape(z);
+    const auto b = shape[0], c = plan::floordiv(shape[1], Dim(4)), h = shape[2], w = shape[3];
+    return fb::reshape(fb::reshape(z, {b, c, 2, 2, h, w}).permute({0, 1, 4, 2, 5, 3}), {b, c, h * 2, w * 2});
+}
+torch::Tensor flux2_patch(const torch::Tensor& z) {
+    const auto shape = fb::shape(z);
+    const auto b = shape[0], c = shape[1], h = plan::floordiv(shape[2], Dim(2)), w = plan::floordiv(shape[3], Dim(2));
+    return fb::reshape(fb::reshape(z, {b, c, h, 2, w, 2}).permute({0, 1, 3, 5, 2, 4}), {b, c * 4, h, w});
+}
+
+torch::Tensor Flux2VAEImpl::decoder_latent(const torch::Tensor& z) {
+    // BN inv_normalize: x = z * sqrt(var + eps) + mean, in z's dtype; then the 2x2 pixel-unshuffle.
+    const auto s = torch::sqrt(bn->running_var.reshape({1, -1, 1, 1}).to(z.scalar_type()) + bn_eps);
+    const auto m = bn->running_mean.reshape({1, -1, 1, 1}).to(z.scalar_type());
+    return flux2_unpatch(z * s + m);
+}
+
 torch::Tensor Flux2VAEImpl::decode(const torch::Tensor& z_in) {
-    // BN inv_normalize: x = z * sqrt(var + eps) + mean.
-    auto s = torch::sqrt(bn->running_var.reshape({1, -1, 1, 1}) + bn_eps);
-    auto m = bn->running_mean.reshape({1, -1, 1, 1});
-    auto z = z_in * s + m;
-    // Pixel-unshuffle 2×2: [B, 128, h, w] → [B, 32, h*2, w*2].
-    // Inverse of: B, C', h, w  with C' = C * 4 → reshape (B, C, 2, 2, h, w)
-    // then permute back to (B, C, h, 2, w, 2) → (B, C, h*2, w*2).
-    TORCH_CHECK(z.size(1) % 4 == 0,
-        "Flux2VAE::decode: z must have C divisible by 4 (got ", z.size(1), ")");
-    const auto B = fb::dim(z, 0), C = plan::floordiv(fb::dim(z, 1), Dim(4));
-    const auto hf = fb::dim(z, 2), wf = fb::dim(z, 3);
-    z = fb::reshape(fb::reshape(z, {B, C, 2, 2, hf, wf})
-         .permute({0, 1, 4, 2, 5, 3}),       // B, C, h, 2, w, 2
-         {B, C, hf * Dim(2), wf * Dim(2)});
-    auto h = post_quant_conv->forward(z);
-    return decoder->forward(h);
+    return decoder->forward(post_quant_conv->forward(decoder_latent(z_in)));
 }
 
 }  // namespace foxburrow

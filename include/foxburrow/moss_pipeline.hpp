@@ -25,6 +25,7 @@
 // query tiles, LoRA factors.
 
 #include "foxburrow/anima_image.hpp"
+#include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/model_base.hpp"
@@ -365,10 +366,8 @@ public:
         const Masters& masters, const StageResourcePlan& plan);
     // The request's MossStageSizes (its prompts: the prepared host's MOSS text; none without one).
     static MossStageSizes request_sizes(const GenerateParams& req);
-    // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_halvings), in /8 latent units
-    // (256 px): every tile still has its own GroupNorm statistics and middle block, so many small tiles
-    // show more seams.
-    static constexpr int min_vae_tile(bool) { return 32; }   // (the smallest tile edge, encode and decode)
+    // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_halvings): the FLUX.2 VAE's.
+    static constexpr int min_vae_tile(bool) { return kFlux2VaeMinTile; }   // (encode and decode)
 
     torch::Device device() const;
 

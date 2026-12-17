@@ -15,7 +15,6 @@
 #include <cuda_runtime.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
-#include <c10/cuda/CUDACachingAllocator.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -322,49 +321,6 @@ void apply_block_loras(torch::nn::Module& block,
     }
 }
 
-// record_stream the consumer (compute) stream onto a GPU tensor's storage
-// before its last reference is dropped. The block buffers are FILLED on the
-// prefetcher's COPY stream and READ on the COMPUTE stream; the free we are
-// about to trigger (by re-seating onto CPU storage) is observed by the caching
-// allocator on whatever stream is current on this host thread, NOT the compute
-// stream where the forward kernels may still be reading. Without this record,
-// the allocator could hand this freed block back to the next copy-stream
-// prefetch and the H→D would overwrite memory the compute stream is still
-// reading (write-after-read / use-after-free). Recording the compute stream
-// here makes the allocator defer reuse until the compute stream has passed the
-// last enqueued read of this block. Changes no values; only the safe-reuse point.
-static inline void record_compute_stream_(torch::Tensor& t) {
-    if (!t.defined() || !t.is_cuda()) return;
-    auto cs = at::cuda::getCurrentCUDAStream(t.device().index());
-    c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), cs);
-}
-
-void stream_unload_block(torch::nn::Module& block) {
-    torch::NoGradGuard ng;
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        // Pin the GPU storage to the compute stream before we drop it, so the
-        // allocator won't recycle it under an in-flight forward read.
-        record_compute_stream_(t);
-        // Re-seat onto a lazy-mmap CPU tensor of the same shape. Lazy because
-        // we never write to it, so no physical pages get committed. GPU storage
-        // is released as soon as no other tensor references it.
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(torch::kCPU).dtype(t.scalar_type())));
-    }
-    // Drop fp8-native scratch tensors held outside the Module machinery
-    // (LinearImpl::weight_fp8 / weight_scale — see stream_load_block).
-    for (auto& mk : block.named_modules()) {
-        if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
-            record_compute_stream_(lin->weight_fp8);
-            record_compute_stream_(lin->weight_scale);
-            lin->weight_fp8         = torch::Tensor{};
-            lin->weight_scale       = torch::Tensor{};
-            lin->loras.clear();
-        }
-    }
-}
 
 }  // namespace
 
@@ -846,7 +802,8 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
 
     // ---- The streamed session (lazy, once per model lifetime, as its rings are): the three block groups in
     // one shared StreamedBlockSequence, each group a walk of its own range. Blocks load by prefix through the
-    // streamer's key mapper and unload through stream_unload_block.
+    // streamer's key mapper and are released by the shared walk (StreamedBlockSequence::release: back to Meta,
+    // behind the compute stream).
     if (streamer_.enabled() && !stream_session_) {
         TORCH_CHECK(streamer_.host, "s3-dit: streaming requires a prepared host master");
         std::vector<StreamedBlockSequence::Block> sequence;
@@ -855,8 +812,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
                                                                                          ? "noise_refiner." : "layers.";
             for (std::size_t i = 0; i < (*group)->size(); ++i) {
                 auto module = (*group)[i];
-                sequence.push_back({kind + std::to_string(i) + ".", module, {}, {},
-                                    [module] { stream_unload_block(*module); }});
+                sequence.push_back({kind + std::to_string(i) + ".", module, {}, {}, {}});
             }
         }
         stream_session_ = std::make_unique<StreamedBlockSequence>(streamer_.host, streamer_.device, streamer_.dtype,

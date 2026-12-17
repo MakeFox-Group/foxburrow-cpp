@@ -27,6 +27,7 @@
 //   mlp_ratio          : 3.0
 //   use_guidance_embed : false (Klein is distilled — no CFG embed)
 
+#include "foxburrow/cuda_arena.hpp"      // WeightTenantScope — names the block rings
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/qwen3_encoder.hpp"   // for foxburrow::RMSNorm
 #include "foxburrow/safetensors.hpp"     // SafetensorsFile* for the streaming source
@@ -34,6 +35,8 @@
 #include <torch/torch.h>
 
 #include <filesystem>
+#include <memory>
+#include <string>
 
 #include <utility>
 #include <vector>
@@ -42,14 +45,11 @@ namespace foxburrow {
 
 // ---------------------------------------------------------------------------
 // Streaming source for Flux2 DiT block weights. When installed, the DiT does
-// NOT keep its double_blocks.* / single_blocks.* weights resident on the GPU.
-// Instead each block's params are copied from the host safetensors buffer to
-// GPU immediately before its forward and freed afterwards — exactly the
-// synchronous set_data + copy_ + sync trick the pipeline used to drive
-// externally, now owned by the module (mirroring S3-DiT's DiTStreamingSource
-// and Qwen3StreamingSource). The `file` is a RAW pointer kept alive by the
-// component cache's src_pin (the bundle's DiT SafetensorsFile shared_ptr).
-// Flux2 has NO LoRA path, so there is no per-block LoRA merge here.
+// NOT keep its double_blocks.* / single_blocks.* weights resident on the GPU:
+// each step walks them through the shared streamed walk (StreamedBlockSequence,
+// the committed plan's lookahead and rings) from the host master, as S3-DiT's
+// DiTStreamingSource does. Flux2 has NO LoRA path, so there is no per-block
+// LoRA merge here.
 struct Flux2DiTStreamingSource {
     // FALLBACK ONLY -- see Qwen3StreamingSource::file.
     std::filesystem::path file;
@@ -60,6 +60,9 @@ struct Flux2DiTStreamingSource {
     std::shared_ptr<const Weights> host;
     torch::Device    device{torch::kCPU};
     c10::ScalarType  dtype = c10::kBFloat16;
+    // Component the streamed blocks belong to (names their rings): captured by set_streaming_source, inside the
+    // ComponentStore's WeightTenantScope (the session is built lazily, after that scope).
+    std::string      tenant;
     bool enabled() const { return host != nullptr || !file.empty(); }
 };
 
@@ -428,6 +431,8 @@ struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
     Flux2DiTImpl(const Klein9BParams& params = Klein9BParams{}) : params_(params) {
         Flux2DiTImpl::reset();
     }
+    // (out of line: the streamed session's type is complete in flux2_dit.cpp)
+    ~Flux2DiTImpl();
     void reset() override;
 
     // Text-to-image forward. Inputs:
@@ -446,47 +451,29 @@ struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
                           const torch::Tensor& ctx_ids,
                           const torch::Tensor& guidance);
 
-    // Streamed forward — identical numerics to forward(), but each
-    // double_blocks.* / single_blocks.* is streamed in (set_data + copy_ +
-    // sync) immediately before its block forward and unloaded (set_data → CPU
-    // 1-elem) immediately after. Requires a streaming source installed via
-    // set_streaming_source(); the module reads its OWN streamer_ (file/device/
-    // dtype) instead of depending on the pipeline Impl. This is the exact body
-    // the pipeline used to drive externally, moved onto the module so the
-    // CACHED, content-shared DiT streams its own blocks.
-    torch::Tensor forward_streamed(const torch::Tensor& x,
-                                   const torch::Tensor& x_ids,
-                                   const torch::Tensor& timesteps,
-                                   const torch::Tensor& ctx,
-                                   const torch::Tensor& ctx_ids,
-                                   const torch::Tensor& guidance);
-
-    // FINDING E: step-INVARIANT inputs to forward_streamed(). In a rectified-flow
-    // denoise loop only `x` (the latent) and `timesteps` change per step; `ctx`,
-    // `x_ids`, `ctx_ids` are fixed for the whole loop. The text projection
-    // (txt_in->forward(ctx)) and the RoPE positional embeds (pe_embedder over
-    // x_ids / ctx_ids) therefore yield the identical tensors every step. This
-    // bundle lets the caller compute them ONCE (precompute_streamed) and feed
-    // them to the per-step overload below — byte-identical (same ops, same
-    // inputs, same order; only the call site moves out of the loop).
-    struct StreamedPrecompute {
+    // FINDING E: the step-INVARIANT inputs. In a rectified-flow denoise loop only `x` (the latent) and
+    // `timesteps` change per step; the text projection (txt_in->forward(ctx)) and the RoPE positional embeds
+    // (pe_embedder over x_ids / ctx_ids) are the same tensors every step, so the caller computes them ONCE
+    // (precompute) and feeds the per-step forward below — byte-identical (same ops, same inputs, same order).
+    struct Precompute {
         torch::Tensor txt;     // txt_in->forward(ctx)
         torch::Tensor pe_x;    // pe_embedder.forward(x_ids)
         torch::Tensor pe_ctx;  // pe_embedder.forward(ctx_ids)
         int64_t       num_txt = 0;
     };
-    StreamedPrecompute precompute_streamed(const torch::Tensor& x_ids,
-                                           const torch::Tensor& ctx,
-                                           const torch::Tensor& ctx_ids);
-    torch::Tensor forward_streamed(const torch::Tensor& x,
-                                   const torch::Tensor& timesteps,
-                                   const torch::Tensor& guidance,
-                                   const StreamedPrecompute& pre);
+    Precompute precompute(const torch::Tensor& x_ids, const torch::Tensor& ctx, const torch::Tensor& ctx_ids);
+    // One step's forward, resident or streamed (the blocks walk through run_blocks: the streamed session when
+    // a streaming source is installed, in place otherwise).
+    torch::Tensor forward(const torch::Tensor& x,
+                          const torch::Tensor& timesteps,
+                          const torch::Tensor& guidance,
+                          const Precompute& pre);
 
-    // Install a streaming source. When set, forward_streamed() streams block
-    // weights in/out around each block forward instead of holding them resident.
+    // Install a streaming source: forward() then streams the double/single blocks. CAPTURES THE TENANT HERE
+    // (S3DiTImpl::set_streaming_source's reason): the loader runs inside the ComponentStore's WeightTenantScope.
     void set_streaming_source(Flux2DiTStreamingSource src) {
         streamer_ = std::move(src);
+        if (streamer_.tenant.empty()) streamer_.tenant = fb::WeightTenantScope::current();
     }
 
     foxburrow::nn::Linear img_in{nullptr};
@@ -509,22 +496,12 @@ struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
 
     Klein9BParams params_;
 
-    // Block-streaming state (mirrors S3-DiT::streamer_ / Qwen3::streamer_).
-    // Null file → not streaming (forward_streamed would assert).
+    // Block-streaming state (mirrors S3-DiT::streamer_ / Qwen3::streamer_). No host → not streaming.
     Flux2DiTStreamingSource streamer_;
-
-private:
-    // Stream one block's params GPU-resident from streamer_.file under
-    // `block_prefix` (e.g. "double_blocks.3."). set_data to a fresh GPU empty
-    // of the file shape then a single non-blocking H2D copy_, dtype-cast on the
-    // host side, finished with a device-guarded sync. Identical to the body the
-    // pipeline used to run as Impl::stream_load_block.
-    void stream_load_block(torch::nn::Module& block,
-                           const std::string& block_prefix);
-    // Release one block's GPU storage by set_data'ing every param to a 1-elem
-    // CPU tensor (the caching allocator defers the actual free until in-flight
-    // ops on the storage complete). Identical to Impl::stream_unload_block.
-    void stream_unload_block(torch::nn::Module& block);
+    // Forwards a Meta resource replay ran (the plan's forward count).
+    int metadata_forward_count = 0;
+    // The shared streamed walk (built lazily by forward, once per model lifetime as its rings are).
+    std::unique_ptr<class StreamedBlockSequence> stream_session_;
 };
 TORCH_MODULE(Flux2DiT);
 

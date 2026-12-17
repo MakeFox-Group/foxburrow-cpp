@@ -87,7 +87,6 @@ constexpr int kLatentStride = 16;        // pixels per latent cell (VAE /8, then
 // least 8). Tiles are now the fallback only (the streamed VAE fits a whole
 // picture most of the time); when they run, a wider overlap gives the cosine
 // blend more room to hide what tone difference is left.
-constexpr int moss_vae_overlap(int tile) { return std::max(8, tile / 4); }
 }
 
 void set_moss_settings(MossSettings settings) {
@@ -1912,17 +1911,6 @@ std::int64_t request_seed(const GenerateParams& req) {
     return req.seed == -1 ? static_cast<std::int64_t>(std::random_device{}()) : req.seed;
 }
 
-// [1,128,h,w] patched latent <-> [1,32,2h,2w] VAE latent (the 2x2 patch).
-torch::Tensor unpatch(const torch::Tensor& z) {
-    const auto shape = fb::shape(z);
-    const auto b = shape[0], c = plan::floordiv(shape[1], 4), h = shape[2], w = shape[3];
-    return fb::reshape(fb::reshape(z, {b, c, 2, 2, h, w}).permute({0, 1, 4, 2, 5, 3}), {b, c, h * 2, w * 2});
-}
-torch::Tensor patch(const torch::Tensor& z) {
-    const auto shape = fb::shape(z);
-    const auto b = shape[0], c = shape[1], h = plan::floordiv(shape[2], 2), w = plan::floordiv(shape[3], 2);
-    return fb::reshape(fb::reshape(z, {b, c, h, 2, w, 2}).permute({0, 1, 3, 5, 2, 4}), {b, c * 4, h, w});
-}
 }  // namespace
 
 torch::Tensor MossPipeline::encode_pixels(const torch::Tensor& pixels) {
@@ -1934,11 +1922,8 @@ torch::Tensor MossPipeline::encode_pixels(const torch::Tensor& pixels) {
     record_module_stream(*vae, impl_->device);
     const auto tiles = selected_vae_tiles();
     auto z32 = tiled_vae_encode_mean(vae, pixels.to(impl_->device, torch::kFloat32), tiles.tile_size,
-        moss_vae_overlap(tiles.tile_size), tiles.tile_batch);
-    auto z = patch(z32.to(torch::kFloat32));
-    const auto mean = vae->bn->running_mean.reshape({1, -1, 1, 1}).to(torch::kFloat32);
-    const auto std = torch::sqrt(vae->bn->running_var.reshape({1, -1, 1, 1}).to(torch::kFloat32) + Flux2VAEImpl::bn_eps);
-    return (z - mean) / std;
+        flux2_vae_tile_overlap(tiles.tile_size), tiles.tile_batch);
+    return vae->patched_latent(z32.to(torch::kFloat32));
 }
 
 std::pair<int, int> MossPipeline::reference_size(int width, int height, int limit) {
@@ -2366,14 +2351,12 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
     SharedModuleGuard guard(impl_->vae_mu, impl_->device, SharedModuleGuard::Mode::Shared);
     record_module_stream(*vae, impl_->device);
     const auto tiles = selected_vae_tiles();
-    const auto mean = vae->bn->running_mean.reshape({1, -1, 1, 1}).to(torch::kFloat32);
-    const auto std = torch::sqrt(vae->bn->running_var.reshape({1, -1, 1, 1}).to(torch::kFloat32) + Flux2VAEImpl::bn_eps);
-    auto z32 = unpatch(latent.to(torch::kFloat32) * std + mean);
+    auto z32 = vae->decoder_latent(latent.to(torch::kFloat32));
     // (guards: the tile against the latent decides the tiling, as the tile list the key holds does)
     set_stage_kind(tiles.tile_size > 0 && (plan::Dim(tiles.tile_size) < fb::dim(z32, 2)
                                            || plan::Dim(tiles.tile_size) < fb::dim(z32, 3))
         ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
-    auto decoded = tiled_vae_decode(vae, z32, tiles.tile_size, moss_vae_overlap(tiles.tile_size),
+    auto decoded = tiled_vae_decode(vae, z32, tiles.tile_size, flux2_vae_tile_overlap(tiles.tile_size),
         tiles.tile_batch).clamp(-1.0f, 1.0f);
     // Inpaint "only masked": paste the processed box back into the original.
     if (inpaint_only_masked(req)) {
@@ -2446,9 +2429,9 @@ torch::Tensor MossPipeline::stage_hires_init(const GenerateParams& req, const to
     const auto sizes = impl_->sizes(req);
     // Interpolate the VAE's own 32-channel /8 latent (the batch norm is a
     // per-channel affine map, so it commutes), then patch again.
-    auto z32 = fb::interpolate(unpatch(base_latent.to(torch::kFloat32)), {sizes.hires_h * 2, sizes.hires_w * 2},
+    auto z32 = fb::interpolate(flux2_unpatch(base_latent.to(torch::kFloat32)), {sizes.hires_h * 2, sizes.hires_w * 2},
                                "bilinear");
-    auto z = patch(z32);
+    auto z = flux2_patch(z32);
     auto generator = make_job_generator(impl_->device,
         static_cast<std::uint64_t>(request_seed(req)) ^ 0x9E3779B97F4A7C15ULL);
     auto noise = fb::randn(fb::shape(z), generator, z.options());

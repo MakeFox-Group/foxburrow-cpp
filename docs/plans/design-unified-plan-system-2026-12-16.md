@@ -217,10 +217,44 @@ Rules for this list (owner, 2026-12-16):
   `multiple`); (L) a size-0 dense chain could fail the rebuild check (now empty_strided with the exact
   strides; row-major uses max(size, 1) as at::empty does); (NIT) stale comments. Verified at the build by an
   H3 and an SDXL hires job (their templates stay templated: no "exact_only" line).
-- [ ] **B10** h3_resource_plan.cpp:679 "H3 attention profile or window simulation". RESEARCH.
-- [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention (an experiment)". With P1's H3 step (E1: the window loop's
-  count follows F, a guard once H3's sizes are Dims).
-- [ ] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention (data-dependent kernels)". RESEARCH.
+- [x] **B10** h3_resource_plan.cpp:679 "H3 attention profile or window simulation". DECIDED (12-17): stays
+  on the exact tier, by design. RESEARCH: both are developer diagnostics (h3_attn_profile.hpp: the profile
+  samples 64 query rows of one block to report attention mass; the window simulation "exists to answer 'does
+  this wreck the video?', not to be fast"), switched by [minimax_h3] attn_profile / attn_window, off on every
+  burrow (read 12-17: glucose conf/foxburrow.ini, sucrose, maltose). Each diagnostic run sets its own knobs
+  (report block, window), so its key is new every time and a template would never be read again: the exact
+  tier is the designed home of a one-off key (§5.4). Kept: the key carries both switches, so a diagnostic
+  never shares a production key.
+- [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention". IN PROGRESS. P1's H3 step is done (every family is on
+  plan_stage, P1 status), so templating VDN is owed here. VDN is a trained replacement attention (vdn_dir
+  weights), configured off everywhere today, but it is a model feature that may serve production (E1).
+  DESIGN: H3VdnCtx's geometry (text_len, video_start, F, L, grid_h, grid_w) becomes plan::Dim (constants in a
+  real run); h3_vdn.cpp's window loop over F is a loop whose count is a guard (one template per F, the
+  frame count's own structure: per-frame windows are separate kernels); the VDN kernels' Meta branches
+  (h3_vdn_kernels.cu, E1) take their sizes from their tensors through fb:: (the .cu is not S1-parsed: kept
+  by review, §S1 note in CMakeLists).
+- [ ] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention". IN PROGRESS. Veda is ON in production-shaped
+  config on glucose (conf/foxburrow.ini: veda_models = minimax_h3_fl2va_pruned_w4a8_mixed_veda).
+  RESEARCH (h3_veda.cpp read in full 12-17): the "data-dependent kernels" note is wrong for allocations. No
+  allocation depends on tensor contents: every shape is a deterministic function of the geometry and the
+  bundle: the tile plan (VedaBundle::select: nearest log aspect ratio, rounded to 1e-3, then frames, then
+  padding), the references' least-padding tile shapes, the layout's tile counts (video, reference, global),
+  the padding slots P = n_tiles*128 - seq_len, the flags "some tile has padding" / "some tile is empty", and
+  per block of the selection the list width k_hi = split_budget(budget.per_row(real_tokens, n_cols)) (a
+  double budget: value * ceil(tokens/128)^2 / n_cols, floored). The decisions made in floating point are the
+  plan choice and k_hi (Q-E: "rewrite in integer arithmetic, or the exact tier").
+  DESIGN (better than both Q-E options): DERIVED SYMBOLS. The planner computes Veda's numbers per job in
+  plain code, with the SAME functions the run uses (no second implementation, no change to the reference's
+  float behaviour), and declares each as a size symbol, as the inpaint box is (B7): the plan's name, the tile
+  shapes and the two flags are key fields (structure); per tile shape n_video, n_ref, n_global and, per
+  selection block, the list width are symbols. In the trace the Veda context carries those Dims, the layout
+  is made on Meta at them (fb::empty), and the planning twins (pool, logits, select, attention; and
+  sage_attn_fp8_veda's Meta branch) take Dims. The head chunk loop (chunk_bytes / (slots * dim * bytes)) is
+  a floordiv of a constant by a formula and its count a guard. A rewrite into integers was rejected: Veda
+  is a port of a reference (selection.py, plans.py) whose choices the trained predictor expects; changing
+  them changes images. Prior art: PyTorch's unbacked/backed SymInts for data-derived sizes
+  (torch._dynamo "mark_dynamic" and size-oblivious guards) treat a size computed outside the graph as an
+  input symbol: the same idea.
 - [ ] **B13** ltx_resource_plan.cpp:146 and ltx_dit.cpp:1752 "LTX CUDA graph: the capture layout is the job's sizes".
   RESEARCH.
 - [ ] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". RESEARCH.

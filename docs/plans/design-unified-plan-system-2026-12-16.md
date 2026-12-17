@@ -1566,10 +1566,8 @@ Rules for this list (owner, 2026-12-16):
   disappears) kept on top. Research: no published tiler derives its tile edges from the picture size; ComfyUI's
   VAEDecodeTiled offers tile_size in 32 px steps, 64-4096, overlap cut to a quarter of the tile when too large
   [docs.comfy.org/built-in-nodes/VAEDecodeTiled]; Tiled VAE (multidiffusion-upscaler, ComfyUI-TiledDiffusion
-  tiled_vae.py, vae_optimize.py) picks from a fixed ladder per card memory (decoder 192/128/96/64 latent). The
-  powers of two lose nothing the fallback is for (it is used only below the breakpoints, where memory, not
-  work, decides); an upscaler's smallest edge becomes the power of two at or above its halo (at most 2x coarser,
-  inside the halo's own argument). The symbolic tile (one key per batch and card, the tile a symbol: TileAxis
+  tiled_vae.py, vae_optimize.py) picks from a fixed ladder per card memory (decoder 192/128/96/64 latent).  (The
+  ladder's final form is below, AUDITS 55-56.) The symbolic tile (one key per batch and card, the tile a symbol: TileAxis
   over Dims, ceildiv by an expression, which ExprPool supports) is the further step; not taken now because the
   key count is already a small fixed set and the feather masks read the tile length as a number
   (make_feather_1d). AUDITS 55-56 (Sonnet): powers of two from at most half the side are coarser than the

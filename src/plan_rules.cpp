@@ -181,18 +181,20 @@ void reduction(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
-// argmax/argmin(self, dim=None, keepdim=False): with no dim, the index into the flattened tensor (0-d); with
-// one, that dim removed (or kept as 1). Its contents are indices: the size is structure only.
+// argmax/argmin(self, dim=None, keepdim=False): ATen's meta function (ReduceOps.cpp, TORCH_META_FUNC(argmax))
+// is resize_reduction over the given dim, or over every dim when none is given: each reduced dim removed, or
+// kept as 1 with keepdim (so no dim and keepdim is the input's rank, all ones; no dim alone is 0-d). Its
+// contents are indices: the size is structure only.
 void argreduce(RuleCall& call) {
     const auto& in = call.layout(0).sizes;
+    const bool keepdim = call.input_count() > 2 && call.inputs[2].isBool() && call.inputs[2].toBool();
+    const auto reduced = call.has_integer(1)
+        ? static_cast<std::ptrdiff_t>(wrap_dim(call.integer(1), in.size())) : std::ptrdiff_t{-1};
     Shape out;
-    if (call.has_integer(1)) {
-        const auto d = static_cast<std::size_t>(wrap_dim(call.integer(1), in.size()));
-        const bool keepdim = call.input_count() > 2 && call.inputs[2].isBool() && call.inputs[2].toBool();
-        for (std::size_t k = 0; k < in.size(); ++k) {
-            if (k != d) out.push_back(in[k]);
-            else if (keepdim) out.push_back(Dim(1));
-        }
+    for (std::size_t k = 0; k < in.size(); ++k) {
+        const bool gone = reduced < 0 || static_cast<std::ptrdiff_t>(k) == reduced;
+        if (!gone) out.push_back(in[k]);
+        else if (keepdim) out.push_back(Dim(1));
     }
     if (out_alias(call, out)) return;
     call.result = {fresh(out, out_tensor(call))};

@@ -366,7 +366,8 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **A3** (build 662fb658, 12-17 targeted tests) SDXL text_encode: "no template: operator aten::argmax has no
   shape rule" (clip_g.cpp:164, the EOS position: input_ids.argmax(-1)); a regression of P1b's move of the
   CLIP planner onto templates. WRITTEN: plan_rules' argreduce for aten::argmax/argmin (no dim: 0-d; a dim:
-  removed, or 1 with keepdim). Verify with the next targeted run.
+  removed, or 1 with keepdim; no dim with keepdim keeps the rank as ones, as ATen's meta function
+  resize_reduction does over every dim). Verify with the next targeted run.
 - [ ] **A4** (same run) Evaluation time, first reading from GET /api/v1/plan (Remaining work 2): SDXL
   denoise_base 13 answers p50 117 ms / p99 119 ms; denoise_hires p50 2.1 / p99 60 ms; vae_decode 314
   answers p50 0.56 / p99 75 ms; tagger 5,040 p50 0.12 / p99 0.15 ms. Every targeted job is a new size, so

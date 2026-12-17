@@ -61,7 +61,7 @@ struct Flux2DiTStreamingSource {
     // Component the streamed blocks belong to (names their rings): captured by set_streaming_source, inside the
     // ComponentStore's WeightTenantScope (the session is built lazily, after that scope).
     std::string      tenant;
-    bool enabled() const { return host != nullptr || !file.empty(); }
+    bool enabled() const { return host != nullptr; }
 };
 
 // ---------------------------------------------------------------------------

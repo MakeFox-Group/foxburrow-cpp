@@ -796,16 +796,20 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (request.bindings.size() != request.symbols.size())
         throw std::logic_error("plan: " + request.key.op() + " binds " + std::to_string(request.bindings.size()) +
                                " values to " + std::to_string(request.symbols.size()) + " symbols");
+    // (a template answer's own evaluation time, preparation excluded -- what the 2 ms bar judges -- beside the
+    //  stage's whole planning time, which includes operator preparation and any verification trace)
+    double evaluation_ms = -1;
     const auto log = [&](std::string_view outcome) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        const auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f}", evaluation_ms) : std::string();
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
         if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||
              !request.memoize) && ms < 50.0)
-            spdlog::debug("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}", request.key.family(),
-                          request.key.op(), request.key.cuda_index(), request.detail, outcome, ms);
+            spdlog::debug("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}{}", request.key.family(),
+                          request.key.op(), request.key.cuda_index(), request.detail, outcome, ms, evaluated);
         else
-            spdlog::info("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}", request.key.family(),
-                         request.key.op(), request.key.cuda_index(), request.detail, outcome, ms);
+            spdlog::info("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}{}", request.key.family(),
+                         request.key.op(), request.key.cuda_index(), request.detail, outcome, ms, evaluated);
     };
 
     // An exact-tier request (not templated, or a binding outside its symbol's facts: S3's 0 and 1 included).
@@ -1005,6 +1009,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 ++cache.stats_.evaluations;
                 auto& record = cache.op_records_[timing_key];
                 record.answered.add(ms);
+                evaluation_ms = ms;
                 if (preparing > 0) record.preparation.add(preparing);
                 // (by phase; the uses' phase without the preparation, which is reported apart)
                 auto phases = r.phase_ms;

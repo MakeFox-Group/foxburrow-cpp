@@ -626,6 +626,14 @@ Rules for this list (owner, 2026-12-16):
   family on templates), the trainer's previews. Noted: a streamed stack's last `lookahead` passes issue
   no prefetch, so a depth over 4 (the tail's limit) compiles that stack exact; the replay's inline six
   levels hold today's deepest nesting (steps > UNet blocks > transformer blocks > chunks).
+  OPEN (12-17, owner asked): the SDXL denoise TRACE cost. Round 8, Glucose: a trace at 2-4 steps takes
+  150-200 ms; at 25 steps 1.17-1.40 s, and every template+verify answer at 25 steps the same (1.16-1.38 s,
+  16 sizes x 2 cards), because both record all 25 steps (Kept). The old planner: 9,133 s over 101,576
+  builds on Sucrose (about 90 ms each; one forward, and paid on every job). The new cost is paid per key
+  and per verified size, then 2-5 ms; but a recording that grows with the step count, and verification
+  traces at that price on each of a key's first sizes, are to be cut. To research: stop recording a Kept
+  repeat once its middle is proven (the passes after it priced from the proof, not run through the
+  recorder), and whether a verify answer can check against a shorter trace.
 
 #### B. Keys marked exact-only (each a lost template)
 

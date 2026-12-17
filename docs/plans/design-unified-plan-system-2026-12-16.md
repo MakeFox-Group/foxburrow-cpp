@@ -295,11 +295,24 @@ Rules for this list (owner, 2026-12-16):
   re-record one graph per distinct input shape while sharing memory accounting
   (docs.pytorch.org/docs/2.13/user_guide/torch_compiler/torch.compiler_cudagraph_trees.html): identity per
   shape, memory model shared, as here.
-- [ ] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". RESEARCH.
-- [ ] **B15** attention_plan.cpp:586 "empty attention is planned with plain sizes". RESEARCH.
-- [ ] **B16** (found 12-17) ltx_resource_plan.cpp ltx_image_encode ("the guide encode: one picture, exact"):
-  traced from fb::meta_like with plain sizes and never templated. RESEARCH: whether ltx_encode_guide is on Dims;
-  template it on the picture's sizes.
+- [x] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". WRITTEN 673b6ed3.
+  The backend is already the prepared operator's choice per evaluated geometry (its `choice` is compared at
+  evaluation, so a binding where Flash or Efficient is chosen is not served by a Math variant); only the
+  Meta execution read plain sizes. DESIGN: the query-tile loop is fb::plan_chunks over d.query_tokens with the
+  tile `min(stage query tile, query tokens)` as a formula (AttentionPlan keeps the requested tile beside the
+  prepared one); InPlace passes (each writes only into the output made before the loop: §5.2a lets an exact
+  plan count the settled middle passes), Kept when autograd records the softmax; the causal rows through a
+  new fb::arange(start, end) (both bounds stashed by position for the arange rule).
+- [x] **B15** attention_plan.cpp:586 "empty attention is planned with plain sizes". WRITTEN 673b6ed3: the zeros
+  at Dims (a zero token count is a key constant by S3, so the backend choice itself is structure).
+  check_templatable (both exact-tier fallbacks) removed, from the managed path and simulated_attention.
+- [x] **B16** (found 12-17) ltx_resource_plan.cpp ltx_image_encode ("the guide encode: one picture, exact").
+  WRITTEN f2476a51. ltx_encode_guide and the encoder (ltx_vae.cpp, S1-checked) were already on Dims; the
+  planner now traces at the picture's symbols (fb::meta_input; [1,1,3,H,W]: batch, frame, channels
+  structure) and sets templated. (It was exact-tier before, not unsound: the LTX planner defaults
+  templated=false.)
+  FOUND: the LTX DiT declared a single-stage job's base latent (blh, blw) as symbols of their own, equal to
+  lh, lw; the base pass reads blh, so lh/lw went unread. Now aliased (one symbol each); caught by C2 below.
 
 #### C. The compiler accepts a wrong template silently
 
@@ -318,6 +331,15 @@ Rules for this list (owner, 2026-12-16):
   all 29 frontend calls converted, rules for bicubic and the antialiased variants, and the S1 query refuses
   any other torch::nn::functional call and any stock frontend module forward except containers, SiLU,
   Dropout, Identity. Verified by the S1 check over the checked sources in the next build.
+
+- [x] **C2** (found 12-17, B16) A template that never reads a declared symbol is one job's sizes served to
+  every job of its key: an input traced at plain sizes (fb::meta_like where fb::meta_input was meant), or two
+  symbols of one value of which the trace reads one. Nothing refused it. WRITTEN f2476a51: PlanVariant::compile
+  walks every expression the template consumes (allocation sizes, repeat counts, use geometries, plan
+  fields, guards) and refuses (TemplateUnsupported: the key is served by exact traces, the reason naming the
+  symbol) when a declared symbol is unreached. A symbol reached only by a guard proved true is refused too
+  (sound but needless: the family should not declare it). The milestone tests read every
+  "declared but the trace never reads" reason and fix the family's declarations.
 
 #### D. Items earlier audits "accepted" (each is a defect to fix)
 

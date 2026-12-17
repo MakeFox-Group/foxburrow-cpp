@@ -143,7 +143,7 @@ thread_local PlanTrace* active_trace = nullptr;
 thread_local std::shared_ptr<PlanTrace::State> recording_state;
 
 // Shapes and scalars the Dim wrappers handed over (plan_rules.hpp), each for the operator it calls.
-struct StashedShape { std::string op; Shape shape; };
+struct StashedShape { std::string op; Shape shape; int position = -1; };
 struct StashedDim { std::string op; Dim dim; int position = -1; };
 thread_local std::vector<StashedShape> stashed_shapes;
 thread_local std::vector<StashedDim> stashed_dims;
@@ -759,8 +759,17 @@ std::vector<std::int64_t> RuleCall::integers(std::size_t i) const {
 // which of them the wrapper meant cannot be told: the trace makes no template rather than guess.
 Shape RuleCall::shape_argument(std::size_t i) {
     const auto values = integers(i);
+    // (a stash naming this argument is this argument's: no other argument's values matter)
     for (auto it = stashed_shapes.begin(); it != stashed_shapes.end(); ++it) {
-        if (it->op != op || !same_values(it->shape, values)) continue;
+        if (it->op != op || it->position != static_cast<int>(i)) continue;
+        if (!same_values(it->shape, values))
+            throw RuleUnsupported("the shape stashed for argument " + std::to_string(i) + " is not its value");
+        Shape s = std::move(it->shape);
+        stashed_shapes.erase(it);
+        return s;
+    }
+    for (auto it = stashed_shapes.begin(); it != stashed_shapes.end(); ++it) {
+        if (it->op != op || it->position >= 0 || !same_values(it->shape, values)) continue;
         for (std::size_t j = 0; j < inputs.size(); ++j) {
             if (j == i || !(inputs[j].isIntList() || inputs[j].isList())) continue;
             if (inputs[j].isIntList() && inputs[j].toIntVector() == values)
@@ -816,12 +825,12 @@ bool RuleCall::decide(const Dim& a, Relation rel, const Dim& b) { return compare
 PlanTracePause::PlanTracePause() : previous_(std::move(recording_state)) { recording_state.reset(); }
 PlanTracePause::~PlanTracePause() { recording_state = std::move(previous_); }
 
-void stash_shape(std::string_view op, const Shape& shape) {
+void stash_shape(std::string_view op, const Shape& shape, int position) {
     if (!recording_state) return;
     bool symbolic = false;
     for (const auto& d : shape) symbolic = symbolic || d.is_symbolic();
     if (!symbolic) return;
-    stashed_shapes.push_back({std::string(op), shape});
+    stashed_shapes.push_back({std::string(op), shape, position});
 }
 
 void stash_dim(std::string_view op, const Dim& dim, int position) {

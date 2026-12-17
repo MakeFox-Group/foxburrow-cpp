@@ -136,7 +136,8 @@ void PlanRequest::key_layout(std::string_view name, const at::Tensor& tensor) {
     for (std::size_t k = 0; k < layout.chain.size(); ++k) key.count(n + ".chain." + std::to_string(k), layout.chain[k]);
     for (std::size_t d = 0; d < layout.strides.size(); ++d)
         key.count(n + ".stride." + std::to_string(d) + ".how", static_cast<std::int64_t>(layout.strides[d].how))
-           .count(n + ".stride." + std::to_string(d), layout.strides[d].value);
+           .count(n + ".stride." + std::to_string(d), layout.strides[d].value)
+           .count(n + ".stride." + std::to_string(d) + ".of", layout.strides[d].of);
 }
 
 std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tensor& tensor,

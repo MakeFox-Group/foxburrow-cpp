@@ -10,12 +10,12 @@
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/weights.hpp"
-#include <c10/cuda/CUDAFunctions.h>
 
 #include <utility>
 #include <c10/core/StorageImpl.h>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -196,16 +196,30 @@ at::Tensor empty(const Shape& sizes, const at::TensorOptions& options) {
     return at::empty(traced_values(sizes), options);
 }
 
+namespace {
+thread_local const PlanInputArrival* current_arrival = nullptr;
+}
+
+PlanInputArrival::PlanInputArrival(const std::vector<at::Tensor>& inputs, const std::vector<at::Device>& devices)
+    : previous_(current_arrival) {
+    if (inputs.size() != devices.size()) throw std::logic_error("plan: every stage input needs its arrival device");
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+        if (inputs[i].defined()) arrivals_.emplace_back(inputs[i].unsafeGetTensorImpl(), devices[i]);
+    current_arrival = this;
+}
+PlanInputArrival::~PlanInputArrival() { current_arrival = previous_; }
+
 InputLayout input_layout(const at::Tensor& t) {
     using How = InputLayout::How;
     InputLayout layout;
-    // An input on another card arrives as tensor_transfer's contiguous copy (it normalises a strided source
-    // before the peer copy): its layout on the card planned for (the planning thread's current device,
-    // Stage::resource_plans_for_inputs' guard) is row-major.
-    if (t.is_cuda() && t.get_device() != c10::cuda::current_device()) return layout;
-    // A host input reaches the card through transfer_prepared_tensor (or Tensor::to, preserve_format): a dense,
-    // non-overlapping layout keeps its strides, any other arrives row-major.
-    if (t.is_cpu() && !t.is_non_overlapping_and_dense()) return layout;
+    // (the layout it arrives in: copy_stage_tensor's rule, see the header)
+    std::optional<at::Device> destination;
+    for (auto* scope = current_arrival; scope && !destination; scope = scope->previous_)
+        for (const auto& [impl, device] : scope->arrivals_)
+            if (impl == t.unsafeGetTensorImpl()) { destination = device; break; }
+    if (!destination && t.is_cpu()) destination = at::Device(at::kCUDA);   // (a CPU-prepared input)
+    // (moved: a card's tensor arrives contiguous; a host tensor keeps a dense layout, else row-major)
+    if (destination && *destination != t.device() && (t.is_cuda() || !t.is_non_overlapping_and_dense())) return layout;
     const auto sizes = t.sizes();
     const auto strides = t.strides();
     const auto rank = static_cast<std::int64_t>(sizes.size());
@@ -215,6 +229,7 @@ InputLayout input_layout(const at::Tensor& t) {
         layout.contiguous = layout.contiguous && strides[d] == row_major;
         row_major *= std::max<std::int64_t>(sizes[d], 1);
     }
+    if (layout.contiguous) return layout;
     for (std::int64_t d = 0; d < rank; ++d)
         if (sizes[d] > 1) layout.chain.push_back(d);
     std::stable_sort(layout.chain.begin(), layout.chain.end(),
@@ -223,21 +238,27 @@ InputLayout input_layout(const at::Tensor& t) {
     for (auto k = n; k-- > 0;) {
         const auto d = layout.chain[k];
         auto& out = layout.strides[static_cast<std::size_t>(d)];
-        out = {How::constant, strides[d]};
+        out = {How::constant, strides[d], -1};
         if (k + 1 == n) continue;
         const auto inner = layout.chain[k + 1];
-        if (strides[d] == sizes[inner] * strides[inner]) out = {How::next, 0};
-        else if (strides[inner] > 0 && strides[d] % strides[inner] == 0) out = {How::multiple, strides[d] / strides[inner]};
+        if (strides[d] == sizes[inner] * strides[inner]) out = {How::next, 0, -1};
+        else if (strides[inner] > 0 && strides[d] % strides[inner] == 0) out = {How::multiple, strides[d] / strides[inner], -1};
     }
     for (std::int64_t d = 0; d < rank; ++d) {
         if (sizes[d] > 1) continue;
         auto& out = layout.strides[static_cast<std::size_t>(d)];
-        out = {How::constant, strides[d]};
-        // (the innermost match wins: the candidate the producer's own row-major or permuted layout gives)
-        for (auto k = n; k-- > 0;) {
+        out = {How::constant, strides[d], -1};
+        // (the innermost exact match wins: the candidate the producer's own row-major or permuted layout gives)
+        bool found = false;
+        for (auto k = n; k-- > 0 && !found;) {
             const auto c = layout.chain[k];
-            if (strides[d] == strides[c]) { out = {How::same, c}; break; }
-            if (strides[d] == sizes[c] * strides[c]) { out = {How::outer, c}; break; }
+            if (strides[d] == strides[c]) { out = {How::same, 0, c}; found = true; }
+            else if (strides[d] == sizes[c] * strides[c]) { out = {How::outer, 0, c}; found = true; }
+        }
+        // (else a whole multiple of the outermost chain stride that divides it: the smallest constant)
+        for (std::size_t k = 0; k < n && !found; ++k) {
+            const auto c = layout.chain[k];
+            if (strides[c] > 0 && strides[d] % strides[c] == 0) { out = {How::multiple, strides[d] / strides[c], c}; found = true; }
         }
     }
     return layout;
@@ -261,14 +282,16 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
                    : Dim(s.value);
     }
     for (std::size_t d = 0; d < sizes.size(); ++d) {
+        if (sizes[d].traced_value() > 1) continue;
         const auto& s = layout.strides[d];
-        const auto c = static_cast<std::size_t>(s.value);
-        if (s.how == How::same) strides[d] = strides[c];
-        else if (s.how == How::outer) strides[d] = sizes[c] * strides[c];
-        else if (sizes[d].traced_value() <= 1) strides[d] = Dim(s.value);
+        const auto c = static_cast<std::size_t>(s.of);
+        strides[d] = s.how == How::same ? strides[c]
+                   : s.how == How::outer ? sizes[c] * strides[c]
+                   : s.how == How::multiple ? Dim(s.value) * strides[c]
+                   : Dim(s.value);
     }
-    stash_all({"aten::empty_strided"}, sizes);
-    stash_all({"aten::empty_strided"}, strides);
+    stash_shape("aten::empty_strided", sizes, 0);
+    stash_shape("aten::empty_strided", strides, 1);
     auto out = at::empty_strided(traced_values(sizes), traced_values(strides), options);
     if (out.strides() != like.strides())
         throw std::logic_error("plan: a rebuilt input's strides do not match the job's tensor");

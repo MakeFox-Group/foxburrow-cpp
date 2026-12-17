@@ -69,7 +69,9 @@ void apply_rule(RuleCall& call);
 // which reads them where its integer list or integer argument has their values. Cleared when the outermost
 // operator ends. A Dim stashed with its argument `position` (the wrapper knows it: narrow's start is argument 2)
 // is read only there, whatever other arguments share its value (narrow's start equal to its length or dim).
-void stash_shape(std::string_view op, const Shape& shape);
+// `position`: the argument the shape is (two shape arguments of equal values are then told apart); -1: matched
+// by its values.
+void stash_shape(std::string_view op, const Shape& shape, int position = -1);
 void stash_dim(std::string_view op, const Dim& dim, int position = -1);
 void clear_stash() noexcept;
 

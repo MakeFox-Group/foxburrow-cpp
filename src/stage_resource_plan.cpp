@@ -1,4 +1,5 @@
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/model_base.hpp"
@@ -405,6 +406,10 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     TORCH_CHECK(attach_cuda_thread(card.cuda_index()), "could not query stage planning CUDA context");
     const c10::cuda::CUDAGuard device(card.device());
     C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
+    // (each input's layout as it arrives on this stage's device: fb::input_layout)
+    std::vector<at::Device> arrival;
+    for (std::size_t i = 0; i < inputs.size(); ++i) arrival.push_back(input_device(card, i));
+    const fb::PlanInputArrival arriving(inputs, arrival);
     auto plans = [&] {
         if (PlanNoTraceScope::active()) {
             // (each key the plan cache no longer remembers answered from this card's book, if a worker built

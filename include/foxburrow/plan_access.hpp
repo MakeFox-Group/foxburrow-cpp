@@ -72,24 +72,45 @@ at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor randn(const Shape& sizes, at::Generator generator, const at::TensorOptions& options);
 at::Tensor arange(const Dim& end, const at::TensorOptions& options);
 // How a plan input's strides follow from its sizes (the one rule PlanRequest::tensor / key_layout key and
-// meta_input rebuilds). The dimensions of size above 1 form a chain, ordered from the largest stride to the
-// smallest (ties keep the dimensions' order). Walking it from the innermost, each stride is: `next`, the inner
-// chain dimension's size times its stride (row-major, a channels-last picture, a transposed producer's output:
-// formulas of the sizes); else `multiple`, a whole constant multiple of the inner stride (the channel slice of
-// a larger producer: the producer's extent is the constant, the sizes stay symbols); else a `constant` (the
-// innermost stride, a broadcast 0, a crop of a larger picture's rows). A size-1 dimension's stride is `same` as
-// a chain dimension's, or `outer` (that dimension's size times its stride), or a constant. This follows
-// PyTorch's ShapeEnv._compute_symbolic_stride, which matches each stride against the candidates size x stride
-// of the dimensions already placed and gives any other stride a fresh symbol; a fresh symbol here is a key
-// constant (or a constant multiple), since it is the producer's structure, not the job's size.
+// meta_input rebuilds), in the layout the input ARRIVES in on its stage's device (copy_stage_tensor: an input
+// already there keeps its layout; a card's tensor moved elsewhere is made contiguous first; a host tensor
+// moved to a card goes through transfer_prepared_tensor, which keeps a dense layout's strides and makes any
+// other row-major). A stage input's destination is its Stage::input_device (PlanInputArrival); a host tensor
+// that is no stage input is a CPU-prepared input, which reaches its card through transfer_prepared_tensor.
+//
+// The dimensions of size above 1 form a chain, ordered from the largest stride to the smallest (ties keep the
+// dimensions' order). Walking it from the innermost, each stride is: `next`, the inner chain dimension's size
+// times its stride (row-major, a channels-last picture, a transposed producer's output: formulas of the
+// sizes); else `multiple`, a whole constant multiple of the inner stride (the channel slice of a larger
+// producer: its extent is the constant, the sizes stay symbols); else a `constant` (the innermost stride, a
+// broadcast 0, a crop of a larger picture's rows). A size-1 dimension's stride is `same` as, `outer` of, or a
+// `multiple` of a chain dimension's (`of`), else a constant. This follows PyTorch's
+// ShapeEnv._compute_symbolic_stride, which matches each stride against the candidates size x stride of the
+// dimensions already placed and gives any other stride a fresh symbol; a fresh symbol here is a key constant
+// (or a constant multiple), since it is the producer's structure, not the job's size.
 struct InputLayout {
     enum class How : std::int64_t { constant, next, multiple, same, outer };
-    struct Stride { How how = How::constant; std::int64_t value = 0; };   // constant/multiple: the number; same/outer: the dimension
-    // exactly row-major, size-1 dimensions included (fb::empty's strides); also how an input on another card
-    // (tensor_transfer's contiguous copy) or a non-dense host input (transfer_prepared_tensor) arrives
-    bool contiguous = true;
+    struct Stride {
+        How how = How::constant;
+        std::int64_t value = 0;   // constant: the stride; multiple: the factor
+        std::int64_t of = -1;     // a size-1 dimension's same/outer/multiple: the chain dimension
+    };
+    bool contiguous = true;                 // exactly row-major as it arrives (fb::empty's strides)
     std::vector<std::int64_t> chain{};      // outer to inner
     std::vector<Stride> strides{};          // per dimension
+};
+// The stage boundary: while it lives, each of `inputs` arrives on `devices[i]` (Stage::input_device), for
+// input_layout. Stage::resource_plans_for_inputs opens it around its planner.
+class PlanInputArrival {
+public:
+    PlanInputArrival(const std::vector<at::Tensor>& inputs, const std::vector<at::Device>& devices);
+    ~PlanInputArrival();
+    PlanInputArrival(const PlanInputArrival&) = delete;
+    PlanInputArrival& operator=(const PlanInputArrival&) = delete;
+private:
+    std::vector<std::pair<const void*, at::Device>> arrivals_;
+    const PlanInputArrival* previous_;
+    friend InputLayout input_layout(const at::Tensor& t);
 };
 InputLayout input_layout(const at::Tensor& t);
 // A plan's input: a Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside a trace)

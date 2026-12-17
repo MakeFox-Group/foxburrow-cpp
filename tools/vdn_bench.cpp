@@ -17,6 +17,7 @@
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/h3_vdn_kernels.hpp"
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weight_source.hpp"
 
@@ -331,13 +332,13 @@ int main(int argc, char** argv) {
                 auto w_fp8 = (w.to(torch::kFloat32) / w_scale).to(torch::kFloat8_e4m3fn).contiguous();
                 time("to_out bf16 matmul", [&] { auto r = torch::matmul(x, w.t()); });
                 time("to_out fp8_scaled_linear", [&] { auto r = fp8::fp8_scaled_linear(x, w_fp8, w_scale, {}); });
-                time("  x dynamic quant only", [&] { auto q = fp8::dynamic_quant_bf16_to_fp8(x); });
-                auto q = fp8::dynamic_quant_bf16_to_fp8(x);
+                time("  x dynamic quant only", [&] { auto q = fp8::quantize_dynamic(x); });
+                auto q = fp8::quantize_dynamic(x);
                 auto ws1 = w_scale.reshape({1});
                 time("  _scaled_mm fast_accum", [&] {
-                    auto r = at::_scaled_mm(q.x_fp8, w_fp8.t(), q.x_scale, ws1, std::nullopt, std::nullopt, torch::kBFloat16, true); });
+                    auto r = at::_scaled_mm(q.x_fp8, w_fp8.t(), q.scale, ws1, std::nullopt, std::nullopt, torch::kBFloat16, true); });
                 time("  _scaled_mm slow_accum", [&] {
-                    auto r = at::_scaled_mm(q.x_fp8, w_fp8.t(), q.x_scale, ws1, std::nullopt, std::nullopt, torch::kBFloat16, false); });
+                    auto r = at::_scaled_mm(q.x_fp8, w_fp8.t(), q.scale, ws1, std::nullopt, std::nullopt, torch::kBFloat16, false); });
                 // window kernel feed: [S,H,d] -> [1,H,S,d] transposes x3 + output back
                 auto qs = torch::randn({M + 1600, H, d}, bf);
                 time("3x [S,H,d]->[1,H,S,d] copy", [&] {

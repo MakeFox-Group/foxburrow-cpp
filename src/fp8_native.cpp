@@ -3,6 +3,7 @@
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/fp8_quant.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/BlasBackend.h>
 #include <ATen/ops/_scaled_mm_v2.h>
@@ -63,16 +64,13 @@ bool has_fp8_tensorcores(torch::Device device) {
     return device_supports_fp8(device.index());
 }
 
-QuantizedInput dynamic_quant_bf16_to_fp8(const at::Tensor& x_bf16) {
-    // Per-tensor activation quant on the FUSED device kernels (fp8_quant.cu:
-    // one abs-max reduction, one quantise pass, scale on device, no host
-    // sync). The eager spelling this replaced -- to(fp32), abs().amax(),
-    // divide, clamp, cast -- walked an fp32 copy of the activation five times:
-    // 5.5 ms for a [30k, 7168] bf16 input against the GEMM's own 3 ms.
-    const int64_t K = x_bf16.size(-1);
-    auto x_flat = x_bf16.reshape({-1, K}).contiguous();     // (M, K) bf16
-    auto q = quantize_dynamic(x_flat);
-    return { q.x_fp8, q.scale };
+at::Tensor scaled_gemm(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w_fp8,
+                       const at::Tensor& w_scale, const std::optional<at::Tensor>& bias,
+                       c10::ScalarType out_dtype) {
+    if (x_fp8.is_meta())
+        return fb::empty({fb::dim(x_fp8, 0), fb::weight_sizes(w_fp8)[0]}, x_fp8.options().dtype(out_dtype));
+    return at::_scaled_mm(x_fp8, w_fp8.t(), x_scale, w_scale, bias, /*scale_result=*/std::nullopt, out_dtype,
+                          /*use_fast_accum=*/kFp8FastAccum);
 }
 
 at::Tensor fp8_scaled_linear(const at::Tensor& x_bf16,
@@ -80,53 +78,25 @@ at::Tensor fp8_scaled_linear(const at::Tensor& x_bf16,
                              const at::Tensor& w_scale,
                              const at::Tensor& bias)
 {
-    TORCH_CHECK(x_bf16.dim() >= 2,
-                "fp8_scaled_linear: input must have rank ≥ 2 (..., K)");
-    TORCH_CHECK(w_fp8.dim() == 2,
-                "fp8_scaled_linear: weight must be 2-D (N, K)");
+    TORCH_CHECK(x_bf16.dim() >= 2, "fp8_scaled_linear: input must have rank >= 2 (..., K)");
+    TORCH_CHECK(w_fp8.dim() == 2, "fp8_scaled_linear: weight must be 2-D (N, K)");
     TORCH_CHECK(w_scale.defined() && w_scale.numel() == 1,
                 "fp8_scaled_linear: weight_scale must be scalar per-tensor");
-
-    const auto orig_sizes = x_bf16.sizes().vec();
-    const int64_t K = orig_sizes.back();
-    const int64_t N = w_fp8.size(0);
-    TORCH_CHECK(w_fp8.size(1) == K,
-                "fp8_scaled_linear: weight in-dim must match input last dim");
-
-    auto quant = dynamic_quant_bf16_to_fp8(x_bf16);  // (M, K) fp8, (M, 1) fp32
-
-    // _scaled_mm expects the SECOND operand in column-major layout.
-    // weight is stored as (N, K) row-major → weight.t() is (K, N) with
-    // strides (1, K), which IS column-major. No copy.
-    auto w_t = w_fp8.t();
-
-    // Per-tensor weight scale fed as a 1-element fp32 tensor.
-    auto w_scale_f32 = w_scale.to(torch::kFloat32).reshape({1});
-
-    // bias may be undefined (no-bias projection) or empty (libtorch's
-    // "registered but unset" sentinel for our LinearImpl). Treat both
-    // as no-bias.
+    const auto w_sizes = fb::weight_sizes(w_fp8);
+    const int64_t K = fb::raw_size(x_bf16, -1);   // (the layer's width: a constant)
+    TORCH_CHECK(w_sizes[1] == K, "fp8_scaled_linear: weight in-dim must match input last dim");
+    // Per-tensor activation quant on the fused device kernels (fp8_quant.cu: one abs-max reduction, one
+    // quantise pass, scale on device, no host sync).
+    const auto quant = quantize_dynamic(fb::gemm_rows(x_bf16, K));
+    // bias may be undefined (no-bias projection) or empty (LinearImpl's "registered but unset"): no bias.
     std::optional<at::Tensor> bias_opt;
-    if (bias.defined() && bias.numel() > 0) {
-        bias_opt = bias.scalar_type() == torch::kBFloat16
-            ? bias : bias.to(torch::kBFloat16);
-    }
-
-    auto out = at::_scaled_mm(
-        quant.x_fp8,                       // (M, K) fp8 row-major
-        w_t,                               // (K, N) fp8 col-major
-        quant.x_scale,                     // (1,) fp32 per-tensor activation scale
-        w_scale_f32,                       // (1,) fp32 per-tensor weight scale
-        bias_opt,
-        /*scale_result=*/std::nullopt,
-        /*out_dtype=*/torch::kBFloat16,
-        /*use_fast_accum=*/false);
-
-    // Restore original leading dims.
-    auto out_sizes = orig_sizes;
-    TORCH_CHECK(!out_sizes.empty(), "fp8 linear: input has no dimensions");
-    out_sizes.back() = N;
-    return out.reshape(out_sizes);
+    if (bias.defined() && fb::weight_bytes(bias) > 0)
+        bias_opt = bias.scalar_type() == torch::kBFloat16 ? bias : bias.to(torch::kBFloat16);
+    const auto out = scaled_gemm(quant.x_fp8, quant.scale, w_fp8, w_scale.to(torch::kFloat32).reshape({1}),
+                                 bias_opt, torch::kBFloat16);
+    auto out_sizes = fb::shape(x_bf16);
+    out_sizes.back() = w_sizes[0];
+    return fb::reshape(out, out_sizes);
 }
 
 // MXFP8 helpers were removed 2026-05-22 — see fp8_native.hpp for the

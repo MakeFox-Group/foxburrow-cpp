@@ -512,12 +512,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 const bool has_bias = bias.defined() && fb::weight_bytes(bias) > 0;
                 std::optional<at::Tensor> bias_opt;
                 if (has_bias && !per_ch) bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
-                auto sizes_out = fb::shape(q.x_fp8);
-                sizes_out.back() = fb::weight_sizes(weight_fp8)[0];
-                at::Tensor out2 = q.x_fp8.is_meta()
-                    ? fb::empty(sizes_out, q.x_fp8.options().dtype(work_dt))
-                    : at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.scale, w_scale_f32, bias_opt, std::nullopt,
-                                     work_dt, /*use_fast_accum=*/kFp8FastAccum);
+                at::Tensor out2 = foxburrow::fp8::scaled_gemm(q.x_fp8, q.scale, weight_fp8, w_scale_f32, bias_opt,
+                                                              work_dt);
                 if (per_ch) {
                     const auto r = (weight_scale_res.scalar_type() == work_dt
                                         ? weight_scale_res : weight_scale_res.to(work_dt)).reshape({1, -1});
@@ -955,7 +951,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (fused) {
             // done in the epilogue
         } else if (q.x_fp8.is_meta()) {
-            out2 = fb::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
+            out2 = foxburrow::fp8::scaled_gemm(q.x_fp8, q.x_scale, weight_fp8, w_scale_f32, bias_opt, work_dt);
             // (The real fused GEGLU allocates its |max| too: the plan declares it.)
             if (geglu && geglu_amax) *geglu_amax = at::empty({1}, q.x_fp8.options().dtype(torch::kFloat));
         } else if (poison) {
@@ -965,10 +961,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                                w_scale_f32, bias_opt, std::nullopt, work_dt,
                                /*use_fast_accum=*/kFp8FastAccum);
         } else {
-            out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
-                                  w_scale_f32,
-                                  bias_opt, std::nullopt, work_dt,
-                                  /*use_fast_accum=*/kFp8FastAccum);
+            out2 = foxburrow::fp8::scaled_gemm(q.x_fp8, q.x_scale, weight_fp8, w_scale_f32, bias_opt, work_dt);
         }
         if (per_ch) {
             auto r = weight_scale_res.scalar_type() == work_dt

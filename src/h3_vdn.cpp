@@ -16,6 +16,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <utility>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
@@ -56,9 +57,12 @@ torch::Tensor inv_i_plus_a(const torch::Tensor& A32) {
         // full-size working clone of the factor, freed on return; its info vector lives on the host. The same
         // two device allocations here (a single matrix goes to cuSOLVER: the clone then over-counts it by one
         // matrix, never under).
-        const auto sizes = fb::shape(chol);
-        auto result = fb::empty(sizes, chol.options());
-        { const auto working = fb::empty(sizes, chol.options()); }
+        // (column-major, as cholesky_inverse_out_info restrides its result: the matrices' last two sizes swapped
+        // and transposed back; the working clone is cloneBatchedColumnMajor's, the same layout)
+        auto sizes = fb::shape(chol);
+        std::swap(sizes[sizes.size() - 1], sizes[sizes.size() - 2]);
+        auto result = fb::empty(sizes, chol.options()).transpose(-1, -2);
+        { const auto working = fb::empty(sizes, chol.options()).transpose(-1, -2); }
         return result;
     }
     return torch::cholesky_inverse(chol, /*upper=*/false);

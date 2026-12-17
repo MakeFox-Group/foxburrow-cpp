@@ -155,6 +155,8 @@ std::vector<Case> cases() {
         {"sum", [](auto& x) { return x.sum({1}); }}, {"sum_keep", [](auto& x) { return x.sum({0, 2}, true); }},
         {"sum_all", [](auto& x) { return x.sum(); }}, {"mean", [](auto& x) { return x.mean({-1}); }},
         {"mean_keep", [](auto& x) { return x.mean({1}, true); }},
+        {"sum_none_keep", [](auto& x) { return at::sum(x, at::OptionalIntArrayRef{}, true); }},
+        {"sum_dtype", [](auto& x) { return at::sum(x, at::kFloat); }},
         {"amax_all", [](auto& x) { return x.amax(); }}, {"amax_keep", [](auto& x) { return x.amax({1}, true); }},
         {"vector_norm", [](auto& x) { return at::linalg_vector_norm(x, 2, {-1}, true, at::kFloat); }},
         {"vector_norm_all", [](auto& x) { return at::linalg_vector_norm(x); }},
@@ -240,6 +242,12 @@ std::vector<Case> cases() {
     c.push_back({"baddbmm_out", abc, [](D d) -> T {
         auto out = in({d[0], d[1], d[1]});
         return {at::baddbmm_out(out, in({d[1], d[1]}), in({d[0], d[1], d[2]}), in({d[0], d[2], d[1]}))}; }});
+    c.push_back({"baddbmm_out_self", abc, [](D d) -> T {
+        auto out = in({d[0], d[1], d[1]});
+        return {at::baddbmm_out(out, out, in({d[0], d[1], d[2]}), in({d[0], d[2], d[1]}))}; }});
+    c.push_back({"linalg_cholesky_2d", abc, [](D d) -> T {
+        return {fb::expand(at::linalg_cholesky(at::eye(6, kF)), {d[0], 6, 6})}; }});
+    c.push_back({"eye_m", abc, [](D d) -> T { return {fb::expand(at::eye(5, 3, kF), {d[0], 5, 3})}; }});
     c.push_back({"linalg_cholesky", abc, [](D d) -> T { return {at::linalg_cholesky(in({d[0], d[1], d[1]}))}; }});
     c.push_back({"eye_expand", abc, [](D d) -> T { return {fb::expand(at::eye(5, kF), {d[0], 5, 5})}; }});
     c.push_back({"addmm", abc, [](D d) -> T { return {at::addmm(in({d[2]}), in({d[0], d[1]}), in({d[1], d[2]}))}; }});
@@ -587,9 +595,10 @@ void check_safety() {
         plan::PlanTrace trace("safety:no_rule", 64, false);
         const auto n = trace.declare({"n", 2, 64}, 6);
         auto x = fb::empty({n, 4}, kF);
-        try { (void)at::cumsum(x, 0); } catch (const std::exception&) {}
+        // (erf: a structured operator with a stock Meta kernel and, on purpose, no plan rule: none is called)
+        try { (void)at::erf(x); } catch (const std::exception&) {}
         ++checks;
-        if (trace.failure().empty()) fail("safety: an operator with no rule (aten::cumsum) left the trace templatable");
+        if (trace.failure().empty()) fail("safety: an operator with no rule (aten::erf) left the trace templatable");
     }
     // (c) A size read as a plain number is a guard a different binding fails, and the template refuses it.
     for (const bool through_value : {false, true}) {

@@ -53,11 +53,13 @@ bool has_fp8_tensorcores(torch::Device device);
 // can have very different magnitudes across tokens, and a single per-
 // tensor scale would clip the high-magnitude rows or under-utilise
 // the e4m3 range for low-magnitude ones.
-struct QuantizedInput {
-    at::Tensor x_fp8;
-    at::Tensor x_scale;
-};
-QuantizedInput dynamic_quant_bf16_to_fp8(const at::Tensor& x_bf16);
+// The one fp8 GEMM every native fp8 linear runs (LinearImpl's promoted and recorded paths, fp8_scaled_linear):
+// out[M, N] = (x_fp8 * x_scale) @ (w_fp8 * w_scale)^T (+ bias) in out_dtype, through _scaled_mm (w_fp8 (N, K)
+// row-major: its .t() is the column-major second operand, no copy). On a Meta x (a plan's trace) the same
+// [M, N] result is made and nothing runs (_scaled_mm has no Meta kernel). w_scale: (1,) fp32.
+at::Tensor scaled_gemm(const at::Tensor& x_fp8, const at::Tensor& x_scale, const at::Tensor& w_fp8,
+                       const at::Tensor& w_scale, const std::optional<at::Tensor>& bias,
+                       c10::ScalarType out_dtype);
 
 // Native fp8 linear forward — replacement for at::linear when the
 // weight is stored as fp8 + per-tensor scale.

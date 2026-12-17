@@ -3,6 +3,7 @@
 #include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/lru_map.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weights.hpp"
@@ -122,15 +123,27 @@ PlanSize PlanRequest::size(std::string_view name, std::int64_t value, std::int64
     return PlanSize{static_cast<std::int32_t>(symbols.size() - 1), value};
 }
 
+void PlanRequest::key_layout(std::string_view name, const at::Tensor& tensor) {
+    const std::string n(name);
+    key.flag(n + ".defined", tensor.defined());
+    if (!tensor.defined()) return;
+    key.count(n + ".dtype", static_cast<std::int64_t>(tensor.scalar_type()));
+    key.count(n + ".rank", tensor.dim());
+    // (how its strides follow from its sizes: fb::meta_input rebuilds the same layout from the same rule)
+    const auto layout = fb::input_layout(tensor);
+    key.count(n + ".layout", static_cast<std::int64_t>(layout.kind));
+    for (std::size_t d = 0; d < layout.order.size(); ++d)
+        key.count(n + ".order." + std::to_string(d), layout.order[d]);
+    for (std::size_t d = 0; d < layout.strides.size(); ++d)
+        key.count(n + ".stride." + std::to_string(d), layout.strides[d]);
+}
+
 std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tensor& tensor,
                                           std::initializer_list<std::int64_t> key_dims) {
     std::vector<PlanSize> out;
     const std::string n(name);
-    key.flag(n + ".defined", tensor.defined());
+    key_layout(name, tensor);
     if (!tensor.defined()) return out;
-    key.count(n + ".dtype", static_cast<std::int64_t>(tensor.scalar_type()));
-    key.count(n + ".rank", tensor.dim());
-    key.flag(n + ".contiguous", tensor.is_contiguous());
     for (std::int64_t d = 0; d < tensor.dim(); ++d) {
         const auto dim_name = n + "." + std::to_string(d);
         if (std::find(key_dims.begin(), key_dims.end(), d) != key_dims.end()) {
@@ -140,16 +153,6 @@ std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tenso
             out.push_back(size(dim_name, tensor.size(d)));
         }
     }
-    return out;
-}
-
-std::vector<PlanSize> PlanRequest::strided_tensor(std::string_view name, const at::Tensor& tensor,
-                                                  std::initializer_list<std::int64_t> key_dims) {
-    auto out = (*this).tensor(name, tensor, key_dims);
-    if (!tensor.defined()) return out;
-    if (!tensor.is_contiguous())
-        for (std::int64_t d = 0; d < tensor.dim(); ++d)
-            key.count(std::string(name) + ".stride." + std::to_string(d), tensor.stride(d));
     return out;
 }
 

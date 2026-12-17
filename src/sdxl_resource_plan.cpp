@@ -252,9 +252,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             std::vector<plan::PlanSize> source_sizes;
             if (source.defined()) {
                 // ([1, C, H, W]: the batch and the channels are structure)
-                source_sizes = plan_request.strided_tensor("source", source, {0, 1});
-                // (a strided source is traced with its strides, which pick the convolution's memory format; a
-                // non-local decode latent is traced contiguous, as transport delivers it, so for it this over-keys)
+                // (its layout is keyed and rebuilt by fb::meta_input: a strided source's strides pick the
+                // convolution's memory format)
+                source_sizes = plan_request.tensor("source", source, {0, 1});
             }
             // (templated: the tiled VAE is on TileAxis, every size a formula of the width and height)
             plan_request.templated = true;
@@ -280,15 +280,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 MetaAllocationTraceScope trace(512, true);
                 torch::Tensor output;
                 // (the inputs at the job's symbols: fb::meta_input checks them against the job's tensor)
-                const auto source_meta = [&] {
-                    // (a decode latent from another card arrives contiguous: cross-card transport normalises a strided
-                    // tensor before the copy, tensor_transfer.cpp)
-                    if (fb::is_contiguous(source) || (!encode && !local))
-                        return fb::meta_input(source, plan::dims_of(source_sizes, symbols));
-                    // (a strided local source: its strides follow the producer's layout, not this key's symbols)
-                    fb::exact_only("a non-contiguous SDXL VAE source");
-                    return fb::meta_like(source);
-                };
+                const auto source_meta = [&] { return fb::meta_input(source, plan::dims_of(source_sizes, symbols)); };
                 if (encode) {
                     const auto input = source_prepared_pixels
                         ? source_meta().to(prepared.inference_dtype)

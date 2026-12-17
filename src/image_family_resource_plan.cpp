@@ -250,7 +250,7 @@ void key_anima_image(plan::PlanRequest& request, const PreparedAnimaImage* image
                                        std::pair{"anima_image.cropped", &image->cropped},
                                        std::pair{"anima_image.mask_original", &image->mask_original},
                                        std::pair{"anima_image.mask_cropped", &image->mask_cropped}})
-        (void)request.strided_tensor(name, *tensor);
+        (void)request.tensor(name, *tensor);
 }
 // The stage's model reference: the builders name it in their component keys. (The label is the requesting
 // checkpoint's name: free text, its digest.)
@@ -573,7 +573,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (!image_template.templated) {
         key.count("width", width).count("height", height);
         for (std::size_t i = 0; i < inputs.size(); ++i)
-            (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
+            (void)plan_request.tensor("input." + std::to_string(i), inputs[i]);
     }
     // The trace's Meta inputs and the family's sizes in its symbols (a templated op), else copies of the inputs.
     const auto trace_inputs = [&](std::span<const plan::Dim> symbols) {

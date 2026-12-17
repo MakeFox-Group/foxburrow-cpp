@@ -194,10 +194,61 @@ at::Tensor empty(const Shape& sizes, const at::TensorOptions& options) {
     return at::empty(traced_values(sizes), options);
 }
 
+InputLayout input_layout(const at::Tensor& t) {
+    InputLayout layout;
+    if (t.is_contiguous()) return layout;
+    const auto sizes = t.sizes();
+    const auto strides = t.strides();
+    const auto rank = static_cast<std::int64_t>(sizes.size());
+    std::vector<std::int64_t> order(static_cast<std::size_t>(rank));
+    for (std::int64_t d = 0; d < rank; ++d) order[static_cast<std::size_t>(d)] = d;
+    // (ties, as size-1 dimensions give, keep the dimensions' own order: the rebuilt strides are compared below)
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::int64_t a, std::int64_t b) { return strides[a] > strides[b]; });
+    bool dense = true;
+    std::int64_t running = 1;
+    for (auto k = rank; k-- > 0;) {
+        const auto d = order[static_cast<std::size_t>(k)];
+        dense = dense && strides[d] == running;
+        running *= sizes[d];
+    }
+    if (dense) {
+        layout.kind = InputLayout::Kind::permuted;
+        layout.order = std::move(order);
+    } else {
+        layout.kind = InputLayout::Kind::strided;
+        layout.strides = strides.vec();
+    }
+    return layout;
+}
+
 at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
     if (traced_values(sizes) != like.sizes().vec())
         throw std::logic_error("plan: a declared input shape does not match the job's tensor");
-    return empty(sizes, like.options().device(at::kMeta));
+    const auto options = like.options().device(at::kMeta);
+    const auto layout = input_layout(like);
+    at::Tensor out;
+    switch (layout.kind) {
+    case InputLayout::Kind::contiguous:
+        return empty(sizes, options);
+    case InputLayout::Kind::permuted: {
+        Shape ordered;
+        std::vector<std::int64_t> inverse(layout.order.size());
+        for (std::size_t k = 0; k < layout.order.size(); ++k) {
+            ordered.push_back(sizes[static_cast<std::size_t>(layout.order[k])]);
+            inverse[static_cast<std::size_t>(layout.order[k])] = static_cast<std::int64_t>(k);
+        }
+        out = empty(ordered, options).permute(inverse);
+        break;
+    }
+    case InputLayout::Kind::strided:
+        stash_all({"aten::empty_strided"}, sizes);
+        out = at::empty_strided(traced_values(sizes), layout.strides, options);
+        break;
+    }
+    if (out.strides() != like.strides())
+        throw std::logic_error("plan: a rebuilt input's strides do not match the job's tensor");
+    return out;
 }
 
 at::Tensor meta_like(const at::Tensor& tensor) {

@@ -71,8 +71,20 @@ at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOpt
 at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor randn(const Shape& sizes, at::Generator generator, const at::TensorOptions& options);
 at::Tensor arange(const Dim& end, const at::TensorOptions& options);
-// A plan's input: a contiguous Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside
-// a trace). Throws when `sizes` are not `like`'s sizes at the trace's values (the family declared them wrong).
+// How a plan input's strides follow from its sizes (the one rule PlanRequest::tensor keys and meta_input
+// rebuilds). contiguous: row-major. permuted: dense and non-overlapping, row-major in `order` (the dimensions
+// from the largest stride to the smallest; a channels-last picture, a transposed producer's output): its
+// strides are formulas in the sizes. strided: anything else (a slice of a larger producer): `strides` are
+// the key's constants, the sizes stay symbols.
+struct InputLayout {
+    enum class Kind { contiguous, permuted, strided } kind = Kind::contiguous;
+    std::vector<std::int64_t> order{};     // permuted
+    std::vector<std::int64_t> strides{};   // strided
+};
+InputLayout input_layout(const at::Tensor& t);
+// A plan's input: a Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside a trace)
+// and whose strides follow input_layout(like). Throws when the sizes or strides at the trace's values are not
+// `like`'s (the family declared them wrong).
 at::Tensor meta_input(const at::Tensor& like, const Shape& sizes);
 // The tensor on Meta with its own sizes and strides (undefined: undefined): an exact trace's copy of a job's
 // tensor, or a weight's Meta stand-in. Its sizes are plain numbers: a templated input is meta_input.

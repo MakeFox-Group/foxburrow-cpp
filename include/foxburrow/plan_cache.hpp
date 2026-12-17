@@ -132,15 +132,15 @@ struct PlanRequest {
     // S3 as one rule for every family: a size of 0 or 1 goes into the key as a count and stays a constant (it
     // changes which code runs); any other size is a symbol (`modulus`: its value is only ever this residue).
     PlanSize size(std::string_view name, std::int64_t value, std::int64_t modulus = 1);
-    // A tensor input: its dtype, rank and contiguity in the key, each of its sizes through size(), except the
-    // dimensions in `key_dims`, which are key counts (structure the model code loops over in plain numbers,
-    // as the H3 video VAE does a latent's frames). The trace makes it with fb::meta_input(like, sizes).
+    // A tensor input: its dtype, rank and layout (fb::input_layout: contiguous, a permutation of row-major,
+    // or its strides as constants) in the key, each of its sizes through size(), except the dimensions in
+    // `key_dims`, which are key counts (structure the model code loops over in plain numbers, as the H3 video
+    // VAE does a latent's frames). The trace makes it with fb::meta_input(like, sizes), in any layout.
     std::vector<PlanSize> tensor(std::string_view name, const at::Tensor& tensor,
                                  std::initializer_list<std::int64_t> key_dims = {});
-    // The same, for an input the trace copies to Meta with its own layout (fb::meta_like: a producer's strided
-    // tensor): its strides are key counts too when it is not contiguous.
-    std::vector<PlanSize> strided_tensor(std::string_view name, const at::Tensor& tensor,
-                                         std::initializer_list<std::int64_t> key_dims = {});
+    // Only the tensor's dtype, rank and layout (tensor()'s first part), for an input whose sizes are formulas of
+    // other symbols: fb::meta_input(like, those formulas) rebuilds it.
+    void key_layout(std::string_view name, const at::Tensor& tensor);
 };
 // The Dims of sizes made by PlanRequest::tensor.
 std::vector<Dim> dims_of(const std::vector<PlanSize>& sizes, std::span<const Dim> symbols);

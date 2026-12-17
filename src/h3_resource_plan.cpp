@@ -141,14 +141,11 @@ std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind compon
     return alternatives;
 }
 
-// A templated input: a Meta tensor sized by the declared sizes (checked against the job's tensor).
+// A templated input: a Meta tensor sized by the declared sizes in the job's layout (checked against the job's
+// tensor; PlanRequest::tensor keyed the layout).
 torch::Tensor plan_input(const torch::Tensor& like, const std::vector<plan::PlanSize>& sizes,
                          std::span<const plan::Dim> symbols) {
     if (!like.defined()) return {};
-    if (!like.is_contiguous()) {
-        fb::exact_only("a non-contiguous H3 input");
-        return like.to(meta);
-    }
     return fb::meta_input(like, plan::dims_of(sizes, symbols));
 }
 

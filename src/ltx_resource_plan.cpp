@@ -288,7 +288,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
     // (the templated ops and the image encode key their inputs themselves: their sizes are the symbols)
     if (op != "ltx_vae_decode" && op != "ltx_image_encode" && op != "ltx_connect" && op != "ltx_dit_sample")
-        for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.strided_tensor("input." + std::to_string(i), inputs[i]);
+        for (std::size_t i = 0; i < inputs.size(); ++i) (void)plan_request.tensor("input." + std::to_string(i), inputs[i]);
     std::deque<StageResourcePlan> traced;   // (alive until plan_stage returns: draft_of)
     // Each op's trace and finish capture its own block's locals by reference: plan_stage runs inside that
     // block (a call after it would read them dead: the 12-16 testset's garbage shapes and SIGSEGV).
@@ -346,11 +346,10 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         key.flag("sage", runtime_tuning().ltx_sage);   // (LtxAttention: long self-attention)
         // Templated on the context's length ([B, T, 6144]: the rows and the width are structure).
         const auto& input = inputs.front();
-        const auto sizes = plan_request.strided_tensor("input.0", input, {0, 2});
-        plan_request.templated = input.is_contiguous();
+        const auto sizes = plan_request.tensor("input.0", input, {0, 2});
+        plan_request.templated = true;
         plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-            const auto context = input.is_contiguous() ? fb::meta_input(input, plan::dims_of(sizes, symbols))
-                                                       : fb::meta_like(input);
+            const auto context = fb::meta_input(input, plan::dims_of(sizes, symbols));
             return connector_drafts(card, *prepared, context, dtype, workspace, traced.emplace_back());
         };
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
@@ -372,15 +371,11 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         // branches it takes on them are the key's (schedule_branches). (The CFG scale is a multiplier only:
         // whether a negative branch runs is the context's row count, a key count.)
         const auto& context = inputs.front();
-        const auto context_sizes = plan_request.strided_tensor("input.0", context, {0, 2});
+        const auto context_sizes = plan_request.tensor("input.0", context, {0, 2});
         const bool has_guide = inputs.size() > 1 && inputs[1].defined() && inputs[1].numel() > 0;
         key.flag("guide", has_guide);
-        if (has_guide) {
-            key.count("guide.rank", inputs[1].dim()).count("guide.dtype", static_cast<std::int64_t>(inputs[1].scalar_type()))
-               .flag("guide.contiguous", inputs[1].is_contiguous());
-            // (a strided guide: the exact tier, its whole layout in the key)
-            if (!inputs[1].is_contiguous()) (void)plan_request.strided_tensor("input.1", inputs[1], {0, 1, 2, 3, 4});
-        }
+        // (the packed guide's length is a formula of the latent symbols: only its layout is keyed)
+        if (has_guide) plan_request.key_layout("input.1", inputs[1]);
         const auto lt = plan_request.size("lt", geometry.lt), lh = plan_request.size("lh", geometry.lh),
                    lw = plan_request.size("lw", geometry.lw), blh = plan_request.size("blh", geometry.blh),
                    blw = plan_request.size("blw", geometry.blw),
@@ -426,15 +421,10 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         }
         key.flag("graph", choices.graph).flag("resident_only", choices.resident_only)
            .flag("stream_gated", choices.stream_gated);
-        // (a strided input is traced with its own layout: plain sizes, the exact tier)
-        plan_request.templated = context.is_contiguous() && (!has_guide || inputs[1].is_contiguous());
+        plan_request.templated = true;
         plan_request.trace = [&](std::span<const plan::Dim> symbols) {
             const LtxPipeline::LatentDims dims{lt.in(symbols), lh.in(symbols), lw.in(symbols), blh.in(symbols),
                                                blw.in(symbols), audio.in(symbols)};
-            if (!plan_request.templated)
-                return dit_drafts(card, *prepared, request, geometry, dims, fb::meta_like(context),
-                                  has_guide ? fb::meta_like(inputs[1]) : torch::Tensor{}, dtype, workspace, choices,
-                                  traced.emplace_back());
             const auto meta_context = fb::meta_input(context, plan::dims_of(context_sizes, symbols));
             torch::Tensor meta_guide;
             if (has_guide) {
@@ -491,7 +481,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         };
         if (encode) {
             // (the guide encode: one picture, exact)
-            (void)plan_request.strided_tensor("input.0", input);
+            (void)plan_request.tensor("input.0", input);
             plan_request.finish = finish;
             plan_request.trace = [&](std::span<const plan::Dim>) {
                 const auto meta = fb::meta_like(input);
@@ -508,15 +498,13 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             tiling_request.key.count("tile", tiling.tile).count("tail_frames", tiling.frames);
             tiling_request.detail += " tile=" + std::to_string(tiling.tile) + " tail=" + std::to_string(tiling.frames);
             // ([1, T, 128, h, w]: the batch, the frames and the channels are structure)
-            const auto sizes = tiling_request.strided_tensor("input.0", input, {0, 1, 2});
+            const auto sizes = tiling_request.tensor("input.0", input, {0, 1, 2});
             const auto out_height = tiling_request.size("out_height", geometry.out_height);
             const auto out_width = tiling_request.size("out_width", geometry.out_width);
-            // (a strided latent is traced with its own strides: plain sizes, the exact tier)
-            tiling_request.templated = input.is_contiguous();
+            tiling_request.templated = true;
             tiling_request.finish = finish;
             tiling_request.trace = [&](std::span<const plan::Dim> symbols) {
-                const auto meta = input.is_contiguous() ? fb::meta_input(input, plan::dims_of(sizes, symbols))
-                                                        : fb::meta_like(input);
+                const auto meta = fb::meta_input(input, plan::dims_of(sizes, symbols));
                 return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, false,
                     false, out_height.in(symbols), out_width.in(symbols), tiling, traced.emplace_back())};
             };

@@ -886,6 +886,14 @@ Rules for this list (owner, 2026-12-16):
   2.1-2.8 ms. Still over the bar: replay ~1.7, values ~0.4, plans ~0.45, uses ~0.3.
   CUT (for round 17): a draft attaches each distinct prepared use once (alike uses share one; attach
   searches the plan's list, so attaching every use cost uses x distinct operators).
+  PROFILE (round 16, the evaluation's own samples, preparation excluded): note_live 23% (every open window
+  raised on every allocation: depth x allocations), the per-evaluation reach walk 7% (each loop entered
+  walked its whole subtree for its frees' reach), allocation churn ~12% (a Transition and a Recording built
+  and destroyed every recorded pass), page faults 5% (a fresh values vector of the whole pool each
+  evaluation). CUTS (6a265ccf): a window raised innermost only, its pass raising the parent's when it ends
+  (every window current when read: a pass reads its own at its end); loop reach per node built once by
+  PlanVariant::index; recordings kept as a stack whose storage is reused and transitions overwritten in
+  place (swapping buffers with the recording); one values buffer a thread (zeroed each evaluation).
 
 #### B. Keys marked exact-only (each a lost template)
 

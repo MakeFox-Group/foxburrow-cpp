@@ -365,7 +365,7 @@ Rules for this list (owner, 2026-12-16):
     once (per-draft sums, attach deduplicated per draft and use group) and atom-free value nodes are split
     from atom-reading ones (atom_nodes_). Audit 40 (bench, plan_store read_file): exists() could throw
     (error_code form now), the CMake comment order and the bench's includes and notes; all fixed.
-  - [ ] **P4i** plan_rules_check FIRST RUN (12-17, build fdae5d75): 183 cases, 4079 comparisons, expressions
+  - [x] **P4i** plan_rules_check FIRST RUN (12-17, build fdae5d75): 183 cases, 4079 comparisons, expressions
     480 trees exhaustive and every prove() verdict right, safety 6 checks: ALL PASS except two groups:
     (1) aten::logical_not/logical_and/logical_or/where/__lshift__/__rshift__ reach their rules with NO outputs
     (RecordFunction gives the observer none for these: "missing output 0"), so a trace through one fails and
@@ -374,8 +374,18 @@ Rules for this list (owner, 2026-12-16):
     keeps its pre-resize shape ([0]) at the operator's end: the outputs are unrecoverable from the observer
     (a recovery from out arguments was written, d5eca0c2, measured to hand the rules stale shapes, and reverted,
     dbc4545f). They stay refused (exact tier). None is on a released family's path: round 19 served every key
-    by template (exact_keys 0, failures 0). A future fix is an fb:: wrapper per operator (as fb::topk),
-    stashing its output for the rule. (2) aten::stack on two equal inputs: every other
+    by template (exact_keys 0, failures 0). FIXED (75250b13): the root is stock LibTorch's Meta forms of these
+    operators, which leave the out argument at [0] (the abs.out case, already overridden): Meta kernels
+    registered for logical_not.out, logical_and.out, logical_or.out, where.self and __lshift__/__rshift__
+    (.Tensor, .Scalar) through TensorIterator, as their CPU kernels; the observer then sees real outputs and
+    the rules pass. aten::stack FIXED: it was a TRANSPARENT composite, but its Meta decomposition (cat, then a
+    view to sizes it computes as plain numbers) pinned those sizes guarded only by the element count, so a
+    binding of equal count was answered with the traced shape ([4,2,9] for [6,2,6], 72 each): a real wrong
+    answer the differential test caught. stack is now ruled itself. plan_rules_check: PASSED, 0 failures, on
+    seeds 1, 2, 3 and the default (182 cases, ~4300 comparisons). Audit 43 (kernels, stack, forcing): CPU
+    scalar operands allowed and the output device taken from the first non-scalar operand (LibTorch's
+    out_device); forced LTX streaming clears the stream_when_best gate (else a gated forced stage could be
+    left with no plan) and offers no graph; the always_stream doc corrected. All fixed 2088a0ef. (2) aten::stack on two equal inputs: every other
     binding refused by a guard (the rule pins a size). Both open; neither is on a released family's measured
     path (rounds 1-18 traced every family's ops with 0 discards). Audit 42 (streaming conversions): HIGH
     keyed_block_source stripped the host prefix first, breaking diffusion-Qwen3 hosts that keep file keys:
@@ -394,7 +404,13 @@ Rules for this list (owner, 2026-12-16):
     streamed=true through the converted StreamedBlockSequence walk (stage-scoped sessions begun and ended);
     frames coherent (2-step test jobs, no black or NaN). LTX's streamed alternative is offered only when
     clearly best (glucose: stream_when_best), so LTX's converted streamed walk, Qwen3's and S3's run on the
-    cards that stream them; their resident walks ran in rounds 19-21. Then: one build, one glucose restart, the milestone tests
+    cards that stream them; their resident walks ran in rounds 19-21.
+  - **always_stream extended (8bf9be95):** ltx_dit and diffusion_qwen3 honoured (only the streamed
+    alternatives, keyed), as h3_dit and anima_dit were; H3's text encoder by [minimax_h3] stream_text_encoder.
+  - **ROUND 22 (every converted walk forced to stream):** plan_rules_check PASSED; H3 DiT (2 stages), H3 text
+    (Qwen3 encoder walk, 1), LTX DiT (1), Anima DiT and its diffusion-Qwen3 text (1 each) all streamed=true and
+    passed, 0 [error] lines. The Z-Image job was refused by glucose's configuration (every lane's
+    deny_capabilities lists zimage), not by code: round 23 lifts it on the 5090 for one run. Then: one build, one glucose restart, the milestone tests
     (target_plan_p1, target_h3_vae, target_sdxl_vae, plan_rules_check, the P3 measurements), the bar being
     "not generally worse than the old plan system" (ruling 2).
 

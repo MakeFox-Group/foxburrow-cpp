@@ -1219,8 +1219,10 @@ private:
             s.sims.push_back(std::move(st));
         }
         const auto prefix = passes();
-        for (const auto& key : made_[depth]) {   // (compacted: live)
-            const auto& inst = live_.find(key)->second;
+        for (const auto& key : made_[depth]) {   // (compacted just before: live)
+            const auto found = live_.find(key);
+            if (found == live_.end()) throw std::logic_error("plan: a settle capture read a freed allocation");
+            const auto& inst = found->second;
             if (!made_in(key, inst, depth, node, prefix)) continue;
             const auto made = key.passes[depth];
             if (made < head) continue;
@@ -1342,6 +1344,7 @@ private:
         staying.reserve(keys.size());
         for (auto& key : keys) {
             const auto it = live_.find(key);
+            if (it == live_.end()) throw std::logic_error("plan: a skip read a freed allocation");
             if (made_in(key, it->second, depth, node, prefix) && key.passes[depth] >= head) {
                 if (is_kept(it->second.site, loop)) {
                     if (key.passes[depth] == pass) {
@@ -1363,14 +1366,12 @@ private:
             staying.push_back(std::move(key));
         }
         keys = std::move(staying);
-        for (auto& [k, inst] : moved) {
-            keys.push_back(k);
-            live_.emplace(std::move(k), std::move(inst));
-        }
-        for (auto& [k, inst] : copies) {
-            keys.push_back(k);
-            live_.emplace(std::move(k), std::move(inst));
-        }
+        for (auto* list : {&moved, &copies})
+            for (auto& [k, inst] : *list) {
+                keys.push_back(k);
+                if (!live_.emplace(std::move(k), std::move(inst)).second)
+                    throw std::logic_error("plan: a skipped pass's allocation collides with a live one");
+            }
         nonzero = checked_resource_add(nonzero, checked_resource_mul(c.nonzero, static_cast<std::size_t>(r)));
         for (std::size_t k = 0; k < sims_.size(); ++k) {
             const auto live_rise = c.sims[k].live - b.sims[k].live;   // (same_rise: none negative)

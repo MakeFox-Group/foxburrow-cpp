@@ -617,8 +617,12 @@ private:
         best.head = static_cast<std::uint32_t>(n);   // every pass its own body: exact count only
         best.pinned = true;
         bool found = false;
-        for (std::int64_t total = 0; total <= 8 && !found; ++total) {
-            for (std::int64_t h = 0; h <= std::min<std::int64_t>(4, total) && !found; ++h) {
+        // (the head holds a step loop's warm-up AND its history's reach: a multistep sampler whose step frees the
+        //  output of k steps back frees a pre-loop or head pass's in its first k middle steps, so its head is
+        //  warm-up + k -- UniPC at order 3: 2 + 3 = 5. At most 8 serves every multistep order to 4; the tail,
+        //  the lower-order final steps, at most 4. A loop shorter than head + tail + 2 stays exact.)
+        for (std::int64_t total = 0; total <= 12 && !found; ++total) {
+            for (std::int64_t h = 0; h <= std::min<std::int64_t>(8, total) && !found; ++h) {
                 const auto t = total - h;
                 if (t > 4 || h + t + 2 > n) continue;
                 bool same = true;

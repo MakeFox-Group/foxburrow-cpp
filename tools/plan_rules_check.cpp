@@ -36,6 +36,7 @@
 #include "foxburrow/plan_expr.hpp"
 #include "foxburrow/plan_template.hpp"
 #include "foxburrow/plan_trace.hpp"
+#include "foxburrow/sampler.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/record_function.h>
@@ -705,6 +706,64 @@ void check_safety() {
     std::printf("safety: %d checks\n", checks);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 4. Step loops (Remaining work 9, Q-D): every sampler's step loop is an fb::plan_repeat whose settled middle
+// passes the replay skips, so a template's evaluation costs about the same at 40 steps as at 10. Each sampler is
+// traced on Meta with a stand-in denoiser (an elementwise step allocating like a forward), compiled and
+// evaluated at its own binding; the replay's operation count at 40 steps must stay within 1.5x of 10 steps'.
+
+void check_step_loops() {
+    using foxburrow::Sampler;
+    const auto replay_ops = [](Sampler sampler, std::int64_t steps) {
+        plan::PlanTrace trace("steps:" + std::string(foxburrow::to_string(sampler)), 64, false);
+        const auto n = trace.declare({"n", 8, 64}, 32);
+        foxburrow::StageResourcePlan plan;
+        std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
+        {
+            foxburrow::MetaAllocationTraceScope scope(64);
+            const auto x = fb::empty({1, 4, n, n}, kF);
+            // (a real, decreasing sigma trajectory ending on 0, as the families build it)
+            const auto sigmas = at::cat({at::linspace(10.0, 0.1, steps, at::kFloat), at::zeros({1}, at::kFloat)});
+            const foxburrow::DenoiseFn denoise = [](const at::Tensor& v, double sigma) {
+                return (v * (1.0 / (1.0 + sigma))) + v;
+            };
+            const auto out = foxburrow::sample(sampler, x, sigmas, denoise, nullptr, 0.0);
+            fb::finish_trace(drafts.front(), scope, {out});
+        }
+        trace.finish();
+        const auto variant = plan::PlanVariant::compile(trace, std::move(drafts));
+        const std::int64_t binding = 32;
+        const auto result = variant->evaluate(std::span<const std::int64_t>(&binding, 1), -1);
+        if (!result.applies) throw std::runtime_error("the template refused its own binding: " + result.reason);
+        // (the step loop's structure, printed beside a failure: head, middle, tail, and its frees' reach back)
+        std::string loops;
+        for (std::size_t l = 0; l < variant->program().loops.size(); ++l) {
+            const auto& loop = variant->program().loops[l];
+            if (loop.name != "sampler_steps") continue;
+            loops += " [head " + std::to_string(loop.head) + (loop.has_middle ? " middle" : " no middle") + " tail " +
+                     std::to_string(loop.tail) + " reach " + std::to_string(variant->loop_reach().at(l)) + "]";
+        }
+        return std::make_pair(result.replay_ops, loops);
+    };
+    for (const auto sampler : {Sampler::EulerA, Sampler::Euler, Sampler::Heun, Sampler::DPMPP_2M,
+                               Sampler::DPMPP_2M_SDE, Sampler::DPMPP_SDE, Sampler::DPMPP_2S_A, Sampler::UniPC,
+                               Sampler::DDIM}) {
+        const std::string name = foxburrow::to_string(sampler);
+        try {
+            const auto [few, few_loops] = replay_ops(sampler, 10);
+            const auto [many, many_loops] = replay_ops(sampler, 40);
+            std::printf("step loops: %-14s replay ops %6llu at 10 steps, %6llu at 40%s\n", name.c_str(),
+                        static_cast<unsigned long long>(few), static_cast<unsigned long long>(many),
+                        many_loops.c_str());
+            if (static_cast<double>(many) > 1.5 * static_cast<double>(few))
+                fail("step loops: " + name + "'s middle steps are not skipped (" + std::to_string(few) + " ops at 10 "
+                     "steps, " + std::to_string(many) + " at 40)");
+        } catch (const std::exception& e) {
+            fail("step loops: " + name + " threw: " + e.what());
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -753,6 +812,7 @@ int main(int argc, char** argv) {
         if (only.empty()) {
             check_expressions(trials);
             check_safety();
+            check_step_loops();
         }
     } catch (const std::exception& e) {
         fail(std::string("the check itself threw: ") + e.what());

@@ -308,14 +308,23 @@ Rules for this list (owner, 2026-12-16):
   there and here when measured.
 - [ ] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
-  - [ ] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against
-    LibTorch's own Meta kernels over random shapes, comparing sizes and strides. NOT WRITTEN.
-  - [ ] **P4b** §12 "Expressions": ExprPool's evaluator and its proofs (prove, range, modular) against brute
-    force over small symbol ranges. NOT WRITTEN.
-  - [ ] **P4c** §12 "Safety" and item 13's R3 half: a rule deliberately broken is caught by R1; an operator
+  - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against
+    LibTorch's own Meta kernels over random shapes, comparing sizes and strides. WRITTEN: see P4c.
+  - [x] **P4b** §12 "Expressions": ExprPool's evaluator and its proofs (prove, range, modular) against brute
+    force over small symbol ranges. WRITTEN: see P4c.
+  - [x] **P4c** §12 "Safety" and item 13's R3 half: a rule deliberately broken is caught by R1; an operator
     with no rule sends its key to the exact tier; a size read as a plain number (raw_size) is a guard that
     refuses a different value; a deliberately unchecked path (a loop count read as a plain number) is caught
-    by R3/R4. NOT WRITTEN.
+    by R3/R4. WRITTEN (P4a-c): tools/plan_rules_check.cpp (de6f0f92), target plan_rules_check (host-only,
+    Meta tensors, seconds). ~190 cases over every ruled operator family (unary, in-place, binary with
+    broadcasting, integer/bitwise, the Dim wrappers, matrix products, norms, convolutions, pooling,
+    resampling, factories, indexing), each traced with symbolic sizes and compared at 24 random other
+    bindings with LibTorch's stock Meta kernels (sizes, strides where the size exceeds 1, offset); a binding
+    a recorded guard refuses is skipped, as the template would. Expressions: random trees over three
+    symbols (one with a modulus) against a plain interpreter at every binding, with range(), modular() and
+    prove() checked against the same brute force. Safety: a deliberately wrong layout caught by R1; an
+    unruled operator (aten::cumsum) fails the trace; a size read through raw_size or Dim::value() pins
+    the template (a compiled variant refuses n = 7 with the failed guard named). Runs at the milestone.
   - [x] **P4d** Anima steps as a symbol (item 9, "to examine"): EXAMINED, stays a key field. Anima's
     guidance-interval CFG (anima_pipeline.cpp, kCfgLo 0.15 / kCfgHi 0.75 of the step INDEX, on by default
     and in every burrow's INI: conf [anima] cfg_interval = true) runs the uncond forward only on the middle
@@ -329,6 +338,22 @@ Rules for this list (owner, 2026-12-16):
     deadline): convert now or after release.
   - [x] **P4f** A1-A5, C1, D1-D4, D7, D8, E1: every fix WRITTEN (commits in each item); each is crossed off
     when the milestone run shows it.
+  - [x] **P4g** P3 items as code: 2 done; 3 (the evaluation tool) is tools/plan_eval_bench.cpp; 5 (token
+    counts as symbols) already in code; 9 SDXL done, Anima and MOSS keyed by decision (P4d); 12 written; 13
+    written (compile half in plan_access.cpp, R3 half P4c); 14 answered. Items 1, 4, 6, 8, 10 and 11 are
+    MEASUREMENTS of written code, run at the milestone (owner ruling 4: none before the whole plan is code).
+  - [x] **P4h** Round-18 bench findings (plan_eval_bench, before ruling 4), recorded: (1) the daemon's
+    2.2-4.7 ms SDXL evaluations against the bench's 0.6-1.05 ms are the IDLE CLOCK: the schedutil governor
+    drops a core idle for 200 ms to ~1.2 GHz, and the first evaluation after idle runs ~2.5x slower
+    (--idle 200 --flush: 1.3-2.1 ms); NUMA placement measured negligible. (2) PoolSimulation reserved
+    size+1 exactly, reallocating every new slot (quadratic): geometric reserve_at_least halved the replay
+    (SDXL denoise 0.95-1.05 -> 0.6-0.85 ms; hires ~0.5; LTX text 0.58). (3) The plans phase walks the uses
+    once (per-draft sums, attach deduplicated per draft and use group) and atom-free value nodes are split
+    from atom-reading ones (atom_nodes_). Audit 40 (bench, plan_store read_file): exists() could throw
+    (error_code form now), the CMake comment order and the bench's includes and notes; all fixed.
+  - **ALL PLAN CODE WRITTEN except P4e** (12-17). Then: one build, one glucose restart, the milestone tests
+    (target_plan_p1, target_h3_vae, target_sdxl_vae, plan_rules_check, the P3 measurements), the bar being
+    "not generally worse than the old plan system" (ruling 2).
 
 ### Known issues (each fixed before the next build)
 #### A. Templates the compiler rejects

@@ -14,16 +14,17 @@ namespace foxburrow {
 namespace {
 torch::Tensor cpu_mask_bilinear(const torch::Tensor& input, int64_t height, int64_t width) {
     auto source = input.contiguous();
-    auto output = torch::empty({source.size(0), source.size(1), height, width}, source.options());
+    // (a host preparation: its sizes are plain, recorded as guards if a host plan traces it)
+    auto output = torch::empty({fb::raw_size(source, 0), fb::raw_size(source, 1), height, width}, source.options());
     if (source.is_meta()) return output;
     TORCH_CHECK(source.device().is_cpu() && source.scalar_type() == torch::kFloat32,
                 "CPU mask resize requires float32 storage");
-    const auto old_h = source.size(2), old_w = source.size(3);
+    const auto old_h = fb::raw_size(source, 2), old_w = fb::raw_size(source, 3);
     const auto hs = at::native::area_pixel_compute_scale<float>(old_h, height, false, std::nullopt);
     const auto ws = at::native::area_pixel_compute_scale<float>(old_w, width, false, std::nullopt);
     const auto* src = source.const_data_ptr<float>();
     auto* dst = output.data_ptr<float>();
-    for (int64_t plane = 0; plane < source.size(0) * source.size(1); ++plane)
+    for (int64_t plane = 0; plane < fb::raw_size(source, 0) * fb::raw_size(source, 1); ++plane)
         for (int64_t y = 0; y < height; ++y) {
             int64_t y0, y1; float hy0, hy1;
             at::native::compute_source_index_and_lambda<float,float>(y0,y1,hy0,hy1,hs,y,old_h,height,false);
@@ -54,7 +55,7 @@ torch::Tensor mask_feather_cpu(const torch::Tensor& m, double sigma) {
     TORCH_CHECK(m.device().is_cpu() || m.is_meta(), "CPU mask feather received a device tensor");
     if (sigma <= 0.0) return m;
     namespace F = torch::nn::functional;
-    const auto height = m.size(2), width = m.size(3);
+    const auto height = fb::raw_size(m, 2), width = fb::raw_size(m, 3);
     int downsample = 1;
     double local_sigma = sigma;
     while (local_sigma > 16.0 && height / (downsample * 2) >= 8 && width / (downsample * 2) >= 8) {
@@ -62,7 +63,7 @@ torch::Tensor mask_feather_cpu(const torch::Tensor& m, double sigma) {
     }
     auto source = m.to(torch::kFloat32);
     if (downsample > 1) source = area_downsample(source, downsample);
-    const auto h = source.size(2), w = source.size(3);
+    const auto h = fb::raw_size(source, 2), w = fb::raw_size(source, 3);
     const auto radius = std::min<int64_t>(static_cast<int64_t>(2.5 * local_sigma + 0.5), std::min(h,w) - 1);
     if (radius < 1)
         return (downsample > 1 ? cpu_mask_bilinear(source,height,width) : source).to(m.dtype());

@@ -697,6 +697,8 @@ set(FB_PLAN_CHECKED_SOURCES
     src/anima_pipeline.cpp
     src/realesrgan.cpp
     src/upscaler_cache.cpp
+    src/inpaint_common.cpp
+    src/regional.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).

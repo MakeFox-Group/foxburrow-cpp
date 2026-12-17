@@ -208,6 +208,11 @@ public:
     std::vector<PlanDraft> drafts_;
     std::vector<ExprId> divisions_;
     std::size_t traced_nonzero_ = 0;
+    // Per use: the first use of the program with its kind, geometry expressions and flags (expressions are
+    // hash-consed: one value's expression is one id), so an evaluation prepares each distinct use once. A
+    // UNet's step bodies repeat theirs (made by index_uses: compile and the store's decode; not stored).
+    std::vector<std::uint32_t> use_first_;
+    void index_uses();
 };
 
 struct TemplateUnsupported : std::runtime_error {

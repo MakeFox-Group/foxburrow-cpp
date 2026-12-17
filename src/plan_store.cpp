@@ -496,6 +496,7 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         const auto& node = v->pool_.node(d);
         check((node.op == ExprOp::FloorDiv || node.op == ExprOp::Mod) && v->pool_.operands(d).size() == 2);
     }
+    v->index_uses();
     return v;
 }
 

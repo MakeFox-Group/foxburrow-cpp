@@ -922,7 +922,20 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
     }
     for (const auto& u : v->program_.uses)
         for (const auto e : u.geometry) atom_free(e, "an operator's geometry");
+    v->index_uses();
     return v;
+}
+
+void PlanVariant::index_uses() {
+    std::map<std::tuple<const std::string&, const std::vector<ExprId>&, const std::vector<std::int64_t>&>,
+             std::uint32_t> first;
+    use_first_.clear();
+    use_first_.reserve(program_.uses.size());
+    for (std::size_t u = 0; u < program_.uses.size(); ++u) {
+        const auto& use = program_.uses[u];
+        const auto [it, added] = first.try_emplace({use.kind, use.geometry, use.flags}, static_cast<std::uint32_t>(u));
+        use_first_.push_back(it->second);
+    }
 }
 
 std::vector<bool> PlanVariant::read_symbols() const {
@@ -1440,15 +1453,22 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     // Library operators for the evaluated geometries.
     std::vector<std::shared_ptr<const PreparedUse>> prepared(program_.uses.size());
     std::vector<std::vector<std::size_t>> workspaces(program_.uses.size());
+    if (use_first_.size() != program_.uses.size()) throw std::logic_error("plan: a variant's uses not indexed");
     for (std::size_t u = 0; u < program_.uses.size(); ++u) {
         const auto& use = program_.uses[u];
-        std::vector<std::int64_t> geometry;
-        geometry.reserve(use.geometry.size());
-        for (const auto e : use.geometry) geometry.push_back(values.at(e));
-        prepared[u] = prepare_use(use.kind, cuda_index, geometry, use.flags);
-        // (a use's nonzero workspaces only: the trace leaves a zero-byte one out of the use, note_workspace)
-        for (const auto bytes : prepared[u]->workspaces)
-            if (bytes) workspaces[u].push_back(bytes);
+        if (const auto first = use_first_[u]; first != u) {
+            // (the same operator at the same geometry as an earlier use: prepared once)
+            prepared[u] = prepared[first];
+            workspaces[u] = workspaces[first];
+        } else {
+            boost::container::small_vector<std::int64_t, 16> geometry;
+            for (const auto e : use.geometry) geometry.push_back(values.at(e));
+            prepared[u] = prepare_use(use.kind, cuda_index, std::span<const std::int64_t>(geometry.data(), geometry.size()),
+                                      use.flags);
+            // (a use's nonzero workspaces only: the trace leaves a zero-byte one out of the use, note_workspace)
+            for (const auto bytes : prepared[u]->workspaces)
+                if (bytes) workspaces[u].push_back(bytes);
+        }
         if (prepared[u]->choice != use.choice) {
             result.reason = "operator " + use.kind + " chooses kernel " + std::to_string(prepared[u]->choice) +
                             " at this geometry, " + std::to_string(use.choice) + " at the trace";

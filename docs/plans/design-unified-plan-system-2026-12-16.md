@@ -508,6 +508,15 @@ Rules for this list (owner, 2026-12-16):
   LOW fixed: each body's loops indexed in one flat array (two allocations an evaluation, not one a body).
   Kept: the flat live set iterates all its groups in capture and skip (sorted after: no change of result);
   the operator cache key's inline storage (about 2 MB a kind at the 4,096-entry cap).
+  ROUND 5 (build 0ecb0c09, 02:58; plan_p1 25/25; 0 errors, 0 overdrafts, 0 quarantines; NO template
+  discarded anywhere: the MOSS VAE and hires-encode strip loops compile (constants distributed over sums),
+  SDXL text_encode templated at 0.99 ms). (b) VERIFIED. (e) replay fell 30-50% (SDXL denoise_base 3.56 ->
+  2.34 ms, MOSS text 2.34 -> 1.20, Anima DiT 2.47 -> 1.72, SDXL VAE decode 0.34 -> 0.16; about 77 ns an
+  event now, near what this replay can do) but the uses phase stays 0.4-1.8 ms. Still over 2 ms:
+  denoise_base p50 2.12 p99 9.28 (n=6: p99 is the maximum, one cold first evaluation), MOSS DiT 3.3-4.3,
+  Anima DiT 3.0, MOSS text p99 2.35. WRITTEN: each distinct use (kind, geometry expressions, flags: the
+  expressions hash-consed) prepared once an evaluation (PlanVariant::index_uses, made at compile and at the
+  store's decode, not stored): a UNet's head, middle and tail step bodies repeat theirs.
 
 #### B. Keys marked exact-only (each a lost template)
 

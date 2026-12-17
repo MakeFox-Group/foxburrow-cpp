@@ -3288,6 +3288,8 @@ Every family is correct at every step: a family not yet moved is served by the e
      work waits until after release. (The old system's per-job planning was the 14-40 ms full-trace and
      ResourceLiveness path; template answers are 0.6-2 ms, memo hits ~0.)
   3. ORDER: complete the larger items and the whole plan before any performance nitpicking.
+  4. NO TESTS AND NO BUILDS until the ENTIRE plan is written in code: every piece, every stage. (Round 18's
+     build and run were stopped at this ruling; glucose was not restarted.)
 - **Time:** stage Ready to plan, per op, against §1. Accepted: a template evaluation takes at most 2 ms at the
   99th percentile for every op, measured on Glucose (measured so far, Q-F, as a replay bound only: SDXL denoise,
   Anima DiT, MOSS VAE decode, LTX VAE decode, H3 DiT, LTX DiT and the H3 VAE decode on its old tiling; every

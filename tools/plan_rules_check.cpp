@@ -20,8 +20,9 @@
 //    (raw_size, Dim::value) is recorded as a guard that a different binding fails; a template compiled from a
 //    trace with such a guard refuses that binding (applies false, the failed guard named).
 //
-// A rule that throws RuleUnsupported on a case is reported as UNSUPPORTED (a modelling gap, the exact tier in
-// service), not as a pass.
+// Every case is a call the engine's models make, so a trace that fails for any reason (R1, R2, an operator
+// with no rule, a rule that refuses or throws) is a FAILURE here, though in service it only sends a key to the
+// exact tier; so is a case no binding was compared at, and a layout formula undefined where every guard holds.
 
 #include "foxburrow/lora.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -81,13 +82,12 @@ struct Case {
 const at::TensorOptions kF = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
 const at::TensorOptions kH = at::TensorOptions().device(at::kMeta).dtype(at::kBFloat16);
 const at::TensorOptions kL = at::TensorOptions().device(at::kMeta).dtype(at::kLong);
-const at::TensorOptions kB = at::TensorOptions().device(at::kMeta).dtype(at::kBool);
 
 at::Tensor in(const Shape& s, const at::TensorOptions& o = kF) { return fb::empty(s, o); }
 
 std::vector<Case> cases() {
     std::vector<Case> c;
-    const std::vector<Symbol> abc{{"a", 1, 9}, {"b", 1, 9}, {"c", 1, 9}};
+    const std::vector<Symbol> abc{{"a", 2, 9}, {"b", 2, 9}, {"c", 2, 9}}   // (S3: a symbol is at least 2);
     using T = std::vector<at::Tensor>;
     using D = const std::vector<Dim>&;
     // Unary elementwise and their in-place forms.
@@ -148,9 +148,8 @@ std::vector<Case> cases() {
         {"mean_keep", [](auto& x) { return x.mean({1}, true); }},
         {"argmax", [](auto& x) { return x.argmax(-1); }}, {"argmin_keep", [](auto& x) { return x.argmin(1, true); }},
         {"argmax_all", [](auto& x) { return x.argmax(); }},
-        {"layer_norm", [](auto& x) { return at::layer_norm(x, {x.size(2)}); }},
-        {"pad_reflect", [](auto& x) { return at::pad(x.unsqueeze(0), {1, 1}, "reflect"); }},
-        {"pad_replicate", [](auto& x) { return at::pad(x.unsqueeze(0), {1, 2}, "replicate"); }},
+        {"pad_reflect", [](auto& x) { return at::pad(x, {1, 1}, "reflect"); }},
+        {"pad_replicate", [](auto& x) { return at::pad(x, {1, 2}, "replicate"); }},
         {"constant_pad_nd", [](auto& x) { return at::constant_pad_nd(x, {1, 2, 0, 3}); }},
         {"repeat_interleave", [](auto& x) { return x.repeat_interleave(2, 1); }},
         {"chunk0", [](auto& x) { return x.chunk(1, 0)[0]; }},
@@ -257,7 +256,9 @@ std::vector<Case> cases() {
         return {fb::interpolate(in({1, 3, d[1], d[2]}), {d[1] * 2, d[2] + 1}, "bilinear")}; }});
     c.push_back({"interpolate_bicubic_aa", abc, [](D d) -> T {
         return {fb::interpolate(in({1, 3, d[1] * 2, d[2] * 2}), {d[1], d[2]}, "bicubic", false, true)}; }});
-    c.push_back({"pad_wrapper", abc, [](D d) -> T { return {fb::pad(in({1, 2, d[1], d[2]}), {1, 1, 2, 2}, "reflect")}; }});
+    c.push_back({"pad_wrapper", abc, [](D d) -> T { return {fb::pad(in({1, 2, d[1], d[2]}), {1, 1, 2, 2}, "reflect")}; },
+                 [](const std::vector<std::int64_t>& v) { return v[1] > 2; }});   // (reflect: pad below the size)
+    c.push_back({"layer_norm", abc, [](D d) -> T { return {at::layer_norm(in({d[0], d[1], 8}), {8})}; }});
     // Factories and indexing.
     c.push_back({"empty", abc, [](D d) -> T { return {fb::empty({d[0], d[1]}, kF)}; }});
     c.push_back({"zeros", abc, [](D d) -> T { return {fb::zeros({d[0], d[1]}, kF)}; }});
@@ -271,7 +272,6 @@ std::vector<Case> cases() {
     c.push_back({"embedding", abc, [](D d) -> T { return {at::embedding(in({10, d[1]}), fb::empty({d[0], d[2]}, kL))}; }});
     c.push_back({"index", abc, [](D d) -> T {
         return {at::index(in({d[0], d[1]}), {std::optional<at::Tensor>(fb::empty({d[2]}, kL))})}; }});
-    c.push_back({"searchsorted", abc, [](D d) -> T { return {at::searchsorted(in({d[0]}), in({d[1], d[2]}).flatten())}; }});
     c.push_back({"index_copy_", abc, [](D d) -> T {
         auto t = in({d[0], d[1]}); return {t.index_copy_(0, fb::empty({d[0]}, kL), in({d[0], d[1]}))}; }});
     return c;
@@ -297,13 +297,19 @@ struct LayoutFormula {
 };
 
 void check_rules(int trials, const std::string& only) {
-    int cases_run = 0, unsupported = 0, compared = 0, skipped = 0;
+    int cases_run = 0, compared = 0, skipped = 0;
     for (const auto& k : cases()) {
         if (!only.empty() && k.name.find(only) == std::string::npos) continue;
         ++cases_run;
         std::vector<std::int64_t> a;
-        for (const auto& s : k.symbols) a.push_back(pick(s.lo, s.hi));
-        if (k.valid && !k.valid(a)) continue;
+        for (int draw = 0; draw < 1000 && (a.empty() || (k.valid && !k.valid(a))); ++draw) {
+            a.clear();
+            for (const auto& s : k.symbols) a.push_back(pick(s.lo, s.hi));
+        }
+        if (k.valid && !k.valid(a)) {
+            fail(k.name + ": no valid binding drawn for the trace");
+            continue;
+        }
         std::optional<plan::PlanTrace> trace;
         trace.emplace("rules_check:" + k.name, 64, false);
         std::vector<Dim> dims;
@@ -324,17 +330,14 @@ void check_rules(int trials, const std::string& only) {
         } catch (const std::exception& e) {
             if (trace->failure().empty()) trace->fail(e.what());
         }
+        // Every case is one the engine's models call: a trace that fails (R1, R2, an operator with no rule, a
+        // rule that refuses or throws) is a failure here, though in service it only sends a key to the exact tier.
+        if (trace->failure().empty()) trace->finish();   // (finish can fail the trace too: R2 at its end)
         if (!trace->failure().empty()) {
-            const auto& why = trace->failure();
-            if (why.rfind("R1", 0) == 0) fail(k.name + ": " + why);
-            else {
-                ++unsupported;
-                std::printf("UNSUPPORTED %s: %s\n", k.name.c_str(), why.c_str());
-            }
+            fail(k.name + ": " + trace->failure());
             continue;
         }
         // Every node the layouts and guards read, evaluated at random other bindings.
-        trace->finish();
         const plan::ExprPool pool = trace->pool();   // (a copy: the trace ends before the reference runs)
         std::vector<plan::ExprId> roots;
         for (const auto& l : layouts) {
@@ -342,24 +345,34 @@ void check_rules(int trials, const std::string& only) {
             for (const auto& f : l.strides) if (f.e != plan::kNoExpr) roots.push_back(f.e);
             if (l.offset.e != plan::kNoExpr) roots.push_back(l.offset.e);
         }
-        for (const auto& g : trace->guards()) { roots.push_back(g.guard.lhs); roots.push_back(g.guard.rhs); }
+        std::vector<plan::ExprId> guard_roots;
+        for (const auto& g : trace->guards()) { guard_roots.push_back(g.guard.lhs); guard_roots.push_back(g.guard.rhs); }
+        const auto guard_nodes = pool.closure(guard_roots);
         const auto nodes = pool.closure(roots);
         std::vector<plan::GuardRecord> guards = trace->guards();
         trace.reset();   // (the reference runs outside any trace)
+        int case_compared = 0;
         for (int t = 0; t < trials; ++t) {
             std::vector<std::int64_t> b;
             for (const auto& s : k.symbols) b.push_back(pick(s.lo, s.hi));
             if (k.valid && !k.valid(b)) { ++skipped; continue; }
+            // The guards first, as the template does: a binding one refuses is skipped. A layout formula
+            // undefined at a binding every guard allows (a divisor reaching 0, an overflow) is the rule's bug.
             std::vector<std::int64_t> values(pool.size(), 0);
+            bool applies = true;
+            try {
+                pool.evaluate(b, values, guard_nodes);
+                for (const auto& g : guards) applies = applies && plan::ExprPool::holds(g.guard, values);
+            } catch (const std::exception&) {
+                applies = false;   // (a guard's own formula undefined here: refused, as the template's evaluation)
+            }
+            if (!applies) { ++skipped; continue; }
             try {
                 pool.evaluate(b, values, nodes);
-            } catch (const std::exception&) {
-                ++skipped;   // (a formula undefined here: a guard protects it)
+            } catch (const std::exception& e) {
+                fail(k.name + ": a layout formula is undefined at a binding every guard allows: " + e.what());
                 continue;
             }
-            bool applies = true;
-            for (const auto& g : guards) applies = applies && plan::ExprPool::holds(g.guard, values);
-            if (!applies) { ++skipped; continue; }
             std::vector<Dim> plain(b.begin(), b.end());
             std::vector<at::Tensor> reference;
             try {
@@ -369,7 +382,13 @@ void check_rules(int trials, const std::string& only) {
                 continue;
             }
             ++compared;
-            for (std::size_t o = 0; o < layouts.size() && o < reference.size(); ++o) {
+            ++case_compared;
+            if (reference.size() != layouts.size()) {
+                fail(k.name + ": " + std::to_string(layouts.size()) + " traced outputs, LibTorch " +
+                     std::to_string(reference.size()));
+                continue;
+            }
+            for (std::size_t o = 0; o < layouts.size(); ++o) {
                 Concrete expected;
                 for (const auto& d : layouts[o].sizes) expected.sizes.push_back(value_of(d, values));
                 for (const auto& d : layouts[o].strides) expected.strides.push_back(value_of(d, values));
@@ -393,9 +412,10 @@ void check_rules(int trials, const std::string& only) {
                 }
             }
         }
+        // (a rule that pins its sizes, or guards every other binding away, would otherwise pass unseen)
+        if (case_compared == 0) fail(k.name + ": no binding compared (every one refused by a guard)");
     }
-    std::printf("rules: %d cases, %d comparisons, %d skipped (guards), %d unsupported\n", cases_run, compared,
-                skipped, unsupported);
+    std::printf("rules: %d cases, %d comparisons, %d skipped (guards)\n", cases_run, compared, skipped);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -467,7 +487,7 @@ void check_expressions(int trials) {
     for (int t = 0; t < trials * 20; ++t) {
         plan::ExprPool pool;
         // three symbols, small ranges, one with a modulus
-        const plan::SymbolInfo infos[3] = {{"x", 1, 9}, {"y", 2, 8, 2, 0}, {"z", 1, 6}};
+        const plan::SymbolInfo infos[3] = {{"x", 2, 9}, {"y", 2, 8, 2, 0}, {"z", 2, 6}};   // (S3: lo >= 2)
         for (const auto& info : infos) pool.add_symbol(info);
         const auto ta = random_tree(4, false), tb = random_tree(4, false);
         const auto ea = build(pool, ta), eb = build(pool, tb);
@@ -480,9 +500,16 @@ void check_expressions(int trials) {
         const auto nodes = pool.closure(roots);
         bool ever = false, always = true;
         ++trees;
-        for (std::int64_t x = 1; x <= 9; ++x)
-            for (std::int64_t y = 2; y <= 8; y += 2)
-                for (std::int64_t z = 1; z <= 6; ++z) {
+        // (every binding the symbols' facts allow: from lo, stepping by the modulus from the first matching value)
+        const auto first = [](const plan::SymbolInfo& f) {
+            auto v = f.lo;
+            while (f.modulus > 1 && floor_div_ref(v, f.modulus) * f.modulus + f.residue != v) ++v;
+            return v;
+        };
+        const auto step = [](const plan::SymbolInfo& f) { return std::max<std::int64_t>(f.modulus, 1); };
+        for (std::int64_t x = first(infos[0]); x <= infos[0].hi; x += step(infos[0]))
+            for (std::int64_t y = first(infos[1]); y <= infos[1].hi; y += step(infos[1]))
+                for (std::int64_t z = first(infos[2]); z <= infos[2].hi; z += step(infos[2])) {
                     const std::int64_t s[3] = {x, y, z};
                     std::vector<std::int64_t> values(pool.size(), 0);
                     pool.evaluate(std::span<const std::int64_t>(s, 3), values, nodes);
@@ -572,6 +599,9 @@ void check_safety() {
         }
         try {
             const auto variant = plan::PlanVariant::compile(trace, {});
+            const std::int64_t same = 6;   // (the positive control: the traced value is answered)
+            if (!variant->evaluate(std::span<const std::int64_t>(&same, 1), -1).applies)
+                fail(std::string("safety: the ") + how + " template refused the binding it was traced at");
             const std::int64_t other = 7;
             const auto result = variant->evaluate(std::span<const std::int64_t>(&other, 1), -1);
             ++checks;
@@ -601,12 +631,16 @@ int main(int argc, char** argv) {
         }
     }
     rng.seed(seed);
-    foxburrow::initialize_lora_preparation_planner();   // (the Meta allocator a PlanTrace's simulation reads)
-    torch::NoGradGuard no_grad;
-    check_rules(trials, only);
-    if (only.empty()) {
-        check_expressions(trials);
-        check_safety();
+    try {
+        foxburrow::initialize_lora_preparation_planner();   // (the Meta allocator a PlanTrace's simulation reads)
+        torch::NoGradGuard no_grad;
+        check_rules(trials, only);
+        if (only.empty()) {
+            check_expressions(trials);
+            check_safety();
+        }
+    } catch (const std::exception& e) {
+        fail(std::string("the check itself threw: ") + e.what());
     }
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;

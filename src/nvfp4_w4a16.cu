@@ -42,6 +42,7 @@
 
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/plan_access.hpp"
 
 namespace foxburrow::nvfp4 {
 
@@ -349,7 +350,7 @@ at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
         // 4-bit, which is what keeps the encoder on the card and off the PCIe
         // bus; only a single layer is ever expanded, transiently.
         auto w_bf16 = nvfp4_dequant_fast(w_fp4, w_scale_plain, global_scale);
-        auto y = at::matmul(x2, w_bf16.t());
+        auto y = fb::matmul(x2, w_bf16.t());
         if (bias.defined() && bias.numel() > 0) y = y + bias.to(y.scalar_type());
         sizes.back() = N;
         return y.reshape(sizes);

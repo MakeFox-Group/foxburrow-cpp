@@ -9,6 +9,8 @@
 
 #include "foxburrow/plan_rules.hpp"
 
+#include "foxburrow/plan_access.hpp"   // linear_diverges_on_meta, matmul_diverges_on_meta
+
 #include <ATen/ATen.h>
 
 #include <algorithm>
@@ -214,6 +216,10 @@ void linear(RuleCall& call) {
     const auto& in = call.layout(0).sizes;
     const auto& w = call.layout(1).sizes;
     if (in.empty() || w.size() != 2) throw RuleUnsupported("linear shapes");
+    if (call.input_count() > 2 && call.inputs[2].isTensor() &&
+        fb::linear_diverges_on_meta(call.inputs[0].toTensor(), call.inputs[2].toTensor()))
+        throw RuleUnsupported("on Meta, linear adds this bias out of place where CUDA adds it in place "
+                              "(call fb::linear)");
     call.require(in.back(), Relation::EQ, w[1], "linear inner sizes");
     Shape out(in.begin(), in.end() - 1);
     out.push_back(w[0]);
@@ -224,6 +230,9 @@ void matmul(RuleCall& call) {
     const auto& a = call.layout(0).sizes;
     const auto& b = call.layout(1).sizes;
     if (a.empty() || b.empty()) throw RuleUnsupported("matmul of a scalar");
+    if (call.is_tensor(0) && call.is_tensor(1) &&
+        fb::matmul_diverges_on_meta(call.inputs[0].toTensor(), call.inputs[1].toTensor()))
+        throw RuleUnsupported("on Meta, matmul folds this batch broadcast where CUDA expands it (call fb::matmul)");
     Shape out;
     if (a.size() == 1 && b.size() == 1) {
         call.require(a[0], Relation::EQ, b[0], "dot sizes");

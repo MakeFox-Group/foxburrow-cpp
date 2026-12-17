@@ -3,6 +3,7 @@
 #include "foxburrow/block_prefetcher.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <stdexcept>
 
@@ -30,15 +31,15 @@ torch::Tensor CLIPGAttentionImpl::forward(const torch::Tensor& x) {
     const auto H = num_heads_ * head_dim_;
 
     // qkv: [B, T, 3H]
-    auto qkv = torch::nn::functional::linear(x, in_proj_weight, in_proj_bias);
+    auto qkv = fb::linear(x, in_proj_weight, in_proj_bias);
 
     // At-output LoRA for the fused qkv (te2 q/k/v_proj live on row-slices).
     for (const auto& l : qkv_loras) {
         torch::Tensor delta;
         if (l.A.defined() && l.B.defined())
-            delta = at::matmul(at::matmul(x, l.A.transpose(0, 1)), l.B.transpose(0, 1));
+            delta = fb::matmul(fb::matmul(x, l.A.transpose(0, 1)), l.B.transpose(0, 1));
         else if (l.D.defined())
-            delta = at::matmul(x, l.D.transpose(0, 1));
+            delta = fb::matmul(x, l.D.transpose(0, 1));
         if (delta.defined()) {
             if (l.scale != 1.0f) delta.mul_(l.scale);
             if (delta.scalar_type() != qkv.scalar_type()) delta = delta.to(qkv.scalar_type());
@@ -163,7 +164,7 @@ CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
     auto eos_idx = input_ids.argmax(/*dim=*/-1);  // [B]
     auto batch_idx = torch::arange(input_ids.size(0), input_ids.options().dtype(torch::kLong));
     auto eos_features = last.index({batch_idx, eos_idx});  // [B, hidden]
-    auto pooled = torch::matmul(eos_features, text_projection);
+    auto pooled = fb::matmul(eos_features, text_projection);
 
     if (!seq_out.defined()) seq_out = h;  // safety, shouldn't happen
     return {seq_out, pooled};
@@ -187,7 +188,7 @@ CLIPGEncoderImpl::forward_masked(const torch::Tensor& input_ids, const torch::Te
         if (i + 1 == target) seq_out = h;
     }
     const auto eos_features = (ln_final->forward(h) * eos_mask).sum(std::vector<std::int64_t>{1});
-    return {seq_out, torch::matmul(eos_features, text_projection)};
+    return {seq_out, fb::matmul(eos_features, text_projection)};
 }
 
 // ---------- Build helper ----------

@@ -5,6 +5,7 @@
 #include "foxburrow/gemma4_gemv.hpp"
 #include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -448,7 +449,7 @@ torch::Tensor linear(const torch::Tensor& x, const Linear& l, bool fast) {
     // (a bf16 matrix and a decode step's few tokens: a GEMV that reads it at
     // the card's rate, where cuBLAS's GEMM read it at 570 GB/s)
     if (fast && !l.int4() && bf16_gemv_fits(x, l.dense)) return bf16_gemv(x, l.dense);
-    return torch::matmul(x, (l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense).t());
+    return fb::matmul(x, (l.int4() ? dequantize_int4(l.packed, l.scales) : l.dense).t());
 }
 
 torch::Tensor rope(const torch::Tensor& x, const torch::Tensor& positions, const torch::Tensor& inv_freq) {
@@ -502,7 +503,7 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
     } else {
         const auto normed = rms_norm(residual, torch::Tensor(), c.rms_eps) * L.router_scale
                           * (1.0 / std::sqrt(static_cast<double>(c.hidden)));
-        const auto probs = torch::softmax(torch::matmul(normed, L.router_proj.t()).to(torch::kFloat32), -1);
+        const auto probs = torch::softmax(fb::matmul(normed, L.router_proj.t()).to(torch::kFloat32), -1);
         std::tie(top_w, top_i) = torch::topk(probs, c.top_k, -1);
         top_w = top_w / top_w.sum(-1, true);
         top_w = top_w * L.per_expert_scale.index_select(0, top_i.reshape(-1)).reshape(top_i.sizes()).to(torch::kFloat32);
@@ -547,10 +548,10 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
         const auto slot = torch::tensor(s, torch::kInt64).to(residual.device());
         const auto token = slot.floor_divide(c.top_k);
         // (each expert's rows out of the expert layout first)
-        const auto gate_up = torch::matmul(u.index_select(0, token),
+        const auto gate_up = fb::matmul(u.index_select(0, token),
             dequantize_int4(from_expert_layout(L.experts_gate_up_packed[e]), from_expert_layout(L.experts_gate_up_scales[e])).t());
         const auto h = torch::gelu(gate_up.narrow(1, 0, I), "tanh") * gate_up.narrow(1, I, I);
-        const auto y = torch::matmul(
+        const auto y = fb::matmul(
             h, dequantize_int4(from_expert_layout(L.experts_down_packed[e]), from_expert_layout(L.experts_down_scales[e])).t());
         out.index_add_(0, token, y.to(torch::kFloat32) * top_w.reshape(-1).index_select(0, slot).unsqueeze(1));
     }
@@ -623,7 +624,7 @@ torch::Tensor logits(const Weights& w, const torch::Tensor& hidden) {
     for (std::int64_t r0 = 0; r0 < c.vocab; r0 += kRows) {
         const auto rows = std::min(kRows, static_cast<std::int64_t>(c.vocab) - r0);
         const auto weight = dequantize_int4(w.embed.packed.narrow(0, r0, rows), w.embed.scales.narrow(0, r0, rows));
-        out.narrow(1, r0, rows).copy_(torch::matmul(h, weight.to(torch::kFloat32).t()));
+        out.narrow(1, r0, rows).copy_(fb::matmul(h, weight.to(torch::kFloat32).t()));
     }
     return torch::tanh(out / c.final_softcap) * c.final_softcap;
 }

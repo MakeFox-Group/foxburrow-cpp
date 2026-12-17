@@ -5360,8 +5360,8 @@ void verify_export(const TrainJob& job, const std::filesystem::path& path, const
             merged = through(loaded);
         } else {
             const auto probes = torch::randn({kProbes, entry.in}, generator);
-            trained = train::apply_linear_adapter(adapter, probes, torch::linear(probes, base), base, {});
-            merged = torch::linear(probes, loaded);
+            trained = train::apply_linear_adapter(adapter, probes, fb::linear(probes, base), base, {});
+            merged = fb::linear(probes, loaded);
         }
         const double reference = trained.abs().max().item<double>();
         const double error = (merged - trained).abs().max().item<double>();

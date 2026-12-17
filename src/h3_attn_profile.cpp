@@ -2,6 +2,7 @@
 // Attention-sparsity profiler for the MiniMax-H3 DiT — see the header.
 
 #include "foxburrow/h3_attn_profile.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -41,7 +42,7 @@ void h3_profile_attention(const torch::Tensor& q, const torch::Tensor& k,
     // mass fractions are not themselves a quantisation artefact.
     auto qs = q.squeeze(0).index_select(1, idx).to(torch::kFloat32);
     auto ks = k.squeeze(0).to(torch::kFloat32);
-    auto scores = torch::matmul(qs, ks.transpose(1, 2)) / std::sqrt((double)D);
+    auto scores = fb::matmul(qs, ks.transpose(1, 2)) / std::sqrt((double)D);
     auto w = torch::softmax(scores, -1);                       // [H, n, S]
 
     // Column position of every key, and of every sampled query, in video space.

@@ -869,7 +869,7 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
                 }
             }
             auto I = torch::eye(blocks.size(-1), Q.options());
-            return at::matmul(I + Q, at::linalg_inv(I - Q));
+            return fb::matmul(I + Q, at::linalg_inv(I - Q));
         };
         std::vector<int64_t> row_shape(static_cast<std::size_t>(target.dim()), 1);
         row_shape[0] = out_dim;

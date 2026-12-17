@@ -546,7 +546,7 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
 
     // Patch embedding: Linear on 2 (p - 0.5), plus the x and y position rows.
     const auto pixels = (input.patches.to(device) - 0.5f) * 2.0f;
-    auto x = torch::matmul(pixels.to(torch::kBFloat16), w.patch_proj.t());
+    auto x = fb::matmul(pixels.to(torch::kBFloat16), w.patch_proj.t());
     const auto pos = input.positions.to(device);
     // (Indexing, not index_select: the planning replay needs its meta kernel; aten::index has a shape rule for
     // one integer index on the first dimension, plan_rules.cpp.)
@@ -568,19 +568,19 @@ torch::Tensor encode_image(const VisionWeights& w, const VisionInput& input, std
     const double eps = w.rms_eps;
     for (const auto& L : w.layers) {
         auto h = ops::rms_norm(x, L.input_norm, eps);
-        auto q = rope(ops::rms_norm(fb::view(torch::matmul(h, L.q.t()), {P, NH, D}), L.q_norm, eps));
-        auto k = rope(ops::rms_norm(fb::view(torch::matmul(h, L.k.t()), {P, NH, D}), L.k_norm, eps));
-        auto v = ops::rms_norm(fb::view(torch::matmul(h, L.v.t()), {P, NH, D}), torch::Tensor(), eps);
+        auto q = rope(ops::rms_norm(fb::view(fb::matmul(h, L.q.t()), {P, NH, D}), L.q_norm, eps));
+        auto k = rope(ops::rms_norm(fb::view(fb::matmul(h, L.k.t()), {P, NH, D}), L.k_norm, eps));
+        auto v = ops::rms_norm(fb::view(fb::matmul(h, L.v.t()), {P, NH, D}), torch::Tensor(), eps);
         // Bidirectional over the image's patches, scale 1 (q and k are normed),
         // through the attention the stage's plan committed to.
         const auto qh = q.transpose(0, 1).unsqueeze(0), kh = k.transpose(0, 1).unsqueeze(0), vh = v.transpose(0, 1).unsqueeze(0);
         auto attn = planned ? managed_attention(qh, kh, vh, {}, 0.0, false, 1.0)
                             : at::scaled_dot_product_attention(qh, kh, vh, std::nullopt, 0.0, false, 1.0);
         attn = fb::reshape(attn.squeeze(0).transpose(0, 1), {P, NH * D});
-        x = x + ops::rms_norm(torch::matmul(attn, L.o.t()), L.post_attention_norm, eps);
+        x = x + ops::rms_norm(fb::matmul(attn, L.o.t()), L.post_attention_norm, eps);
         h = ops::rms_norm(x, L.pre_ffw_norm, eps);
-        const auto act = torch::gelu(torch::matmul(h, L.gate.t()), "tanh") * torch::matmul(h, L.up.t());
-        x = x + ops::rms_norm(torch::matmul(act, L.down.t()), L.post_ffw_norm, eps);
+        const auto act = torch::gelu(fb::matmul(h, L.gate.t()), "tanh") * fb::matmul(h, L.up.t());
+        x = x + ops::rms_norm(fb::matmul(act, L.down.t()), L.post_ffw_norm, eps);
         if (trace) trace->push_back(x);
     }
 

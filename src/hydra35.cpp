@@ -3,6 +3,7 @@
 #include "foxburrow/hydra35.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -366,10 +367,10 @@ JTP3Patches hydra35_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
     auto wh = mks_weights(Hi, th);                          // [th, Hi]
     auto ww = mks_weights(Wi, tw);                          // [tw, Wi]
     // rows: [th, Hi] @ [Hi, W*3]
-    auto t = torch::matmul(wh, lin.reshape({Hi, Wi * 3}));
+    auto t = fb::matmul(wh, lin.reshape({Hi, Wi * 3}));
     t = t.reshape({th, Wi, 3});
     // cols: [th, 3, Wi] @ [Wi, tw]
-    t = torch::matmul(t.permute({0, 2, 1}), ww.t());        // [th, 3, tw]
+    t = fb::matmul(t.permute({0, 2, 1}), ww.t());        // [th, 3, tw]
     t = t.permute({0, 2, 1}).contiguous();                  // [th, tw, 3]
     auto rgb = linear_to_srgb(t.clamp(0.0f, 1.0f))
                    .mul(255.0f).round().clamp(0.0f, 255.0f)

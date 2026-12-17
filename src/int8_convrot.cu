@@ -655,7 +655,7 @@ torch::Tensor dequantize_weight(const torch::Tensor& weight_i8,
              weight_scale.to(torch::kFloat32).reshape({N, 1}).to(weight_i8.device());
     // R is symmetric, so rotating again returns the original basis.
     const auto& h = hadamard_regular(group_size, weight_i8.device(), torch::kFloat32);
-    return at::matmul(w.reshape({N, K / group_size, group_size}), h)
+    return fb::matmul(w.reshape({N, K / group_size, group_size}), h)
                .reshape({N, K}).to(dtype);
 }
 

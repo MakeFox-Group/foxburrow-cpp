@@ -3,6 +3,7 @@
 #include "foxburrow/train_adapter_gemm.hpp"
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/train_loss.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/ATen.h>
 
@@ -225,7 +226,7 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
             auto base = base_out.detach();
             at::Tensor delta;
             if (low_rank(bound)) {
-                saved->projected = at::linear(saved->input, bound.down);
+                saved->projected = fb::linear(saved->input, bound.down);
                 // The plain low-rank adapter is this GEMM and one more that
                 // accumulates s T B^T straight into the base layer's output
                 // (which nothing else reads): two launches, where the delta,
@@ -235,9 +236,9 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
                         saved->projected.reshape({-1, bound.down.size(0)}), bound.up.t(), 1.0, bound.scale);
                     return {base};
                 }
-                if (!accumulates_in_place(base)) delta = at::linear(saved->projected, bound.up);
+                if (!accumulates_in_place(base)) delta = fb::linear(saved->projected, bound.up);
             } else {
-                delta = at::linear(saved->input, delta_weight(bound));
+                delta = fb::linear(saved->input, delta_weight(bound));
             }
             if (!dora) return {base + bound.scale * delta};
             saved->inverse_norm = (adapted_weight_norm(bound, weight) + kDoraEps).reciprocal_();
@@ -290,7 +291,7 @@ at::Tensor adapter_linear_recorded(const Adapter& adapter, const GradientSink& s
                 } else {
                     bound.add_dense(at::mm(upstream_rows.t(), input_rows));
                     if (saved->input_needs)
-                        input_gradient = at::matmul(upstream, delta_weight(adapter)) * adapter.scale;
+                        input_gradient = fb::matmul(upstream, delta_weight(adapter)) * adapter.scale;
                 }
                 return {input_gradient, upstream};
             };
@@ -329,7 +330,7 @@ at::Tensor adapter_conv_recorded(const Adapter& adapter, const GradientSink& sin
             saved->projected = at::conv2d(saved->input, saved->kernel, {}, {stride, stride},
                                           {padding, padding}, {dilation, dilation});
             const auto up = bound.up.reshape({bound.up.size(0), bound.up.size(1)});
-            const auto delta = at::linear(channel_rows(saved->projected), up).permute({0, 3, 1, 2});
+            const auto delta = fb::linear(channel_rows(saved->projected), up).permute({0, 3, 1, 2});
             return {base_out.detach() + bound.scale * delta};
         },
         [saved, stride, padding, dilation](const std::vector<at::Tensor>&) -> Backward {
@@ -417,19 +418,19 @@ at::Tensor adapted_linear_recorded(const Adapter& adapter, const at::Tensor& inp
     return differentiable("adapted_linear", {input},
         [&]() -> std::vector<at::Tensor> {
             const auto& bound = saved->bound.adapter;
-            auto out = at::linear(saved->input, weight, bias);
+            auto out = fb::linear(saved->input, weight, bias);
             if (chain_takes(saved->input, bound, out)) {
                 // The low-rank path as one launch (train_adapter_gemm.hpp).
                 saved->projected = lowrank_forward(saved->input, bound.down, bound.up, out, bound.scale);
                 return {out};
             }
-            saved->projected = at::linear(saved->input, bound.down);
+            saved->projected = fb::linear(saved->input, bound.down);
             if (accumulates_in_place(out)) {
                 out.view({-1, out.size(-1)}).addmm_(
                     saved->projected.reshape({-1, bound.down.size(0)}), bound.up.t(), 1.0, bound.scale);
                 return {out};
             }
-            return {out + bound.scale * at::linear(saved->projected, bound.up)};
+            return {out + bound.scale * fb::linear(saved->projected, bound.up)};
         },
         [saved](const std::vector<at::Tensor>&) -> Backward {
             return [saved](const std::vector<at::Tensor>& grads) -> std::vector<at::Tensor> {
@@ -489,14 +490,14 @@ at::Tensor apply_linear_adapter(const Adapter& adapter, const at::Tensor& input,
             return out;
         }
         out.view({-1, out.size(-1)}).addmm_(
-            at::linear(input, adapter.down).reshape({-1, adapter.down.size(0)}), adapter.up.t(), 1.0,
+            fb::linear(input, adapter.down).reshape({-1, adapter.down.size(0)}), adapter.up.t(), 1.0,
             adapter.scale);
         return out;
     }
     // Otherwise the expression.
     const auto delta = low_rank(adapter)
-        ? at::linear(at::linear(input, adapter.down), adapter.up)
-        : at::linear(input, delta_weight(adapter));
+        ? fb::linear(fb::linear(input, adapter.down), adapter.up)
+        : fb::linear(input, delta_weight(adapter));
     if (!adapter.magnitude.defined()) return base_out + adapter.scale * delta;
     // DoRA: W' = m * (W + s dW) / |W + s dW|, norm per output feature, detached
     // as the DoRA reference does: the gradient reaches the direction through
@@ -524,7 +525,7 @@ at::Tensor apply_conv_adapter(const Adapter& adapter, const at::Tensor& input,
     const auto projected = at::conv2d(input, kernel, {}, {stride, stride}, {padding, padding},
                                       {dilation, dilation});
     const auto up = adapter.up.reshape({adapter.up.size(0), adapter.up.size(1)});
-    return base_out + adapter.scale * at::linear(channel_rows(projected), up).permute({0, 3, 1, 2});
+    return base_out + adapter.scale * fb::linear(channel_rows(projected), up).permute({0, 3, 1, 2});
 }
 
 }  // namespace foxburrow::train

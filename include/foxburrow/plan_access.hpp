@@ -82,6 +82,22 @@ at::Tensor pad(const at::Tensor& t, const Shape& pads, const std::string& mode =
 // nearest or bilinear (align_corners false) to an explicit size of the last two dimensions.
 at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string& mode);
 
+// ---- operators whose Meta decomposition differs from CUDA's ---------------------------------------------
+// LibTorch counts every Meta tensor as tensor-subclass-like (TensorSubclassLikeUtils.h: kTensorSubclassLike
+// holds MetaBit), and two composites the engine calls branch on that: on Meta they allocate what CUDA does
+// not, so a trace of at::linear / at::matmul would not be the plan of the CUDA run. On a real tensor these
+// ARE at::linear / at::matmul (the same kernels, the same bits); on a Meta tensor they run LibTorch's CUDA
+// branch spelled out with the same operators (Linear.cpp linear and LinearAlgebra.cpp _matmul_impl at
+// LibTorch 2.13.0's commit cf30153c). The plan rules refuse the diverging Meta branches, so a call that
+// skips these gets no template (an error in the log) instead of a template of Meta's allocations.
+// `bias` may be undefined.
+at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias = {});
+at::Tensor matmul(const at::Tensor& a, const at::Tensor& b);
+// Whether a Meta trace of at::linear / at::matmul with these operands takes LibTorch's subclass branch (what
+// the plan rules refuse).
+bool linear_diverges_on_meta(const at::Tensor& input, const at::Tensor& bias);
+bool matmul_diverges_on_meta(const at::Tensor& a, const at::Tensor& b);
+
 // ---- the work a Meta kernel stands for --------------------------------------------------------------------
 // Its compute (operations) and kernel launches, counted as an operator use of kind "work": a template
 // re-counts it at the evaluated sizes and multiplies it by its repeats, as it does a library operator's.

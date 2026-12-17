@@ -392,11 +392,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     // already accumulated into `out`
                 } else if (l.A.defined() && l.B.defined()) {
                     // Low-rank: delta = (x @ A.T) @ B.T ⇒ (..., row_size)
-                    delta = at::matmul(at::matmul(input, l.A.transpose(0, 1)),
+                    delta = fb::matmul(fb::matmul(input, l.A.transpose(0, 1)),
                                        l.B.transpose(0, 1));
                 } else if (l.D.defined()) {
                     // Full weight delta: delta = x @ D.T ⇒ (..., row_size)
-                    delta = at::matmul(input, l.D.transpose(0, 1));
+                    delta = fb::matmul(input, l.D.transpose(0, 1));
                 }
                 if (delta.defined()) {
                     if (delta.scalar_type() != out.scalar_type())
@@ -777,7 +777,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             const auto b = !has_bias ? torch::Tensor{} : meta ? at::empty({N}, opts) : bias.to(q.work_dt);
             auto full = q.sizes;
             full.back() = N;
-            auto ret = fb::reshape(at::linear(x, w, b), full);
+            auto ret = fb::reshape(fb::linear(x, w, b), full);
             if (geglu) ret = geglu_of_interleaved_(ret);
             return residual.defined() ? residual + ret : ret;
         }

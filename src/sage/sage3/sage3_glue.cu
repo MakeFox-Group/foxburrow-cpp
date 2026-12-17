@@ -176,7 +176,7 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
     const auto hc = head_chunk(B, H, fb::dim(qm, 2), fb::dim(k, 2));
     std::vector<torch::Tensor> ochunks;
     fb::plan_chunks("sage3_heads", H, hc, [&](const foxburrow::plan::Dim& h0, const foxburrow::plan::Dim& hn) {
-        auto delta_c = at::matmul(fb::narrow(qm, 1, h0, hn),
+        auto delta_c = fb::matmul(fb::narrow(qm, 1, h0, hn),
                                   fb::narrow(k, 1, h0, hn).transpose(-2, -1))
                            .to(torch::kFloat32)
                            .contiguous();
@@ -277,7 +277,7 @@ torch::Tensor attention_owned(torch::Tensor& q, torch::Tensor& k,
     // go (hundreds of MiB), and the next chunk grew the pool another.
     auto out = fb::empty({B, H, L, D}, options);
     fb::plan_chunks("sage3_heads_owned", H, hc, [&](const foxburrow::plan::Dim& h0, const foxburrow::plan::Dim& hn) {
-        auto delta_c = at::matmul(fb::narrow(qm, 1, h0, hn),
+        auto delta_c = fb::matmul(fb::narrow(qm, 1, h0, hn),
                                   fb::narrow(k, 1, h0, hn).transpose(-2, -1))
                            .to(torch::kFloat32)
                            .contiguous();

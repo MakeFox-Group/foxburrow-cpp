@@ -259,6 +259,63 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
     throw std::invalid_argument("fb::interpolate: unknown mode " + mode);
 }
 
+// ---- operators whose Meta decomposition differs from CUDA's ---------------------------------------------
+
+namespace {
+// Linear.cpp linear's is_bias_likely_fusable (cf30153c): a 1-D (or squeezable to 1-D) contiguous bias.
+bool bias_fusable(const at::Tensor& bias) {
+    return bias.defined() && (bias.dim() == 1 || bias.squeeze().dim() == 1) && bias.is_contiguous();
+}
+}  // namespace
+
+bool linear_diverges_on_meta(const at::Tensor& input, const at::Tensor& bias) {
+    // The branch where LibTorch adds the bias after at::matmul: CUDA in place (add_), Meta out of place.
+    return bias.defined() && input.dim() != 2 && !(bias_fusable(bias) && input.is_contiguous());
+}
+
+bool matmul_diverges_on_meta(const at::Tensor& a, const at::Tensor& b) {
+    // _matmul_impl's 3-D @ 3-D batch broadcast: CUDA squeezes a batch of 1 only for an operand that requires
+    // grad; Meta squeezes it always (folding, and a reshape that may copy), CUDA expands and runs one bmm.
+    if (a.dim() != 3 || b.dim() != 3 || a.size(0) == b.size(0)) return false;
+    return (a.size(0) == 1 && !a.requires_grad()) || (b.size(0) == 1 && !b.requires_grad());
+}
+
+at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias) {
+    if (!input.is_meta()) return at::linear(input, weight, bias);
+    // LibTorch's linear on a CUDA tensor (Linear.cpp:85-145 at cf30153c), operator for operator.
+    if (input.dim() == 2 && bias.defined()) return at::addmm(bias, input, weight.t());
+    if (bias_fusable(bias) && fb::is_contiguous(input)) {   // (a guarded decision: strides are formulas)
+        // _flatten_nd_linear: [..., K] viewed as rows, one addmm, viewed back (_unsafe_view there: the same
+        // storage and layout as this view)
+        Shape rows_shape = fb::shape(input);
+        Dim rows(1);
+        for (std::size_t d = 0; d + 1 < rows_shape.size(); ++d) rows = rows * rows_shape[d];
+        const auto flat = at::addmm(bias, fb::view(input, {rows, rows_shape.back()}), weight.t());
+        rows_shape.back() = fb::dim(flat, 1);
+        return fb::view(flat, rows_shape);
+    }
+    auto output = fb::matmul(input, weight.t());
+    if (bias.defined()) output.add_(bias);   // CUDA's in-place add (Meta's own branch adds out of place)
+    return output;
+}
+
+at::Tensor matmul(const at::Tensor& a, const at::Tensor& b) {
+    if (!a.is_meta() || a.dim() != 3 || b.dim() != 3) return at::matmul(a, b);
+    // The same decision as matmul_diverges_on_meta, on Dims (guards: batch sizes are formulas).
+    const auto batch_a = fb::dim(a, 0), batch_b = fb::dim(b, 0);
+    if (batch_a == batch_b) return at::matmul(a, b);
+    const bool squeeze_a = batch_a == 1 && a.requires_grad(), squeeze_b = batch_b == 1 && b.requires_grad();
+    if (squeeze_a || squeeze_b || !(batch_a == 1 || batch_b == 1)) return at::matmul(a, b);
+    // _matmul_impl's batch broadcast on CUDA (LinearAlgebra.cpp at cf30153c): both expanded to the broadcast
+    // batch, one bmm, viewed as [batch, n, p] (already its shape).
+    const auto batch = batch_a == 1 ? batch_b : batch_a;
+    const auto left = fb::reshape(fb::expand(a, {batch, fb::dim(a, 1), fb::dim(a, 2)}),
+                                  {batch, fb::dim(a, 1), fb::dim(a, 2)});
+    const auto right = fb::reshape(fb::expand(b, {batch, fb::dim(b, 1), fb::dim(b, 2)}),
+                                   {batch, fb::dim(b, 1), fb::dim(b, 2)});
+    return at::bmm(left, right);
+}
+
 // ---- loops and regions -------------------------------------------------------------------------------------
 
 void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,

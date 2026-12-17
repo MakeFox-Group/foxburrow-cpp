@@ -43,6 +43,7 @@
 #include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/stage_profiler.hpp"
+#include "foxburrow/plan_access.hpp"
 #include <torch/torch.h>
 
 #include <fstream>   // /proc snapshot in the host_capacity (bad_alloc) handler
@@ -364,7 +365,7 @@ void GpuRunner::loop() {
                 const auto options = torch::TensorOptions().dtype(dtype)
                     .device(torch::Device(torch::kCUDA, dev));
                 auto a = torch::ones({16, 16}, options);
-                auto c = a.matmul(a);
+                auto c = fb::matmul(a, a);
                 auto x = torch::ones({1, 8, 16, 16}, options);
                 auto w = torch::ones({8, 8, 3, 3}, options);
                 auto y = torch::conv2d(x, w, {}, 1, 1);

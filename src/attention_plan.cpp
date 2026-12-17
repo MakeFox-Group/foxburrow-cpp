@@ -523,7 +523,7 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
     if (g.causal) columns = at::arange(g.key_tokens, q.options().dtype(c10::ScalarType::Long));
     for (std::int64_t offset = 0; offset < g.query_tokens; offset += query_tile_) {
         const auto count = std::min(query_tile_, g.query_tokens - offset);
-        auto scores = at::matmul(q.narrow(2, offset, count), k.transpose(2, 3));
+        auto scores = fb::matmul(q.narrow(2, offset, count), k.transpose(2, 3));
         scores.mul_(factor);
         if (bias) scores.add_(bias->narrow(2, offset, count));
         if (g.causal) {
@@ -536,7 +536,7 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
         // the out-of-place form.
         if (probabilities.requires_grad()) probabilities = probabilities.nan_to_num(0.0);
         else probabilities.nan_to_num_(0.0);
-        output.narrow(2, offset, count).copy_(at::matmul(probabilities, v));
+        output.narrow(2, offset, count).copy_(fb::matmul(probabilities, v));
     }
     return output;
 }

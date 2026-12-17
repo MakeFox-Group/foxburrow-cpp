@@ -127,15 +127,15 @@ torch::Tensor residual_block(const Reader& w, const torch::Tensor& x, const std:
 torch::Tensor self_attention(const Reader& w, const torch::Tensor& tokens, const std::string& name, int64_t heads) {
     const auto n = fb::dim(tokens, 0), length = fb::dim(tokens, 1);
     const auto channels = fb::raw_size(tokens, 2);   // (the model's width: a constant)
-    auto qkv = fb::view(torch::linear(tokens, w(name + ".in_proj_weight"), w(name + ".in_proj_bias")),
+    auto qkv = fb::view(fb::linear(tokens, w(name + ".in_proj_weight"), w(name + ".in_proj_bias")),
                         {n, length, 3, heads, channels / heads}).permute({2, 0, 3, 1, 4});
     // Written out (the sequences are a window or a clip's latent frames, tens
     // of tokens): the library's fused attention has no Meta kernel, and the
     // stage plan runs this forward on Meta tensors.
     const double scale = 1.0 / std::sqrt(static_cast<double>(channels / heads));
-    auto out = torch::matmul(torch::softmax(torch::matmul(qkv[0], qkv[1].transpose(-2, -1)) * scale, -1), qkv[2]);
+    auto out = fb::matmul(torch::softmax(fb::matmul(qkv[0], qkv[1].transpose(-2, -1)) * scale, -1), qkv[2]);
     out = fb::reshape(out.permute({0, 2, 1, 3}), {n, length, channels});
-    return torch::linear(out, w(name + ".out_proj.weight"), w(name + ".out_proj.bias"));
+    return fb::linear(out, w(name + ".out_proj.weight"), w(name + ".out_proj.bias"));
 }
 
 // Attention inside window x window tiles of every latent frame; odd blocks
@@ -177,8 +177,8 @@ torch::Tensor factorized_block(const Reader& w, torch::Tensor x, const std::stri
     x = x + conv3d(w, torch::silu(group_norm(w, x, 1, name + ".local_norm")), name + ".local", {1, 1, 1}, {1, 1, 1},
                    fb::raw_size(x, 1));
     auto last = x.permute({0, 2, 3, 4, 1});
-    auto mlp = torch::linear(layer_norm(w, last, name + ".mlp_norm"), w(name + ".mlp.0.weight"), w(name + ".mlp.0.bias"));
-    mlp = torch::linear(torch::gelu(mlp), w(name + ".mlp.2.weight"), w(name + ".mlp.2.bias"));
+    auto mlp = fb::linear(layer_norm(w, last, name + ".mlp_norm"), w(name + ".mlp.0.weight"), w(name + ".mlp.0.bias"));
+    mlp = fb::linear(torch::gelu(mlp), w(name + ".mlp.2.weight"), w(name + ".mlp.2.bias"));
     return x + mlp.permute({0, 4, 1, 2, 3});
 }
 

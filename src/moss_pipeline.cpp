@@ -907,7 +907,7 @@ std::vector<MossBakeModule> moss_bake_modules(torch::nn::Module& shape, const Lo
 torch::Tensor rotate_rows(const torch::Tensor& x, std::int64_t in) {
     const auto& h = int8cr::hadamard_regular(int8cr::kGroupSize, x.device(), torch::kFloat32);
     const auto rows = x.to(torch::kFloat32).contiguous();
-    return at::matmul(rows.reshape({fb::weight_sizes(rows)[0], in / int8cr::kGroupSize, int8cr::kGroupSize}), h)
+    return fb::matmul(rows.reshape({fb::weight_sizes(rows)[0], in / int8cr::kGroupSize, int8cr::kGroupSize}), h)
         .reshape({fb::weight_sizes(rows)[0], in});
 }
 

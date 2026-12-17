@@ -1,4 +1,5 @@
 #include "foxburrow/birefnet_swin.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -128,7 +129,7 @@ torch::Tensor WindowAttentionImpl::forward(const torch::Tensor& x,
     auto k = qkv_out[1];
     auto v = qkv_out[2];
 
-    auto attn = torch::matmul(q, k.transpose(-2, -1));    // [B_, H, N, N]
+    auto attn = fb::matmul(q, k.transpose(-2, -1));    // [B_, H, N, N]
 
     // Relative position bias: [Wh*Ww*Wh*Ww, heads] → [Wh*Ww, Wh*Ww, heads] → [heads, Wh*Ww, Wh*Ww]
     auto rpi = relative_position_index.view({-1});
@@ -148,7 +149,7 @@ torch::Tensor WindowAttentionImpl::forward(const torch::Tensor& x,
     }
     attn = torch::softmax(attn, -1);
 
-    auto out = torch::matmul(attn, v)
+    auto out = fb::matmul(attn, v)
                    .transpose(1, 2).contiguous()
                    .view({B_, N, C});
     return proj->forward(out);

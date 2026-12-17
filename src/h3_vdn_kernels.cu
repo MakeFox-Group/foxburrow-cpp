@@ -1,4 +1,5 @@
 #include "foxburrow/h3_vdn_kernels.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -606,7 +607,7 @@ torch::Tensor bf16_gemm_tn_f32(const torch::Tensor& ys, const torch::Tensor& xs)
     if (st != CUBLAS_STATUS_SUCCESS) {
         // Fallback (odd shapes cuBLAS refuses for 16-bit inputs): fp32 operands
         // through ATen. Same arithmetic, one fp32 copy of each operand.
-        out.copy_(torch::matmul(Y.to(torch::kFloat32).transpose(-1, -2), X.to(torch::kFloat32)));
+        out.copy_(fb::matmul(Y.to(torch::kFloat32).transpose(-1, -2), X.to(torch::kFloat32)));
     }
     return out;
 }

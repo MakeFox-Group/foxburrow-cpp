@@ -9,6 +9,7 @@
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/h3_vdn_kernels.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/ATen.h>
 #include <spdlog/spdlog.h>
@@ -79,9 +80,9 @@ frame_statistics(const torch::Tensor& kf, const torch::Tensor& vf,
     auto kf32 = kf16.to(torch::kFloat32);
     auto scaled32 = (kf32 * beta.unsqueeze(-1).to(torch::kFloat32)).contiguous();
     auto vb = (vf * beta.unsqueeze(-1).to(vf.scalar_type())).contiguous();
-    auto A = torch::matmul(scaled32.transpose(-1, -2), kf32);
+    auto A = fb::matmul(scaled32.transpose(-1, -2), kf32);
     A = 0.5 * (A + A.transpose(-1, -2));
-    auto B = torch::matmul(vb.transpose(-1, -2), kf16).to(torch::kFloat32);
+    auto B = fb::matmul(vb.transpose(-1, -2), kf16).to(torch::kFloat32);
     return {A, B};
 }
 }  // namespace
@@ -365,7 +366,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
                    .view({Fi, L, C});                                              // [Fi,L,C]
     };
     // beta first: the temporal kernel folds it into its outputs.
-    auto beta_rows = torch::sigmoid(torch::matmul(xv, beta_w.t()).to(torch::kFloat32));   // [Fi*L,H]
+    auto beta_rows = torch::sigmoid(fb::matmul(xv, beta_w.t()).to(torch::kFloat32));   // [Fi*L,H]
     // k features twice from one read -- KF = k (for B) and X = k * sqrt(beta)
     // (for the Gram A) -- and v * beta (for B), all head-major [Fi,H,L,d]: the
     // layout the per-frame GEMMs consume, so the three permute/scale copies
@@ -404,8 +405,8 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
 
     // --- alpha: exp(-exp(A_log) * softplus(up(down(mean_frame x)) + dt_bias))
     auto fmean = xv.view({Fi, L, hidden_}).mean(1, /*keepdim=*/false, torch::kFloat32);
-    auto delta = torch::matmul(fmean, alpha_down_w.to(torch::kFloat32).t());
-    delta = torch::matmul(delta, alpha_up_w.to(torch::kFloat32).t()) + alpha_dt_bias;
+    auto delta = fb::matmul(fmean, alpha_down_w.to(torch::kFloat32).t());
+    delta = fb::matmul(delta, alpha_up_w.to(torch::kFloat32).t()) + alpha_dt_bias;
     auto alpha = torch::exp(-torch::exp(alpha_A_log).view({1, H, 1})
                             * torch::softplus(delta.view({Fi, H, d})));   // [Fi,H,d] fp32
 
@@ -415,11 +416,11 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
         const int64_t Lt = x_text.size(0);
         auto kt = silu_l2(k_raw_t).view({1, Lt, H, d}).permute({0, 2, 1, 3});
         auto vt = torch::silu(v_raw_t).view({1, Lt, H, d}).permute({0, 2, 1, 3});
-        auto bt = torch::sigmoid(torch::matmul(x_text, beta_w.t()))
+        auto bt = torch::sigmoid(fb::matmul(x_text, beta_w.t()))
                       .view({1, Lt, H}).permute({0, 2, 1});
         auto [At, Bt] = frame_statistics(kt, vt, bt);              // [1,H,d,d]
         auto inv_t = inv_i_plus_a(At);
-        text_state = (0.5 * torch::matmul(Bt, inv_t))[0];          // TEXT_STATE_SCALE
+        text_state = (0.5 * fb::matmul(Bt, inv_t))[0];          // TEXT_STATE_SCALE
     } else {
         text_state = torch::zeros({H, d, d}, f32);
     }
@@ -432,7 +433,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     auto inv = (d == 128) ? vdnk::spd_inverse_i_plus(A) : inv_i_plus_a(A);   // [Fi,H,d,d]
     auto trans = alpha.unsqueeze(-1) * inv;                         // row-scaled
     A = torch::Tensor{};
-    auto inj   = torch::matmul(B, inv);                             // [Fi,H,dv,dk]
+    auto inj   = fb::matmul(B, inv);                             // [Fi,H,dv,dk]
     B = torch::Tensor{}; inv = torch::Tensor{};
     clk.mark(H3VdnCtx::kFactor);
     // prefix[t] = frames 0..t, suffix[t] = frames t..Fi-1, both seeded with the
@@ -471,8 +472,8 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     clk.mark(H3VdnCtx::kGather);
 
     // --- 5. readout with q, RMSNorm, output gate ---------------------------
-    auto readout = torch::matmul(q_f, lin_state.transpose(-1, -2)); // [Fi,H,L,dv] bf16
-    auto gate_pre = torch::matmul(torch::matmul(xv, gate_down_w.t()), gate_up_w.t()) + gate_up_b;  // [Fi*L, C]
+    auto readout = fb::matmul(q_f, lin_state.transpose(-1, -2)); // [Fi,H,L,dv] bf16
+    auto gate_pre = fb::matmul(fb::matmul(xv, gate_down_w.t()), gate_up_w.t()) + gate_up_b;  // [Fi*L, C]
     // RMSNorm + sigmoid gate + the [F,H,L,d] -> token-major transpose, one kernel.
     auto out = vdnk::epilogue(readout, norm_w, gate_pre, 1e-6);     // [Fi*L, C]
     clk.mark(H3VdnCtx::kReadout);
@@ -513,7 +514,7 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
     clk.mark(H3VdnCtx::kWindow);
     // Per-(token, head) mass gate: the windowed softmax renormalises to 1 no
     // matter how little mass it saw; this scales it back to its share.
-    auto gate = torch::sigmoid(torch::matmul(x, softmax_gate_w.t()) + softmax_gate_b)
+    auto gate = torch::sigmoid(fb::matmul(x, softmax_gate_w.t()) + softmax_gate_b)
                     .to(softmax_out.scalar_type());                 // [S,H]
     Out o;
     softmax_out.mul_(gate.unsqueeze(-1));            // in place: no second S*C tensor
@@ -547,7 +548,7 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
     if (to_out_linear_fp8.defined() && readout.scalar_type() == torch::kBFloat16)
         o.linear_rows = fp8::fp8_scaled_linear(readout, to_out_linear_fp8, to_out_linear_scale, {});
     else
-        o.linear_rows = torch::matmul(readout, to_out_linear_w.to(readout.scalar_type()).t());
+        o.linear_rows = fb::matmul(readout, to_out_linear_w.to(readout.scalar_type()).t());
     o.linear_row0 = row0;
     clk2.mark(H3VdnCtx::kOutLinear);
     return o;

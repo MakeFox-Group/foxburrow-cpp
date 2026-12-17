@@ -6,6 +6,7 @@
 #include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/gemma4_sample.hpp"
 #include "foxburrow/vmm_space.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAException.h>
@@ -1635,7 +1636,7 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
                 image_rows.push_back(at);
                 if (!s.projected) {
                     // The card applies the projector (§6.1): Linear(1152 -> hidden) on rmsnorm_noweight.
-                    s.image_embeddings = torch::matmul(
+                    s.image_embeddings = fb::matmul(
                         ops::rms_norm(s.image_native.to(w_.final_norm.device()), torch::Tensor(), w_.config.rms_eps),
                         w_.vision_projection.t());
                     s.projected = true;

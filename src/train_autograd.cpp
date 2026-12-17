@@ -9,6 +9,7 @@
 #include "foxburrow/train_adapter.hpp"
 #include "foxburrow/train_adapter_gemm.hpp"
 #include "foxburrow/train_loss.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/vmm_space.hpp"   // capture_gate_owned: no kernel check inside a graph capture
 
 #include <ATen/ATen.h>
@@ -638,7 +639,7 @@ bool run_kernel_selftest(const torch::Device& device) {
                 // Forward.
                 auto y = y0.clone();
                 const auto middle = lowrank_forward(x, down, up, y, scale);
-                const auto want_middle = at::linear(x, down);
+                const auto want_middle = fb::linear(x, down);
                 auto want_y = y0.clone();
                 want_y.addmm_(want_middle, up.t(), 1.0, scale);
                 worst_forward = std::max({worst_forward, relative_difference(middle, want_middle),

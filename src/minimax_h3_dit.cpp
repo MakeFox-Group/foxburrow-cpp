@@ -615,7 +615,7 @@ std::vector<torch::Tensor> H3AdalnProjImpl::forward(const torch::Tensor& t_emb,
         auto a = lora_a.to(x.device(), x.scalar_type());
         auto b = lora_b.to(x.device(), x.scalar_type());
         auto s = silu_temb.to(x.device(), x.scalar_type());
-        auto d = at::matmul(b, at::matmul(a, s.transpose(0, 1))).transpose(0, 1);
+        auto d = fb::matmul(b, fb::matmul(a, s.transpose(0, 1))).transpose(0, 1);
         x = x + (lora_scale == 1.0f ? d : d * lora_scale);
     }
 
@@ -1828,7 +1828,7 @@ torch::Tensor minimax_h3_curve_grid_from_dit(const WeightSource& f) {
     if (fb::rank(table) != 2 || fb::rank(basis) != 2 || fb::rank(mean) != 1 || fb::raw_size(table, 1) != fb::raw_size(basis, 0)
         || fb::raw_size(basis, 1) != fb::raw_size(mean, 0))
         throw std::runtime_error("minimax-h3: adaln_basis/adaln_mean/adaln_t_table do not fit together");
-    return mean.unsqueeze(0) + table.matmul(basis);
+    return mean.unsqueeze(0) + fb::matmul(table, basis);
 }
 
 MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;

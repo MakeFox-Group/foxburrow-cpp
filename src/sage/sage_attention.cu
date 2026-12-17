@@ -152,7 +152,7 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
             // (the head counts pinned: a guard, so a template never serves another grouping)
             const auto lse2 = fb::empty({b, h, ql}, f32);
             const auto expanded = h == kh ? mean : mean.repeat_interleave(h.value() / kh.value(), 1);
-            const auto shift = torch::matmul(q.to(torch::kFloat32), expanded.to(torch::kFloat32).unsqueeze(-1))
+            const auto shift = fb::matmul(q.to(torch::kFloat32), expanded.to(torch::kFloat32).unsqueeze(-1))
                 .squeeze(-1) * (sm_scale_in > 0 ? sm_scale_in : 1.0 / std::sqrt(d.scalar().as_double()));
             lse = lse2 * static_cast<float>(M_LN2) + shift;
         }
@@ -263,7 +263,7 @@ sage_attn_impl(torch::Tensor& q_in, torch::Tensor& k_in,
     if (want_lse) {
         auto kmq = km;                                          // [B, H_kv, D]
         if (h_qo != h_kv) kmq = km.repeat_interleave(h_qo / h_kv, /*dim=*/1);
-        auto shift = torch::matmul(q.to(torch::kFloat32), kmq.to(torch::kFloat32).unsqueeze(-1))
+        auto shift = fb::matmul(q.to(torch::kFloat32), kmq.to(torch::kFloat32).unsqueeze(-1))
                          .squeeze(-1) * sm_scale;               // [B, H, L] natural units
         lse = lse2 * static_cast<float>(M_LN2) + shift;
     }

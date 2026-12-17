@@ -50,7 +50,7 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
     }
     if (rows == 0) {
         TORCH_CHECK(weight.device() == input.device(), "LTX resident projection has no resident weights");
-        return torch::nn::functional::linear(input, weight, bias);
+        return fb::linear(input, weight, bias);
     }
     const auto out_features = fb::weight_sizes(weight)[0];
     auto shape = fb::shape(input); shape.back() = out_features;
@@ -59,7 +59,7 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
         fb::plan_chunks("ltx_text_projection_tiles", out_features, rows, [&](const plan::Dim& offset, const plan::Dim& count) {
             // The declared streaming ring owns these weights outside the
             // transient trace, just as a resident module owns its parameters.
-            const auto tile = torch::nn::functional::linear(input, fb::narrow(weight, 0, offset, count),
+            const auto tile = fb::linear(input, fb::narrow(weight, 0, offset, count),
                                                             fb::narrow(bias, 0, offset, count));
             fb::narrow(result, -1, offset, count).copy_(tile);
         }, fb::RepeatPasses::InPlace);
@@ -94,7 +94,7 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
         prefetch.wait_for_next();
         const auto slice = pending.front(); pending.pop_front();
         issue(index + depth);
-        const auto tile = torch::nn::functional::linear(input, slice->weight, slice->bias);
+        const auto tile = fb::linear(input, slice->weight, slice->bias);
         result.narrow(-1, slice->offset, slice->rows).copy_(tile);
         const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
         auto& allocator = fb::FbCudaAllocator::instance();

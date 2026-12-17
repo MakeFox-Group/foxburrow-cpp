@@ -1,6 +1,7 @@
 #include "foxburrow/kernel_tuning.hpp"
 #include "foxburrow/measurement_table.hpp"
 #include "foxburrow/vmm_space.hpp"
+#include "foxburrow/plan_access.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -547,7 +548,7 @@ Scope::~Scope() { t_active = previous_; }
 bool active() noexcept { return t_active && g_enabled.load(std::memory_order_relaxed); }
 
 at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias) {
-    if (!active() || !eligible(input, weight, bias)) return at::linear(input, weight, bias);
+    if (!active() || !eligible(input, weight, bias)) return fb::linear(input, weight, bias);
     // (the Lt handle is the current device's: make that the input's, as the
     // dispatcher does for at::linear)
     const c10::cuda::CUDAGuard device_guard(input.device());
@@ -577,12 +578,12 @@ at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::T
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone ||
                 fb::VmmSpace::capture_gate_up())
-                return at::linear(input, weight, bias);
+                return fb::linear(input, weight, bias);
             std::string card;
             {
                 std::unique_lock lock(g_mutex);
                 if (const auto it = g_choices.find(key); it != g_choices.end()) config = it->second;
-                else if (!g_measuring.insert(key).second) return at::linear(input, weight, bias);
+                else if (!g_measuring.insert(key).second) return fb::linear(input, weight, bias);
                 card = g_cards.at(key.card);
             }
             if (!config) {
@@ -617,7 +618,7 @@ at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::T
         found = plans.emplace(key, std::move(plan)).first;
     }
     auto& plan = *found->second;
-    if (plan.config.aten) return at::linear(input, weight, bias);
+    if (plan.config.aten) return fb::linear(input, weight, bias);
     auto output = at::empty({key.m, key.n}, input.options());
     const auto status = plan.run(at::cuda::getCurrentCUDABlasLtHandle(), plan.algo, input.view({key.m, key.k}), weight,
                                  bias, output, stream);
@@ -626,7 +627,7 @@ at::Tensor linear(const at::Tensor& input, const at::Tensor& weight, const at::T
                      "using ATen's choice for this shape on this thread",
                      device, key.m, key.n, key.k, describe(plan.config), static_cast<int>(status));
         plan.config.aten = true;
-        return at::linear(input, weight, bias);
+        return fb::linear(input, weight, bias);
     }
     return output.view(out_shape);
 }

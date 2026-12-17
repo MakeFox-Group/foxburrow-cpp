@@ -355,11 +355,11 @@ std::pair<torch::Tensor, torch::Tensor> MossDiTImpl::modulation_at(double timest
         // The distilled variant: its own fp32 time MLP and modulation biases,
         // the modulation weights themselves in fp32 ("keep these in fp32").
         const auto& o = *time_override;
-        auto time = at::linear(embedding, o.first_weight, o.first_bias);
-        time = at::linear(torch::silu(time), o.second_weight, o.second_bias);
-        modulation = at::linear(time, shared_block_modulation->weight.to(torch::kFloat32), o.modulation_bias)
+        auto time = fb::linear(embedding, o.first_weight, o.first_bias);
+        time = fb::linear(torch::silu(time), o.second_weight, o.second_bias);
+        modulation = fb::linear(time, shared_block_modulation->weight.to(torch::kFloat32), o.modulation_bias)
             .view({6, dim});
-        head = at::linear(time, video_head_modulation->weight.to(torch::kFloat32), o.head_bias).view({2, dim});
+        head = fb::linear(time, video_head_modulation->weight.to(torch::kFloat32), o.head_bias).view({2, dim});
     } else {
         const auto time_dtype = time_embedding->first->weight.scalar_type();
         auto time = run_linear(time_embedding->first, embedding.to(time_dtype));

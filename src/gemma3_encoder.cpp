@@ -1,4 +1,5 @@
 #include "foxburrow/rope_ops.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -204,15 +205,16 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     // only the real-token suffix, so copy that suffix into its final history
     // storage before the next layer releases the full activation.
     auto states = fb::empty({B, static_cast<int64_t>(cfg_.layers) + 1, real_tokens, cfg_.hidden}, fopt);
-    for (int i = 0; i < cfg_.layers; ++i) {
+    run_blocks(nullptr, 0, static_cast<std::size_t>(cfg_.layers), [&](std::size_t index) {
+        const auto i = static_cast<std::int64_t>(index);
         spdlog::debug("[gemma-layer] device={} index={}", device.str(), i);
         states.select(1, i).copy_(fb::narrow(x, 1, T - real_tokens, real_tokens));
-        auto& L = layers_[static_cast<std::size_t>(i)];
+        auto& L = layers_[index];
         const bool sliding = L->sliding_;
         x = L->forward(x, sliding ? rope_l[0] : rope_g[0],
                           sliding ? rope_l[1] : rope_g[1],
                           sliding ? slide_mask : full_mask);
-    }
+    });
     states.select(1, cfg_.layers).copy_(fb::narrow(norm->forward(x), 1, T - real_tokens, real_tokens));
     return states;   // [B, layers+1, real_tokens, hidden]
 }

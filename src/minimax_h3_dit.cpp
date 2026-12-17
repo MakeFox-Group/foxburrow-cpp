@@ -1660,26 +1660,24 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             if (fb->decide_skip(first_residual)) {
                 h = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
             } else {
-                for (int64_t i = 1; i < n_blocks; ++i) {
+                run_blocks(nullptr, 1, static_cast<std::size_t>(n_blocks), [&](std::size_t i) {
                     foxburrow::throw_if_cancelled();
                     if (pf0) pf0->block = static_cast<int>(i);
                     veda_block.set(static_cast<int>(i));
                     // (block 1's input is after0, which the cache keeps)
-                    h = blocks_[static_cast<std::size_t>(i)]
-                            ->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/i > 1);
-                }
+                    h = blocks_[i]->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/i > 1);
+                });
                 fb->cur().push_computed(h - after0, fb->step, fb->taylor_order);
             }
         } else {
             auto* pf = foxburrow::current_h3_attn_profile();
-            int bi = 0;
-            for (auto& b : blocks_) {
+            run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t i) {
                 foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
+                const auto bi = static_cast<int>(i);
                 if (pf) pf->block = bi;
                 veda_block.set(bi);
-                h = b->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/true);
-                ++bi;
-            }
+                h = blocks_[i]->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/true);
+            });
         }
     } else {
         // Block streaming. Each block's four linears land on a dedicated copy

@@ -122,8 +122,7 @@ torch::Tensor CLIPLEncoderImpl::forward(const torch::Tensor& input_ids, int retu
     };
     if (stream_host && !stream_session)
         throw std::logic_error("streamed CLIP-L has no execution session");
-    if (stream_session) stream_session->run(0, target, layer);
-    else for (int i = 0; i < target; ++i) layer(i);
+    run_blocks(stream_session.get(), 0, static_cast<std::size_t>(target), layer);
     if (target == n && return_layer == -1) {
         h = final_layer_norm->forward(h);
     }

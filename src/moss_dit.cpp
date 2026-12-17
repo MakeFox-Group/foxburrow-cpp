@@ -504,8 +504,7 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
         run_block(index, residual, modulation, cosine, sine, std::nullopt, first_block, nullptr, &cache.blocks[index]);
         first_block = false;
     };
-    if (streamed_blocks_) streamed_blocks_->run(0, layers->size(), block_forward);
-    else for (std::size_t index = 0; index < layers->size(); ++index) block_forward(index);
+    run_blocks(streamed_blocks_.get(), 0, layers->size(), block_forward);
     if (!branches) return cache;
 
     skipping->at_image_frame = at_image_frame;
@@ -527,8 +526,7 @@ MossReferenceCache MossDiTImpl::prepare_references(const std::vector<torch::Tens
                   &skipping->blocks[index]);
         first_skipping = false;
     };
-    if (streamed_blocks_) streamed_blocks_->run(branch_at, layers->size(), skipping_forward);
-    else for (std::size_t index = branch_at; index < layers->size(); ++index) skipping_forward(index);
+    run_blocks(streamed_blocks_.get(), branch_at, layers->size(), skipping_forward);
     return cache;
 }
 
@@ -580,8 +578,7 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         first_block = false;
     };
     const auto run_blocks = [&](std::size_t begin, std::size_t end) {
-        if (streamed_blocks_) streamed_blocks_->run(begin, end, block_forward);
-        else for (std::size_t index = begin; index < end; ++index) block_forward(index);
+        run_blocks(streamed_blocks_.get(), begin, end, block_forward);
     };
     auto* fb = current_fbcache();
     if (fb && fb->active && layers->size() > 1) {

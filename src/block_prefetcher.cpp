@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <stdexcept>
 
 namespace foxburrow {
 
@@ -393,12 +394,14 @@ void StreamedBlockSequence::run(std::size_t begin, std::size_t end,
     std::size_t submitted = begin;
     try {
         for (; submitted < begin + depth; ++submitted) load(submitted);
-        for (std::size_t index = begin; index < end; ++index) {
+        // (the blocks as one plan repeat: run_blocks)
+        fb::plan_repeat("blocks", static_cast<std::int64_t>(end - begin), [&](std::int64_t pass) {
+            const auto index = begin + static_cast<std::size_t>(pass);
             prefetcher_.wait_for_next();
             forward(index);
             release(index);
             if (submitted < end) { load(submitted); ++submitted; }
-        }
+        });
     } catch (...) {
         // An interrupted forward can leave prefetched, unconsumed blocks.
         // Retire their copies before dropping bindings; ring destruction also
@@ -408,6 +411,17 @@ void StreamedBlockSequence::run(std::size_t begin, std::size_t end,
             release(index);
         throw;
     }
+}
+
+void run_blocks(StreamedBlockSequence* session, std::size_t begin, std::size_t end,
+                const std::function<void(std::size_t)>& forward) {
+    if (session) {
+        session->run(begin, end, forward);
+        return;
+    }
+    if (begin > end) throw std::logic_error("invalid block range");
+    fb::plan_repeat("blocks", static_cast<std::int64_t>(end - begin),
+                    [&](std::int64_t pass) { forward(begin + static_cast<std::size_t>(pass)); });
 }
 
 }  // namespace foxburrow

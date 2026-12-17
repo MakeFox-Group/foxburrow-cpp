@@ -1,4 +1,5 @@
 #include "foxburrow/rope_ops.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/shape_module_construction.hpp"
@@ -275,15 +276,16 @@ H3VisionOutput MinimaxH3VisionImpl::forward(const torch::Tensor& patches,
     H3VisionOutput out;
     out.grid_h = grid_h;
     out.grid_w = grid_w;
-    for (int i = 0; i < static_cast<int>(blocks_.size()); ++i) {
-        x = blocks_[static_cast<std::size_t>(i)]->forward(x, rope);
+    run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t index) {
+        const auto i = static_cast<int>(index);
+        x = blocks_[index]->forward(x, rope);
         const auto it = std::find(cfg_.deepstack_layers.begin(),
                                   cfg_.deepstack_layers.end(), i);
         if (it != cfg_.deepstack_layers.end()) {
             const auto k = static_cast<std::size_t>(it - cfg_.deepstack_layers.begin());
             out.deepstack.push_back(deepstack_mergers_[k]->forward(x));
         }
-    }
+    });
     out.merged = merger->forward(x);
     return out;
 }

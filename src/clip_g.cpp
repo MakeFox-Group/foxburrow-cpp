@@ -154,8 +154,7 @@ CLIPGEncoderImpl::forward(const torch::Tensor& input_ids, int return_layer,
     };
     if (stream_host && !stream_session)
         throw std::logic_error("streamed CLIP-G has no execution session");
-    if (stream_session) stream_session->run(0, n, layer);
-    else for (int i = 0; i < n; ++i) layer(i);
+    run_blocks(stream_session.get(), 0, static_cast<std::size_t>(n), layer);
 
     // Pooled output: from FINAL layer + ln_final + select EOS row + @ text_projection.
     auto last = ln_final->forward(h);

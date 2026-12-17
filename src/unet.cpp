@@ -722,9 +722,9 @@ torch::Tensor SpatialTransformerImpl::forward(const torch::Tensor& x, const torc
     h = fb::view(h.permute({0, 2, 3, 1}).contiguous(), {B, H * W, C});
     h = proj_in->forward(h);
 
-    for (auto& tb : *transformer_blocks) {
-        h = tb->as<BasicTransformerBlockImpl>()->forward(h, context);
-    }
+    run_blocks(nullptr, 0, transformer_blocks->size(), [&](std::size_t index) {
+        h = (*transformer_blocks)[index]->as<BasicTransformerBlockImpl>()->forward(h, context);
+    });
     h = proj_out->forward(h);
     // The linear output already has NHWC storage. Keep that layout through
     // the residual addition and the next normalization/convolution.
@@ -1085,8 +1085,7 @@ torch::Tensor SDXLUNetImpl::forward(
                 planned_upload_bytes = checked_resource_add(planned_upload_bytes, planned_block_uploads.at(i));
         if (streaming() && !stream_session)
             throw std::logic_error("streamed UNet forward has no execution session");
-        if (stream_session) stream_session->run(begin, end, fn);
-        else for (auto i = begin; i < end; ++i) fn(i);
+        run_blocks(stream_session.get(), begin, end, fn);
     };
     // ---- Embedding (always runs) ----
     auto t_emb = sinusoidal_timestep_embedding(timesteps, kModelChannels);   // [B, 320]

@@ -594,6 +594,45 @@ std::pair<torch::Tensor, torch::Tensor> Qwen3ModelImpl::build_freqs_(
     return {emb.cos().to(dtype), emb.sin().to(dtype)};
 }
 
+bool Qwen3ModelImpl::streaming_() const { return streamer_.enabled() && prefetcher_; }
+
+// Runs layer(i) over every decoder layer as one plan repeat (run_blocks): resident, or streamed, each layer's
+// H->D weight load issued `lookahead` layers ahead on the prefetcher's copy stream and its GPU storage
+// dropped after its forward (the caching allocator defers the free until the forward's kernels finish).
+// Per-tensor FP8 / NVFP4 dispatch runs inside the loader callback, so the prefetcher stays format-agnostic.
+// The one copy of the stack loop the three encodes share.
+void Qwen3ModelImpl::run_layers_(const std::function<void(std::size_t)>& layer) {
+    const auto N = layers->size();
+    // (the prefetcher made lazily: without it a streamed model would forward on its layers' CPU-empty
+    //  placeholder weights; named before configure_lookahead, which claims the ring)
+    if (streamer_.enabled() && !prefetcher_ && N > 0) {
+        prefetcher_ = std::make_unique<BlockPrefetcher>(streamer_.device, streamer_.dtype);
+        prefetcher_->set_tenant(streamer_.tenant);
+        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
+        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
+    }
+    if (!streaming_()) {
+        run_blocks(nullptr, 0, N, layer);
+        return;
+    }
+    prefetcher_->reset();
+    const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
+    const auto issue = [&](int index) {
+        auto& block = *layers[static_cast<std::size_t>(index)];
+        prefetcher_->prefetch_via_loader("qwen3-layer", [&block, index, this]() {
+            stream_load_qwen_layer(block, index, streamer_, /*sync_at_end=*/false);
+        });
+    };
+    for (int j = 0; j < D; ++j) issue(j);
+    run_blocks(nullptr, 0, N, [&](std::size_t i) {
+        prefetcher_->wait_for_next();
+        layer(i);
+        if (const int next = static_cast<int>(i) + D; next < static_cast<int>(N)) issue(next);
+        stream_unload_qwen_layer(*layers[i]);
+    });
+    prefetcher_->synchronize();
+}
+
 torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids) {
     if (fb::rank(input_ids) != 2) {
         throw std::invalid_argument("Qwen3: input_ids must be [B, T]");
@@ -611,81 +650,20 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
     //   (embed, layer0_out, ..., layerN-1_out, final_norm_out)
     // so hidden_states[-2] = layerN-1_out (output of the final decoder layer,
     // BEFORE final norm). We therefore run ALL layers and skip self->norm.
-    const auto N = layers->size();
-
-    // Lazy prefetcher init — same pattern as S3DiT. When enabled, each
-    // layer's H→D weight load runs on a dedicated copy CUDA stream while
-    // the compute stream forwards the previous layer. Per-tensor FP8 /
-    // NVFP4 dispatch from stream_load_qwen_layer still runs inside the
-    // loader callback, so the prefetcher stays format-agnostic.
-    if (streamer_.enabled() && !prefetcher_ && N > 0) {
-        prefetcher_ = std::make_unique<BlockPrefetcher>(
-            streamer_.device, streamer_.dtype);
-        // No mapper needed for the callback variant — stream_load_qwen_layer
-        // composes its own keys.
-        // Named BEFORE configure_lookahead, which is where the ring is claimed.
-        prefetcher_->set_tenant(streamer_.tenant);
-        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
-        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
-    }
-
-    if (!streamer_.enabled() || !prefetcher_) {
-        for (std::size_t i = 0; i < N; ++i) {
-            auto* layer = layers[i]->as<Qwen3DecoderLayerImpl>();
-            // A training step that runs the text encoder (Anima's `te`
-            // adapter target) checkpoints its layers as its plan checkpoints
-            // the denoiser's blocks: only the layer's input stays alive, and
-            // the layer runs again during backward.
-            if (train::CheckpointingScope::applies(i) && at::GradMode::is_enabled()) {
-                h = train::checkpoint_block("qwen3_layer", *layer, {h},
-                    [layer, cos = cos, sin = sin](const std::vector<at::Tensor>& inputs) {
-                        return layer->forward(inputs[0], cos, sin);
-                    });
-                continue;
-            }
-            h = layer->forward(h, cos, sin);
+    run_layers_([&](std::size_t i) {
+        auto* layer = layers[i]->as<Qwen3DecoderLayerImpl>();
+        // A training step that runs the text encoder (Anima's `te` adapter target) checkpoints its layers as
+        // its plan checkpoints the denoiser's blocks: only the layer's input stays alive, and the layer runs
+        // again during backward. (Resident layers only: a streamed layer's weights are gone by then.)
+        if (!streaming_() && train::CheckpointingScope::applies(i) && at::GradMode::is_enabled()) {
+            h = train::checkpoint_block("qwen3_layer", *layer, {h},
+                [layer, cos = cos, sin = sin](const std::vector<at::Tensor>& inputs) {
+                    return layer->forward(inputs[0], cos, sin);
+                });
+            return;
         }
-        return h;
-    }
-
-    prefetcher_->reset();
-    const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
-
-    // Pre-prime the pipeline: kick off the first D async loads.
-    for (int j = 0; j < D; ++j) {
-        auto& block = *layers[j];
-        const int layer_idx = j;
-        prefetcher_->prefetch_via_loader("qwen3-layer", [&block, layer_idx, this]() {
-            stream_load_qwen_layer(block, layer_idx, streamer_,
-                                   /*sync_at_end=*/false);
-        });
-    }
-
-    for (std::size_t i = 0; i < N; ++i) {
-        // Compute stream waits for layer i's load event to complete.
-        prefetcher_->wait_for_next();
-
-        // Forward on compute stream.
-        h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
-
-        // Issue the next prefetch (layer i+D) on the copy stream.
-        const int next = static_cast<int>(i) + D;
-        if (next < static_cast<int>(N)) {
-            auto& nblock = *layers[next];
-            const int nidx = next;
-            prefetcher_->prefetch_via_loader("qwen3-layer", [&nblock, nidx, this]() {
-                stream_load_qwen_layer(nblock, nidx, streamer_,
-                                       /*sync_at_end=*/false);
-            });
-        }
-
-        // Drop layer i's GPU storage. libtorch's caching allocator defers
-        // the actual free until the in-flight forward kernels complete,
-        // so this is safe even though the compute stream may still be
-        // running layer i's forward asynchronously.
-        stream_unload_qwen_layer(*layers[i]);
-    }
-    prefetcher_->synchronize();
+        h = layer->forward(h, cos, sin);
+    });
     return h;
 }
 
@@ -730,51 +708,10 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
         }
     };
 
-    // Lazy prefetcher init — same pattern as encode_penultimate. Without
-    // this the streaming branch is skipped and the non-streaming path
-    // forwards on the layers' CPU-empty placeholder weights (→ device-
-    // mismatch crash at the first matmul against the GPU activations).
-    if (streamer_.enabled() && !prefetcher_ && N > 0) {
-        prefetcher_ = std::make_unique<BlockPrefetcher>(
-            streamer_.device, streamer_.dtype);
-        prefetcher_->set_tenant(streamer_.tenant);
-        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
-        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
-    }
-
-    if (!streamer_.enabled() || !prefetcher_) {
-        for (std::size_t i = 0; i < N; ++i) {
-            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
-            maybe_capture(static_cast<int>(i), h);
-        }
-    } else {
-        prefetcher_->reset();
-        const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
-        for (int j = 0; j < D; ++j) {
-            auto& block = *layers[j];
-            const int layer_idx = j;
-            prefetcher_->prefetch_via_loader("qwen3-layer", [&block, layer_idx, this]() {
-                stream_load_qwen_layer(block, layer_idx, streamer_,
-                                       /*sync_at_end=*/false);
-            });
-        }
-        for (std::size_t i = 0; i < N; ++i) {
-            prefetcher_->wait_for_next();
-            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
-            maybe_capture(static_cast<int>(i), h);
-            const int next = static_cast<int>(i) + D;
-            if (next < static_cast<int>(N)) {
-                auto& nblock = *layers[next];
-                const int nidx = next;
-                prefetcher_->prefetch_via_loader("qwen3-layer", [&nblock, nidx, this]() {
-                    stream_load_qwen_layer(nblock, nidx, streamer_,
-                                           /*sync_at_end=*/false);
-                });
-            }
-            stream_unload_qwen_layer(*layers[i]);
-        }
-        prefetcher_->synchronize();
-    }
+    run_layers_([&](std::size_t i) {
+        h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+        maybe_capture(static_cast<int>(i), h);
+    });
 
     for (size_t j = 0; j < captures.size(); ++j) {
         TORCH_CHECK(captures[j].defined(),
@@ -797,7 +734,6 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
     TORCH_CHECK(embeds.dim() == 3, "encode_embeds_mrope: embeds must be [B, T, H]");
 
     auto h = embeds;
-    const auto N = layers->size();
 
     // DeepStack injection: after layer i, add feature set i at the image rows.
     // It is an in-place scatter on a masked view rather than a full-tensor add
@@ -811,45 +747,10 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
         flattened.index_copy_(0, visual_mask, rows + deepstack[i].to(rows.options()));
     };
 
-    if (streamer_.enabled() && !prefetcher_ && N > 0) {
-        prefetcher_ = std::make_unique<BlockPrefetcher>(streamer_.device, streamer_.dtype);
-        prefetcher_->set_tenant(streamer_.tenant);
-        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
-        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
-    }
-
-    if (!streamer_.enabled() || !prefetcher_) {
-        for (std::size_t i = 0; i < N; ++i) {
-            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
-            inject(i);
-        }
-        return h;
-    }
-
-    prefetcher_->reset();
-    const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
-    for (int j = 0; j < D; ++j) {
-        auto& block = *layers[j];
-        const int layer_idx = j;
-        prefetcher_->prefetch_via_loader("qwen3-layer", [&block, layer_idx, this]() {
-            stream_load_qwen_layer(block, layer_idx, streamer_, /*sync_at_end=*/false);
-        });
-    }
-    for (std::size_t i = 0; i < N; ++i) {
-        prefetcher_->wait_for_next();
+    run_layers_([&](std::size_t i) {
         h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
         inject(i);
-        const int next = static_cast<int>(i) + D;
-        if (next < static_cast<int>(N)) {
-            auto& nblock = *layers[next];
-            const int nidx = next;
-            prefetcher_->prefetch_via_loader("qwen3-layer", [&nblock, nidx, this]() {
-                stream_load_qwen_layer(nblock, nidx, streamer_, /*sync_at_end=*/false);
-            });
-        }
-        stream_unload_qwen_layer(*layers[i]);
-    }
-    prefetcher_->synchronize();
+    });
     return h;
 }
 

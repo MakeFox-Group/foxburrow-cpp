@@ -270,4 +270,12 @@ private:
     std::uint64_t session_attempt_ = 0;
 };
 
+// Runs forward(index) for every index in [begin, end): through `session` (weights streamed block by block)
+// when there is one, else directly. Either way the blocks are one plan repeat (fb::plan_repeat, kind Kept):
+// a plan trace records every block, the template compiler stores alike blocks once (a transformer's
+// layers: the first and last, or a block with a LoRA of its own, differ and are kept apart or make the
+// stack exact), and a template's replay runs a few of them and counts the rest.
+void run_blocks(StreamedBlockSequence* session, std::size_t begin, std::size_t end,
+                const std::function<void(std::size_t)>& forward);
+
 }  // namespace foxburrow

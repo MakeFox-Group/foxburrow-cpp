@@ -589,10 +589,9 @@ torch::Tensor LLMAdapterImpl::forward(const torch::Tensor& qwen_hidden,
     torch::Tensor tc, ts, sc, ss;
     build_rope(Nt, x.device(), tc, ts);
     build_rope(Nq, x.device(), sc, ss);
-    for (int64_t i = 0; i < static_cast<int64_t>(blocks->size()); ++i) {
-        auto blk = blocks->ptr<AdapterBlockImpl>(i);
-        x = blk->forward(x, context, tc, ts, sc, ss);
-    }
+    run_blocks(nullptr, 0, blocks->size(), [&](std::size_t i) {
+        x = blocks->ptr<AdapterBlockImpl>(i)->forward(x, context, tc, ts, sc, ss);
+    });
     x = norm->forward(out_proj->forward(x));             // [B, Nt, target_dim]
     if (t5_weights.defined()) {
         // OWNER RULE (2026-08-31): extreme emphasis weights must be INVISIBLE
@@ -781,8 +780,7 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
             }
             tokens = block->forward(tokens, emb, adaln_lora, context, rc, rs);
         };
-        if (streamed_blocks_) streamed_blocks_->run(begin, end, forward);
-        else for (std::size_t index = begin; index < end; ++index) forward(index);
+        run_blocks(streamed_blocks_.get(), begin, end, forward);
     };
     auto* fb = foxburrow::current_fbcache();
     if (fb && fb->active && n_blocks > 1) {

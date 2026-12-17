@@ -591,6 +591,33 @@ Rules for this list (owner, 2026-12-16):
   ("Step loops"), the other loops pointing to it.
   AUDIT 26 (8999572e, the audit-25 fix): no HIGH/MEDIUM; LOW fixed: "Step loops" said the replay runs the
   middle once: it runs two middle passes and counts the rest.
+  ROUND 8 (build 8999572e, 03:40; plan_p1 25/25, target_steps_eval 17/17 (16 SDXL sizes at 25 steps and an
+  LTX job), h3_vae 2/2; 0 errors, overdrafts, quarantines, template discards). The step repeats work: SDXL
+  denoise replay at 25 steps 3.75 ms mean (about 4.7 passes of the 2-step jobs' 0.79 ms each, where 25
+  flat steps would be about 20 ms), p50 5.2, p99 12.9 (n=33). Still over 2 ms, and now the per-pass cost
+  is the UNet's own event count; and the text encoders: Anima text 11.7 ms, LTX text 12.3 ms (a layer
+  stack replayed layer by layer). Also measured: the [plan] line's wall time for a templated answer is
+  about 115 ms for the SDXL denoise and 72 ms for the VAE decode, almost all the operator PREPARATION of a
+  new size's convolutions (cuDNN execution plans: denoise_base preparation p50 117 ms, vae_decode 75 ms),
+  which the evaluation figures exclude by design (§12: preparation is reported apart) and which the job's
+  own run reuses (the operator cache keeps the prepared plans: LruMap, 4,096 a kind).
+  DECISION (12-17): every layer stack is a plan repeat too, through ONE shared runner. The duplication
+  search found the same two-way code at eleven sites ("if (session) session->run(begin, end, f); else for
+  (i = begin; i < end; ++i) f(i);": CLIP-L, CLIP-G, the Anima DiT, the MOSS DiT three times, the SDXL UNet,
+  the SDXL VAE twice, the Anima VAE twice), and the Qwen3 encoder's own prefetching loop copied three times
+  over with a resident twin each (six loops). Now: run_blocks(session, begin, end, forward)
+  (block_prefetcher.hpp) is the one runner, a plan repeat (Kept) both resident and streamed
+  (StreamedBlockSequence::run's loop is the repeat); the eleven sites call it; Qwen3ModelImpl::run_layers_
+  is the one Qwen3 stack loop (resident or prefetched) its three encodes share; the SDXL UNet's transformer
+  blocks, the Anima LLM adapter's blocks, the H3 DiT's resident blocks, the H3 vision encoder's blocks,
+  the LTX DiT's blocks (resident, streamed and the connector's) and Gemma 3's layers run through
+  run_blocks. Sound as the step loops are: every block is recorded and decide() proves the alike middle
+  (a layer with its own LoRA, a DeepStack harvest layer, Gemma's global layers among sliding ones keep
+  their own bodies or make the stack exact). Left flat, listed: H3's streamed block loop (its First-Block
+  Cache breaks out after block 0: a repeat cannot break; the resident path is the planned one), the S3
+  (Z-Image) DiT (not on Glucose), Flux2, the trainer's previews, the tagger towers (already 0.09 ms).
+  TEST (next build): plan_p1, target_steps_eval and h3_vae: evaluation times of the SDXL denoise, the text
+  encoders (Anima, MOSS, LTX, CLIP) and the DiTs; 0 discards.
 
 #### B. Keys marked exact-only (each a lost template)
 

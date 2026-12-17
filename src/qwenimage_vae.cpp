@@ -361,8 +361,7 @@ torch::Tensor QwenImageVAEImpl::decode(const torch::Tensor& z) {
     auto x = z5;
     const auto& blocks = stream_blocks(false);
     const auto step = [&](std::size_t i) { x = run_vae_block(blocks[i].second, x); };
-    if (stream_session) stream_session->run(0, blocks.size(), step);
-    else for (std::size_t i = 0; i < blocks.size(); ++i) step(i);
+    run_blocks(stream_session.get(), 0, blocks.size(), step);
     // Preserve the still-image contract (4D in -> 4D out) and hand video back 5D.
     return (fb::rank(z) == 4 || fb::dim(x, 2) == 1) ? x.squeeze(2) : x;
 }
@@ -383,8 +382,7 @@ torch::Tensor QwenImageVAEImpl::encode(const torch::Tensor& x) {
     auto h = x5;
     const auto& blocks = stream_blocks(true);
     const auto step = [&](std::size_t i) { h = run_vae_block(blocks[i].second, h); };
-    if (stream_session) stream_session->run(0, blocks.size(), step);
-    else for (std::size_t i = 0; i < blocks.size(); ++i) step(i);
+    run_blocks(stream_session.get(), 0, blocks.size(), step);
     auto mu = h.chunk(2, /*dim=*/1)[0]; // first 16 channels = mean (deterministic)
     // Still image in -> 4D out (Anima's contract); video in -> keep the time axis.
     return (fb::rank(x) == 4 || fb::dim(mu, 2) == 1) ? mu.squeeze(2) : mu;

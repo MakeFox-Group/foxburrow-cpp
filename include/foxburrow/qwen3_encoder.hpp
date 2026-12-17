@@ -9,6 +9,7 @@
 #include <torch/torch.h>
 
 #include <filesystem>
+#include <functional>
 
 #include <cstdint>
 #include <memory>
@@ -231,6 +232,8 @@ struct Qwen3ModelImpl : torch::nn::Module {
     // Forward declared so the header doesn't drag in cuda_runtime; lives in
     // qwen3_encoder.cpp with the rest of the streaming machinery.
     std::unique_ptr<class BlockPrefetcher> prefetcher_;
+    bool streaming_() const;
+    void run_layers_(const std::function<void(std::size_t)>& layer);
 };
 TORCH_MODULE(Qwen3Model);
 

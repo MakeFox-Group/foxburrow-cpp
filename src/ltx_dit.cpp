@@ -520,7 +520,7 @@ torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
     auto pe = ltx_split_rope(frac, dim_, audio_ ? cfg_.audio_heads : cfg_.num_heads,
                              10000.0, x.device(), dt);
 
-    for (auto& b : blocks_) x = b->forward(x, pe);
+    run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t i) { x = blocks_[i]->forward(x, pe); });
     return rms_norm_plain(x, cfg_.eps);
 }
 
@@ -879,22 +879,23 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
 
     auto pe = build_rope(pos, x.device(), dt, frame_rate);
     if (!cfg_.stream_blocks) {
-        for (auto& b : blocks_) {
-            x = b->forward(x, context, ts, prompt_ts, pe, cond_tokens);
-        }
+        run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t i) {
+            x = blocks_[i]->forward(x, context, ts, prompt_ts, pe, cond_tokens);
+        });
     } else {
         // Stream with lookahead: block i+depth is pulled over PCIe on a copy
         // stream while the compute stream is still forwarding block i, so the
         // bus and the SMs are busy at the same time instead of taking turns.
         TORCH_CHECK(stream_host_ || !stream_path_.empty(), "ltx-dit: streaming without a source");
         const int depth = ltx_prefetch_depth(cfg_.prefetch_depth) > 0 ? prime_prefetch_() : 0;
-        for (int i = 0; i < cfg_.num_layers; ++i) {
-            auto& b = blocks_[static_cast<std::size_t>(i)];
+        run_blocks(nullptr, 0, static_cast<std::size_t>(cfg_.num_layers), [&](std::size_t index) {
+            const auto i = static_cast<int>(index);
+            auto& b = blocks_[index];
             if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
             else load_block_streamed_(i);
             x = b->forward(x, context, ts, prompt_ts, pe, cond_tokens);
             free_block(i);
-        }
+        });
     }
 
     // Final modulation then project back to latent channels.

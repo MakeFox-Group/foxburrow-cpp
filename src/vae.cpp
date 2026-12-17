@@ -306,8 +306,7 @@ torch::Tensor AutoencoderKLImpl::decode(const torch::Tensor& z) {
         else if (index == 3 + count) h = decoder->norm_out->forward_silu(h);
         else h = decoder->conv_out->forward(h);
     };
-    if (stream_session) stream_session->run(0, count + 5, step);
-    else for (std::size_t i = 0; i < count + 5; ++i) step(i);
+    run_blocks(stream_session.get(), 0, count + 5, step);
     return h;
 }
 
@@ -324,8 +323,7 @@ torch::Tensor AutoencoderKLImpl::encode_mean(const torch::Tensor& x) {
         else if (index == count + 3) h = encoder->conv_out->forward(h);
         else h = quant_conv->forward(h);
     };
-    if (stream_session) stream_session->run(0, count + 5, step);
-    else for (std::size_t i = 0; i < count + 5; ++i) step(i);
+    run_blocks(stream_session.get(), 0, count + 5, step);
     return h.chunk(2, 1)[0];
 }
 

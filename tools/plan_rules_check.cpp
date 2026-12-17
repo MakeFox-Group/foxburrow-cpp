@@ -110,6 +110,7 @@ std::vector<Case> cases() {
         {"gelu_tanh", [](auto& x) { return at::gelu(x, "tanh"); }},
         {"isfinite", [](auto& x) { return at::isfinite(x); }}, {"isinf", [](auto& x) { return at::isinf(x); }},
         {"isnan", [](auto& x) { return at::isnan(x); }},
+        {"softplus", [](auto& x) { return at::softplus(x); }},
 {"clone", [](auto& x) { return at::clone(x); }},
         {"contiguous", [](auto& x) { return x.contiguous(); }}, {"detach", [](auto& x) { return x.detach(); }},
         {"nan_to_num", [](auto& x) { return at::nan_to_num(x); }},
@@ -123,6 +124,7 @@ std::vector<Case> cases() {
         {"softmax", [](auto& x) { return at::softmax(x, -1); }},
         {"softmax_dim0", [](auto& x) { return at::softmax(x, 0); }},
         {"cumprod", [](auto& x) { return at::cumprod(x, 1); }},
+        {"cumsum", [](auto& x) { return at::cumsum(x, 0); }},
         {"empty_like", [](auto& x) { return at::empty_like(x); }},
         {"zeros_like", [](auto& x) { return at::zeros_like(x); }},
         {"ones_like", [](auto& x) { return at::ones_like(x); }},
@@ -153,6 +155,9 @@ std::vector<Case> cases() {
         {"sum", [](auto& x) { return x.sum({1}); }}, {"sum_keep", [](auto& x) { return x.sum({0, 2}, true); }},
         {"sum_all", [](auto& x) { return x.sum(); }}, {"mean", [](auto& x) { return x.mean({-1}); }},
         {"mean_keep", [](auto& x) { return x.mean({1}, true); }},
+        {"amax_all", [](auto& x) { return x.amax(); }}, {"amax_keep", [](auto& x) { return x.amax({1}, true); }},
+        {"vector_norm", [](auto& x) { return at::linalg_vector_norm(x, 2, {-1}, true, at::kFloat); }},
+        {"vector_norm_all", [](auto& x) { return at::linalg_vector_norm(x); }},
         {"argmax", [](auto& x) { return x.argmax(-1); }}, {"argmin_keep", [](auto& x) { return x.argmin(1, true); }},
         {"argmax_all", [](auto& x) { return x.argmax(); }},
         {"pad_reflect", [](auto& x) { return at::pad(x, {1, 1}, "reflect"); }},
@@ -230,6 +235,13 @@ std::vector<Case> cases() {
     // Matrix products.
     c.push_back({"mm", abc, [](D d) -> T { return {at::mm(in({d[0], d[1]}), in({d[1], d[2]}))}; }});
     c.push_back({"bmm", abc, [](D d) -> T { return {at::bmm(in({d[0], d[1], d[2]}), in({d[0], d[2], d[1]}))}; }});
+    c.push_back({"baddbmm", abc, [](D d) -> T {
+        return {at::baddbmm(in({d[0], d[1], 1}), in({d[0], d[1], d[2]}), in({d[0], d[2], d[1]}))}; }});
+    c.push_back({"baddbmm_out", abc, [](D d) -> T {
+        auto out = in({d[0], d[1], d[1]});
+        return {at::baddbmm_out(out, in({d[1], d[1]}), in({d[0], d[1], d[2]}), in({d[0], d[2], d[1]}))}; }});
+    c.push_back({"linalg_cholesky", abc, [](D d) -> T { return {at::linalg_cholesky(in({d[0], d[1], d[1]}))}; }});
+    c.push_back({"eye_expand", abc, [](D d) -> T { return {at::eye(5, kF).expand({d[0], 5, 5})}; }});
     c.push_back({"addmm", abc, [](D d) -> T { return {at::addmm(in({d[2]}), in({d[0], d[1]}), in({d[1], d[2]}))}; }});
     c.push_back({"matmul_2d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[1], d[2]}))}; }});
     c.push_back({"matmul_3d_2d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1], d[2]}), in({d[2], 5}))}; }});

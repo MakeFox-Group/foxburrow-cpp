@@ -169,14 +169,19 @@ void elementwise(RuleCall& call) {
     call.result = {fresh(sizes, out_tensor(call))};
 }
 
-void reduction(RuleCall& call) {
+// A reduction over the dims list at argument `dims_at` (absent, None or empty: every dim), keepdim at
+// `keepdim_at`: each reduced dim removed, or kept as 1 (ATen's resize_reduction).
+void reduce_over(RuleCall& call, std::size_t dims_at, std::size_t keepdim_at) {
     const auto& in = call.layout(0).sizes;
     std::vector<std::int64_t> dims;
     bool keepdim = false;
-    if (call.input_count() > 1 && (call.inputs[1].isIntList() || call.inputs[1].isList())) {
-        dims = call.integers(1);
-        if (call.input_count() > 2 && call.inputs[2].isBool()) keepdim = call.inputs[2].toBool();
-    }   // (sum and mean take their dims as a list; a lone integer in place 1 is sum(self, dtype))
+    if (call.input_count() > dims_at && (call.inputs[dims_at].isIntList() || call.inputs[dims_at].isList())) {
+        dims = call.integers(dims_at);
+        if (call.input_count() > keepdim_at && call.inputs[keepdim_at].isBool())
+            keepdim = call.inputs[keepdim_at].toBool();
+    } else if (call.input_count() > keepdim_at && call.inputs[keepdim_at].isBool()) {
+        keepdim = call.inputs[keepdim_at].toBool();
+    }
     std::vector<bool> reduced(in.size(), dims.empty());
     for (const auto d : dims) reduced.at(static_cast<std::size_t>(wrap_dim(d, in.size()))) = true;
     Shape out;
@@ -186,6 +191,51 @@ void reduction(RuleCall& call) {
     }
     if (out_alias(call, out)) return;
     call.result = {fresh(out, out_tensor(call))};
+}
+
+// sum/mean/amax(self, dims, keepdim, ...): sum and mean take their dims as a list (a lone integer in place 1 is
+// sum(self, dtype)); amax's empty list is every dim, as sum's is.
+void reduction(RuleCall& call) {
+    if (call.input_count() > 1 && call.inputs[1].isInt()) {   // sum(self, dtype): every dim
+        reduce_over(call, call.input_count(), call.input_count());
+        return;
+    }
+    reduce_over(call, 1, 2);
+}
+
+// linalg_vector_norm(self, ord, dim=None, keepdim=False, *, dtype=None): the reduction's dims at 2.
+void vector_norm(RuleCall& call) { reduce_over(call, 2, 3); }
+
+// eye(n, <4 options>) | eye.m(n, m, <4 options>): told by the argument count, as arange is.
+void eye(RuleCall& call) {
+    const auto counts = static_cast<std::int64_t>(call.input_count()) - 4;
+    if (counts < 1 || counts > 2) throw RuleUnsupported("eye with an unexpected argument count");
+    const auto n = call.dim_argument(0);
+    const auto m = counts == 2 ? call.dim_argument(1) : n;
+    call.result = {fresh({n, m}, out_tensor(call))};
+}
+
+// baddbmm(self, batch1, batch2, beta, alpha) [out]: [b, n, p] from the batches, self broadcast into it.
+void baddbmm(RuleCall& call) {
+    const auto& a = call.layout(1).sizes;
+    const auto& b = call.layout(2).sizes;
+    if (a.size() != 3 || b.size() != 3) throw RuleUnsupported("baddbmm needs batches of matrices");
+    call.require(a[0], Relation::EQ, b[0], "baddbmm batch sizes");
+    call.require(a[2], Relation::EQ, b[1], "baddbmm inner sizes");
+    const Shape sizes{a[0], a[1], b[2]};
+    const auto& self = call.layout(0).sizes;
+    (void)broadcast(call, {&self, &sizes});
+    if (out_alias(call, sizes)) return;
+    call.result = {fresh(sizes, out_tensor(call))};
+}
+
+// linalg_cholesky_ex(self, upper, check_errors) -> (L, info): L the input's sizes (column-major, as LibTorch
+// lays it: fresh follows the actual strides' order), info the batch sizes (int32).
+void cholesky_ex(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    if (in.size() < 2) throw RuleUnsupported("cholesky needs matrices");
+    call.require(in[in.size() - 2], Relation::EQ, in[in.size() - 1], "cholesky square matrices");
+    call.result = {fresh(in, out_tensor(call, 0)), fresh(Shape(in.begin(), in.end() - 2), out_tensor(call, 1))};
 }
 
 // argmax/argmin(self, dim=None, keepdim=False): ATen's meta function (ReduceOps.cpp, TORCH_META_FUNC(argmax))
@@ -983,7 +1033,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             for (const auto* n : names) m[n] = Entry{RuleKind::Transparent, nullptr};
         };
         ruled({"aten::silu", "aten::gelu", "aten::sigmoid", "aten::tanh", "aten::sin", "aten::cos", "aten::acos", "aten::exp",
-               "aten::log", "aten::sqrt", "aten::rsqrt", "aten::abs", "aten::neg", "aten::floor", "aten::round",
+               "aten::log", "aten::sqrt", "aten::rsqrt", "aten::softplus", "aten::abs", "aten::neg", "aten::floor", "aten::round",
                "aten::reciprocal", "aten::square", "aten::relu", "aten::leaky_relu", "aten::nan_to_num",
                "aten::clamp", "aten::clamp_min", "aten::clamp_max", "aten::pow", "aten::add", "aten::sub",
                "aten::mul", "aten::div", "aten::where", "aten::addcmul", "aten::masked_fill", "aten::ne",
@@ -999,10 +1049,14 @@ const std::unordered_map<std::string_view, Entry>& table() {
                "aten::bitwise_left_shift_", "aten::bitwise_right_shift_", "aten::__iand__", "aten::__ior__",
                "aten::__ixor__", "aten::__ilshift__", "aten::__irshift__"},
               elementwise);
-        ruled({"aten::sum", "aten::mean"}, reduction);
+        ruled({"aten::sum", "aten::mean", "aten::amax"}, reduction);
+        ruled({"aten::linalg_vector_norm"}, vector_norm);
+        ruled({"aten::eye"}, eye);
+        ruled({"aten::baddbmm"}, baddbmm);
+        ruled({"aten::linalg_cholesky_ex"}, cholesky_ex);
         ruled({"aten::topk"}, topk);
         ruled({"aten::argmax", "aten::argmin"}, argreduce);
-        ruled({"aten::cumprod", "aten::_softmax", "aten::flip"}, same_shape_fresh);
+        ruled({"aten::cumprod", "aten::cumsum", "aten::_softmax", "aten::flip"}, same_shape_fresh);
         ruled({"aten::mm"}, mm);
         ruled({"aten::bmm"}, bmm);
         ruled({"aten::addmm"}, addmm);
@@ -1064,6 +1118,9 @@ const std::unordered_map<std::string_view, Entry>& table() {
         // (composites whose children are ruled: isinf is abs then eq, a temporary between them; R2 refuses a
         //  ruled operator's own temporaries)
         transparent({"aten::isinf", "aten::isnan", "aten::isfinite"});
+        // (linalg_cholesky is linalg_cholesky_ex and an error check that reads nothing on Meta)
+        transparent({"aten::linalg_cholesky"});
+        ruled({"aten::_linalg_check_errors"}, no_tensor_output);
         transparent({"aten::to", "aten::conv1d", "aten::conv2d", "aten::conv3d", "aten::conv_transpose1d",
                      "aten::layer_norm", "aten::group_norm", "aten::softmax", "aten::movedim",
                      "aten::pad", "aten::_pad_enum",

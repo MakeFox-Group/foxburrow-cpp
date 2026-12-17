@@ -1257,7 +1257,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     const SharedModuleGuard guard(dit_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     const auto plan = StageResourcePlanScope::current();
     TORCH_CHECK(plan && !plan->retained_components.empty(), "LTX graph owner requires its weight identity");
-    dit->begin_graph_stage(dit.ptr(), dit_mu_, plan->retained_components.front(), device_.index());
+    // (the graph alternative's plan names the captured graph's component second: ltx_resource_plan finish)
+    dit->begin_graph_stage(dit.ptr(), dit_mu_, plan->retained_components.front(),
+                           plan->retained_components.size() > 1 ? plan->retained_components[1] : ContentKey{},
+                           device_.index());
     const auto graph_stage = c10::make_scope_exit([&dit] { dit->end_graph_stage(); });
     record_module_stream(*dit, device_);
     // A two-stage request's upsampler and latent statistics live for this

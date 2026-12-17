@@ -343,10 +343,11 @@ public:
                    c10::ScalarType dtype);
 
     const LtxDiTConfig& config() const { return cfg_; }
-    const std::string& graph_geometry_signature() const { return graph_geometry_signature_; }
+    // `graph`: the captured graph's component as the stage's plan names it (ltx_graph_content_key over the
+    // job's capture geometry, design B13); invalid when the plan offers no graph.
     void begin_graph_stage(std::weak_ptr<LtxDiTImpl> owner,
                            std::shared_ptr<std::shared_mutex> mutex,
-                           const ContentKey& weights, int device);
+                           const ContentKey& weights, const ContentKey& graph, int device);
     void publish_graph_residency();
     void end_graph_stage() noexcept;
 
@@ -391,6 +392,7 @@ private:
     // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
     std::string graph_geometry_signature_;
     ContentKey graph_weights_key_;
+    ContentKey graph_key_;
     std::weak_ptr<LtxDiTImpl> graph_owner_;
     std::shared_ptr<std::shared_mutex> graph_mutex_;
     std::atomic<bool> graph_in_use_{false};
@@ -468,7 +470,7 @@ private:
                                           c10::ScalarType dt, double frame_rate);
 };
 TORCH_MODULE(LtxDiT);
-ContentKey ltx_graph_content_key(const ContentKey& weights, const std::string& geometry);
+ContentKey ltx_graph_content_key(const ContentKey& weights, const ComponentPayloadHash& geometry);
 // The same from the capture layout's hash (payload_hash_of(geometry)): what a cached plan carries.
 ContentKey ltx_graph_content_key(const ContentKey& weights, const ComponentPayloadHash& geometry);
 

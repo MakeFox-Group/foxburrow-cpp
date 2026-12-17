@@ -21,9 +21,11 @@
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/content_digest.hpp"
 #include <optional>
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <bit>
 #include <deque>
 
 namespace foxburrow {
@@ -142,8 +144,6 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
     const torch::Tensor& context, const torch::Tensor& guide, c10::ScalarType dtype,
     std::size_t workspace, const DitChoices& choices, StageResourcePlan& plan) {
     plan.representation = "ltx-dit";
-    // The graph alternative names its captured pool by the capture layout, the job's plain sizes.
-    if (choices.graph) fb::exact_only("LTX CUDA graph: the capture layout is the job's sizes");
     const auto source = prepared.bundle.primary;
     const auto file = source.read();
     // (before the load: its NVFP4 residency choice asks the planning scope for the card; the load's library
@@ -204,11 +204,7 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         auto graph = *traced;
         graph.plan.representation = "ltx-dit-cuda-graph";
         graph.set(plan::PlanField::graph_storage_bytes, graph.get(plan::PlanField::workspace_reuse_bytes));
-        if (model->graph_geometry_signature().empty())
-            throw std::logic_error("LTX graph metadata did not record a capture layout");
-        // (the capture layout's hash, carried to finish, which names the graph component from the job's
-        // weights component: ltx_graph_content_key)
-        graph.plan.retained_components = {ContentKey{{}, payload_hash_of(model->graph_geometry_signature())}};
+        // (its captured graph's component is named per job by finish, from the job's capture geometry)
         // Graph replay submits the captured forward as one driver operation per
         // diffusion step.  Arithmetic is unchanged; only the thousands of
         // eager launches represented by operator_invocations are collapsed.
@@ -436,6 +432,21 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             return dit_drafts(card, *prepared, request, geometry, dims, meta_context, meta_guide, dtype, workspace,
                               choices, traced.emplace_back());
         };
+        // The captured graph's identity (design B13): what fixes the capture's tensors and baked scalars --
+        // the latent's sizes, the context's layout and sizes, the guide, the audio stream, the frame rate and
+        // the dtype. Per job, from plain numbers: a template serves every geometry, each graph its own.
+        ContentDigest capture;
+        capture.field("ltx-cuda-graph-capture-v2");
+        for (const auto value : {geometry.lt, geometry.lh, geometry.lw, geometry.blh, geometry.blw})
+            capture.integer(static_cast<std::uint64_t>(value));
+        capture.integer(static_cast<std::uint64_t>(LtxAudioGeom::num_latents(geometry.frames, geometry.fps)));
+        capture.integer(std::bit_cast<std::uint64_t>(static_cast<double>(geometry.fps)));
+        capture.integer(static_cast<std::uint64_t>(dtype));
+        capture.integer(static_cast<std::uint64_t>(context.scalar_type()));
+        for (const auto size : fb::weight_sizes(context)) capture.integer(static_cast<std::uint64_t>(size));
+        capture.integer(has_guide);
+        capture.integer(tuning.ltx_audio);
+        const auto capture_geometry = payload_hash_of(capture.finish());
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
             const auto stack = resolved_stack_sig(prepared->loras);
             const auto& source = prepared->bundle.primary;
@@ -444,8 +455,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
                 const auto weights = component_key(stage, source.content_tag() + ":ltx_dit" + stack + ":" + mode,
                                                    dtype, ModelSubkind::LtxDit, "ltx_dit");
                 if (plan.representation == "ltx-dit-cuda-graph")
-                    plan.retained_components = {weights,
-                        ltx_graph_content_key(weights, plan.retained_components.at(0).hash)};
+                    plan.retained_components = {weights, ltx_graph_content_key(weights, capture_geometry)};
                 else plan.retained_components = {weights};
             }
         };

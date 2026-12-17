@@ -1525,15 +1525,13 @@ ContentKey ltx_graph_content_key(const ContentKey& weights, const ComponentPaylo
     key.hash = payload_hash_of(weights.hash.digest.hex() + ":cuda-graph:" + geometry.digest.hex());
     return key;
 }
-ContentKey ltx_graph_content_key(const ContentKey& weights, const std::string& geometry) {
-    return ltx_graph_content_key(weights, payload_hash_of(geometry));
-}
 
 void LtxDiTImpl::begin_graph_stage(std::weak_ptr<LtxDiTImpl> owner,
-    std::shared_ptr<std::shared_mutex> mutex, const ContentKey& weights, int device) {
+    std::shared_ptr<std::shared_mutex> mutex, const ContentKey& weights, const ContentKey& graph, int device) {
     graph_owner_ = std::move(owner);
     graph_mutex_ = std::move(mutex);
     graph_weights_key_ = weights;
+    graph_key_ = graph;
     graph_device_ = device;
     graph_in_use_.store(true, std::memory_order_release);
 }
@@ -1548,9 +1546,10 @@ void LtxDiTImpl::end_graph_stage() noexcept {
 
 void LtxDiTImpl::publish_graph_residency() {
     if (!graph_ || !graph_ready_ || graph_token_) return;
-    if (!graph_mutex_ || graph_owner_.expired() || !graph_weights_key_.valid() || graph_device_ < 0)
-        throw std::logic_error("graph publication requires its component owner");
-    const auto key = ltx_graph_content_key(graph_weights_key_, graph_geometry_signature_);
+    if (!graph_mutex_ || graph_owner_.expired() || !graph_weights_key_.valid() || !graph_key_.valid() || graph_device_ < 0)
+        throw std::logic_error("graph publication requires its component owner and the plan's graph component");
+    // (the plan's name for this capture: one identity for the planner's retained component and the residency)
+    const auto& key = graph_key_;
     const auto tenant = "ltx-graph:" + key.hash.digest.hex();
     std::vector<std::uintptr_t> io;
     for (const auto* tensor : {&g_x_, &g_ax_, &g_sig_, &g_ctx_, &g_actx_, &g_pos_, &g_v_out_, &g_a_out_})
@@ -1742,14 +1741,11 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     // skip, and the cache's ~40% step-skip is worth far more than the graph's
     // launch-overhead savings.
     //
-    // A plan's trace (Meta) needs the capture layout only for the graph
-    // alternative (the planner serves a key with it from the exact tier): the
-    // plain sizes below pin a template to the job's, so a trace that cannot be
-    // captured skips them, and one that reads them is the exact tier's.
-    if (x_in.is_meta() && (!ltx_cuda_graph_enabled() || cfg_.stream_blocks
-                           || (foxburrow::current_fbcache() && foxburrow::current_fbcache()->active)))
+    // A plan's trace (Meta) runs the eager forward: the graph alternative's storage is the trace's reuse
+    // bytes and its component is named by the planner from the job's geometry (design B13), so nothing here
+    // reads the capture layout's plain sizes.
+    if (x_in.is_meta())
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate, cond_tokens_dim, cond_sigma);
-    if (x_in.is_meta()) fb::exact_only("the LTX CUDA-graph capture layout (plain sizes)");
     // (the capture's layout: plain numbers)
     const auto plain = [](const torch::Tensor& t) {
         std::vector<int64_t> sizes;

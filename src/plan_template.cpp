@@ -764,6 +764,7 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
     v->drafts_ = std::move(drafts);
     for (const auto& a : trace.allocations())
         if (a.asked > 0) ++v->traced_nonzero_;
+    v->traced_nonzero_ += trace.skipped_nonzero();   // (the settled passes fb::plan_repeat skipped)
     // Guards: one each, the ones the analyzer proves always true dropped; one proved false is an error.
     for (const auto& g : trace.guards()) {
         switch (v->pool_.prove(g.guard)) {

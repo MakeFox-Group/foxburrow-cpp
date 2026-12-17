@@ -313,14 +313,20 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
             if (!t.defined()) continue;
             Layout layout = ruled ? call.result[j] : constant_layout(t);
             if (ruled) {
-                // A dimension of constant size 1 is never stepped: its stride is whatever LibTorch chose
-                // (empty_like keeps the input's there), and it is taken as LibTorch's constant.
-                if (layout.sizes.size() == static_cast<std::size_t>(t.dim()) && layout.strides.size() == layout.sizes.size())
-                    for (std::size_t k = 0; k < layout.sizes.size(); ++k)
-                        if (!layout.sizes[k].is_symbolic() && layout.sizes[k].traced_value() == 1)
-                            layout.strides[k] = Dim(t.stride(static_cast<std::int64_t>(k)));
-                // R1: the rule's layout at the trace's numbers is what LibTorch produced.
-                if (!same_values(layout.sizes, t.sizes()) || !same_values(layout.strides, t.strides()) ||
+                // R1: the rule's layout at the trace's numbers is what LibTorch produced. A dimension of
+                // constant size 1 is never stepped, so its stride addresses nothing: LibTorch's choice there
+                // (empty_like keeps the input's) is not compared, and the rule's formula stays (a number
+                // copied in would be a constant where LibTorch's may follow the sizes).
+                const auto strides_match = [&] {
+                    if (layout.strides.size() != static_cast<std::size_t>(t.dim()) || layout.sizes.size() != layout.strides.size())
+                        return false;
+                    for (std::size_t k = 0; k < layout.strides.size(); ++k) {
+                        if (!layout.sizes[k].is_symbolic() && layout.sizes[k].traced_value() == 1) continue;
+                        if (layout.strides[k].traced_value() != t.stride(static_cast<std::int64_t>(k))) return false;
+                    }
+                    return true;
+                };
+                if (!same_values(layout.sizes, t.sizes()) || !strides_match() ||
                     layout.offset.traced_value() != t.storage_offset()) {
                     state->fail(std::string("R1: ") + function.name() + " output " + std::to_string(j) +
                                 ": rule gives sizes " + describe(layout.sizes) + " strides " +

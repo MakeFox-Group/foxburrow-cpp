@@ -915,6 +915,18 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   The new variant's self-check and R4 still compare the template against this trace. Limitation: a
   count_forwards inside a skipped body would leave its symbolic sum short (none exist; every
   count_forwards sits outside its repeat).
+- AUDIT of fe398c1f + a56eafcd: no critical or high findings. Fixed:
+  - (M) The template check is no longer independent of the shortened trace. Edge passes more than four
+    from the end would be folded into the middle unseen. plan_repeat now takes keep_last (at least 4), and
+    plan_tile_groups keeps its last row plus one group.
+  - (L) The tiers skipped differently. Now one rule: two settled passes and the same tail, exact or traced.
+    Only a trace limits settling to pass 5.
+  - (L) traced_nonzero_ now includes the skipped allocations.
+  - (L) The R1 size-1 override wrote LibTorch's number into the layout, a constant where LibTorch's may
+    follow the sizes. R1 now skips constant size-1 dims in the comparison and the rule's formula stays.
+  KEPT: bound_free's "middle frees head at distance >= recorded middle" pin. With skips the recorded middle
+  is short, so some loops pin and their key goes exact. That is the safe answer, because the skipped
+  passes' frees cannot be checked.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

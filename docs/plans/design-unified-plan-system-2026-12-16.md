@@ -424,6 +424,13 @@ Rules for this list (owner, 2026-12-16):
   recorded passes repeat their predecessor and the record where the first that does not parts from it; when
   pinned, the free that pinned it (its maker, the pass it was made in and freed in, which rule). The next
   run says which, and the fix follows from it.
+  (c) EXPLAINED (by design, not a defect): the cohort formed (17, 18, 19 at width 3 on cuda 0) but its
+  composite plan was not built at that width, so placement narrowed it (scheduler_driver: a composite's
+  unbuilt key is built by a worker, never on the scheduler thread, while the members run at width one: no
+  accepted work waits) and the members ran alone (their own execution-fit lines; none owned by the
+  composite). The set has one wave at that size, so it never reached the built plan. Proof that a built
+  cohort executes: tools/testset/target_cohort.ini (the 4 cohort-base and 4 cohort-hires jobs), run twice
+  back to back; the second run's log must show an execution-fit line owned by "~sdxl-cohort".
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -642,6 +642,12 @@ Rules for this list (owner, 2026-12-16):
   skipping replay's plan must equal the trace that ran every pass exactly (compare_plans with 0 bytes over;
   a mutated skip, nonzero short by a period, fails it). All pass. To verify live: the next glucose round's
   denoise_base p99 at DPM++ 2M.
+  Every stored template benchmarked after the fix (plan_eval_bench over the store, 257 files, warm): worst per
+  op sdxl denoise_hires 1.66 ms, denoise_base 1.47, upscale rrdb 1.28, vae_decode 0.15, vae_encode 0.07,
+  text_encode 0.06, tagger 0.05. The 1.66 ms hires key is an 8-step Heun hires pass that settles with period 2
+  too but has a middle of 6 passes: three periods (the evidence a rise needs) are the whole middle, so nothing is
+  left to skip; the cost is bounded by that length (1.76 ms with caches flushed), and a longer hires pass skips.
+  Kept: three samples per phase stay required (two cannot tell a rise from a one-off).
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:

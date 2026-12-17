@@ -1,4 +1,5 @@
 #include "foxburrow/stage_resource_plan.hpp"
+#include "foxburrow/aggregate_fields.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/content_digest.hpp"
@@ -318,58 +319,107 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
     return plan::plan_stage(request);
 }
 
-void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool sizes) {
-    const auto real = [&](std::string_view name, float value) { key.real(name, static_cast<double>(value)); };
-    const auto picture = [&](std::string_view name, const EncodedImageBytes& image) { key.flag(name, !image.empty()); };
-    key.choice("vae_dtype", r.vae_dtype);
-    key.count("fbcache_override", r.fbcache_override);
-    key.count("embeddings", static_cast<std::int64_t>(r.embeddings.size()));
-    {
-        // (embedding names select the vectors a prompt's tokens become: free text, its digest)
-        ContentDigest names;
-        for (const auto& name : r.embeddings) names.field(name);
-        key.digest("embedding_names", names.finish());
-    }
-    key.flag("sizes", sizes);
-    if (sizes) key.count("width", r.width).count("height", r.height);
-    key.count("frames", r.frames).count("fps", r.fps).count("video_cq", r.video_cq);
-    real("flow_shift", r.flow_shift);
-    key.count("passes", r.passes).count("refine_steps", r.refine_steps);
-    real("refine_sigma", r.refine_sigma);
-    key.count("steps", r.steps);
-    real("cfg_scale", r.cfg_scale);
-    real("subseed_strength", r.subseed_strength);
-    key.choice("regional_mode", r.regional_mode);
-    real("regional_base_ratio", r.regional_base_ratio);
-    picture("init_image", r.init_image);
-    picture("end_image", r.end_image);
-    key.count("ref_images", static_cast<std::int64_t>(r.ref_images.size()));
-    for (std::size_t i = 0; i < r.ref_images.size(); ++i) picture("ref_image." + std::to_string(i), r.ref_images[i]);
-    key.count("ref_max_edge", r.ref_max_edge);
-    real("denoising_strength", r.denoising_strength);
-    picture("init_mask", r.init_mask);
-    key.count("inpaint_fill", r.inpaint_fill).count("mask_blur", r.mask_blur)
-       .count("inpaint_full_res", r.inpaint_full_res).count("inpaint_full_res_padding", r.inpaint_full_res_padding)
-       .count("mask_invert", r.mask_invert).count("soft_inpainting", r.soft_inpainting);
-    real("soft_mask_blend_power", r.soft_mask_blend_power);
-    real("soft_mask_blend_scale", r.soft_mask_blend_scale);
-    real("soft_inpaint_detail_preservation", r.soft_inpaint_detail_preservation);
-    real("soft_composite_mask_influence", r.soft_composite_mask_influence);
-    real("soft_composite_difference_threshold", r.soft_composite_difference_threshold);
-    real("soft_composite_difference_contrast", r.soft_composite_difference_contrast);
-    key.count("vae_tile_size", r.vae_tile_size).count("vae_tile_overlap", r.vae_tile_overlap)
-       .count("vae_tile_batch", r.vae_tile_batch).count("vae_enc_tile_batch", r.vae_enc_tile_batch)
-       .count("upscale_tile_batch", r.upscale_tile_batch);
-    real("hires_upscale", r.hires_upscale);
-    if (sizes) key.count("hires_width", r.hires_width).count("hires_height", r.hires_height);
-    key.flag("hires_target", r.hires_width > 0 && r.hires_height > 0).count("hires_steps", r.hires_steps);
-    real("hires_denoise", r.hires_denoise);
-    key.choice("hires_upscaler", r.hires_upscaler);
-    key.count("cache_interval", r.cache_interval).count("cache_branch_id", r.cache_branch_id)
-       .count("hires_cache_interval", r.hires_cache_interval);
-    key.count("prediction", static_cast<std::int64_t>(r.prediction)).count("zsnr", r.zsnr);
-    key.choice("sampler", r.sampler).choice("scheduler", r.scheduler).count("scheduler_requested", r.scheduler_requested);
+namespace {
+// The plan class of every GenerateParams field (design §5.6, P1a), in the struct's order. Exactly one of:
+//   Key        a typed key field (its type says how: a string a choice, a number a count, a float a real, a
+//              picture its presence, a picture list its count and each presence, a name list its count and
+//              names' digest);
+//   Size       a size a templated family takes as a symbol (PlanRequest::size): keyed only when `sizes`,
+//              else only whether it is set;
+//   Irrelevant no plan reads it, or the families key what it selects from the prepared bundle; the reason
+//              beside it.
+// The list is checked against the struct below: every name is a field, no name twice, and as many entries as
+// the struct has fields (aggregate_fields). A field added to GenerateParams does not compile until it is
+// classed here.
+#define FB_GENERATE_PARAMS_PLAN(X)                                                                         \
+    /* the prompt text: each family keys its prepared prompts (token counts; a template's symbols) */      \
+    X(positive_prompt, Irrelevant) X(negative_prompt, Irrelevant)                                          \
+    /* the files chosen: the families key the prepared models' layouts (and their own content keys) */    \
+    X(model, Irrelevant) X(model_sha256, Irrelevant) X(vae_override, Irrelevant)                          \
+    X(vae_dtype, Key)                                                                                       \
+    X(text_encoder_override, Irrelevant)                                                                   \
+    X(fbcache_override, Key)                                                                                \
+    /* the LoRA names: resolved_loras are keyed by the families (plan::key_loras: their layouts) */        \
+    X(loras, Irrelevant)                                                                                    \
+    X(embeddings, Key)                                                                                      \
+    /* the embeddings' vectors: selected by `embeddings`, keyed above */                                   \
+    X(embedding_vectors, Irrelevant)                                                                        \
+    X(resolved_loras, Irrelevant)                                                                           \
+    /* the per-attempt preparation handoff: each family keys what its plans read of it */                  \
+    X(prepared_sdxl, Irrelevant) X(prepared_inpaint, Irrelevant) X(prepared_anima_image, Irrelevant)       \
+    X(prepared_prompts, Irrelevant) X(prepared_host, Irrelevant)                                           \
+    X(width, Size) X(height, Size)                                                                          \
+    X(frames, Key) X(fps, Key) X(video_cq, Key) X(flow_shift, Key) X(passes, Key) X(refine_steps, Key)     \
+    X(refine_sigma, Key) X(steps, Key) X(cfg_scale, Key)                                                    \
+    /* the seeds: the noise's values, never its shape (the variation's strength is keyed) */               \
+    X(seed, Irrelevant) X(subseed, Irrelevant)                                                              \
+    X(subseed_strength, Key) X(regional_mode, Key) X(regional_base_ratio, Key)                             \
+    X(init_image, Key) X(end_image, Key) X(ref_images, Key) X(ref_max_edge, Key) X(denoising_strength, Key) \
+    X(init_mask, Key) X(inpaint_fill, Key) X(mask_blur, Key) X(inpaint_full_res, Key)                      \
+    X(inpaint_full_res_padding, Key) X(mask_invert, Key) X(soft_inpainting, Key)                           \
+    X(soft_mask_blend_power, Key) X(soft_mask_blend_scale, Key) X(soft_inpaint_detail_preservation, Key)   \
+    X(soft_composite_mask_influence, Key) X(soft_composite_difference_threshold, Key)                      \
+    X(soft_composite_difference_contrast, Key)                                                              \
+    X(vae_tile_size, Key) X(vae_tile_overlap, Key) X(vae_tile_batch, Key) X(vae_enc_tile_batch, Key)       \
+    X(upscale_tile_batch, Key)                                                                              \
+    X(hires_upscale, Key) X(hires_width, Size) X(hires_height, Size) X(hires_steps, Key)                   \
+    X(hires_denoise, Key) X(hires_upscaler, Key)                                                            \
+    X(cache_interval, Key) X(cache_branch_id, Key) X(hires_cache_interval, Key)                            \
+    X(prediction, Key) X(zsnr, Key) X(sampler, Key) X(scheduler, Key) X(scheduler_requested, Key)
+
+enum class ParamPlan { Key, Size, Irrelevant };
+
+#define FB_PARAM_NAME(name, how) std::string_view{#name},
+constexpr std::string_view kGenerateParamNames[] = {FB_GENERATE_PARAMS_PLAN(FB_PARAM_NAME)};
+#undef FB_PARAM_NAME
+constexpr bool names_distinct() {
+    for (std::size_t i = 0; i < std::size(kGenerateParamNames); ++i)
+        for (std::size_t j = i + 1; j < std::size(kGenerateParamNames); ++j)
+            if (kGenerateParamNames[i] == kGenerateParamNames[j]) return false;
+    return true;
 }
+static_assert(names_distinct(), "FB_GENERATE_PARAMS_PLAN names a field twice");
+static_assert(std::size(kGenerateParamNames) == aggregate_fields<GenerateParams>,
+              "a GenerateParams field has no plan class: add it to FB_GENERATE_PARAMS_PLAN");
+
+// A key field, by its type.
+void key_param(plan::PlanKey& key, std::string_view name, const std::string& v) { key.choice(name, v); }
+void key_param(plan::PlanKey& key, std::string_view name, float v) { key.real(name, static_cast<double>(v)); }
+template <class T>
+    requires(std::is_integral_v<T> || std::is_enum_v<T>)
+void key_param(plan::PlanKey& key, std::string_view name, T v) { key.count(name, static_cast<std::int64_t>(v)); }
+void key_param(plan::PlanKey& key, std::string_view name, const EncodedImageBytes& v) { key.flag(name, !v.empty()); }
+void key_param(plan::PlanKey& key, std::string_view name, const std::vector<EncodedImageBytes>& v) {
+    key.count(name, static_cast<std::int64_t>(v.size()));
+    for (std::size_t i = 0; i < v.size(); ++i) key.flag(std::string(name) + "." + std::to_string(i), !v[i].empty());
+}
+void key_param(plan::PlanKey& key, std::string_view name, const std::vector<std::string>& v) {
+    // (names select contents: free text, their digest)
+    key.count(name, static_cast<std::int64_t>(v.size()));
+    ContentDigest names;
+    for (const auto& n : v) names.field(n);
+    key.digest(std::string(name) + ".names", names.finish());
+}
+// One field by its class (a template, so an irrelevant field's type is never asked to be keyed).
+template <ParamPlan How, class T>
+void key_field(plan::PlanKey& key, std::string_view name, const T& value, bool sizes) {
+    if constexpr (How == ParamPlan::Key) {
+        key_param(key, name, value);
+    } else if constexpr (How == ParamPlan::Size) {
+        static_assert(std::is_same_v<T, int>, "a Size field is a pixel count");
+        if (sizes) key.count(name, value);
+        else key.flag(std::string(name) + ".set", value > 0);
+    }
+}
+}  // namespace
+
+void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool sizes) {
+    key.flag("sizes", sizes);
+#define FB_PARAM_KEY(name, how) key_field<ParamPlan::how>(key, #name, r.name, sizes);
+    FB_GENERATE_PARAMS_PLAN(FB_PARAM_KEY)
+#undef FB_PARAM_KEY
+}
+#undef FB_GENERATE_PARAMS_PLAN
 
 int card_vae_tile_batch(const Gpu& card) {
     auto* dispatcher = dispatcher_for_generate();

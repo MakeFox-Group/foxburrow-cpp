@@ -325,10 +325,10 @@ namespace plan { class PlanKey; }
 // seeds, the pictures' bytes (their presence and count are in), and what the family keys from the prepared
 // bundle instead (the model, VAE and text encoder files: their layouts; the LoRAs: their resolved files,
 // plan::key_loras). A plan whose shape follows the prompt or a picture keys that through its own inputs.
-// Over-specific for any one op, never wrong; a family narrows it to what its op reads as its model code
-// moves to Dims. A new GenerateParams field must be added here: left out, two jobs differing only in it
-// would share a plan. `sizes` false: the picture's and the hires target's width and height are left out, for
-// a family whose template takes them as symbols (PlanRequest::size).
+// Over-specific for any one op, never wrong. Generated from the plan registry (FB_GENERATE_PARAMS_PLAN,
+// stage_resource_plan.cpp: every field a key field, a size or irrelevant with its reason; a field left
+// unclassed does not compile). `sizes` false: the picture's and the hires target's width and height are only
+// keyed as set or not, for a family whose template takes them as symbols (PlanRequest::size).
 void key_generate_request(plan::PlanKey& key, const GenerateParams& request, bool sizes = true);
 
 class Gpu;

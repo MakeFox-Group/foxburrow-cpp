@@ -51,13 +51,26 @@ Rules for this list (owner, 2026-12-16):
   STATUS READ FROM THE CODE (12-17): every family already calls plan_stage. ResourcePlanCache, the per-attempt
   cache, prewarm_h3_dit_resource_plan, plan_cache_store.hpp and compute_tile_starts are gone (grep: no
   occurrence). The Build progress line "NEXT: every site of §0 onto plan_stage" is stale. What P1 still owes:
-  - [ ] **P1a** FLEET COMPILERS (read 12-17, owner: the whole fleet must support a choice): glucose and sucrose
+  - [x] **P1a** FLEET COMPILERS (read 12-17, owner: the whole fleet must support a choice): glucose and sucrose
     GCC 16.1, maltose and the LLM VM GCC 16.2, carbohydrate GCC 15.3. C++26 reflection (P2996, GCC 16.1
     -std=c++26 -freflection, experimental: gcc.gnu.org PR120775, isocpp.org GCC 16.1 notes) is therefore NOT
     usable: carbohydrate's GCC 15 lacks it. The registry's completeness check uses the C++20 aggregate field
     count (Boost.PFR's technique, boost.org boost_pfr/how_it_works.html: initialise the aggregate from N
     values convertible to anything; the largest N that compiles is the field count), which GCC 15 and 16 both
     support.
+    WRITTEN (next commit): include/foxburrow/aggregate_fields.hpp (the count; verified on GCC 16.1 here and
+    GCC 15.3 on carbohydrate with a standalone struct, and on the real GenerateParams: 70 fields, matching
+    its 70 declarations). FB_GENERATE_PARAMS_PLAN (stage_resource_plan.cpp) classes all 70 in the struct's
+    order as Key (typed by its C++ type), Size (keyed when `sizes`, else whether set) or Irrelevant (reason
+    beside it); static_asserts: every entry names a field (r.name compiles), no name twice, entries ==
+    aggregate_fields<GenerateParams>. key_generate_request is generated from it (the hand list is gone). The
+    classes preserve today's keyed set exactly (no plan's key loses a field). DEVIATION from §5.6's text,
+    decided: (1) the struct keeps its declarations and long comments, the registry is a separate list proven
+    complete (one list would force the comments into macro continuation lines); (2) no per-read accessor
+    asserts: a field is Irrelevant only when NO family's plan reads it (the families key what the prepared
+    bundle selects), so there is no per-family irrelevance to police; per-family narrowing (a field keyed only
+    for the families that read it) is the later refinement, with R4's periodic verification catching a read
+    of an unkeyed field.
     The GenerateParams registry (§5.6): FB_GENERATE_PARAMS X-macro, each field a key field, a
     symbol, or irrelevant (with its reason); key_generate_request (a hand list, stage_resource_plan.cpp) is
     generated from it; accessors assert a read field's class per family. Not started (grep: no

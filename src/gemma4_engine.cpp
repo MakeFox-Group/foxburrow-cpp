@@ -1896,9 +1896,11 @@ void Engine::run_largest_steps() {
             visible(static_cast<std::size_t>(T));
         std::vector<std::pair<std::int32_t, std::int32_t>> runs;
         std::vector<std::array<std::int64_t, 3>> candidates;
-        const auto per = T / parts;
-        for (std::int64_t p = 0; p < parts; ++p) {
-            const auto first = p * per, count = p + 1 == parts ? T - first : per;
+        // (the remainder one token each to the first parts: no part longer than ceil(T / parts), so within a
+        // context whenever parts is at least T's fewest)
+        const auto per = T / parts, extra = T % parts;
+        for (std::int64_t p = 0, first = 0; p < parts; first += per + (p < extra ? 1 : 0), ++p) {
+            const auto count = per + (p < extra ? 1 : 0);
             for (std::int64_t i = 0; i < count; ++i) {
                 const auto at = static_cast<std::size_t>(first + i);
                 const auto pos = config_.context - count + i;
@@ -1935,8 +1937,12 @@ void Engine::run_largest_steps() {
     const auto fewest = (T + config_.context - 1) / config_.context;
     run(T, fewest, prompt_lane_);
     run(T, std::max(fewest, std::min<std::int64_t>(config_.slots, T)), prompt_lane_);
-    // Decodes past the largest graph run eagerly, every slot at once at most.
+    // Decodes past the largest graph run eagerly, every slot at once at most: one row each, and every slot
+    // at its most rows (kMaxDecodeRows: a draft or forced tokens), which forms prompt keys and takes the
+    // grouped experts on the decode lane.
     if (graphs_.empty() || graphs_.back()->batch < config_.slots) run(config_.slots, config_.slots, decode_lane_);
+    if (graphs_.empty() || graphs_.back()->batch < config_.slots * kMaxDecodeRows)
+        run(config_.slots * kMaxDecodeRows, config_.slots, decode_lane_);
     // The dearest draw, on the decode lane: every slot grammar-masked, top-p
     // over the whole vocabulary, with log-probabilities and the best 20.
     // (The allocator keeps a stream's freed blocks for that stream, so what

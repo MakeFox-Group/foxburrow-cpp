@@ -1139,6 +1139,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // Cards on which a stage's background replay threw (PlanBuild::background_failed), and, filled by `ask`,
     // the cards each pooled stage may run on that refuse it now: replayed in the background, never waited for.
     std::unordered_map<StageId, std::unordered_set<int>> background_failed, refusing, accepting;
+    std::unordered_set<StageId> visited;   // the stages `ask` reached the cards of this pass
     // Cards that are offline now. A replay still queued or running on one is
     // written off below: on a card that has stopped answering it never
     // returns, and its stage, placed only once every replay has ended, would
@@ -1211,6 +1212,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         // and on every other card it was built for nothing.
         const auto training = stage->sched_class() == SchedulingClass::Train
             ? owner->id() + "@" + std::to_string(owner->attempt_id()) : std::string{};
+        visited.insert(stage->id());
         auto& asked = plan_asked_[stage->id()];   // the caches key on the card, not the lane
         std::optional<std::vector<torch::Tensor>> inputs;
         for (std::size_t lane_index = 0; lane_index < runners_.size(); ++lane_index) {
@@ -1333,6 +1335,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     const auto limit = std::max<std::size_t>(2, std::min<std::size_t>(
         std::thread::hardware_concurrency(), 4 * gpus.card_count()));
     std::unique_lock lock(plan_mu_);
+    plan_limit_ = limit;
     std::erase_if(plan_builds_, [&](const auto& entry) {
         return !entry.second.outstanding && !pooled.count(entry.first);
     });
@@ -1384,12 +1387,26 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     for (const auto& [id, cuda] : taken_up)
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
             found->second.ahead_failed.erase(cuda);
+    // A card whose background replay threw and that `ask` no longer reaches for the stage (offline, out of
+    // memory for it, pinned away) is forgotten: it would otherwise keep the stage from failing when every
+    // other card is given up, and placement would wait for it. Reached again, it is asked again.
+    for (const auto& id : visited) {
+        const auto found = plan_builds_.find(id);
+        if (found == plan_builds_.end()) continue;
+        const auto& took = accepting[id];
+        const auto& refused = refusing[id];
+        std::erase_if(found->second.background_failed,
+                      [&](int cuda) { return !took.count(cuda) && !refused.count(cuda); });
+    }
     for (const auto& [id, cuda] : background_taken_up)
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end()) {
             found->second.background_failed.erase(cuda);
             found->second.rebuilds.erase(cuda);   // (its background rebuilds are not counted against it)
         }
     // (a composite's build queued by placement, build_detached, waits for a worker no task above started)
+    // (a replay never waits for a thread while one may still be started: the promoted ones too)
+    while (plan_queue_.size() > available && plan_threads_ < limit && start_plan_worker_locked(limit))
+        ++available;
     const bool queued_any = !plan_queue_.empty() || !plan_background_queue_.empty();
     if (queued_any && plan_idle_ == 0 && plan_threads_ < limit) (void)start_plan_worker_locked(limit);
     if (!tasks.empty() || queued_any) plan_cv_.notify_all();
@@ -1432,6 +1449,10 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     lock.unlock();
     if (again) wake();
     return status;
+}
+
+bool SchedulerDriver::background_may_run_locked() const {
+    return !plan_background_queue_.empty() && plan_background_running_ + 1 < plan_limit_;
 }
 
 bool SchedulerDriver::start_plan_worker_locked(std::size_t limit) {
@@ -1506,16 +1527,19 @@ void SchedulerDriver::plan_worker() {
     for (;;) {
         ++plan_idle_;
         const bool work = plan_cv_.wait_for(lock, kPlanWorkerIdle,
-            [this] { return plan_stop_ || !plan_queue_.empty() || !plan_background_queue_.empty(); });
+            [this] { return plan_stop_ || !plan_queue_.empty() || background_may_run_locked(); });
         --plan_idle_;
         if (plan_stop_ || !work) {
             --plan_threads_;
             return;
         }
-        // (a background replay only when no other waits: plan_background_queue_)
-        auto& from = plan_queue_.empty() ? plan_background_queue_ : plan_queue_;
+        // (a background replay only when no other waits, and never on the last worker free for one:
+        // plan_background_queue_, plan_background_running_)
+        const bool ran_background = plan_queue_.empty();
+        auto& from = ran_background ? plan_background_queue_ : plan_queue_;
         auto task = std::move(from.front());
         from.pop_front();
+        if (ran_background) ++plan_background_running_;
         lock.unlock();
         if (!task.detached.empty()) {
             // A composite's build (build_detached): its answers into the plan cache, its book kept for the
@@ -1642,6 +1666,10 @@ void SchedulerDriver::plan_worker() {
         task = {};   // the stage and its inputs are let go outside the lock
         bool wake_tick = false;
         lock.lock();
+        if (ran_background) {
+            --plan_background_running_;
+            if (!plan_background_queue_.empty()) plan_cv_.notify_one();   // (the next one may run now)
+        }
         const auto found = plan_builds_.find(id);
         const auto mine = found == plan_builds_.end() ? decltype(found->second.task_of.end()){}
                                                       : found->second.task_of.find(cuda);

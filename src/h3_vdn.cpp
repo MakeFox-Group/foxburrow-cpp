@@ -1,3 +1,4 @@
+#include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/weights.hpp"
 #include "foxburrow/attention_plan.hpp"
 #include "foxburrow/h3_vdn.hpp"
@@ -404,7 +405,13 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     clk.mark(H3VdnCtx::kStats);
 
     // --- alpha: exp(-exp(A_log) * softplus(up(down(mean_frame x)) + dt_bias))
-    auto fmean = xv.view({Fi, L, hidden_}).mean(1, /*keepdim=*/false, torch::kFloat32);
+    // (bf16 read into an fp32 mean, as the stock kernel does; planned through the stock-reduction mirror, so
+    // its staging buffers are in the plan as the real run makes them)
+    torch::Tensor fmean;
+    {
+        const StockReductionMirror reductions;
+        fmean = xv.view({Fi, L, hidden_}).mean(1, /*keepdim=*/false, torch::kFloat32);
+    }
     auto delta = fb::matmul(fmean, alpha_down_w.to(torch::kFloat32).t());
     delta = fb::matmul(delta, alpha_up_w.to(torch::kFloat32).t()) + alpha_dt_bias;
     auto alpha = torch::exp(-torch::exp(alpha_A_log).view({1, H, 1})

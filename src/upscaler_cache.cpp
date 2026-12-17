@@ -19,6 +19,7 @@
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/pth_loader.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_ESRGAN timing)
+#include "foxburrow/tile_starts.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -406,7 +407,7 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
     if (!unshuffle) throw std::invalid_argument("unsupported RRDB input channel geometry");
     const int scale = 4 / unshuffle;
     const auto b = shape[0], h = shape[2], w = shape[3];
-    // The alternatives: each tile candidate (the override, else untiled then the longer side halved) with its
+    // The alternatives: each tile candidate (the override, else untiled then tile_ladder's edges) with its
     // tile-batch halvings. Structure, from the request's sizes: keyed as a list (design §11, upscaler), with
     // each candidate's grid structure (tiled; each axis one tile or many), which the forward's guards decide:
     // one key, one variant.
@@ -419,8 +420,8 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             // (halved down to the tile halo and no further: a tile of side t computes (t + 2 pad)^2 pixels for
             // t^2, so below t = pad every halving saves at most (3/2)^2 of memory in all while the work grows
             // from 9x without bound. The model's own halo, not a chosen number; a pad of 0 halves to 1 px.)
-            const int smallest = std::max(tile_pad, 1);
-            for (int tile = static_cast<int>(std::max(h, w) / 2); tile >= smallest; tile /= 2) tiles.push_back(tile);
+            // (the shrinking fallback, tile_ladder: its smallest edge the power of two at or above the halo)
+            for (const int tile : tile_ladder(std::max(h, w), std::max(tile_pad, 1))) tiles.push_back(tile);
         } else {
             tiles.push_back(tile_override);
         }

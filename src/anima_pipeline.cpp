@@ -1869,7 +1869,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
     const bool vae_needed = decode || encode;
     const auto& weights = dit;
     if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
-    const std::vector<int> tiles = vae_needed ? vae_tile_halvings(request, width, height, min_vae_tile(encode))
+    const std::vector<int> tiles = vae_needed ? vae_tile_ladder(request, width, height, min_vae_tile(encode))
                                               : std::vector<int>{0};
     const int maximum_batch = vae_tile_batch_limit(request, card, encode);
     std::vector<plan::PlanDraft> alternatives;

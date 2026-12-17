@@ -34,6 +34,7 @@
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/tile_starts.hpp"
 
 #include <ATen/Context.h>
 
@@ -167,9 +168,9 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     if (requested_tile > 0) tiles.push_back(encode ? std::max(8, requested_tile) : requested_tile);
     else {
         tiles.push_back(0);
+        // (the shrinking fallback, tile_ladder, always ending on the minimum)
         const int minimum = encode ? 8 : 1;
-        for (int tile = std::max(width, height) / 16; tile >= minimum; tile /= 2)
-            tiles.push_back(tile);
+        for (const int tile : tile_ladder(std::max(width, height) / 8, minimum)) tiles.push_back(tile);
         if (tiles.back() != minimum) tiles.push_back(minimum);
         // Halving alone misses the edges at which a whole tile row/column
         // disappears. For a 256-latent axis with overlap 8, edge 128 still

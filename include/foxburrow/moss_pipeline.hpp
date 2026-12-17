@@ -366,7 +366,7 @@ public:
         const Masters& masters, const StageResourcePlan& plan);
     // The request's MossStageSizes (its prompts: the prepared host's MOSS text; none without one).
     static MossStageSizes request_sizes(const GenerateParams& req);
-    // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_halvings): the FLUX.2 VAE's.
+    // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_ladder): the FLUX.2 VAE's.
     static constexpr int min_vae_tile(bool) { return kFlux2VaeMinTile; }   // (encode and decode)
 
     torch::Device device() const;

@@ -85,7 +85,7 @@ public:
 
     // The DiT and VAE stages' resource plans (design P4j): the stage body replayed on Meta over shape modules
     // bound to the bundle's layouts, as Z-Image's are. The DiT: resident (unless always_stream = flux2_dit) and
-    // streamed (depth 1..max) alternatives; the VAE: the tile edges vae_tile_halvings offers, each at its batch
+    // streamed (depth 1..max) alternatives; the VAE: the tile edges vae_tile_ladder offers, each at its batch
     // ladder. `metadata`: the stage's Meta inputs; `traced` keeps the drafts' plans alive.
     static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
         const std::vector<torch::Tensor>& metadata, const GenerateParams& request, const Qwen3Tokenizer& tokenizer,

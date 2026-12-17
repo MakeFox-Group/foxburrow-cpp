@@ -25,6 +25,7 @@
 #include "foxburrow/measurement_table.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/tile_starts.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda.h>
@@ -490,12 +491,12 @@ void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayo
     plan.streaming_layouts = std::move(layouts);
 }
 
-std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum) {
+std::vector<int> vae_tile_ladder(const GenerateParams& request, int width, int height, int minimum) {
     if (request.vae_tile_size > 0) return {request.vae_tile_size};
     const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);
     const int latent_h = std::max(1, (height > 0 ? height : request.height) / 8);
     std::vector<int> tiles{0};
-    for (int tile = std::max(latent_w, latent_h) / 2; tile >= std::max(1, minimum); tile /= 2) tiles.push_back(tile);
+    for (const int tile : tile_ladder(std::max(latent_w, latent_h), minimum)) tiles.push_back(tile);
     return tiles;
 }
 

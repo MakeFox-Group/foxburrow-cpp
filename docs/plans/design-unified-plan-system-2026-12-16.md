@@ -425,14 +425,14 @@ Rules for this list (owner, 2026-12-16):
     family (every card denies them), but both are known broken under the new system, which the owner's rules
     forbid leaving: DESIGN (Anima's component_drafts is the pattern): the stage body runs on Meta under
     MetaOperatorPlanningScope over shape modules bound to the prepared weights; resident and streamed (depth
-    1..max) alternatives from the block layouts; the VAE tile set and batch from the plan (vae_tile_halvings),
+    1..max) alternatives from the block layouts; the VAE tile set and batch from the plan (vae_tile_ladder),
     never a free-VRAM poll; LoRAs as the plan's traced work; the seeded reservations and ensure_vram_for_stage
     removed (the committed plan is the reservation, as for every migrated family).
     IMPLEMENTED (12-17):
     - [x] Z-Image (8686075f): ZImagePipeline::resource_plans replays stage_dit_sample / stage_vae_decode on Meta
       over shape modules checked against the file headers; resident (no LoRA, no always_stream = zimage_dit)
       and streamed depth alternatives; forward_count from the replay's own forwards; the VAE over the tile
-      ladder (vae_tile_halvings, kZImageMinVaeTile = 8) and batch ladder; plan_components keyed as the
+      ladder (vae_tile_ladder, kZImageMinVaeTile = 8) and batch ladder; plan_components keyed as the
       loaders' caches (":dit" / ":dit:streamed", bf16, "s3_dit"; ":vae", fp32, "vae"). load_dit follows the
       committed plan (a held DiT of the other representation is let go). expected_* bytes, the prefetch
       setter, ensure_vram_for_stage and the Component enum removed. Self-caught before build: placeholders
@@ -2371,7 +2371,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   the rest and makes the trace's Meta inputs. key_anima_text leaves the lengths out for a template.
   Duplication found and converted (every site): the VAE tile batch limit (SDXL decomposer, SDXL training,
   MOSS, Anima) is vae_tile_batch_limit, its per-card part card_vae_tile_batch (keyed); the MOSS and Anima tile
-  candidates are vae_tile_halvings (SDXL's ladder is a different algorithm). MOSS and Anima now take the
+  candidates are vae_tile_ladder (SDXL's ladder is a different algorithm). MOSS and Anima now take the
   card's lane setting (eff_vae_tile_batch) for their default batch, as SDXL always did.
 - DONE (12-16) MOSS audit fixes (77e76b03): run_sampler declares its sizes (a build break). An operator use
   belongs to EVERY draft traced into its plan (ProgramUse::drafts; the store writes the list): the streamed

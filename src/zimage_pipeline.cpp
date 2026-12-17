@@ -1024,7 +1024,7 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
     if (metadata.size() != (denoise ? std::size_t{2} : std::size_t{1}))
         throw std::logic_error("Z-Image " + op + " retained-input declaration is incomplete");
     const auto dtype = family_fixed_dtype(ModelFamily::ZImage).value();
-    const std::vector<int> tiles = decode ? vae_tile_halvings(request, width, height, kZImageMinVaeTile)
+    const std::vector<int> tiles = decode ? vae_tile_ladder(request, width, height, kZImageMinVaeTile)
                                           : std::vector<int>{0};
     const int maximum_batch = decode ? vae_tile_batch_limit(request, card, false) : 1;
     // A resident DiT takes no LoRA (load_dit's rule: one shared module); always_stream = zimage_dit forces the

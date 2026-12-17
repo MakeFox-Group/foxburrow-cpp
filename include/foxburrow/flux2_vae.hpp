@@ -252,7 +252,7 @@ TORCH_MODULE(Flux2VAE);
 // The FLUX.2 VAE's 2x2 patch: [B,32,2h,2w] (the decoder's latent) <-> [B,128,h,w] (the patched latent).
 torch::Tensor flux2_patch(const torch::Tensor& z);
 torch::Tensor flux2_unpatch(const torch::Tensor& z);
-// The smallest tile edge a FLUX.2 VAE decode or encode tries (vae_tile_halvings), /8 latent units (256 px):
+// The smallest tile edge a FLUX.2 VAE decode or encode tries (vae_tile_ladder), /8 latent units (256 px):
 // every tile still has its own GroupNorm statistics and middle block, so many small tiles show more seams
 // (MOSS and Flux2 alike).
 inline constexpr int kFlux2VaeMinTile = 32;

@@ -345,9 +345,9 @@ int card_vae_tile_batch(const Gpu& card);
 // the card's (card_vae_tile_batch). One rule for every family's VAE planner.
 int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool encode);
 // The VAE tile edges (latent units, /8 pixels) a picture of width x height tries, in order: the request's
-// own vae_tile_size, else the whole picture (0) then the longer latent side halved down to `minimum`
-// (MOSS, Anima; SDXL's ladder is its own).
-std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum);
+// own vae_tile_size, else the whole picture (0) then tile_ladder's edges (tile_starts.hpp) down to `minimum`
+// (MOSS, Anima, FLUX.2, Z-Image; SDXL adds its grid breakpoints to the same ladder).
+std::vector<int> vae_tile_ladder(const GenerateParams& request, int width, int height, int minimum);
 // The card's [GPU-...] section (every lane of a card reads the one section). Throws for a card without a lane
 // or without a dispatcher: a plan for such a card has no configuration to be made from.
 GpuConfig card_gpu_config(const Gpu& card);

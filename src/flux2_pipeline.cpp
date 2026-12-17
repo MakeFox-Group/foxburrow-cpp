@@ -737,7 +737,7 @@ std::vector<plan::PlanDraft> Flux2Pipeline::resource_plans(const Stage& stage, c
     if (metadata.size() != (denoise ? std::size_t{2} : std::size_t{1}))
         throw std::logic_error("Flux2 " + op + " retained-input declaration is incomplete");
     const auto dtype = family_fixed_dtype(ModelFamily::Flux2).value();
-    const std::vector<int> tiles = decode ? vae_tile_halvings(request, width, height, kFlux2VaeMinTile)
+    const std::vector<int> tiles = decode ? vae_tile_ladder(request, width, height, kFlux2VaeMinTile)
                                           : std::vector<int>{0};
     const int maximum_batch = decode ? vae_tile_batch_limit(request, card, false) : 1;
     // always_stream = flux2_dit forces the streamed residencies, as zimage_dit's and anima_dit's labels do.

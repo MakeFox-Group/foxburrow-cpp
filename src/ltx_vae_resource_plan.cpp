@@ -7,6 +7,7 @@
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/weights.hpp"
+#include "foxburrow/tile_starts.hpp"
 #include <spdlog/spdlog.h>
 
 namespace foxburrow {
@@ -29,9 +30,8 @@ std::vector<LtxVaeTiling> ltx_vae_tilings(const torch::Tensor& latent) {
     const auto shape = fb::weight_sizes(latent);   // (the job's tensor, outside any trace)
     if (shape.size() != 5) throw std::invalid_argument("LTX VAE tilings need a [1, T, 128, h, w] latent");
     std::vector<int> tiles{0}, temporal_tiles{0};
-    for (auto tile = std::max(shape[3], shape[4]) / 2; tile > 0; tile /= 2)
-        if (tile + 2 * ltx_vae_spatial_halo() < std::max(shape[3], shape[4]))
-            tiles.push_back(static_cast<int>(tile));
+    for (const int tile : tile_ladder(std::max(shape[3], shape[4]), 1))
+        if (tile + 2 * ltx_vae_spatial_halo() < std::max(shape[3], shape[4])) tiles.push_back(tile);
     // The last stage in windows of its own frames (LtxVideoVAEImpl::decode), from as many kept per window as
     // the halo costs twice over, down to as few as the halo itself.
     const auto output_frames = (shape[1] - 1) * LtxVideoVAEImpl::kTemporalScale + 1;

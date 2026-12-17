@@ -185,7 +185,7 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     std::vector<std::pair<std::int64_t, std::int64_t>> references;   // (a denoise's reference latents: h, w)
     const bool reference = MossPipeline::reference_index(op) >= 0;
     // (the VAE's tile candidates of an encode at the canvas: keyed, as the decode's)
-    const auto canvas_tiles = [&] { return vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(true)); };
+    const auto canvas_tiles = [&] { return vae_tile_ladder(request, width, height, MossPipeline::min_vae_tile(true)); };
     if (op == "moss_text_encode") t.templated = true;
     else if (op == "moss_init_latent") {
         // (with or without a source picture: the picture enters at the canvas, fb::prepared_input)
@@ -202,7 +202,7 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
         t.templated = true;
         t.layout.picture = true;
         if (reference) {
-            t.tiles = vae_tile_halvings(request, request.prepared_anima_image->width, request.prepared_anima_image->height,
+            t.tiles = vae_tile_ladder(request, request.prepared_anima_image->width, request.prepared_anima_image->height,
                                         MossPipeline::min_vae_tile(true));
         }
     } else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
@@ -238,13 +238,13 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("moss.decode_hires", is_hires);
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
-        t.tiles = vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(false));
+        t.tiles = vae_tile_ladder(request, width, height, MossPipeline::min_vae_tile(false));
     } else if (op == "moss_hires_encode") {
         t.templated = true;
         shapes = [](const MossStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_h * 16, s.hires_w * 16}};
         };
-        t.tiles = vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(true));
+        t.tiles = vae_tile_ladder(request, width, height, MossPipeline::min_vae_tile(true));
     } else if (op == "moss_hires_latent") {
         t.templated = true;
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };
@@ -290,7 +290,7 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
     };
     // (the init latent from noise is the decomposer's noise plan, never this planner's; from a source picture,
     // the picture enters at the canvas, fb::prepared_input)
-    const auto canvas_tiles = [&] { return vae_tile_halvings(request, width, height, AnimaPipeline::min_vae_tile(true)); };
+    const auto canvas_tiles = [&] { return vae_tile_ladder(request, width, height, AnimaPipeline::min_vae_tile(true)); };
     if (op == "anima_init_latent" || op == "anima_inpaint_encode" || op == "anima_enhance_encode") {
         if (!real.empty() || request.init_image.empty()) return {};
         t.templated = true;
@@ -319,13 +319,13 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
         t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("anima.decode_hires", is_hires);
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
-        t.tiles = vae_tile_halvings(request, width, height, AnimaPipeline::min_vae_tile(false));
+        t.tiles = vae_tile_ladder(request, width, height, AnimaPipeline::min_vae_tile(false));
     } else if (op == "anima_hires_encode") {
         t.templated = true;
         shapes = [](const AnimaStageSizes& s) {
             return std::vector<plan::Shape>{{1, 3, s.hires_grid_h * 16, s.hires_grid_w * 16}};
         };
-        t.tiles = vae_tile_halvings(request, width, height, AnimaPipeline::min_vae_tile(true));
+        t.tiles = vae_tile_ladder(request, width, height, AnimaPipeline::min_vae_tile(true));
     } else if (op == "anima_hires_latent") {
         t.templated = true;
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{base(s)}; };

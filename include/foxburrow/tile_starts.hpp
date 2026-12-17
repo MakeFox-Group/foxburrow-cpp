@@ -31,6 +31,22 @@ inline std::vector<std::int64_t> tile_starts(std::int64_t extent, std::int64_t t
     return starts;
 }
 
+// The tile edges a tiled pass tries after its untiled form, the shrinking fallback of every tiled VAE and
+// upscaler plan: the powers of two from the largest at most half the longest side down to the smallest at
+// least `minimum` (none when half the side is below it). Powers of two, never the side halved: halved edges
+// are each size's own (76, 38, 19 at a 152 side), so every size keyed its own (tile, batch) plans and none was
+// shared (glucose round 32, 2026-12-17: 177 of 224 SDXL decode traces were new keys); one small set serves
+// every size, as the fixed tile ladders of ComfyUI's VAEDecodeTiled (32 px steps) and Tiled VAE (per card) do.
+inline std::vector<int> tile_ladder(std::int64_t longest, std::int64_t minimum) {
+    std::vector<int> out;
+    const std::int64_t floor = std::max<std::int64_t>(1, minimum);
+    if (longest / 2 < floor) return out;
+    std::int64_t top = 1;
+    while (top * 2 <= longest / 2) top *= 2;
+    for (std::int64_t tile = top; tile >= floor; tile /= 2) out.push_back(static_cast<int>(tile));
+    return out;
+}
+
 // The same rule with the extent a formula (a plan traces a tiled decode once for every size). For an extent
 // past one tile, the regular starts are i*stride while they are below `extent - tile`, then the last start
 // `extent - tile`: ceildiv(extent - tile, stride) + 1 tiles, which is tile_starts' count (its dedup never

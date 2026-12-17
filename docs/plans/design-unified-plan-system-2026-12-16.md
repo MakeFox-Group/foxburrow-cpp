@@ -167,7 +167,13 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **D6** The templated tier under the scope answers only from the memo or a book, so a new size waits for a
   worker build. RESEARCH (is a variant evaluation off the scheduler thread the forward design?).
 - [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. RESEARCH.
-- [ ] **D8** The tagger seat sweep costs about 2 s per seat sizing. RESEARCH.
+- [ ] **D8** The tagger seat sweep costs about 2 s per seat sizing. Finding: the cost was on the scheduler
+  thread: each load retry of an empty-held seat swept again only to notice a changed file by size, and a
+  stale seat was sized in seat_tagger on that thread. WRITTEN 11780f63: the retry compares the source's
+  digest (tagger_seat_sized_for), and runtime sizing runs on the tagger lane's thread
+  (Gpu::note_tagger_size, then the woken pass claims); startup sizes all cards side by side (next commit).
+  The sweep itself stays exhaustive (every grid: the owner's 10-08 finding that the maximum is not at the
+  extremes). Verified after the build: seat sizing lines and no scheduler stall.
 
 #### E. Unrelated issues found during this work (fixed in the same pass)
 

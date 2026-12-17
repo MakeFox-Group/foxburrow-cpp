@@ -295,6 +295,19 @@ Rules for this list (owner, 2026-12-16):
   re-record one graph per distinct input shape while sharing memory accounting
   (docs.pytorch.org/docs/2.13/user_guide/torch_compiler/torch.compiler_cudagraph_trees.html): identity per
   shape, memory model shared, as here.
+  AUDIT (12-17) + FIXES 951335d1: the planner's key was finer than the run's capture check (two jobs of one
+  token count and different aspect shared a capture published under the first job's key, so the second's plan
+  pinned nothing resident). Now the plan's component IS the run's capture identity (forward_av_graphed clears
+  a capture made under another; the run's own layout digest is gone); the Sage switch joins the digest (it
+  changes the captured kernels). topk: mbtopk's two CUB InclusiveSumByKey temp blocks are planned (asked of
+  CUB on the card: topk_scan_storage_bytes; LibTorch bundles CUDA 13.2's CCCL, the engine builds with 13.3's
+  CUB 3.3.4: a scan's tile state, rounded to the allocator's 512-byte blocks), the launch count is read from
+  TensorTopK.cu (copy; fill, two memsets, three kernels per 8-bit radix pass of sizeof(T), the k-th counts,
+  two two-kernel scans, the gather; sbtopk one; the in-place sort one); fb::topk refuses a sorted k above 4096
+  on a run and in a plan (a guard), so the unplanned full-sort path (SortStable.cu's three cub branches) is
+  never evaluated; S1 refuses raw topk in checked sources (the Gemma MoE router converted; Gemma's sampling and
+  the tagger, real tensors only, keep torch::topk: a sampling top-k may exceed 4096). The V head-dim source
+  in the shared Sage buffers is V's own: sage_resource_plan refuses value_width != query_width, so it is Q's.
 - [x] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". WRITTEN 673b6ed3.
   The backend is already the prepared operator's choice per evaluated geometry (its `choice` is compared at
   evaluation, so a binding where Flash or Efficient is chosen is not served by a Math variant); only the

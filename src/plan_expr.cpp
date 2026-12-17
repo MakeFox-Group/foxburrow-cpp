@@ -3,6 +3,7 @@
 #include <optional>
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -44,12 +45,16 @@ std::int64_t checked_mul(std::int64_t a, std::int64_t b) {
 
 std::int64_t floor_div(std::int64_t a, std::int64_t b) {
     if (b <= 0) throw std::domain_error("plan expression: division by a non-positive value");
+    // (a power of two -- every alignment, most tile and head sizes -- is an arithmetic shift, which floors for
+    //  negative values too: the 64-bit divide was 8% of a template replay's time, glucose 12-17)
+    if ((b & (b - 1)) == 0) return a >> std::countr_zero(static_cast<std::uint64_t>(b));
     const std::int64_t q = a / b;
     return (a % b != 0 && a < 0) ? q - 1 : q;
 }
 
 std::int64_t floor_mod(std::int64_t a, std::int64_t b) {
     if (b <= 0) throw std::domain_error("plan expression: modulo by a non-positive value");
+    if ((b & (b - 1)) == 0) return a & (b - 1);   // (two's complement: the non-negative residue)
     const std::int64_t r = a % b;
     return r < 0 ? r + b : r;
 }

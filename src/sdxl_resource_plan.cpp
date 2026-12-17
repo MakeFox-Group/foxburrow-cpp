@@ -760,14 +760,20 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     // places from the loop's ends (the first steps' warm-up in its head, the zero last sigma in its tail,
     // DeepCache's alternation an exact loop, which a template answers at its one count): one template for
     // every step count. It stays a key field where a pass's behaviour follows the step count itself: a
-    // scheduled prompt's switch step, img2img's and the hires pass's truncated schedule, and DDIM's own
-    // discretisation (its pass count is not the step count).
+    // scheduled prompt's switch step, img2img's and the hires pass's truncated schedule, DDIM's own
+    // discretisation (its pass count is not the step count), DeepCache (its refresh steps, step % interval,
+    // may fall in a short trace's head or tail and fit a false middle; and an exact loop answers one count
+    // only, so every step count would spend one of the key's variants), the SDE samplers (their Brownian
+    // tree's allocations follow each step's sigma pair, not its place) and the INI's always-stream (the
+    // streamed alternative's uploads per forward are summed over the traced steps, a plain number).
     key.flag("hires", hires);
     const auto sampler = parse_sampler(request.sampler).value_or(Sampler::EulerA);
     key.choice("sampler", to_string(sampler));
     key.choice("scheduler", to_string(parse_scheduler(request.scheduler).value_or(SigmaScheduler::Karras)));
     const bool advanced = generate_needs_advanced_cond(request);
-    const bool steps_symbol = !hires && !advanced && request.init_image.empty() && sampler != Sampler::DDIM;
+    const bool steps_symbol = !hires && !advanced && request.init_image.empty() && sampler != Sampler::DDIM &&
+                              sampler != Sampler::DPMPP_SDE && sampler != Sampler::DPMPP_2M_SDE &&
+                              request.cache_interval <= 1 && !force_streamed;
     std::optional<plan::PlanSize> steps_size;
     if (steps_symbol) steps_size = plan_request.size("steps", request.steps);
     else key.count("steps", request.steps);

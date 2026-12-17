@@ -690,6 +690,16 @@ Rules for this list (owner, 2026-12-16):
   moves with the count: denoise_forwards), H3 (FBCache's warm-up and final rails, its zero-sigma pattern
   keyed per position), LTX (its per-step branch pattern keyed per position: sample_dit), Anima (its steps
   keyed with its prompt schedules: to examine whether a plain prompt's steps can be a symbol).
+  AUDIT 28 (90029c6a, b125c378): no HIGH; 90029c6a clean. MEDIUM fixed: the INI's always-stream
+  alternative stores its uploads per forward as a plain sum over the traced steps (unet.cpp
+  planned_upload_bytes), so streamed keys keep steps a key field. LOW fixed: DeepCache (cache_interval > 1)
+  keeps steps a key field: its refresh passes (step % interval) can land in a short trace's head or tail and
+  fit a false middle, and an exact loop answers one count, so each step count would spend one of the
+  key's 8 variants (the ninth discards the template); the SDE samplers (DPM++ SDE, DPM++ 2M SDE) too, their
+  Brownian tree's allocations following each step's sigma pair (PLAUSIBLE; kept out rather than risked).
+  Corrected above: an exact loop pins the count only where decide() finds no coincidental fit. Not
+  applicable: a non-positive step count (the HTTP layer refuses steps <= 0). NIT fixed: the samplers'
+  "(the step count: a key field)" comments.
   TEST (round 9): SDXL keys at 20, 25 and 30 steps share one template (keys count), verify traces stop
   after 8 step counts; 0 discards.
 

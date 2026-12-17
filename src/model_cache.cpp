@@ -114,8 +114,8 @@ std::vector<ContentKey> ModelPool::producing_keys() const {
 
 std::shared_ptr<ModelBase> ModelPool::get(const ContentKey& k) const {
     std::lock_guard lk(mu_);
-    auto it = map_.find(k);
-    return it == map_.end() ? nullptr : it->second.model;
+    const auto* entry = map_.peek(k);
+    return entry ? entry->model : nullptr;
 }
 
 std::size_t ModelPool::resident_bytes_locked_() const {
@@ -128,14 +128,14 @@ std::size_t ModelPool::resident_bytes_locked_() const {
     // Funded storage survives detached cache entries. Remaining library-owned
     // views are deduplicated across every pool, not once per representation.
     for (const auto* pool : ledger_->pools)
-        for (const auto& [key, entry] : pool->map_) {
-            if (!entry.model) continue;
+        pool->map_.for_each([&](const ContentKey&, const Entry& entry) {
+            if (!entry.model) return;
             entry.model->for_each_host_alloc([&](const void* p, std::size_t n, const void* owner) {
                 if (owner && owner != ledger_.get())
                     throw std::logic_error("host model belongs to another physical domain");
                 if (p && seen.insert(p).second) bytes = checked_host_sum(bytes, n);
             });
-        }
+        });
     return bytes;
 }
 
@@ -149,12 +149,12 @@ std::size_t ModelPool::pool_resident_bytes_locked_() const {
     // Unfunded shared library views are attributed to their first surviving
     // pool, once. Physical leases retain their original attribution instead.
     for (const auto* pool : ledger_->pools)
-        for (const auto& [key, entry] : pool->map_) {
-            if (!entry.model) continue;
+        pool->map_.for_each([&](const ContentKey&, const Entry& entry) {
+            if (!entry.model) return;
             entry.model->for_each_host_alloc([&](const void* p, std::size_t n, const void*) {
                 if (p && seen.insert(p).second && pool == this) bytes = checked_host_sum(bytes, n);
             });
-        }
+        });
     return bytes;
 }
 
@@ -162,12 +162,12 @@ std::vector<std::size_t> ModelPool::detached_allocation_sizes() const {
     std::lock_guard lock(mu_);
     std::unordered_set<const void*> named;
     for (const auto* pool : ledger_->pools)
-        for (const auto& [key, entry] : pool->map_) {
-            if (!entry.model) continue;
+        pool->map_.for_each([&](const ContentKey&, const Entry& entry) {
+            if (!entry.model) return;
             entry.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
                 if (p) named.insert(p);
             });
-        }
+        });
     std::vector<std::size_t> sizes;
     for (const auto& [identity, allocation] : allocations_)
         if (allocation.account == account_ && !named.count(identity)) sizes.push_back(allocation.bytes);
@@ -178,12 +178,12 @@ std::size_t ModelPool::additional_bytes_locked_(const ModelBase& incoming) const
     std::unordered_set<const void*> seen;
     for (const auto& [identity, allocation] : allocations_) seen.insert(identity);
     for (const auto* pool : ledger_->pools)
-        for (const auto& [key, entry] : pool->map_) {
-            if (!entry.model) continue;
+        pool->map_.for_each([&](const ContentKey&, const Entry& entry) {
+            if (!entry.model) return;
             entry.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
                 if (p) seen.insert(p);
             });
-        }
+        });
     std::size_t bytes = 0;
     incoming.for_each_host_alloc([&](const void* p, std::size_t n, const void* owner) {
         if (owner && owner != ledger_.get())
@@ -281,8 +281,8 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect,
     std::unordered_set<const void*> pinned(required_allocations.begin(), required_allocations.end());
     std::vector<const ModelBase*> evictable_entries;
     for (const auto* pool : ledger_->pools)
-        for (const auto& [key, entry] : pool->map_) {
-            if (!entry.model) continue;
+        pool->map_.for_each([&](const ContentKey& key, const Entry& entry) {
+            if (!entry.model) return;
             bool held = entry.retiring || entry.model.use_count() > 1 ||
                 (forecast && (pool != this || pool->forever_ || protect(key)));
             if (!held) for (auto* card : cards) {
@@ -297,7 +297,7 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect,
                 if (p) pinned.insert(p);
             });
             else if (entry.model->host_bytes()) evictable_entries.push_back(entry.model.get());
-        }
+        });
     std::size_t evictable = 0;
     std::unordered_set<const void*> seen;
     for (const auto* model : evictable_entries)
@@ -312,12 +312,6 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect,
     const auto retained = resident > evictable ? resident - evictable : 0;
     const auto global_retained = global_resident > evictable ? global_resident - evictable : 0;
     return fits(retained, pending, limit) && fits(global_retained, pending_, ledger_->limit_bytes);
-}
-
-void ModelPool::touch_lru_(const ContentKey& k) {
-    auto it = map_.find(k);
-    if (it == map_.end()) return;
-    lru_.splice(lru_.begin(), lru_, it->second.lru);
 }
 
 void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>& lock,
@@ -335,21 +329,20 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
         if (forecast && (pool != this || pool->forever_)) continue;
         const bool over_target = checked_host_sum(pool->pool_resident_bytes_locked_(), pool->account_->pending)
             > pool->max_bytes_;
-        std::size_t age_rank = pool->lru_.size();
-        for (const auto& key : pool->lru_) {
+        // (most recent first: the oldest entry has age 1)
+        std::size_t age_rank = pool->map_.size();
+        pool->map_.for_each([&](const ContentKey& key, const Entry& entry) {
             const auto age = age_rank--;
-            const auto entry = pool->map_.find(key);
-            if (entry == pool->map_.end() || entry->second.retiring ||
-                entry->second.model.use_count() != 1 || !entry->second.model->host_bytes() ||
-                (keep && key == *keep)) continue;
-            if (forecast && host_preparation_scope->protect_ && host_preparation_scope->protect_(key)) continue;
+            if (entry.retiring || entry.model.use_count() != 1 || !entry.model->host_bytes() ||
+                (keep && key == *keep)) return;
+            if (forecast && host_preparation_scope->protect_ && host_preparation_scope->protect_(key)) return;
             const auto rank = pool->wanted_of_ ? pool->wanted_of_(key) : 0;
-            const auto priority = pool->priority_of_ ? pool->priority_of_(entry->second.model->type()) : 1.0;
-            const auto restore = std::log2(1.0 + static_cast<double>(entry->second.model->host_bytes()) /
+            const auto priority = pool->priority_of_ ? pool->priority_of_(entry.model->type()) : 1.0;
+            const auto restore = std::log2(1.0 + static_cast<double>(entry.model->host_bytes()) /
                                                    double(64ull << 20));
             candidates.push_back({pool, key, {pool->forever_, !over_target,
                 rank > 0, -rank, priority * static_cast<double>(age) * restore}});
-        }
+        });
     }
     std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
         return a.priority < b.priority;
@@ -367,13 +360,12 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
 ModelPool::Retirement ModelPool::retire_locked_(
     const ContentKey& key, std::unique_lock<std::mutex>& lk, const ContentKey* incoming) {
     assert(lk.owns_lock());
-    auto entry = map_.find(key);
-    if (entry == map_.end() || entry->second.retiring ||
-        entry->second.model.use_count() != 1) return {};
+    auto* entry = map_.peek(key);
+    if (!entry || entry->retiring || entry->model.use_count() != 1) return {};
     // Copy potentially allocating metadata before publishing retirement.
     OnEvict callback = on_evict_;
-    auto model = entry->second.model;
-    entry->second.retiring = true;
+    auto model = entry->model;
+    entry->retiring = true;
     lk.unlock();
     bool released = true;
     try {
@@ -391,9 +383,9 @@ ModelPool::Retirement ModelPool::retire_locked_(
         released = false;
     }
     lk.lock();
-    entry = map_.find(key);
-    assert(entry != map_.end() && entry->second.model == model && entry->second.retiring);
-    entry->second.retiring = false;
+    entry = map_.peek(key);
+    assert(entry && entry->model == model && entry->retiring);
+    entry->retiring = false;
     // Lookups remain available during teardown. A new holder or newly installed
     // copy cancels removal; no iterator or uniqueness observation crosses unlock.
     if (released && model.use_count() == 2 && Gpus::initialised()) {
@@ -409,12 +401,12 @@ ModelPool::Retirement ModelPool::retire_locked_(
         // so metadata allocation failure leaves both indices intact.
         std::unordered_set<const void*> retained;
         for (const auto* pool : ledger_->pools)
-            for (const auto& [other_key, other] : pool->map_) {
-                if (&other == &entry->second || !other.model) continue;
+            pool->map_.for_each([&](const ContentKey&, const Entry& other) {
+                if (&other == entry || !other.model) return;
                 other.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
                     if (p) retained.insert(p);
                 });
-            }
+            });
         std::size_t bytes = 0;
         model->for_each_host_alloc([&](const void* p, std::size_t n, const void* owner) {
             if (owner && owner != ledger_.get()) return;
@@ -428,8 +420,7 @@ ModelPool::Retirement ModelPool::retire_locked_(
         cleanup = HostReservation{ledger_, account_, bytes};
         pending_ = pending;
         account_->pending = pool_pending;
-        lru_.erase(entry->second.lru);
-        map_.erase(entry);
+        map_.erase(key);
         result = {true, bytes};
     }
     lk.unlock();
@@ -457,19 +448,14 @@ std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
     std::unordered_set<ContentKey, ContentKeyHash> declined;
     std::unique_lock lk(mu_);
     while (freed < want_bytes) {
-        std::optional<ContentKey> victim;
-        for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-            if (declined.count(*it)) continue;
-            const auto entry = map_.find(*it);
-            if (entry == map_.end() || entry->second.retiring || !entry->second.model ||
-                entry->second.model.use_count() != 1 || entry->second.model->host_bytes() == 0)
-                continue;
-            victim = *it;
-            break;
-        }
-        if (!victim) break;
-        const auto result = retire_locked_(*victim, lk);
-        if (!result.removed) declined.insert(*victim);
+        const auto* oldest = map_.find_oldest_if([&](const ContentKey& key, const Entry& entry) {
+            return !declined.count(key) && !entry.retiring && entry.model && entry.model.use_count() == 1
+                && entry.model->host_bytes() != 0;
+        });
+        if (!oldest) break;
+        const ContentKey victim = *oldest;   // (a copy: retirement erases the entry)
+        const auto result = retire_locked_(victim, lk);
+        if (!result.removed) declined.insert(victim);
         else freed = checked_host_sum(freed, result.bytes);
     }
     return freed;
@@ -609,7 +595,7 @@ void ModelPool::admit_pending_locked_(std::size_t bytes, std::unique_lock<std::m
     if (!ticket_eligible_locked_(ticket) || !fits_locked_(bytes))
         throw HostCapacityUnavailable(*this, id_, bytes,
             checked_host_sum(resident_bytes_locked_(), pending_), ledger_->limit_bytes,
-            incoming && !map_.count(*incoming) ? std::optional<ContentKey>(*incoming) : std::nullopt,
+            incoming && !map_.contains(*incoming) ? std::optional<ContentKey>(*incoming) : std::nullopt,
             ticket && !ticket->fulfilled ? ticket : deferred_ticket_locked_());
     const auto pending = checked_host_sum(pending_, bytes);
     const auto pool_pending = checked_host_sum(account_->pending, bytes);
@@ -723,16 +709,13 @@ ModelPool::HostReservation::operator=(HostReservation&& o) noexcept {
 }
 
 std::size_t ModelPool::reap_dead() {
-    std::size_t reaped = 0;
-    std::vector<std::shared_ptr<ModelBase>> retired;
+    std::vector<std::shared_ptr<ModelBase>> retired;   // (declared first: destroyed after the lock is released)
     std::unique_lock lk(mu_);
-    for (auto it = lru_.begin(); it != lru_.end(); ) {
-        auto m = map_.find(*it);
-        if (m == map_.end()) { it = lru_.erase(it); continue; }   // stale index
-        const auto& model = m->second.model;
+    const auto reaped = map_.erase_if([&](const ContentKey&, Entry& entry) {
+        const auto& model = entry.model;
         // use_count()==1 means THIS POOL is the only owner. Anything else — a
         // pipeline mid-stage, a store handing out a master — and it is live.
-        if (m->second.retiring || model.use_count() != 1 || model->host_bytes() != 0) { ++it; continue; }
+        if (entry.retiring || model.use_count() != 1 || model->host_bytes() != 0) return false;
         bool resident_anywhere = false;
         if (Gpus::initialised()) {
             for (Gpu* g : Gpus::instance().all()) {
@@ -742,12 +725,10 @@ std::size_t ModelPool::reap_dead() {
         // A resident copy is the master's whole reason to exist: reaping it
         // would strand the ledger Entry (~Model destroys copies_ directly, with
         // no unload hook) as a phantom charging for VRAM nobody holds.
-        if (resident_anywhere) { ++it; continue; }
+        if (resident_anywhere) return false;
         retired.push_back(model);
-        map_.erase(m);
-        it = lru_.erase(it);
-        ++reaped;
-    }
+        return true;
+    });
     return reaped;
 }
 
@@ -762,10 +743,9 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
     bool owner = false;
     {
         std::unique_lock lk(mu_);
-        if (auto it = map_.find(key); it != map_.end()) {
-            touch_lru_(key);
-            it->second.model->touch();
-            return it->second.model;
+        if (auto* entry = map_.find(key)) {   // (made the most recent)
+            entry->model->touch();
+            return entry->model;
         }
         auto f = inflight_.find(key);
         if (f == inflight_.end()) {
@@ -810,14 +790,8 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
             throw HostCapacityUnavailable(*this, id_, remaining,
                 checked_host_sum(resident_bytes_locked_(), pending_), ledger_->limit_bytes, key,
                 deferred_ticket_locked_());
-        lru_.push_front(key);
-        try {
-            const auto [entry, inserted] = map_.emplace(key, Entry{made, lru_.begin()});
-            if (!inserted) throw std::logic_error("duplicate host-pool publication: " + key.describe());
-        } catch (...) {
-            lru_.pop_front();
-            throw;
-        }
+        if (!map_.emplace(key, Entry{made}).second)
+            throw std::logic_error("duplicate host-pool publication: " + key.describe());
         made->touch();
         // No throwing work remains between insertion and reservation retirement.
         if (produced->reservation) produced->reservation->retire_locked_();
@@ -868,14 +842,10 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
     std::vector<EntryInfo> out;
     out.reserve(map_.size());
     std::size_t pos = 0;
-    for (const auto& k : lru_) {
-        auto it = map_.find(k);
-        if (it == map_.end()) continue;
-        out.push_back(EntryInfo{k, it->second.model->type().name(),
-                                it->second.model->host_bytes(),
-                                it->second.model->idle_s(), pos++,
-                                it->second.model.use_count() > 1});
-    }
+    map_.for_each([&](const ContentKey& k, const Entry& entry) {
+        out.push_back(EntryInfo{k, entry.model->type().name(), entry.model->host_bytes(),
+                                entry.model->idle_s(), pos++, entry.model.use_count() > 1});
+    });
     return out;
 }
 
@@ -908,13 +878,13 @@ void ModelPool::Preparation::protect(const std::vector<const void*>& allocation_
     const std::unordered_set<const void*> selected(allocation_ids.begin(), allocation_ids.end());
     std::lock_guard lock(pool_.mu_);
     for (const auto* pool : pool_.ledger_->pools)
-        for (const auto& [key, entry] : pool->map_) {
+        pool->map_.for_each([&](const ContentKey&, const Entry& entry) {
             bool intersects = false;
             entry.model->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
                 if (selected.count(identity)) intersects = true;
             });
             if (intersects) protected_.push_back(entry.model);
-        }
+        });
 }
 
 std::shared_ptr<ModelBase> ModelPool::get_or_prepare(
@@ -934,11 +904,9 @@ void ModelPool::snapshot_values(
     std::lock_guard lk(mu_);
     // LRU order, like entries(), so a caller that cares about recency sees the
     // same sequence both ways rather than two orderings of one pool.
-    for (const auto& k : lru_) {
-        auto it = map_.find(k);
-        if (it == map_.end() || !it->second.model) continue;
-        fn(it->second.model);
-    }
+    map_.for_each([&](const ContentKey&, const Entry& entry) {
+        if (entry.model) fn(entry.model);
+    });
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/host_storage_claim.hpp"
+#include "foxburrow/lru_map.hpp"
 
 #include <condition_variable>
 #include <deque>
@@ -439,7 +440,6 @@ private:
     };
     Retirement retire_locked_(const ContentKey&, std::unique_lock<std::mutex>&,
                               const ContentKey* incoming = nullptr);
-    void touch_lru_(const ContentKey&);
 
     PoolId      id_;
     std::size_t max_bytes_ = 0;
@@ -468,11 +468,11 @@ private:
     std::mutex& mu_;
     struct Entry {
         std::shared_ptr<ModelBase> model;
-        std::list<ContentKey>::iterator lru;
         bool retiring = false;
     };
-    std::unordered_map<ContentKey, Entry, ContentKeyHash> map_;
-    std::list<ContentKey> lru_;          // front = most recently used
+    // The pool's entries, most recently used first. Unbounded: the pool evicts by its own rule (bytes, pins,
+    // unload hooks: evict_to_fit_, emergency_release, reap_dead), never by count.
+    LruMap<ContentKey, Entry, ContentKeyHash> map_{LruMap<ContentKey, Entry, ContentKeyHash>::Unbounded{}};
     // (`resident_` DELETED — an incremental byte counter charged at insert and
     //  refunded at erase. It could not see bytes that appear LATER, and for
     //  every ComponentModel they do: the host master is a D2H capture of what

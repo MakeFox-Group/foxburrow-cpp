@@ -285,6 +285,14 @@ Rules for this list (owner, 2026-12-16):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
   list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check
   bookkeeping) deleted for plan_cache.
+  READ 12-17: PoolSimulation (one best-fit simulation for the Meta allocator, ResourceLiveness and the
+  evaluator) and the ResourcePlanCache deletion were DONE 12-16 (Build progress). The residency list: the
+  host model pools kept an unordered_map plus a parallel std::list with an iterator in each entry (32
+  sites). LruMap generalised instead of a sibling: an unbounded mode (the owner evicts by its own rule),
+  peek (no recency bump), touch, contains, emplace (never replaces), erase_if, find_oldest_if; ModelPool's
+  entries are one LruMap (Unbounded). Same orders: entries(), snapshot_values() and evict_to_fit_'s age rank
+  most recent first; emergency_release's victim the oldest eligible; reap_dead's sweep. The stale-index
+  branch (a list key with no map entry) cannot exist any more. WRITTEN 12-17, unbuilt.
 - [ ] **P3** Remaining work items 1-6 and 8-14 (section above "Contents"); item 7 is done. Each is crossed off
   there and here when measured.
 

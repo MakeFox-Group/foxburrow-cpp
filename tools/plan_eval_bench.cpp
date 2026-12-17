@@ -1,7 +1,7 @@
 // plan_eval_bench — a stored template's evaluation time, alone (design-unified-plan-system-2026-12-16.md
 // §12's 2 ms bar), out of the daemon: no other job's trace on the CPU, the same file a job's evaluation reads.
 //
-//   plan_eval_bench [--cuda N] [--repeat R] [--flush] <file.tpl | directory>...
+//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] <file.tpl | directory>...
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
@@ -11,7 +11,8 @@
 // (product of its values x 2 bytes, capped at 512 MiB, halved per further workspace): the replay's
 // operations, reuses and skips are the real program's, the bytes it simulates approximate. The bar's time
 // is the evaluation's CPU work, which this measures; the uses phase is the stand-ins' (not the bar's). --flush writes 256 MiB between evaluations, so each starts
-// with cold caches, as a job after idle does. Prints per variant the phases' medians (values and guards,
+// with cold caches, as a job after idle does; --idle sleeps MS before each (the core's clock falls back
+// as it would between jobs). Prints per variant the phases' medians (values and guards,
 // uses, replay, plans) and the bar's time (all but uses) at its median and worst, and the replay's counts.
 
 #include "foxburrow/plan_access.hpp"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -29,6 +31,7 @@
 #include <tuple>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -69,12 +72,14 @@ int main(int argc, char** argv) {
     int cuda = 0;
     int repeat = 5;
     bool flush = false;
+    int idle_ms = 0;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--cuda" && i + 1 < argc) cuda = std::atoi(argv[++i]);
         else if (arg == "--repeat" && i + 1 < argc) repeat = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--flush") flush = true;
+        else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
         else if (std::filesystem::is_directory(arg)) {
             for (const auto& entry : std::filesystem::directory_iterator(arg))
                 if (entry.path().extension() == ".tpl") files.push_back(entry.path());
@@ -83,7 +88,7 @@ int main(int argc, char** argv) {
         }
     }
     if (files.empty()) {
-        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] <file.tpl | directory>...\n");
+        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] <file.tpl | directory>...\n");
         return 2;
     }
     std::sort(files.begin(), files.end());
@@ -150,6 +155,7 @@ int main(int argc, char** argv) {
                 }
                 for (int r = 0; r < repeat; ++r) {
                     if (flush) flush_caches();
+                    if (idle_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(idle_ms));
                     foxburrow::plan::EvaluationResult result;
                     try {
                         result = sv.variant->evaluate(bindings, cuda);

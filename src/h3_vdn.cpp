@@ -582,36 +582,6 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
 }
 
 // ---------------------------------------------------------------------------
-std::size_t h3_vdn_resident_bytes(const ModelSource& branch, const ModelSource& adapter,
-                                  bool fp8_out, c10::ScalarType dtype,
-                                  const torch::Device& device) {
-    if (!branch || !adapter) throw std::logic_error("h3-vdn: missing prepared source identity");
-    const bool quantize = fp8_out && dtype == torch::kBFloat16 && sage_fp8_supported(device);
-    std::size_t bytes = 0;
-    const auto add = [&](const TensorEntry& entry, std::size_t element_bytes) {
-        std::size_t elements = 1;
-        for (auto dim : entry.shape) {
-            if (dim < 0 || (dim && elements > SIZE_MAX / static_cast<std::size_t>(dim)))
-                throw std::overflow_error("h3-vdn: tensor shape overflow");
-            elements *= static_cast<std::size_t>(dim);
-        }
-        if (element_bytes && elements > (SIZE_MAX - bytes) / element_bytes)
-            throw std::overflow_error("h3-vdn: tensor storage overflow");
-        bytes += elements * element_bytes;
-    };
-    const auto& b = branch.header();
-    for (const auto& key : b.keys()) {
-        const auto entry = b.get(key).value();
-        const bool fp32 = key.ends_with("alpha.A_log") || key.ends_with("alpha.dt_bias");
-        const bool fp8 = quantize && key.ends_with("to_out_linear.weight");
-        add(entry, fp32 ? 4 : fp8 ? 1 : c10::elementSize(dtype));
-        if (fp8) bytes += 4; // one retained FP32 scale for each quantized projection
-    }
-    const auto& a = adapter.header();
-    for (const auto& key : a.keys()) add(a.get(key).value(), c10::elementSize(dtype));
-    return bytes;
-}
-
 int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSource& adapter,
                 torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
@@ -722,11 +692,13 @@ int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSou
         dit.vdn_loras_.emplace_back(lin, std::move(rec));
         ++attached;
     }
-    spdlog::info("[h3-vdn] loaded hybrid attention: {} blocks equipped from {}, "
-                 "default LoRA {} records attached ({} unmatched), {:.0f} MiB branch weights",
-                 equipped, bpath.string(), attached, unmatched,
-                 static_cast<double>(equipped ? dit.blocks_[0]->attn->vdn->vram_bytes() : 0)
-                     * equipped / (1024.0 * 1024.0));
+    // (a plan's Meta replay loads nothing onto a card: no line)
+    if (!device.is_meta())
+        spdlog::info("[h3-vdn] loaded hybrid attention: {} blocks equipped from {}, "
+                     "default LoRA {} records attached ({} unmatched), {:.0f} MiB branch weights",
+                     equipped, bpath.string(), attached, unmatched,
+                     static_cast<double>(equipped ? dit.blocks_[0]->attn->vdn->vram_bytes() : 0)
+                         * equipped / (1024.0 * 1024.0));
     if (attached == 0)
         throw std::runtime_error("h3-vdn: the default adapter matched nothing in " + apath.string());
     return equipped;

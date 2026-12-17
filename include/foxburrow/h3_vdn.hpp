@@ -213,12 +213,6 @@ class MinimaxH3DiTImpl;
 // and the 2 refiner blocks. `dir` holds both subdirectories. Throws on a
 // missing or mis-shaped tensor: a half-loaded hybrid is worse than none.
 // Returns the number of blocks equipped.
-// Bytes the branch will hold on the card once loaded (branch weights, with
-// to_out_linear at fp8 when fp8_out, plus the default LoRA), from the files'
-// headers -- for the resident/stream fit, which must count them as weights.
-std::size_t h3_vdn_resident_bytes(const ModelSource& branch, const ModelSource& adapter, bool fp8_out,
-                                  c10::ScalarType dtype, const torch::Device& device);
-
 int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSource& adapter,
                 torch::Device device, c10::ScalarType dtype);
 

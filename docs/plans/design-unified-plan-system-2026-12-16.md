@@ -399,6 +399,13 @@ Rules for this list (owner, 2026-12-16):
   4.28; under it: SDXL vae_decode p99 1.08 (628 answers), denoise_hires 2.81 (n=4, near), vae_encode 0.32,
   tagger 0.12, moss init latent 0.03. Preparation (reported apart now): denoise_base p50 75 ms (26),
   vae_decode 60 ms (17). Status: OPEN.
+  (a) DIAGNOSED and FIXED: the 336 dev=0 quarantines came after "shutdown complete", in static destruction,
+  at the first exit of a build with D1 (e67a9f09; the 01:55 exit was still the 20:37 build, none before it
+  quarantined). D1's seat records (tagger_cache.cpp) were a namespace-scope map, made before main and so
+  destroyed after the CUDA runtime's own exit teardown, still holding the tagger's prepared model through the
+  seat plan; its device frees then could not record their fences. Now a function-local static made on first
+  use (after CUDA), destroyed before the runtime as statics go in reverse construction order: the convention
+  the other model holders follow. Verify: no quarantine at the next exit.
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -760,7 +760,14 @@ struct SeatRecord {
     bool loaded = false;
 };
 std::mutex seat_mutex;
-std::map<int, SeatRecord> seats;
+// (function-local, made on first use: after CUDA. A record holds its tagger's prepared model through the plan,
+// whose device copy must be freed while the CUDA runtime lives; a namespace-scope map is made before main, so
+// destroyed after the runtime's own teardown, and its model's frees then cannot be fenced: 336 spans
+// quarantined at exit, 12-17. Statics are destroyed in reverse order of construction.)
+std::map<int, SeatRecord>& seat_records() {
+    static std::map<int, SeatRecord> records;
+    return records;
+}
 // Per card, the tagger source (payload digest) whose sizing found a defect of the trace (a std::logic_error,
 // such as grids planning working memory in different layouts): the same source is not swept again (seconds on
 // the tagger lane, every retry) until it changes; each retry says so instead.
@@ -845,7 +852,7 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         budget.bytes[1] = seat->workspace_bytes();
         budget.bytes[2] = seat->external_bytes;
         std::lock_guard lock(seat_mutex);
-        seats[card.cuda_index()] = SeatRecord{prepared->key().hash.digest.hex(), largest,
+        seat_records()[card.cuda_index()] = SeatRecord{prepared->key().hash.digest.hex(), largest,
                                               std::make_shared<const StageResourcePlan>(std::move(*seat))};
     };
     if (model->blueprint()->architecture() == "jtp_pilot2") {
@@ -915,14 +922,14 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
 
 std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card) {
     std::lock_guard lock(seat_mutex);
-    const auto found = seats.find(card.cuda_index());
-    return found == seats.end() || !found->second.loaded ? nullptr : found->second.plan;
+    const auto found = seat_records().find(card.cuda_index());
+    return found == seat_records().end() || !found->second.loaded ? nullptr : found->second.plan;
 }
 
 bool tagger_seat_sized_for(const Gpu& card, const ModelBase& prepared) {
     std::lock_guard lock(seat_mutex);
-    const auto found = seats.find(card.cuda_index());
-    return found != seats.end() && found->second.source == prepared.key().hash.digest.hex();
+    const auto found = seat_records().find(card.cuda_index());
+    return found != seat_records().end() && found->second.source == prepared.key().hash.digest.hex();
 }
 
 void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
@@ -976,8 +983,8 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     SeatRecord seat;
     {
         std::lock_guard lock(seat_mutex);
-        const auto found = seats.find(card.cuda_index());
-        if (found == seats.end() || found->second.source != prepared->key().hash.digest.hex())
+        const auto found = seat_records().find(card.cuda_index());
+        if (found == seat_records().end() || found->second.source != prepared->key().hash.digest.hex())
             throw std::logic_error("a tagger's seat is sized (tagger_seat_budget) before it is loaded");
         seat = found->second;
     }
@@ -998,8 +1005,8 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     // sized again meanwhile is not this load's: the load fails, and the seat's ordinary failure path takes the
     // tagger off and sizes and loads again, never a Ready seat whose jobs are all refused)
     std::lock_guard lock(seat_mutex);
-    const auto found = seats.find(card.cuda_index());
-    if (found == seats.end() || found->second.plan != seat.plan)
+    const auto found = seat_records().find(card.cuda_index());
+    if (found == seat_records().end() || found->second.plan != seat.plan)
         throw std::logic_error("the tagger's seat was sized again while the tagger was being loaded into it");
     found->second.loaded = true;
 }

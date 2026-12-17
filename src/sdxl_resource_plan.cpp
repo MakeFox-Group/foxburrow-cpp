@@ -702,10 +702,11 @@ namespace {
 // chunk count (the encoded tensors' sizes follow the chunks; the padding to the longest is the impl's).
 void key_sdxl_prompt_structure(plan::PlanKey& key, const GenerateParams& request,
                                const SDXLPipeline::EncodedPrompts& conditioning) {
-    // (a text the conditioning lacks: the impl throws "undeclared SDXL conditioning text"; keyed as 0)
+    // (a text the conditioning lacks: the impl throws "undeclared SDXL conditioning text"; keyed as -1, as
+    // the positive and negative counts are)
     const auto chunks = [&](const std::string& text) -> std::int64_t {
         const auto found = conditioning.by_text.find(text);
-        return found == conditioning.by_text.end() ? 0 : found->second.num_chunks;
+        return found == conditioning.by_text.end() ? -1 : found->second.num_chunks;
     };
     key.count("prompt.empty.chunks", chunks(""));   // (the padding's text)
     const bool regional = detect_regional_keywords(request.positive_prompt);
@@ -714,7 +715,10 @@ void key_sdxl_prompt_structure(plan::PlanKey& key, const GenerateParams& request
         // (a regional prompt is never also scheduled or composable: the impl derives those only without it)
         if (request.regional_mode == "off") return;
         const auto parsed = parse_regional_prompt(request.positive_prompt, request.negative_prompt);
+        // (two or more regions: latent mode runs a UNet forward per region and composites, any other mode
+        // attends per region in one forward, sdxl_generate_impl)
         key.count("prompt.regions", static_cast<std::int64_t>(parsed.regions.size()))
+           .flag("prompt.regional_latent", request.regional_mode == "latent")
            .flag("prompt.region_negatives", parsed.has_per_region_neg)
            .count("prompt.base.chunks", parsed.base_prompt.empty() ? -1 : chunks(parsed.base_prompt));
         // (the rectangles are contents: build_region_masks fills masks at the latent's sizes whatever they
@@ -825,9 +829,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
         if (advanced) key_sdxl_prompt_structure(key, request, conditioning);
     }
     // The source and the mask: an img2img source's latent is the stage's input (its sizes declared above);
-    // the strength fixes the truncated schedule, the fill mode its noise. The mask enters at its own sizes
-    // (fb::meta_input below): the base pass reads it with an active mask, the hires pass (resume) whenever
-    // the request has one. (The paste is the decode's, never the denoise's.)
+    // the strength fixes the truncated schedule, the fill mode its noise. The base pass reads the mask with an
+    // active mask, the hires pass (resume) whenever the request has one. (The paste is the decode's.)
     key.flag("init_image", !request.init_image.empty()).flag("init_mask", !request.init_mask.empty())
        .real("denoising_strength", request.denoising_strength).count("inpaint_fill", request.inpaint_fill)
        .flag("soft_inpainting", request.soft_inpainting)
@@ -836,9 +839,18 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const bool reads_mask = inpaint && inpaint->mask_proc.defined() &&
         (hires ? !request.init_mask.empty() : !request.init_image.empty() && inpaint->active);
     key.flag("mask", reads_mask);
-    std::vector<plan::PlanSize> mask_sizes;
-    // ([1, 1, H, W]: the batch and the channel are structure)
-    if (reads_mask) mask_sizes = plan_request.tensor("inpaint.mask_proc", inpaint->mask_proc, {0, 1});
+    // The mask is [1, 1, H, W] at the request's canvas (prepare_inpaint, a full-res crop resized back to it).
+    // The base pass's canvas is the stage's width and height: the mask enters at those symbols. The hires
+    // pass's is the base canvas, which no hires size is a formula of (hires_ratio_size rounds to 64), and that
+    // pass reads the mask only through an interpolate to the hires latent: its two sizes are key counts (as
+    // symbols nothing would read them, and C2 refuses such a template).
+    plan::Shape hires_mask_sizes;
+    if (reads_mask && hires) {
+        hires_mask_sizes = {1, 1, plan::Dim(fb::raw_size(inpaint->mask_proc, 2)),
+                            plan::Dim(fb::raw_size(inpaint->mask_proc, 3))};
+        key.count("mask.height", hires_mask_sizes[2].traced_value())
+           .count("mask.width", hires_mask_sizes[3].traced_value());
+    }
     // Every request is templated: the UNet, sampler and pipeline are on Dims, the latent follows the width
     // and height symbols, the source and mask their own.
     plan_request.templated = true;
@@ -911,11 +923,13 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             }
             torch::Tensor input;
             if (!inputs.empty()) input = fb::meta_input(inputs.front(), plan::dims_of(input_sizes, symbols));
-            // (the mask at its symbols, in a copy of the prepared pixels the trace reads it from)
+            // (the mask at the canvas symbols or the keyed sizes, in a copy of the prepared pixels the trace
+            // reads it from; fb::meta_input checks them against the job's mask)
             auto traced_request = request;
             if (reads_mask) {
                 auto traced_inpaint = std::make_shared<PreparedInpaint>(*inpaint);
-                traced_inpaint->mask_proc = fb::meta_input(inpaint->mask_proc, plan::dims_of(mask_sizes, symbols));
+                traced_inpaint->mask_proc = fb::meta_input(inpaint->mask_proc, hires ? hires_mask_sizes
+                    : plan::Shape{1, 1, height_size.in(symbols), width_size.in(symbols)});
                 traced_request.prepared_inpaint = std::move(traced_inpaint);
             }
             MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);

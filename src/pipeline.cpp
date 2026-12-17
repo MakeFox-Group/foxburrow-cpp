@@ -1254,9 +1254,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             soft_scale     = std::max(0.0, static_cast<double>(req.soft_mask_blend_scale));
             soft_detail    = std::max(0.01,
                 static_cast<double>(req.soft_inpaint_detail_preservation));
-            spdlog::info("inpaint: mask→latent {}×{}, mode={} fill={} full_res={} "
+            // (the sizes as text: a plan's trace logs its symbols, never pins them)
+            spdlog::info("inpaint: mask→latent {}, mode={} fill={} full_res={} "
                          "(soft.power={:.2f} scale={:.2f} detail={:.2f})",
-                         H_latent.value(), W_latent.value(), inpaint_soft ? "soft" : "binary",
+                         fb::sizes_text(inpaint_nmask), inpaint_soft ? "soft" : "binary",
                          req.inpaint_fill, inpaint_full_res_active,
                          soft_power, soft_scale, soft_detail);
         }
@@ -1705,8 +1706,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // size-mismatches (168 vs 167) and crashes. See the matching note in
         // stage_decomposers.cpp.
         const auto [hr_width, hr_height] = hires_ratio_size(req, 64);
-        const int64_t H_lat_hr = hr_height / 8;
-        const int64_t W_lat_hr = hr_width  / 8;
         const int hr_steps = (req.hires_steps > 0) ? req.hires_steps : req.steps;
         const float hr_denoise = std::clamp(req.hires_denoise, 0.0f, 1.0f);
         const bool use_esrgan = !req.hires_upscaler.empty() && req.hires_upscaler != "latent";
@@ -1740,6 +1739,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         } else {
             throw std::logic_error("hires denoise requires an upstream latent stage");
         }
+        // The hires latent's sizes: x_hr's own (checked against the request's hr size above), so in a plan's
+        // trace formulas of its symbols, never the first job's integers.
+        const auto H_lat_hr = fb::dim(x_hr, 2), W_lat_hr = fb::dim(x_hr, 3);
 
         // 2) Build the hires schedule and slice off the high-sigma front for
         //    img2img. Built from the NON-zSNR schedule (and honoring the
@@ -1800,8 +1802,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                   .clamp(0.0f, 1.0f);
             inpaint_nmask = (1.0 - latmask_hr).to(device, dtype).contiguous();
             init_latent   = x_hr.to(device, dtype).clone();
-            spdlog::info("hires-fix: rebuilt inpaint keep-mask + init_latent at hires latent {}x{}",
-                         H_lat_hr, W_lat_hr);
+            spdlog::info("hires-fix: rebuilt inpaint keep-mask + init_latent at hires latent {}",
+                         fb::sizes_text(inpaint_nmask));
         }
 
         // 3) Add noise at sigma_start: x_noised = x_hr + noise * sigma_start.
@@ -1812,8 +1814,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // sample() call.
         auto gen_hr = foxburrow::make_job_generator(
             device, static_cast<uint64_t>(seed) + 0x9E3779B97F4A7C15ULL);
-        // (x_hr's own latent sizes, H_lat_hr x W_lat_hr: in a plan's trace, formulas of its symbols)
-        auto noise_hr = fb::randn({execution_batch, 4, fb::dim(x_hr, 2), fb::dim(x_hr, 3)}, gen_hr,
+        auto noise_hr = fb::randn({execution_batch, 4, H_lat_hr, W_lat_hr}, gen_hr,
                                   torch::TensorOptions().dtype(torch::kFloat32).device(device));
         x_hr = x_hr.to(torch::kFloat32) + noise_hr * sigma_start;
         x_hr = x_hr.to(dtype);
@@ -1848,7 +1849,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             auto an = make_added_cond(neg.pooled,
                                       req.height, req.width, 0, 0, hr_height, hr_width).to(device);
             added_cond_batch = torch::cat({an, ap}, /*dim=*/0).to(dtype);
-            spdlog::info("regional/attn: hires masks rebuilt at {}x{} latent", H_lat_hr, W_lat_hr);
+            spdlog::info("regional/attn: hires masks rebuilt at {}", fb::sizes_text(rstate.region_masks));
         }
         if (regional_latent) {
             // Force the denoise lambda to rebuild latent_masks at the hires
@@ -1865,8 +1866,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                           req.height, req.width, 0, 0, hr_height, hr_width).to(device);
                 latent_added_cond_batches[i] = torch::cat({an, ap}, /*dim=*/0).to(dtype);
             }
-            spdlog::info("regional/latent: hires size-cond rebuilt; masks rebuild at {}x{} latent",
-                         H_lat_hr, W_lat_hr);
+            spdlog::info("regional/latent: hires size-cond rebuilt; masks rebuild at latent {}",
+                         fb::sizes_text(x_hr));
         }
 
         // Reset DeepCache for the hires pass: the latent resolution AND the

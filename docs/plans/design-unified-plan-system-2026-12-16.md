@@ -113,6 +113,22 @@ Rules for this list (owner, 2026-12-16):
     rectangles are NOT keyed: build_region_masks (regional.cpp, shared by SDXL and Anima) compares rows and
     columns to the bounds inside a latent-sized mask, so no allocation follows a rectangle (the Anima key's
     own reasoning).
+    AUDIT 3 (12-17, Sonnet, 9c739071 def595d2 a65dcc2a 470a3c73), all fixed or answered:
+    - HIGH regional_mode unkeyed (latent: a forward per region + composite; attn: one forward): keyed
+      as prompt.regional_latent beside the region count (the impl's own test, pipeline.cpp:867).
+    - MEDIUM H_latent.value() in the inpaint log line pinned every inpaint template to one size: the log
+      prints fb::sizes_text. MEDIUM the hires block's plain H_lat_hr/W_lat_hr (mask interpolate, regional
+      masks): now x_hr's own Dims.
+    - LOW-MEDIUM C2 would refuse the mask's own symbols (the interpolate rule reads only the output's).
+      Design: the base pass's mask is at the stage's canvas, so it enters at the width/height symbols (no
+      new symbols); the hires pass's is at the BASE canvas, which no hires symbol is a formula of
+      (hires_ratio_size rounds to 64), so its two sizes are key counts. fb::meta_input checks both.
+    - LOW the Irrelevant class's comment overstated its reach: reworded (Anima/MOSS key what it selects
+      from their prepared inputs; H3, LTX, SDXL key their own requests).
+    - LOW key names changed: old plan-store entries simply never match (no format bump needed).
+    - LOW text_embed once scaling: correct as written (each repeated forward re-runs its whole traced
+      plan; the embedder has no once-work).
+    - NIT missing-text sentinel: -1 everywhere. NIT CMake: FATAL_ERROR when CUB_VERSION is not found.
   - [ ] **P1c** SDXL CLIP (sdxl_resource_plan.cpp:602) is a hand-written ResourceLiveness simulation on the
     exact tier: moved onto the traced encoder on Dims, templated (chunks per prompt C a symbol, §7).
   - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the

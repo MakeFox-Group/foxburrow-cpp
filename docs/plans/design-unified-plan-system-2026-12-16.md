@@ -1010,6 +1010,21 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     as the memo does; the memo is not cleared on card reset either. They die with the Stage, or are replaced
     per composite key, a finite set. (c) claim_tag_stage stays unscoped (tag stages are outside the plan
     workers).
+- AUDIT of f9fafb04: 1 HIGH, 2 MEDIUM, 2 LOW, 2 NIT. Verified correct: book answers exclude host owners;
+  finish is re-applied on each read; recording scope; lock order; no dangling thread-locals; ahead merge is
+  bounded per Stage. Testset 6 (6c2e6b0f) PASSED 278/278. FIXES:
+  - HIGH: the book skipped the cache's invalidation (a template discarded by R4 bumps its generation; unshare;
+    the exact tier needing traced answers). PlanBook::Answer now records the template generation (0 for the
+    exact tier) and whether the key was unshared. unbuilt() reads an answer only if the generation is still
+    current and the unshared state matches; otherwise PlanNotBuilt and a rebuild.
+  - MEDIUM, permanent composite lockout: the build count now rises only after a build ran or threw, not when
+    one is queued or skipped as unwanted. Every job end (JobDone, Failed, Cancelled) clears composite_misses_,
+    so a given-up composite is tried again once the work changes.
+  - MEDIUM, claim-time narrowing never adopted the book: adopt_composite_books is now the one helper, used by
+    the placement block and by the narrowing claim loop.
+  - LOW: detached_builds_ entries carry the task id; a written-off build erases only its own entry.
+  - LOW: composite books keep no unshared answers (those are their own cohort's trace).
+  - NIT: adopt_plan_book lets the replaced book go after the lock.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

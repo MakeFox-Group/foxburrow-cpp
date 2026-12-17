@@ -292,13 +292,16 @@ private:
     static std::string composite_key(const Stage& composite, int cuda, std::size_t width);
     // Queues `composite`'s plan build on card `cuda` for a plan worker (placement found a key unbuilt: it never
     // traces on the placing thread). Any thread; the tick starts a worker for it. A composite whose builds
-    // kPlanReplayAttempts times in a row did not make it readable (a key moving faster than its build) is not
-    // built again until it is read: its cohort narrows.
+    // ran or threw kPlanReplayAttempts times without it being read (a key moving faster than its build) is not
+    // built again until it is read or a job ends (the work changed): its cohort narrows meanwhile.
     void build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
                         std::vector<std::shared_ptr<Stage>> members);
     // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
     void read_detached(const std::string& key);
-    std::unordered_map<std::string, int> detached_builds_;   // under plan_mu_: key -> card, queued or running
+    // Gives `composite` (of `width` members) the book its key's last build on each card made. Any thread.
+    void adopt_composite_books(const Stage& composite, std::size_t width);
+    struct DetachedBuild { int cuda = -1; std::uint64_t task = 0; };
+    std::unordered_map<std::string, DetachedBuild> detached_builds_;   // under plan_mu_: queued or running
     std::unordered_map<std::string, int> composite_misses_;  // under plan_mu_: key -> builds since last read
     // under plan_mu_: key -> the book its last build made, given to each composite of that key (PlanBook)
     std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;

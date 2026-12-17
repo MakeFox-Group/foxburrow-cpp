@@ -195,8 +195,9 @@ public:
         return found == plan_books_.end() ? nullptr : found->second;
     }
     void adopt_plan_book(int cuda_index, std::shared_ptr<const PlanBook> book) const {
+        std::shared_ptr<const PlanBook> replaced;   // (let go after the lock)
         std::lock_guard lk(plan_mu_);
-        plan_books_[cuda_index] = std::move(book);
+        replaced = std::exchange(plan_books_[cuda_index], std::move(book));
     }
     void commit_resource_plan(int cuda_index, StageResourcePlan plan) const {
         auto owned = std::make_shared<const StageResourcePlan>(std::move(plan));

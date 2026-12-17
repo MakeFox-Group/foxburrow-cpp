@@ -227,9 +227,16 @@ struct PlanNotBuilt : std::runtime_error {
 // plan worker's build of a stage asked and got, kept by the Stage per card. Under PlanNoTraceScope a key the
 // plan cache no longer remembers (evicted, unshared, never memoized) is answered from the book being read when
 // that exact key is in it; a key not in it (moved since the build: card state some plans key on) is
-// PlanNotBuilt, and is built again. Never an answer for a key other than its own.
+// PlanNotBuilt, and is built again. Never an answer for a key other than its own, nor one the plan cache has
+// since withdrawn: each answer keeps the template generation it came from (a discarded template's answers are
+// not read) and whether its key was unshared (a key unshared since is not read from an answer made before).
 struct PlanBook {
-    std::unordered_map<std::string, std::vector<StageResourcePlan>> answers;
+    struct Answer {
+        std::vector<StageResourcePlan> plans;
+        std::uint64_t generation = 0;   // the template's generation; 0 for the exact tier's
+        bool unshared = false;          // the key was unshared: the answer is its own build's trace
+    };
+    std::unordered_map<std::string, Answer> answers;
 };
 // While alive, the calling thread's plan_stage answers are written into `book` (a plan worker's build).
 class PlanBookRecording {

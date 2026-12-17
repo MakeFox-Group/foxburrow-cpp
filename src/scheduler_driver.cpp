@@ -105,9 +105,17 @@ void SchedulerDriver::start() {
     sub_gpu_ready_     = events_.subscribe<GpuReady>(wake_now);
     sub_gpu_online_    = events_.subscribe<GpuOnline>(wake_now);
     sub_gpu_offline_   = events_.subscribe<GpuOffline>(wake_now);
-    sub_job_done_      = events_.subscribe<JobDone>(wake_now);
-    sub_job_failed_    = events_.subscribe<JobFailed>(wake_now);
-    sub_job_cancelled_ = events_.subscribe<JobCancelled>(wake_now);
+    // (a job's end changes the work: a composite given up for builds never read is tried again, build_detached)
+    auto job_ended = [this](const auto&) {
+        {
+            std::lock_guard lock(plan_mu_);
+            composite_misses_.clear();
+        }
+        wake();
+    };
+    sub_job_done_      = events_.subscribe<JobDone>(job_ended);
+    sub_job_failed_    = events_.subscribe<JobFailed>(job_ended);
+    sub_job_cancelled_ = events_.subscribe<JobCancelled>(job_ended);
     sub_config_reloaded_ = events_.subscribe<ConfigReloaded>(wake_now);
     // LAST-RESORT NET on the thread entry, matching GpuRunner's. loop() drives
     // placement, admission and requeue across every card, and an exception
@@ -1161,7 +1169,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         }
         // (a composite's build out on an offline card written off the same way: built again if it comes back)
         if (!offline.empty())
-            std::erase_if(detached_builds_, [&](const auto& entry) { return offline.count(entry.second) > 0; });
+            std::erase_if(detached_builds_, [&](const auto& entry) { return offline.count(entry.second.cuda) > 0; });
     }
     // (stage, card) pairs whose ahead failure has been taken up by an ordinary ask.
     std::vector<std::pair<StageId, int>> taken_up;
@@ -1388,17 +1396,14 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
         std::lock_guard lock(plan_mu_);
         // (one build per composite key at a time; none past the row's limit until it is read)
         if (plan_stop_ || detached_builds_.count(key)) return;
-        auto& misses = composite_misses_[key];
-        if (misses >= kPlanReplayAttempts) return;
-        if (++misses == kPlanReplayAttempts)
-            spdlog::warn("[plan-build] composite {}: built {} times without being read; not built again until it "
-                         "is (its cohort narrows)", key, misses);
-        detached_builds_.emplace(key, cuda);
+        if (const auto misses = composite_misses_.find(key);
+            misses != composite_misses_.end() && misses->second >= kPlanReplayAttempts) return;
         PlanTask task;
+        task.id = ++plan_task_serial_;
+        detached_builds_.emplace(key, DetachedBuild{cuda, task.id});
         task.stage = std::move(composite);
         task.lane = lane;
         task.inputs = std::move(inputs);
-        task.id = ++plan_task_serial_;
         task.detached = std::move(key);
         task.members = std::move(members);
         plan_queue_.push_back(std::move(task));
@@ -1410,6 +1415,18 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
 void SchedulerDriver::read_detached(const std::string& key) {
     std::lock_guard lock(plan_mu_);
     composite_misses_.erase(key);
+}
+
+void SchedulerDriver::adopt_composite_books(const Stage& composite, std::size_t width) {
+    std::vector<std::pair<int, std::shared_ptr<const PlanBook>>> books;
+    {
+        std::lock_guard lock(plan_mu_);   // (a leaf: the books given after it)
+        for (const auto* card : Gpus::instance().all())
+            if (const auto book = composite_books_.find(composite_key(composite, card->cuda_index(), width));
+                book != composite_books_.end())
+                books.emplace_back(card->cuda_index(), book->second);
+    }
+    for (auto& [cuda, book] : books) composite.adopt_plan_book(cuda, std::move(book));
 }
 
 void SchedulerDriver::read_plan(const StageId& stage, int cuda_index) {
@@ -1444,13 +1461,19 @@ void SchedulerDriver::plan_worker() {
                     const auto owner = WorkQueue::instance().get_job_for_stage(member->id());
                     return member->state() == StageState::Ready && owner && !terminal_job(owner);
                 });
-            std::shared_ptr<const PlanBook> book;
+            std::shared_ptr<PlanBook> book;
             if (wanted) {
                 const auto started = std::chrono::steady_clock::now();
                 try {
                     const PlanWorkerScope worker;
                     (void)task.stage->resource_plans_for_inputs(card, task.inputs);
-                    book = task.stage->plan_book(cuda);
+                    // (kept for every composite of this key, whatever its members: never an unshared key's
+                    // answer, which is its own cohort's trace only)
+                    if (const auto built = task.stage->plan_book(cuda)) {
+                        book = std::make_shared<PlanBook>();
+                        for (const auto& [memo_key, answer] : built->answers)
+                            if (!answer.unshared) book->answers.emplace(memo_key, answer);
+                    }
                     spdlog::info("[plan-build] composite {} elapsed_ms={:.0f}", task.detached,
                                  std::chrono::duration<double, std::milli>(
                                      std::chrono::steady_clock::now() - started).count());
@@ -1461,10 +1484,18 @@ void SchedulerDriver::plan_worker() {
                 }
             }
             const auto key = std::move(task.detached);
+            const auto task_id = task.id;
             task = {};   // (the stage, its members and inputs let go outside the lock)
             std::shared_ptr<const PlanBook> replaced;   // (let go outside the lock)
             lock.lock();
-            detached_builds_.erase(key);
+            // (this build's own entry only: one written off with its card may have been replaced since)
+            if (const auto entry = detached_builds_.find(key); entry != detached_builds_.end() &&
+                entry->second.task == task_id)
+                detached_builds_.erase(entry);
+            // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not)
+            if (wanted && ++composite_misses_[key] == kPlanReplayAttempts)
+                spdlog::warn("[plan-build] composite {}: built {} times without being read; not built again "
+                             "until it is or a job ends (its cohort narrows)", key, kPlanReplayAttempts);
             if (book) replaced = std::exchange(composite_books_[key], std::move(book));
             lock.unlock();
             replaced.reset();
@@ -2634,15 +2665,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // (a key unbuilt: built by a plan worker, never here, and the cohort narrows meanwhile; the book
                 // the last build on each card made answers what the plan cache no longer remembers)
                 const auto width = cohort_members.size();
-                std::vector<std::pair<int, std::shared_ptr<const PlanBook>>> books;
-                {
-                    std::lock_guard lock(plan_mu_);   // (a leaf: the books given after it)
-                    for (const auto* card : Gpus::instance().all())
-                        if (const auto book = composite_books_.find(
-                                composite_key(*stage, card->cuda_index(), width)); book != composite_books_.end())
-                            books.emplace_back(card->cuda_index(), book->second);
-                }
-                for (auto& [cuda, book] : books) stage->adopt_plan_book(cuda, std::move(book));
+                adopt_composite_books(*stage, width);
                 plans.missed = [this, composite = stage, composite_inputs = inputs, cohort = cohort_members](int cuda) {
                     build_detached(composite, composite_inputs, cuda, cohort);
                 };
@@ -2785,6 +2808,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     cohort_claims.clear();
                     break;
                 }
+                adopt_composite_books(*stage, cohort_members.size());   // (claimed under PlanNoTraceScope)
                 inputs = stage->retained_inputs(bus_);
                 try {
                     prepare(stage);

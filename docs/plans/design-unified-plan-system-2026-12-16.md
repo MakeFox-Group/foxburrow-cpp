@@ -148,6 +148,27 @@ Rules for this list (owner, 2026-12-16):
     master_bytes deleted, MOSS streamed DiT, Anima blocks, SDXL UNet upload).
   - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the
     exact tier: onto the traced Qwen3/T5 encoders (Qwen3 is on Dims already), templated (tokens a symbol).
+    RESEARCH (12-17, read in the code): the replay is text_plans (image_family_resource_plan.cpp), serving
+    Anima, Z-Image and Flux2 (MOSS's text stage is already a Meta replay of MossPipeline). Z-Image and Flux2
+    are denied on every burrow card that lists capabilities (glucose, sucrose, maltose; carbohydrate and the
+    LLM VM have no such models) and their DiT plans are still the "image-family-operator-migration"
+    placeholder, but their text stage is planned here and must stay correct. All three run one Qwen3Model:
+    Anima norm(encode_penultimate) per prompt packed into [1, ΣQ, 1024] plus the T5 ids/weights
+    (stage_text_encode), Z-Image encode_penultimate, Flux2 encode_concat_layers at its three layers (the
+    hand port duplicated {8, 17, 26}). On Meta the attention use reads the query tile from the planning
+    scope's plan (attention_plan.cpp managed_attention). The old blocker (§ DECIDED 12-16: which tiled
+    alternatives exist depended on the untiled plan's numbers, and the tile list on the token count) is
+    answered structurally:
+    DESIGN: (a) the trace runs the real module code over make_diffusion_qwen3_shape with the prepared LoRA
+    factors attached on Meta (under the pauses); Anima's packing becomes AnimaPipeline::encode_text, called
+    by stage_text_encode (plain sizes) and the plan (AnimaStageSizes' prompt symbols, ids entering through
+    fb::prepared_input); Flux2's layers one exported constant. (b) Templated: Anima's per-prompt Qwen3 and
+    T5 counts and Z-Image's token count are symbols (PlanRequest::size: 0/1 stay key counts); Flux2's 512
+    a key count. (c) Query tiles: powers of two below the longest prompt, 2^j for j < bit_width(longest-1),
+    with that bit width a key count (every job in the bucket has every tile below its longest prompt).
+    (d) The prune (a tiled alternative kept only when its workspace is under the untiled one's) runs in the
+    request's finish, on the evaluated plans of a template and a trace alike. (e) Weights: text_storage (the
+    file's tensors at the load's representation) unchanged; factors' device bytes and uploads as before.
   - [ ] **P1e** LTX text encode (ltx_resource_plan.cpp:284 default) is exact: templated with the context
     tokens T a symbol (§7).
   - [ ] **P1f** Content digests where a layout belongs: shared_model_plans keys `digest("model")` (the

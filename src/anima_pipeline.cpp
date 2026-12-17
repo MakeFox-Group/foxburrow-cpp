@@ -1259,8 +1259,6 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     foxburrow::RegionalAttnState rstate;
     // `regional` is computed above, with the other re-encode predicates.
     if (regional) {
-        // (the region masks are host tensors at the job's own grid: the exact tier's)
-        fb::exact_only("Anima regional prompting");
         const auto& rp = prepared.regions;
         std::vector<torch::Tensor> ctxs;
         ctxs.reserve(prepared.region_prompts.size());
@@ -1274,9 +1272,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         }
         // Masks at the DiT query grid (patch_spatial=2 → latent/2); mask_for_seq_len resizes
         // to the exact per-layer token count.
-        const int Hlat = static_cast<int>(fb::raw_size(x_init, 2)), Wlat = static_cast<int>(fb::raw_size(x_init, 3));
+        // (on the latent's Dims: the masks follow a plan's size symbols; the rectangles are contents)
         rstate.region_masks = foxburrow::build_region_masks(
-            rp.regions, std::max(1, Hlat / 2), std::max(1, Wlat / 2),
+            rp.regions, plan::max(1, plan::floordiv(fb::dim(x_init, 2), 2)),
+            plan::max(1, plan::floordiv(fb::dim(x_init, 3), 2)),
             impl_->device, rstate.region_embeds.scalar_type());
         rstate.active = false;   // toggled true ONLY for the cond forward (see denoise below)
         spdlog::info("[anima] regional attn: {} region(s){}", rp.regions.size(),

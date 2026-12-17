@@ -276,51 +276,55 @@ RegionalPromptResult parse_regional_prompt(const std::string& positive,
 
 // Separable Gaussian blur over H,W of a [N,1,H,W] mask (each region blurred independently),
 // replicate-padded so edge regions keep their weight. sigma is in latent units.
-static torch::Tensor gaussian_blur_hw(const torch::Tensor& m, double sigma) {
-    const int64_t H = m.size(2), W = m.size(3);
-    int radius = static_cast<int>(std::ceil(3.0 * sigma));
-    radius = std::min<int>(radius, static_cast<int>(std::min(H, W)) - 1);
-    if (radius < 1 || sigma <= 0.0) return m;
-    const int k = 2 * radius + 1;
-    auto idx = torch::arange(-radius, radius + 1,
-                             torch::TensorOptions().dtype(torch::kFloat32).device(m.device()));
+// The feather: sigma = kRegionFeather * min(h, w), radius = min(ceil(3 sigma), min(h, w) - 1). With the float
+// 0.12f in double arithmetic, ceil(3 sigma) equals ceil(9m/25) for every side m: the float's error is below
+// 1e-8 m, and 9m/25 is either an integer (where the double falls just under it and ceil returns it) or at
+// least 0.04 under the next one. So the radius is an exact formula of the sides, and the pads and kernel that
+// depend on it follow a plan's symbols.
+constexpr float kRegionFeather = 0.12f;
+plan::Dim region_feather_radius(const plan::Dim& h, const plan::Dim& w) {
+    const auto m = plan::min(h, w);
+    return plan::min(plan::ceildiv(m * 9, 25), m - 1);
+}
+
+static torch::Tensor gaussian_blur_hw(const torch::Tensor& m, const plan::Dim& radius, double sigma) {
+    if (radius < plan::Dim(1) || sigma <= 0.0) return m;
+    const auto k = radius * 2 + 1;
+    const auto options = torch::TensorOptions().dtype(torch::kFloat32).device(m.device());
+    // (arange(-r, r + 1): the same integers, made as arange(2r + 1) - r so the length is a formula)
+    auto idx = fb::arange(k, options).sub(radius.scalar().as_scalar_argument());
     auto g = torch::exp(-(idx * idx) / (2.0 * sigma * sigma));
     g = g / (g.device().is_cpu() ? g.sum() : reduce_tensor(g, -1, Fp32Reduction::Sum));
-    namespace F = torch::nn::functional;
     auto mf = m.to(torch::kFloat32);
-    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({0, 0, radius, radius}).mode(torch::kReplicate)),
-                   g.view({1, 1, k, 1}));
-    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({radius, radius, 0, 0}).mode(torch::kReplicate)),
-                   g.view({1, 1, 1, k}));
+    // (F::conv2d's own call: stride 1, no padding, dilation 1, one group)
+    mf = torch::conv2d(fb::pad(mf, {0, 0, radius, radius}, "replicate"), fb::view(g, {1, 1, k, 1}));
+    mf = torch::conv2d(fb::pad(mf, {radius, radius, 0, 0}, "replicate"), fb::view(g, {1, 1, 1, k}));
     return mf.to(m.scalar_type());
 }
 
 torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
-                                 int64_t lat_h, int64_t lat_w,
-                                 torch::Device device, c10::ScalarType dtype,
-                                 float feather_frac)
+                                 const plan::Dim& lat_h, const plan::Dim& lat_w,
+                                 torch::Device device, c10::ScalarType dtype)
 {
     TORCH_CHECK(!regions.empty(), "build_region_masks: regions empty");
     const int64_t N = static_cast<int64_t>(regions.size());
 
     auto opts = torch::TensorOptions().dtype(dtype).device(device);
-    auto masks = torch::zeros({N, 1, lat_h, lat_w}, opts);
-
+    auto masks = fb::zeros({N, 1, lat_h, lat_w}, opts);
+    // (the rectangles are contents: each region's rows and columns compared to its bounds, the same ones the
+    // old slice-and-fill wrote, so every value is unchanged and no allocation follows a region's extent)
+    const auto h = lat_h.scalar().as_scalar_argument(), w = lat_w.scalar().as_scalar_argument();
+    const auto index = torch::TensorOptions().dtype(torch::kLong).device(device);
+    const auto rows = fb::arange(lat_h, index), cols = fb::arange(lat_w, index);
     for (int64_t i = 0; i < N; ++i) {
         const auto& r = regions[i];
-        int64_t y0 = static_cast<int64_t>(std::round(r.y0 * lat_h));
-        int64_t y1 = static_cast<int64_t>(std::round(r.y1 * lat_h));
-        int64_t x0 = static_cast<int64_t>(std::round(r.x0 * lat_w));
-        int64_t x1 = static_cast<int64_t>(std::round(r.x1 * lat_w));
-        y0 = std::max<int64_t>(0, y0);
-        y1 = std::min<int64_t>(lat_h, y1);
-        x0 = std::max<int64_t>(0, x0);
-        x1 = std::min<int64_t>(lat_w, x1);
-        if (y0 < y1 && x0 < x1) {
-            masks.index({i, 0,
-                         torch::indexing::Slice(y0, y1),
-                         torch::indexing::Slice(x0, x1)}).fill_(1.0);
-        }
+        const int64_t y0 = std::max<int64_t>(0, static_cast<int64_t>(std::round(r.y0 * h)));
+        const int64_t y1 = std::min<int64_t>(h, static_cast<int64_t>(std::round(r.y1 * h)));
+        const int64_t x0 = std::max<int64_t>(0, static_cast<int64_t>(std::round(r.x0 * w)));
+        const int64_t x1 = std::min<int64_t>(w, static_cast<int64_t>(std::round(r.x1 * w)));
+        const auto inside = rows.ge(y0).logical_and(rows.lt(y1)).unsqueeze(1)
+                                .logical_and(cols.ge(x0).logical_and(cols.lt(x1)).unsqueeze(0));
+        masks.select(0, i).select(0, 0).copy_(inside);
     }
 
     // Rounding gaps: positions where no region voted → uniform 1/N.
@@ -333,11 +337,8 @@ torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
     // Feather the boundaries so each region's cross-attn conditioning blends smoothly across the
     // seam (a soft spatial INFLUENCE, not a hard image split). Renormalised below to a partition
     // of unity, so a wide feather just widens the blend zone — the center mixes both prompts.
-    if (feather_frac > 0.0f) {
-        const double sigma = static_cast<double>(feather_frac) *
-                             static_cast<double>(std::min(lat_h, lat_w));
-        masks = gaussian_blur_hw(masks, sigma);
-    }
+    const double sigma = static_cast<double>(kRegionFeather) * plan::min(lat_h, lat_w).scalar().as_double();
+    masks = gaussian_blur_hw(masks, region_feather_radius(lat_h, lat_w), sigma);
     // Renormalise (handles overlaps + the feather spread).
     mask_sum = (masks.device().is_cpu() ? masks.sum(0, true) : reduce_tensor(masks.contiguous(), 0, Fp32Reduction::Sum, true)).clamp_min(1e-8);
     masks = masks / mask_sum;
@@ -348,26 +349,28 @@ torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
 // State
 // ---------------------------------------------------------------------------
 
-torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
+torch::Tensor RegionalAttnState::mask_for_seq_len(const plan::Dim& seq_len) {
     // Drop the cache when region_masks itself changed (a hires pass rebuilt it at a new
     // resolution): entries are derived from the PREVIOUS masks, so a colliding seq_len
     // would otherwise return a stale mask.
     const void* cur = region_masks.defined() ? static_cast<const void*>(region_masks.unsafeGetTensorImpl()) : nullptr;
     if (cur != cache_basis_) { cache_.clear(); cache_basis_ = cur; }
-    for (const auto& c : cache_) if (c.seq_len == seq_len) return c.mask;
+    // (keyed by the number: within one forward each length has one shape, as the guards below fix it)
+    const auto length = seq_len.scalar().as_scalar_argument();
+    for (const auto& c : cache_) if (c.seq_len == length) return c.mask;
 
     TORCH_CHECK(region_masks.defined(), "RegionalAttnState: region_masks not set");
-    const int64_t full_h = region_masks.size(2);
-    const int64_t full_w = region_masks.size(3);
+    const auto full_h = fb::dim(region_masks, 2);
+    const auto full_w = fb::dim(region_masks, 3);
 
     if (seq_len == full_h * full_w) {
-        cache_.push_back({seq_len, region_masks});
+        cache_.push_back({length, region_masks});
         return region_masks;
     }
 
     // SDXL attention layers downscale by 1, 2, or 4 (sometimes 8). Try
     // both floor and ceil division to handle strided convs on odd dims.
-    int64_t lh = full_h, lw = full_w;
+    plan::Dim lh = full_h, lw = full_w;
     bool found = false;
 
     // Preferred: the model published the EXACT patch grid for THIS forward (Anima/Cosmos —
@@ -375,30 +378,30 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
     // ANY aspect ratio — including non-square grids the scalar seq_len can't disambiguate on its
     // own (6×23, 2×69, 3×46 all = 138). This is what a non-square Anima gen needs; the mask grid
     // and the DiT grid can differ, and only the DiT knows its true [Hp, Wp].
-    if (grid_h > 0 && grid_w > 0 && grid_h * grid_w == seq_len) {
+    if (grid_published && grid_h * grid_w == seq_len) {
         lh = grid_h; lw = grid_w; found = true;
     }
 
     // Fallback (SDXL, no grid published): assume a square-ish uniform downscale of the mask.
+    // (each test a guard: the same choice for every size the template serves)
     for (int k : {1, 2, 4, 8}) {
         if (found) break;
-        const int64_t a = full_h / k, b = full_w / k;
-        if (a >= 1 && b >= 1 && a * b == seq_len) { lh = a; lw = b; found = true; break; }
-        const int64_t aa = (full_h + k - 1) / k, bb = (full_w + k - 1) / k;
-        if (aa >= 1 && bb >= 1 && aa * bb == seq_len) { lh = aa; lw = bb; found = true; break; }
+        const auto a = plan::floordiv(full_h, k), b = plan::floordiv(full_w, k);
+        if (a >= plan::Dim(1) && b >= plan::Dim(1) && a * b == seq_len) { lh = a; lw = b; found = true; break; }
+        const auto aa = plan::ceildiv(full_h, k), bb = plan::ceildiv(full_w, k);
+        if (aa >= plan::Dim(1) && bb >= plan::Dim(1) && aa * bb == seq_len) { lh = aa; lw = bb; found = true; break; }
     }
     if (!found) {
         throw std::runtime_error(
-            "RegionalAttnState: can't fit seq_len=" + std::to_string(seq_len) +
-            " to mask [" + std::to_string(full_h) + "," + std::to_string(full_w) + "]"
-            " (published grid " + std::to_string(grid_h) + "x" + std::to_string(grid_w) + ")");
+            "RegionalAttnState: can't fit seq_len=" + std::to_string(length) +
+            " to mask " + fb::sizes_text(region_masks) + (grid_published ? " (a published grid)" : ""));
     }
 
     auto resized = fb::interpolate(region_masks, {lh, lw}, "nearest");
     auto s = (resized.device().is_cpu() ? resized.sum(0, true) : reduce_tensor(resized.contiguous(), 0, Fp32Reduction::Sum, true)).clamp_min(1e-8);
     resized = resized / s;
 
-    cache_.push_back({seq_len, resized});
+    cache_.push_back({length, resized});
     return resized;
 }
 
@@ -416,18 +419,18 @@ void set_current_regional_state(RegionalAttnState* s) { tls_state_ = s; }
 torch::Tensor regional_attend(const torch::Tensor& q, const torch::Tensor& k,
                               const torch::Tensor& v, const torch::Tensor& mask)
 {
-    const auto N     = k.size(0);
-    const auto H     = q.size(1);
-    const auto Lq    = q.size(2);
-    const auto inner = H * q.size(3);
-    const auto weights = mask.reshape({N, Lq, 1});
+    const auto N     = fb::raw_size(k, 0);   // (the region count: structure)
+    const auto H     = fb::dim(q, 1);
+    const auto Lq    = fb::dim(q, 2);
+    const auto inner = H * fb::dim(q, 3);
+    const auto weights = fb::reshape(mask, {N, Lq, 1});
     torch::Tensor sum;
     c10::ScalarType working = q.scalar_type();
     for (int64_t region = 0; region < N; ++region) {
         auto out = managed_attention(q, k.narrow(0, region, 1), v.narrow(0, region, 1),
                                      /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
         // [1, H, Lq, Dh] → [1, Lq, H*Dh]
-        out = out.transpose(1, 2).contiguous().view({1, Lq, inner});
+        out = fb::view(out.transpose(1, 2).contiguous(), {1, Lq, inner});
         working = out.scalar_type();
         const auto masked = (out * weights.narrow(0, region, 1).to(working)).to(torch::kFloat);
         if (region == 0) sum = masked;

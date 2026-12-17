@@ -240,9 +240,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
         // grid==Lq so only the image cross-attn composites region masks.
         if (auto* rs = foxburrow::current_regional_state();
             rs && rs->active && rs->region_embeds.defined()
-            && rs->grid_h > 0 && fb::dim(x, 1) == rs->grid_h * rs->grid_w) {
-            // (the region masks are host tensors at the job's own grid: the exact tier's)
-            fb::exact_only("Anima regional cross-attention");
+            && rs->grid_published && fb::dim(x, 1) == rs->grid_h * rs->grid_w) {
             const auto B = fb::dim(x, 0), Lq = fb::dim(x, 1);
             const auto& re = rs->region_embeds;                 // [N, Lk, dim]
             const auto N = fb::dim(re, 0), Lk = fb::dim(re, 1);
@@ -258,7 +256,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
                 .transpose(1, 2).contiguous();
             // One region at a time, composited by the spatial masks (shared with
             // the SDXL UNet: regional_attend).
-            auto composed = regional_attend(q, k, v, rs->mask_for_seq_len(Lq.value()));  // [1,Lq,inner]
+            auto composed = regional_attend(q, k, v, rs->mask_for_seq_len(Lq));  // [1,Lq,inner]
             // ADDBASE: a FULL-IMAGE (unmasked) SDPA against the base context, blended into
             // the mask-composited regional output at base_ratio (NOT a masked region).
             if (rs->base_embeds.defined() && rs->base_ratio > 0.0f) {
@@ -755,8 +753,7 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
     auto tokens = x_embedder->forward(x5, Hp, Wp);                  // [B, Hp*Wp, D]
     // Publish the true patch grid so regional attn resizes its masks to this exact [Hp, Wp]
     // (a non-square grid can't be recovered from the scalar seq_len). No-op when not regional.
-    // (plain numbers, guarded: a regional job is the exact tier's)
-    if (auto* rs = foxburrow::current_regional_state()) rs->set_grid(Hp.value(), Wp.value());
+    if (auto* rs = foxburrow::current_regional_state()) rs->set_grid(Hp, Wp);
 
     // timestep embedding (fed sigma directly): normed sincos + adaLN-LoRA
     auto sincos = sinusoidal_timestep_embedding(sigma, model_channels_).to(cdt);   // [B, D]

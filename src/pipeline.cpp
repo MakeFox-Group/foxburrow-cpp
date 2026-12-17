@@ -1546,7 +1546,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
             if (!latent_masks.defined()) {
                 latent_masks = build_region_masks(
                     rp_parsed.regions,
-                    fb::raw_size(x_in, 2), fb::raw_size(x_in, 3),   // (regional: the exact tier)
+                    fb::dim(x_in, 2), fb::dim(x_in, 3),
                     x_in.device(), x_in.scalar_type());
                 spdlog::info("regional/latent: masks built {}", fb::sizes_text(latent_masks));
             }
@@ -1670,7 +1670,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                ? req.regional_base_ratio : 0.2f;
         }
         rstate.region_masks = build_region_masks(
-            rp_parsed.regions, H_latent.value(), W_latent.value(), device, dtype);   // (regional: exact tier)
+            rp_parsed.regions, H_latent, W_latent, device, dtype);
         spdlog::info("regional/attn: state ready — region_embeds={}, masks={}, uncond={}",
                      fb::sizes_text(rstate.region_embeds), fb::sizes_text(rstate.region_masks),
                      rstate.uncond_region_embeds.defined() ? "per-region" : "shared");

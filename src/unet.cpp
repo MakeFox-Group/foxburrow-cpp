@@ -286,7 +286,7 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     // One region at a time, composited by the spatial masks at this query grid
     // (mask: [N,1,lh,lw], lh*lw == seq_len): see regional_attend. ADDBASE is
     // applied by the caller (forward), which owns the base K/V, so no base here.
-    return regional_attend(q, k, v, state->mask_for_seq_len(seq_len.value()));
+    return regional_attend(q, k, v, state->mask_for_seq_len(seq_len));
 }
 
 torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context,

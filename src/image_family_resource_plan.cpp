@@ -65,16 +65,13 @@ void key_anima_text(plan::PlanKey& key, const PreparedAnimaText& text, bool leng
         key_schedule(key, std::string(name) + ".positive", schedule->positive);
         key_schedule(key, std::string(name) + ".negative", schedule->negative);
     }
+    // (the regions' rectangles and the base's ratio are contents: build_region_masks fills a mask at the
+    // latent's sizes whatever they are, and the base branch runs whenever a base exists)
     key.count("anima.regions", static_cast<std::int64_t>(text.regions.regions.size()))
        .flag("anima.region_negatives", text.regions.has_per_region_neg)
-       .flag("anima.region_base", !text.regions.base_prompt.empty())
-       .real("anima.region_base_ratio", text.regions.base_ratio);
-    for (std::size_t i = 0; i < text.regions.regions.size(); ++i) {
-        const auto& region = text.regions.regions[i];
-        const auto name = "anima.region." + std::to_string(i);
-        key.real(name + ".x0", region.x0).real(name + ".y0", region.y0).real(name + ".x1", region.x1)
-           .real(name + ".y1", region.y1).flag(name + ".negative", !region.negative.empty());
-    }
+       .flag("anima.region_base", !text.regions.base_prompt.empty());
+    for (std::size_t i = 0; i < text.regions.regions.size(); ++i)
+        key.flag("anima.region." + std::to_string(i) + ".negative", !text.regions.regions[i].negative.empty());
     key.count("anima.region_prompts", static_cast<std::int64_t>(text.region_prompts.size()));
     for (std::size_t i = 0; i < text.region_prompts.size(); ++i)
         key.count("anima.region_prompt." + std::to_string(i), static_cast<std::int64_t>(text.region_prompts[i]));
@@ -254,8 +251,6 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
     const auto high = [](const AnimaStageSizes& s) {
         return plan::Shape{1, 16, s.hires_grid_h * 2, s.hires_grid_w * 2};
     };
-    const bool regional = request.prepared_host && request.prepared_host->anima_text
-        && request.prepared_host->anima_text->regional;
     ImageTemplate t;
     std::function<std::vector<plan::Shape>(const AnimaStageSizes&)> shapes = [](const AnimaStageSizes&) {
         return std::vector<plan::Shape>{};
@@ -273,7 +268,9 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
         t.templated = true;
         t.layout.picture = true;
     } else if (op == "anima_dit_sample" || op == "anima_dit_sample_hires") {
-        if (regional || real.size() != 4 || real[0].dim() != 3) return {};
+        // (regional prompting too: its region count and prompts are key fields, its masks follow the latent's
+        // symbols, its rectangles are contents)
+        if (real.size() != 4 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
         const bool is_hires = op == "anima_dit_sample_hires";
         t.templated = true;

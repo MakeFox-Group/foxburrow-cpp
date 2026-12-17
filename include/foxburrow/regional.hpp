@@ -26,6 +26,8 @@
 // pipeline pushes its state before the denoise loop and pops on exit
 // (RAII via RegionalScope).
 
+#include "foxburrow/plan_dim.hpp"
+
 #include <torch/torch.h>
 
 #include <memory>
@@ -75,15 +77,13 @@ RegionalPromptResult parse_regional_prompt(const std::string& positive,
 // in `dtype` on `device`. Renormalised so every spatial position has masks
 // summing to 1.0; pixels not covered by any region (integer rounding) get 1/N.
 //
-// feather_frac feathers the region boundaries with a separable Gaussian of
-// sigma = feather_frac * min(lat_h, lat_w). This is what makes ATTENTION-mode
-// regional a SOFT spatial influence on the cross-attn conditioning (left→A,
-// right→B, blended across a wide seam) rather than a hard image split down the
-// middle. 0 ⇒ hard binary masks (legacy). Larger ⇒ wider, gentler blend.
+// The region boundaries are feathered with a separable Gaussian of sigma = 0.12 * min(lat_h, lat_w). This is
+// what makes ATTENTION-mode regional a SOFT spatial influence on the cross-attn conditioning (left→A, right→B,
+// blended across a wide seam) rather than a hard image split down the middle. On Dims: the sides may be a
+// plan's symbols; the regions' rectangles are contents (scalars), the blur's radius a formula of the sides.
 torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
-                                 int64_t lat_h, int64_t lat_w,
-                                 torch::Device device, c10::ScalarType dtype,
-                                 float feather_frac = 0.12f);
+                                 const plan::Dim& lat_h, const plan::Dim& lat_w,
+                                 torch::Device device, c10::ScalarType dtype);
 
 // Active regional state shared by all cross-attention layers in one denoise.
 //
@@ -128,13 +128,14 @@ public:
     // resize region_masks to the EXACT grid: the cross-attn only sees a scalar seq_len, and a
     // NON-square grid (e.g. 6×23 = 138) can't be recovered from that scalar by uniform-downscale
     // guessing. 0 ⇒ not published (e.g. SDXL) → fall back to the square-ish k-heuristic.
-    int64_t grid_h = 0, grid_w = 0;
-    void set_grid(int64_t h, int64_t w) { grid_h = h; grid_w = w; }
+    plan::Dim grid_h, grid_w;
+    bool grid_published = false;
+    void set_grid(const plan::Dim& h, const plan::Dim& w) { grid_h = h; grid_w = w; grid_published = true; }
 
     // Get the per-region mask resized for an attention layer at the given
     // sequence length (lat_h × lat_w → some lh × lw such that lh*lw == seq_len).
     // The result is [N, 1, lh, lw], renormalised. Cached.
-    torch::Tensor mask_for_seq_len(int64_t seq_len);
+    torch::Tensor mask_for_seq_len(const plan::Dim& seq_len);
 
 private:
     struct CachedMask { int64_t seq_len; torch::Tensor mask; };

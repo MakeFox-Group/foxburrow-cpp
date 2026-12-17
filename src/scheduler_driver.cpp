@@ -50,6 +50,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
+#include <string>
+#include <utility>
 
 namespace foxburrow {
 
@@ -1447,18 +1449,28 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             } else {
                 // (held only for cards that refuse the job now and whose background replays threw: said once,
                 // so the stage's wait is not silent)
-                if (build.cards.empty() && !std::exchange(build.held_for_refusing_noted, true)) {
-                    std::string cards;
-                    for (const int cuda : build.background_failed)
-                        if (may_take(cuda)) cards += (cards.empty() ? "" : ",") + std::to_string(cuda);
-                    spdlog::warn("[plan] stage={}: every card that takes it now is given up ({}); it waits for "
-                                 "a card that refuses it now, whose background replay threw: cuda {}",
-                                 id, build.error, cards);
+                // (not on a pass whose ask did not reach every card: what holds it is not known then)
+                if (build.cards.empty() && !unfinished.count(id) && !std::exchange(build.held_for_refusing_noted, true)) {
+                    std::string refusing_cards, defragging_cards;
+                    const auto in = [&](const auto& seen, int cuda) {
+                        const auto found = seen.find(id);
+                        return found != seen.end() && found->second.count(cuda) > 0;
+                    };
+                    for (const int cuda : build.background_failed) {
+                        auto& list = in(passing, cuda) ? defragging_cards : refusing_cards;
+                        if (in(passing, cuda) || in(refusing, cuda) || in(accepting, cuda))
+                            list += (list.empty() ? "" : ",") + std::to_string(cuda);
+                    }
+                    spdlog::warn("[plan] stage={}: every card that takes it now is given up ({}); it waits for cards "
+                                 "whose background replays threw: refusing it now cuda [{}], defragging cuda [{}]",
+                                 id, build.error, refusing_cards, defragging_cards);
                 }
                 status.given_up.emplace(id, build.given_up);
             }
             continue;
         }
+        // (a card back to take it: a later hold is said again)
+        if (!build.cards.empty()) build.held_for_refusing_noted = false;
         // A replay that threw is asked again by the next pass, and the stage
         // is not placed without it. With none of its replays still running,
         // nothing else would bring that pass about.
@@ -1564,6 +1576,8 @@ void SchedulerDriver::plan_worker() {
         auto& from = ran_background ? plan_background_queue_ : plan_queue_;
         auto task = std::move(from.front());
         from.pop_front();
+        // (more the gate allows: the next idle worker, so the wakes chain as wide as it allows)
+        if (ran_background && background_may_run_locked()) plan_cv_.notify_one();
         lock.unlock();
         if (!task.detached.empty()) {
             // A composite's build (build_detached): its answers into the plan cache, its book kept for the

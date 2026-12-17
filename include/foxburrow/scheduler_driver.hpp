@@ -265,7 +265,8 @@ private:
         // can tell "won't fit anywhere" from "not plannable yet") and threw. Never given up for that, never
         // waited for: asked again once the card takes the job, as an ordinary replay.
         std::unordered_set<int> background_failed;
-        // The stage's wait for such cards alone, every card that takes it given up, was said (once a build).
+        // The stage's wait for such cards alone, every card that takes it given up, was said (once a hold: reset
+        // when a card is back to take it).
         bool held_for_refusing_noted = false;
         // cuda index -> the replay (PlanTask::id) queued or running on that
         // card for this build. A replay that returns and is not the one named

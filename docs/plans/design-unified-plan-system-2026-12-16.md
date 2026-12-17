@@ -129,8 +129,23 @@ Rules for this list (owner, 2026-12-16):
     - LOW text_embed once scaling: correct as written (each repeated forward re-runs its whole traced
       plan; the embedder has no once-work).
     - NIT missing-text sentinel: -1 everywhere. NIT CMake: FATAL_ERROR when CUB_VERSION is not found.
-  - [ ] **P1c** SDXL CLIP (sdxl_resource_plan.cpp:602) is a hand-written ResourceLiveness simulation on the
+  - [x] **P1c** SDXL CLIP (sdxl_resource_plan.cpp:602) is a hand-written ResourceLiveness simulation on the
     exact tier: moved onto the traced encoder on Dims, templated (chunks per prompt C a symbol, §7).
+    WRITTEN 12-17 (f875c00e groundwork, next commit the plan): the plan traces the stage's own code,
+    encode_prepared_prompt (exported to sdxl_pipeline.hpp), over shape-only CLIP-L/CLIP-G modules bound to
+    the prepared masters by the loader's restore_module_from_host (make_sdxl_clip_shape; a master that does
+    not match its module throws). Weights: the restore's live bytes (resident), resident_module_bytes on
+    Meta (upload), per-layer module_layout/upload for the streamed alternatives (a chunk streams CLIP-L
+    layers 0..10 and all 32 CLIP-G layers: forward(return_layer = -2)). The finite check moved INTO
+    encode_prepared_prompt (its flag traced; the kernel and read skipped on Meta). apply_emphasis on Meta
+    runs every device op and reads no value (the rescale branch: the larger). ClipStorageTrace (≈200 lines)
+    deleted.
+    DEVIATION, decided: the chunk count stays a key count, not a symbol. The encode is a host loop over
+    chunks, and each chunk's override and token-row flags are already per-chunk key entries (they pick
+    code: the override tensors, the row-sum readback), so a symbolic C could never vary under one key.
+    The template has no symbol; it is reused across all texts of one structure (the key never holds text).
+    DUPLICATION converted in the same pass: Weights::bytes_under(prefix) replaces four hand loops (MOSS
+    master_bytes deleted, MOSS streamed DiT, Anima blocks, SDXL UNet upload).
   - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the
     exact tier: onto the traced Qwen3/T5 encoders (Qwen3 is on Dims already), templated (tokens a symbol).
   - [ ] **P1e** LTX text encode (ltx_resource_plan.cpp:284 default) is exact: templated with the context

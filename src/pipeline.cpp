@@ -587,6 +587,14 @@ EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
     auto seq_l = torch::cat(l_pieces, /*dim=*/1);   // [1, 77N, 768]
     auto seq_g = torch::cat(g_pieces, /*dim=*/1);   // [1, 77N, 1280]
     auto seq   = torch::cat({seq_l, seq_g}, /*dim=*/-1);  // [1, 77N, 2048]
+    // The finite check, at the point of production (a plan's trace allocates its flag and reads nothing).
+    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(), seq.options().dtype(torch::kInt32));
+    if (!seq.is_meta()) {
+        fp8::nan_flag_first(seq, 0, first_bad);
+        fp8::nan_flag_first(first_pooled, 0, first_bad);
+        if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
+            throw NonFiniteConditioning("text encoder produced nonfinite conditioning");
+    }
     return {seq, first_pooled, N};
 }
 
@@ -2555,12 +2563,6 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     begin_stream(clip_g, clip_g->transformer->resblocks, "transformer.resblocks.");
     for (const auto& [text, chunks] : req.prepared_prompts->by_text) {
         const auto side = encode_prepared_prompt(clip_l, clip_g, chunks, device());
-        auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
-            side.sequence.options().dtype(torch::kInt32));
-        fp8::nan_flag_first(side.sequence, 0, first_bad);
-        fp8::nan_flag_first(side.pooled, 0, first_bad);
-        if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
-            throw NonFiniteConditioning("text encoder produced nonfinite conditioning");
         out.by_text.emplace(text, EncodedPrompt{
             side.sequence.detach().cpu(), side.pooled.detach().cpu(), side.num_chunks});
     }

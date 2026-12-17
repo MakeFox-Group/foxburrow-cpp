@@ -29,6 +29,11 @@
 #include "foxburrow/aggregate_fields.hpp"
 #include "foxburrow/regional.hpp"
 #include "foxburrow/tokenization.hpp"
+#include "foxburrow/sdxl_pipeline.hpp"
+#include "foxburrow/clip_l.hpp"
+#include "foxburrow/clip_g.hpp"
+#include "foxburrow/module_bytes.hpp"
+#include "foxburrow/weights.hpp"
 
 #include <ATen/Context.h>
 
@@ -50,7 +55,6 @@
 namespace foxburrow {
 namespace {
 using Shape = std::vector<std::int64_t>;
-using PlannedValue = ResourceLiveness::Value;
 
 struct SdxlVaeShape {
     AutoencoderKL model;
@@ -344,228 +348,32 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
 }
 
 namespace {
-class ClipStorageTrace {
-public:
-    std::size_t block_resident_bytes = 0, block_initial_upload = 0, block_stage_upload = 0;
-    ClipStorageTrace(StageResourcePlan& plan, const PreparedSdxlWeights& prepared)
-        : plan(plan), dtype(prepared.inference_dtype),
-          left(*prepared.checkpoint->clip_l), right(*prepared.checkpoint->clip_g) {
-        register_clip(false);
-        register_clip(true);
-    }
-    ResourceLiveness memory{true};
-    // (the work counted as operator uses, fb::count_work, under the MetaOperatorPlanningScope of `plan`)
-    PlannedValue pointwise(const PlannedValue& input) {
-        fb::count_work(plan::product(input.shape), 1);
-        return memory.like(input);
-    }
-    PlannedValue norm(const PlannedValue& input, const Weights&, const std::string&) {
-        auto result = memory.like(input);
-        const auto rows = input.shape[0] * input.shape[1];
-        const auto mean = memory.tensor({rows}, c10::kFloat);
-        const auto rstd = memory.tensor({rows}, c10::kFloat);
-        fb::count_work(plan::product(input.shape) * 8, 1);
-        return result;
-    }
-    PlannedValue linear(const PlannedValue& input, const Weights& weights, const std::string& name,
-                         bool fused = false) {
-        const auto& shape = weight(weights, name + (fused ? "_weight" : ".weight"));
-        if (shape.size() != 2 || shape[1] != input.shape.back().traced_value())
-            throw std::logic_error("CLIP linear representation mismatch: " + name);
-        auto out_shape = input.shape;
-        out_shape.back() = plan::Dim(shape[0]);
-        auto output = memory.tensor(out_shape, dtype);
-        fb::count_work(plan::product(out_shape) * (shape[1] * 2), 1);
-        return output;
-    }
-    PlannedValue attention(const PlannedValue& input, const Weights& weights,
-                           const std::string& name, bool g) {
-        const auto hidden = input.shape.back().traced_value();
-        const auto heads = hidden / 64;
-        PlannedValue fused, q, k, v;
-        if (g) {
-            fused = linear(input, weights, name + ".in_proj", true);
-            q = memory.like(input); k = memory.like(input); v = memory.like(input);
-        } else {
-            q = linear(input, weights, name + ".q_proj");
-            k = linear(input, weights, name + ".k_proj");
-            v = linear(input, weights, name + ".v_proj");
-        }
-        AttentionGeometry geometry;   // (its flags; the sizes are the use's)
-        geometry.dtype = dtype; geometry.causal = true;
-        // (the "attention" use, its output [1, H, T, 64] the size of the input, its storage held through the call)
-        const plan::Shape heads_major{1, heads, input.shape[1], 64};
-        auto output = simulated_attention(memory, geometry, heads_major, heads_major, heads_major);
-        output = memory.reshape(output, input.shape);
-        output = memory.like(output); // transpose then contiguous
-        return linear(output, weights, name + ".out_proj");
-    }
-    PlannedValue mlp(const PlannedValue& input, const Weights& weights, const std::string& name, bool g) {
-        auto h = linear(input, weights, name + (g ? ".c_fc" : ".fc1"));
-        if (g) h = pointwise(h);
-        else h = pointwise(pointwise(pointwise(h))); // h * sigmoid(1.702*h)
-        return linear(h, weights, name + (g ? ".c_proj" : ".fc2"));
-    }
-    PlannedValue layer(const PlannedValue& input, const Weights& weights, const std::string& name, bool g) {
-        auto h = pointwise(attention(norm(input, weights, name + (g ? ".ln_1" : ".layer_norm1")), weights, name + (g ? ".attn" : ".self_attn"), g));
-        h = pointwise(mlp(norm(h, weights, name + (g ? ".ln_2" : ".layer_norm2")), weights, name + ".mlp", g));
-        return h;
-    }
-    // `overridden`: the chunk puts textual-inversion vectors in place of some
-    // token embeddings (pipeline.cpp chunk_override): two more tensors that
-    // live for the whole pass, and a multiply and an add on the embeddings.
-    std::pair<PlannedValue, PlannedValue> encode(bool g, std::int64_t tokens, bool overridden) {
-        const auto& weights = g ? right : left;
-        const auto& embedding = weight(weights, g ? "token_embedding.weight" : "embeddings.token_embedding.weight");
-        const auto hidden = embedding[1];
-        const auto ids = memory.tensor({1, tokens}, c10::kLong);
-        PlannedValue keep, replace;
-        if (overridden) {
-            keep = memory.tensor({1, tokens, 1}, dtype);
-            replace = memory.tensor({1, tokens, hidden}, dtype);
-        }
-        PlannedValue positions;
-        if (!g) positions = memory.tensor({tokens}, c10::kLong);
-        auto x = memory.tensor({1, tokens, hidden}, dtype);
-        if (overridden) x = pointwise(pointwise(x));
-        if (g) x = pointwise(x);
-        else {
-            const auto pos_embed = memory.like(x);
-            x = pointwise(x);
-        }
-        auto h = x;
-        if (!g) x = {};
-        PlannedValue sequence;
-        const auto layers = g ? right_layers : left_layers - 1;
-        for (int layer_index = 0; layer_index < layers; ++layer_index) {
-            block_stage_upload = checked_resource_add(block_stage_upload,
-                layer_uploads[g ? 1 : 0].at(layer_index));
-            const auto name = (g ? "transformer.resblocks." : "encoder.layers.") + std::to_string(layer_index);
-            h = layer(h, weights, name, g);
-            if (g && layer_index + 1 == right_layers - 1) sequence = h;
-        }
-        if (!g) return {h, {}};
-        const auto last = norm(h, weights, "ln_final");
-        // One 77-token argmax row uses a single native block, no global
-        // reduction staging; both index tensors and selected EOS row remain.
-        const auto eos = memory.tensor({1}, c10::kLong);
-        const auto batch = memory.tensor({1}, c10::kLong);
-        const auto selected = memory.tensor({1, hidden}, dtype);
-        const auto pooled = memory.like(selected);
-        fb::count_work(plan::Dim(hidden * hidden * 2), 1);
-        return {sequence, pooled};
-    }
-    PlannedValue emphasis(const PlannedValue& input, bool token_rows) {
-        const auto weights = memory.tensor({input.shape[1]}, c10::kFloat);
-        const auto fp32 = memory.cast(input, c10::kFloat);
-        const auto reduce = [&] {
-            const auto scalar = memory.tensor({}, c10::kFloat);
-            simulated_reduction(memory, input.shape, -1, c10::kFloat);
-        };
-        reduce();
-        auto weighted = pointwise(fp32);
-        reduce();
-        if (token_rows) {
-            // The token rows' sums (apply_emphasis reads them on the host).
-            const auto rows = memory.tensor({input.shape[0], input.shape[1]}, c10::kFloat);
-            simulated_reduction(memory, input.shape, 2, c10::kFloat);
-        }
-        weighted = pointwise(weighted);
-        if (dtype == c10::kHalf) {
-            const auto mask = memory.tensor(input.shape, c10::kBool);
-            weighted = pointwise(pointwise(weighted));
-        }
-        return memory.cast(weighted, input.dtype);
-    }
-    void prompt(const PreparedSdxlPrompt& prepared) {
-        std::vector<PlannedValue> left_pieces, right_pieces;
-        PlannedValue pooled;
-        std::int64_t tokens = 0;
-        for (std::size_t i = 0; i < prepared.clip_l.size(); ++i) {
-            const auto count = static_cast<std::int64_t>(prepared.clip_l[i].tokens.size());
-            if (count != 77 || prepared.clip_g[i].tokens.size() != static_cast<std::size_t>(count))
-                throw std::logic_error("CLIP prepared chunk differs from positional embedding geometry");
-            auto l = encode(false, count, !prepared.clip_l[i].overrides.empty()).first;
-            auto [g, p] = encode(true, count, !prepared.clip_g[i].overrides.empty());
-            l = emphasis(l, emphasis_reads_token_rows(prepared.clip_l[i].weights));
-            g = emphasis(g, emphasis_reads_token_rows(prepared.clip_g[i].weights));
-            left_pieces.push_back(l); right_pieces.push_back(g);
-            if (!i) pooled = p;
-            tokens += count;
-        }
-        const auto left_cat = memory.tensor({1, tokens, 768}, dtype);
-        const auto right_cat = memory.tensor({1, tokens, 1280}, dtype);
-        const auto sequence = memory.tensor({1, tokens, 2048}, dtype);
-        memory.scratch(aligned_device_tensor_bytes(sizeof(std::int32_t)));
-    }
-private:
-    Shape weight(const Weights& weights, const std::string& name) const {
-        const auto* tensor = weights.get(name);
-        if (!tensor || !tensor->defined()) throw std::logic_error("CLIP prepared tensor missing: " + name);
-        return tensor->sizes().vec();
-    }
-    void add(const Weights& weights, const std::string& name) {
-        const auto shape = weight(weights, name);
-        const auto bytes = ResourceLiveness::bytes(shape, dtype);
-        plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
-            aligned_device_tensor_bytes(bytes));
-        plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, bytes);
-    }
-    void affine(const Weights& weights, const std::string& name) {
-        add(weights, name + ".weight"); add(weights, name + ".bias");
-    }
-    void register_clip(bool g) {
-        const auto& weights = g ? right : left;
-        if (g) {
-            add(weights, "token_embedding.weight"); add(weights, "positional_embedding");
-            add(weights, "text_projection"); affine(weights, "ln_final");
-        } else {
-            add(weights, "embeddings.token_embedding.weight");
-            add(weights, "embeddings.position_embedding.weight");
-            affine(weights, "final_layer_norm");
-        }
-        int count = 0;
-        for (;; ++count) {
-            const auto name = (g ? "transformer.resblocks." : "encoder.layers.") + std::to_string(count);
-            const auto probe = name + (g ? ".attn.in_proj_weight" : ".self_attn.q_proj.weight");
-            if (!weights.get(probe)) break;
-            const auto before_resident = plan.resident_weights_bytes;
-            const auto before_upload = plan.initial_h2d_bytes;
-            if (g) {
-                add(weights, probe); add(weights, name + ".attn.in_proj_bias");
-                affine(weights, name + ".attn.out_proj");
-                affine(weights, name + ".ln_1"); affine(weights, name + ".ln_2");
-                affine(weights, name + ".mlp.c_fc"); affine(weights, name + ".mlp.c_proj");
-            } else {
-                for (const auto* projection : {"q_proj", "k_proj", "v_proj", "out_proj"})
-                    affine(weights, name + ".self_attn." + projection);
-                affine(weights, name + ".layer_norm1"); affine(weights, name + ".layer_norm2");
-                affine(weights, name + ".mlp.fc1"); affine(weights, name + ".mlp.fc2");
-            }
-            block_resident_bytes = checked_resource_add(block_resident_bytes,
-                plan.resident_weights_bytes - before_resident);
-            const auto upload = plan.initial_h2d_bytes - before_upload;
-            block_initial_upload = checked_resource_add(block_initial_upload, upload);
-            layer_uploads[g ? 1 : 0].push_back(upload);
-        }
-        if (count != (g ? 32 : 12)) throw std::logic_error("CLIP prepared layer count differs from executable architecture");
-        if (g) right_layers = count; else left_layers = count;
-    }
-    StageResourcePlan& plan;
-    c10::ScalarType dtype;
-    const Weights& left;
-    const Weights& right;
-    int left_layers = 0, right_layers = 0;
-    std::vector<std::size_t> layer_uploads[2];
+// The two SDXL text encoders, shape-only on Meta, bound to the prepared masters' tensors as the loader binds them
+// (restore_module_from_host): the modules the text stage runs.
+struct SdxlClipShape {
+    CLIPLEncoder left{nullptr};
+    CLIPGEncoder right{nullptr};
 };
+SdxlClipShape make_sdxl_clip_shape(const PreparedSdxlWeights& prepared) {
+    ShapeModuleConstructionScope shape;
+    SdxlClipShape result{CLIPLEncoder(), CLIPGEncoder()};
+    const auto restore = [&](torch::nn::Module& module, const Weights& master, const char* name) {
+        const auto loaded = restore_module_from_host(module, master, torch::kMeta, prepared.inference_dtype);
+        if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
+            throw std::logic_error(std::string("SDXL ") + name + " master does not match its module");
+    };
+    restore(*result.left, *prepared.checkpoint->clip_l, "CLIP-L");
+    restore(*result.right, *prepared.checkpoint->clip_g, "CLIP-G");
+    return result;
+}
 }
 
 std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeights& prepared,
     const PreparedSdxlPrompts& prompts, const Gpu& card, const std::vector<ContentKey>& components) {
     if (!prepared.checkpoint || !prepared.checkpoint->clip_l || !prepared.checkpoint->clip_g)
         throw std::logic_error("CLIP resource plan preceded host weights");
-    plan::PlanRequest request{plan::PlanKey("sdxl", "text_encode", card.cuda_index(),
-                                            fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()))};
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    plan::PlanRequest request{plan::PlanKey("sdxl", "text_encode", card.cuda_index(), workspace)};
     std::deque<StageResourcePlan> traced;   // (the trace's plan: its draft points at it until plan_stage returns)
     auto& key = request.key;
     // The encoders' layouts and dtype, whether the stack is baked, which alternatives exist, and the prompts'
@@ -598,8 +406,9 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
                    .flag(chunk + ".g_rows", emphasis_reads_token_rows(prompt.clip_g[i].weights));
         }
     }
-    // (a hand-written simulation, not a trace: the exact tier, until §9 moves it onto the traced encoder)
-    request.templated = false;
+    // Templated: every chunk is 77 tokens, so the key's structure fixes every size (no symbol).
+    request.templated = true;
+    request.alignment = 512;
     request.finish = [&](std::vector<StageResourcePlan>& plans) {
         for (auto& plan : plans) {
             plan.retained_components = components;
@@ -607,42 +416,73 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         }
     };
     request.trace = [&](std::span<const plan::Dim>) {
+        const auto dtype = prepared.inference_dtype;
         auto& plan = traced.emplace_back();
-        plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(prepared.inference_dtype));
-        ClipStorageTrace trace(plan, prepared);
-        {
-            // (its library operators and work as operator uses of `plan`: a hand-written plan's, §5.3)
-            MetaOperatorPlanningScope operators(card.cuda_index(), plan, static_cast<std::size_t>(INT64_MAX));
-            for (const auto& [text, prompt] : prompts.by_text) { (void)text; trace.prompt(prompt); }
-        }
-        trace.memory.finish(plan, 0);   // (the conditioning is counted in the activation)
+        plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(dtype));
         plan.complete = prepared.baked || prepared.stack.empty();
-        std::vector<plan::PlanDraft> alternatives;
-        // Resident unless the INI opts in to streaming (see the VAE note above).
-        if (!streamed) { alternatives.push_back(plan::PlanDraft{plan}); return alternatives; }
+        // The weights: the restored modules' storage (constant work of the key's layouts, measured in its own
+        // scope, never the stage's trace or pool), and the streamed alternatives' blocks. A chunk streams the
+        // CLIP-L layers its penultimate output needs (all but the last) and every CLIP-G layer (the pooled
+        // output reads the final one): the encoders' forward(return_layer = -2).
+        std::size_t block_resident = 0, block_upload = 0, chunk_upload = 0;
         ModuleLayout left_layer, right_layer;
         {
-            ShapeModuleConstructionScope shape;
-            // One representative layer per fixed SDXL encoder architecture; do
-            // not construct both complete encoders on the scheduler's CPU path.
-            CLIPLEncoderLayer l(768, 12, 3072);
-            CLIPGResBlock g(1280, 20, 5120);
-            left_layer = module_layout(*l, prepared.inference_dtype);
-            right_layer = module_layout(*g, prepared.inference_dtype);
+            const plan::PlanTracePause untraced;
+            MetaAllocationTraceScope weights(512);
+            auto shape = make_sdxl_clip_shape(prepared);
+            plan.resident_weights_bytes = weights.live_bytes();
+            plan.initial_h2d_bytes = checked_resource_add(resident_module_bytes(*shape.left, torch::kMeta),
+                                                          resident_module_bytes(*shape.right, torch::kMeta));
+            const auto blocks = [&](torch::nn::ModuleList& layers, std::size_t streamed) {
+                for (std::size_t i = 0; i < layers->size(); ++i) {
+                    const auto upload = resident_module_bytes(*layers[i], torch::kMeta);
+                    block_resident = checked_resource_add(block_resident, module_layout(*layers[i], dtype).bytes);
+                    block_upload = checked_resource_add(block_upload, upload);
+                    if (i < streamed) chunk_upload = checked_resource_add(chunk_upload, upload);
+                }
+            };
+            auto& left_layers = shape.left->encoder->layers;
+            auto& right_layers = shape.right->transformer->resblocks;
+            blocks(left_layers, left_layers->size() - 1);
+            blocks(right_layers, right_layers->size());
+            left_layer = module_layout(*left_layers[0], dtype);
+            right_layer = module_layout(*right_layers[0], dtype);
         }
+        // The stage's encode, traced: every prompt's chunks through both encoders, the emphasis and the finite
+        // check, each prompt's conditioning copied to the host as it finishes (none stays on the card).
+        SdxlClipShape encoders;
+        {
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
+            encoders = make_sdxl_clip_shape(prepared);
+        }
+        std::size_t chunks = 0;
+        MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
+        MetaAllocationTraceScope trace(512, true);
+        for (const auto& [text, prompt] : prompts.by_text) {
+            (void)text;
+            (void)encode_prepared_prompt(encoders.left, encoders.right, prompt, torch::Device(torch::kMeta));
+            chunks += prompt.clip_l.size();
+        }
+        auto draft = fb::draft_of(plan);
+        fb::finish_trace(draft, trace, {});
+        std::vector<plan::PlanDraft> alternatives;
+        // Resident unless the INI opts in to streaming (see the VAE note above).
+        if (!streamed) { alternatives.push_back(std::move(draft)); return alternatives; }
         for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
-            auto copy = plan;
-            copy.streamed = true;
-            copy.prefetch_depth = depth;
-            copy.representation += ":stream=" + std::to_string(depth);
-            copy.resident_weights_bytes -= trace.block_resident_bytes;
-            copy.initial_h2d_bytes -= trace.block_initial_upload;
-            copy.h2d_bytes_per_forward = trace.block_stage_upload;
-            copy.streaming_layouts = {{"clip-l-layer", left_layer.hash, left_layer.bytes},
-                                      {"clip-g-layer", right_layer.hash, right_layer.bytes}};
-            copy.streaming_ring_bytes = checked_resource_mul(
+            auto copy = draft;
+            auto& p = copy.plan;
+            p.streamed = true;
+            p.prefetch_depth = depth;
+            p.representation += ":stream=" + std::to_string(depth);
+            p.resident_weights_bytes -= block_resident;
+            p.initial_h2d_bytes -= block_upload;
+            p.h2d_bytes_per_forward = checked_resource_mul(chunk_upload, chunks);
+            p.streaming_layouts = {{"clip-l-layer", left_layer.hash, left_layer.bytes},
+                                   {"clip-g-layer", right_layer.hash, right_layer.bytes}};
+            p.streaming_ring_bytes = checked_resource_mul(
                 checked_resource_add(left_layer.bytes, right_layer.bytes), static_cast<std::size_t>(depth + 1));
-            alternatives.push_back(plan::PlanDraft{std::move(copy)});
+            alternatives.push_back(std::move(copy));
         }
         return alternatives;
     };

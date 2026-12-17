@@ -927,6 +927,12 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   KEPT: bound_free's "middle frees head at distance >= recorded middle" pin. With skips the recorded middle
   is short, so some loops pin and their key goes exact. That is the safe answer, because the skipped
   passes' frees cannot be checked.
+- 12-16 18:36 OPEN: glucose's SIGTERM hung for the full 600 s stop timeout. SchedulerDriver::stop joined
+  the tick thread, which was inside Scheduler::place -> score_and_pick -> Stage::resource_plans_for_inputs
+  -> upscaler_resource_plans -> rrdbnet_tiled_forward, a template trace running every tile group (the old
+  binary, before a56eafcd). Two faults: (1) fixed by a56eafcd (traces skip settled passes); (2) still
+  open: placement replayed a plan on the scheduler thread, where the plan workers should have built it.
+  Find which cache key missed between the worker's build and placement.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

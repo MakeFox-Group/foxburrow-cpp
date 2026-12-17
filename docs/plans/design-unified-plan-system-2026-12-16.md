@@ -598,6 +598,13 @@ Rules for this list (owner, 2026-12-16):
   2,061 ms at startup). FIX WRITTEN: the sweep visits each side's extremes and eight values across its range
   first (the other side 1), then the rest; the same grids and seat (each field's largest over all), with
   the verification covered after about 16 traces. Verify both with the next run.
+  ROUND 26 (12-17, build 26, every key cold, per op from the log's eval_ms): SDXL vae_decode n=183 p50 0.16
+  p99 0.47; vae_encode n=28 p99 0.30; denoise_hires n=4 p99 0.90; text_encode n=2 0.77; denoise_base n=6
+  p50 1.75 max 2.68; MOSS DiT n=4 p99 1.14, text 0.90, init latent 0.02; Anima DiT n=1 0.20, Anima text n=1
+  2.28 (one cold first evaluation; its layer stack is already a plan repeat through run_blocks, so the
+  "layers as repeats" NEXT above is done). Over the bar only at n <= 6 on cold first evaluations (the
+  idle-clock effect P4h measured, ~2.5x). The bar is judged at p99 over prod traffic: glucose's GET /plan
+  per-op histograms once it serves prod (owner, 12-17: "real prod traffic will test it").
   AUDIT 16 (12-17, Sonnet; e540b37a, c0a4244b): no HIGH/MEDIUM. Fixed: argmax with no dim and keepdim
   (6eb5bc2b, before the report); the largest grid's tie broken by its rows-then-columns rank, so the seat's
   first-forward picture is the old one whatever the visit order. Kept: preparation of variants that did not

@@ -894,6 +894,13 @@ Rules for this list (owner, 2026-12-16):
   (every window current when read: a pass reads its own at its end); loop reach per node built once by
   PlanVariant::index; recordings kept as a stack whose storage is reused and transitions overwritten in
   place (swapping buffers with the recording); one values buffer a thread (zeroed each evaluation).
+  AUDIT 39 (c4c4710c, 6a265ccf): no HIGH/MEDIUM. Proven: every attach is idempotent so the dedup leaves the
+  plan lists and order unchanged, alike uses differing in serves(k) still attach once per draft; the folded
+  windows equal the old every-window maxima at every reader (capture, excursion, skip, apply; nothing reads
+  a root window); loop_reach_ equals the old reach (a loop node lives at one depth); every Recording and
+  Transition field is reset or swapped; nothing nests evaluate on a thread. LOW fixed (96a7be22, after
+  round 17's compile: no behaviour change): one attached buffer an evaluation, index's loop walk .at()-checked,
+  the values buffer's non-re-entrancy written at it.
 
 #### B. Keys marked exact-only (each a lost template)
 

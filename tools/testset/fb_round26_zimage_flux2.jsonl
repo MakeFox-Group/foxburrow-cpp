@@ -1,0 +1,4 @@
+{"_case": "zimage", "cfg": 1.0, "height": 512, "kind": "generate", "model": "z_image_turbo_bf16", "prompt": "a red fox walking through tall grass at dusk, soft wind, warm", "sampler": "Euler A", "seed": 700091, "steps": 2, "width": 512}
+{"_case": "zimage", "cfg": 1.0, "height": 768, "kind": "generate", "model": "z_image_turbo_bf16", "prompt": "a red fox walking through tall grass at dusk, soft wind, warm", "sampler": "Euler A", "seed": 700092, "steps": 2, "width": 640}
+{"_case": "flux2", "cfg": 1.0, "height": 512, "kind": "generate", "model": "flux-2-klein-9b-kv", "prompt": "a red fox walking through tall grass at dusk, soft wind, warm", "sampler": "Euler A", "seed": 700093, "steps": 2, "width": 512}
+{"_case": "flux2", "cfg": 1.0, "height": 1024, "kind": "generate", "model": "flux-2-klein-9b-kv", "prompt": "a red fox walking through tall grass at dusk, soft wind, warm", "sampler": "Euler A", "seed": 700094, "steps": 2, "width": 768}

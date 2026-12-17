@@ -13,6 +13,10 @@
 #include <span>
 #include <vector>
 
+namespace foxburrow::gemma4 {
+struct ExpertScratch;   // gemma4_gemv.hpp
+}
+
 namespace foxburrow::gemma4::ops {
 
 // RMSNorm in fp32, the weight multiplied directly (not 1 + w); no weight for
@@ -55,8 +59,10 @@ torch::Tensor dense_mlp(const Layer& layer, const torch::Tensor& m, bool fast = 
 // (attention_tail's r), for the fast few-token router. `live` (int32 [1] on
 // the card): a captured step's real tokens, the rest padding the few-token
 // experts skip (int4_experts).
+// (`scratch`: an engine lane's, ExpertScratch in gemma4_gemv.hpp; null: made per call)
 torch::Tensor routed_experts(const Weights& w, const Layer& layer, const torch::Tensor& residual, const torch::Tensor& u,
-                             bool fast = false, const torch::Tensor& routed = {}, const torch::Tensor& live = {});
+                             bool fast = false, const torch::Tensor& routed = {}, const torch::Tensor& live = {},
+                             const ExpertScratch* scratch = nullptr);
 
 // Soft-capped fp32 logits for hidden states [T, hidden] after the final norm.
 torch::Tensor logits(const Weights& w, const torch::Tensor& hidden);

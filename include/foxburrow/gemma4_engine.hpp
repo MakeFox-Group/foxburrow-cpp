@@ -11,6 +11,7 @@
 // next prompt chunk of sequences still reading their prompt; a chunk never
 // splits an image's tokens. Logits are taken only where a token is sampled.
 
+#include "foxburrow/gemma4_gemv.hpp"   // ExpertScratch
 #include "foxburrow/gemma4_grammar.hpp"
 #include "foxburrow/gemma4_kv.hpp"
 #include "foxburrow/gemma4_kv_host.hpp"
@@ -286,7 +287,15 @@ private:
         // most (prompt_key_scratch): the prompt lane's; a decode step forms
         // none.
         torch::Tensor prompt_keys;
+        // Its steps' routed-expert pairs (expert_scratch), at its largest
+        // step's (prompt: max_step_tokens; decode: every slot with its longest
+        // draft); none on a lane whose steps never take the grouped path.
+        std::optional<ExpertScratch> experts;
     };
+    // The most tokens one step on the prompt lane reads: its budget
+    // (step_tokens), and the rest of the one image a chunk's budget ends
+    // inside, which is read whole (an image is at most kMaxSoftTokens).
+    std::int64_t max_step_tokens() const;
     Lane decode_lane_, prompt_lane_;
     at::cuda::CUDAEvent decoded_{cudaEventDisableTiming};
 

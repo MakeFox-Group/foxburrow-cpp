@@ -3,6 +3,7 @@
 #include "foxburrow/gemma4_attention.hpp"
 #include "foxburrow/gemma4_fused.hpp"
 #include "foxburrow/gemma4_gemv.hpp"
+#include "foxburrow/gemma4_vision.hpp"   // kMaxSoftTokens
 #include "foxburrow/gemma4_ops.hpp"
 #include "foxburrow/gemma4_sample.hpp"
 #include "foxburrow/vmm_space.hpp"
@@ -430,6 +431,13 @@ Engine::~Engine() {
     if (thread_.joinable()) thread_.join();
 }
 
+std::int64_t Engine::max_step_tokens() const {
+    // (a chunk never cuts an image: the one its budget ends inside is read whole, at most kMaxSoftTokens - 1
+    // past the budget; with no vision projection no image comes)
+    const std::int64_t past = w_.vision_projection.defined() ? kMaxSoftTokens - 1 : 0;
+    return std::min(config_.context, config_.step_tokens + past);
+}
+
 std::vector<std::int64_t> Engine::image_rows(const GenerationRequest& request) {
     // Embedding rows exist only for the images that came with data, in prompt order.
     std::vector<bool> by_reference(request.images.size(), false);
@@ -440,6 +448,10 @@ std::vector<std::int64_t> Engine::image_rows(const GenerationRequest& request) {
     std::vector<std::int64_t> image_row;
     std::int64_t rows = 0;
     for (std::size_t k = 0; k < request.images.size(); ++k) {
+        // (an image's span bounds a step's tokens: max_step_tokens)
+        if (request.images[k].length < 1 || request.images[k].length > kMaxSoftTokens)
+            throw std::invalid_argument("gemma4 engine: an image of " + std::to_string(request.images[k].length)
+                                        + " soft tokens (1 to " + std::to_string(kMaxSoftTokens) + ")");
         image_row.push_back(by_reference[k] ? -1 : rows);
         if (!by_reference[k]) rows += request.images[k].length;
     }
@@ -921,10 +933,20 @@ void Engine::loop() {
     make_lane(decode_lane_, true);
     make_lane(prompt_lane_, false);
     {
-        // (made once at its largest, so prompt steps never ask the allocator for a size of their own; counted
-        // in the working set the service measures, as the per-step buffer's peak was)
-        const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
-        prompt_lane_.prompt_keys = prompt_key_scratch(config_.context, device);
+        // (made once at their largest, so no step asks the allocator for a size of its own; counted in the
+        // working set the service measures, as the per-step buffers' peaks were)
+        const auto& c = w_.config;
+        const auto experts_for = [&](Lane& lane, std::int64_t rows) {
+            if (rows <= kGemvChunkTokens || !int4_experts_grouped_fits(c.hidden, c.expert_intermediate)) return;
+            const c10::cuda::CUDAStreamGuard on_lane(*lane.main);
+            lane.experts = expert_scratch(rows * c.top_k, c.hidden, c.expert_intermediate, device);
+        };
+        {
+            const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
+            prompt_lane_.prompt_keys = prompt_key_scratch(config_.context, device);
+        }
+        experts_for(prompt_lane_, max_step_tokens());
+        experts_for(decode_lane_, config_.slots * (1 + kMaxDraft));
     }
     const c10::cuda::CUDAStreamGuard stream_guard(*decode_lane_.main);
     torch::NoGradGuard no_grad;
@@ -1901,7 +1923,7 @@ void Engine::run_largest_steps() {
         lane.main->synchronize();
         if (lane.experts) lane.experts->synchronize();
     };
-    const auto T = std::min(config_.step_tokens, config_.context);
+    const auto T = max_step_tokens();
     run(T, 1, prompt_lane_);
     run(T, std::min<std::int64_t>(config_.slots, T), prompt_lane_);
     // Decodes past the largest graph run eagerly, every slot at once at most.
@@ -2056,13 +2078,15 @@ torch::Tensor Engine::forward(const StepBatch& b, Lane& lane) {
                 } join{lane.join[l], *lane.experts, main};
                 {
                     const c10::cuda::CUDAStreamGuard on_experts(*lane.experts);
-                    experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live);
+                    experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live,
+                                                  lane.experts ? &*lane.experts : nullptr);
                 }
                 dense = ops::dense_mlp(L, a.m, true);
                 join.join();
             } else {
                 dense = ops::dense_mlp(L, a.m, true);
-                experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live);
+                experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live,
+                                              lane.experts ? &*lane.experts : nullptr);
             }
             const bool last = l + 1 == w_.layers.size();
             auto f = feed_forward_tail(a.x, dense.contiguous(), experts.contiguous(), L.post_ffw_norm_1,

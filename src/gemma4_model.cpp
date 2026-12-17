@@ -487,7 +487,7 @@ torch::Tensor embed(const Weights& w, const torch::Tensor& ids) {
 }
 
 torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tensor& residual, const torch::Tensor& u, bool fast,
-                             const torch::Tensor& routed, const torch::Tensor& live) {
+                             const torch::Tensor& routed, const torch::Tensor& live, const ExpertScratch* scratch) {
     const auto& c = w.config;
     // Router, in the reference's dtypes: bf16 through the projection, fp32
     // from the softmax on (a flipped top-8 choice is the error that matters).
@@ -533,7 +533,7 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
     if (fast && residual.is_cuda() && int4_experts_grouped_fits(c.hidden, c.expert_intermediate))
         return int4_experts_grouped(u.contiguous(), top_i.contiguous(), top_w.contiguous(),
                                     L.experts_gate_up_packed, L.experts_gate_up_scales,
-                                    L.experts_down_packed, L.experts_down_scales);
+                                    L.experts_down_packed, L.experts_down_scales, scratch);
     auto out = torch::zeros({residual.size(0), residual.size(1)}, residual.options().dtype(torch::kFloat32));
     const auto flat = top_i.reshape(-1).to(torch::kCPU);
     const auto* chosen = flat.data_ptr<std::int64_t>();

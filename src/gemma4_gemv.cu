@@ -1967,9 +1967,18 @@ bool int4_experts_grouped_fits(std::int64_t hidden, std::int64_t intermediate) {
     return intermediate % (kBN / 2) == 0 && hidden % kBN == 0 && hidden % kBK == 0 && intermediate % kBK == 0;
 }
 
+ExpertScratch expert_scratch(std::int64_t max_pairs, std::int64_t hidden, std::int64_t intermediate,
+                             const torch::Device& device) {
+    require(max_pairs > 0 && hidden > 0 && intermediate > 0, "an expert scratch holds a pair at least");
+    const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+    return {torch::empty({max_pairs, hidden}, bf16), torch::empty({max_pairs, intermediate}, bf16),
+            torch::empty({max_pairs, hidden}, bf16.dtype(torch::kFloat32))};
+}
+
 torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                                    const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
-                                   const torch::Tensor& down_packed, const torch::Tensor& down_scales) {
+                                   const torch::Tensor& down_packed, const torch::Tensor& down_scales,
+                                   const ExpertScratch* scratch) {
     require(x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 [M, hidden]");
     const auto M = x.size(0), H = x.size(1);
     require(experts.dim() == 2 && experts.size(0) == M && experts.scalar_type() == torch::kInt64 && experts.is_contiguous(),
@@ -1985,6 +1994,13 @@ torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& 
             "expert stacks have unexpected shapes");
     require(int4_experts_grouped_fits(H, I), "expert widths do not fit the tiles");
     const auto P = M * top_k;
+    if (scratch)
+        require(scratch->xs.dim() == 2 && scratch->xs.size(0) >= P && scratch->xs.size(1) == H
+                && scratch->h.dim() == 2 && scratch->h.size(0) >= P && scratch->h.size(1) == I
+                && scratch->parts.dim() == 2 && scratch->parts.size(0) >= P && scratch->parts.size(1) == H
+                && scratch->xs.scalar_type() == torch::kBFloat16 && scratch->h.scalar_type() == torch::kBFloat16
+                && scratch->parts.scalar_type() == torch::kFloat32 && scratch->xs.device() == x.device(),
+                "the lane's expert scratch does not hold this step's pairs");
     auto out = torch::empty({M, H}, x.options());
     if (M == 0) return out;
     const c10::cuda::CUDAGuard guard(x.device());
@@ -2000,16 +2016,18 @@ torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& 
     route_offsets_kernel<<<1, 32, 0, stream>>>(counts.data_ptr<std::int64_t>(), static_cast<int>(E),
                                                 offsets.data_ptr<int>(), tiles.data_ptr<int>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const auto xs = x.index_select(0, order.floor_divide(top_k)).contiguous();   // [P, H], expert order
+    // [P, H], expert order
+    const auto xs = scratch ? at::index_select_out(scratch->xs.narrow(0, 0, P), x, 0, order.floor_divide(top_k))
+                            : x.index_select(0, order.floor_divide(top_k)).contiguous();
 
     const auto max_tiles = static_cast<unsigned>((P + kBM - 1) / kBM + E);
     require(max_tiles <= 65535, "too many (token, expert) pairs for one grouped launch (row tiles past the grid's y)");
-    auto h = torch::empty({P, I}, x.options());
+    auto h = scratch ? scratch->h.narrow(0, 0, P) : torch::empty({P, I}, x.options());
     grouped_gemm_kernel<true><<<dim3(static_cast<unsigned>(I / (kBN / 2)), max_tiles), 128, 0, stream>>>(
         bf(xs), u32(gate_up_packed), bf(gate_up_scales), offsets.data_ptr<int>(), tiles.data_ptr<int>(),
         static_cast<int>(E), static_cast<int>(I2), static_cast<int>(H), bf_mut(h), nullptr, nullptr, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    auto parts = torch::empty({P, H}, x.options().dtype(torch::kFloat32));
+    auto parts = scratch ? scratch->parts.narrow(0, 0, P) : torch::empty({P, H}, x.options().dtype(torch::kFloat32));
     grouped_gemm_kernel<false><<<dim3(static_cast<unsigned>(H / kBN), max_tiles), 128, 0, stream>>>(
         bf(h), u32(down_packed), bf(down_scales), offsets.data_ptr<int>(), tiles.data_ptr<int>(),
         static_cast<int>(E), static_cast<int>(H), static_cast<int>(I), nullptr, parts.data_ptr<float>(),

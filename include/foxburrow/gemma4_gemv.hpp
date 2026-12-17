@@ -142,9 +142,23 @@ torch::Tensor int4_experts_per_pair(const torch::Tensor& x, const torch::Tensor&
 // its epilogue, one for down scaled by the routing weight; a few launches a
 // layer and nothing back to the host. Any M; same contract and arithmetic
 // (fp32 accumulation, gate/up rounded to bf16 before GeGLU) as int4_experts.
+//
+// `scratch` (an engine lane's, expert_scratch): its pairs' tensors are views
+// of it, so no step asks the card for buffers of its own size (sizes every
+// step changed fragmented the allocator's cache: 190-245 MiB refused with the
+// bytes free on the LLM VM). Null for a caller with no lane (the reference
+// forward, the benches): made per call.
+struct ExpertScratch {
+    torch::Tensor xs;      // bf16 [pairs, hidden]: the inputs in expert order
+    torch::Tensor h;       // bf16 [pairs, intermediate]: gate/up after GeGLU
+    torch::Tensor parts;   // fp32 [pairs, hidden]: down, scaled by the routing weight
+};
+ExpertScratch expert_scratch(std::int64_t max_pairs, std::int64_t hidden, std::int64_t intermediate,
+                             const torch::Device& device);
 torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& experts, const torch::Tensor& weights,
                                    const torch::Tensor& gate_up_packed, const torch::Tensor& gate_up_scales,
-                                   const torch::Tensor& down_packed, const torch::Tensor& down_scales);
+                                   const torch::Tensor& down_packed, const torch::Tensor& down_scales,
+                                   const ExpertScratch* scratch = nullptr);
 // Whether experts of these widths fit int4_experts_grouped's tiles.
 bool int4_experts_grouped_fits(std::int64_t hidden, std::int64_t intermediate);
 

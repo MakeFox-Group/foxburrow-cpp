@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/anima_text.hpp"
+#include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/lora_bake.hpp"
@@ -14,6 +15,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 
@@ -89,6 +91,10 @@ torch::Tensor anima_text_hidden(Qwen3Model& qwen, const torch::Tensor& ids);
 struct AnimaStageSizes {
     plan::Dim grid_h, grid_w, hires_grid_h, hires_grid_w;
     std::vector<plan::Dim> qwen_tokens, t5_tokens;
+    // An "only masked" inpaint's box in the canvas (the prepared picture's; a plan's symbols in a trace).
+    std::optional<InpaintBox> box;
+    // The stage's CPU-prepared picture at its own size (an enhance source); 0 without one.
+    plan::Dim picture_h, picture_w;
     plan::Dim qwen_offset(std::size_t prompt) const;   // (qwen_tokens.size(): the packed length)
     plan::Dim t5_offset(std::size_t prompt) const;
 };
@@ -208,7 +214,8 @@ public:
     // Initial noise latent [1, 16, H/8, W/8] fp32 on the pipeline's device.
     struct InitLatentOutput { torch::Tensor noise; InpaintConditioning inpaint; };
     InitLatentOutput stage_init_latent(const GenerateParams& req);
-    InpaintConditioning stage_inpaint_encode(const GenerateParams& req, int width, int height);
+    // `hires_canvas`: at the hires pass's size (the inpaint-encode stage), else the base's (the init latent).
+    InpaintConditioning stage_inpaint_encode(const GenerateParams& req, bool hires_canvas);
 
     // Rectified-flow Euler sampler with CFG. load_dit() invoked internally.
     // Returns the final NORMALIZED latent (fp32).

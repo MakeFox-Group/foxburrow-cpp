@@ -1977,7 +1977,8 @@ int MossPipeline::reference_index(const std::string& op) {
 
 torch::Tensor MossPipeline::stage_ref_encode(const GenerateParams& req) {
     torch::NoGradGuard no_grad;
-    return encode_pixels(transfer_prepared_tensor(image_inputs(req).original, impl_->device));
+    const auto sizes = impl_->sizes(req);   // (the reference at its own size: picture_h x picture_w)
+    return encode_pixels(fb::prepared_input(image_inputs(req).original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w}));
 }
 
 MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GenerateParams& req) {
@@ -1991,22 +1992,21 @@ MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GeneratePar
     if (req.init_image.empty()) return {noise, {}};
     if (distilled_request(req))
         throw std::invalid_argument("invalid request: the run-time 8-step MOSS variant does not take a source image");
-    // (the source picture is CPU-prepared at the job's own size: its plan is the exact tier's)
-    fb::exact_only("a MOSS init latent from a source picture");
-    const int h = static_cast<int>(latent_h.value()), w = static_cast<int>(latent_w.value());
+    // (the source picture is CPU-prepared at the job's own size: it enters at the latent's sizes, checked)
+    const auto pixel_h = latent_h * kLatentStride, pixel_w = latent_w * kLatentStride;
     InpaintConditioning inpaint;
-    if (!req.init_mask.empty()) inpaint = stage_inpaint_encode(req, w * kLatentStride, h * kLatentStride);
-    const auto& pixels = image_inputs(req, w * kLatentStride, h * kLatentStride);
-    auto image = transfer_prepared_tensor(pixels.cropped, impl_->device);
+    if (!req.init_mask.empty()) inpaint = stage_inpaint_encode(req, false);
+    const auto& pixels = image_inputs(req);
+    auto image = fb::prepared_input(pixels.cropped, impl_->device, {1, 3, pixel_h, pixel_w});
     torch::Tensor repaint;
     if (!req.init_mask.empty() && req.inpaint_fill != 1) {
-        repaint = transfer_prepared_tensor(pixels.mask_cropped, impl_->device);
+        repaint = fb::prepared_input(pixels.mask_cropped, impl_->device, {1, 1, pixel_h, pixel_w});
         if (req.mask_blur > 0) repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
         if (req.inpaint_fill == 0) image = masking_fill(image, repaint, /*clamp01=*/false);
     }
     auto z0 = inpaint.clean.defined() && req.inpaint_fill != 0 ? inpaint.clean : encode_pixels(image);
     if (!req.init_mask.empty() && (req.inpaint_fill == 2 || req.inpaint_fill == 3) && repaint.defined()) {
-        auto mask = fb::interpolate(repaint, {h, w}, "bicubic").clamp(0.0f, 1.0f).to(z0.dtype());
+        auto mask = fb::interpolate(repaint, {latent_h, latent_w}, "bicubic").clamp(0.0f, 1.0f).to(z0.dtype());
         auto seed = req.inpaint_fill == 2 ? fb::randn(fb::shape(z0), generator, z0.options()) : torch::zeros_like(z0);
         z0 = z0 * (1.0 - mask) + seed * mask;
     }
@@ -2014,15 +2014,17 @@ MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GeneratePar
     return {static_cast<float>(sigma) * noise + static_cast<float>(1.0 - sigma) * z0, std::move(inpaint)};
 }
 
-MossPipeline::InpaintConditioning MossPipeline::stage_inpaint_encode(const GenerateParams& req, int width, int height) {
+MossPipeline::InpaintConditioning MossPipeline::stage_inpaint_encode(const GenerateParams& req, bool hires_canvas) {
     torch::NoGradGuard no_grad;
     if (req.init_image.empty() || req.init_mask.empty())
         throw std::logic_error("MOSS inpaint conditioning requires an image and mask");
-    const int h = height / kLatentStride, w = width / kLatentStride;
-    const auto& pixels = image_inputs(req, w * kLatentStride, h * kLatentStride);
+    const auto sizes = impl_->sizes(req);
+    const auto& h = hires_canvas ? sizes.hires_h : sizes.latent_h;
+    const auto& w = hires_canvas ? sizes.hires_w : sizes.latent_w;
+    const auto& pixels = image_inputs(req);
     InpaintConditioning result;
-    result.clean = encode_pixels(transfer_prepared_tensor(pixels.cropped, impl_->device));
-    auto repaint = transfer_prepared_tensor(pixels.mask_cropped, impl_->device);
+    result.clean = encode_pixels(fb::prepared_input(pixels.cropped, impl_->device, {1, 3, h * kLatentStride, w * kLatentStride}));
+    auto repaint = fb::prepared_input(pixels.mask_cropped, impl_->device, {1, 1, h * kLatentStride, w * kLatentStride});
     if (req.mask_blur > 0) repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
     auto mask = fb::interpolate(repaint, {h, w}, "bicubic").clamp(0.0f, 1.0f);
     result.keep = (1.0 - mask).to(impl_->device, result.clean.dtype()).contiguous();
@@ -2392,21 +2394,18 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
         tiles.tile_batch).clamp(-1.0f, 1.0f);
     // Inpaint "only masked": paste the processed box back into the original.
     if (inpaint_only_masked(req)) {
-        // (the original picture is CPU-prepared at the job's own size: the exact tier's)
-        fb::exact_only("the MOSS decode's inpaint paste");
-        const int height = static_cast<int>(fb::raw_size(latent, 2)) * kLatentStride;
-        const int width = static_cast<int>(fb::raw_size(latent, 3)) * kLatentStride;
-        const auto& pixels = image_inputs(req, width, height);
+        // (the original picture is CPU-prepared at the decode's size; the box is the stage sizes')
+        const auto height = fb::dim(latent, 2) * kLatentStride, width = fb::dim(latent, 3) * kLatentStride;
+        const auto& pixels = image_inputs(req);
         if (pixels.box.full_res) {
-            auto original = transfer_prepared_tensor(pixels.original, impl_->device);
-            auto overlay = transfer_prepared_tensor(pixels.mask_original, impl_->device);
+            const auto box = impl_->sizes(req).box;
+            if (!box) throw std::logic_error("MOSS inpaint paste has no box");
+            auto original = fb::prepared_input(pixels.original, impl_->device, {1, 3, height, width});
+            auto overlay = fb::prepared_input(pixels.mask_original, impl_->device, {1, 1, height, width});
             if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));
             overlay = overlay.clamp(0.0f, 1.0f);
-            const auto& box = pixels.box;
-            auto patched = fb::interpolate(decoded.to(torch::kFloat32), {box.y2 - box.y1, box.x2 - box.x1}, "bicubic").clamp(-1.0f, 1.0f);
-            auto pasted = original.clone();
-            pasted.slice(2, box.y1, box.y2).slice(3, box.x1, box.x2).copy_(patched);
-            decoded = original * (1.0 - overlay) + pasted * overlay;
+            const auto pasted = paste_inpaint_box(original, decoded.to(torch::kFloat32), *box, -1.0, 1.0);
+            decoded = blend_inpaint_overlay(original, pasted, overlay);
         }
     }
     return decoded;
@@ -2427,7 +2426,8 @@ GeneratedImage MossPipeline::stage_pack_image(const GenerateParams&, const torch
 
 torch::Tensor MossPipeline::stage_decode_init_pixels(const GenerateParams& req) {
     if (req.init_image.empty()) throw std::runtime_error("MOSS enhance: no init_image");
-    return transfer_prepared_tensor(image_inputs(req).original, impl_->device);
+    const auto sizes = impl_->sizes(req);   // (the source at its own size: picture_h x picture_w)
+    return fb::prepared_input(image_inputs(req).original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w});
 }
 
 torch::Tensor MossPipeline::stage_esrgan_upscale(const GenerateParams& req, const torch::Tensor& base) {
@@ -2475,9 +2475,9 @@ torch::Tensor MossPipeline::stage_hires_init(const GenerateParams& req, const to
 
 torch::Tensor MossPipeline::stage_encode_init_only(const GenerateParams& req) {
     if (req.init_image.empty()) throw std::runtime_error("MOSS enhance: no init_image");
-    const int h = latent_extent(req.height), w = latent_extent(req.width);
-    const auto& pixels = image_inputs(req, w * kLatentStride, h * kLatentStride);
-    return encode_pixels(transfer_prepared_tensor(pixels.original, impl_->device));
+    const auto sizes = impl_->sizes(req);
+    return encode_pixels(fb::prepared_input(image_inputs(req).original, impl_->device,
+                                            {1, 3, sizes.latent_h * kLatentStride, sizes.latent_w * kLatentStride}));
 }
 
 // ---- resource planning ------------------------------------------------------------
@@ -2523,6 +2523,14 @@ MossStageSizes MossPipeline::request_sizes(const GenerateParams& req) {
     if (req.prepared_host && req.prepared_host->moss_text)
         for (const auto& prompt : req.prepared_host->moss_text->prompts)
             sizes.prompt_tokens.emplace_back(static_cast<std::int64_t>(prompt.ids.size()));
+    if (req.prepared_anima_image) {
+        sizes.picture_h = req.prepared_anima_image->height;
+        sizes.picture_w = req.prepared_anima_image->width;
+    }
+    if (req.prepared_anima_image && req.prepared_anima_image->box.full_res) {
+        const auto& b = req.prepared_anima_image->box;
+        sizes.box = inpaint_box(b.x1, b.y1, b.x2, b.y2);
+    }
     return sizes;
 }
 
@@ -2748,7 +2756,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             output = std::move(initial.noise);
             inpaint_output = std::move(initial.inpaint);
         } else if (op == "moss_inpaint_encode") {
-            inpaint_output = pipeline.stage_inpaint_encode(meta_request, width, height);
+            inpaint_output = pipeline.stage_inpaint_encode(meta_request, true);
             output = inpaint_output.clean;
         } else if (op == "moss_hires_latent") output = pipeline.stage_hires_init(meta_request, metadata.at(0));
         else if (op == "moss_enhance_source") output = pipeline.stage_decode_init_pixels(meta_request);

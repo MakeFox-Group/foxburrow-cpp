@@ -374,6 +374,12 @@ AnimaStageSizes AnimaPipeline::request_sizes(const GenerateParams& req) {
             sizes.qwen_tokens.emplace_back(static_cast<std::int64_t>(prompt.qwen_ids.size()));
             sizes.t5_tokens.emplace_back(static_cast<std::int64_t>(prompt.t5_ids.size()));
         }
+    if (req.prepared_anima_image) {
+        const auto& image = *req.prepared_anima_image;
+        sizes.picture_h = image.height;
+        sizes.picture_w = image.width;
+        if (image.box.full_res) sizes.box = inpaint_box(image.box.x1, image.box.y1, image.box.x2, image.box.y2);
+    }
     return sizes;
 }
 
@@ -1100,18 +1106,17 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
     // stage is identical, which is why the img2img base needs no new stage or DAG branch.
     if (req.init_image.empty())
         return {noise, {}};
-    // (the source picture is CPU-prepared at the job's own size: its plan is the exact tier's)
-    fb::exact_only("an Anima init latent from a source picture");
-    const auto [Wlat, Hlat] = latent_size(req.width, req.height);
+    // (the source picture is CPU-prepared at the job's own size: it enters at the latent's sizes, checked)
+    const auto Hlat = sizes.grid_h * 2, Wlat = sizes.grid_w * 2;
     InpaintConditioning inpaint_conditioning;
     if (!req.init_mask.empty())
-        inpaint_conditioning = stage_inpaint_encode(req, Wlat * 8, Hlat * 8);
+        inpaint_conditioning = stage_inpaint_encode(req, false);
 
     torch::NoGradGuard ng;
-    const int Himg = Hlat * 8, Wimg = Wlat * 8;
-    const auto& pixels = anima_image_inputs(req,Wimg,Himg);
+    const auto Himg = Hlat * 8, Wimg = Wlat * 8;
+    const auto& pixels = anima_image_inputs(req);
     const bool inpaint = !req.init_mask.empty();
-    auto img_pm1 = transfer_prepared_tensor(pixels.cropped,impl_->device);
+    auto img_pm1 = fb::prepared_input(pixels.cropped, impl_->device, {1, 3, Himg, Wimg});
 
     // inpaint_fill: how the MASKED region seeds regeneration. 0="fill" (bleed surrounding colours —
     // Forge default), 1="original" (keep the original content — no-op), 2/3 = latent noise / nothing.
@@ -1119,7 +1124,7 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
     // run_dit_sampler's per-step blend regardless of this.
     torch::Tensor fill_repaint;   // [1,1,Himg,Wimg] 1=repaint (feathered)
     if (inpaint && req.inpaint_fill != 1) {
-        fill_repaint = transfer_prepared_tensor(pixels.mask_cropped,impl_->device);
+        fill_repaint = fb::prepared_input(pixels.mask_cropped, impl_->device, {1, 1, Himg, Wimg});
         if (req.mask_blur > 0)
             fill_repaint = mask_feather(fill_repaint, static_cast<double>(req.mask_blur));
         if (req.inpaint_fill == 0)   // bleed surrounding colours into the masked region before encode
@@ -1150,25 +1155,26 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
           + static_cast<float>(1.0 - sigma_start) * z0, std::move(inpaint_conditioning)};
 }
 
-AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(
-    const GenerateParams& req, int width, int height) {
+AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(const GenerateParams& req, bool hires_canvas) {
     torch::NoGradGuard no_grad;
     if (req.init_image.empty() || req.init_mask.empty())
         throw std::logic_error("inpaint conditioning requires an image and mask");
-    const int Hlat = height / 8, Wlat = width / 8;
-    const int Himg = Hlat * 8, Wimg = Wlat * 8;
+    const auto sizes = impl_->sizes(req);
+    const auto Hlat = (hires_canvas ? sizes.hires_grid_h : sizes.grid_h) * 2;
+    const auto Wlat = (hires_canvas ? sizes.hires_grid_w : sizes.grid_w) * 2;
+    const auto Himg = Hlat * 8, Wimg = Wlat * 8;
     InpaintConditioning result;
-    const auto& pixels = anima_image_inputs(req,Wimg,Himg);
-    auto img_pm1 = transfer_prepared_tensor(pixels.cropped,impl_->device);
+    const auto& pixels = anima_image_inputs(req);
+    auto img_pm1 = fb::prepared_input(pixels.cropped, impl_->device, {1, 3, Himg, Wimg});
     result.clean = encode_image_to_latent(img_pm1, "inpaint_vae_encode");
-    auto repaint = transfer_prepared_tensor(pixels.mask_cropped,impl_->device);
+    auto repaint = fb::prepared_input(pixels.mask_cropped, impl_->device, {1, 1, Himg, Wimg});
     if (req.mask_blur > 0)
         repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
     auto latmask = fb::interpolate(repaint, {Hlat, Wlat}, "bicubic").clamp(0.0f, 1.0f);
     result.keep = (1.0 - latmask).to(impl_->device, result.clean.dtype()).contiguous();
     result.clean = result.clean.to(result.keep.dtype());
-    spdlog::info("[anima] inpaint: mask→latent {}x{} (mask_blur={}, soft={})",
-                 Hlat, Wlat, req.mask_blur, req.soft_inpainting);
+    spdlog::info("[anima] inpaint: mask→latent {} (mask_blur={}, soft={})",
+                 fb::sizes_text(result.keep), req.mask_blur, req.soft_inpainting);
     return result;
 }
 
@@ -1592,7 +1598,8 @@ torch::Tensor AnimaPipeline::stage_decode_init_pixels(const GenerateParams& req)
     torch::NoGradGuard ng;
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
-    return transfer_prepared_tensor(anima_image_inputs(req).original,impl_->device);
+    const auto sizes = impl_->sizes(req);   // (the source at its own size: picture_h x picture_w)
+    return fb::prepared_input(anima_image_inputs(req).original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w});
 }
 
 // ─────────────────────── hires (LATENT-upscale) pass ────────────────────────
@@ -1629,9 +1636,9 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     torch::NoGradGuard ng;
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
-    const auto [Wlat, Hlat] = latent_size(req.width, req.height);
-    const auto& pixels = anima_image_inputs(req,Wlat * 8,Hlat * 8);
-    auto img_pm1 = transfer_prepared_tensor(pixels.original,impl_->device);
+    const auto sizes = impl_->sizes(req);
+    auto img_pm1 = fb::prepared_input(anima_image_inputs(req).original, impl_->device,
+                                      {1, 3, sizes.grid_h * 16, sizes.grid_w * 16});
     return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]
 }
 
@@ -1717,23 +1724,18 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     // composites in the latent, but full_res processed just the mask box upscaled to the canvas —
     // use the prepared crop coordinates to feather-composite into the original so the unmasked
     // region stays byte-exact original. No-op for whole-frame / non-inpaint (box.full_res == false).
-    if (inpaint_only_masked(req)) fb::exact_only("the Anima decode's inpaint paste");
-    if (const auto box = inpaint_only_masked(req)
-            ? anima_image_inputs(req, static_cast<int>(Wlat.value()) * 8, static_cast<int>(Hlat.value()) * 8).box
-            : AnimaImageBox{};
-        box.full_res) {
-        const int Himg = static_cast<int>(Hlat.value()) * 8, Wimg = static_cast<int>(Wlat.value()) * 8;
-        auto dev = impl_->device;
-        const auto& pixels = anima_image_inputs(req,Wimg,Himg);
-        auto orig = transfer_prepared_tensor(pixels.original,dev);
-        auto overlay = transfer_prepared_tensor(pixels.mask_original,dev);
+    // (the original picture is CPU-prepared at the decode's size; the box is the stage sizes')
+    if (inpaint_only_masked(req) && anima_image_inputs(req).box.full_res) {
+        const auto box = impl_->sizes(req).box;
+        if (!box) throw std::logic_error("Anima inpaint paste has no box");
+        const auto Himg = Hlat * 8, Wimg = Wlat * 8;
+        const auto& pixels = anima_image_inputs(req);
+        auto orig = fb::prepared_input(pixels.original, impl_->device, {1, 3, Himg, Wimg});
+        auto overlay = fb::prepared_input(pixels.mask_original, impl_->device, {1, 1, Himg, Wimg});
         if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));
         overlay = overlay.clamp(0.0f, 1.0f);
-        const int64_t bw = box.x2 - box.x1, bh = box.y2 - box.y1;
-        auto patch = fb::interpolate(decoded.to(torch::kFloat32), {bh, bw}, "bicubic").clamp(-1.0f, 1.0f);
-        auto pasted = orig.clone();
-        pasted.slice(2, box.y1, box.y2).slice(3, box.x1, box.x2).copy_(patch);
-        decoded = orig * (1.0 - overlay) + pasted * overlay;   // unmasked → exact original
+        const auto pasted = paste_inpaint_box(orig, decoded.to(torch::kFloat32), *box, -1.0, 1.0);
+        decoded = blend_inpaint_overlay(orig, pasted, overlay);   // unmasked → exact original
     }
     release_vae_handle();   // decode complete — stop blocking its eviction
     return decoded;   // [1,3,H,W] ~[-1,1]
@@ -1785,7 +1787,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, c
             output = std::move(initial.noise);
             inpaint_output = std::move(initial.inpaint);
         } else if (op == "anima_inpaint_encode") {
-            inpaint_output = pipeline.stage_inpaint_encode(request, width, height);
+            inpaint_output = pipeline.stage_inpaint_encode(request, true);
             output = inpaint_output.clean;
         }
         else if (op == "anima_hires_latent") output = pipeline.stage_hires_init(request, metadata.at(0));

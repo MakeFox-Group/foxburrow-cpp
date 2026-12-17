@@ -2780,7 +2780,7 @@ public:
         auto request = params_copy_for(*job, this);
         auto* pipeline = ensure_anima_pipeline_for(lane, request);
         pipeline->set_stage_keep(keep_tokens(lane.card()));
-        auto output = pipeline->stage_inpaint_encode(request, width_, height_);
+        auto output = pipeline->stage_inpaint_encode(request, true);   // (at hr_w x hr_h: the hires canvas)
         bus.publish(id(), kSlotAnimaClean, std::move(output.clean), lane.card().device());
         bus.publish(id(), kSlotAnimaKeep, std::move(output.keep), lane.card().device());
     }
@@ -3493,7 +3493,7 @@ MossStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     if (inpaint) {
         auto conditioning = stage("moss_inpaint_encode", S::MossVae, StageRole::TailDrain, hr_w, hr_h, true,
             [](MossPipeline& p, GenerateParams& r, StageBus& bus, MossStage& s, torch::Device d) {
-                auto out = p.stage_inpaint_encode(r, s.width(), s.height());
+                auto out = p.stage_inpaint_encode(r, true);   // (at hr_w x hr_h: the hires canvas)
                 s.publish(bus, kSlotMossClean, std::move(out.clean), d);
                 s.publish(bus, kSlotMossKeep, std::move(out.keep), d);
             });

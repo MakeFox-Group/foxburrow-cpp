@@ -25,6 +25,7 @@
 // query tiles, LoRA factors.
 
 #include "foxburrow/anima_image.hpp"
+#include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/model_cache.hpp"
@@ -313,6 +314,10 @@ const MossDistillSpace& moss_distill_space();
 struct MossStageSizes {
     plan::Dim latent_h, latent_w, hires_h, hires_w;
     std::vector<plan::Dim> prompt_tokens;
+    // An "only masked" inpaint's box in the canvas (the prepared picture's; a plan's symbols in a trace).
+    std::optional<InpaintBox> box;
+    // The stage's CPU-prepared picture at its own size (an enhance source, a reference picture); 0 without one.
+    plan::Dim picture_h, picture_w;
     plan::Dim offset(std::size_t prompt) const;   // the prompt's row in the packed text (prompt_tokens.size(): its length)
 };
 
@@ -351,7 +356,8 @@ public:
 
     torch::Tensor stage_text_encode(const GenerateParams& req);
     InitLatentOutput stage_init_latent(const GenerateParams& req);
-    InpaintConditioning stage_inpaint_encode(const GenerateParams& req, int width, int height);
+    // `hires_canvas`: at the hires pass's size (the inpaint-encode stage), else the base's (the init latent).
+    InpaintConditioning stage_inpaint_encode(const GenerateParams& req, bool hires_canvas);
     // `references`: the request's reference pictures as latents (stage_ref_encode), in order.
     torch::Tensor stage_dit_sample(const GenerateParams& req, const torch::Tensor& text,
                                    const torch::Tensor& x_init, const InpaintConditioning& inpaint,

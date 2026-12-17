@@ -107,11 +107,17 @@ void key_moss_text(plan::PlanKey& key, const PreparedMossText& text, bool length
 // A templated image op (design §11, MOSS and Anima): its family's sizes in order (names and the request's
 // values; every one a symbol, so an op that never reads a size shares its template across that size's values),
 // its inputs' shapes in those sizes, the counts no size holds, and the VAE tile list it keys (the candidates
-// follow the picture's size). Each family gives its own rules (moss_template, anima_template); not templated: the exact
-// tier's (a source or reference picture, CPU-prepared at the job's own size; an inpaint paste or conditioning;
-// MOSS reference pictures; Anima regional prompting).
+// follow the picture's size). Each family gives its own rules (moss_template, anima_template). A CPU-prepared
+// picture enters the trace at formulas of these sizes (fb::prepared_input): at the canvas (the latent's
+// sizes), or at its own size (`picture`: an enhance source, a reference); an "only masked" paste reads the
+// box (`box`).
+struct ImageSizeLayout {
+    std::size_t prompts = 0;   // (MOSS: prompts; Anima: prompts, each with a Qwen3 and a T5 count)
+    bool box = false, picture = false;
+};
 struct ImageTemplate {
     bool templated = false;
+    ImageSizeLayout layout;
     std::vector<std::string> names;
     std::vector<std::int64_t> values;
     std::function<std::vector<plan::Shape>(const std::vector<plan::Dim>&)> inputs;
@@ -123,10 +129,42 @@ struct ImageTemplate {
     }
 };
 
-// MOSS: latent h, w, hires h, w (patched, /16), then each prompt's tokens.
-MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat) {
-    MossStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}};
-    sizes.prompt_tokens.assign(flat.begin() + 4, flat.end());
+// The box (x1, y1, height, width) and the stage picture (height, width) after a family's own sizes, when the
+// template carries them: the one tail both families share.
+void add_picture_sizes(ImageTemplate& t, const std::string& family, const std::optional<InpaintBox>& box,
+                       const plan::Dim& picture_h, const plan::Dim& picture_w) {
+    if (t.layout.box) {
+        if (!box) throw std::logic_error("an image template's paste has no box");
+        t.add(family + ".box.x1", box->x1);
+        t.add(family + ".box.y1", box->y1);
+        t.add(family + ".box.height", box->height);
+        t.add(family + ".box.width", box->width);
+    }
+    if (t.layout.picture) {
+        t.add(family + ".picture_h", picture_h);
+        t.add(family + ".picture_w", picture_w);
+    }
+}
+template <typename Sizes>
+void read_picture_sizes(Sizes& sizes, const std::vector<plan::Dim>& flat, std::size_t at, const ImageSizeLayout& layout) {
+    if (layout.box) {
+        sizes.box = InpaintBox{flat.at(at), flat.at(at + 1), flat.at(at + 2), flat.at(at + 3)};
+        at += 4;
+    }
+    if (layout.picture) {
+        sizes.picture_h = flat.at(at);
+        sizes.picture_w = flat.at(at + 1);
+        at += 2;
+    }
+    if (at != flat.size()) throw std::logic_error("an image template's sizes do not match its layout");
+}
+
+// MOSS: latent h, w, hires h, w (patched, /16), then each prompt's tokens, then the picture sizes.
+MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLayout& layout) {
+    MossStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}, {}, {}};
+    const auto prompts = static_cast<std::ptrdiff_t>(layout.prompts);
+    sizes.prompt_tokens.assign(flat.begin() + 4, flat.begin() + 4 + prompts);
+    read_picture_sizes(sizes, flat, 4 + layout.prompts, layout);
     return sizes;
 }
 ImageTemplate moss_template(const std::string& op, const GenerateParams& request,
@@ -138,8 +176,27 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     std::function<std::vector<plan::Shape>(const MossStageSizes&)> shapes = [](const MossStageSizes&) {
         return std::vector<plan::Shape>{};
     };
+    const bool reference = MossPipeline::reference_index(op) >= 0;
+    // (the VAE's tile candidates of an encode at the canvas: keyed, as the decode's)
+    const auto canvas_tiles = [&] { return vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(true)); };
     if (op == "moss_text_encode") t.templated = true;
-    else if (op == "moss_init_latent") t.templated = request.init_image.empty();
+    else if (op == "moss_init_latent") {
+        // (with or without a source picture: the picture enters at the canvas, fb::prepared_input)
+        if (!real.empty()) return {};
+        t.templated = true;
+        if (!request.init_image.empty()) t.tiles = canvas_tiles();
+    } else if (op == "moss_inpaint_encode" || op == "moss_enhance_encode") {
+        if (!real.empty()) return {};
+        t.templated = true;
+        t.tiles = canvas_tiles();
+    } else if (op == "moss_enhance_source" || reference) {
+        // (the stage's picture at its own size: a reference is encoded there, an enhance source passed on)
+        if (!real.empty() || !request.prepared_anima_image) return {};
+        t.templated = true;
+        t.layout.picture = true;
+        if (reference)
+            t.tiles = vae_tile_halvings(request, request.prepared_anima_image->width, request.prepared_anima_image->height,
+                                        MossPipeline::min_vae_tile(true));
     else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
         if (!request.ref_images.empty() || real.size() != 2 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
@@ -150,9 +207,10 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
             return std::vector<plan::Shape>{{1, s.offset(s.prompt_tokens.size()), hidden}, is_hires ? high(s) : base(s)};
         };
     } else if (op == "moss_vae_decode") {
-        if (inpaint_only_masked(request) || real.size() != 1) return {};
+        if (real.size() != 1) return {};
         const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
         t.templated = true;
+        t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("moss.decode_hires", is_hires);
         shapes = [=](const MossStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
         t.tiles = vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(false));
@@ -173,16 +231,20 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     t.add("moss.hires_w", sizes.hires_w);
     for (std::size_t i = 0; i < sizes.prompt_tokens.size(); ++i)
         t.add("moss.prompt." + std::to_string(i) + ".tokens", sizes.prompt_tokens[i]);
-    t.inputs = [shapes](const std::vector<plan::Dim>& flat) { return shapes(moss_sizes(flat)); };
+    t.layout.prompts = sizes.prompt_tokens.size();
+    add_picture_sizes(t, "moss", sizes.box, sizes.picture_h, sizes.picture_w);
+    t.inputs = [shapes, layout = t.layout](const std::vector<plan::Dim>& flat) { return shapes(moss_sizes(flat, layout)); };
     return t;
 }
 
-// Anima: grid h, w, hires grid h, w (latent / 2), then each prompt's Qwen3 tokens, then each prompt's T5 tokens.
-AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat) {
+// Anima: grid h, w, hires grid h, w (latent / 2), then each prompt's Qwen3 tokens, then each prompt's T5 tokens,
+// then the picture sizes.
+AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLayout& layout) {
     AnimaStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}};
-    const auto prompts = (flat.size() - 4) / 2;
-    sizes.qwen_tokens.assign(flat.begin() + 4, flat.begin() + 4 + static_cast<std::ptrdiff_t>(prompts));
-    sizes.t5_tokens.assign(flat.begin() + 4 + static_cast<std::ptrdiff_t>(prompts), flat.end());
+    const auto prompts = static_cast<std::ptrdiff_t>(layout.prompts);
+    sizes.qwen_tokens.assign(flat.begin() + 4, flat.begin() + 4 + prompts);
+    sizes.t5_tokens.assign(flat.begin() + 4 + prompts, flat.begin() + 4 + 2 * prompts);
+    read_picture_sizes(sizes, flat, 4 + 2 * layout.prompts, layout);
     return sizes;
 }
 ImageTemplate anima_template(const std::string& op, const GenerateParams& request,
@@ -198,8 +260,19 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
     std::function<std::vector<plan::Shape>(const AnimaStageSizes&)> shapes = [](const AnimaStageSizes&) {
         return std::vector<plan::Shape>{};
     };
-    // (the init latent from noise is the decomposer's noise plan, never this planner's)
-    if (op == "anima_dit_sample" || op == "anima_dit_sample_hires") {
+    // (the init latent from noise is the decomposer's noise plan, never this planner's; from a source picture,
+    // the picture enters at the canvas, fb::prepared_input)
+    const auto canvas_tiles = [&] { return vae_tile_halvings(request, width, height, AnimaPipeline::min_vae_tile(true)); };
+    if (op == "anima_init_latent" || op == "anima_inpaint_encode" || op == "anima_enhance_encode") {
+        if (!real.empty() || request.init_image.empty()) return {};
+        t.templated = true;
+        t.tiles = canvas_tiles();
+    } else if (op == "anima_enhance_source") {
+        // (the source at its own size, passed on to the upscaler)
+        if (!real.empty() || !request.prepared_anima_image) return {};
+        t.templated = true;
+        t.layout.picture = true;
+    } else if (op == "anima_dit_sample" || op == "anima_dit_sample_hires") {
         if (regional || real.size() != 4 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
         const bool is_hires = op == "anima_dit_sample_hires";
@@ -210,9 +283,10 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
             return std::vector<plan::Shape>{{1, q, hidden}, {1, t5}, {1, t5}, is_hires ? high(s) : base(s)};
         };
     } else if (op == "anima_vae_decode") {
-        if (inpaint_only_masked(request) || real.size() != 1) return {};
+        if (real.size() != 1) return {};
         const bool is_hires = plan::traced_values(base(sizes)) != real[0].sizes().vec();   // (the base's first)
         t.templated = true;
+        t.layout.box = inpaint_only_masked(request) && sizes.box.has_value();   // (the "only masked" paste)
         t.counts.emplace_back("anima.decode_hires", is_hires);
         shapes = [=](const AnimaStageSizes& s) { return std::vector<plan::Shape>{is_hires ? high(s) : base(s)}; };
         t.tiles = vae_tile_halvings(request, width, height, AnimaPipeline::min_vae_tile(false));
@@ -235,13 +309,26 @@ ImageTemplate anima_template(const std::string& op, const GenerateParams& reques
         t.add("anima.prompt." + std::to_string(i) + ".qwen", sizes.qwen_tokens[i]);
     for (std::size_t i = 0; i < sizes.t5_tokens.size(); ++i)
         t.add("anima.prompt." + std::to_string(i) + ".t5", sizes.t5_tokens[i]);
-    t.inputs = [shapes](const std::vector<plan::Dim>& flat) { return shapes(anima_sizes(flat)); };
+    t.layout.prompts = sizes.qwen_tokens.size();
+    add_picture_sizes(t, "anima", sizes.box, sizes.picture_h, sizes.picture_w);
+    t.inputs = [shapes, layout = t.layout](const std::vector<plan::Dim>& flat) { return shapes(anima_sizes(flat, layout)); };
     return t;
 }
-void key_anima_image(plan::PlanRequest& request, const PreparedAnimaImage* image) {
+// The stage's prepared picture. Templated: its structure only (the full-res flag, each tensor's layout); its
+// sizes and box are the template's symbols, checked against it by fb::prepared_input. Exact: all of it.
+void key_anima_image(plan::PlanRequest& request, const PreparedAnimaImage* image, bool templated) {
     auto& key = request.key;
     key.flag("anima_image", image != nullptr);
     if (!image) return;
+    if (templated) {
+        key.flag("anima_image.full_res", image->box.full_res);
+        for (const auto& [name, tensor] : {std::pair{"anima_image.original", &image->original},
+                                           std::pair{"anima_image.cropped", &image->cropped},
+                                           std::pair{"anima_image.mask_original", &image->mask_original},
+                                           std::pair{"anima_image.mask_cropped", &image->mask_cropped}})
+            request.key_layout(name, *tensor);
+        return;
+    }
     key.count("anima_image.width", image->width).count("anima_image.height", image->height)
        .flag("anima_image.full_res", image->box.full_res).count("anima_image.x1", image->box.x1)
        .count("anima_image.y1", image->box.y1).count("anima_image.x2", image->box.x2)
@@ -540,9 +627,12 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     // SDXL-family image code is not on Dims yet): its sizes and inputs in the key.
     ImageTemplate image_template;
     std::vector<plan::PlanSize> template_sizes;
+    // (the stage's CPU-prepared picture: its box and own size are the template's symbols)
+    const auto storage = stage.retain_host_preparation();
     if (reads_job && (prepared->family == ModelFamily::Moss || prepared->family == ModelFamily::Anima)) {
         auto own = owner->params();
         own.prepared_host = prepared;
+        if (storage) own.prepared_anima_image = storage->anima_image;
         image_template = prepared->family == ModelFamily::Moss ? moss_template(op, own, inputs, width, height)
                                                                : anima_template(op, own, inputs, width, height);
         if (image_template.templated) {
@@ -590,8 +680,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (reads_job) key_generate_request(key, owner->params(), !image_template.templated);
     key.flag("anima_text", prepared->anima_text != nullptr);
     if (prepared->anima_text) key_anima_text(key, *prepared->anima_text, !image_template.templated);
-    const auto storage = stage.retain_host_preparation();
-    key_anima_image(plan_request, storage ? storage->anima_image.get() : nullptr);
+    key_anima_image(plan_request, storage ? storage->anima_image.get() : nullptr, image_template.templated);
     if (prepared->family == ModelFamily::Moss) {
         // The prepared masters and factors identify the representation; the
         // geometry, prompt layout and inputs are in the key above.
@@ -632,7 +721,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
         plan_request.trace = [&](std::span<const plan::Dim> symbols) {
             const auto [flat, metadata] = trace_inputs(symbols);
-            const auto sizes = image_template.templated ? std::optional(moss_sizes(flat)) : std::nullopt;
+            const auto sizes = image_template.templated ? std::optional(moss_sizes(flat, image_template.layout)) : std::nullopt;
             return MossPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
                                                 height, traced);
         };
@@ -674,7 +763,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
         std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
         plan_request.trace = [&](std::span<const plan::Dim> symbols) {
             const auto [flat, metadata] = trace_inputs(symbols);
-            const auto sizes = image_template.templated ? std::optional(anima_sizes(flat)) : std::nullopt;
+            const auto sizes = image_template.templated ? std::optional(anima_sizes(flat, image_template.layout)) : std::nullopt;
             return AnimaPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
                                                  height, traced);
         };

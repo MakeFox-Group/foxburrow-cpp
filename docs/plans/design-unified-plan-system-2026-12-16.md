@@ -1491,6 +1491,14 @@ Rules for this list (owner, 2026-12-16):
   plan_rules_check case (c888cd4c). The probe also showed flip and abs lack stock Meta kernels: the engine
   registers both (meta_operator_plan.cpp). Audit 50 LOWs fixed (3d7e10a6: the unused h3_vdn_resident_bytes
   removed; the load line not logged for the Meta replay). Round 30 reruns the VDN job.
+  (4) _scaled_mm (the FP8 out-projection, fp8_scaled_linear) has no Meta kernel, and fp8_scaled_linear read
+  its sizes raw: ONE fp8 GEMM, fp8::scaled_gemm (Meta-aware), now serves LinearImpl's promoted and recorded
+  paths and fp8_scaled_linear (three _scaled_mm copies, one of them without the Meta branch), sizes through
+  Dims, the per-row quantiser wrapper removed (3758e320, 5b246543; audits 51-52 fixed: kFp8FastAccum moved
+  to fp8_native.hpp, the stand-in column-major as LibTorch restrides it, checker cases added).
+  ROUND 30 (build 30, plan_rules_check PASSED 0 failures): the H3 VDN job and an Anima job (LinearImpl's fp8
+  path) PASSED 2/2. One defect: the H3 VDN key discarded "aten::addmm_ has no shape rule" (the default
+  LoRA's in-place add): ruled with a checker case (0719a431). Round 31 reruns the VDN job for the template.
 - [x] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). Found on the LLM VM (maltose's GPU VM):
   346 refusals on the LLM card's stock allocator, each with the bytes free in the cache, followed by
   torch's empty-cache retry (a card sync). Callers: gemma4 attention_global's per-step prompt keys (up to

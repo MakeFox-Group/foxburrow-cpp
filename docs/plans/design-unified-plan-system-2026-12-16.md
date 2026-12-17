@@ -489,8 +489,19 @@ Rules for this list (owner, 2026-12-16):
       integer-encoded; the new isnan case shifted the seed's draws onto 6. FIXED 361e2fbc: enum-typed arguments
       (ScalarType, Layout, MemoryFormat, from the operator schema) never make a size ambiguous; in production
       it was a needless exact-tier fallback whenever a size equalled an enum value.
-    - [ ] Build 26 + round 26 (served families only: plan_rules_check, target_plan_p1, target_h3_vae,
-      target_sdxl_vae) (Z-Image resident and always_stream = zimage_dit with glucose's
+    - [x] Build 26 + round 26: the daemon built; plan_rules_check one FAIL (meshgrid, above); the broad p1 run
+      stopped by owner order 12-17 ("don't waste too much time with synthetic workload tests, focus on proving
+      only the paths you aren't confident with yet"; "real prod traffic will test it"): in its first 2 minutes
+      0 [error] lines, template evaluation p50 0.17 ms, p99 2.3 ms.
+    - [x] Build 27 (c63a9dc4: audit 46/47/48 fixes, the file-fallback field removed everywhere, the H3 text
+      encoder's dead path parameter, the operator schema read lazily) + ROUND 27 (targeted, tools/testset/
+      round27_targeted.ini): always_stream = h3_dit, anima_dit, ltx_dit, diffusion_qwen3 and the H3 text
+      encoder streamed, plus one MOSS job (the shared FLUX.2 VAE helpers): PASSED 5/5, 0 [error] lines;
+      streamed=true ran for h3_dit_sample x2, h3_text_encode, anima_dit_sample, anima_text_encode,
+      ltx_dit_sample (the aligned ring sizes and card_streaming_depths in use). plan_rules_check: the meshgrid
+      FAIL remained: c10::Argument::type() is the boxed form (int for an enum); the enum is real_type().
+      FIXED 65ffd655.
+    - [ ] Build 28: plan_rules_check passes; glucose restarted onto it (Z-Image resident and always_stream = zimage_dit with glucose's
       deny lifted for the run; Flux2 if a checkpoint is present; target_plan_p1 regression).
     - Recorded, not done: Z-Image's DiT/VAE plans are the exact tier (sizes and inputs keyed); a template over
       the token count is a later speed item, not a correctness one (evaluation stays inside ruling 2's bar).

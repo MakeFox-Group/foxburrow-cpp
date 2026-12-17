@@ -225,7 +225,7 @@ Rules for this list (owner, 2026-12-16):
   (report block, window), so its key is new every time and a template would never be read again: the exact
   tier is the designed home of a one-off key (§5.4). Kept: the key carries both switches, so a diagnostic
   never shares a production key.
-- [x] **B11** h3_resource_plan.cpp:687 "H3 VDN attention". WRITTEN c7031f52 (audit pending). P1's H3 step is done (every family is on
+- [x] **B11** h3_resource_plan.cpp:687 "H3 VDN attention". WRITTEN c7031f52; audited 12-17 (no defect; LOW/NIT fixed in 4ed7c296). P1's H3 step is done (every family is on
   plan_stage, P1 status), so templating VDN is owed here. VDN is a trained replacement attention (vdn_dir
   weights), configured off everywhere today, but it is a model feature that may serve production (E1).
   DESIGN: H3VdnCtx's geometry (text_len, video_start, F, L, grid_h, grid_w) becomes plan::Dim (constants in a
@@ -233,7 +233,7 @@ Rules for this list (owner, 2026-12-16):
   frame count's own structure: per-frame windows are separate kernels); the VDN kernels' Meta branches
   (h3_vdn_kernels.cu, E1) take their sizes from their tensors through fb:: (the .cu is not S1-parsed: kept
   by review, §S1 note in CMakeLists).
-- [x] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention". WRITTEN 693c94dd (audit pending). Veda is ON in production-shaped
+- [x] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention". WRITTEN 693c94dd; audited 12-17 (1 MEDIUM, 3 LOW, 3 NIT: all fixed in 046551d5). Veda is ON in production-shaped
   config on glucose (conf/foxburrow.ini: veda_models = minimax_h3_fl2va_pruned_w4a8_mixed_veda).
   RESEARCH (h3_veda.cpp read in full 12-17): the "data-dependent kernels" note is wrong for allocations. No
   allocation depends on tensor contents: every shape is a deterministic function of the geometry and the
@@ -259,8 +259,42 @@ Rules for this list (owner, 2026-12-16):
   the run from the pack; one h3_vdn_context now serves both (duplication removed). fb::as_strided and
   fb::storage_offset added (the overlapping chunk windows); h3_vdn.cpp, inpaint_common.cpp, regional.cpp,
   h3_veda_plan.cpp joined the S1 check (each now on a templated trace).
-- [ ] **B13** ltx_resource_plan.cpp:146 and ltx_dit.cpp:1752 "LTX CUDA graph: the capture layout is the job's sizes".
-  RESEARCH.
+  AUDIT FIXES (046551d5, 4ed7c296):
+  - veda_select allocated by its own width count while the planner declared veda_block_width: the one width
+    rule is now shared (veda_kept_tiles, veda_block_split), so symbol and tensor cannot drift.
+  - **topk's hidden scratch (new, every family):** torch::topk on CUDA allocates, through the caching
+    allocator, a dense copy of a strided input and, when `should_use_multiblock(slices, slice)`, mbtopk's seven
+    buffers (kthValues, ks_to_find, desired, counts [blocks x 256 shorts], digit_cum_sum [slices x 256 u32],
+    withinKCounts, kthCounts); blocks = slices x ceil(slice / (items x 256)), items =
+    clamp(ceil(slice x slices / (SMs x blocks-per-SM x 256)), 4, 64), blocks-per-SM = min(regs-per-SM /
+    (40 x 256), max-blocks-per-SM). sbtopk allocates nothing; a sorted result sorts in place while k <= 4096
+    (should_use_small_sort), above it goes through cub's full sort. Source: PyTorch v2.13.0
+    aten/src/ATen/native/cuda/TensorTopK.cu (lines 1268-1390, 1475-1560), TensorTopK.cpp (topk_out_cuda), Sort.h,
+    Sort.cpp, SortStable.cu, read 12-17. (General literature: radix top-k on GPUs, RadiK arXiv 2501.14336.)
+    DESIGN: fb::topk (k a Dim) + an aten::topk shape rule + a "topk" operator use whose preparer replays that
+    logic from the evaluated geometry and the card's properties (a library workspace, §5.3: exact per
+    evaluation, not a formula). A sorted k above 4096 is refused loudly (cub's temp storage is not modelled;
+    no Veda geometry reaches it: k <= the video tile count). Veda's run and its twin both call fb::topk.
+  - The select twin now declares every temporary the run makes (row numbers, the empty-tile mask, own/col and
+    their operands, bresenham's upload, positions); veda.<shape>.slack keyed (an empty pad_slots is no
+    allocation, so it is structure); veda_numbers memoised per predictor file version + geometry.
+  - **Sage buffer duplication (VDN audit):** sage_attn_impl, the VDN window and Veda each had a planning copy
+    and a run copy of the same quantised-operand allocations (six lists). Now one list on Dims
+    (sage_qk_buffers, sage_v_target, sage_v_buffers) that both paths call; VDN and Veda are one body each.
+  - A disabled VDN context carries no rows; the dense-attention warning distinguishes a DiT without branch
+    weights from a clip under h3_vdn_min_frames.
+- [x] **B13** ltx_resource_plan.cpp:146 and ltx_dit.cpp:1752 "LTX CUDA graph: the capture layout is the job's sizes".
+  WRITTEN 59ce5408 (+ one-declaration follow-up). ROOT CAUSE: the graph alternative's retained component was
+  named from the trace's plain capture layout (graph_geometry_signature_ read on Meta), so any key offering
+  the graph was exact-tier. The graph's MEMORY is already a template quantity (its storage is the trace's
+  workspace-reuse bytes); only its IDENTITY is per geometry. DESIGN: the planner's `finish` (per job, plain
+  numbers) names the captured graph from a digest of what fixes the capture (latent sizes, audio latents,
+  fps, dtype, context dtype and sizes, guide, audio); the run receives that key through begin_graph_stage
+  and publishes the residency under it (one identity for planner and residency; the run no longer
+  recomputes one). The Meta forward runs eager and reads no plain size. Prior art: PyTorch CUDAGraph Trees
+  re-record one graph per distinct input shape while sharing memory accounting
+  (docs.pytorch.org/docs/2.13/user_guide/torch_compiler/torch.compiler_cudagraph_trees.html): identity per
+  shape, memory model shared, as here.
 - [ ] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". RESEARCH.
 - [ ] **B15** attention_plan.cpp:586 "empty attention is planned with plain sizes". RESEARCH.
 - [ ] **B16** (found 12-17) ltx_resource_plan.cpp ltx_image_encode ("the guide encode: one picture, exact"):

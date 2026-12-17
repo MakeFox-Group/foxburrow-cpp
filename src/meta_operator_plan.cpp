@@ -139,9 +139,16 @@ at::Tensor& abs_out_meta(const at::Tensor& input, at::Tensor& output) {
 // to the broadcast shape in the inputs' memory format), so the trace sees a real output.
 at::TensorIterator meta_iterator(at::Tensor& out, std::initializer_list<const at::Tensor*> inputs) {
     at::TensorIteratorConfig config;
-    config.check_all_same_dtype(false).add_output(out);
+    // (a Python scalar arrives as a CPU 0-dim wrapped number beside Meta tensors, as in LibTorch's binary ops)
+    config.check_all_same_dtype(false).allow_cpu_scalars(true).add_output(out);
     for (const auto* input : inputs) config.add_const_input(*input);
     return config.build();
+}
+// The output's options: the first operand that is not a CPU 0-dim scalar (LibTorch's out_device), at `dtype`.
+at::TensorOptions output_options(std::initializer_list<const at::Tensor*> operands, c10::ScalarType dtype) {
+    for (const auto* t : operands)
+        if (!(t->dim() == 0 && t->device().is_cpu())) return t->options().dtype(dtype);
+    return (*operands.begin())->options().dtype(dtype);
 }
 at::Tensor& logical_not_out_meta(const at::Tensor& self, at::Tensor& out) {
     (void)meta_iterator(out, {&self});
@@ -156,12 +163,12 @@ at::Tensor& logical_or_out_meta(const at::Tensor& self, const at::Tensor& other,
     return out;
 }
 at::Tensor where_self_meta(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other) {
-    auto out = at::empty({0}, self.options().dtype(at::result_type(self, other)));
+    auto out = at::empty({0}, output_options({&condition, &self, &other}, at::result_type(self, other)));
     (void)meta_iterator(out, {&condition, &self, &other});
     return out;
 }
 at::Tensor shift_tensor_meta(const at::Tensor& self, const at::Tensor& other) {
-    auto out = at::empty({0}, self.options().dtype(at::result_type(self, other)));
+    auto out = at::empty({0}, output_options({&self, &other}, at::result_type(self, other)));
     (void)meta_iterator(out, {&self, &other});
     return out;
 }

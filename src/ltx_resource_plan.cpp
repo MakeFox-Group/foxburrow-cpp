@@ -251,8 +251,12 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         p.initial_h2d_bytes = plan.initial_h2d_bytes > block_h2d ? plan.initial_h2d_bytes - block_h2d : 0;
         drafts.push_back(std::move(streamed));
     }
-    if (choices.stream_forced)
+    if (choices.stream_forced) {
+        // (forcing overrides the card's stream_when_best gate: a gated, forced stage would otherwise be left
+        //  with no plan whenever the gate declines)
         std::erase_if(drafts, [](const plan::PlanDraft& d) { return !d.plan.streamed; });
+        for (auto& d : drafts) d.plan.stream_when_best = false;
+    }
     return drafts;
 }
 }
@@ -420,7 +424,9 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             choices.stream_gated = gpu_config.stream_when_best.count(op) > 0;
         }
         // (a card that keeps this stage resident is not overridden: resident_only wins, as it returns first)
-        choices.stream_forced = tuning.stream_always("ltx_dit");
+        choices.stream_forced = tuning.stream_always("ltx_dit") && !choices.resident_only;
+        // (a captured graph replays a resident forward: not offered when only streamed plans are)
+        choices.graph = choices.graph && !choices.stream_forced;
         key.flag("graph", choices.graph).flag("resident_only", choices.resident_only)
            .flag("stream_gated", choices.stream_gated).flag("stream_forced", choices.stream_forced);
         plan_request.templated = true;

@@ -497,11 +497,11 @@ struct DefaultsConfig {
     int nvenc_min_width = 256;
     int nvenc_min_height = 256;
     // [defaults] always_stream: components that stream their blocks REGARDLESS
-    // of whether the checkpoint would fit resident. Names are the vram-registry
-    // labels, e.g. `always_stream = h3_dit`. Honoured: h3_dit (videos over 5 s),
-    // ltx_dit, anima_dit, anima_vae, moss_dit, sdxl_vae, sdxl_clip, diffusion_qwen3
-    // (the text encoder Anima, Z-Image and Flux2 share). A card's resident_stages
-    // still wins.
+    // of whether the checkpoint would fit resident, e.g. `always_stream = h3_dit`.
+    // Honoured: h3_dit (videos over 5 s), ltx_dit, anima_dit, anima_vae, moss_dit,
+    // sdxl_vae, sdxl_clip, and diffusion_qwen3 (one name for the Qwen3 text encoder
+    // Anima, Z-Image and Flux2 share). Only LTX reads a card's resident_stages, which
+    // there wins over ltx_dit; every other label forces streaming outright.
     //
     // Streaming is not only a fallback for models too big to fit. When a block's
     // H2D transfer is shorter than its compute, the prefetcher hides it

@@ -310,6 +310,16 @@ Owner's orders, 2026-12-16:
   IMMEDIATELY."
 - "I don't want you to build most of it to learn near the end that it chokes on one vital thing." "Test the
   things you need to know to increase that confidence level."
+- (2026-12-16, during the build) "They need to be targetted tests." Each fix is tested by a targeted set (only
+  the jobs that exercise it: tools/testset/target_*.ini); the full canonical set runs only at milestones.
+- "MOSS stage is marked exact-only before the mask code, so it never becomes a reusable template > isn't this
+  a BAD thing?" A degradation (exact-only, a discarded template, a fallback) is a defect, never "safe".
+- "You have to be building the PERFECT and BEST version of this."
+- "Do not leave open items. If you find an issue or bug, stop everything and fix ALL issues before the next
+  build and tests." "Tests running while bugs exist are wasted."
+- "And do not bypass or work around issues; you must always be working FORWARD to the best possible design."
+- "These rules must also go into the design file." The known-issue list these rules govern is
+  docs/plans/design-template-coverage-2026-12-16.md.
 - On Q-H: "b is acceptable if visual testing shows no quality loss."
 - "Make sure the design file includes instructions on how to do these tests and what info is needed in the
   future when we add new model families." (§13.)

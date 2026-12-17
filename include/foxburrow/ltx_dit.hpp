@@ -470,8 +470,7 @@ private:
                                           c10::ScalarType dt, double frame_rate);
 };
 TORCH_MODULE(LtxDiT);
-ContentKey ltx_graph_content_key(const ContentKey& weights, const ComponentPayloadHash& geometry);
-// The same from the capture layout's hash (payload_hash_of(geometry)): what a cached plan carries.
+// The captured graph's component: the weights' component and the capture geometry's hash (the planner's).
 ContentKey ltx_graph_content_key(const ContentKey& weights, const ComponentPayloadHash& geometry);
 
 

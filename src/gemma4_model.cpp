@@ -504,7 +504,7 @@ torch::Tensor routed_experts(const Weights& w, const Layer& L, const torch::Tens
         const auto normed = rms_norm(residual, torch::Tensor(), c.rms_eps) * L.router_scale
                           * (1.0 / std::sqrt(static_cast<double>(c.hidden)));
         const auto probs = torch::softmax(fb::matmul(normed, L.router_proj.t()).to(torch::kFloat32), -1);
-        std::tie(top_w, top_i) = torch::topk(probs, c.top_k, -1);
+        std::tie(top_w, top_i) = fb::topk(probs, c.top_k, -1);   // (a traceable forward: the planned topk)
         top_w = top_w / top_w.sum(-1, true);
         top_w = top_w * L.per_expert_scale.index_select(0, top_i.reshape(-1)).reshape(top_i.sizes()).to(torch::kFloat32);
     }

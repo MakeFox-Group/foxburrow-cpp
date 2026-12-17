@@ -434,11 +434,12 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             return dit_drafts(card, *prepared, request, geometry, dims, meta_context, meta_guide, dtype, workspace,
                               choices, traced.emplace_back());
         };
-        // The captured graph's identity (design B13): what fixes the capture's tensors and baked scalars --
-        // the latent's sizes, the context's layout and sizes, the guide, the audio stream, the frame rate and
-        // the dtype. Per job, from plain numbers: a template serves every geometry, each graph its own.
+        // The captured graph's identity (design B13), and the run's (forward_av_graphed clears a capture made
+        // under another): what fixes the capture's tensors, baked scalars and kernels -- the latent's sizes,
+        // the context's layout and sizes, the guide, the audio stream, the frame rate, the dtype and the Sage
+        // switch. Per job, from plain numbers: a template serves every geometry, each graph its own.
         ContentDigest capture;
-        capture.field("ltx-cuda-graph-capture-v2");
+        capture.field("ltx-cuda-graph-capture-v3");
         for (const auto value : {geometry.lt, geometry.lh, geometry.lw, geometry.blh, geometry.blw})
             capture.integer(static_cast<std::uint64_t>(value));
         capture.integer(static_cast<std::uint64_t>(LtxAudioGeom::num_latents(geometry.frames, geometry.fps)));
@@ -448,6 +449,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         for (const auto size : fb::weight_sizes(context)) capture.integer(static_cast<std::uint64_t>(size));
         capture.integer(has_guide);
         capture.integer(tuning.ltx_audio);
+        capture.integer(tuning.ltx_sage);
         const auto capture_geometry = payload_hash_of(capture.finish());
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
             const auto stack = resolved_stack_sig(prepared->loras);

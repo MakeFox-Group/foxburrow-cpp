@@ -390,7 +390,7 @@ private:
     //  giving one job the other's RoPE time base.)
 
     // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
-    std::string graph_geometry_signature_;
+    ComponentPayloadHash graph_captured_;   // the plan's graph component the capture was made under
     ContentKey graph_weights_key_;
     ContentKey graph_key_;
     std::weak_ptr<LtxDiTImpl> graph_owner_;

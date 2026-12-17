@@ -22,7 +22,6 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/residency.hpp"
-#include <bit>
 #include <utility>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
@@ -1753,25 +1752,15 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
         return sizes;
     };
     const int64_t cond_tokens = cond_tokens_dim.value();
-    ContentDigest geometry;
-    geometry.field("ltx-cuda-graph-layout-v1");
-    for (const auto* tensor : {&x_in, &ax_in, &v_context, &a_context, &pos}) {
-        geometry.integer(tensor->defined());
-        if (!tensor->defined()) continue;
-        geometry.integer(static_cast<std::uint64_t>(tensor->scalar_type()));
-        geometry.integer(fb::rank(*tensor));
-        for (const auto size : plain(*tensor)) geometry.integer(size);
-        for (int64_t d = 0; d < fb::rank(*tensor); ++d) geometry.integer(fb::stride(*tensor, d).value());
-    }
-    geometry.integer(std::bit_cast<std::uint64_t>(frame_rate));
-    geometry.integer(cond_tokens);
-    const auto requested_geometry = geometry.finish();
-    if (graph_ && graph_geometry_signature_ != requested_geometry)
+    // The capture's identity is the plan's graph component (design B13: the planner names it from the job's
+    // capture geometry and the switches baked into it): a capture made under another component is cleared, so
+    // the resident row is always the one the stage's plan names and pins. (The shape and scalar checks below
+    // still guard every replay.)
+    if (graph_ && graph_key_.valid() && graph_captured_ != graph_key_.hash)
         clear_graph_storage_();
-    graph_geometry_signature_ = requested_geometry;
     auto* fb_ = foxburrow::current_fbcache();
     const auto execution_plan = StageResourcePlanScope::current();
-    if (x_in.is_meta() || cfg_.stream_blocks || !ltx_cuda_graph_enabled()
+    if (cfg_.stream_blocks || !ltx_cuda_graph_enabled()
         || !execution_plan || execution_plan->graph_storage_bytes == 0
         || (fb_ && fb_->active))
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
@@ -1819,6 +1808,7 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
         graph_pos_shape_ = poss;
         graph_frame_rate_ = frame_rate;
         graph_cond_tokens_ = cond_tokens;
+        graph_captured_ = graph_key_.hash;
         const auto result = ltx_graph_try_capture_(x_in, ax_in, v_context, a_context,
             sigma, pos, frame_rate, cond_tokens, cond_sigma, eager);
         graph_ready_ = result == GraphCaptureResult::Ready;

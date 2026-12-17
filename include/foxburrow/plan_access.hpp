@@ -70,6 +70,7 @@ at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Di
 // torch::topk with its `k` a Dim. Inside a planning scope it records the "topk" operator use: the CUDA kernel's
 // own scratch (the input's dense copy, the multi-block radix select's buffers: PyTorch 2.13 TensorTopK.cu),
 // prepared from the evaluated geometry.
+// A sorted k above 4096 (LibTorch's full-sort path, unplanned) is refused, on a run and in a plan.
 std::tuple<at::Tensor, at::Tensor> topk(const at::Tensor& t, const Dim& k, std::int64_t d = -1, bool largest = true,
                                         bool sorted = true);
 at::Tensor empty(const Shape& sizes, const at::TensorOptions& options);
@@ -176,6 +177,9 @@ void count_forwards(const Dim& forwards);
 void register_work_use();
 // Registers the "topk" operator use (fb::topk), with the other kinds.
 void register_topk_use();
+// CUB's InclusiveSumByKey temp storage for `items` uint32 values on the card (reduction_plan.cu): PyTorch's
+// multi-block topk scans with it twice, while its buffers are live.
+std::size_t topk_scan_storage_bytes(std::int64_t items, int cuda_index);
 
 // ---- code a template does not cover ----------------------------------------------------------------------------
 // Inside a recording trace, fails it with `why`: the trace still runs (its concrete plan is right) and the key

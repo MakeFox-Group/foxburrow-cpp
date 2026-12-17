@@ -17,6 +17,9 @@
 #include <ATen/ops/mean_meta.h>
 #include <ATen/ops/sum_meta.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cub/device/device_scan.cuh>
+#include <cuda/iterator>
+#include <cuda/std/functional>
 #include <torch/library.h>
 
 #include <algorithm>
@@ -403,3 +406,21 @@ at::Tensor reduce_fp32(const at::Tensor& input, int axis,
 }
 
 }
+
+namespace fb {
+// cub::DeviceScan::InclusiveSumByKey's temp storage over `items` uint32 keys and values: what PyTorch's mbtopk
+// scans withinKCounts and kthCounts with (at::cuda::cub::inclusive_sum_by_key, CUB_WRAPPER: the size query,
+// then a caching-allocator block). Asked of CUB itself on the card (its dispatch tunes per architecture). The
+// keys there are a transform of a counting iterator; the storage depends only on the value types and count.
+std::size_t topk_scan_storage_bytes(std::int64_t items, int cuda_index) {
+    if (items <= 0) return 0;
+    if (items > std::numeric_limits<int>::max()) throw std::invalid_argument("topk scan: more than INT_MAX items");
+    const c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(cuda_index));
+    std::size_t bytes = 0;
+    C10_CUDA_CHECK(cub::DeviceScan::InclusiveSumByKey(nullptr, bytes, ::cuda::counting_iterator<std::uint32_t>(0),
+        static_cast<const std::uint32_t*>(nullptr), static_cast<std::uint32_t*>(nullptr), static_cast<int>(items),
+        ::cuda::std::equal_to<>(), cudaStream_t{}));
+    return bytes;
+}
+}  // namespace fb
+

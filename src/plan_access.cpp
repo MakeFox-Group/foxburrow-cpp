@@ -118,9 +118,13 @@ namespace {
 // sorted, dense input].
 //  - launch_gather_topk_kernel: `input.contiguous()` (a copy of a strided input), then, when
 //    should_use_multiblock, mbtopk::launch's seven buffers (kthValues, ks_to_find, desired, counts,
-//    digit_cum_sum, withinKCounts, kthCounts), all live through the launch; sbtopk allocates nothing.
+//    digit_cum_sum, withinKCounts, kthCounts), all live through the launch, and the two CUB scans' temp
+//    storage (cub.cuh CUB_WRAPPER); sbtopk allocates nothing. (CUB's size is asked of the CCCL this engine is
+//    built with; LibTorch 2.13+cu132 bundles CUDA 13.2's: a scan's tile state, rounded to the allocator's
+//    512-byte blocks.)
 //  - the sort of a sorted result: sortKeyValueInplace (no allocation) while k <= 4096 (should_use_small_sort);
-//    above it the full sort path (cub radix or segmented sort, temp storage cub sizes itself), not planned.
+//    above it the full sort path (SortStable.cu: three branches of cub radix/segmented sorts), which fb::topk
+//    refuses.
 bool topk_multiblock(std::int64_t slices, std::int64_t slice) {   // (should_use_multiblock, verbatim)
     if (slices > std::numeric_limits<std::uint32_t>::max() || slice > std::numeric_limits<std::uint32_t>::max())
         return false;
@@ -137,12 +141,16 @@ foxburrow::plan::PreparedUse prepare_topk_use(int cuda_index, std::span<const st
     const bool sorted = f[1] != 0, dense = f[2] != 0;
     const auto item = static_cast<std::size_t>(c10::elementSize(dtype));
     foxburrow::plan::PreparedUse use;
-    use.invocations = 1;
     use.compute_operations = static_cast<double>(slices) * static_cast<double>(slice);
     if (slices <= 0 || slice <= 0 || k <= 0) return use;   // (no launch)
     const auto u = [](std::int64_t v) { return static_cast<std::size_t>(v); };
     if (!dense) use.workspaces.push_back(foxburrow::checked_resource_mul(u(slices) * u(slice), item));
-    if (topk_multiblock(slices, slice)) {
+    // Launches (the copy; mbtopk: the fill, two memsets, three kernels per 8-bit radix pass, the k-th counts,
+    // two CUB scans of two kernels each, the gather; sbtopk: its one kernel; the in-place sort of a sorted
+    // result)
+    const bool multiblock = topk_multiblock(slices, slice);
+    use.invocations = (dense ? 0 : 1) + (multiblock ? 9 + 3 * item : 1) + (sorted && slices * k > 1 ? 1 : 0);
+    if (multiblock) {
         // get_items_per_thread (CUDA): 40 registers a thread, 256-thread blocks, items clamped to [4, 64]
         constexpr std::int64_t kBlockThreads = 256, kRadixDigits = 256;
         const auto* props = at::cuda::getDeviceProperties(cuda_index);
@@ -160,11 +168,11 @@ foxburrow::plan::PreparedUse prepare_topk_use(int cuda_index, std::span<const st
         use.workspaces.push_back(u(slices) * kRadixDigits * sizeof(std::uint32_t));   // digit_cum_sum
         use.workspaces.push_back(u(blocks) * sizeof(std::uint32_t));       // withinKCounts
         use.workspaces.push_back(u(blocks) * sizeof(std::uint32_t));       // kthCounts
+        // (the two scans by slice, withinKCounts then kthCounts: one CUB temp block each, made and freed in turn
+        // while the seven are live: one workspace of the larger, i.e. that size)
+        use.workspaces.push_back(topk_scan_storage_bytes(blocks, cuda_index));
     }
-    if (sorted && slices * k > 1 && k > 4096)
-        throw std::logic_error("topk use: a sorted k above 4096 takes LibTorch's full-sort path, whose cub "
-                               "workspace is not planned");
-    return use;
+    return use;   // (a sorted k above 4096 never reaches here: fb::topk refuses it, a guard in a trace)
 }
 }  // namespace
 
@@ -266,6 +274,10 @@ at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Di
 }
 
 std::tuple<at::Tensor, at::Tensor> topk(const at::Tensor& t, const Dim& k, std::int64_t d, bool largest, bool sorted) {
+    // (the contract, on a run and in a plan alike; in a trace a guard, so no template serves past it)
+    if (sorted && !(k <= Dim(4096)))
+        throw std::invalid_argument("fb::topk: a sorted k above 4096 takes LibTorch's full-sort path (cub radix and "
+                                    "segmented sorts), whose scratch is not planned");
     if (!t.is_meta()) return at::topk(t, k.traced_value(), d, largest, sorted);
     const auto shape = fb::shape(t);
     if (shape.empty()) throw std::invalid_argument("fb::topk of a scalar");

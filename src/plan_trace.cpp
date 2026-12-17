@@ -837,7 +837,7 @@ bool RuleCall::enum_argument(std::size_t i) const {
         if (schema && schema->arguments().size() == inputs.size()) {
             mask.assign(inputs.size(), false);
             for (std::size_t k = 0; k < inputs.size(); ++k) {
-                auto type = schema->arguments()[k].type();
+                auto type = schema->arguments()[k].real_type();   // (type() is the boxed form: an enum is int)
                 if (const auto optional = type->cast<c10::OptionalType>()) type = optional->getElementType();
                 const auto kind = type->kind();
                 mask[k] = kind == c10::TypeKind::ScalarTypeType || kind == c10::TypeKind::LayoutType

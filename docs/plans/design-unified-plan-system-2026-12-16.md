@@ -129,6 +129,17 @@ Rules for this list (owner, 2026-12-16):
   scale-factor output, fixed in 8d38d78b) and is caught only by R4 at the next size. FORWARD FIX: the trace
   knows when an operator whose inputs carry symbolic sizes produces an output with no symbolic size; that
   is an unexplained shape, refused at trace time, so no such template is ever stored. RESEARCH.
+  RESEARCH DONE: the hole is not in the trace but in S1's reach. "An operator given plain integers" (S2) is
+  sound only if every integer passed through an S1-checked read; LibTorch's C++ frontend reads sizes in its
+  own inline header code (outside the main file S1 checks) and passes computed integers. Every frontend
+  function the engine calls was read in LibTorch 2.13's headers: pad, conv2d, avg_pool2d, grid_sample pass
+  arguments through; interpolate computes output sizes (_interp_output_size). The forward fix is not a
+  heuristic at trace time (a constant output from symbolic inputs is legitimate: adaptive pools to 1x1,
+  empty with constant sizes) but closing the hole at its source: WRITTEN 0ea8fabb: fb::interpolate covers
+  every mode (same operators and arguments as the frontend with a size; area's Meta stand-in moved into it),
+  all 29 frontend calls converted, rules for bicubic and the antialiased variants, and the S1 query refuses
+  any other torch::nn::functional call and any stock frontend module forward except containers, SiLU,
+  Dropout, Identity. Verified by the S1 check over the checked sources in the next build.
 
 #### D. Items earlier audits "accepted" (each is a defect to fix)
 

@@ -24,6 +24,15 @@ namespace foxburrow::plan {
 
 // ---- PoolSimulation ----------------------------------------------------------------------------------------
 
+namespace {
+// Capacity for n elements, grown geometrically: reserve(n) alone sets exactly n, so a vector reserved one
+// element ahead on every growth reallocated and copied itself every time (quadratic in the pool's slots).
+template <class T>
+void reserve_at_least(std::vector<T>& v, std::size_t n) {
+    if (v.capacity() < n) v.reserve(std::max(n, v.capacity() * 2));
+}
+}  // namespace
+
 std::size_t PoolSimulation::allocate(std::size_t asked) {
     // (every check and allocation first, every change after: a throw leaves the simulation as it was)
     std::size_t charged = asked;
@@ -37,8 +46,8 @@ std::size_t PoolSimulation::allocate(std::size_t asked) {
     const auto live = checked_resource_add(live_, charged);
     if (capture_ && asked && it == free_.end()) {
         const auto pool = checked_resource_add(pool_, asked);
-        slot_sizes_.reserve(slot_sizes_.size() + 1);
-        free_.reserve(slot_sizes_.size() + 1);
+        reserve_at_least(slot_sizes_, slot_sizes_.size() + 1);
+        reserve_at_least(free_, slot_sizes_.size() + 1);
         slot_sizes_.push_back(asked);   // (no throw: reserved)
         pool_ = pool;
     } else if (it != free_.end()) {
@@ -56,8 +65,9 @@ void PoolSimulation::cancel(std::size_t charged, std::size_t peak_before) noexce
 }
 
 void PoolSimulation::add_slots(const std::vector<std::size_t>& sizes) {
+    reserve_at_least(slot_sizes_, slot_sizes_.size() + sizes.size());
     slot_sizes_.insert(slot_sizes_.end(), sizes.begin(), sizes.end());
-    free_.reserve(slot_sizes_.size());
+    reserve_at_least(free_, slot_sizes_.size());
 }
 
 void PoolSimulation::release(std::size_t charged) {
@@ -117,7 +127,7 @@ void PoolSimulation::apply_transition(std::int64_t live_change, const std::vecto
         throw std::logic_error("plan: a reused pass leaves free slots the pool does not have");
     add_slots(new_slots);
     free_ = exit;
-    free_.reserve(slot_sizes_.size());   // (a free never allocates)
+    reserve_at_least(free_, slot_sizes_.size());   // (a free never allocates)
     free_count_ = count;
     live_ = live;
     pool_ = pool;

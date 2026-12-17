@@ -55,9 +55,17 @@ Rules for this list (owner, 2026-12-16):
     symbol, or irrelevant (with its reason); key_generate_request (a hand list, stage_resource_plan.cpp) is
     generated from it; accessors assert a read field's class per family. Not started (grep: no
     FB_GENERATE_PARAMS).
-  - [ ] **P1b** SDXL's non-plain requests (regional, scheduled, composable prompts) are keyed by a digest of
-    their text (sdxl_resource_plan.cpp `key.digest("request")`) on the exact tier: their structure (regions,
-    conditionings, chunk counts) becomes typed fields and the request is templated.
+  - [ ] **P1b** SDXL's non-plain requests are keyed by a digest of their text (sdxl_resource_plan.cpp
+    `key.digest("request")`) on the exact tier: their structure becomes typed fields and the request is
+    templated. FINDING (12-17, read from sdxl_denoise_is_plain): "non-plain" is far wider than the advanced
+    prompts. It is ANY request with a LoRA (resolved_loras non-empty), a source image or mask (img2img,
+    inpaint), an end image, a variation seed (subseed_strength), or regional/scheduled/composable prompts.
+    Most prod SDXL traffic carries LoRAs, so most SDXL denoise plans are exact-tier traces keyed by prompt
+    text: a template's main payoff is missing for the commonest job. Each cause is its own sub-step:
+    (i) LoRAs: the layouts of the stack (plan::key_loras), never contents, and how the forward applies them
+    (bake vs at-output factors); (ii) img2img/inpaint: the init latent and mask_proc at the latent's sizes
+    (fb::prepared_input), the box as symbols (shared with B7); (iii) variation: a structure flag;
+    (iv) advanced prompts: typed counts (regions, schedule switch steps, composable terms).
   - [ ] **P1c** SDXL CLIP (sdxl_resource_plan.cpp:602) is a hand-written ResourceLiveness simulation on the
     exact tier: moved onto the traced encoder on Dims, templated (chunks per prompt C a symbol, §7).
   - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the

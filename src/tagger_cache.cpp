@@ -759,6 +759,10 @@ struct SeatRecord {
 };
 std::mutex seat_mutex;
 std::map<int, SeatRecord> seats;
+// Per card, the tagger source (payload digest) whose sizing found a defect of the trace (a std::logic_error,
+// such as grids planning working memory in different layouts): the same source is not swept again (seconds on
+// the tagger lane, every retry) until it changes; each retry says so instead.
+std::map<int, std::string> failed_sizings;
 
 // Each byte field of `into` raised to `grid`'s (one plan serves every picture, so it holds every grid's
 // largest of each), and any operator plan `grid` holds that `into` has none matching (every grid's are the same
@@ -800,6 +804,14 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const Gpu& card) {
     const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
     if (!model) throw std::logic_error("a tagger seat is sized from the tagger's prepared source");
+    const auto source = prepared->key().hash.digest.hex();
+    {
+        std::lock_guard lock(seat_mutex);
+        if (const auto failed = failed_sizings.find(card.cuda_index());
+            failed != failed_sizings.end() && failed->second == source)
+            throw std::logic_error("tagger seat: this source's sizing found a defect before and the source is "
+                                   "unchanged; not swept again until it changes");
+    }
     const auto copies = tagger_input_copy_bytes(*model->blueprint(), model->master()->dtype());
     fb::VmmSpace::ExecutionBudget budget;
     std::pair<int, int> largest{1, 1};   // the grid whose plan holds the most working memory
@@ -852,10 +864,17 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         : kJTP3MaxSeqLen;
     const auto begin = std::chrono::steady_clock::now();
     std::size_t grids = 0;
-    for (int rows = 1; rows <= side; ++rows)
-        for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns, ++grids)
-            hold({rows, columns});
-    remember();
+    try {
+        for (int rows = 1; rows <= side; ++rows)
+            for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns, ++grids)
+                hold({rows, columns});
+        remember();
+    } catch (const std::logic_error&) {
+        // (a defect of the trace, remembered for this source: above)
+        std::lock_guard lock(seat_mutex);
+        failed_sizings[card.cuda_index()] = source;
+        throw;
+    }
     // (working: the one plan's, which holds each part at its largest over every grid; the largest single
     // picture's beside it, so what serving every picture with one plan costs is in the log)
     spdlog::info("[tagger] seat cuda={} {}: {} grids sized in {:.0f} ms; durable {} MiB, working {} MiB "
@@ -948,10 +967,14 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     stream.synchronize();
     if (!scores.defined() || !torch::isfinite(scores).all().item<bool>())
         throw std::runtime_error("the tagger's first forward on this card returned non-finite scores");
-    // (the plan this tagger was loaded and run under is the one its tag jobs commit: tagger_seat_plan)
+    // (the plan this tagger was loaded and run under is the one its tag jobs commit: tagger_seat_plan. A seat
+    // sized again meanwhile is not this load's: the load fails, and the seat's ordinary failure path takes the
+    // tagger off and sizes and loads again, never a Ready seat whose jobs are all refused)
     std::lock_guard lock(seat_mutex);
-    if (const auto found = seats.find(card.cuda_index()); found != seats.end() && found->second.plan == seat.plan)
-        found->second.loaded = true;
+    const auto found = seats.find(card.cuda_index());
+    if (found == seats.end() || found->second.plan != seat.plan)
+        throw std::logic_error("the tagger's seat was sized again while the tagger was being loaded into it");
+    found->second.loaded = true;
 }
 
 namespace {

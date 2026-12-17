@@ -261,6 +261,10 @@ private:
         // succeed: not made ahead again, and asked for in the ordinary way
         // once the stage is ready.
         std::unordered_set<int> ahead_failed;
+        // Cards whose replay was a BACKGROUND one (asked while the card refused the job: D2, so that placement
+        // can tell "won't fit anywhere" from "not plannable yet") and threw. Never given up for that, never
+        // waited for: asked again once the card takes the job, as an ordinary replay.
+        std::unordered_set<int> background_failed;
         // cuda index -> the replay (PlanTask::id) queued or running on that
         // card for this build. A replay that returns and is not the one named
         // here counts for nothing: it was written off when its card went
@@ -281,6 +285,7 @@ private:
         int lane = -1;
         std::vector<torch::Tensor> inputs;
         bool ahead = false;   // a training job's next segment, replayed while the current one runs
+        bool background = false;   // asked while its card refused the job (PlanBuild::background_failed)
         std::uint64_t id = 0; // unique; see PlanBuild::task_of
         // A composite's build (build_detached): no PlanBuild; its answers land in the plan cache and its book
         // in composite_books_, where the next placement pass reads them. The key (composite_key) it is

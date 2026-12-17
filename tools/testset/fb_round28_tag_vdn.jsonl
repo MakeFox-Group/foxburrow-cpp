@@ -1,0 +1,2 @@
+{"kind": "tag", "model": "JTP-3", "width": 512, "height": 512, "threshold": 0, "top_k": 50}
+{"cfg": 1, "fps": 24, "frames": 121, "height": 608, "kind": "generate", "model": "minimax_h3_fl2va_pruned_nvfp4", "prompt": "a fox walking beside a quiet stream, continuous cinematic motion", "sampler": "res_multistep", "seed": 978200, "steps": 40, "width": 480, "_audio_sample_rate": 32000, "_audio_channels": 2, "fbcache": true, "_case": "h3-lifecycle", "_required_gpu_uuid": "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96", "_forbidden_gpu_uuid": "GPU-67a63e58-0817-9a91-197d-4d63ab18409f"}

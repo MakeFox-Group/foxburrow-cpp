@@ -123,7 +123,8 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **B8** sdxl_resource_plan.cpp:289 "a non-contiguous SDXL VAE source". RESEARCH.
 - [ ] **B9** h3_resource_plan.cpp:149 "a non-contiguous H3 input". RESEARCH.
 - [ ] **B10** h3_resource_plan.cpp:679 "H3 attention profile or window simulation". RESEARCH.
-- [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention (an experiment)". RESEARCH.
+- [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention (an experiment)". With P1's H3 step (E1: the window loop's
+  count follows F, a guard once H3's sizes are Dims).
 - [ ] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention (data-dependent kernels)". RESEARCH.
 - [ ] **B13** ltx_resource_plan.cpp:146 and ltx_dit.cpp:1752 "LTX CUDA graph: the capture layout is the job's sizes".
   RESEARCH.
@@ -200,7 +201,11 @@ Rules for this list (owner, 2026-12-16):
 
 #### E. Unrelated issues found during this work (fixed in the same pass)
 
-- [ ] **E1** H3 VDN planning bug (recorded earlier as out of scope). RESEARCH.
+- [ ] **E1** H3 VDN planning bug (recorded earlier as out of scope). Cause: h3_vdn_kernels.cu's wrappers
+  launch on any tensor and tconv_act2 requires CUDA. WRITTEN (see git log, "VDN kernels plan on Meta"): each
+  wrapper makes the same tensors on Meta and returns before the launch. Templating VDN (B11) belongs to P1's
+  H3 step: its window loop's count follows F, a structure guard of the H3 key once H3's sizes are Dims.
+  Verified after the build by an H3 job with the VDN switch on, on glucose's test config only.
 - [ ] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). RESEARCH.
 - [ ] **E3** Bot /current reply fails MESSAGE_TOO_LONG (prod bot; fix in makefoxsrv, prod restart by the
   owner). RESEARCH.

@@ -262,10 +262,17 @@ public:
         // Loop decisions bottom-up, in the order loops ended (every loop a pass can refer to has ended first).
         decisions_.resize(loops_.size());
         for (const auto loop : end_order_) decide(loop);
-        // Then every free, once: which counts each loop's compiled bodies serve.
-        {
+        // Then every free, once: which counts each loop's compiled bodies serve. A loop pinned because a pass
+        // among its last 4 made what is freed after the loop (a step loop's result) is decided again with that
+        // pass in its tail -- a tail pass is fixed from the end, so the free names it at any count -- and every
+        // free bounded again; the tails only grow (at most 4), so this ends.
+        for (;;) {
+            bounds_.clear();
+            tail_need_grew_ = false;
             Chain c;
             bound_list(root_, c);
+            if (!tail_need_grew_) break;
+            for (const auto loop : end_order_) decide(loop);
         }
         p_.sims = trace_.bodies();
         p_.trace_use_site.assign(trace_.uses().size(), kNoIndex);
@@ -511,6 +518,14 @@ private:
     };
     std::map<std::vector<std::uint32_t>, Bounds> bounds_;
     Bounds& bounds_of(std::uint32_t loop) { return bounds_[loop_position_.at(loop)]; }
+    // Per loop position: the least tail that holds every pass among its last 4 whose allocation is freed from
+    // outside the loop (decide() asks for it; bound_free records it as it pins).
+    std::map<std::vector<std::uint32_t>, std::uint32_t> tail_need_;
+    bool tail_need_grew_ = false;
+    std::uint32_t tail_need(std::uint32_t loop) const {
+        const auto it = tail_need_.find(loop_position_.at(loop));
+        return it == tail_need_.end() ? 0 : it->second;
+    }
     void pin(std::uint32_t loop, std::uint32_t a, std::int64_t made, std::int64_t freed, const char* how) {
         auto& b = bounds_of(loop);
         if (!b.pinned)
@@ -587,8 +602,15 @@ private:
             const auto& level = pos.chain[i];
             const auto& d = decisions_.at(level.loop);
             const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
-            if (d.middle && level.pass >= d.head && n - 1 - level.pass >= d.tail)
+            if (d.middle && level.pass >= d.head && n - 1 - level.pass >= d.tail) {
                 pin(level.loop, a, level.pass, -1, "a middle pass's allocation freed from outside its loop");
+                const auto need = n - level.pass;   // (the tail that holds the pass)
+                auto& want = tail_need_[loop_position_.at(level.loop)];
+                if (need <= 4 && need > want) {
+                    want = static_cast<std::uint32_t>(need);
+                    tail_need_grew_ = true;
+                }
+            }
         }
     }
 
@@ -620,18 +642,24 @@ private:
         // (the head holds a step loop's warm-up AND its history's reach: a multistep sampler whose step frees the
         //  output of k steps back frees a pre-loop or head pass's in its first k middle steps, so its head is
         //  warm-up + k -- UniPC at order 3: 2 + 3 = 5. At most 8 serves every multistep order to 4; the tail,
-        //  the lower-order final steps, at most 4. A loop shorter than head + tail + 2 stays exact.)
-        for (std::int64_t total = 0; total <= 12 && !found; ++total) {
-            for (std::int64_t h = 0; h <= std::min<std::int64_t>(8, total) && !found; ++h) {
-                const auto t = total - h;
-                if (t > 4 || h + t + 2 > n) continue;
-                bool same = true;
-                for (auto p = h + 1; p < n - t && same; ++p) same = tokens[p] == tokens[h];
-                if (!same) continue;
-                // (at least two middle passes, as the trace had; bound_free raises it for the references)
-                best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false, h + t + 2, {}};
-                found = true;
+        //  the lower-order final steps, at most 4. A loop shorter than head + tail + 2 stays exact. The tail is at
+        //  least what the loop's escaping last passes need (tail_need, from bound_free); with none that fits, the
+        //  least tail, and bound_free pins as before.)
+        for (const auto least_tail : {static_cast<std::int64_t>(tail_need(loop_id)), std::int64_t{0}}) {
+            for (std::int64_t total = least_tail; total <= 12 && !found; ++total) {
+                for (std::int64_t h = 0; h <= std::min<std::int64_t>(8, total - least_tail) && !found; ++h) {
+                    const auto t = total - h;
+                    if (t > 4 || h + t + 2 > n) continue;
+                    bool same = true;
+                    for (auto p = h + 1; p < n - t && same; ++p) same = tokens[p] == tokens[h];
+                    if (!same) continue;
+                    // (at least two middle passes, as the trace had; bound_free raises it for the references)
+                    best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false,
+                                        h + t + 2, {}};
+                    found = true;
+                }
             }
+            if (found) break;
         }
         if (!found) {
             // (which passes repeat their predecessor, and where the first that does not after pass 1 parts from
@@ -1216,7 +1244,7 @@ public:
     }
 
     void run() { run_body(0); }
-    std::uint64_t bodies_run = 0, ops_run = 0, passes_skipped = 0, passes_reused = 0;   // (EvaluationResult's replay_*)
+    std::uint64_t bodies_run = 0, ops_run = 0, passes_skipped = 0, passes_reused = 0, passes_cycled = 0;   // (EvaluationResult's replay_*)
 
     std::vector<PoolSimulation> sims_;
     std::size_t nonzero = 0;
@@ -1526,14 +1554,17 @@ private:
         return true;
     }
 
+    // The pass state `back` passes before the newest (0: the newest).
+    static const PassState& back_of(const std::vector<PassState>& history, std::int64_t back) {
+        return history[history.size() - 1 - static_cast<std::size_t>(back)];
+    }
+
     // Whether the last passes repeat with `period` (the history holds 3 periods at least): each of the last
     // period's passes the same shape as the pass a period before it, with the same rise over each of the last
     // two periods (same_rise: none negative). Period 1 is the plain settle; a longer one is a cycle the pool
     // settles into, the best fit alternating between slots of different sizes (SDXL DPM++ 2M: period 2).
     static bool settled(const std::vector<PassState>& history, std::int64_t period) {
-        const auto at = [&](std::int64_t back) -> const PassState& {
-            return history[history.size() - 1 - static_cast<std::size_t>(back)];
-        };
+        const auto at = [&](std::int64_t back) -> const PassState& { return back_of(history, back); };
         for (std::int64_t j = 0; j < period; ++j)
             if (!same_shape(at(j + period), at(j)) || !same_rise(at(j + 2 * period), at(j + period), at(j)))
                 return false;
@@ -1757,10 +1788,9 @@ private:
     void skip(std::size_t depth, std::int64_t pass, std::int64_t r, std::int64_t head,
               const std::vector<PassState>& history, std::int64_t period, const ProgramLoop& loop) {
         passes_skipped += static_cast<std::uint64_t>(r);
+        if (period > 1) passes_cycled += static_cast<std::uint64_t>(r);
         const auto periods = static_cast<std::size_t>(r / period);
-        const auto at = [&](std::int64_t back) -> const PassState& {
-            return history[history.size() - 1 - static_cast<std::size_t>(back)];
-        };
+        const auto at = [&](std::int64_t back) -> const PassState& { return back_of(history, back); };
         // instances made in the middle: kept ones copied into every skipped pass (from the last period's pass
         // of its phase), the rest moved r passes on
         // (the loop's own list: the capture just before compacted it)
@@ -1826,7 +1856,17 @@ private:
 
 };
 
-std::int64_t count_class(std::int64_t n) { return n <= 0 ? 0 : std::min<std::int64_t>(n, 4); }
+// R3's class of a loop's count (Signature::count_class): 0 (no pass), 1, 2, 3 (each its own), 4 (four or more)
+// for a loop without a middle; with one, 4 while its middle is shorter than the period-1 settle window plus a
+// pass (every middle pass replayed), 5 once it reaches it (the replay skips): the two paths an exact answer comes
+// by, each verified by a full trace before it is trusted.
+std::int64_t count_class(std::int64_t n, const ProgramLoop& loop, std::int64_t reach) {
+    if (n <= 0) return 0;
+    if (n < 4) return n;
+    if (!loop.has_middle) return 4;
+    const auto middle = n - static_cast<std::int64_t>(loop.head) - static_cast<std::int64_t>(loop.tail);
+    return middle > std::max<std::int64_t>(3, reach + 2) ? 5 : 4;
+}
 
 }  // namespace
 
@@ -1914,7 +1954,8 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             return result;
         }
     }
-    for (const auto& loop : program_.loops) {
+    for (std::size_t l = 0; l < program_.loops.size(); ++l) {
+        const auto& loop = program_.loops[l];
         const auto n = values.at(loop.count);
         if (n != loop.traced_count && (n < loop.count_lo || n > loop.count_hi)) {
             result.reason = "loop " + loop.name + " runs " + std::to_string(n) + " passes; its bodies serve " +
@@ -1922,7 +1963,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
                                                             : std::to_string(loop.count_lo) + " or more");
             return result;
         }
-        result.signature.count_class.push_back(static_cast<std::uint8_t>(count_class(n)));
+        result.signature.count_class.push_back(static_cast<std::uint8_t>(count_class(n, loop, loop_reach_.at(l))));
     }
     if (!evaluate_nodes(value_nodes_)) return result;
     for (const auto d : divisions_) {
@@ -1968,6 +2009,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     result.replay_bodies = replay.bodies_run;
     result.replay_ops = replay.ops_run;
     result.replay_skipped = replay.passes_skipped;
+    result.replay_cycled = replay.passes_cycled;
     result.replay_reused = replay.passes_reused;
     phase_end(2);
     // Atoms, then the drafts' fields.

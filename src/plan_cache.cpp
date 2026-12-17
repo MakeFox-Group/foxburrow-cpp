@@ -564,7 +564,7 @@ public:
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
         std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
         std::uint64_t phase_count = 0;
-        std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0;   // (summed over phase_count)
+        std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0, replay_cycled = 0;   // (summed over phase_count)
     };
     std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
     static double mean(std::uint64_t total, std::uint64_t count) {
@@ -598,7 +598,8 @@ public:
                                  phase_means(record), mean(record.replay_bodies, record.phase_count),
                                  mean(record.replay_ops, record.phase_count),
                                  mean(record.replay_skipped, record.phase_count),
-                                 mean(record.replay_reused, record.phase_count)});
+                                 mean(record.replay_reused, record.phase_count),
+                                 mean(record.replay_cycled, record.phase_count)});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -1027,6 +1028,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 record.replay_ops += r.replay_ops;
                 record.replay_skipped += r.replay_skipped;
                 record.replay_reused += r.replay_reused;
+                record.replay_cycled += r.replay_cycled;
             }
             answer = std::move(r.plans);
             answer_nonzero = r.nonzero_allocations;

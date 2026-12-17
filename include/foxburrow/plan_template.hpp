@@ -243,7 +243,8 @@ struct TemplateUnsupported : std::runtime_error {
 // R3's signature of one evaluation: the entries the job exhibits (§4).
 struct Signature {
     std::vector<std::uint8_t> division_zero;   // per division node: 1 when the dividend is a multiple
-    std::vector<std::uint8_t> count_class;     // per loop: 1, 2, 3 or 4 (four or more)
+    std::vector<std::uint8_t> count_class;     // per loop: 1, 2, 3, 4 (four or more; with a middle, too short to
+                                               // settle), 5 (a middle the replay skips): plan_template.cpp count_class
 };
 
 struct EvaluationResult {
@@ -258,8 +259,9 @@ struct EvaluationResult {
     std::array<double, 4> phase_ms{};
     // (the replay's work: the bodies it ran, their operations, and the loop passes it counted without running
     //  them, and the passes whose recorded transition it applied instead of running them; GET /plan, where the
-    //  replay's cost is read as passes x a pass's operations)
-    std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0;
+    //  replay's cost is read as passes x a pass's operations; `replay_cycled`: those of replay_skipped a loop
+    //  settled into a cycle longer than one pass skipped, kSettlePeriods)
+    std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0, replay_cycled = 0;
 };
 
 // The operator invocations and compute a draft's uses add (each use counted once per pass it runs in).

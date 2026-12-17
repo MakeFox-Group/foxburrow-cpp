@@ -707,80 +707,146 @@ void check_safety() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 4. Step loops (Remaining work 9, Q-D): every sampler's step loop is an fb::plan_repeat whose settled middle
-// passes the replay skips, so a template's evaluation costs about the same at 40 steps as at 10. Each sampler is
-// traced on Meta into a graph pool (as the UNet's forwards are) with a stand-in denoiser, compiled and evaluated
-// at its own binding; the replay's operation count at 40 steps must stay within 1.5x of 10 steps'. A ping-pong
-// loop joins them: its best fit alternates between a larger free slot and its own, so its passes settle with
-// period 2 (the live bytes alternate), as SDXL DPM++ 2M's did on glucose (round 34).
+// 4. Step loops (Remaining work 9, Q-D; A4): every sampler's step loop is an fb::plan_repeat whose settled middle
+// passes the replay skips, so a template's evaluation costs the same at 80 steps as at 40. Each stage is traced on
+// Meta into a graph pool (as the UNet's forwards are) with the step count a symbol (PlanRepeatCount, as
+// sdxl_resource_plan binds it), compiled at 40 steps and evaluated at 40, 41 and 80; each answer must equal a fresh
+// trace at that count exactly (compare_plans, 0 bytes over), the 80-step replay must skip passes and cost at most
+// 1.1x the 40-step one. Beside the samplers (stand-in denoiser), loops built to settle into cycles (DECISION
+// PERIODIC SETTLE): a ping-pong (a free slot half again the result's size: the best fit alternates, period 2, as
+// SDXL DPM++ 2M's did on glucose, round 34), the same with an allocation kept by every pass (live rises each
+// pass: copies from the pass of each phase), a rotation through three slots (period 3), and a ping-pong nested
+// in an outer step loop; each must skip by cycles (replay_cycled).
 
 void check_step_loops() {
     using foxburrow::Sampler;
-    using Stage = std::function<at::Tensor(const at::Tensor& x, std::int64_t steps)>;
-    const auto replay_ops = [](const std::string& name, const Stage& stage, std::int64_t steps) {
+    using Stage = std::function<at::Tensor(const at::Tensor& x)>;
+    struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
+                    std::size_t nonzero = 0; };
+    const auto trace_at = [](const std::string& name, const Stage& stage, std::int64_t steps) {
+        Traced out;
         plan::PlanTrace trace("steps:" + name, 64, false);
         const auto n = trace.declare({"n", 8, 64}, 32);
+        const auto count = trace.declare({"steps", 8, 128}, steps);
         foxburrow::StageResourcePlan plan;
         std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
         {
             foxburrow::MetaAllocationTraceScope scope(64, true);
+            const fb::PlanRepeatCount bound("sampler_steps", count);
             const auto x = fb::empty({1, 4, n * 8, n * 8}, kF);
-            fb::finish_trace(drafts.front(), scope, {stage(x, steps)});
+            fb::finish_trace(drafts.front(), scope, {stage(x)});
         }
         trace.finish();
-        std::size_t nonzero = trace.skipped_nonzero();
-        for (const auto& a : trace.allocations()) nonzero += a.asked > 0 ? 1 : 0;
-        const std::vector<foxburrow::StageResourcePlan> traced{drafts.front().plan};
-        const auto variant = plan::PlanVariant::compile(trace, std::move(drafts));
-        const std::int64_t binding = 32;
-        const auto result = variant->evaluate(std::span<const std::int64_t>(&binding, 1), -1);
-        if (!result.applies) throw std::runtime_error("the template refused its own binding: " + result.reason);
-        // (the skipping replay's answer against the trace that ran every pass: exact, not over by a byte)
-        const auto differs = plan::compare_plans(result.plans, traced, result.nonzero_allocations, nonzero,
-                                                 plan::PlanComparison{"replay", "trace", 0});
-        if (!differs.empty()) fail("step loops: " + name + " at " + std::to_string(steps) + " steps: " + differs);
-        // (the step loop's structure, printed beside a failure: head, middle, tail, and its frees' reach back)
-        std::string loops;
-        for (std::size_t l = 0; l < variant->program().loops.size(); ++l) {
-            const auto& loop = variant->program().loops[l];
-            if (loop.name != "sampler_steps") continue;
-            loops += " [head " + std::to_string(loop.head) + (loop.has_middle ? " middle" : " no middle") + " tail " +
-                     std::to_string(loop.tail) + " reach " + std::to_string(variant->loop_reach().at(l)) + "]";
-        }
-        return std::make_pair(result.replay_ops, loops);
+        out.nonzero = trace.skipped_nonzero();
+        for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
+        out.plans.push_back(drafts.front().plan);
+        out.variant = plan::PlanVariant::compile(trace, std::move(drafts));
+        return out;
     };
-    std::vector<std::pair<std::string, Stage>> stages;
+    // (a stage's step count, read the way the samplers read theirs: the loop takes the bound symbol)
+    struct StepStage { std::string name; std::function<at::Tensor(const at::Tensor&, std::int64_t)> run; bool cycles; };
+    std::vector<StepStage> stages;
     for (const auto sampler : {Sampler::EulerA, Sampler::Euler, Sampler::Heun, Sampler::DPMPP_2M,
                                Sampler::DPMPP_2M_SDE, Sampler::DPMPP_SDE, Sampler::DPMPP_2S_A, Sampler::UniPC,
                                Sampler::DDIM})
-        stages.emplace_back(foxburrow::to_string(sampler), [sampler](const at::Tensor& x, std::int64_t steps) {
+        stages.push_back({foxburrow::to_string(sampler), [sampler](const at::Tensor& x, std::int64_t steps) {
             // (a real, decreasing sigma trajectory ending on 0, as the families build it)
             const auto sigmas = at::cat({at::linspace(10.0, 0.1, steps, at::kFloat), at::zeros({1}, at::kFloat)});
             const foxburrow::DenoiseFn denoise = [](const at::Tensor& v, double sigma) {
                 return (v * (1.0 / (1.0 + sigma))) + v;
             };
             return foxburrow::sample(sampler, x, sigmas, denoise, nullptr, 0.0);
-        });
-    stages.emplace_back("ping-pong", [](const at::Tensor& x, std::int64_t steps) {
-        // (a free slot half again x's size before the loop: pass 1's result takes it and frees x's slot, pass 2's
-        //  takes x's slot back and frees the larger, ...)
-        { const auto larger = fb::empty({1, 6, fb::dim(x, 2), fb::dim(x, 3)}, kF); }
+        }, false});
+    // (each made after its result's first slot, so the result does not take them: pass 1's result takes the
+    //  larger free slot and frees the first, pass 2's takes the first back, ...)
+    const auto larger = [](const at::Tensor& like, std::int64_t channels) {
+        const auto t = fb::empty({1, channels, fb::dim(like, 2), fb::dim(like, 3)}, kF);
+    };
+    stages.push_back({"ping-pong", [larger](const at::Tensor& x, std::int64_t steps) {
         auto y = x * 2.0;
+        larger(x, 6);
         fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t) { y = y * 2.0; });
         return y;
-    });
-    for (const auto& [name, stage] : stages) {
+    }, true});
+    stages.push_back({"ping-pong kept", [larger](const at::Tensor& x, std::int64_t steps) {
+        auto y = x * 2.0;
+        larger(x, 6);
+        // (one allocation a pass held past the loop, larger than either slot y alternates between, so it takes a
+        //  new slot each pass and the ping-pong goes on beneath it; the list freed after the loop, by a range)
+        std::vector<at::Tensor> kept;
+        fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t) {
+            y = y * 2.0;
+            kept.push_back(fb::empty({1, 8, fb::dim(x, 2), fb::dim(x, 3)}, kF));
+        });
+        auto out = y * 2.0;
+        kept.clear();
+        return out;
+    }, true});
+    stages.push_back({"rotate three", [](const at::Tensor& x, std::int64_t steps) {
+        // (two results live across a pass, three slots of three sizes: each pass's result takes the one free
+        //  slot and frees the oldest, so the slot sizes come round every three passes)
+        auto cur = x * 2.0;
+        { const auto a = fb::empty({1, 5, fb::dim(x, 2), fb::dim(x, 3)}, kF);
+          const auto b = fb::empty({1, 6, fb::dim(x, 2), fb::dim(x, 3)}, kF); }
+        at::Tensor prev;
+        fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t) {
+            auto next = cur * 2.0;
+            prev = cur;
+            cur = next;
+        });
+        return cur + prev;
+    }, true});
+    stages.push_back({"nested ping-pong", [larger](const at::Tensor& x, std::int64_t steps) {
+        auto y = x * 2.0;
+        larger(x, 6);
+        fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t) {
+            fb::plan_repeat("inner", plan::Dim(12), [&](std::int64_t) { y = y * 2.0; });
+        });
+        return y;
+    }, true});
+    for (const auto& st : stages) {
         try {
-            const auto [few, few_loops] = replay_ops(name, stage, 10);
-            const auto [many, many_loops] = replay_ops(name, stage, 40);
-            std::printf("step loops: %-14s replay ops %6llu at 10 steps, %6llu at 40%s\n", name.c_str(),
-                        static_cast<unsigned long long>(few), static_cast<unsigned long long>(many),
-                        many_loops.c_str());
-            if (static_cast<double>(many) > 1.5 * static_cast<double>(few))
-                fail("step loops: " + name + "'s middle steps are not skipped (" + std::to_string(few) + " ops at 10 "
-                     "steps, " + std::to_string(many) + " at 40)");
+            const Stage at40 = [&](const at::Tensor& x) { return st.run(x, 40); };
+            const auto compiled = trace_at(st.name, at40, 40);
+            std::string loops;   // (the step loop's structure, printed beside the counts)
+            for (std::size_t l = 0; l < compiled.variant->program().loops.size(); ++l) {
+                const auto& loop = compiled.variant->program().loops[l];
+                if (loop.name != "sampler_steps") continue;
+                loops += " [head " + std::to_string(loop.head) + (loop.has_middle ? " middle" : " no middle") +
+                         " tail " + std::to_string(loop.tail) + " reach " +
+                         std::to_string(compiled.variant->loop_reach().at(l)) + "]";
+            }
+            std::uint64_t ops[3] = {}, skipped[3] = {}, cycled[3] = {};
+            const std::int64_t counts[3] = {40, 41, 80};
+            for (int c = 0; c < 3; ++c) {
+                const std::int64_t bindings[2] = {32, counts[c]};
+                const auto result = compiled.variant->evaluate(bindings, -1);
+                if (!result.applies) {
+                    fail("step loops: " + st.name + " refused " + std::to_string(counts[c]) + " steps: " + result.reason);
+                    continue;
+                }
+                ops[c] = result.replay_ops;
+                skipped[c] = result.replay_skipped;
+                cycled[c] = result.replay_cycled;
+                const Stage fresh_stage = [&](const at::Tensor& x) { return st.run(x, counts[c]); };
+                const auto fresh = trace_at(st.name, fresh_stage, counts[c]);
+                const auto differs = plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations,
+                                                         fresh.nonzero, plan::PlanComparison{"replay", "trace", 0});
+                if (!differs.empty())
+                    fail("step loops: " + st.name + " at " + std::to_string(counts[c]) + " steps: " + differs);
+            }
+            std::printf("step loops: %-16s replay ops %6llu / %6llu / %6llu at 40 / 41 / 80 steps, skipped %llu, "
+                        "by cycles %llu at 80%s\n", st.name.c_str(), static_cast<unsigned long long>(ops[0]),
+                        static_cast<unsigned long long>(ops[1]), static_cast<unsigned long long>(ops[2]),
+                        static_cast<unsigned long long>(skipped[2]), static_cast<unsigned long long>(cycled[2]),
+                        loops.c_str());
+            if (skipped[2] == 0) fail("step loops: " + st.name + " skipped no pass at 80 steps");
+            if (static_cast<double>(ops[2]) > 1.1 * static_cast<double>(ops[0]))
+                fail("step loops: " + st.name + "'s replay grows with the steps (" + std::to_string(ops[0]) +
+                     " ops at 40, " + std::to_string(ops[2]) + " at 80)");
+            if (st.cycles && cycled[2] == 0) fail("step loops: " + st.name + " did not skip by cycles");
         } catch (const std::exception& e) {
-            fail("step loops: " + name + " threw: " + e.what());
+            fail("step loops: " + st.name + " threw: " + e.what());
         }
     }
 }

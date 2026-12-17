@@ -678,7 +678,7 @@ Rules for this list (owner, 2026-12-16):
   along a dim unsupported). The MOSS repeat discards: the recorder (plan_access.cpp plan_repeat) skips once
   two passes in a row leave the Meta pool as they found it, but the compiler (plan_template.cpp decide) needs
   a middle of at least two passes with identical tokens (each allocation's formula, each free's reference,
-  each operator's geometry) after at most four head passes, and refuses a skipped loop whose bodies serve
+  each operator's geometry) after at most four head passes (eight since 7f7f77fc), and refuses a skipped loop whose bodies serve
   only its recorded passes. The two criteria can disagree (flux2 resnet conv1 reads its input on demand:
   a pass may free what an earlier pass made). WRITTEN: the refusal names its cause: with no middle, which
   recorded passes repeat their predecessor and the record where the first that does not parts from it; when
@@ -983,7 +983,7 @@ Rules for this list (owner, 2026-12-16):
   values; the 9th and 10th were inside the verified range and verified again only for the range rule).
   NOT MET: SDXL denoise answered p50 5.17 ms, p99 22.75 ms (the 40-step answer). The replay settles a
   loop after three alike middle passes (run_loop: window = max(3, reach + 2), same_shape and same_rise),
-  about 0.8 ms a UNet pass: head (<= 4) + 3 + tail (<= 4) passes at best, and the 40-step answer replayed
+  about 0.8 ms a UNet pass: head (<= 4; <= 8 since 7f7f77fc) + 3 (3P at period P, 66db5a80) + tail (<= 4) passes at best, and the 40-step answer replayed
   about 27 (its middle passes' allocator states not yet alike: the pool still growing). The startup
   pixel-ceiling probes trace at the asking job's step count (850-1100 ms at 20 steps; not a regression).
   Profile (perf -a, matching binary): ExprPool interning 2.3% of the burrow's CPU (node-based

@@ -1464,7 +1464,7 @@ Rules for this list (owner, 2026-12-16):
   halvings stop at tile_pad (1 px when the pad is 0). Behaviour: a card on which only a tile smaller than
   the halo would fit no longer takes that upscale (told to the owner).
   VERIFIED (12-17): round 26 planned the upscaler (family=upscale op=rrdb, 4 plans) with halvings stopping at tile_pad; 0 errors.
-  (Since E5 the ladder is tile_ladder's powers of two, stopping at the power of two at or above tile_pad.)
+  (Since E5 the ladder is tile_ladder's fixed rungs, stopping at the first rung at or above tile_pad.)
 - [x] **D8** The tagger seat sweep costs about 2 s per seat sizing. Finding: the cost was on the scheduler
   thread: each load retry of an empty-held seat swept again only to notice a changed file by size, and a
   stale seat was sized in seat_tagger on that thread. WRITTEN 11780f63: the retry compares the source's
@@ -1560,8 +1560,8 @@ Rules for this list (owner, 2026-12-16):
   shared almost none of its keys: glucose round 32's 4 SDXL jobs made 224 vae_decode traces, 177 of them new
   keys ("no variant yet"), and 54 vae_encode; about 2 s of tracing per new size, never amortised (prod has 99
   TXT2IMG sizes a day, item 10). The same halving ladder was written four times (SDXL, LTX VAE, RRDB upscaler,
-  vae_tile_halvings for MOSS, Anima, FLUX.2 and Z-Image). FIX (044fc12c): one tile_ladder (tile_starts.hpp),
-  the powers of two from the largest at most half the longest side down to the minimum, used by all four
+  vae_tile_halvings for MOSS, Anima, FLUX.2 and Z-Image). FIX (044fc12c, final form below): one tile_ladder
+  (tile_starts.hpp), one fixed ladder of edges at most half the longest side down to the minimum, used by all four
   (vae_tile_halvings renamed vae_tile_ladder); SDXL's grid breakpoints (8-aligned edges where a tile row
   disappears) kept on top. Research: no published tiler derives its tile edges from the picture size; ComfyUI's
   VAEDecodeTiled offers tile_size in 32 px steps, 64-4096, overlap cut to a quarter of the tile when too large
@@ -1572,12 +1572,15 @@ Rules for this list (owner, 2026-12-16):
   inside the halo's own argument). The symbolic tile (one key per batch and card, the tile a symbol: TileAxis
   over Dims, ceildiv by an expression, which ExprPool supports) is the further step; not taken now because the
   key count is already a small fixed set and the feather masks read the tile length as a number
-  (make_feather_1d). AUDIT 55 (Sonnet) fixed: the ladder's top is the largest power of two strictly below the
-  side (at least half of it: the families without SDXL's breakpoints keep a two-tiles-a-side option, which
-  starting at a power of two at most half the side lost, e.g. 128 at a 152 side where 76 was offered); the
-  minimum is rounded up to a power of two before the empty check (an RRDB pad of 10 left a 20-31 px input no
-  tiled candidate); stale comments. To verify: the next round's vae_decode "no variant yet" count against
-  round 32's.
+  (make_feather_1d). AUDITS 55-56 (Sonnet): powers of two from at most half the side are coarser than the
+  halving they replaced (64 where 76 was offered at a 152 side); a first fix raising the top above half the side
+  (9689e1d1) offered rungs that save nothing (an RRDB tile padded past the whole picture; two tiles a side of
+  nearly the whole side; SDXL's count-2 breakpoint already gives two tiles). FINAL: tile_ladder is the fixed
+  ladder of powers of two and their halves again (1, 2, 3, 4, 6, 8, 12, ..., 64, 96, 128, 192: Tiled VAE's own
+  decoder ladder), at most half the side (every rung cuts a side into three tiles or more, as the halving's first
+  rung did with any overlap) and at least the minimum; neighbours 1.5x apart, finer than the halving's 2x; still
+  one small set for every size. An RRDB pad that is no rung (10) starts at the next rung (12). SDXL keeps its
+  breakpoints on top. To verify: the next round's vae_decode "no variant yet" count against round 32's.
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
 (run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,
@@ -2438,7 +2441,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     upsamples by fb::interpolate to twice the size, the crop by fb::narrow). Forwards counted by
     fb::count_forwards.
   - The upscaler's sizes: height and width symbols (modulus the unshuffle factor), batch a key count. Its
-    tile candidates (tile_ladder's powers of two, or the override; E5) and each candidate's tile-batch halvings are
+    tile candidates (tile_ladder's fixed rungs, or the override; E5) and each candidate's tile-batch halvings are
     structure: keyed as lists, computed from the request's sizes outside the trace.
 - DONE (12-16) upscaler templated (the DESIGN entry above, acc62941 and f9b25151): ModelPlanSize and
   ModelPlanBuilder; the four exact standalone builders wrap their plans in drafts_of; the upscaler's plan is

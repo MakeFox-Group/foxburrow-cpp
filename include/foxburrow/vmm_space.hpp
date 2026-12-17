@@ -1013,6 +1013,9 @@ private:
         // Bytes funded beyond the plan (execution_fits_locked_'s overdraft;
         // the budget itself never grows), and how many allocations did it.
         std::size_t overdraft = 0, overdraft_allocations = 0;
+        // The owner's highest usage while the claim was held, per kind: the plan's accuracy, logged when
+        // the claim is released (a plan larger than what its stage used is the Meta trace's error too).
+        ExecutionBudget peak{};
     };
     struct FundedSpan {
         std::uint64_t id;
@@ -1030,6 +1033,7 @@ private:
     std::array<std::size_t, 2> funded_granule_bytes_{};
     std::uint64_t next_span_id_ = 0;
     [[nodiscard]] ExecutionBudget execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
+    void note_usage_peak_locked_(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_held_locked_(const ExecutionClaim* candidate = nullptr,
         const std::vector<std::shared_ptr<const std::string>>* completed = nullptr) const noexcept;
     bool prepare_execution_claim_locked_(ExecutionClaim& claim,

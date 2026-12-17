@@ -2653,6 +2653,7 @@ bool VmmSpace::fund_span_locked_(Span span, const std::string& resource,
         (void)entry;
         if (!inserted) return false;
         usage.bytes[index] += span.bytes;
+        note_usage_peak_locked_(owner ? *owner : std::string{});
         funded_span_bytes_.bytes[index] += span.bytes;
         for (auto va = span.base & ~(gran_ - 1); va < align_up_(span.end(), gran_); va += gran_) {
             auto& granule = granules_[static_cast<std::size_t>(gindex_(va))];
@@ -2809,13 +2810,28 @@ bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, Executi
     return false;
 }
 
+void VmmSpace::note_usage_peak_locked_(const std::string& owner) noexcept {
+    const auto claim = execution_claims_.find(owner);
+    const auto usage = execution_usage_.find(owner);
+    if (claim == execution_claims_.end() || usage == execution_usage_.end()) return;
+    for (std::size_t k = 0; k < usage->second.bytes.size(); ++k)
+        claim->second.peak.bytes[k] = std::max(claim->second.peak.bytes[k], usage->second.bytes[k]);
+}
+
 void VmmSpace::release_execution(const std::string& owner) noexcept {
     std::lock_guard lock(mu_);
-    if (const auto found = execution_claims_.find(owner);
-        found != execution_claims_.end() && found->second.overdraft) {
+    if (const auto found = execution_claims_.find(owner); found != execution_claims_.end()) {
+        const auto& claim = found->second;
         try {
-            spdlog::warn("[execution-overdraft] dev={} owner={} finished {} byte(s) over plan across {} allocation(s)",
-                device_, owner, found->second.overdraft, found->second.overdraft_allocations);
+            if (claim.overdraft)
+                spdlog::warn("[execution-overdraft] dev={} owner={} finished {} byte(s) over plan across {} allocation(s)",
+                    device_, owner, claim.overdraft, claim.overdraft_allocations);
+            // The plan against what the stage used, per kind (durable, workspace, external): the
+            // cross-check of every plan in service (design A2).
+            spdlog::info("[execution-fit] dev={} owner={} planned={}/{}/{} peak={}/{}/{} unused={}",
+                device_, owner, claim.budget.bytes[0], claim.budget.bytes[1], claim.budget.bytes[2],
+                claim.peak.bytes[0], claim.peak.bytes[1], claim.peak.bytes[2],
+                static_cast<long long>(claim.budget.total()) - static_cast<long long>(claim.peak.total()));
         } catch (...) {}
     }
     execution_claims_.erase(owner);
@@ -2866,6 +2882,7 @@ bool VmmSpace::adopt_span(Span span, const std::string& resource) noexcept {
         assert(outgoing != execution_usage_.end() && outgoing->second.bytes[kind] >= allocation.bytes);
         outgoing->second.bytes[kind] -= allocation.bytes;
         incoming.bytes[kind] += allocation.bytes;
+        note_usage_peak_locked_(*owner);
         if (!outgoing->second.total()) execution_usage_.erase(outgoing);
         allocation.owner = owner;
     }
@@ -2935,6 +2952,7 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,
         id = ++next_external_id_;
         external_allocations_.emplace(id, ExternalAllocation{id, charge, std::move(owner), std::move(execution)});
         usage.bytes[2] += charge;
+        note_usage_peak_locked_(execution);
         external_bytes_.store(external + charge, std::memory_order_relaxed);
         if (charge > planned) note_overdraft_locked_(active->second, 2, charge, planned);
     }

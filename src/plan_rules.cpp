@@ -109,6 +109,23 @@ std::vector<const Shape*> tensor_shapes(const RuleCall& call) {
 
 bool inplace_name(std::string_view op) { return !op.empty() && op.back() == '_'; }
 
+// An out-variant (mul.out, sum.IntList_out: RecordFunction names them as the plain operator) returns its `out`
+// argument: the result is that input's own layout (a slice of a destination keeps its strides), never a fresh
+// tensor. `sizes`: the result's sizes by the rule; an out argument it does not fit was resized: unsupported.
+bool out_alias(RuleCall& call, const Shape& sizes) {
+    const auto& output = out_tensor(call);
+    for (std::size_t i = 0; i < call.input_count(); ++i) {
+        if (!call.is_tensor(i) || !call.tensor(i).defined() || !call.tensor(i).is_same(output)) continue;
+        const auto& layout = call.layout(i);
+        if (layout.sizes.size() != sizes.size()) throw RuleUnsupported("an out argument of another rank (resized)");
+        for (std::size_t k = 0; k < sizes.size(); ++k)
+            call.require(layout.sizes[k], Relation::EQ, sizes[k], "an out argument fits its result");
+        call.result = {layout};
+        return true;
+    }
+    return false;
+}
+
 // ---- rule bodies ------------------------------------------------------------------------------------------
 
 void alias_self(RuleCall& call) { call.result = {call.layout(0)}; }
@@ -137,7 +154,9 @@ void elementwise(RuleCall& call) {
         alias_self(call);
         return;
     }
+    // (an out argument broadcasts with the operands it receives: its own sizes are among the shapes)
     const auto sizes = broadcast(call, tensor_shapes(call));
+    if (out_alias(call, sizes)) return;
     call.result = {fresh(sizes, out_tensor(call))};
 }
 
@@ -156,6 +175,7 @@ void reduction(RuleCall& call) {
         if (!reduced[k]) out.push_back(in[k]);
         else if (keepdim) out.push_back(Dim(1));
     }
+    if (out_alias(call, out)) return;
     call.result = {fresh(out, out_tensor(call))};
 }
 

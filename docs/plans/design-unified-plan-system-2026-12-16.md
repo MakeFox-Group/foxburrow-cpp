@@ -890,6 +890,14 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   never silently wins). KNOWN LIMIT (unchanged): a template traced where a resized-from-empty size is 0 (an
   arange of a symbol at 0) lacks the replacement allocation; S3 keeps 0 and 1 out of the symbols, so only a
   derived expression at 0 reaches it, and R4 sees the nonzero-count difference whenever it verifies.
+- 12-16 testset 3 (so far): (a) R1 on out-variants (H3 DiT/VAE and LTX RoPE: torch::mul_out into slices of a
+  destination; RecordFunction names mul.out "aten::mul"): the elementwise and reduction rules gave a fresh
+  dense result. out_alias: an output that IS one of the inputs is that input's layout (guarded to fit; a
+  resized out argument is unsupported). (b) R1 on empty_like at constant size-1 dims (Anima): the stride of a
+  constant size-1 dim is never stepped; R1 takes LibTorch's there. Symbolic sizes stay strict. (c) OPEN: H3
+  VAE decode R2 "allocation (7 MiB) made by aten::bmm is no output's storage": a composite's inner bmm result
+  freed inside it (matmul/linear on a non-contiguous operand). The R2 message now names the outermost
+  operator too.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

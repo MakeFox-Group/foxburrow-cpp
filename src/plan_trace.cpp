@@ -311,6 +311,12 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
             if (!t.defined()) continue;
             Layout layout = ruled ? call.result[j] : constant_layout(t);
             if (ruled) {
+                // A dimension of constant size 1 is never stepped: its stride is whatever LibTorch chose
+                // (empty_like keeps the input's there), and it is taken as LibTorch's constant.
+                if (layout.sizes.size() == static_cast<std::size_t>(t.dim()) && layout.strides.size() == layout.sizes.size())
+                    for (std::size_t k = 0; k < layout.sizes.size(); ++k)
+                        if (!layout.sizes[k].is_symbolic() && layout.sizes[k].traced_value() == 1)
+                            layout.strides[k] = Dim(t.stride(static_cast<std::int64_t>(k)));
                 // R1: the rule's layout at the trace's numbers is what LibTorch produced.
                 if (!same_values(layout.sizes, t.sizes()) || !same_values(layout.strides, t.strides()) ||
                     layout.offset.traced_value() != t.storage_offset()) {
@@ -348,8 +354,8 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
         if (state->allocations.at(id).explained) continue;
         if (!state->frames.empty()) state->frames.back().pending.push_back(id);
         else state->fail("R2: allocation " + std::to_string(id) + " (" + std::to_string(state->allocations[id].asked) +
-                         " bytes) made by " + state->names.at(state->allocations[id].maker) +
-                         " is no output's storage");
+                         " bytes) made by " + state->names.at(state->allocations[id].maker) + " inside " +
+                         std::string(function.name()) + " is no output's storage");
     }
     if (state->frames.empty()) clear_stash();   // a stash serves the outermost operator it was made for
 }

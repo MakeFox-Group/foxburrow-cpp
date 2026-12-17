@@ -38,6 +38,10 @@ public:
     // A pass of a growing loop body skipped: live and pool rise, slots are added, the peak rises to `peak`.
     void extrapolate(std::size_t live_rise, std::size_t pool_rise, const std::vector<std::size_t>& new_slots,
                      std::size_t peak);
+    // A recorded pass's outcome applied (the template replay's pass transition reuse): live changes by
+    // `live_change`, `new_slots` join the pool, the free list becomes `exit`, the peak rises to `peak`.
+    void apply_transition(std::int64_t live_change, const std::vector<std::size_t>& new_slots, const FreeRuns& exit,
+                          std::size_t peak);
 private:
     void add_slots(const std::vector<std::size_t>& sizes);
     bool capture_;

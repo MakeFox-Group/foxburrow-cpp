@@ -201,8 +201,9 @@ struct PlanOpStats {
     //  preparation, replay, plans; what `answered` holds beyond their sum is variants tried that did not apply)
     std::array<double, 4> phase_mean_ms{};
     // (the answering variant's replay, mean per evaluation: bodies run, their program operations (allocations,
-    //  frees, uses and loop markers alike), and passes counted unrun, summed over every loop level)
-    double replay_bodies_mean = 0, replay_ops_mean = 0, replay_skipped_mean = 0;
+    //  frees, uses and loop markers alike), passes counted unrun, summed over every loop level, and passes
+    //  whose recorded transition was applied)
+    double replay_bodies_mean = 0, replay_ops_mean = 0, replay_skipped_mean = 0, replay_reused_mean = 0;
 };
 // For tests and the log: the cache's counts.
 struct PlanCacheStats {

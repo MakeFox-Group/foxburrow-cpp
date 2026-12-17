@@ -98,6 +98,31 @@ void PoolSimulation::extrapolate(std::size_t live_rise, std::size_t pool_rise,
     peak_ = std::max({peak_, peak, live_});
 }
 
+void PoolSimulation::apply_transition(std::int64_t live_change, const std::vector<std::size_t>& new_slots,
+                                      const FreeRuns& exit, std::size_t peak) {
+    std::size_t live;
+    if (live_change < 0) {
+        const auto drop = static_cast<std::size_t>(0 - static_cast<std::uint64_t>(live_change));
+        if (drop > live_) throw std::logic_error("plan: a reused pass frees more than is live");
+        live = live_ - drop;
+    } else {
+        live = checked_resource_add(live_, static_cast<std::size_t>(live_change));
+    }
+    std::size_t pool = pool_;
+    for (const auto size : new_slots) pool = checked_resource_add(pool, size);
+    std::size_t count = 0;
+    for (const auto& run : exit) count += run.second;
+    if (capture_ ? count > slot_sizes_.size() + new_slots.size() : (count || !new_slots.empty()))
+        throw std::logic_error("plan: a reused pass leaves free slots the pool does not have");
+    add_slots(new_slots);
+    free_ = exit;
+    free_.reserve(slot_sizes_.size());   // (a free never allocates)
+    free_count_ = count;
+    live_ = live;
+    pool_ = pool;
+    peak_ = std::max({peak_, peak, live_});
+}
+
 // ---- fields ------------------------------------------------------------------------------------------------
 
 const char* plan_field_name(PlanField field) noexcept {
@@ -984,7 +1009,6 @@ namespace {
 //  evaluation: SDXL denoise 3.6 ms of replay, the Anima text encoder 11.8 ms, glucose 12-17. Boost 1.81+
 //  on every burrow: 1.90, carbohydrate 1.83.)
 using LevelPasses = boost::container::small_vector<std::int64_t, 6>;
-using LevelLoops = boost::container::small_vector<std::uint32_t, 6>;
 struct InstanceKey {
     std::uint32_t body = 0, ordinal = 0;
     LevelPasses passes;
@@ -1001,7 +1025,8 @@ struct Instance {
     std::size_t charged = 0;
     std::uint32_t sim = 0;
     std::uint32_t site = 0;
-    LevelLoops loops;   // the loop node open at each depth when it was made
+    // (the replay's allocation serial: an instance was made inside an open pass iff born >= the pass's first)
+    std::uint64_t born = 0;
 };
 
 struct Frame {
@@ -1025,6 +1050,43 @@ struct PassState {
     std::size_t nonzero = 0;   // nonzero allocations the pass made (nested loops included)
 };
 
+// A pass's transition (DECISION PASS TRANSITION REUSE): a later pass of the same loop node and body that starts
+// from the same free lists, and whose outside frees name live instances of the same sizes, applies it instead
+// of running (best fit reads only the free list, so its every decision repeats).
+using RangePass = std::optional<std::pair<std::size_t, std::int64_t>>;   // (a ranged free's level and pass)
+struct OutsideFree {   // a free of an instance made before the pass
+    std::uint32_t ref = 0;
+    RangePass range;
+    std::vector<Frame> deeper;   // the loop frames below the pass's own when it freed: re-resolved with them
+    std::size_t charged = 0;
+    std::uint32_t sim = 0;
+};
+struct SimTransition {
+    PoolSimulation::FreeRuns entry, exit;
+    std::int64_t live_change = 0;
+    std::size_t excursion = 0;   // the pass's peak over its entry live
+    std::vector<std::size_t> new_slots;
+};
+struct Survivor {   // an instance the pass made, live at its end
+    std::uint32_t body = 0, ordinal = 0;
+    LevelPasses deeper;   // its passes below the pass's depth
+    Instance inst;
+};
+struct Transition {
+    std::vector<SimTransition> sims;
+    std::vector<OutsideFree> frees;
+    std::vector<Survivor> survivors;
+    std::size_t nonzero = 0;
+};
+struct Recording {   // an open pass being recorded
+    std::size_t depth = 0;
+    std::uint64_t first_born = 0;
+    std::size_t nonzero = 0;
+    std::vector<std::size_t> live, slots;
+    std::vector<PoolSimulation::FreeRuns> free;
+    std::vector<OutsideFree> frees;
+};
+
 class Replay {
 public:
     Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
@@ -1043,7 +1105,7 @@ public:
     }
 
     void run() { run_body(0); }
-    std::uint64_t bodies_run = 0, ops_run = 0, passes_skipped = 0;   // (EvaluationResult's replay_*)
+    std::uint64_t bodies_run = 0, ops_run = 0, passes_skipped = 0, passes_reused = 0;   // (EvaluationResult's replay_*)
 
     std::vector<PoolSimulation> sims_;
     std::size_t nonzero = 0;
@@ -1054,7 +1116,12 @@ private:
     const std::vector<std::vector<std::size_t>>& workspaces_;
     std::vector<ReplayAllocation>* record_;   // (diagnostics: every allocation, when given)
     std::vector<Frame> frames_;
+    LevelPasses cur_;   // the open frames' passes (an allocation's key)
     boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
+    std::uint64_t born_ = 0;
+    std::vector<Recording> recs_;   // the open passes being recorded, outermost first
+    // the last transition of each (loop node, body): node << 32 | body
+    boost::unordered_flat_map<std::uint64_t, Transition> memo_;
     // Per open loop (by depth): the keys of the allocations made in its current run (an inner loop's
     // survivors join its parent's when it ends), so a settle capture and a skip read the few instances a loop
     // made, not the whole live set (whose scans, every middle pass of every loop level, were a quarter of a
@@ -1064,11 +1131,6 @@ private:
     std::vector<std::uint32_t> body_loops_;   // every body's loop nodes in order, body after body
     std::vector<std::uint32_t> loop_start_;   // where each body's begin in body_loops_ (and the end)
 
-    LevelPasses passes() const {
-        LevelPasses out;
-        for (const auto& f : frames_) out.push_back(f.pass);
-        return out;
-    }
 
     void note_live(std::uint32_t sim) {
         for (auto& w : windows_[sim]) w = std::max(w, sims_[sim].live());
@@ -1100,16 +1162,14 @@ private:
                     const auto charged = sims_[site.sim].allocate(bytes);
                     note_live(site.sim);
                     if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool()});
-                    InstanceKey key{body, ordinal++, passes()};
-                    LevelLoops loops;
-                    for (const auto& f : frames_) loops.push_back(f.loop);
+                    InstanceKey key{body, ordinal++, cur_};
                     if (!frames_.empty()) made_[frames_.size() - 1].push_back(key);
-                    if (!live_.emplace(std::move(key), Instance{charged, site.sim, op.a, std::move(loops)}).second)
+                    if (!live_.emplace(std::move(key), Instance{charged, site.sim, op.a, born_++}).second)
                         throw std::logic_error("plan: an allocation replayed twice");
                     break;
                 }
                 case ProgramOp::Kind::Free:
-                    free(resolve(p_.refs[op.a], std::nullopt));
+                    free(op.a, std::nullopt);
                     break;
                 case ProgramOp::Kind::FreeRange: {
                     const auto& ref = p_.refs[op.a];
@@ -1120,9 +1180,9 @@ private:
                     const auto n = range_count(ref, lv);
                     const auto lo = ref.levels[lv].k, hi = n - 1 - ref.levels[lv].k2;
                     if (ref.levels[lv].kind == LevelRef::Kind::RangeAsc)
-                        for (auto p = lo; p <= hi; ++p) free(resolve(ref, std::make_pair(lv, p)));
+                        for (auto p = lo; p <= hi; ++p) free(op.a, std::make_pair(lv, p));
                     else
-                        for (auto p = hi; p >= lo; --p) free(resolve(ref, std::make_pair(lv, p)));
+                        for (auto p = hi; p >= lo; --p) free(op.a, std::make_pair(lv, p));
                     break;
                 }
                 case ProgramOp::Kind::Loop:
@@ -1134,11 +1194,21 @@ private:
         }
     }
 
-    void free(const InstanceKey& key) {
-        const auto it = live_.find(key);
+    void free(std::uint32_t ref, RangePass range) {
+        const auto it = live_.find(resolve(p_.refs[ref], range, frames_));
         if (it == live_.end()) throw std::logic_error("plan: a replayed free names no live allocation");
+        note_outside(ref, range, it->second, frames_);
         sims_[it->second.sim].release(it->second.charged);
         live_.erase(it);
+    }
+
+    // A free of `inst`, at the loop frames `ctx`, told to every recording whose pass it predates.
+    void note_outside(std::uint32_t ref, const RangePass& range, const Instance& inst, const std::vector<Frame>& ctx) {
+        for (auto& r : recs_) {
+            if (inst.born >= r.first_born) continue;
+            r.frees.push_back({ref, range, std::vector<Frame>(ctx.begin() + static_cast<std::ptrdiff_t>(r.depth) + 1, ctx.end()),
+                               inst.charged, inst.sim});
+        }
     }
 
     std::int64_t count_of(const ProgramLoop& loop) const { return values_.at(loop.count); }
@@ -1153,7 +1223,7 @@ private:
     std::int64_t range_count(const ProgramRef& ref, std::size_t range_level) const {
         std::uint32_t body = 0;
         for (std::size_t i = 0; i < range_level; ++i) {
-            const auto [b, pass] = step(ref, i, body, std::nullopt);
+            const auto [b, pass] = step(ref, i, body, std::nullopt, frames_);
             (void)pass;
             body = b;
         }
@@ -1161,11 +1231,12 @@ private:
     }
 
     // One level of a reference: the body the referenced pass ran and its pass index.
+    // (`frames`: the loop frames the reference is read from -- the replay's own, or a reused pass's)
     std::pair<std::uint32_t, std::int64_t> step(const ProgramRef& ref, std::size_t i, std::uint32_t body,
-                                                std::optional<std::pair<std::size_t, std::int64_t>> range) const {
+                                                const RangePass& range, const std::vector<Frame>& frames) const {
         const auto& l = ref.levels[i];
         if (i < ref.shared) {
-            const auto& f = frames_.at(i);
+            const auto& f = frames.at(i);
             const auto pass = l.kind == LevelRef::Kind::Same ? f.pass : f.pass - l.k;
             if (pass < 0) throw std::logic_error("plan: a reference before a loop's first pass");
             return {Compiler::body_for(p_.loops[f.loop], pass, f.count), pass};
@@ -1187,11 +1258,11 @@ private:
         return {Compiler::body_for(loop, pass, n), pass};
     }
 
-    InstanceKey resolve(const ProgramRef& ref, std::optional<std::pair<std::size_t, std::int64_t>> range) const {
+    InstanceKey resolve(const ProgramRef& ref, const RangePass& range, const std::vector<Frame>& frames) const {
         InstanceKey key;
         std::uint32_t body = 0;
         for (std::size_t i = 0; i < ref.levels.size(); ++i) {
-            const auto [b, pass] = step(ref, i, body, range);
+            const auto [b, pass] = step(ref, i, body, range, frames);
             body = b;
             key.passes.push_back(pass);
         }
@@ -1200,16 +1271,24 @@ private:
         return key;
     }
 
-    // Whether a live instance was made in this run of the loop at `depth` (not a sibling loop's leftover).
-    bool made_in(const InstanceKey& key, const Instance& inst, std::size_t depth, std::uint32_t node,
-                 const LevelPasses& prefix) const {
-        return key.passes.size() > depth && inst.loops.size() > depth && inst.loops[depth] == node &&
-               std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(depth), key.passes.begin());
+    // Every live instance of the loop at `depth`'s current run (its list holds only those, by construction:
+    // cleared when the run opens, an inner run's survivors joined when it ends), the list compacted in the same
+    // walk (one lookup a key; a freed key is dropped).
+    template <class F>
+    void walk_live(std::size_t depth, F&& visit) {
+        auto& keys = made_[depth];
+        std::size_t kept_keys = 0;
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto found = live_.find(keys[i]);
+            if (found == live_.end()) continue;
+            if (kept_keys != i) keys[kept_keys] = std::move(keys[i]);
+            visit(keys[kept_keys++], found->second);
+        }
+        keys.resize(kept_keys);
     }
 
     PassState capture(std::size_t depth, std::int64_t pass, std::int64_t head,
-                      const std::vector<std::size_t>& slots_before, const ProgramLoop& loop,
-                      std::uint32_t node) {
+                      const std::vector<std::size_t>& slots_before, const ProgramLoop& loop) {
         PassState s;
         for (std::size_t k = 0; k < sims_.size(); ++k) {
             const auto& sim = sims_[k];
@@ -1218,25 +1297,14 @@ private:
                                 sim.slot_sizes().end());
             s.sims.push_back(std::move(st));
         }
-        const auto prefix = passes();
-        // (the loop's list compacted in the same walk: one lookup a key)
-        auto& keys = made_[depth];
-        std::size_t kept_keys = 0;
-        for (std::size_t i = 0; i < keys.size(); ++i) {
-            const auto found = live_.find(keys[i]);
-            if (found == live_.end()) continue;   // (freed: dropped)
-            if (kept_keys != i) keys[kept_keys] = std::move(keys[i]);
-            const auto& key = keys[kept_keys++];
-            const auto& inst = found->second;
-            if (!made_in(key, inst, depth, node, prefix)) continue;
+        walk_live(depth, [&](const InstanceKey& key, const Instance& inst) {
             const auto made = key.passes[depth];
-            if (made < head) continue;
+            if (made < head) return;
             const bool kept = is_kept(inst.site, loop);
-            if (kept && made != pass) continue;
+            if (kept && made != pass) return;
             std::vector<std::int64_t> deeper(key.passes.begin() + static_cast<std::ptrdiff_t>(depth) + 1, key.passes.end());
             s.instances.emplace_back(inst.site, kept ? 0 : pass - made, std::move(deeper), inst.charged);
-        }
-        keys.resize(kept_keys);
+        });
         std::sort(s.instances.begin(), s.instances.end());
         return s;
     }
@@ -1279,6 +1347,7 @@ private:
         const auto n = count_of(loop);
         const auto depth = frames_.size();
         frames_.push_back(Frame{node, 0, n, 0});
+        cur_.push_back(0);
         if (made_.size() < frames_.size()) made_.resize(frames_.size());
         made_[depth].clear();
         const auto head = static_cast<std::int64_t>(loop.head);
@@ -1289,6 +1358,7 @@ private:
         std::vector<PassState> history;
         for (std::int64_t pass = 0; pass < n; ++pass) {
             frames_.back().pass = pass;
+            cur_.back() = pass;
             frames_.back().body = Compiler::body_for(loop, pass, n);
             const bool middle = loop.has_middle && pass >= head && pass < middle_end;
             std::vector<std::size_t> slots_before;
@@ -1297,9 +1367,9 @@ private:
                 windows_[k].push_back(sims_[k].live());
             }
             const auto nonzero_before = nonzero;
-            run_body(frames_.back().body);
+            run_pass(node, depth);
             if (middle) {
-                history.push_back(capture(depth, pass, head, slots_before, loop, node));
+                history.push_back(capture(depth, pass, head, slots_before, loop));
                 history.back().nonzero = nonzero - nonzero_before;
                 if (history.size() > window) history.erase(history.begin());
             }
@@ -1315,7 +1385,7 @@ private:
             const auto& b = history[history.size() - 2];
             const auto& c = history.back();
             if (!same_shape(b, c) || !same_rise(a, b, c)) continue;
-            skip(depth, pass, remaining, head, b, c, loop, node);
+            skip(depth, pass, remaining, head, b, c, loop);
             pass += remaining;
             history.clear();
         }
@@ -1327,20 +1397,125 @@ private:
         }
         made_[depth].clear();
         frames_.pop_back();
+        cur_.pop_back();
     }
 
     // Drops the keys of freed allocations from the loop at `depth`'s list.
     void compact(std::size_t depth) {
-        auto& keys = made_[depth];
-        keys.erase(std::remove_if(keys.begin(), keys.end(), [&](const InstanceKey& k) { return !live_.contains(k); }),
-                   keys.end());
+        walk_live(depth, [](const InstanceKey&, const Instance&) {});
+    }
+
+    // One pass of the innermost open loop: its recorded transition applied when one applies, else run and
+    // recorded (DECISION PASS TRANSITION REUSE). Not with the diagnostics' record, which wants every allocation.
+    void run_pass(std::uint32_t node, std::size_t depth) {
+        const auto body = frames_.back().body;
+        if (record_) {
+            run_body(body);
+            return;
+        }
+        const auto id = (static_cast<std::uint64_t>(node) << 32) | body;
+        if (const auto it = memo_.find(id); it != memo_.end() && apply(it->second, depth)) {
+            ++passes_reused;
+            return;
+        }
+        begin_recording(depth);
+        run_body(body);   // (may record inner passes: memo_ grows; no iterator is held across it)
+        memo_.insert_or_assign(id, finish_recording(depth));
+    }
+
+    void begin_recording(std::size_t depth) {
+        Recording r;
+        r.depth = depth;
+        r.first_born = born_;
+        r.nonzero = nonzero;
+        for (const auto& sim : sims_) {
+            r.live.push_back(sim.live());
+            r.slots.push_back(sim.slot_sizes().size());
+            r.free.push_back(sim.free_runs());
+        }
+        recs_.push_back(std::move(r));
+    }
+
+    Transition finish_recording(std::size_t depth) {
+        auto r = std::move(recs_.back());
+        recs_.pop_back();
+        Transition t;
+        t.nonzero = nonzero - r.nonzero;
+        t.frees = std::move(r.frees);
+        for (std::size_t k = 0; k < sims_.size(); ++k) {
+            const auto& sim = sims_[k];
+            SimTransition st;
+            st.entry = std::move(r.free[k]);
+            st.exit = sim.free_runs();
+            st.live_change = static_cast<std::int64_t>(sim.live()) - static_cast<std::int64_t>(r.live[k]);
+            st.excursion = windows_[k].back() - r.live[k];   // (the pass's window opened at its entry live)
+            st.new_slots.assign(sim.slot_sizes().begin() + static_cast<std::ptrdiff_t>(r.slots[k]), sim.slot_sizes().end());
+            t.sims.push_back(std::move(st));
+        }
+        // (the pass's survivors are all in its loop's list: made in its body, or joined by an inner run)
+        walk_live(depth, [&](const InstanceKey& key, const Instance& inst) {
+            if (inst.born < r.first_born) return;
+            t.survivors.push_back({key.body, key.ordinal,
+                                   LevelPasses(key.passes.begin() + static_cast<std::ptrdiff_t>(depth) + 1, key.passes.end()),
+                                   inst});
+        });
+        return t;
+    }
+
+    // Applies `t` to the innermost open pass when it applies: the free lists as it found them, and each outside
+    // free (re-resolved at the pass's frames by the replay's own reference reading) naming a live instance of
+    // the size and simulation it freed. Changes nothing when it does not apply.
+    bool apply(const Transition& t, std::size_t depth) {
+        for (std::size_t k = 0; k < sims_.size(); ++k)
+            if (sims_[k].free_runs() != t.sims[k].entry) return false;
+        std::vector<InstanceKey> freed;
+        freed.reserve(t.frees.size());
+        std::vector<Frame> ctx;
+        const auto context = [&](const OutsideFree& f) -> const std::vector<Frame>& {
+            ctx.assign(frames_.begin(), frames_.end());
+            ctx.insert(ctx.end(), f.deeper.begin(), f.deeper.end());
+            return ctx;
+        };
+        for (const auto& f : t.frees) {
+            InstanceKey key;
+            try {
+                key = resolve(p_.refs[f.ref], f.range, context(f));
+            } catch (const std::logic_error&) {
+                return false;   // (run instead: the run says what is wrong)
+            }
+            const auto it = live_.find(key);
+            if (it == live_.end() || it->second.charged != f.charged || it->second.sim != f.sim) return false;
+            if (std::find(freed.begin(), freed.end(), key) != freed.end()) return false;
+            freed.push_back(std::move(key));
+        }
+        for (std::size_t i = 0; i < t.frees.size(); ++i) {
+            const auto it = live_.find(freed[i]);
+            note_outside(t.frees[i].ref, t.frees[i].range, it->second, context(t.frees[i]));
+            live_.erase(it);
+        }
+        for (std::size_t k = 0; k < sims_.size(); ++k) {
+            const auto& st = t.sims[k];
+            const auto peak = checked_resource_add(sims_[k].live(), st.excursion);
+            sims_[k].apply_transition(st.live_change, st.new_slots, st.exit, peak);
+            for (auto& w : windows_[k]) w = std::max(w, peak);
+        }
+        nonzero = checked_resource_add(nonzero, t.nonzero);
+        for (const auto& s : t.survivors) {
+            InstanceKey key{s.body, s.ordinal, LevelPasses(cur_.begin(), cur_.begin() + static_cast<std::ptrdiff_t>(depth) + 1)};
+            key.passes.insert(key.passes.end(), s.deeper.begin(), s.deeper.end());
+            made_[depth].push_back(key);
+            auto inst = s.inst;
+            inst.born = born_++;
+            if (!live_.emplace(std::move(key), inst).second)
+                throw std::logic_error("plan: a reused pass's allocation collides with a live one");
+        }
+        return true;
     }
 
     // The middle passes pass+1 .. pass+r are the same transition as pass: skipped exactly.
     void skip(std::size_t depth, std::int64_t pass, std::int64_t r, std::int64_t head, const PassState& b,
-              const PassState& c, const ProgramLoop& loop, std::uint32_t node) {
+              const PassState& c, const ProgramLoop& loop) {
         passes_skipped += static_cast<std::uint64_t>(r);
-        const auto prefix = passes();
         // instances made in the middle: kept ones copied into every skipped pass, the rest moved r passes on
         // (the loop's own list: the capture just before compacted it)
         std::vector<std::pair<InstanceKey, Instance>> moved, copies;
@@ -1350,7 +1525,7 @@ private:
         for (auto& key : keys) {
             const auto it = live_.find(key);
             if (it == live_.end()) throw std::logic_error("plan: a skip read a freed allocation");
-            if (made_in(key, it->second, depth, node, prefix) && key.passes[depth] >= head) {
+            if (key.passes[depth] >= head) {   // (the list holds only this run's instances)
                 if (is_kept(it->second.site, loop)) {
                     if (key.passes[depth] == pass) {
                         for (std::int64_t q = 1; q <= r; ++q) {
@@ -1547,6 +1722,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     result.replay_bodies = replay.bodies_run;
     result.replay_ops = replay.ops_run;
     result.replay_skipped = replay.passes_skipped;
+    result.replay_reused = replay.passes_reused;
     phase_end(2);
     // Atoms, then the drafts' fields.
     const auto& atoms = pool_.atoms();

@@ -8066,7 +8066,8 @@ void handle_one_request(
                                                            {"plans", t.phase_mean_ms[3]}}},
                                         {"replay_mean", {{"bodies", t.replay_bodies_mean},
                                                          {"operations", t.replay_ops_mean},
-                                                         {"skipped_passes", t.replay_skipped_mean}}}});
+                                                         {"skipped_passes", t.replay_skipped_mean},
+                                                         {"reused_passes", t.replay_reused_mean}}}});
                 if (!write_json(j)) break;
                 if (!req.keep_alive()) break;
                 continue;

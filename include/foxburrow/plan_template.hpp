@@ -234,8 +234,9 @@ struct EvaluationResult {
     // (an applying evaluation's time by phase, ms: values and guards, library uses, replay, plans; GET /plan)
     std::array<double, 4> phase_ms{};
     // (the replay's work: the bodies it ran, their operations, and the loop passes it counted without running
-    //  them; GET /plan, where the replay's cost is read as passes x a pass's operations)
-    std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0;
+    //  them, and the passes whose recorded transition it applied instead of running them; GET /plan, where the
+    //  replay's cost is read as passes x a pass's operations)
+    std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0, replay_reused = 0;
 };
 
 // The operator invocations and compute a draft's uses add (each use counted once per pass it runs in).

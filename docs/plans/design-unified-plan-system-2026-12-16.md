@@ -149,7 +149,15 @@ Rules for this list (owner, 2026-12-16):
 #### D. Items earlier audits "accepted" (each is a defect to fix)
 
 - [ ] **D1** Gpu::claim_tag_stage (gpu.cpp) still plans on the scheduler thread outside PlanNoTraceScope; tag
-  stages are placed outside the plan workers. RESEARCH.
+  stages are placed outside the plan workers. First attempt (worker-built tag plans, 932d9551) reverted on
+  the owner's question "Do we even need to plan a tagger stage?? The tagger is excluded from the scheduler
+  normally, it just exists always loaded on cards that use it." Finding: no. The seat is sized over every
+  token grid; every grid runs the same operators at the same geometries (NaFlex pads the sequence to its
+  whole length; only the position embedding's resize differs), so one plan (the largest grid's, each byte
+  field raised to its maximum over all grids) serves every picture. WRITTEN e67a9f09: the seat keeps that
+  plan per card, claim_tag_stage commits it (no planning, nothing traced, the undersized warning gone by
+  construction), the seat's first forward runs under it, tagger_resource_plan and TagStage's picture size
+  removed. Verified by a tag job after the build.
 - [ ] **D2** A card the workers passed over (another job's reservation) offers no plans, so "won't fit" and the
   reroute wait until it frees. RESEARCH.
 - [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. RESEARCH.

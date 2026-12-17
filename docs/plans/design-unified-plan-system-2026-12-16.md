@@ -51,7 +51,14 @@ Rules for this list (owner, 2026-12-16):
   STATUS READ FROM THE CODE (12-17): every family already calls plan_stage. ResourcePlanCache, the per-attempt
   cache, prewarm_h3_dit_resource_plan, plan_cache_store.hpp and compute_tile_starts are gone (grep: no
   occurrence). The Build progress line "NEXT: every site of §0 onto plan_stage" is stale. What P1 still owes:
-  - [ ] **P1a** The GenerateParams registry (§5.6): FB_GENERATE_PARAMS X-macro, each field a key field, a
+  - [ ] **P1a** FLEET COMPILERS (read 12-17, owner: the whole fleet must support a choice): glucose and sucrose
+    GCC 16.1, maltose and the LLM VM GCC 16.2, carbohydrate GCC 15.3. C++26 reflection (P2996, GCC 16.1
+    -std=c++26 -freflection, experimental: gcc.gnu.org PR120775, isocpp.org GCC 16.1 notes) is therefore NOT
+    usable: carbohydrate's GCC 15 lacks it. The registry's completeness check uses the C++20 aggregate field
+    count (Boost.PFR's technique, boost.org boost_pfr/how_it_works.html: initialise the aggregate from N
+    values convertible to anything; the largest N that compiles is the field count), which GCC 15 and 16 both
+    support.
+    The GenerateParams registry (§5.6): FB_GENERATE_PARAMS X-macro, each field a key field, a
     symbol, or irrelevant (with its reason); key_generate_request (a hand list, stage_resource_plan.cpp) is
     generated from it; accessors assert a read field's class per family. Not started (grep: no
     FB_GENERATE_PARAMS).
@@ -335,6 +342,10 @@ Rules for this list (owner, 2026-12-16):
     13.2's (3.2): CUB tunes tiles per release. The query moved to src/torch_cub_sizes.cu, compiled with the
     toolkit LibTorch names (build-version +cuXYZ -> /usr/local/cuda-X.Y/include/cccl first, that file alone;
     CMake refuses a missing toolkit). prepare_use caches the answer per geometry and card.
+    FLEET (read 12-17): LibTorch is 2.13.0+cu132 on every burrow; CUDA 13.2's CCCL is on glucose and
+    carbohydrate only (sucrose 13.3; maltose and the LLM VM 13.4). The header-only package cuda-cccl-13-2
+    (13.2.86, NVIDIA's CUDA repo, the one glucose's headers come from) must be installed on sucrose, maltose
+    and the LLM VM before their next build: a host change, the OWNER's (told 12-17).
   - LOW: forward_av_graphed cleared a capture only for a valid plan component; now also with none, and when
     the live Sage switch differs from the capture's (a reload between plan and run): the capture always
     matches the forward that replays it, and a row published under a reloaded key self-heals on next use.

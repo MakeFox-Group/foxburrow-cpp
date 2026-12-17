@@ -217,7 +217,8 @@ if(_fb_torch_ver MATCHES "\\+cu([0-9]+)([0-9])$")
 endif()
 if(NOT _fb_torch_cccl OR NOT EXISTS "${_fb_torch_cccl}/cub/version.cuh")
     message(FATAL_ERROR "libtorch ${_fb_torch_ver}: its CUDA toolkit's CCCL headers (${_fb_torch_cccl}) are "
-                        "missing; install that toolkit's headers.")
+                        "missing; install them alone with the header-only package cuda-cccl-X-Y of that "
+                        "toolkit (NVIDIA's CUDA repo; LibTorch +cu132: dnf install cuda-cccl-13-2).")
 endif()
 message(STATUS "libtorch's CCCL: ${_fb_torch_cccl}")
 set_source_files_properties(src/torch_cub_sizes.cu PROPERTIES COMPILE_OPTIONS "-I${_fb_torch_cccl}")

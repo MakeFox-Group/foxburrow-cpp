@@ -250,6 +250,9 @@ std::vector<Case> cases() {
     c.push_back({"eye_m", abc, [](D d) -> T { return {fb::expand(at::eye(5, 3, kF), {d[0], 5, 3})}; }});
     c.push_back({"linalg_cholesky", abc, [](D d) -> T { return {at::linalg_cholesky(in({d[0], d[1], d[1]}))}; }});
     c.push_back({"eye_expand", abc, [](D d) -> T { return {fb::expand(at::eye(5, kF), {d[0], 5, 5})}; }});
+    c.push_back({"addmm_", abc, [](D d) -> T {
+        auto self = in({d[0], d[2]});
+        return {self.addmm_(in({d[0], d[1]}), in({d[1], d[2]}), 1.0, 0.5)}; }});
     c.push_back({"addmm", abc, [](D d) -> T { return {at::addmm(in({d[2]}), in({d[0], d[1]}), in({d[1], d[2]}))}; }});
     c.push_back({"matmul_2d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[1], d[2]}))}; }});
     c.push_back({"matmul_3d_2d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1], d[2]}), in({d[2], 5}))}; }});

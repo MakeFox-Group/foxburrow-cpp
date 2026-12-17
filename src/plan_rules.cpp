@@ -296,6 +296,19 @@ void addmm(RuleCall& call) {
     call.result = {fresh({m1[0], m2[1]}, out_tensor(call))};
 }
 
+// addmm_(self, mat1, mat2, beta, alpha): self += mat1 @ mat2, in place (self is the result: exactly the
+// product's [n, p], an in-place operand never broadcasts to grow).
+void addmm_inplace(RuleCall& call) {
+    const auto& self = call.layout(0).sizes;
+    const auto& m1 = call.layout(1).sizes;
+    const auto& m2 = call.layout(2).sizes;
+    if (self.size() != 2 || m1.size() != 2 || m2.size() != 2) throw RuleUnsupported("addmm_ needs matrices");
+    call.require(m1[1], Relation::EQ, m2[0], "addmm_ inner sizes");
+    call.require(self[0], Relation::EQ, m1[0], "addmm_ rows");
+    call.require(self[1], Relation::EQ, m2[1], "addmm_ columns");
+    alias_self(call);
+}
+
 void outer(RuleCall& call) {
     call.result = {fresh({call.layout(0).sizes.at(0), call.layout(1).sizes.at(0)}, out_tensor(call))};
 }
@@ -1060,6 +1073,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::mm"}, mm);
         ruled({"aten::bmm"}, bmm);
         ruled({"aten::addmm"}, addmm);
+        ruled({"aten::addmm_"}, addmm_inplace);
         ruled({"aten::outer"}, outer);
         ruled({"aten::linear"}, linear);
         ruled({"aten::matmul"}, matmul);

@@ -44,10 +44,11 @@ Rules for this list (owner, 2026-12-16):
 - [x] ~~PlanBook, detached composite builds, R4 replay diagnosis, audits' findings~~ (Build progress below).
 
 ### The plan-system build
-- [ ] **P1** Every site of §0 onto plan_stage with a typed PlanKey, in §11's order (H3, SDXL, LTX,
+- [x] **P1** Every site of §0 onto plan_stage with a typed PlanKey, in §11's order (H3, SDXL, LTX,
   MOSS/Anima, standalone models, training on the exact tier), each family's model code onto Dim as it moves.
   Includes the SDXL cohort composite (D4): its members' request values become symbols, so a member set of
   the same width reads the template instead of moving faster than its build.
+  DONE (12-17): P1a-P1h all checked off; every family plans through plan_stage (rounds 19-28).
   STATUS READ FROM THE CODE (12-17): every family already calls plan_stage. ResourcePlanCache, the per-attempt
   cache, prewarm_h3_dit_resource_plan, plan_cache_store.hpp and compute_tile_starts are gone (grep: no
   occurrence). The Build progress line "NEXT: every site of §0 onto plan_stage" is stale. What P1 still owes:
@@ -306,7 +307,7 @@ Rules for this list (owner, 2026-12-16):
   did.
 - [ ] **P3** Remaining work items 1-6 and 8-14 (section above "Contents"); item 7 is done. Each is crossed off
   there and here when measured.
-- [ ] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
+- [x] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
   of code runs again"). Read item by item against the code; what is still UNWRITTEN:
   - [x] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against
     LibTorch's own Meta kernels over random shapes, comparing sizes and strides. WRITTEN: see P4c.
@@ -407,7 +408,10 @@ Rules for this list (owner, 2026-12-16):
     cards that stream them; their resident walks ran in rounds 19-21.
   - **always_stream extended (8bf9be95):** ltx_dit and diffusion_qwen3 honoured (only the streamed
     alternatives, keyed), as h3_dit and anima_dit were; H3's text encoder by [minimax_h3] stream_text_encoder.
-  - [ ] **P4j** Z-Image and Flux2 DiT/VAE stages onto traced plans (FOUND 12-17, round 23-25). Rounds 23-24: the
+  - [x] **P4j** Z-Image and Flux2 DiT/VAE stages onto traced plans (FOUND 12-17, round 23-25). CLOSED 12-17:
+    every IMPLEMENTED item below written and audited (audits 45-49), built in builds 26-28; the runtime round
+    skipped by OWNER ORDER 12-17 ("we dont use zimg or flux right now, skip them"; no burrow serves either).
+    Their first runtime use is to run round 26's set (tools/testset/round26_zimage_flux2.ini) first. Rounds 23-24: the
     Z-Image text encode was refused at its first attention: its plan traced at the configured Half while its
     pipeline ran bfloat16 (the error named neither; it now names the geometry run and the declared ones,
     the first eight, with cards). FIXED: ONE answer, family_fixed_dtype/family_compute_dtype (model.hpp), for the

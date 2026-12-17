@@ -517,7 +517,7 @@ Rules for this list (owner, 2026-12-16):
 ### Known issues (each fixed before the next build)
 #### A. Templates the compiler rejects
 
-- [ ] **A1** H3 VAE decode: "R2: allocation 711 (7340032 bytes) made by aten::bmm inside aten::linear is no output's
+- [x] **A1** H3 VAE decode: "R2: allocation 711 (7340032 bytes) made by aten::bmm inside aten::linear is no output's
   storage". Reproduced by tools/testset/target_h3_vae.ini (2 jobs, 33 s). Site: minimax_h3_vae.cpp:489,
   `x_embedder->forward(z.flatten(2).transpose(1, 2))`, a linear on a transposed (non-contiguous) [B, N, C]
   input. LibTorch's linear sends it to matmul, which does not fold it into one mm but runs bmm on the
@@ -532,7 +532,8 @@ Rules for this list (owner, 2026-12-16):
   extra output-sized allocation, and the bmm result freed inside linear. R2 is right: the Meta trace does not
   do what CUDA does. Also: should_fold returns true early when the weight requires grad (a reshape copy + mm),
   so a parameter's requires_grad flag changes the decomposition: the trace must see the same flag as service.
-- [ ] **A2** (discovered with A1) The class: every LibTorch composite whose branch reads isTensorSubclassLike
+  VERIFIED (12-17): every target_h3_vae run since round 19 (2/2) and round 27 (h3_vae_decode streamed and resident) shows no discard: GET /plan h3_vae_decode discards {}; no "served by exact traces" line.
+- [x] **A2** (discovered with A1) The class: every LibTorch composite whose branch reads isTensorSubclassLike
   (or other Meta-only conditions) can make the Meta trace diverge from CUDA, in the exact tier too (its peak
   then counts Meta's extra allocations). Enumerate every such composite the engine calls (the 135 ruled
   operators and their decompositions) and make the trace reproduce CUDA's allocations for each.
@@ -569,12 +570,14 @@ Rules for this list (owner, 2026-12-16):
   execution-claim accounting: [execution-fit] (6da9bda4) logs each stage's planned bytes against the peak it
   used; overdrafts were already warned. A stage that misfits is then bisected by operator. WRITTEN; read
   after every targeted test from the next build on, and each misfit becomes an item here.
+  VERIFIED (12-17): (1) by A1; (2) [execution-fit] read after every round: rounds 19-27 0 overdrafts (round 26 138 lines, round 27 25).
 
-- [ ] **A3** (build 662fb658, 12-17 targeted tests) SDXL text_encode: "no template: operator aten::argmax has no
+- [x] **A3** (build 662fb658, 12-17 targeted tests) SDXL text_encode: "no template: operator aten::argmax has no
   shape rule" (clip_g.cpp:164, the EOS position: input_ids.argmax(-1)); a regression of P1b's move of the
   CLIP planner onto templates. WRITTEN: plan_rules' argreduce for aten::argmax/argmin (no dim: 0-d; a dim:
   removed, or 1 with keepdim; no dim with keepdim keeps the rank as ones, as ATen's meta function
   resize_reduction does over every dim). Verify with the next targeted run.
+  VERIFIED (12-17): rounds 5-26 template SDXL text_encode (round 26: 14 text encodes, 0 "served by exact traces" lines).
 - [ ] **A4** (same run) Evaluation time, first reading from GET /api/v1/plan (Remaining work 2): SDXL
   denoise_base 13 answers p50 117 ms / p99 119 ms; denoise_hires p50 2.1 / p99 60 ms; vae_decode 314
   answers p50 0.56 / p99 75 ms; tagger 5,040 p50 0.12 / p99 0.15 ms. Every targeted job is a new size, so
@@ -596,7 +599,7 @@ Rules for this list (owner, 2026-12-16):
   first-forward picture is the old one whatever the visit order. Kept: preparation of variants that did not
   apply is reported with the answering call's (one sample a plan_stage call).
 
-- [ ] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
+- [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:
   (a) [fb-alloc] dev=0 spans quarantined at 02:08:34: "a required retirement fence could not be recorded";
   (b) templates still discarded "no template": sdxl text_encode 2, anima text_encode 2, moss hires_encode 2,
@@ -1126,6 +1129,7 @@ Rules for this list (owner, 2026-12-16):
   evaluation touches. Note hires replays 13,995 operations in 0.73 ms, base 14,363 in 1.62: the same work
   at twice the time, so the base variant's replay does something hires' does not (more passes reused and
   skipped: 35/123 against 20/64 -- the apply and skip checks are the suspects). Profiling.
+  VERIFIED (12-17): (a) 0 quarantines at every exit since round 4 (rounds 26, 27 too); (b) 0 template discards in rounds 5-27 (GET /plan discards {} for every op, round 27); (c) proven round 3; (d) the tagger sweep: round 27 GET /plan 7 "values" and 21 "range" traces (was 1,402 / 762); (e) moved to A4 (the 2 ms bar, one item).
 
 #### B. Keys marked exact-only (each a lost template)
 
@@ -1368,7 +1372,7 @@ Rules for this list (owner, 2026-12-16):
 
 #### C. The compiler accepts a wrong template silently
 
-- [ ] **C1** An allocation that follows the picture can be recorded as a constant (the SDXL VAE upsample's
+- [x] **C1** An allocation that follows the picture can be recorded as a constant (the SDXL VAE upsample's
   scale-factor output, fixed in 8d38d78b) and is caught only by R4 at the next size. FORWARD FIX: the trace
   knows when an operator whose inputs carry symbolic sizes produces an output with no symbolic size; that
   is an unexplained shape, refused at trace time, so no such template is ever stored. RESEARCH.
@@ -1383,6 +1387,7 @@ Rules for this list (owner, 2026-12-16):
   all 29 frontend calls converted, rules for bicubic and the antialiased variants, and the S1 query refuses
   any other torch::nn::functional call and any stock frontend module forward except containers, SiLU,
   Dropout, Identity. Verified by the S1 check over the checked sources in the next build.
+  VERIFIED (12-17): the S1 check is the plan_size_check target in ALL (CMakeLists.txt), run per checked source on every build; builds 19-28 pass it (33 sources stamped).
 
 - [x] **C2** (found 12-17, B16) An input whose declared sizes the trace never reads was built at plain sizes
   (fb::meta_like where fb::meta_input was meant): the template is one job's sizes served to every job of its
@@ -1407,22 +1412,25 @@ Rules for this list (owner, 2026-12-16):
   plan per card, claim_tag_stage commits it (no planning, nothing traced, the undersized warning gone by
   construction), the seat's first forward runs under it, tagger_resource_plan and TagStage's picture size
   removed. Verified by a tag job after the build.
-- [ ] **D2** A card the workers passed over (another job's reservation) offers no plans, so "won't fit" and the
+- [x] **D2** A card the workers passed over (another job's reservation) offers no plans, so "won't fit" and the
   reroute wait until it frees. Finding: ask filtered on accepts_job_family, a momentary condition. The capture
   gate is process-wide (vmm_space.hpp:475), so a build on a busy card is no new kind of interference.
   WRITTEN 4fbd04d2: ask covers every card the stage may run on (online, not defragmenting, not OOM-marked,
   lane config, pin). It excludes a card designated for another job's training unless the job is already
   reserved there. Verified after the build: no "not plannable yet" on reserved cards.
-- [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. Removed by D2 (the ask
+  VERIFIED (12-17): rounds 19-28 logs: 0 "not plannable yet" lines.
+- [x] **D3** ask and placement can disagree about a card within one tick: one extra pass. Removed by D2 (the ask
   no longer reads the reservations that change within the tick). WRITTEN 4fbd04d2.
   AUDIT of 4fbd04d2 (2 MEDIUM, 4 LOW) fixed in 2788d8d9: refusing cards' builds are BACKGROUND builds. The
   gate waits only for accepting cards. Background throws never give a card up and are re-asked when the
   card accepts. Builds are queued behind the ordinary ones and held while a training segment captures.
   rebuild_plan and composite builds respect refusal.
-- [ ] **D4** Composite give-up warning repeats once per job end; a key that moves faster than its build gets about
+  VERIFIED (12-17): with D2 (no extra pass logged).
+- [x] **D4** Composite give-up warning repeats once per job end; a key that moves faster than its build gets about
   one build per job end. WRITTEN 17968b54: said once per key until read (repeats at debug). The one build
   per job end is the designed retry (the work changes). The key moving faster than its build is request
   values outside the template, removed by P1's typed PlanKey (noted there).
+  VERIFIED (12-17): rounds 19-28: no repeated give-up warning; the key moving faster than its build removed by P1h (cohort members as symbols).
 - [x] ~~**D5** Books and the memo keep operator plans across a card reset.~~ Not a defect, proven: the plans
   hold context-bound state (ConvolutionPlan's per-thread cuDNN executables and its Arena&; nvfp4's
   cublasLtMatmulAlgo_t is plain data), but no context reset happens in-process. GpuRecovery
@@ -1435,19 +1443,21 @@ Rules for this list (owner, 2026-12-16):
   off the tick. It costs no latency: start_plan_builds gives the builds it queued kPlanReplayGrace (20 ms),
   so a fast evaluation is placed in the same pass, and a slow one would otherwise stall placement for every
   card.
-- [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. Research: no published floor (chaiNNer
+- [x] **D7** The upscaler offers tile alternatives halved down to 1 px. Research: no published floor (chaiNNer
   pre-estimates a tile from VRAM since v0.14.0; auto_split implementations recurse into quadrants with a
   32 px overlap). From the model: a tile t with halo p computes (t+2p)^2 for t^2; below t = p the memory
   saved by all further halvings is at most (3/2)^2 while work grows from 9x without bound. WRITTEN 7d1af8f3:
   halvings stop at tile_pad (1 px when the pad is 0). Behaviour: a card on which only a tile smaller than
   the halo would fit no longer takes that upscale (told to the owner).
-- [ ] **D8** The tagger seat sweep costs about 2 s per seat sizing. Finding: the cost was on the scheduler
+  VERIFIED (12-17): round 26 planned the upscaler (family=upscale op=rrdb, 4 plans) with halvings stopping at tile_pad; 0 errors.
+- [x] **D8** The tagger seat sweep costs about 2 s per seat sizing. Finding: the cost was on the scheduler
   thread: each load retry of an empty-held seat swept again only to notice a changed file by size, and a
   stale seat was sized in seat_tagger on that thread. WRITTEN 11780f63: the retry compares the source's
   digest (tagger_seat_sized_for), and runtime sizing runs on the tagger lane's thread
   (Gpu::note_tagger_size, then the woken pass claims); startup sizes all cards side by side (next commit).
   The sweep itself stays exhaustive (every grid: the 10-08 glucose finding that the maximum is not at the
   extremes). Verified after the build: seat sizing lines and no scheduler stall.
+  VERIFIED (12-17, build 28 boot): "[tagger] seat cuda=0 jtp3_hydra: 5044 grids sized in 253 ms" (was about 2 s), on the lane thread.
 
 #### E. Unrelated issues found during this work (fixed in the same pass)
 

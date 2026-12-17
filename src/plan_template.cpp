@@ -357,7 +357,16 @@ private:
             if (marks) {
                 std::string what;
                 switch (item.kind) {
-                    case RawItem::Kind::Alloc: what = "allocation by " + maker_of(item.id); break;
+                    case RawItem::Kind::Alloc: {
+                        const auto& a = allocations.at(item.id);
+                        what = "allocation by " + maker_of(item.id);
+                        if (a.use < 0 && a.formula != kNoExpr) {
+                            auto formula = trace_.pool().to_string(a.formula);
+                            if (formula.size() > 240) formula = formula.substr(0, 240) + "...";
+                            what += " of " + formula;
+                        }
+                        break;
+                    }
                     case RawItem::Kind::Free: what = "free of " + maker_of(item.id); break;
                     case RawItem::Kind::Use: what = "operator " + trace_.uses().at(item.id).kind; break;
                     case RawItem::Kind::Loop: what = "repeat " + trace_.repeats()[loops_[item.id].repeat].name; break;

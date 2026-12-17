@@ -33,7 +33,6 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
 How to capture traces and what a new family needs: §13 of the design.
 
 Usage: prove.py <trace dir> <question> [file-name substring] [--why]
-       prove.py <trace dir> dump <trace file path> [...]
 Flags may go anywhere; the substring is the first argument after the question that is not a flag.
 qb and qc group by card (on Glucose cuda0 = RTX 5090, cuda1 = RTX 5080: CUDA orders cards fastest first, unlike nvidia-smi) as well as model, op and structure."""
 import collections, hashlib, math, pathlib, sys

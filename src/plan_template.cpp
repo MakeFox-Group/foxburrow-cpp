@@ -535,7 +535,6 @@ private:
         const auto& loop = loops_[loop_id];
         const auto n = static_cast<std::int64_t>(loop.passes.size());
         std::vector<std::vector<std::int64_t>> tokens(static_cast<std::size_t>(n));
-        std::vector<std::vector<std::pair<std::size_t, std::string>>> marks(static_cast<std::size_t>(n));
         auto chain = chain_of_loop(loop_id);
         const auto ordinal_here = [&]() -> std::uint32_t {
             // this loop's ordinal in its parent list
@@ -550,8 +549,7 @@ private:
         }();
         for (std::int64_t p = 0; p < n; ++p) {
             chain.push_back({loop_id, p, ordinal_here});
-            encode(loop.passes[static_cast<std::size_t>(p)], chain, tokens[static_cast<std::size_t>(p)],
-                   &marks[static_cast<std::size_t>(p)]);
+            encode(loop.passes[static_cast<std::size_t>(p)], chain, tokens[static_cast<std::size_t>(p)]);
             chain.pop_back();
         }
         LoopDecision best;
@@ -586,8 +584,13 @@ private:
                 const auto& b = tokens[static_cast<std::size_t>(*parts)];
                 std::size_t at = 0;
                 while (at < a.size() && at < b.size() && a[at] == b[at]) ++at;
+                // (the two passes encoded again with their records named: only for a refusal's words)
                 const auto record = [&](std::int64_t p) -> std::string {
-                    const auto& m = marks[static_cast<std::size_t>(p)];
+                    std::vector<std::int64_t> again;
+                    std::vector<std::pair<std::size_t, std::string>> m;
+                    chain.push_back({loop_id, p, ordinal_here});
+                    encode(loop.passes[static_cast<std::size_t>(p)], chain, again, &m);
+                    chain.pop_back();
                     std::string what = "its end";
                     std::size_t index = 0;
                     for (std::size_t r = 0; r < m.size() && m[r].first <= at; ++r) { what = m[r].second; index = r; }

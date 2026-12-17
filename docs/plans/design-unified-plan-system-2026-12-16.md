@@ -231,6 +231,16 @@ Rules for this list (owner, 2026-12-16):
   - LOW: a step is bounded by slots x context; skipped background replays are asked again; a stage
     fails only when no card is left, counting background-failed ones.
   - kMaxDecodeRows (1 + max(kMaxDraft, kMaxForced)).
+  Further audit rounds, each finding fixed:
+  - 99914cb9: the VDN frame mean planned through StockReductionMirror; the probe's even remainder and a
+    largest-eager-decode run; background replays get their own queue and a reserved worker.
+  - fbbd7a1c: background-failed cards are kept, not pruned (pruning stranded them in plan_asked_); a
+    stage fails only when none may still take it; the gate counts every busy worker.
+  - 4b3d373e, c0c4378a, e0ae83fa, c4fb1536: `passing` is counted only past the permanent filters;
+    idle-worker wakes chain; the tick does not start gate-held workers; a stage held only by refusing
+    cards is logged once per hold, by kind.
+  - Final audit clean. Bot: a13a0daa and 19e1b362. PostNotice owns its too-long fallback; onPosted is
+    given the message id; the Info details are resent under a fresh result; /cmdlist pages.
 - [x] **E3** Bot /current reply fails MESSAGE_TOO_LONG. Prod already runs the rich-message fallback
   (944a2a42, in prod's c0c3105d). The 34 RpcError lines in today's prod log are the refused first
   attempt the fallback still made each time (CallbackCmdInfo's edit). WRITTEN bot d438f094: one

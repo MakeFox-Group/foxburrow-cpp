@@ -186,6 +186,18 @@ ExprId ExprPool::build_mul(std::vector<ExprId> factors) {
     if (c == 0 || rest.empty()) return constant(c);
     std::sort(rest.begin(), rest.end());
     if (c == 1 && rest.size() == 1) return rest.front();
+    // A constant times one sum is distributed (c x (a + b) = c x a + c x b), so a difference of sums combines
+    // its like terms: a strip's rows, (k + 1) x E + 1 - (k x E - 1), are one formula whatever k (without it,
+    // 1 + 6F - (-1 + 4F) and 1 + 4F - (-1 + 2F) stayed two formulas of one value, and the MOSS VAE's strip
+    // loops never compiled, 12-17). A product of a sum with symbols is left as it is (no expansion).
+    if (rest.size() == 1 && nodes_[rest.front()].op == ExprOp::Add) {
+        // (copied first: building interns nodes, which may move the pool's operand storage)
+        const auto sum = operands(rest.front());
+        const std::vector<ExprId> addends(sum.begin(), sum.end());
+        std::vector<ExprId> terms;
+        for (const auto term : addends) terms.push_back(build_mul({constant(c), term}));
+        return build_add(std::move(terms));
+    }
     std::vector<ExprId> out;
     if (c != 1) out.push_back(constant(c));
     out.insert(out.end(), rest.begin(), rest.end());

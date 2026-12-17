@@ -958,7 +958,6 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::silu", "aten::gelu", "aten::sigmoid", "aten::tanh", "aten::sin", "aten::cos", "aten::acos", "aten::exp",
                "aten::log", "aten::sqrt", "aten::rsqrt", "aten::abs", "aten::neg", "aten::floor", "aten::round",
                "aten::reciprocal", "aten::square", "aten::relu", "aten::leaky_relu", "aten::nan_to_num",
-               "aten::isinf", "aten::isnan", "aten::isfinite",
                "aten::clamp", "aten::clamp_min", "aten::clamp_max", "aten::pow", "aten::add", "aten::sub",
                "aten::mul", "aten::div", "aten::where", "aten::addcmul", "aten::masked_fill", "aten::ne",
                "aten::eq", "aten::gt", "aten::ge", "aten::lt", "aten::le", "aten::logical_and",
@@ -1029,6 +1028,9 @@ const std::unordered_map<std::string_view, Entry>& table() {
         });
         ruled({"aten::_has_compatible_shallow_copy_type", "aten::result_type"}, no_tensor_output);
         ruled({"aten::item", "aten::_local_scalar_dense", "aten::searchsorted"}, scalar_reader);
+        // (composites whose children are ruled: isinf is abs then eq, a temporary between them; R2 refuses a
+        //  ruled operator's own temporaries)
+        transparent({"aten::isinf", "aten::isnan", "aten::isfinite"});
         transparent({"aten::to", "aten::conv1d", "aten::conv2d", "aten::conv3d", "aten::conv_transpose1d",
                      "aten::layer_norm", "aten::group_norm", "aten::softmax", "aten::stack", "aten::movedim",
                      "aten::pad", "aten::_pad_enum",

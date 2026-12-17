@@ -3,6 +3,9 @@
 #include "foxburrow/plan_operator.hpp"
 #include "foxburrow/size_class.hpp"
 
+#include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -947,9 +950,16 @@ std::vector<bool> PlanVariant::read_symbols() const {
 
 namespace {
 
+// (a replay makes one of each per allocation: the passes and loops of a few nesting levels kept inline, and
+//  the live set an open-addressing table, so an allocation costs no heap allocation of its own. With
+//  std::vector keys in a node-based std::unordered_map, four allocations an event were most of a template
+//  evaluation: SDXL denoise 3.6 ms of replay, the Anima text encoder 11.8 ms, glucose 12-17. Boost 1.81+
+//  on every burrow: 1.90, carbohydrate 1.83.)
+using LevelPasses = boost::container::small_vector<std::int64_t, 6>;
+using LevelLoops = boost::container::small_vector<std::uint32_t, 6>;
 struct InstanceKey {
     std::uint32_t body = 0, ordinal = 0;
-    std::vector<std::int64_t> passes;
+    LevelPasses passes;
     bool operator==(const InstanceKey&) const = default;
 };
 struct InstanceKeyHash {
@@ -963,7 +973,7 @@ struct Instance {
     std::size_t charged = 0;
     std::uint32_t sim = 0;
     std::uint32_t site = 0;
-    std::vector<std::uint32_t> loops;   // the loop node open at each depth when it was made
+    LevelLoops loops;   // the loop node open at each depth when it was made
 };
 
 struct Frame {
@@ -994,6 +1004,11 @@ public:
         : p_(v.program()), values_(values), workspaces_(workspaces), record_(record) {
         for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
         windows_.resize(sims_.size());
+        // (each body's loops by ordinal, once: a reference names a loop by its ordinal in a body)
+        body_loops_.resize(p_.bodies.size());
+        for (std::size_t b = 0; b < p_.bodies.size(); ++b)
+            for (const auto& op : p_.bodies[b])
+                if (op.kind == ProgramOp::Kind::Loop) body_loops_[b].push_back(op.a);
     }
 
     void run() { run_body(0); }
@@ -1007,12 +1022,12 @@ private:
     const std::vector<std::vector<std::size_t>>& workspaces_;
     std::vector<ReplayAllocation>* record_;   // (diagnostics: every allocation, when given)
     std::vector<Frame> frames_;
-    std::unordered_map<InstanceKey, Instance, InstanceKeyHash> live_;
+    boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
     std::vector<std::vector<std::size_t>> windows_;   // per sim: the window peaks of the open passes
+    std::vector<std::vector<std::uint32_t>> body_loops_;   // per body: its loop nodes in order
 
-    std::vector<std::int64_t> passes() const {
-        std::vector<std::int64_t> out;
-        out.reserve(frames_.size());
+    LevelPasses passes() const {
+        LevelPasses out;
         for (const auto& f : frames_) out.push_back(f.pass);
         return out;
     }
@@ -1046,8 +1061,7 @@ private:
                     note_live(site.sim);
                     if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool()});
                     InstanceKey key{body, ordinal++, passes()};
-                    std::vector<std::uint32_t> loops;
-                    loops.reserve(frames_.size());
+                    LevelLoops loops;
                     for (const auto& f : frames_) loops.push_back(f.loop);
                     if (!live_.emplace(std::move(key), Instance{charged, site.sim, op.a, std::move(loops)}).second)
                         throw std::logic_error("plan: an allocation replayed twice");
@@ -1089,13 +1103,10 @@ private:
     std::int64_t count_of(const ProgramLoop& loop) const { return values_.at(loop.count); }
 
     // The body at depth `shared` (the root for 0), and the loop at ordinal `loop` in it.
-    static std::uint32_t loop_at(const Program& p, std::uint32_t body, std::uint32_t ordinal) {
-        std::uint32_t o = 0;
-        for (const auto& op : p.bodies.at(body)) {
-            if (op.kind != ProgramOp::Kind::Loop) continue;
-            if (o++ == ordinal) return op.a;
-        }
-        throw std::logic_error("plan: a reference names a loop its body does not have");
+    std::uint32_t loop_at(std::uint32_t body, std::uint32_t ordinal) const {
+        const auto& loops = body_loops_.at(body);
+        if (ordinal >= loops.size()) throw std::logic_error("plan: a reference names a loop its body does not have");
+        return loops[ordinal];
     }
 
     std::int64_t range_count(const ProgramRef& ref, std::size_t range_level) const {
@@ -1105,7 +1116,7 @@ private:
             (void)pass;
             body = b;
         }
-        return count_of(p_.loops[loop_at(p_, body, ref.levels[range_level].loop)]);
+        return count_of(p_.loops[loop_at(body, ref.levels[range_level].loop)]);
     }
 
     // One level of a reference: the body the referenced pass ran and its pass index.
@@ -1118,7 +1129,7 @@ private:
             if (pass < 0) throw std::logic_error("plan: a reference before a loop's first pass");
             return {Compiler::body_for(p_.loops[f.loop], pass, f.count), pass};
         }
-        const auto node = loop_at(p_, body, l.loop);
+        const auto node = loop_at(body, l.loop);
         const auto& loop = p_.loops[node];
         const auto n = count_of(loop);
         std::int64_t pass;
@@ -1150,7 +1161,7 @@ private:
 
     // Whether a live instance was made in this run of the loop at `depth` (not a sibling loop's leftover).
     bool made_in(const InstanceKey& key, const Instance& inst, std::size_t depth, std::uint32_t node,
-                 const std::vector<std::int64_t>& prefix) const {
+                 const LevelPasses& prefix) const {
         return key.passes.size() > depth && inst.loops.size() > depth && inst.loops[depth] == node &&
                std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(depth), key.passes.begin());
     }

@@ -6,6 +6,8 @@
 
 #include "foxburrow/lru_map.hpp"
 
+#include <boost/container/small_vector.hpp>
+
 #include <chrono>
 #include <mutex>
 #include <stdexcept>
@@ -17,10 +19,13 @@ namespace {
 
 constexpr std::size_t kEntriesPerKind = 4096;
 
+// (geometry and flags kept inline: a template evaluation looks up every library use it replays, hundreds in a
+//  UNet, and two heap allocations a lookup were a share of its time, glucose 12-17)
 struct CacheKey {
     int cuda = -1;
     std::int64_t context = 0;
-    std::vector<std::int64_t> geometry, flags;
+    boost::container::small_vector<std::int64_t, 16> geometry;
+    boost::container::small_vector<std::int64_t, 8> flags;
     bool operator==(const CacheKey&) const = default;
 };
 struct CacheKeyHash {

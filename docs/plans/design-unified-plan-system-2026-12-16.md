@@ -478,6 +478,30 @@ Rules for this list (owner, 2026-12-16):
   comment states that a side under 9 cannot give R3 eight values (its key traces every grid; side is at
   least 9 for an edge limit of 144 px or more). Kept: the site cache per thread (plan workers are long-lived;
   nothing in the tree dlcloses).
+  ROUND 4 (build f5463963, 02:43; plan_p1 25/25, 0 overdrafts). (a) VERIFIED: 0 quarantines at the exit of
+  the first binary with the fix. (d) VERIFIED: the tagger's sweep took 32 full traces (was 1,674) and 602 ms
+  (was 1,736). (b) anima text_encode no longer refused (nan_to_num_); sdxl text_encode: "R2: allocation made
+  by aten::resize_ inside aten::isinf is no output's storage" (isinf is a composite, abs then eq, with a
+  temporary between): FIXED by making isinf, isnan and isfinite transparent (their children are ruled).
+  MOSS: the formulas show it: a strip's size held 1 + 6F + (-1)(-1 + 4F) in one pass and 1 + 4F + (-1)(-1 +
+  2F) in the next: the pool never distributed a constant over a sum, so 6F - 4F never combined. FIXED in
+  ExprPool::build_mul: a constant times one sum is distributed (operands copied first: interning may move
+  the pool's storage), so a difference of sums combines like terms; a product of a sum with symbols is not
+  expanded. Templates are per build hash (§8): no stored template is invalidated.
+  (e) the phases (mean ms, answering variant): replay dominates: SDXL denoise_base vg 0.08, uses 1.25,
+  replay 3.56, plans 0.14; Anima DiT uses 0.70, replay 2.47; Anima text uses 1.13, replay 11.80; MOSS DiT
+  uses 1.68, replay 2.24; MOSS text replay 2.34; SDXL VAE decode replay 0.34; tagger 0.08. FIXED (written):
+  the replay made four heap allocations an event (a std::vector of passes for each key, another of loops,
+  a node of a std::unordered_map, a key vector for each free) and found a reference's loop by scanning its
+  body: now the passes and loops are boost::container::small_vector (six levels inline), the live set
+  boost::unordered_flat_map (open addressing, Boost 1.81+; the fleet: 1.90, carbohydrate 1.83; Boost.Unordered
+  docs' benchmarks and J. M. Lopez Munoz, "Inside boost::unordered_flat_map", bannalia.blogspot.com 2022:
+  2-3x std::unordered_map on insert, find and erase), and each body's loops indexed once. The uses phase's
+  operator cache key holds its geometry and flags inline (two heap allocations a lookup). NEXT if still
+  over: no transformer layer stack is a plan repeat (the Anima text encoder's 28 layers replay every event);
+  layers as repeats need passes proven alike (a LoRA on some layers makes them differ, and the recorder's
+  settle test, the Meta pool's state, would skip unlike passes: the same disagreement MOSS showed), so it
+  is designed only if the measurement after these fixes requires it.
 
 #### B. Keys marked exact-only (each a lost template)
 

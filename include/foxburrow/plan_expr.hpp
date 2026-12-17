@@ -103,12 +103,18 @@ public:
     const std::vector<AtomRef>& atoms() const noexcept { return atoms_; }
     std::string to_string(ExprId id) const;
 
-    // Evaluation: one forward pass. `values` is resized to size(); node i's value is values[i].
-    // Phase 1 (atoms == empty) evaluates every node that does not depend on an Atom; nodes that do are left
-    // 0. Phase 2 passes the atoms' values and evaluates the rest. Overflow, a zero or negative divisor, and
-    // a symbol outside its declared bounds or modulus throw.
-    void evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values) const;
-    void evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values) const;
+    // Evaluation: forward passes over `nodes` (ascending ids, a closure: every operand of a listed node listed
+    // or evaluated before -- closure()), node i's value in values[i] (sized size() by the caller, 0 where not
+    // evaluated). Phase 1 evaluates the listed nodes that do not depend on an Atom, with the bindings (checked
+    // first by check_bindings); phase 2 passes the atoms' values and evaluates the listed nodes that do.
+    // Overflow, a zero or negative divisor, and a symbol outside its declared bounds or modulus throw.
+    void evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values,
+                  std::span<const ExprId> nodes) const;
+    void evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values,
+                        std::span<const ExprId> nodes) const;
+    // Every node `roots` read, transitively, ascending (node 0 and kNoExpr left out); `skip` (when given, sized
+    // size()) marks nodes already listed elsewhere, left out with their operands' walk continuing.
+    std::vector<ExprId> closure(std::span<const ExprId> roots, const std::vector<std::uint8_t>* skip = nullptr) const;
     // Checks the bindings against the symbols' declared facts; returns the first violation or "".
     std::string check_bindings(std::span<const std::int64_t> symbol_values) const;
 

@@ -998,6 +998,35 @@ void PlanVariant::index() {
         local_ref_.push_back(ref.shared == ref.levels.size() &&
                              std::all_of(ref.levels.begin(), ref.levels.end(),
                                          [](const LevelRef& l) { return l.kind == LevelRef::Kind::Same; }));
+    // the nodes an evaluation reads: the guards' and loop counts' first, then the rest
+    std::vector<ExprId> guard_roots, value_roots;
+    for (const auto& g : guards_) { guard_roots.push_back(g.lhs); guard_roots.push_back(g.rhs); }
+    for (const auto& loop : program_.loops) guard_roots.push_back(loop.count);
+    for (const auto& site : program_.sites) if (site.use == kNoIndex) value_roots.push_back(site.bytes);
+    for (const auto& u : program_.uses) value_roots.insert(value_roots.end(), u.geometry.begin(), u.geometry.end());
+    for (const auto& draft : drafts_) for (const auto& [field, e] : draft.fields) value_roots.push_back(e);
+    for (const auto d : divisions_) value_roots.push_back(d);
+    guard_nodes_ = pool_.closure(guard_roots);
+    std::vector<std::uint8_t> in_guards(pool_.size(), 0);
+    for (const auto e : guard_nodes_) in_guards[e] = 1;
+    value_nodes_ = pool_.closure(value_roots, &in_guards);
+    // per use, the bodies holding it
+    std::vector<std::vector<std::uint32_t>> bodies_of(program_.uses.size());
+    for (std::uint32_t b = 0; b < program_.bodies.size(); ++b)
+        for (const auto& op : program_.bodies[b])
+            if (op.kind == ProgramOp::Kind::Use) bodies_of.at(op.a).push_back(b);
+    use_body_start_.clear();
+    use_bodies_.clear();
+    for (const auto& list : bodies_of) {
+        use_body_start_.push_back(static_cast<std::uint32_t>(use_bodies_.size()));
+        use_bodies_.insert(use_bodies_.end(), list.begin(), list.end());
+    }
+    use_body_start_.push_back(static_cast<std::uint32_t>(use_bodies_.size()));
+}
+
+std::string PlanVariant::guard_text(std::size_t guard) const {
+    const auto& g = guards_.at(guard);
+    return pool_.to_string(g.lhs) + " " + relation_name(g.rel) + " " + pool_.to_string(g.rhs);
 }
 
 std::vector<bool> PlanVariant::read_symbols() const {
@@ -1771,20 +1800,27 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         result.reason = bad;
         return result;
     }
-    std::vector<std::int64_t> values;
-    try {
-        pool_.evaluate(bindings, values);
-    } catch (const std::domain_error& e) {   // (a division a guard protects, at a binding past the guard)
-        result.reason = e.what();
-        return result;
-    } catch (const std::overflow_error& e) {
-        result.reason = e.what();
-        return result;
-    }
+    if (use_first_.size() != program_.uses.size() || body_allocs_.size() != program_.bodies.size() ||
+        local_ref_.size() != program_.refs.size() || use_body_start_.size() != program_.uses.size() + 1)
+        throw std::logic_error("plan: a variant not indexed");
+    std::vector<std::int64_t> values(pool_.size(), 0);
+    // (a domain error: a division a guard protects, at a binding past the guard)
+    const auto evaluate_nodes = [&](const std::vector<ExprId>& nodes) -> bool {
+        try {
+            pool_.evaluate(bindings, values, nodes);
+            return true;
+        } catch (const std::domain_error& e) {
+            result.reason = e.what();
+        } catch (const std::overflow_error& e) {
+            result.reason = e.what();
+        }
+        return false;
+    };
+    if (!evaluate_nodes(guard_nodes_)) return result;
     for (std::size_t g = 0; g < guards_.size(); ++g) {
         if (!ExprPool::holds(guards_[g], values)) {
-            result.reason = "guard " + pool_.to_string(guards_[g].lhs) + " " + relation_name(guards_[g].rel) + " " +
-                            pool_.to_string(guards_[g].rhs) + " does not hold";
+            result.reason = "guard " + std::to_string(g) + " does not hold";   // (its text: guard_text)
+            result.failed_guard = g;
             return result;
         }
     }
@@ -1798,6 +1834,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         }
         result.signature.count_class.push_back(static_cast<std::uint8_t>(count_class(n)));
     }
+    if (!evaluate_nodes(value_nodes_)) return result;
     for (const auto d : divisions_) {
         const auto operands = pool_.operands(d);
         const auto dividend = values.at(operands[0]);
@@ -1808,9 +1845,6 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     // Library operators for the evaluated geometries.
     std::vector<std::shared_ptr<const PreparedUse>> prepared(program_.uses.size());
     std::vector<std::vector<std::size_t>> workspaces(program_.uses.size());
-    if (use_first_.size() != program_.uses.size() || body_allocs_.size() != program_.bodies.size() ||
-        local_ref_.size() != program_.refs.size())
-        throw std::logic_error("plan: a variant not indexed");
     for (std::size_t u = 0; u < program_.uses.size(); ++u) {
         const auto& use = program_.uses[u];
         if (const auto first = use_first_[u]; first != u) {
@@ -1873,14 +1907,15 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             }
         }
     }
-    pool_.evaluate_atoms(atom_values, values);
-    // Executions of each use site: the product of its loops' pass counts.
-    std::vector<std::uint64_t> executions(program_.uses.size(), 0);
+    pool_.evaluate_atoms(atom_values, values, guard_nodes_);
+    pool_.evaluate_atoms(atom_values, values, value_nodes_);
+    // Executions of each use site: the product of its loops' pass counts -- each body's count, from the root
+    // down its loops (a body belongs to one loop), summed over the bodies holding the use.
+    std::vector<std::uint64_t> body_times(program_.bodies.size(), 0);
     const std::function<void(std::uint32_t, std::uint64_t)> walk = [&](std::uint32_t body, std::uint64_t times) {
-        for (const auto& op : program_.bodies.at(body)) {
-            if (op.kind == ProgramOp::Kind::Use) executions[op.a] += times;
-            if (op.kind != ProgramOp::Kind::Loop) continue;
-            const auto& loop = program_.loops[op.a];
+        body_times.at(body) += times;
+        for (auto i = loop_start_.at(body); i < loop_start_.at(body + 1); ++i) {
+            const auto& loop = program_.loops[body_loops_[i]];
             const auto n = values.at(loop.count);
             for (std::uint32_t h = 0; h < loop.head && h < n; ++h) walk(loop.bodies[h], times);
             if (loop.has_middle) {
@@ -1891,6 +1926,9 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         }
     };
     walk(0, 1);
+    std::vector<std::uint64_t> executions(program_.uses.size(), 0);
+    for (std::size_t u = 0; u < program_.uses.size(); ++u)
+        for (auto i = use_body_start_[u]; i < use_body_start_[u + 1]; ++i) executions[u] += body_times[use_bodies_[i]];
     for (std::size_t k = 0; k < drafts_.size(); ++k) {
         const auto& draft = drafts_[k];
         auto plan = draft.plan;

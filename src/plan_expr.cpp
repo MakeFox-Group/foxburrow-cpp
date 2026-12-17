@@ -327,25 +327,44 @@ std::int64_t eval_node(const ExprPool::Node& n, const ExprId* args, const std::v
 
 }  // namespace
 
-void ExprPool::evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values) const {
-    if (const auto problem = check_bindings(symbol_values); !problem.empty())
-        throw std::invalid_argument("plan bindings: " + problem);
-    values.assign(nodes_.size(), 0);
-    for (std::size_t i = 1; i < nodes_.size(); ++i) {
-        const auto& n = nodes_[i];
+void ExprPool::evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values,
+                        std::span<const ExprId> nodes) const {
+    if (values.size() != nodes_.size()) throw std::logic_error("plan evaluation: values not sized");
+    for (const auto i : nodes) {
+        const auto& n = nodes_.at(i);
         if (n.has_atom) continue;
         values[i] = eval_node(n, args_.data() + n.first, values, symbol_values, {});
     }
 }
 
-void ExprPool::evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values) const {
+void ExprPool::evaluate_atoms(std::span<const std::int64_t> atom_values, std::vector<std::int64_t>& values,
+                              std::span<const ExprId> nodes) const {
     if (atom_values.size() != atoms_.size()) throw std::invalid_argument("plan evaluation: atom count mismatch");
     if (values.size() != nodes_.size()) throw std::logic_error("plan evaluation: phase 1 not run");
-    for (std::size_t i = 1; i < nodes_.size(); ++i) {
-        const auto& n = nodes_[i];
+    for (const auto i : nodes) {
+        const auto& n = nodes_.at(i);
         if (!n.has_atom) continue;
         values[i] = eval_node(n, args_.data() + n.first, values, {}, atom_values);
     }
+}
+
+std::vector<ExprId> ExprPool::closure(std::span<const ExprId> roots, const std::vector<std::uint8_t>* skip) const {
+    std::vector<std::uint8_t> seen(nodes_.size(), 0);
+    std::vector<ExprId> stack;
+    for (const auto r : roots)
+        if (r != kNoExpr) stack.push_back(r);
+    while (!stack.empty()) {
+        const auto e = stack.back();
+        stack.pop_back();
+        if (e >= nodes_.size()) throw std::logic_error("plan expression: a root past the pool");
+        if (seen[e]) continue;
+        seen[e] = 1;
+        for (const auto operand : operands(e)) stack.push_back(operand);
+    }
+    std::vector<ExprId> out;
+    for (std::size_t i = 1; i < nodes_.size(); ++i)
+        if (seen[i] && !(skip && (*skip)[i])) out.push_back(static_cast<ExprId>(i));
+    return out;
 }
 
 ExprPool::Range ExprPool::range(ExprId id) const {

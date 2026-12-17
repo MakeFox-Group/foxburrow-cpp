@@ -217,6 +217,12 @@ public:
     // its allocations; per reference, whether every level is Same (it names the open pass at its depth).
     std::vector<std::uint32_t> body_loops_, loop_start_, body_allocs_;
     std::vector<std::uint8_t> local_ref_;
+    // The expression nodes an evaluation reads: the guards' and loop counts' (evaluated first, so a variant
+    // that does not apply stops there), then the rest (sites, uses, drafts, R3's divisions) -- not the whole
+    // pool, which keeps every expression the trace made. Per use, the bodies holding it (its executions: the
+    // bodies' pass counts, summed).
+    std::vector<ExprId> guard_nodes_, value_nodes_;
+    std::vector<std::uint32_t> use_body_start_, use_bodies_;
     // Builds the derived indexes above (compile and the store's decode; not stored). Only before the variant is
     // shared: evaluate reads them from any thread.
     void index();
@@ -224,6 +230,8 @@ public:
     const std::vector<std::uint32_t>& loop_start() const noexcept { return loop_start_; }
     const std::vector<std::uint32_t>& body_allocs() const noexcept { return body_allocs_; }
     const std::vector<std::uint8_t>& local_refs() const noexcept { return local_ref_; }
+    // A guard as text: "lhs rel rhs" (a failed evaluation's failed_guard).
+    std::string guard_text(std::size_t guard) const;
 };
 
 struct TemplateUnsupported : std::runtime_error {
@@ -239,6 +247,8 @@ struct Signature {
 struct EvaluationResult {
     bool applies = false;
     std::string reason;                        // why not, when it does not
+    // the guard that failed, when one did (its text: PlanVariant::guard_text; written out only when wanted)
+    std::optional<std::size_t> failed_guard;
     std::vector<StageResourcePlan> plans;      // one per draft
     Signature signature;
     std::size_t nonzero_allocations = 0;

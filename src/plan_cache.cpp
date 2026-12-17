@@ -1093,7 +1093,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         if (!answer && traced.variant) {
             try {
                 fresh = traced.variant->evaluate(request.bindings, request.key.cuda_index());
-                fresh_diff = !fresh.applies ? "the new variant does not apply to its own job: " + fresh.reason
+                fresh_diff = !fresh.applies ? "the new variant does not apply to its own job: " + fresh.reason +
+                                                  (fresh.failed_guard ? " (" + traced.variant->guard_text(*fresh.failed_guard) + ")"
+                                                                      : std::string())
                                             : compare_plans(fresh.plans, traced.plans, fresh.nonzero_allocations, traced.nonzero);
             } catch (const std::exception& e) {
                 fresh_diff = std::string("the new variant's evaluation threw: ") + e.what();

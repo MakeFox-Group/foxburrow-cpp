@@ -48,6 +48,28 @@ Rules for this list (owner, 2026-12-16):
   MOSS/Anima, standalone models, training on the exact tier), each family's model code onto Dim as it moves.
   Includes the SDXL cohort composite (D4): its members' request values become symbols, so a member set of
   the same width reads the template instead of moving faster than its build.
+  STATUS READ FROM THE CODE (12-17): every family already calls plan_stage. ResourcePlanCache, the per-attempt
+  cache, prewarm_h3_dit_resource_plan, plan_cache_store.hpp and compute_tile_starts are gone (grep: no
+  occurrence). The Build progress line "NEXT: every site of §0 onto plan_stage" is stale. What P1 still owes:
+  - [ ] **P1a** The GenerateParams registry (§5.6): FB_GENERATE_PARAMS X-macro, each field a key field, a
+    symbol, or irrelevant (with its reason); key_generate_request (a hand list, stage_resource_plan.cpp) is
+    generated from it; accessors assert a read field's class per family. Not started (grep: no
+    FB_GENERATE_PARAMS).
+  - [ ] **P1b** SDXL's non-plain requests (regional, scheduled, composable prompts) are keyed by a digest of
+    their text (sdxl_resource_plan.cpp `key.digest("request")`) on the exact tier: their structure (regions,
+    conditionings, chunk counts) becomes typed fields and the request is templated.
+  - [ ] **P1c** SDXL CLIP (sdxl_resource_plan.cpp:602) is a hand-written ResourceLiveness simulation on the
+    exact tier: moved onto the traced encoder on Dims, templated (chunks per prompt C a symbol, §7).
+  - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the
+    exact tier: onto the traced Qwen3/T5 encoders (Qwen3 is on Dims already), templated (tokens a symbol).
+  - [ ] **P1e** LTX text encode (ltx_resource_plan.cpp:284 default) is exact: templated with the context
+    tokens T a symbol (§7).
+  - [ ] **P1f** Content digests where a layout belongs: shared_model_plans keys `digest("model")` (the
+    prepared model's content key); the image family keys LoRA factor, master and merge digests. A plan
+    depends on layouts, never contents (§5.6): each becomes a layout hash; contents stay only in the
+    per-job finish (component keys). Training keeps its per-stage digest (exact tier, §7).
+  - [ ] **P1g** The exact-only paths B1-B15 (section B).
+  - [ ] **P1h** The SDXL cohort composite's members as symbols (D4).
 - [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
   list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check

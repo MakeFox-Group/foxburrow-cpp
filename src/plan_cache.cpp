@@ -553,8 +553,11 @@ public:
         }
         PlanEvaluationQuantiles quantiles() const { return {count, quantile(0.5), quantile(0.99), max_ms}; }
     };
-    struct EvaluationTimes { EvaluationHistogram answered, unanswered; };
-    std::map<std::pair<std::string, std::string>, EvaluationTimes> evaluation_times_;
+    struct OpRecord {
+        EvaluationHistogram answered, unanswered;
+        std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
+    };
+    std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
 
     // (entry locks are taken after mu_ is released: everywhere else an entry's lock is taken first)
     PlanCacheStats stats() {
@@ -563,9 +566,10 @@ public:
         {
             std::lock_guard lock(mu_);
             s = stats_;
-            for (const auto& [name, times] : evaluation_times_)
-                s.evaluation.push_back({name.first, name.second, times.answered.quantiles(),
-                                        times.unanswered.quantiles()});
+            for (const auto& [name, record] : op_records_)
+                s.ops.push_back({name.first, name.second, record.answered.quantiles(), record.unanswered.quantiles(),
+                                 {record.full_traces.begin(), record.full_traces.end()},
+                                 {record.discards.begin(), record.discards.end()}});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -686,6 +690,9 @@ void discard_template(TemplateEntry& e, const PlanRequest& request, const std::s
                   request.key.family(), request.key.op(), request.key.cuda_index(), request.detail, why);
     std::lock_guard lock(Cache::instance().mu_);
     ++Cache::instance().stats_.failures;
+    // (the reason's kind: its text before the first ':' or '(')
+    ++Cache::instance().op_records_[{request.key.family(), request.key.op()}]
+          .discards[why.substr(0, std::min(why.find(':'), why.find(" (")))];
 }
 
 // The memo and the in-flight builds are per card index: a built plan holds operator plans prepared for its
@@ -946,7 +953,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             {
                 std::lock_guard lock(cache.mu_);
                 ++cache.stats_.evaluations;
-                cache.evaluation_times_[timing_key].answered.add(ms);
+                cache.op_records_[timing_key].answered.add(ms);
             }
             answer = std::move(r.plans);
             answer_nonzero = r.nonzero_allocations;
@@ -958,7 +965,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluating)
                                 .count();
             std::lock_guard lock(cache.mu_);
-            cache.evaluation_times_[timing_key].unanswered.add(ms);
+            cache.op_records_[timing_key].unanswered.add(ms);
         }
     }
 
@@ -980,6 +987,18 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
     }
     if (!answer || !verify_reason.empty() || check_due) {
+        {
+            // (the reason's kind, not its text: a symbol's name or an index would split one reason many ways)
+            const auto kind = !answer ? std::string(variants_seen ? "no variant applies" : "no variant yet")
+                : verify_reason.starts_with("division entry") ? std::string("R3: a division entry")
+                : verify_reason.starts_with("loop count class") ? std::string("R3: a loop count class")
+                : verify_reason.ends_with("outside its verified range") ? std::string("R3: a symbol's range")
+                : verify_reason.starts_with("symbol ") ? std::string("R3: a symbol's values")
+                : !verify_reason.empty() ? verify_reason.substr(0, verify_reason.find(':'))
+                : std::string("periodic check");
+            std::lock_guard lock(cache.mu_);
+            ++cache.op_records_[{request.key.family(), request.key.op()}].full_traces[kind];
+        }
         std::shared_ptr<const Traced> traced_ptr;
         try {
             traced_ptr = std::make_shared<const Traced>(

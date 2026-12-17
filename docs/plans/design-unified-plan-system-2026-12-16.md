@@ -1028,6 +1028,21 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    tokens, steps per family) through the verification signature (§4 R3): each symbol's real domain, the full
    traces each key needs before its entries and coverage are met, how many jobs in a day still bring a new
    entry, and the arms and variants per region (§5.2a), against the limit of 8 variants.
+   *Measured 12-17 (prod, read-only: the last 35,000 queue ids, 2026-12-16 04:49 on, FINISHED jobs):*
+   TXT2IMG 24,370 jobs (99 sizes, width 464-1920, height 512-1808; 21 step values 1-50; 7,856 hires jobs with
+   57 hires sizes and 3 hires step values; 10 samplers; 75 models), IMG2IMG 4,421 (88 sizes, 17 step values),
+   VIDEO 866 (84 sizes, 8 steps always), UPSCALE/BGREMOVE/EMBED one shape each. Replaying the arrival order
+   through R3's symbol rule (each symbol inside its verified range with min(8, legal) values verified; latent
+   sides as symbols; steps keyed, one key a step count; identical bindings answered by the memo first): the
+   busiest key (TXT2IMG, 20 steps: 12,490 jobs, 48 distinct bindings) needs 25 full traces, 3 of them in the
+   day's second half; 30 steps 15 (2); 50 steps 15 (1); IMG2IMG 20 steps 17 (0); hires TXT2IMG 15 steps 13
+   (3); video 24 (6). Keys whose traffic never shows 8 values of a symbol (5,129 jobs in a day, e.g. TXT2IMG
+   45 steps: 8 bindings, 4 widths) trace once per distinct binding, then the memo answers: the exact tier's
+   cost, never more, and correct (coverage unproven means traced). Coverage persists in the store, so these
+   are first-day counts. The division entries, loop count classes and the variants per region need the
+   traces themselves: the daemon now counts every full trace by its reason's kind and every discard by its
+   kind, per op (GET /plan `full_traces`, `discards`), which answers the rest on real traffic: glucose's
+   tests now, the fleet once the owner rolls it out.
 11. **Nested loops and H3's temporal chunks:** capture equal-stride H3 VAE decode traces (the A/B build) and
    run `qfix` on them (§5.2a nested loops); confirm the temporal chunk loop's first, middle and last bodies
    (§5.8).

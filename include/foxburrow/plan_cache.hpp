@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace at { class Tensor; }
@@ -184,15 +185,19 @@ struct PlanEvaluationQuantiles {
     std::uint64_t count = 0;
     double p50_ms = 0, p99_ms = 0, max_ms = 0;
 };
-struct PlanEvaluationTiming {
+// Per family and op since start, also: why each full trace ran (no variant applied, which R3 coverage was
+// missing, the periodic check) and why templates were discarded (the variant limit among them): how many
+// jobs still bring a trace, and why, on real traffic (Remaining work 10).
+struct PlanOpStats {
     std::string family, op;
     PlanEvaluationQuantiles answered, unanswered;
+    std::vector<std::pair<std::string, std::uint64_t>> full_traces, discards;   // (reason, count)
 };
 // For tests and the log: the cache's counts.
 struct PlanCacheStats {
     std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
     std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
-    std::vector<PlanEvaluationTiming> evaluation;   // (GET /plan)
+    std::vector<PlanOpStats> ops;   // (GET /plan)
 };
 PlanCacheStats plan_cache_stats();
 

@@ -8048,11 +8048,16 @@ void handle_one_request(
                     return nlohmann::json{{"count", q.count}, {"p50_ms", q.p50_ms}, {"p99_ms", q.p99_ms},
                                           {"max_ms", q.max_ms}};
                 };
-                j["evaluation"] = nlohmann::json::array();
-                for (const auto& t : stats.evaluation)
-                    j["evaluation"].push_back({{"family", t.family}, {"op", t.op},
-                                               {"answered", quantiles(t.answered)},
-                                               {"unanswered", quantiles(t.unanswered)}});
+                const auto counts = [](const std::vector<std::pair<std::string, std::uint64_t>>& reasons) {
+                    nlohmann::json out = nlohmann::json::object();
+                    for (const auto& [reason, count] : reasons) out[reason] = count;
+                    return out;
+                };
+                j["ops"] = nlohmann::json::array();
+                for (const auto& t : stats.ops)
+                    j["ops"].push_back({{"family", t.family}, {"op", t.op},
+                                        {"answered", quantiles(t.answered)}, {"unanswered", quantiles(t.unanswered)},
+                                        {"full_traces", counts(t.full_traces)}, {"discards", counts(t.discards)}});
                 if (!write_json(j)) break;
                 if (!req.keep_alive()) break;
                 continue;

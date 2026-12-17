@@ -1475,7 +1475,7 @@ Rules for this list (owner, 2026-12-16):
 
 #### E. Unrelated issues found during this work (fixed in the same pass)
 
-- [ ] **E1** H3 VDN planning bug (recorded earlier as out of scope). Cause: h3_vdn_kernels.cu's wrappers
+- [x] **E1** H3 VDN planning bug (recorded earlier as out of scope). Cause: h3_vdn_kernels.cu's wrappers
   launch on any tensor and tconv_act2 requires CUDA. WRITTEN (see git log, "VDN kernels plan on Meta"): each
   wrapper makes the same tensors on Meta and returns before the launch. Templating VDN (B11) belongs to P1's
   H3 step: its window loop's count follows F, a structure guard of the H3 key once H3's sizes are Dims.
@@ -1499,6 +1499,9 @@ Rules for this list (owner, 2026-12-16):
   ROUND 30 (build 30, plan_rules_check PASSED 0 failures): the H3 VDN job and an Anima job (LinearImpl's fp8
   path) PASSED 2/2. One defect: the H3 VDN key discarded "aten::addmm_ has no shape rule" (the default
   LoRA's in-place add): ruled with a checker case (0719a431). Round 31 reruns the VDN job for the template.
+  ROUND 31 (build 31, plan_rules_check PASSED 0 failures): the H3 VDN job PASSED 1/1, 0 [error] lines, the
+  h3_dit_sample key traced with no discard and no unruled operator. E1 CLOSED (audit 53: no finding above LOW;
+  its nits fixed in 7b200fa6).
 - [x] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). Found on the LLM VM (maltose's GPU VM):
   346 refusals on the LLM card's stock allocator, each with the bytes free in the cache, followed by
   torch's empty-cache retry (a card sync). Callers: gemma4 attention_global's per-step prompt keys (up to

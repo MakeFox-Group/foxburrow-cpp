@@ -561,8 +561,10 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
             // The residencies: depth zero materializes every layer; streamed alternatives retain only their
             // declared ring slots (the same operators).
             // (depth zero: the resident residency, unless always_stream; then the card's streamed depths)
-            for (int depth = stream_forced ? depths.first() : 0; depth <= std::min(depths.maximum, model.layers);
-                 depth = depth ? depth + 1 : depths.first()) {
+            const int deepest = std::min(depths.maximum, model.layers);
+            const int shallowest = std::min(depths.first(), deepest);
+            for (int depth = stream_forced ? shallowest : 0; depth <= deepest;
+                 depth = depth ? depth + 1 : shallowest) {
                 auto copy = *draft;
                 auto& plan = copy.plan;
                 plan.representation = "diffusion-qwen3-" + std::to_string(static_cast<int>(dtype)) +

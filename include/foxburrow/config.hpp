@@ -1591,9 +1591,6 @@ inline int eff_text_embed_batch_tokens(const GpuConfig& g, const DefaultsConfig&
 inline int eff_cudnn_workspace_mib(const GpuConfig& g, const DefaultsConfig& d) {
     return g.cudnn_workspace_mib.value_or(d.cudnn_workspace_mib);
 }
-inline int eff_prefetch_depth(const GpuConfig& g, const DefaultsConfig& d) {
-    return g.prefetch_depth.value_or(d.prefetch_depth);
-}
 inline int eff_max_input_edge(const GpuConfig& g, const DefaultsConfig& d) {
     return g.max_input_edge.value_or(d.max_input_edge);
 }

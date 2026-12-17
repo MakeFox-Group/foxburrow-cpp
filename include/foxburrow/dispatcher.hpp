@@ -41,6 +41,7 @@ class Job;
 class GenerateJob;
 struct PreparedSdxlWeights;
 struct LtxTextPreparationPlan;
+struct Qwen3Tokenizer;
 // Synchronous derived work priced with all source prerequisites. Only output
 // metadata enters a deferred admission predicate; publish never survives a try.
 struct HostPreparationStep {
@@ -717,7 +718,7 @@ public:
 private:
     Config config_;
     std::unique_ptr<ClipBPE> bpe_;
-    std::unique_ptr<struct Qwen3Tokenizer> qwen_tok_;
+    std::unique_ptr<Qwen3Tokenizer> qwen_tok_;
     std::unique_ptr<struct T5Tokenizer>    t5_tok_;
     std::unique_ptr<ModelRegistry> registry_;
 

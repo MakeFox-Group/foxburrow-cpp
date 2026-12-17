@@ -1060,6 +1060,17 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - DIAGNOSTIC (7daddc62): an R4 discard now names the first allocation where the template's replay and the
   fresh trace's variant differ, and where their pools part, each with its maker (ProgramSite::maker,
   diagnostic only, never stored). Pending its first reading for the SDXL VAE tile=0 pool mismatch.
+- AUDITS of 7daddc62/d1560aa8/dd4e79a9 and 25a2916d: no defects above LOW. Both tiled callers verified to
+  allocate by group length only. FIXED: the R4 block's catch(...) ends a due check; replays are skipped
+  for a template already discarded; stored variants borrow the other side's maker; keep_last REMOVED from
+  plan_repeat/plan_chunks (the tail is a constexpr 4). This supersedes the keep_last entries above (the
+  a56eafcd audit's "(M) ... keep_last" and "(L) keep_last can be longer than 4"): no longer the API.
+- 12-16 testset 10 (dd4e79a9): upscale plan builds 0.8-1.0 s (were 17-31 s), 67k allocations (were
+  2.06M). FIRST DIAGNOSIS of the SDXL VAE tile=0 discards: the replays part at allocation 91, the output of
+  aten::upsample_nearest2d. At 1024x680 the template gives 31,457,280 bytes and the trace 44,564,480
+  (512 x 170 x 256 x 2: the latent height 85 doubled). The template's height term is wrong, as if the
+  height were 60. At 640x1024 the template gives 52,101,120 and the trace 41,943,040. The diagnosis now
+  prints both sides' formulas at the divergence (next reading).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

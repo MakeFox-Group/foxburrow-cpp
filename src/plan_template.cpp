@@ -1238,16 +1238,22 @@ std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAlloc
     for (std::size_t i = 0; i < common; ++i) {
         if (a_record[i].bytes == b_record[i].bytes) continue;
         const auto [ma, mb] = makers(i);
+        // (each side's formula for it, in its own variant's symbols: what the template got wrong)
+        const auto formula = [](const PlanVariant& v, std::uint32_t site) {
+            const auto& s = v.program().sites.at(site);
+            return s.bytes == kNoExpr ? std::string("a workspace") : v.pool().to_string(s.bytes);
+        };
         out += "first differing allocation " + std::to_string(i) + ": " + std::to_string(a_record[i].bytes) +
-               " bytes by " + ma + " against " + std::to_string(b_record[i].bytes) + " by " + mb;
+               " bytes by " + ma + " = " + formula(a, a_record[i].site) + " against " +
+               std::to_string(b_record[i].bytes) + " by " + mb + " = " + formula(b, b_record[i].site);
         break;
     }
     for (std::size_t i = 0; i < common; ++i) {
         if (a_record[i].pool_after == b_record[i].pool_after) continue;
         const auto [ma, mb] = makers(i);
-        out += std::string(out.empty() ? "" : "; ") + "pools part after allocation " + std::to_string(i) + " (" + ma +
-               " against " + mb + "): " + std::to_string(a_record[i].pool_after) + " against " +
-               std::to_string(b_record[i].pool_after);
+        out += std::string(out.empty() ? "" : "; ") + "pools part after allocation " + std::to_string(i) + ": " +
+               std::to_string(a_record[i].pool_after) + " (by " + ma + ") against " +
+               std::to_string(b_record[i].pool_after) + " (by " + mb + ")";
         break;
     }
     if (a_record.size() != b_record.size())

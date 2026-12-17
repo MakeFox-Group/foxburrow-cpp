@@ -270,8 +270,7 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
     // (§5.2a; exact, `qfix`). One rule for an exact plan and a recording trace, so both tiers count the same
     // passes. The first pass always runs and never stands for the others (a strip with no halo above it); the
     // last 4 passes run (the template compiler's largest tail: plan_chunks' shorter last piece, an edge
-    // tile's halo). A recording trace settles by
-    // pass 5 or runs every pass: the compiler takes at most four head passes before the middle. So a tile grid
+    // tile's halo). A recording trace settles by pass 5 or runs every pass: the compiler takes at most four head passes before the middle. So a tile grid
     // of thousands of tiles is traced in a handful of passes, not run through the model per tile. Without a
     // pooled trace every pass runs.
     auto* planning = kind == RepeatPasses::InPlace && foxburrow::meta_pool_active()

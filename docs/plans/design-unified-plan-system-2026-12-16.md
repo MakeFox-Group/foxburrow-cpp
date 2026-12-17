@@ -843,6 +843,22 @@ Rules for this list (owner, 2026-12-16):
   replay indexes (body loops, allocations per body, local references) built once per variant by
   PlanVariant::index (generalising index_uses), not per evaluation. (4) eval_ms on the [plan] log line of
   a template answer, so the p99's evaluations can be read one by one.
+  AUDIT 36 (b479fd4d..04c8db66): no HIGH/MEDIUM; the locals split, the range filter and the per-variant
+  indexes proven. LOWs fixed (e2428893): eval_ms is every variant tried (the `answered` figure), never
+  negative; an unindexed variant refused for every index; index()'s before-sharing contract said.
+  ROUND 14 (build 04c8db66; 8 SDXL 1/1, LTX a, b 1/1; 0 errors, discards): SDXL denoise replay 1.77 ms
+  (2.71) for the same 14,363 operations; p50 3.31, p99 7.12; hires p50 1.69, p99 1.82 (UNDER THE BAR). The
+  eval_ms lines show the spread: 1.4-7.1 ms an SDXL answer, the phases outside the replay 1.3 ms of it --
+  values_guards 0.56 (the WHOLE pool evaluated, every expression the trace ever made, and again for every
+  variant tried before the one that applies, each failure writing its guard out as text), plans 0.45 (a
+  walk over every operation of every body to count use executions), uses 0.32. LTX text: both jobs bound
+  the same values (the encoder pads its tokens), so the second was a memo answer: no evaluation measured.
+  CUTS (1ea7b884, for round 15): the evaluation reads only the nodes it needs -- the guards' and loop
+  counts' closure first (a variant that does not apply stops there), then the rest (sites, uses, drafts,
+  divisions) -- through ExprPool::closure and node-list evaluate/evaluate_atoms (the whole-pool forms
+  removed); a failed guard is an index (failed_guard), its text written only where a message wants it
+  (guard_text); use executions from per-body counts down the loops (body_times) and per-use body lists
+  built by index(), not a walk of every operation. A template evaluation over 2 ms is logged at info.
 
 #### B. Keys marked exact-only (each a lost template)
 

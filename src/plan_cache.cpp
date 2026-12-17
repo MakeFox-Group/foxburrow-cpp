@@ -936,18 +936,30 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         // R4: the template's answer against the trace (a pure comparison, made before the lock so that a failure
         // can be explained outside it: the variant used and the trace's own replayed side by side, which
         // prepares operators).
-        const auto r4_diff = answer ? compare_plans(*answer, traced.plans, answer_nonzero, traced.nonzero)
-                                    : std::string();
-        std::string replays;
-        if (!r4_diff.empty() && used && traced.variant) {
-            try {
-                std::vector<ReplayAllocation> template_record, trace_record;
-                (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record);
-                (void)traced.variant->evaluate(request.bindings, request.key.cuda_index(), &trace_record);
-                replays = diagnose_replays(*used, template_record, *traced.variant, trace_record);
-            } catch (const std::exception& e) {
-                replays = std::string("the replays could not be compared: ") + e.what();
+        // (anything thrown here still ends a due check, as the trace's failure above does)
+        std::string r4_diff, replays;
+        try {
+            if (answer) r4_diff = compare_plans(*answer, traced.plans, answer_nonzero, traced.nonzero);
+            bool still_current = false;
+            if (!r4_diff.empty() && used && traced.variant) {
+                std::lock_guard lock(entry->mu);
+                still_current = entry->generation == generation && !entry->exact_only;
             }
+            // (not for a template another job has discarded meanwhile: its discard says nothing more)
+            if (still_current) {
+                try {
+                    std::vector<ReplayAllocation> template_record, trace_record;
+                    (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record);
+                    (void)traced.variant->evaluate(request.bindings, request.key.cuda_index(), &trace_record);
+                    replays = diagnose_replays(*used, template_record, *traced.variant, trace_record);
+                } catch (const std::exception& e) {
+                    replays = std::string("the replays could not be compared: ") + e.what();
+                }
+            }
+        } catch (...) {
+            std::lock_guard lock(entry->mu);
+            end_check();
+            throw;
         }
         std::lock_guard lock(entry->mu);
         end_check();

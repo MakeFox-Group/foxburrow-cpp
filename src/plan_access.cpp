@@ -262,21 +262,21 @@ at::Tensor interpolate(const at::Tensor& t, const Shape& size, const std::string
 // ---- loops and regions -------------------------------------------------------------------------------------
 
 void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
-                 RepeatPasses kind, std::int64_t keep_last) {
+                 RepeatPasses kind) {
     const auto passes = count.traced_value();
     auto* trace = PlanTrace::active();
     // In-place passes with a pooled Meta trace to compare: once two middle passes in a row leave the Meta pool
     // as they found it, every middle pass after them repeats it, so their work is counted and they are not run
     // (§5.2a; exact, `qfix`). One rule for an exact plan and a recording trace, so both tiers count the same
     // passes. The first pass always runs and never stands for the others (a strip with no halo above it); the
-    // last `keep_last` passes run (at least 4, the template compiler's largest tail: plan_chunks' shorter last
-    // piece, an edge tile's halo, a tile grid's last row when its caller asks). A recording trace settles by
+    // last 4 passes run (the template compiler's largest tail: plan_chunks' shorter last piece, an edge
+    // tile's halo). A recording trace settles by
     // pass 5 or runs every pass: the compiler takes at most four head passes before the middle. So a tile grid
     // of thousands of tiles is traced in a handful of passes, not run through the model per tile. Without a
     // pooled trace every pass runs.
     auto* planning = kind == RepeatPasses::InPlace && foxburrow::meta_pool_active()
         ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
-    const std::int64_t tail_kept = std::max<std::int64_t>(4, keep_last);
+    constexpr std::int64_t tail_kept = 4;
     constexpr int settled_needed = 2;
     const std::int64_t last_settling_pass = trace ? 5 : passes;
     const auto id = trace ? trace->begin_repeat(name, count) : 0u;
@@ -360,7 +360,7 @@ void plan_time_windows(const std::string& name, const Dim& total, const Dim& win
 }
 
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
-                 const std::function<void(const Chunk&)>& body, RepeatPasses kind, std::int64_t keep_last) {
+                 const std::function<void(const Chunk&)>& body, RepeatPasses kind) {
     if (chunk.traced_value() <= 0) throw std::invalid_argument("plan_chunks: chunk must be positive");
     const auto count = foxburrow::plan::ceildiv(total, chunk);
     const auto passes = count.traced_value();
@@ -376,15 +376,14 @@ void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
             piece.length = chunk;
         }
         body(piece);
-    }, kind, keep_last);
+    }, kind);
 }
 
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
-                 const std::function<void(const Dim& start, const Dim& length)>& body, RepeatPasses kind,
-                 std::int64_t keep_last) {
+                 const std::function<void(const Dim& start, const Dim& length)>& body, RepeatPasses kind) {
     plan_chunks(name, total, chunk, std::function<void(const Chunk&)>([&](const Chunk& piece) {
         body(piece.start, piece.length);
-    }), kind, keep_last);
+    }), kind);
 }
 
 void plan_region(const std::string& name, const std::function<void()>& body) {

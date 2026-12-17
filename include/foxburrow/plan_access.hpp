@@ -110,25 +110,24 @@ void exact_only(const std::string& why);
 // only into tensors made before the loop or by its first pass (the first pass always runs and never stands for
 // the others: it may differ, as a result it allocates does), so an exact plan may count, rather than run, the
 // middle passes that repeat an unchanged Meta pool, in an exact plan and a recording trace alike (§5.2a). The
-// last `keep_last` passes always run (at least 4, the template compiler's largest tail): a caller whose last
-// passes differ for longer (a tile grid's last row) asks for that many.
+// last 4 passes always run (the template compiler's largest tail). An InPlace body's allocations follow only
+// what the tail covers (its count, the last pass's shorter length), never a pass's position or edges.
 enum class RepeatPasses { Kept, InPlace };
 void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
-                 RepeatPasses kind = RepeatPasses::Kept, std::int64_t keep_last = 4);
+                 RepeatPasses kind = RepeatPasses::Kept);
 void plan_region(const std::string& name, const std::function<void()>& body);
 // Runs body(start, length) over [0, total) in pieces of `chunk` (the last piece the remainder), as a repeat:
 // the middle pieces are identical, the last piece's start and length are formulas in the piece count.
 // `chunk` may itself be a formula (a piece size that follows the job's sizes).
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
                  const std::function<void(const Dim& start, const Dim& length)>& body,
-                 RepeatPasses kind = RepeatPasses::Kept, std::int64_t keep_last = 4);
+                 RepeatPasses kind = RepeatPasses::Kept);
 // The same, telling the body which piece it is: the first piece (start 0) and the last (ending at `total`) are
 // the loop's head and tail, so a piece that reads past its ends (a halo) can clamp at the range's own ends
 // structurally, leaving every middle piece's sizes one formula.
 struct Chunk { Dim start, length; bool first = true, last = true; };
 void plan_chunks(const std::string& name, const Dim& total, const Dim& chunk,
-                 const std::function<void(const Chunk&)>& body, RepeatPasses kind = RepeatPasses::Kept,
-                 std::int64_t keep_last = 4);   // (plan_repeat's)
+                 const std::function<void(const Chunk&)>& body, RepeatPasses kind = RepeatPasses::Kept);
 
 // Overlapping windows over [0, total) (LTX's decode in time, ltx_vae.cpp): every window `window` long but the
 // last, with `halo` extra at each end that is not an end of the range. Window k begins at k x (window - 2 halo)

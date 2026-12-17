@@ -1223,23 +1223,30 @@ std::int64_t count_class(std::int64_t n) { return n <= 0 ? 0 : std::min<std::int
 
 std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAllocation>& a_record,
                              const PlanVariant& b, const std::vector<ReplayAllocation>& b_record) {
-    const auto maker = [](const PlanVariant& v, std::uint32_t site) {
-        const auto& m = v.program().sites.at(site).maker;
-        return m.empty() ? std::string("(unknown)") : m;
+    // Both sides' makers at index i. A variant read from the store has none: the other side's stands for it,
+    // marked so.
+    const auto makers = [&](std::size_t i) {
+        auto ma = a.program().sites.at(a_record[i].site).maker;
+        auto mb = b.program().sites.at(b_record[i].site).maker;
+        if (ma.empty() && !mb.empty()) ma = mb + " (the other side's)";
+        if (mb.empty() && !ma.empty()) mb = ma + " (the other side's)";
+        if (ma.empty()) ma = mb = "(unknown)";
+        return std::pair{ma, mb};
     };
     const auto common = std::min(a_record.size(), b_record.size());
     std::string out;
     for (std::size_t i = 0; i < common; ++i) {
         if (a_record[i].bytes == b_record[i].bytes) continue;
-        out += "first differing allocation " + std::to_string(i) + ": " + std::to_string(a_record[i].bytes) + " bytes by " +
-               maker(a, a_record[i].site) + " against " + std::to_string(b_record[i].bytes) + " by " +
-               maker(b, b_record[i].site);
+        const auto [ma, mb] = makers(i);
+        out += "first differing allocation " + std::to_string(i) + ": " + std::to_string(a_record[i].bytes) +
+               " bytes by " + ma + " against " + std::to_string(b_record[i].bytes) + " by " + mb;
         break;
     }
     for (std::size_t i = 0; i < common; ++i) {
         if (a_record[i].pool_after == b_record[i].pool_after) continue;
-        out += std::string(out.empty() ? "" : "; ") + "pools part after allocation " + std::to_string(i) + " (" +
-               maker(a, a_record[i].site) + "): " + std::to_string(a_record[i].pool_after) + " against " +
+        const auto [ma, mb] = makers(i);
+        out += std::string(out.empty() ? "" : "; ") + "pools part after allocation " + std::to_string(i) + " (" + ma +
+               " against " + mb + "): " + std::to_string(a_record[i].pool_after) + " against " +
                std::to_string(b_record[i].pool_after);
         break;
     }

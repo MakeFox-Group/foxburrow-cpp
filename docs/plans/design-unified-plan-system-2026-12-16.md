@@ -1066,6 +1066,10 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    characters; the header says what is counted and that exact-by-design keys are not discards; a due check
    that also lacks coverage is documented as counted under the coverage; qb's varied keys in their own column,
    out of the verdict. Kept: folded_groups prints its notes once a question (one question a run).
+   AUDIT 15 (12-17, Sonnet; 314689e4): no HIGH/MEDIUM; locks (mu_ a leaf, once() runs its build unlocked),
+   the memo-hit return before the count, captures and types verified. Fixed: the full-trace kind capped at 48
+   characters like the discard kind; qb's docstring. Kept (intended, documented): a trace that throws is
+   counted (traces started).
 11. **Nested loops and H3's temporal chunks:** capture equal-stride H3 VAE decode traces (the A/B build) and
    run `qfix` on them (§5.2a nested loops); confirm the temporal chunk loop's first, middle and last bodies
    (§5.8).

@@ -1004,7 +1004,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 : verify_reason.starts_with("loop count class") ? std::string("R3: a loop count class")
                 : verify_reason.ends_with("outside its verified range") ? std::string("R3: a symbol's range")
                 : verify_reason.starts_with("symbol ") ? std::string("R3: a symbol's values")
-                : !verify_reason.empty() ? verify_reason.substr(0, verify_reason.find(':'))
+                : !verify_reason.empty() ? verify_reason.substr(0, std::min(verify_reason.find(':'), std::size_t{48}))
                 : std::string("periodic check");
         std::shared_ptr<const Traced> traced_ptr;
         try {

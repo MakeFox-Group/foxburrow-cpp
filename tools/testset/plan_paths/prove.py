@@ -529,7 +529,8 @@ def qc():
 def qb():
     """Q-B: within each folded structure (one op, one trace position; folded(): loops and tile grids of any
     count) seen at >= 4 sizes, is every dimension of every allocation's tensor a formula of the sizes
-    (fit_value on ALL sizes)? Keys whose loop passes asked different bytes are counted apart (varied)."""
+    (fit_value on ALL sizes)? Keys whose loop passes asked different bytes are counted in their own column
+    (varied), outside the formula/not verdict."""
     groups = folded_groups(4)
     totals = collections.defaultdict(lambda: [0, 0, 0, collections.Counter(), 0])
     for (model, card, op, position, _), samples in groups.items():

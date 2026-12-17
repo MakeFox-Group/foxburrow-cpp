@@ -66,7 +66,7 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& block, int requeste
 void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested)
 {
     (void)requested;
-    largest_block_bytes_ = std::max(largest_block_bytes_, block_bytes);
+    (void)block_bytes;   // (the depth and the ring entries are the committed plan's)
     const auto plan = StageResourcePlanScope::current();
     if (!plan || !plan->complete || !plan->streamed || plan->prefetch_depth < 1)
         throw std::logic_error("block streaming requires a committed prefetch depth");
@@ -231,7 +231,7 @@ void BlockPrefetcher::wait_for_next() {
 
 namespace {
 std::shared_ptr<HostBlockSource> resident_block_source(const std::shared_ptr<const Weights>& host,
-    const std::vector<StreamedBlockSequence::Block>& blocks) {
+    const std::vector<StreamedBlockSequence::Block>& blocks, const BlockPrefetcher::KeyMapper& mapper) {
     if (!host) throw std::logic_error("streaming requires prepared host storage");
     std::vector<HostBlockDescriptor> descriptors;
     for (const auto& block : blocks) {
@@ -240,8 +240,11 @@ std::shared_ptr<HostBlockSource> resident_block_source(const std::shared_ptr<con
             for (const auto& entry : entries) {
                 const auto& value = entry.value();
                 if (!value.defined() || !value.numel()) continue;
-                const auto key = block.prefix + entry.key();
-                descriptor.tensors.push_back({key, key, value.scalar_type()});
+                const auto module_key = block.prefix + entry.key();
+                const auto mapped = mapper ? mapper(module_key) : std::optional<std::string>(module_key);
+                if (!mapped) continue;   // (a key the mapper leaves unstreamed, as the prefetcher's copy does)
+                descriptor.tensors.push_back({*mapped, *mapped, host->get(*mapped) ? host->get(*mapped)->scalar_type()
+                                                                                   : value.scalar_type()});
             }
         };
         add(block.module->named_parameters(true)); add(block.module->named_buffers(true));
@@ -288,14 +291,14 @@ std::shared_ptr<HostBlockSource> keyed_block_source(const std::shared_ptr<const 
 
 StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<const Weights> host,
     torch::Device device, c10::ScalarType dtype, std::string tenant,
-    std::vector<Block> blocks)
-    : StreamedBlockSequence(resident_block_source(host, blocks), device, dtype,
-                            std::move(tenant), blocks) {}
+    std::vector<Block> blocks, BlockPrefetcher::KeyMapper mapper)
+    : StreamedBlockSequence(resident_block_source(host, blocks, mapper), device, dtype,
+                            std::move(tenant), blocks, mapper) {}
 
 StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<HostBlockSource> source,
     torch::Device device, c10::ScalarType dtype, std::string tenant,
-    std::vector<Block> blocks)
-    : source_(std::move(source)), device_(device), blocks_(std::move(blocks)),
+    std::vector<Block> blocks, BlockPrefetcher::KeyMapper mapper)
+    : source_(std::move(source)), device_(device), blocks_(std::move(blocks)), mapper_(std::move(mapper)),
       prefetcher_(device, dtype) {
     if (!source_ || !device_.is_cuda() || source_->manifest().blocks().size() != blocks_.size())
         throw std::logic_error("streamed block sequence requires a matching owned host source and CUDA device");
@@ -378,7 +381,7 @@ void StreamedBlockSequence::load(std::size_t index) {
         weights = source_->request(index).get().weights;
     }
     if (!weights) throw std::logic_error("host block source returned no prepared weights");
-    prefetcher_.configure_host(weights.get(), {});
+    prefetcher_.configure_host(weights.get(), mapper_);
     try {
         if (block.load) prefetcher_.prefetch_via_loader(block.layout_name,
             [&] { block.load(*weights); });

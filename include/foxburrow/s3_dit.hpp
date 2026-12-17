@@ -240,10 +240,9 @@ TORCH_MODULE(ZCapEmbedder);
 // Returns velocity prediction [B, 16, H_lat, W_lat] (same dtype as x).
 struct S3DiTImpl : torch::nn::Module {
     // Destructor declared (not = default in header) so the auto-generated
-    // unique_ptr<BlockPrefetcher>::~unique_ptr<> doesn't need
-    // BlockPrefetcher to be complete in this header — it's defined out-
-    // of-line in s3_dit.cpp where the full BlockPrefetcher header is
-    // visible.
+    // unique_ptr<StreamedBlockSequence>::~unique_ptr<> doesn't need
+    // StreamedBlockSequence to be complete in this header — it's defined out-
+    // of-line in s3_dit.cpp where the full block_prefetcher.hpp is visible.
     ~S3DiTImpl();
 
     S3DiTImpl(int dim = 3840,
@@ -270,7 +269,7 @@ struct S3DiTImpl : torch::nn::Module {
     //
     // Every caller of this is a ComponentStore loader lambda, which runs inside
     // materialise's WeightTenantScope -- so the name is ambient right now and is
-    // gone by the time forward() lazily builds the BlockPrefetcher. Reading it
+    // gone by the time forward() lazily builds the streamed session. Reading it
     // at this one point names the rings for every pipeline that streams a DiT,
     // with no per-pipeline edit to forget.
     void set_streaming_source(DiTStreamingSource src) {
@@ -307,7 +306,7 @@ struct S3DiTImpl : torch::nn::Module {
     DiTStreamingSource streamer_;
     // Forward-declared so the header doesn't drag in cuda_runtime / event
     // machinery. Lives in s3_dit.cpp.
-    std::unique_ptr<class BlockPrefetcher> prefetcher_;
+    std::unique_ptr<class StreamedBlockSequence> stream_session_;   // the shared streamed walk (forward)
 };
 TORCH_MODULE(S3DiT);
 

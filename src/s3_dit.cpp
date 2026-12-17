@@ -838,32 +838,24 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     t_freq = t_freq.to(dtype);
     auto adaln = t_embedder->forward(t_freq);                   // [B, adaln_in_dim]
 
-    // ---- Prefetcher init (lazy, once per pipeline lifetime).
-    // The prefetcher overlaps each block's H→D weight load with the
-    // PREVIOUS block's forward compute. Without it, PCIe and SMs run
-    // sequentially (one half-utilized while the other works).
-    // FOXBURROW_PREFETCH_DEPTH=1 disables the overlap (1-block window
-    // = legacy behavior); used by the benchmark to measure the
-    // speedup attributable to prefetching.
-    if (streamer_.enabled() && !prefetcher_) {
-        prefetcher_ = std::make_unique<BlockPrefetcher>(
-            streamer_.device, streamer_.dtype);
-        // BEFORE the first configure_lookahead: rings are claimed there, and a
-        // ring carved without a name is invisible to the per-tenant accounting
-        // until something re-claims it.
-        prefetcher_->set_tenant(streamer_.tenant);
+    // ---- The streamed session (lazy, once per model lifetime, as its rings are): the three block groups in
+    // one shared StreamedBlockSequence, each group a walk of its own range. Blocks load by prefix through the
+    // streamer's key mapper and unload through stream_unload_block.
+    if (streamer_.enabled() && !stream_session_) {
         TORCH_CHECK(streamer_.host, "s3-dit: streaming requires a prepared host master");
-        prefetcher_->configure_host(streamer_.host.get(), streamer_.mapper);
-        // Per-GPU INI value (resolved by the dispatcher into
-        // streamer_.prefetch_depth). 0 = auto-tune.
-        prefetcher_->configure_lookahead(*context_refiner[0],
-                                         streamer_.prefetch_depth);
-        if (noise_refiner->size() > 0)
-            prefetcher_->configure_lookahead(*noise_refiner[0],
-                                             streamer_.prefetch_depth);
-        if (layers->size() > 0)
-            prefetcher_->configure_lookahead(*layers[0],
-                                             streamer_.prefetch_depth);
+        std::vector<StreamedBlockSequence::Block> sequence;
+        for (auto* group : {&context_refiner, &noise_refiner, &layers}) {
+            const std::string kind = group == &context_refiner ? "context_refiner." : group == &noise_refiner
+                                                                                         ? "noise_refiner." : "layers.";
+            for (std::size_t i = 0; i < (*group)->size(); ++i) {
+                auto module = (*group)[i];
+                sequence.push_back({kind + std::to_string(i) + ".", module, {}, {},
+                                    [module] { stream_unload_block(*module); }});
+            }
+        }
+        stream_session_ = std::make_unique<StreamedBlockSequence>(streamer_.host, streamer_.device, streamer_.dtype,
+                                                                  streamer_.tenant, std::move(sequence),
+                                                                  streamer_.mapper);
     }
 
     // Device-side tally of "a streamed block's weights contained NaN at the
@@ -875,83 +867,32 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
                                         .dtype(torch::kFloat32).device(adaln.device()));
     }
 
-    auto run_block_group = [&](torch::nn::ModuleList& group,
-                                const std::string& prefix_kind,
-                                auto block_forward_fn)
-    {
-        const int N = static_cast<int>(group->size());
-        if (!streamer_.enabled() || !prefetcher_) {
-            // Fall-through: legacy non-prefetched path. Kept so tests
-            // and configurations without a streamer still work.
-            for (int i = 0; i < N; ++i) {
-                block_forward_fn(*group[i]);
-            }
-            return;
-        }
-
-        prefetcher_->reset();
-        const int D = std::min(prefetcher_->lookahead(), N);
-
-        // No install hook anymore — MXFP8 removed 2026-05-22 and plain
-        // fp8 goes through the BlockPrefetcher's bf16 dequant path.
-        // Pre-prime the pipeline: kick off the first D loads.
-        for (int j = 0; j < D; ++j) {
-            prefetcher_->prefetch(*group[j],
-                prefix_kind + std::to_string(j) + ".",
-                {});
-        }
-
-        for (int i = 0; i < N; ++i) {
-            // Compute stream waits for block i's load event. Front-of-
-            // queue is always the oldest outstanding prefetch (= block i).
-            prefetcher_->wait_for_next();
-
-            // NON-PERTURBING weight check. The probe below reads values and so
-            // syncs, and this fault vanishes under syncs -- so the question
-            // "were the weights ready when the forward ran?" cannot be answered
-            // by reading them. OR a flag on device instead and read it once,
-            // after the whole stack, where a sync happens anyway.
-            if (blk_nan.defined()) {
-                for (auto& kv : group[i]->named_parameters(true)) {
-                    auto& t = kv.value();
-                    if (!t.defined() || t.numel() == 0 || !t.is_cuda()) continue;
-                    blk_nan[0] += torch::isnan(t).any().to(torch::kFloat32);
-                    break;
+    // One walk per group, resident or streamed (run_blocks: the group's range of the session, one plan repeat).
+    std::size_t group_begin = 0;
+    auto run_block_group = [&](torch::nn::ModuleList& group, const std::string& prefix_kind, auto block_forward_fn) {
+        const auto begin = group_begin, n = group->size();
+        group_begin += n;
+        run_blocks(stream_session_.get(), begin, begin + n, [&](std::size_t index) {
+            auto& block = *group[index - begin];
+            if (stream_session_) {
+                // NON-PERTURBING weight check. A value-reading probe syncs, and this fault vanishes under
+                // syncs -- so "were the weights ready when the forward ran?" cannot be answered by reading
+                // them. OR a flag on device instead and read it once, after the whole stack. (The
+                // value-reading version is DELETED, not disabled: with it on the frame came out correct in
+                // 29.1 s, with it off NaN in 20.1 s -- it repaired what it measured.)
+                if (blk_nan.defined()) {
+                    for (auto& kv : block.named_parameters(true)) {
+                        auto& t = kv.value();
+                        if (!t.defined() || t.numel() == 0 || !t.is_cuda()) continue;
+                        blk_nan[0] += torch::isnan(t).any().to(torch::kFloat32);
+                        break;
+                    }
                 }
+                // LoRAs need the just-loaded weights: applied on the compute stream after the load's wait.
+                apply_block_loras(block, streamer_, prefix_kind + std::to_string(index - begin) + ".");
             }
-
-            // The value-reading version of this probe is DELETED, not disabled.
-            // It called .item(), which syncs, and this fault does not survive a
-            // sync -- with it on the frame came out correct and the job took
-            // 29.1 s; with it off, NaN and 20.1 s. A diagnostic that repairs the
-            // thing it is measuring is worse than none: it reported healthy
-            // weights and sent the search downstream, twice.
-
-            // LoRAs need just-loaded weights present; apply on compute
-            // stream after the event has been waited on.
-            apply_block_loras(*group[i], streamer_,
-                prefix_kind + std::to_string(i) + ".");
-
-            // Forward on the compute stream.
-            block_forward_fn(*group[i]);
-
-            // Issue the next prefetch (block i+D) on the copy stream.
-            const int next = i + D;
-            if (next < N) {
-                prefetcher_->prefetch(*group[next],
-                    prefix_kind + std::to_string(next) + ".",
-                    {});
-            }
-
-            // Release block i's GPU storage. libtorch's caching
-            // allocator defers the actual free until in-flight ops
-            // on this storage complete, so this is safe even though
-            // the compute stream may still be running block i's
-            // forward asynchronously.
-            stream_unload_block(*group[i]);
-        }
-        // No-op when queue is empty; drains any stragglers.
-        prefetcher_->synchronize();
+            block_forward_fn(block);
+        });
     };
 
     // Where does the NaN enter? The weights arrive healthy at hand-off (see the

@@ -176,7 +176,6 @@ private:
     std::deque<HostFlight> host_sources_;
     KeyMapper          mapper_;
     int                lookahead_ = 2;
-    std::size_t        largest_block_bytes_ = 0;
 
     // THE RING (plan section 1.13). Streaming is an allocator property, not an
     // engine feature: the window of in-flight blocks is depth x max_block_bytes
@@ -250,12 +249,14 @@ public:
     static Block exact_tensors(std::string prefix, std::shared_ptr<torch::nn::Module> module,
                                std::string layout_name, torch::Device device, const Weights* host,
                                const std::string& who);
+    // `mapper`: a module key's host key (BlockPrefetcher::configure_host's), for blocks loaded by prefix
+    // whose host names differ from the module's (Z-Image's); empty, the same names.
     StreamedBlockSequence(std::shared_ptr<const Weights> host, torch::Device device,
                          c10::ScalarType dtype, std::string tenant,
-                         std::vector<Block> blocks);
+                         std::vector<Block> blocks, BlockPrefetcher::KeyMapper mapper = {});
     StreamedBlockSequence(std::shared_ptr<HostBlockSource> source, torch::Device device,
                          c10::ScalarType dtype, std::string tenant,
-                         std::vector<Block> blocks);
+                         std::vector<Block> blocks, BlockPrefetcher::KeyMapper mapper = {});
     ~StreamedBlockSequence();
     void run(std::size_t begin, std::size_t end,
              const std::function<void(std::size_t)>& forward);
@@ -265,6 +266,7 @@ private:
     std::shared_ptr<HostBlockSource> source_;
     torch::Device device_;
     std::vector<Block> blocks_;
+    BlockPrefetcher::KeyMapper mapper_;
     BlockPrefetcher prefetcher_;
     std::string session_job_, session_stage_, session_tenant_, session_lane_;
     std::uint64_t session_attempt_ = 0;

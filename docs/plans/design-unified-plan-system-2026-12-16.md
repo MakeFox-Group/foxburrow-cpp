@@ -476,7 +476,13 @@ Rules for this list (owner, 2026-12-16):
       clamp (blocks above the resident count are a planner error, never silently clamped). LOW/NIT fixed: dead
       Flux2VAEImpl::decode and the streaming source's fallback path, replayed LoRA logs, stale comments, the
       tool's duplicated overlap formula. (eeb23dc6's message says ten retired knobs: the table has nine.)
-    - [ ] Build 26 + round 26 (Z-Image resident and always_stream = zimage_dit with glucose's
+    - OWNER 12-17: "we dont use zimg or flux right now, skip them": their code must compile; no Z-Image/Flux2
+      runtime round. Open for their return (audit 46, no HIGH): MEDIUM the depth in the streamed DiT payload
+      gives each depth its own ComponentModel and so its own full host master (one master per file shared by
+      the depth-keyed device components, or a session that re-rings on a depth change, is the fix); LOW Z-Image's
+      DiTStreamingSource::file and its setter are dead; NIT a stale "fallback" comment in flux2_pipeline.cpp.
+    - [ ] Build 26 + round 26 (served families only: plan_rules_check, target_plan_p1, target_h3_vae,
+      target_sdxl_vae) (Z-Image resident and always_stream = zimage_dit with glucose's
       deny lifted for the run; Flux2 if a checkpoint is present; target_plan_p1 regression).
     - Recorded, not done: Z-Image's DiT/VAE plans are the exact tier (sizes and inputs keyed); a template over
       the token count is a later speed item, not a correctness one (evaluation stays inside ruling 2's bar).

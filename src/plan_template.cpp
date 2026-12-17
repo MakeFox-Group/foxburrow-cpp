@@ -1209,7 +1209,7 @@ private:
 
     PassState capture(std::size_t depth, std::int64_t pass, std::int64_t head,
                       const std::vector<std::size_t>& slots_before, const ProgramLoop& loop,
-                      std::uint32_t node) const {
+                      std::uint32_t node) {
         PassState s;
         for (std::size_t k = 0; k < sims_.size(); ++k) {
             const auto& sim = sims_[k];
@@ -1219,9 +1219,14 @@ private:
             s.sims.push_back(std::move(st));
         }
         const auto prefix = passes();
-        for (const auto& key : made_[depth]) {   // (compacted just before: live)
-            const auto found = live_.find(key);
-            if (found == live_.end()) throw std::logic_error("plan: a settle capture read a freed allocation");
+        // (the loop's list compacted in the same walk: one lookup a key)
+        auto& keys = made_[depth];
+        std::size_t kept_keys = 0;
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto found = live_.find(keys[i]);
+            if (found == live_.end()) continue;   // (freed: dropped)
+            if (kept_keys != i) keys[kept_keys] = std::move(keys[i]);
+            const auto& key = keys[kept_keys++];
             const auto& inst = found->second;
             if (!made_in(key, inst, depth, node, prefix)) continue;
             const auto made = key.passes[depth];
@@ -1231,6 +1236,7 @@ private:
             std::vector<std::int64_t> deeper(key.passes.begin() + static_cast<std::ptrdiff_t>(depth) + 1, key.passes.end());
             s.instances.emplace_back(inst.site, kept ? 0 : pass - made, std::move(deeper), inst.charged);
         }
+        keys.resize(kept_keys);
         std::sort(s.instances.begin(), s.instances.end());
         return s;
     }
@@ -1293,7 +1299,6 @@ private:
             const auto nonzero_before = nonzero;
             run_body(frames_.back().body);
             if (middle) {
-                compact(depth);
                 history.push_back(capture(depth, pass, head, slots_before, loop, node));
                 history.back().nonzero = nonzero - nonzero_before;
                 if (history.size() > window) history.erase(history.begin());
@@ -1337,7 +1342,7 @@ private:
         passes_skipped += static_cast<std::uint64_t>(r);
         const auto prefix = passes();
         // instances made in the middle: kept ones copied into every skipped pass, the rest moved r passes on
-        // (the loop's own list: run_loop compacted it for the capture just before)
+        // (the loop's own list: the capture just before compacted it)
         std::vector<std::pair<InstanceKey, Instance>> moved, copies;
         auto& keys = made_[depth];
         std::vector<InstanceKey> staying;

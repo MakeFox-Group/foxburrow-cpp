@@ -19,6 +19,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace foxburrow::plan::store {
@@ -44,6 +45,10 @@ std::optional<StoredKey> load(const std::string& key);
 // Written in the background (the latest state per key wins). A variant whose drafts hold per-job parts
 // (components, prepared models) is not stored.
 void save(const std::string& key, StoredKey state);
+
+// One stored file: its key and state (load's reading, without the directory or the digest check). Throws
+// naming what does not read. (Also plan_eval_bench's.)
+std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path);
 
 // For tests: the serialised form of one variant, and back.
 std::string encode_variant(const PlanVariant& variant);

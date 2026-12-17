@@ -574,40 +574,47 @@ std::optional<StoredKey> load(const std::string& key) {
     }
     if (dir.empty()) return std::nullopt;
     const auto path = dir / (key_digest(key) + ".tpl");
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::nullopt;
-    std::stringstream buffer;
-    buffer << in.rdbuf();
+    if (!std::filesystem::exists(path)) return std::nullopt;
     try {
-        const auto payload = unframe(buffer.str());
-        if (!payload) throw std::runtime_error("bad header, length or checksum");
-        Reader r(*payload);
-        if (r.str() != key) throw std::runtime_error("another key with the same digest");
-        StoredKey state;
-        state.exact_only = r.u64();
-        state.reason = r.str();
-        r.list([&] {
-            StoredVariant v;
-            v.variant = decode_variant(r.str());
-            r.list([&] { v.division_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
-            r.list([&] { v.class_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
-            r.list([&] {
-                std::set<std::int64_t> s;
-                r.list([&] { s.insert(r.i64()); });
-                v.verified.push_back(std::move(s));
-            });
-            if (v.division_seen.size() != v.variant->division_nodes().size() ||
-                v.class_seen.size() != v.variant->program().loops.size() ||
-                v.verified.size() != v.variant->pool().symbols().size())
-                throw std::runtime_error("verification state does not fit its variant");
-            state.variants.push_back(std::move(v));
-        });
-        if (!r.done()) throw std::runtime_error("trailing bytes");
-        return state;
+        auto [stored_key, state] = read_file(path);
+        if (stored_key != key) throw std::runtime_error("another key with the same digest");
+        return std::move(state);
     } catch (const std::exception& e) {
         spdlog::warn("[plan-store] {} ignored ({}): it will be rewritten", path.string(), e.what());
         return std::nullopt;
     }
+}
+
+std::pair<std::string, StoredKey> read_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot be read");
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const auto payload = unframe(buffer.str());
+    if (!payload) throw std::runtime_error("bad header, length or checksum");
+    Reader r(*payload);
+    auto key = r.str();
+    StoredKey state;
+    state.exact_only = r.u64();
+    state.reason = r.str();
+    r.list([&] {
+        StoredVariant v;
+        v.variant = decode_variant(r.str());
+        r.list([&] { v.division_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
+        r.list([&] { v.class_seen.push_back(static_cast<std::uint8_t>(r.u64())); });
+        r.list([&] {
+            std::set<std::int64_t> s;
+            r.list([&] { s.insert(r.i64()); });
+            v.verified.push_back(std::move(s));
+        });
+        if (v.division_seen.size() != v.variant->division_nodes().size() ||
+            v.class_seen.size() != v.variant->program().loops.size() ||
+            v.verified.size() != v.variant->pool().symbols().size())
+            throw std::runtime_error("verification state does not fit its variant");
+        state.variants.push_back(std::move(v));
+    });
+    if (!r.done()) throw std::runtime_error("trailing bytes");
+    return {std::move(key), std::move(state)};
 }
 
 void save(const std::string& key, StoredKey state) {

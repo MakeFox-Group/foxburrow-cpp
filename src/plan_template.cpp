@@ -1112,6 +1112,16 @@ public:
                 if (op.kind == ProgramOp::Kind::Loop) body_loops_.push_back(op.a);
         }
         loop_start_.push_back(static_cast<std::uint32_t>(body_loops_.size()));
+        body_allocs_.reserve(p_.bodies.size());
+        for (const auto& body : p_.bodies)
+            body_allocs_.push_back(static_cast<std::uint32_t>(
+                std::count_if(body.begin(), body.end(), [](const ProgramOp& op) { return op.kind == ProgramOp::Kind::Alloc; })));
+        local_ref_.reserve(p_.refs.size());
+        for (const auto& ref : p_.refs)
+            local_ref_.push_back(ref.shared == ref.levels.size() &&
+                                 std::all_of(ref.levels.begin(), ref.levels.end(),
+                                             [](const LevelRef& l) { return l.kind == LevelRef::Kind::Same; }));
+        site_bytes_.assign(p_.sites.size(), kUnsized);
     }
 
     void run() { run_body(0); }
@@ -1140,13 +1150,33 @@ private:
     std::vector<std::vector<std::size_t>> windows_;   // per sim: the window peaks of the open passes
     std::vector<std::uint32_t> body_loops_;   // every body's loop nodes in order, body after body
     std::vector<std::uint32_t> loop_start_;   // where each body's begin in body_loops_ (and the end)
+    // The open pass's own allocations, per body depth (0: the root), by ordinal: an allocation and its free in
+    // one pass -- most of them -- are a slot set and cleared, no key built or hashed. A reference whose every
+    // level is Same names exactly these (the open pass at its depth: local_ref_). The survivors move to live_,
+    // keyed, when the pass's body ends; every other reference names a finished pass's, in live_.
+    struct LocalSlot {
+        Instance inst;
+        bool live = false;
+    };
+    std::vector<std::vector<LocalSlot>> locals_;
+    std::vector<std::uint32_t> body_allocs_;   // per body: its allocations (the size of its locals)
+    std::vector<std::uint8_t> local_ref_;      // per reference: every level Same
+    // per site: its aligned bytes, once an evaluation (the values are fixed within one)
+    static constexpr std::size_t kUnsized = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> site_bytes_;
 
 
     void note_live(std::uint32_t sim) {
         for (auto& w : windows_[sim]) w = std::max(w, sims_[sim].live());
     }
 
-    std::size_t site_bytes(const ProgramSite& site) const {
+    std::size_t site_bytes(std::uint32_t index) {
+        auto& bytes = site_bytes_[index];
+        if (bytes == kUnsized) bytes = compute_site_bytes(p_.sites[index]);
+        return bytes;
+    }
+
+    std::size_t compute_site_bytes(const ProgramSite& site) const {
         const auto alignment = static_cast<std::int64_t>(p_.sims.at(site.sim).alignment);
         std::int64_t bytes;
         if (site.use != kNoIndex) {
@@ -1162,20 +1192,22 @@ private:
     void run_body(std::uint32_t body) {
         ++bodies_run;
         ops_run += p_.bodies.at(body).size();
+        const auto level = frames_.size();   // (the body's depth: its locals)
+        if (locals_.size() <= level) locals_.resize(level + 1);
+        locals_[level].resize(std::max<std::size_t>(locals_[level].size(), body_allocs_[body]));
         std::uint32_t ordinal = 0;
         for (const auto& op : p_.bodies.at(body)) {
             switch (op.kind) {
                 case ProgramOp::Kind::Alloc: {
                     const auto& site = p_.sites[op.a];
-                    const auto bytes = site_bytes(site);
+                    const auto bytes = site_bytes(op.a);
                     if (bytes) ++nonzero;
                     const auto charged = sims_[site.sim].allocate(bytes);
                     note_live(site.sim);
                     if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool()});
-                    InstanceKey key{body, ordinal++, cur_};
-                    if (!frames_.empty()) made_[frames_.size() - 1].push_back(key);
-                    if (!live_.emplace(std::move(key), Instance{charged, site.sim, op.a, born_++}).second)
-                        throw std::logic_error("plan: an allocation replayed twice");
+                    auto& slot = locals_[level][ordinal++];   // (indexed afresh: a nested body may grow locals_)
+                    if (slot.live) throw std::logic_error("plan: an allocation replayed twice");
+                    slot = {Instance{charged, site.sim, op.a, born_++}, true};
                     break;
                 }
                 case ProgramOp::Kind::Free:
@@ -1203,14 +1235,52 @@ private:
                     break;
             }
         }
+        if (level == 0) return;   // (the root's locals end with the replay)
+        // the pass's survivors move to live_, keyed, and to its loop's list
+        auto& locals = locals_[level];
+        for (std::uint32_t o = 0; o < body_allocs_[body]; ++o) {
+            auto& slot = locals[o];
+            if (!slot.live) continue;
+            slot.live = false;
+            InstanceKey key{body, o, cur_};
+            made_[level - 1].push_back(key);
+            if (!live_.emplace(std::move(key), slot.inst).second)
+                throw std::logic_error("plan: an allocation replayed twice");
+        }
     }
 
     void free(std::uint32_t ref, RangePass range) {
+        if (local_ref_[ref]) {
+            const auto& reference = p_.refs[ref];
+            auto& slot = locals_.at(reference.levels.size()).at(reference.ordinal);
+            if (!slot.live) throw std::logic_error("plan: a replayed free names no live allocation");
+            note_outside(ref, range, slot.inst, frames_);
+            sims_[slot.inst.sim].release(slot.inst.charged);
+            slot.live = false;
+            return;
+        }
         const auto it = live_.find(resolve(p_.refs[ref], range, frames_));
         if (it == live_.end()) throw std::logic_error("plan: a replayed free names no live allocation");
         note_outside(ref, range, it->second, frames_);
         sims_[it->second.sim].release(it->second.charged);
         live_.erase(it);
+    }
+
+    // The live instance reference `ref` resolved to `key` names (an open pass's local, or a keyed one), if any.
+    const Instance* find_instance(std::uint32_t ref, const InstanceKey& key) const {
+        if (local_ref_[ref]) {
+            const auto level = key.passes.size();
+            if (level >= locals_.size() || key.ordinal >= locals_[level].size()) return nullptr;
+            const auto& slot = locals_[level][key.ordinal];
+            return slot.live ? &slot.inst : nullptr;
+        }
+        const auto it = live_.find(key);
+        return it == live_.end() ? nullptr : &it->second;
+    }
+
+    void erase_instance(std::uint32_t ref, const InstanceKey& key) {
+        if (local_ref_[ref]) locals_.at(key.passes.size()).at(key.ordinal).live = false;
+        else live_.erase(key);
     }
 
     // A ranged free's count, at the loop frames `ctx`, told to every recording it can vary for (each checks it
@@ -1526,16 +1596,16 @@ private:
             } catch (const std::logic_error&) {
                 return false;   // (run instead: the run says what is wrong)
             }
-            const auto it = live_.find(key);
-            if (it == live_.end() || it->second.charged != f.charged || it->second.sim != f.sim) return false;
+            const auto* inst = find_instance(f.ref, key);
+            if (!inst || inst->charged != f.charged || inst->sim != f.sim) return false;
             if (!distinct.insert(key).second) return false;
             freed.push_back(std::move(key));
         }
         for (const auto& c : t.ranges) note_range(c.ref, c.level, c.count, context(c.deeper));
         for (std::size_t i = 0; i < t.frees.size(); ++i) {
-            const auto it = live_.find(freed[i]);
-            note_outside(t.frees[i].ref, t.frees[i].range, it->second, context(t.frees[i].deeper));
-            live_.erase(it);
+            const auto& f = t.frees[i];
+            note_outside(f.ref, f.range, *find_instance(f.ref, freed[i]), context(f.deeper));
+            erase_instance(f.ref, freed[i]);
         }
         for (std::size_t k = 0; k < sims_.size(); ++k) {
             const auto& st = t.sims[k];

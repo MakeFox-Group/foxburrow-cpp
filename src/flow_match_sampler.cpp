@@ -1,5 +1,7 @@
 #include "foxburrow/flow_match_sampler.hpp"
 
+#include "foxburrow/plan_access.hpp"
+
 #include <cmath>
 
 namespace foxburrow {
@@ -70,15 +72,17 @@ torch::Tensor sample_flow_match_euler(
     const FlowMatchSchedule& schedule,
     const std::function<torch::Tensor(const torch::Tensor&, float, double)>& denoise)
 {
-    const int n = static_cast<int>(schedule.timesteps.size());
-    for (int i = 0; i < n; ++i) {
-        const double sigma      = schedule.sigmas[i];
-        const double sigma_next = schedule.sigmas[i + 1];
-        const float  t_val      = schedule.timesteps[i];
+    const auto n = static_cast<std::int64_t>(schedule.timesteps.size());
+    // (the step loop as a plan repeat, as sampler.cpp's)
+    fb::plan_repeat("sampler_steps", plan::Dim(n), [&](std::int64_t i) {
+        const auto k = static_cast<std::size_t>(i);
+        const double sigma      = schedule.sigmas[k];
+        const double sigma_next = schedule.sigmas[k + 1];
+        const float  t_val      = schedule.timesteps[k];
         auto v = denoise(x, t_val, sigma);
         // Euler step on velocity field.
         x = x + (sigma_next - sigma) * v;
-    }
+    });
     return x;
 }
 

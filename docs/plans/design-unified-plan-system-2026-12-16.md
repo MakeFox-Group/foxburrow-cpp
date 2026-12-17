@@ -548,6 +548,33 @@ Rules for this list (owner, 2026-12-16):
   threads made later: profile 2 (16 unseen SDXL sizes, 34 UNet evaluations answered) sampled no replay at
   all, and encode_variant again at 4,196 samples (420 ms: the fix above). perf -a needs root (paranoid 1):
   run under sudo.
+  PROFILE 4 (sudo perf -a, 16 unseen SDXL sizes; then LBR call graphs on a fifth set): the replay's own
+  CPU is run_body 41%, PoolSimulation release 17% and allocate 14%, the live-set free 15%, evaluate 10%:
+  no single hot spot left at about 77 ns an event. malloc/free/memmove are the model forwards' (the
+  traces), not the replay's. So an evaluation costs (events a pass) x (passes replayed), and the passes are
+  the cause: the SDXL denoise trace runs the WHOLE sampler on Meta (sdxl_denoise_metadata_forward ->
+  sdxl_generate_impl), and no sampler's step loop was a repeat, so a template replays every step: the 4-step
+  test jobs gave 2.5 ms; prod's 25-30 steps would give 15-20 ms an evaluation, and every full trace runs
+  every step through the UNet on Meta.
+  DECISION (12-17), revisiting 12-16's "Revisit when the samplers' loops are plan_repeat": every sampler's
+  step loop is a plan repeat (the 11 k-diffusion loops in sampler.cpp, used by SDXL, Anima, MOSS, Z-Image,
+  LTX and H3, and flow_match_sampler's Euler). Kind Kept: a recording trace runs every step (its settle test
+  watches the Meta pool, not a sampler's CPU state such as a cache rail's counter, so skipping steps in the
+  recording is not proven sound; a recording's cost is unchanged), and the template compiler's decide()
+  proves the middle: the first and last steps' branches (churn band, the zero last sigma, a multistep
+  sampler's warm-up) fall in the head and tail (at most 4 each), and steps that never repeat (DeepCache's
+  alternating passes) compile exact, every pass its own body, as before. The replay then runs the head, two
+  middle passes and the tail and extrapolates the settled middle (same_shape/same_rise), so a 30-step
+  template replays about 10 steps. This is loop peeling as tracing JITs do it: a peeled first iteration,
+  then a steady-state body (Bolz, Cuni, Fijalkowski, Leuschel, Pedroni, Rigo, "Allocation removal by partial
+  evaluation in a tracing JIT", PEPM 2011; LuaJIT's loop optimisation), here with the steady state proven
+  per trace rather than assumed. Static planning of repeated forwards is established (Levental, "Memory
+  Planning for Deep Neural Networks", arXiv:2203.00448), but per-step sameness across denoising iterations
+  is not guaranteed in general (diffusion accelerator studies note iteration-dependent activation
+  behaviour), which is why sameness is proven by decide() per trace. Steps stay a key field. Real execution
+  is unchanged (no trace: every pass runs; `continue` became `return` in the lambda bodies).
+  TEST (next build): target_steps (8 SDXL jobs, 20-30 steps, Euler A, DPM++ 2M, DPM++ 2S a, DDIM, Heun)
+  for templates compiled with a middle, the evaluation time at prod step counts, and 0 discards.
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -464,7 +464,9 @@ torch::Tensor sample_euler(
     // double values to sigmas[i].item<double>(); only the sync timing changes.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -485,7 +487,7 @@ torch::Tensor sample_euler(
         auto denoised = denoise(x, sigma_hat);
         auto d = (x - denoised) / sigma_hat;
         x = x + d * (sigma_next - sigma_hat);
-    }
+    });
     return x;
 }
 
@@ -502,7 +504,9 @@ torch::Tensor sample_euler_ancestral(
     const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -514,7 +518,7 @@ torch::Tensor sample_euler_ancestral(
             auto noise = randn_like_gen(x, generator);
             x = x + noise * (sigma_up * s_noise);
         }
-    }
+    });
     return x;
 }
 
@@ -536,12 +540,14 @@ torch::Tensor sample_euler_ancestral_rf(
     const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
-        if (sigma_next == 0.0) { x = denoised; continue; }
+        if (sigma_next == 0.0) { x = denoised; return; }
         const double downstep_ratio = 1.0 + (sigma_next / sigma - 1.0) * eta;
         const double sigma_down = sigma_next * downstep_ratio;
         const double alpha_ip1  = 1.0 - sigma_next;
@@ -556,7 +562,7 @@ torch::Tensor sample_euler_ancestral_rf(
             auto noise = randn_like_gen(x, generator);
             x = (alpha_ip1 / alpha_down) * x + noise * (s_noise_eff * renoise_coeff);
         }
-    }
+    });
     return x;
 }
 
@@ -593,11 +599,13 @@ torch::Tensor sample_er_sde_rf(
     const int P = 200;
 
     torch::Tensor old_denoised, old_denoised_d;
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
         auto denoised = denoise(x, s[i]);
         const int stage_used = std::min<int>(max_stage, static_cast<int>(i) + 1);
-        if (s[i + 1] == 0.0) { x = denoised; old_denoised = denoised; continue; }
+        if (s[i + 1] == 0.0) { x = denoised; old_denoised = denoised; return; }
 
         const double el_s = el[i], el_t = el[i + 1];
         const double alpha_s = s[i]     / el_s;       // = 1 - s[i]
@@ -634,7 +642,7 @@ torch::Tensor sample_er_sde_rf(
             x = x + (alpha_t * s_noise_eff * noise_term) * noise;
         }
         old_denoised = denoised;
-    }
+    });
     return x;
 }
 
@@ -649,7 +657,9 @@ torch::Tensor sample_lcm_rf(
     auto x = x_init.clone();
     const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
         const double s = sig_cpu[i].item<double>(), s_next = sig_cpu[i + 1].item<double>();
         x = denoise(x, s);
@@ -657,7 +667,7 @@ torch::Tensor sample_lcm_rf(
             auto noise = randn_like_gen(x, generator);
             x = noise * s_next + x * (1.0 - s_next);
         }
-    }
+    });
     return x;
 }
 
@@ -681,7 +691,9 @@ torch::Tensor sample_heun(
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -711,7 +723,7 @@ torch::Tensor sample_heun(
             auto d_prime = (d + d_2) * 0.5;
             x = x + d_prime * dt;
         }
-    }
+    });
     return x;
 }
 
@@ -737,7 +749,9 @@ torch::Tensor sample_dpmpp_2m(
     torch::Tensor old_denoised;
     double sigma_prev = 0.0;  // valid once i >= 1
 
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -764,7 +778,7 @@ torch::Tensor sample_dpmpp_2m(
 
         old_denoised = denoised;
         sigma_prev = sigma;
-    }
+    });
     return x;
 }
 
@@ -795,7 +809,9 @@ torch::Tensor sample_dpmpp_2m_sde(
     torch::Tensor old_denoised;
     double h_last = 0.0;
 
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -841,7 +857,7 @@ torch::Tensor sample_dpmpp_2m_sde(
             h_last = h;
         }
         old_denoised = denoised;
-    }
+    });
     return x;
 }
 
@@ -874,7 +890,9 @@ torch::Tensor sample_dpmpp_sde(
     constexpr double r = 0.5;
     constexpr double fac = 1.0 / (2.0 * r);   // = 1.0; included for clarity
 
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -884,7 +902,7 @@ torch::Tensor sample_dpmpp_sde(
             // Terminal step: plain Euler.
             auto d = (x - denoised) / sigma;
             x = x + d * (sigma_next - sigma);
-            continue;
+            return;
         }
 
         const double t      = -std::log(sigma);
@@ -926,7 +944,7 @@ torch::Tensor sample_dpmpp_sde(
                 : randn_like_gen(x, generator);
             x = x + noise2 * (su2 * s_noise);
         }
-    }
+    });
     return x;
 }
 
@@ -944,7 +962,9 @@ torch::Tensor sample_dpmpp_2s_ancestral(
     const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -980,7 +1000,7 @@ torch::Tensor sample_dpmpp_2s_ancestral(
             auto noise = randn_like_gen(x, generator);
             x = x + noise * (sigma_up * s_noise);
         }
-    }
+    });
     return x;
 }
 
@@ -1230,7 +1250,9 @@ torch::Tensor sample_ddim(
     const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field)        // = number of DDIM iterations
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    for (int64_t i = 0; i < N; ++i) {
+    // (the step loop as a plan repeat, §5.2a: a template stores the steps once and replays a settled
+    //  middle once, so planning a 30-step job costs what a 6-step one does; every pass runs here)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
         if (!x_init.is_meta()) report_sampler_step(static_cast<int>(i), static_cast<int>(N));
         const double sigma_t  = sig_cpu[i].item<double>();
         const double sigma_p  = sig_cpu[i + 1].item<double>();
@@ -1259,7 +1281,7 @@ torch::Tensor sample_ddim(
             auto z = randn_like_gen(x, generator);
             x = x + sigma_noise * z;
         }
-    }
+    });
     return x;
 }
 

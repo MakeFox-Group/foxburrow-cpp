@@ -2099,7 +2099,7 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
     plan::Dim h(canvas_height / 8), w(canvas_width / 8);
     if (latent_hw && !hires) { h = latent_hw->at(0); w = latent_hw->at(1); }
     if (hires) {
-        if (pre_noise_latents.front().dim() != 4)
+        if (fb::rank(pre_noise_latents.front()) != 4)
             throw std::invalid_argument("fused SDXL hires latent geometry differs from the request");
         h = fb::dim(pre_noise_latents.front(), 2); w = fb::dim(pre_noise_latents.front(), 3);
     }

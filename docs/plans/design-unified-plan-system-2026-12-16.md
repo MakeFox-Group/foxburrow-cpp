@@ -389,7 +389,12 @@ Rules for this list (owner, 2026-12-16):
     is ~10-100x better). plan_rules_check: all pass but the P4i operators.
   - **ROUND 20 (forced streaming: always_stream = h3_dit, anima_dit):** p1 25/25, h3_vae 2/2, 0 errors;
     Anima's DiT streamed (5 sessions); H3 kept its DiT resident by the short-video rule (<= 5 s and fits:
-    resident even when forced). Round 21: H3 at 10 s (241 frames) forced to stream, the converted walk. Then: one build, one glucose restart, the milestone tests
+    resident even when forced).
+  - **ROUND 21 (H3 10 s, 241 frames, forced to stream; plus LTX):** 3/3, 0 errors; both H3 DiT stages ran
+    streamed=true through the converted StreamedBlockSequence walk (stage-scoped sessions begun and ended);
+    frames coherent (2-step test jobs, no black or NaN). LTX's streamed alternative is offered only when
+    clearly best (glucose: stream_when_best), so LTX's converted streamed walk, Qwen3's and S3's run on the
+    cards that stream them; their resident walks ran in rounds 19-21. Then: one build, one glucose restart, the milestone tests
     (target_plan_p1, target_h3_vae, target_sdxl_vae, plan_rules_check, the P3 measurements), the bar being
     "not generally worse than the old plan system" (ruling 2).
 

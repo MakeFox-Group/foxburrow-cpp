@@ -182,9 +182,25 @@ Rules for this list (owner, 2026-12-16):
   bit (same interpolation, clamps and blend order). No published memory planner treats crop-and-paste boxes
   symbolically; PyTorch's dynamic shapes would mark the box sizes dynamic and guard on them, which is what the
   symbols and the slice rule's guards do here.
-- [ ] **B17** (found 12-17) MOSS DiT with reference pictures (image_family_resource_plan.cpp moss_template:
+- [x] **B17** (found 12-17) MOSS DiT with reference pictures (image_family_resource_plan.cpp moss_template:
   `!request.ref_images.empty()` returns no template): each reference latent's sizes as symbols (§7: RH, RW per
-  reference); the reference encodes are templated by f130dbe1.
+  reference); the reference encodes are templated by f130dbe1. WRITTEN 1be09b28.
+  FOUND WHILE WRITING: (a) the MOSS inpaint denoise was exact-tier too (the template took only two inputs);
+  (b) the reference pass's work is once a stage while the replay's forwards scale to the run, and the split
+  was a pair of numbers measured around prepare_references on the exact tier only, which a template could not
+  evaluate. DESIGN: one general mechanism, plan::OnceWorkScope (plan_operator.hpp): operator uses made inside
+  it are once-a-stage work. StageResourcePlan::once_compute_operations / once_operator_invocations carry that
+  part everywhere the totals go: OperatorUseScope counts it, plan_repeat's skipped passes extrapolate it,
+  OperatorUse::once records it, ProgramUse::once marks the template's use site (a pass whose use differs in
+  once-ness from its body's refuses the template), evaluation sums executions x prepared work into it, R4
+  compares it, the plan store keeps it (format 4), merged text plans sum it. All compute is operator uses
+  (OperatorUseScope is the only adder; checked), so the split is exact. scale_denoise_plans scales only the
+  forwards' part, one path for exact traces and templates (the exact-only branch and Impl::reference_*
+  removed). moss_template's denoise: the packed text, the latent, an inpaint's clean latent and keep mask at
+  the canvas ([1,128,h,w], [1,1,h,w]: stage_inpaint_encode), each reference latent [1,C,RH_r,RW_r] at its own
+  symbols moss.reference.r.h/w (C keyed); the planner's shape check against the real inputs still guards it
+  (a mismatch logs and plans exactly). The reference pass is Dim-traced already (fb::dim, cache.tokens,
+  moss_reference_rope_tables over Dims; moss_dit.cpp is an S1-checked source).
 - [x] **B8** sdxl_resource_plan.cpp:289 "a non-contiguous SDXL VAE source". WRITTEN cd548994 + b2882fd2.
 - [x] **B9** h3_resource_plan.cpp:149 "a non-contiguous H3 input". WRITTEN cd548994 + b2882fd2.
   RESEARCH (Sources 25): torch.compile meets the same problem for its inputs. ShapeEnv._compute_symbolic_stride

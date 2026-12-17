@@ -1019,6 +1019,13 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
 12. **Workspaces in the tool:** `qc` takes 1-D byte `aten::empty` buffers as workspaces by shape (12.7% of
    SDXL denoise's allocations); classify them from the trace's operator records instead (inside a library
    operator's planning scope) so a formula buffer of that shape is fitted, not exempted.
+   *WRITTEN (12-17):* the trace file had no record of a library operator's use (begin_use/end_use go to the
+   PlanTrace, not the whole-trace file), so MetaOperatorPlanningScope::workspace now writes its allocation
+   inside an operator record `fb::workspace|i<bytes>` (PlanStructureScope::Workspace, RAII: closed even when
+   the allocation throws; PlanStructureScope::ended shared with the observer's end callback). prove.py's
+   workspace_allocations() takes the allocations made under that record; qc predicts them as the prepared
+   operator's (the traced bytes) and qb counts them as such; the 1-D-byte `aten::empty` shape rule is gone
+   from both, so a formula buffer of that shape is fitted. Needs traces from the new build (with the tests).
 13. **`Dim::scalar()` misuse test** in §12's safety tests: a scalar routed into a shape fails to compile, and
    a deliberately unchecked path is caught by R3.
    *Compile half WRITTEN (12-17):* concept-based negative checks (a requires-expression inside a concept

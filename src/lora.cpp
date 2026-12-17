@@ -1251,6 +1251,18 @@ void PlanStructureScope::event(const std::string& text) {
     trace.body += std::to_string(id) + "\n";
 }
 void PlanStructureScope::raw(const std::string& token) { active_plan_structure->trace_->body += token + "\n"; }
+void PlanStructureScope::ended(const std::string& outputs) {
+    auto& trace = *active_plan_structure->trace_;
+    trace.body += "x" + std::to_string(trace.id(outputs)) + "\n";
+}
+PlanStructureScope::Workspace::Workspace(std::size_t bytes) : bytes_(bytes), open_(tracing()) {
+    if (open_) event("fb::workspace|i" + std::to_string(bytes));
+}
+PlanStructureScope::Workspace::~Workspace() {
+    // (closed even when the allocation threw, so the file's operator nesting stays whole; the scope that
+    //  opened it is still the active one: a workspace is made and returned inside one build)
+    if (open_ && tracing()) ended(std::to_string(bytes_) + ":1");
+}
 void PlanStructureScope::begun(const void*& build, std::size_t& ordinal) {
     if (!active_plan_structure) return;
     build = active_plan_structure;
@@ -1292,8 +1304,7 @@ PlanStructureScope::PlanStructureScope() : previous_(active_plan_structure) {
                     first = false;
                     describe(text, output);
                 }
-                auto& trace = *active_plan_structure->trace_;
-                trace.body += "x" + std::to_string(trace.id(text)) + "\n";
+                ended(text);
             }).scopes({at::RecordScope::FUNCTION});
         if (trace_) callback.needsInputs(true).needsOutputs(true);
         observer_ = at::addThreadLocalCallback(std::move(callback));

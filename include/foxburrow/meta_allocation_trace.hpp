@@ -53,6 +53,19 @@ public:
     //   r<asked>/<charged>;<shape>:<bytes an element>   a ResourceLiveness tensor; q<n> its free
     static bool tracing() noexcept;
     static void event(const std::string& text);            // interned: an operator's begin or end
+    static void ended(const std::string& outputs);         // the innermost operator ends: x<id of outputs>
+    // A library operator's workspace (MetaOperatorPlanningScope::workspace): its allocation written inside an
+    // operator record "fb::workspace|i<bytes>", so the tools tell it from a formula buffer of the same shape.
+    class Workspace {
+    public:
+        explicit Workspace(std::size_t bytes);
+        ~Workspace();
+        Workspace(const Workspace&) = delete;
+        Workspace& operator=(const Workspace&) = delete;
+    private:
+        std::size_t bytes_;
+        bool open_;
+    };
     static void raw(const std::string& token);             // written as it is
     static void begun(const void*& build, std::size_t& ordinal);   // a trace begins: T <ordinal>
     static void freed(const void* build, std::size_t ordinal, bool open, std::size_t index);

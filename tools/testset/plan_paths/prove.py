@@ -85,6 +85,18 @@ def attribution(trace):
         unexplained += [(name, a, ()) for a in asked]
     return direct, enclosing, unexplained
 
+def workspace_allocations(trace):
+    """-> the numbers of the allocations made inside a library operator's workspace record ("fb::workspace",
+    written by MetaOperatorPlanningScope::workspace): the evaluator takes these from the operator prepared for
+    the job's geometry (§5.5), as execution does. Classified from the trace's operator records, never from a
+    shape, so a formula buffer that happens to be 1-D bytes is still fitted."""
+    stack, out = [], set()
+    for e in trace.events:
+        if e[0] == "op": stack.append(e[1])
+        elif e[0] == "end" and stack: stack.pop()
+        elif e[0] == "a" and "fb::workspace" in stack: out.add(e[3])
+    return out
+
 def tensor_of_each_allocation(trace):
     """-> {allocation number: (sizes, item)} for allocations tied to a returned tensor (qa's rule)."""
     stack, out = [], {}
@@ -366,6 +378,7 @@ def qc():
         if len(distinct) < 5: continue          # (with fewer, a held-out fit has too few points to mean anything)
         items = list(distinct.items())
         tied = [tensor_of_each_allocation(t) for _, t in items]
+        library = [workspace_allocations(t) for _, t in items]
         numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
         results, predicted_all, total_all, workspaces = [], 0, 0, 0
         tier = "" if len(items) >= VERDICT_SIZES else "indicative "
@@ -375,11 +388,11 @@ def qc():
             sizes, predicted = {}, 0
             for k in numbers:
                 xs = [list(items[i][0]) for i in train]
-                if k in tied[h] and len(tied[h][k][0]) == 1 and tied[h][k][1] == 1 and \
-                        t_h.allocs[numbers.index(k)][1] == "aten::empty":
-                    # a library operator's byte workspace: the evaluator takes it from the operator
-                    # prepared for the job's geometry (§5.5), as execution does -- the traced value
-                    sizes[k] = nbytes(tied[h][k]); predicted += 1; workspaces += 1; continue
+                if k in library[h]:
+                    # a library operator's workspace: the evaluator takes it from the operator prepared
+                    # for the job's geometry (§5.5), as execution does -- the traced value
+                    sizes[k] = next(e[1] for e in t_h.events if e[0] == "a" and e[3] == k)
+                    predicted += 1; workspaces += 1; continue
                 if all(k in tied[i] for i in train) and len({len(tied[i][k][0]) for i in train}) == 1:
                     dims = []
                     for d in range(len(tied[train[0]][k][0])):
@@ -433,15 +446,15 @@ def qb():
         items = list(distinct.items())
         xs = [list(k) for k, _ in items]
         tied = [tensor_of_each_allocation(t) for _, t in items]
+        library = workspace_allocations(items[0][1])
         numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
         memo, row = {}, totals[op]
         row[2] += 1
         for k in numbers:
+            if k in library:
+                row[3]["(a library workspace: from the prepared operator, §5.5)"] += 1; row[0] += 1; continue
             if not all(k in td for td in tied) or len({len(td[k][0]) for td in tied}) != 1:
                 row[1] += 1; row[3]["(no common tensor rank)"] += 1; continue
-            if len(tied[0][k][0]) == 1 and tied[0][k][1] == 1 and \
-                    items[0][1].allocs[numbers.index(k)][1] == "aten::empty":
-                row[3]["(a byte workspace: from the prepared operator, §5.5)"] += 1; row[0] += 1; continue
             ok = True
             for d in range(len(tied[0][k][0])):
                 ys = tuple(td[k][0][d] for td in tied)

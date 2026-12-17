@@ -1289,6 +1289,31 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         pooled.insert(next->id());
         ask(next, job, /*ahead=*/true);
     }
+    // TAG STAGES' PLANS are built here too: place_tag_stage reads only built plans, never a trace on the
+    // scheduler's thread. Asked on every tagger that runs the stage's model (the plans key on the card; a
+    // task names one of the card's scheduler lanes, as the tagger lane is not one).
+    for (const auto& stage : wq.ready_stages()) {
+        if (!stage || stage->sched_class() != SchedulingClass::Tag || stage->role() == StageRole::Prep) continue;
+        const auto owner = wq.get_job_for_stage(stage->id());
+        if (!owner || terminal_job(owner)) continue;
+        pooled.insert(stage->id());
+        const auto pin = owner->pinned_gpu();
+        auto& asked = plan_asked_[stage->id()];
+        std::optional<std::vector<torch::Tensor>> inputs;
+        for (auto* tagger : gpus.tagger_lanes()) {
+            const auto& card = tagger->card();
+            if (card.power_status() != Gpu::Power::Online || card.lane_indices().empty()) continue;
+            if (card.tagger_model() != stage->model_ref().label) continue;
+            if (pin && (*pin < 0 || *pin >= static_cast<int>(gpus.lane_count())
+                || gpus.lane(*pin).card().cuda_index() != card.cuda_index())) continue;
+            if (asked.count(card.cuda_index())) continue;
+            if (!inputs) {
+                try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }
+            }
+            asked.insert(card.cuda_index());
+            tasks.push_back({stage, card.lane_indices().front(), *inputs, false});
+        }
+    }
     std::erase_if(plan_asked_, [&](const auto& entry) { return !pooled.count(entry.first); });
 
     // Enough threads to replay a few stages on every card at once, and no
@@ -1978,6 +2003,9 @@ void SchedulerDriver::place_tag_stage(const std::shared_ptr<Stage>& stage,
     };
     std::vector<Candidate> candidates;
     std::string reason = "no card of this burrow runs a tagger";
+    // A tagger whose plans for this stage are still being built: not a refusal. The stage stays ready and
+    // is placed by the pass the build wakes (a plan build is preparation, not a wait for capacity).
+    bool building = false;
     try {
         const auto pin = owner->pinned_gpu();
         for (auto* lane : gpus.tagger_lanes()) {
@@ -2025,9 +2053,24 @@ void SchedulerDriver::place_tag_stage(const std::shared_ptr<Stage>& stage,
                 throw;
             }
             clear_stage_load_context();
+            // (placement reads only built plans: the workers build a tag stage's on every tagger that may
+            // take it, start_plan_builds)
+            if (!plan_built(stage->id(), card.cuda_index())) {
+                if (plan_given_up(stage->id(), card.cuda_index())) {
+                    reason = "cuda:" + std::to_string(card.cuda_index()) + ": its plans could not be built there";
+                } else {
+                    building = true;
+                }
+                continue;
+            }
             std::string refused;
-            if (!card.claim_tag_stage(*stage, inputs, refused)) {
+            bool plan_missing = false;
+            if (!card.claim_tag_stage(*stage, inputs, refused, plan_missing)) {
                 reason = "cuda:" + std::to_string(card.cuda_index()) + ": " + refused;
+                if (plan_missing) {
+                    rebuild_plan(stage->id(), card.cuda_index());
+                    building = true;
+                }
                 continue;
             }
             stage->bind_execution_inputs(inputs);
@@ -2046,6 +2089,7 @@ void SchedulerDriver::place_tag_stage(const std::shared_ptr<Stage>& stage,
             wq.on_stage_failed(stage->id(), std::string("stage planning failed: ") + error.what());
         return;
     }
+    if (building) return;
     // NO TAGGER HERE NOW. Never a wait: a tagger that is busy is a tagger
     // (the job queued on it above); this is a burrow with none to give, and
     // saying so at once is what lets the bot ask the next one. ("accept:" is

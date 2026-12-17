@@ -2357,10 +2357,19 @@ std::size_t Gpu::placeable_vram() const {
 }
 
 bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& inputs,
-                          std::string& reason) {
+                          std::string& reason, bool& plan_missing) {
+    plan_missing = false;
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
-    auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
+    std::vector<StageResourcePlan> alternatives;
+    try {
+        const PlanNoTraceScope no_trace;
+        alternatives = stage.resource_plans_for_inputs(*this, inputs);
+    } catch (const PlanNotBuilt& missing) {
+        plan_missing = true;
+        reason = std::string("its plans are not built for this card: ") + missing.what();
+        return false;
+    }
     alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
         [](const auto& plan) { return !plan.complete; }), alternatives.end());
     if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }

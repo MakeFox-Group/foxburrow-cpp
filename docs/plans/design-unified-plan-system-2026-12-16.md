@@ -46,6 +46,8 @@ Rules for this list (owner, 2026-12-16):
 ### The plan-system build
 - [ ] **P1** Every site of §0 onto plan_stage with a typed PlanKey, in §11's order (H3, SDXL, LTX,
   MOSS/Anima, standalone models, training on the exact tier), each family's model code onto Dim as it moves.
+  Includes the SDXL cohort composite (D4): its members' request values become symbols, so a member set of
+  the same width reads the template instead of moving faster than its build.
 - [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
   list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check
@@ -167,15 +169,21 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. Removed by D2 (the ask
   no longer reads the reservations that change within the tick). WRITTEN 4fbd04d2.
 - [ ] **D4** Composite give-up warning repeats once per job end; a key that moves faster than its build gets about
-  one build per job end. RESEARCH.
+  one build per job end. WRITTEN 17968b54: said once per key until read (repeats at debug). The one build
+  per job end is the designed retry (the work changes). The key moving faster than its build is request
+  values outside the template, removed by P1's typed PlanKey (noted there).
 - [x] ~~**D5** Books and the memo keep operator plans across a card reset.~~ Not a defect, proven: the plans
   hold context-bound state (ConvolutionPlan's per-thread cuDNN executables and its Arena&; nvfp4's
   cublasLtMatmulAlgo_t is plain data), but no context reset happens in-process. GpuRecovery
   (gpu_recovery.hpp:11-12) exits the process (status 75) for the supervisor to restart on any primary-context
   reset, and Gpu::go_online refuses an abandoned or poisoned arena (gpu.cpp:3115). A card comes back Online
   in-process only on the same context and the same arena, where every plan is still valid.
-- [ ] **D6** The templated tier under the scope answers only from the memo or a book, so a new size waits for a
-  worker build. RESEARCH (is a variant evaluation off the scheduler thread the forward design?).
+- [x] ~~**D6** The templated tier under the scope answers only from the memo or a book, so a new size waits for a
+  worker build.~~ Not a defect, proven: a variant's evaluation prepares operators for new geometries (cuDNN
+  and attention plans, plan_cache.cpp:833-836), which can be slow and may need verification, so it belongs
+  off the tick. It costs no latency: start_plan_builds gives the builds it queued kPlanReplayGrace (20 ms),
+  so a fast evaluation is placed in the same pass, and a slow one would otherwise stall placement for every
+  card.
 - [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. Research: no published floor (chaiNNer
   pre-estimates a tile from VRAM since v0.14.0; auto_split implementations recurse into quadrants with a
   32 px overlap). From the model: a tile t with halo p computes (t+2p)^2 for t^2; below t = p the memory

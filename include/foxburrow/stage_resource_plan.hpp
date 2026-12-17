@@ -160,6 +160,10 @@ struct StageResourcePlan {
     double compute_ms = 0.0;
     double compute_operations = 0.0;
     std::uint64_t operator_invocations = 0;
+    // The part of the two above run once a stage, not once a forward (plan::OnceWorkScope: MOSS's reference
+    // pass): a builder that scales a replay's forwards to the run's leaves it as it is.
+    double once_compute_operations = 0.0;
+    std::uint64_t once_operator_invocations = 0;
 
     // False until every allocation family has an explicit source/layout or a
     // measured library-workspace bound. An incomplete declaration cannot be

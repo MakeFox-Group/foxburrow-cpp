@@ -97,6 +97,7 @@ struct OperatorUse {
     std::int64_t choice = 0;                 // the prepared operator's kernel choice (PreparedUse::choice)
     std::size_t funding = 0;                 // PreparedUse::funding at the trace's geometry
     bool funding_is_peak = false;            // PreparedUse::funding_is_peak
+    bool once = false;                       // made in a plan::OnceWorkScope (once a stage, not a forward)
 };
 
 struct GuardRecord {
@@ -120,6 +121,8 @@ struct RepeatRecord {
 struct SkippedUseWork {
     std::uint64_t invocations = 0;
     double compute_operations = 0.0;
+    std::uint64_t once_invocations = 0;   // (the part of the two above made in a plan::OnceWorkScope)
+    double once_compute_operations = 0.0;
 };
 
 struct RegionRecord {
@@ -157,7 +160,8 @@ public:
                             const void* plan = nullptr);
     void end_use(std::uint32_t use);
     void note_use_totals(std::uint32_t use, std::uint64_t invocations, double compute_operations,
-                         std::int64_t choice = 0, std::size_t funding = 0, bool funding_is_peak = false);
+                         std::int64_t choice = 0, std::size_t funding = 0, bool funding_is_peak = false,
+                         bool once = false);
     // MetaOperatorPlanningScope::workspace calls this with the tensor it made; a hand-written plan's
     // simulation (ResourceLiveness::workspaces) with the allocation it recorded (on_planned_allocate's id).
     void note_workspace(const at::Tensor& workspace);

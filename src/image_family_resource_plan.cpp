@@ -110,6 +110,7 @@ void key_moss_text(plan::PlanKey& key, const PreparedMossText& text, bool length
 // box (`box`).
 struct ImageSizeLayout {
     std::size_t prompts = 0;   // (MOSS: prompts; Anima: prompts, each with a Qwen3 and a T5 count)
+    std::size_t references = 0;   // (MOSS's denoise: its reference latents, an h and a w each)
     bool box = false, picture = false;
 };
 struct ImageTemplate {
@@ -156,12 +157,15 @@ void read_picture_sizes(Sizes& sizes, const std::vector<plan::Dim>& flat, std::s
     if (at != flat.size()) throw std::logic_error("an image template's sizes do not match its layout");
 }
 
-// MOSS: latent h, w, hires h, w (patched, /16), then each prompt's tokens, then the picture sizes.
+// MOSS: latent h, w, hires h, w (patched, /16), then each prompt's tokens, then each reference latent's h and w,
+// then the picture sizes.
 MossStageSizes moss_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLayout& layout) {
-    MossStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}, {}, {}};
+    MossStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}, {}, {}, {}};
     const auto prompts = static_cast<std::ptrdiff_t>(layout.prompts);
     sizes.prompt_tokens.assign(flat.begin() + 4, flat.begin() + 4 + prompts);
-    read_picture_sizes(sizes, flat, 4 + layout.prompts, layout);
+    auto at = 4 + layout.prompts;
+    for (std::size_t r = 0; r < layout.references; ++r, at += 2) sizes.references.emplace_back(flat.at(at), flat.at(at + 1));
+    read_picture_sizes(sizes, flat, at, layout);
     return sizes;
 }
 ImageTemplate moss_template(const std::string& op, const GenerateParams& request,
@@ -173,6 +177,7 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     std::function<std::vector<plan::Shape>(const MossStageSizes&)> shapes = [](const MossStageSizes&) {
         return std::vector<plan::Shape>{};
     };
+    std::vector<std::pair<std::int64_t, std::int64_t>> references;   // (a denoise's reference latents: h, w)
     const bool reference = MossPipeline::reference_index(op) >= 0;
     // (the VAE's tile candidates of an encode at the canvas: keyed, as the decode's)
     const auto canvas_tiles = [&] { return vae_tile_halvings(request, width, height, MossPipeline::min_vae_tile(true)); };
@@ -196,13 +201,30 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
                                         MossPipeline::min_vae_tile(true));
         }
     } else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
-        if (!request.ref_images.empty() || real.size() != 2 || real[0].dim() != 3) return {};
+        // The packed text, the latent, an inpaint's clean latent and keep mask at the canvas, then each reference
+        // latent at its own size (MossPipeline::resource_plans reads them in that order; the reference pass's
+        // work is once a stage, plan::OnceWorkScope, so the plan's finish scales the forwards around it).
+        const bool inpaint = !request.init_image.empty() && !request.init_mask.empty();
+        const std::size_t fixed = inpaint ? 4 : 2;
+        if (real.size() != fixed + request.ref_images.size() || real[0].dim() != 3) return {};
+        for (std::size_t r = fixed; r < real.size(); ++r)
+            if (real[r].dim() != 4 || real[r].size(0) != 1) return {};
         const auto hidden = real[0].size(2);
+        const auto channels = fixed < real.size() ? real[fixed].size(1) : 0;
         const bool is_hires = op == "moss_dit_sample_hires";
         t.templated = true;
         t.counts.emplace_back("moss.text_hidden", hidden);
+        t.counts.emplace_back("moss.reference_channels", channels);
+        for (std::size_t r = fixed; r < real.size(); ++r) references.emplace_back(real[r].size(2), real[r].size(3));
         shapes = [=](const MossStageSizes& s) {
-            return std::vector<plan::Shape>{{1, s.offset(s.prompt_tokens.size()), hidden}, is_hires ? high(s) : base(s)};
+            const auto canvas = is_hires ? high(s) : base(s);
+            std::vector<plan::Shape> out{{1, s.offset(s.prompt_tokens.size()), hidden}, canvas};
+            if (inpaint) {
+                out.push_back(canvas);
+                out.push_back({1, 1, canvas[2], canvas[3]});
+            }
+            for (const auto& [h, w] : s.references) out.push_back({1, channels, h, w});
+            return out;
         };
     } else if (op == "moss_vae_decode") {
         if (real.size() != 1) return {};
@@ -230,6 +252,11 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
     for (std::size_t i = 0; i < sizes.prompt_tokens.size(); ++i)
         t.add("moss.prompt." + std::to_string(i) + ".tokens", sizes.prompt_tokens[i]);
     t.layout.prompts = sizes.prompt_tokens.size();
+    for (std::size_t r = 0; r < references.size(); ++r) {
+        t.add("moss.reference." + std::to_string(r) + ".h", plan::Dim(references[r].first));
+        t.add("moss.reference." + std::to_string(r) + ".w", plan::Dim(references[r].second));
+    }
+    t.layout.references = references.size();
     add_picture_sizes(t, "moss", sizes.box, sizes.picture_h, sizes.picture_w);
     t.inputs = [shapes, layout = t.layout](const std::vector<plan::Dim>& flat) { return shapes(moss_sizes(flat, layout)); };
     return t;
@@ -723,9 +750,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             return MossPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
                                                 height, traced);
         };
-        // A denoise draft is its replay's work: scaled to the run's forwards on every answer (with reference
-        // pictures the builder scales it, as the exact tier's).
-        if (dit_op && request.ref_images.empty())
+        // A denoise draft is its replay's work: scaled to the run's forwards on every answer (the reference
+        // pass, once a stage, kept).
+        if (dit_op)
             plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
                 MossPipeline::scale_denoise_plans(plans, request, op == "moss_dit_sample_hires");
             };

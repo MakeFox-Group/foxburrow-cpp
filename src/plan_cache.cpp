@@ -299,6 +299,12 @@ std::string compare_plans(const std::vector<StageResourcePlan>& templated, const
         if (std::abs(a.compute_operations - b.compute_operations) > 1e-9 * scale)
             return where + "compute_operations" + A + std::to_string(a.compute_operations) + B +
                    std::to_string(b.compute_operations);
+        if (a.once_operator_invocations != b.once_operator_invocations)
+            return where + "once_operator_invocations" + A + std::to_string(a.once_operator_invocations) + B +
+                   std::to_string(b.once_operator_invocations);
+        if (std::abs(a.once_compute_operations - b.once_compute_operations) > 1e-9 * scale)
+            return where + "once_compute_operations" + A + std::to_string(a.once_compute_operations) + B +
+                   std::to_string(b.once_compute_operations);
         if (a.convolution_plans.size() != b.convolution_plans.size() || a.attention_plans.size() != b.attention_plans.size() ||
             a.sage_plans.size() != b.sage_plans.size() || a.nvfp4_plans.size() != b.nvfp4_plans.size())
             return where + "library operator counts differ";

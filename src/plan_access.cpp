@@ -592,6 +592,8 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
             const double operations = may_skip ? planning->plan().compute_operations : 0.0;
             const std::uint64_t invocations = may_skip ? planning->plan().operator_invocations : 0;
             const std::uint64_t forwards = may_skip ? planning->plan().forward_count : 0;
+            const double once_operations = may_skip ? planning->plan().once_compute_operations : 0.0;
+            const std::uint64_t once_invocations = may_skip ? planning->plan().once_operator_invocations : 0;
             // (a recording trace: where this pass's records begin, and what skipped passes had added before it)
             const auto uses_before = may_skip && trace ? trace->uses().size() : 0;
             const auto allocations_before = may_skip && trace ? trace->allocations().size() : 0;
@@ -609,6 +611,10 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
             counted.operator_invocations += (counted.operator_invocations - invocations) *
                                             static_cast<std::uint64_t>(remaining);
             counted.forward_count += (counted.forward_count - forwards) * static_cast<std::uint64_t>(remaining);
+            counted.once_compute_operations +=
+                (counted.once_compute_operations - once_operations) * static_cast<double>(remaining);
+            counted.once_operator_invocations +=
+                (counted.once_operator_invocations - once_invocations) * static_cast<std::uint64_t>(remaining);
             if (trace) {
                 // One pass's records, inner repeats' skipped passes included, repeated `remaining` times.
                 std::unordered_map<const void*, foxburrow::plan::SkippedUseWork> work;
@@ -617,6 +623,10 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
                     auto& each = work[uses[u].plan];
                     each.invocations += uses[u].invocations;
                     each.compute_operations += uses[u].compute_operations;
+                    if (uses[u].once) {
+                        each.once_invocations += uses[u].invocations;
+                        each.once_compute_operations += uses[u].compute_operations;
+                    }
                 }
                 for (const auto& [plan, total] : trace->skipped_use_work()) {
                     const auto before = skipped_before.find(plan);
@@ -624,6 +634,11 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
                     each.invocations += total.invocations - (before == skipped_before.end() ? 0 : before->second.invocations);
                     each.compute_operations += total.compute_operations -
                                                (before == skipped_before.end() ? 0.0 : before->second.compute_operations);
+                    each.once_invocations += total.once_invocations -
+                                             (before == skipped_before.end() ? 0 : before->second.once_invocations);
+                    each.once_compute_operations +=
+                        total.once_compute_operations -
+                        (before == skipped_before.end() ? 0.0 : before->second.once_compute_operations);
                 }
                 std::size_t nonzero = trace->skipped_nonzero() - skipped_nonzero_before;
                 const auto& allocations = trace->allocations();

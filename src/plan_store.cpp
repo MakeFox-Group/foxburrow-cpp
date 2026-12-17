@@ -28,7 +28,7 @@ namespace foxburrow::plan::store {
 
 namespace {
 
-constexpr std::uint32_t kFormat = 3;
+constexpr std::uint32_t kFormat = 4;   // (4: once-a-stage work, design B17)
 
 // ---- canonical little-endian fields ----------------------------------------------------------------------------
 
@@ -111,6 +111,7 @@ void write_plan(Writer& w, const StageResourcePlan& p) {
         w.i64(get_plan_field(p, static_cast<PlanField>(f)));
     w.u64(p.streamed); w.u64(p.stream_when_best); w.u64(p.complete);
     w.f64(p.compute_ms); w.f64(p.compute_operations); w.u64(p.operator_invocations);
+    w.f64(p.once_compute_operations); w.u64(p.once_operator_invocations);
 }
 
 StageResourcePlan read_plan(Reader& r) {
@@ -126,6 +127,7 @@ StageResourcePlan read_plan(Reader& r) {
         set_plan_field(p, static_cast<PlanField>(f), r.i64());
     p.streamed = r.u64(); p.stream_when_best = r.u64(); p.complete = r.u64();
     p.compute_ms = r.f64(); p.compute_operations = r.f64(); p.operator_invocations = r.u64();
+    p.once_compute_operations = r.f64(); p.once_operator_invocations = r.u64();
     return p;
 }
 
@@ -308,6 +310,7 @@ std::string encode_variant(const PlanVariant& v) {
         w.list(u.drafts, [&](std::uint32_t k) { w.u64(k); });
         w.u64(u.workspace_count);
         w.i64(u.choice);
+        w.u64(u.once);
     });
     w.list(p.trace_use_site, [&](std::uint32_t s) { w.u64(s); });
     w.list(p.sims, [&](const TraceBody& b) { w.u64(b.serial); w.u64(b.alignment); w.u64(b.capture); });
@@ -317,6 +320,8 @@ std::string encode_variant(const PlanVariant& v) {
         w.list(d.fields, [&](const std::pair<PlanField, ExprId>& f) { w.u64(static_cast<std::uint64_t>(f.first)); w.u64(f.second); });
         w.u64(d.traced_use_invocations);
         w.f64(d.traced_use_compute);
+        w.u64(d.traced_once_use_invocations);
+        w.f64(d.traced_once_use_compute);
     });
     w.list(v.division_nodes(), [&](ExprId e) { w.u64(e); });
     w.u64(v.traced_nonzero_allocations());
@@ -393,6 +398,7 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         r.list([&] { u.drafts.push_back(r.u32()); });
         u.workspace_count = r.u32();
         u.choice = r.i64();
+        u.once = r.u64() != 0;
         p.uses.push_back(std::move(u));
     });
     r.list([&] { p.trace_use_site.push_back(r.u32()); });
@@ -415,6 +421,8 @@ std::shared_ptr<PlanVariant> decode_variant(const std::string& bytes) {
         });
         d.traced_use_invocations = r.u64();
         d.traced_use_compute = r.f64();
+        d.traced_once_use_invocations = r.u64();
+        d.traced_once_use_compute = r.f64();
         v->drafts_.push_back(std::move(d));
     });
     r.list([&] { v->divisions_.push_back(expr()); });

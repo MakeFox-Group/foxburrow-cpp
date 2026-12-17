@@ -73,6 +73,8 @@ struct PlanDraft {
     // The part of the plan's invocations and compute its uses added at the trace (filled by compile).
     std::uint64_t traced_use_invocations = 0;
     double traced_use_compute = 0.0;
+    std::uint64_t traced_once_use_invocations = 0;   // (their part made in a plan::OnceWorkScope)
+    double traced_once_use_compute = 0.0;
 };
 
 // ---- the program -----------------------------------------------------------------------------------------
@@ -139,6 +141,7 @@ struct ProgramUse {
     // The prepared operator's kernel choice at the trace (backend, input copies, ...): a geometry whose
     // operator chooses otherwise allocates otherwise, and is not served by this variant.
     std::int64_t choice = 0;
+    bool once = false;   // made in a plan::OnceWorkScope: its work evaluates into the plan's once_ fields
 };
 
 struct Program {

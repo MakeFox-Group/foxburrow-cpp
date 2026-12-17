@@ -713,6 +713,7 @@ private:
         use.flags = u.flags;
         use.workspace_count = static_cast<std::uint32_t>(u.workspaces.size());
         use.choice = u.choice;
+        use.once = u.once;
         for (std::size_t k = 0; k < out_.drafts_.size(); ++k)
             if (out_.drafts_[k].traced_plan && out_.drafts_[k].traced_plan == u.plan)
                 use.drafts.push_back(static_cast<std::uint32_t>(k));
@@ -736,6 +737,8 @@ private:
                 auto& site = p_.trace_use_site.at(item.id);
                 if (site == kNoIndex) site = use_op.a;
                 else if (site != use_op.a) unsupported("an operator use maps to two sites");
+                if (p_.uses.at(site).once != trace_.uses().at(item.id).once)
+                    unsupported("an operator use's pass and the body standing for it differ in once-a-stage work");
             } else if (item.kind == RawItem::Kind::Loop) {
                 const auto& loop_op = next(ProgramOp::Kind::Loop);
                 const auto& node = p_.loops[loop_op.a];
@@ -786,6 +789,10 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
         for (const auto k : v->program_.uses[site].drafts) {
             v->drafts_[k].traced_use_invocations += trace.uses()[t].invocations;
             v->drafts_[k].traced_use_compute += trace.uses()[t].compute_operations;
+            if (trace.uses()[t].once) {
+                v->drafts_[k].traced_once_use_invocations += trace.uses()[t].invocations;
+                v->drafts_[k].traced_once_use_compute += trace.uses()[t].compute_operations;
+            }
         }
     }
     // The uses of passes the trace skipped (fb::plan_repeat): in the trace's totals, extrapolated, and replaced
@@ -795,6 +802,8 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
         if (const auto skipped = trace.skipped_use_work().find(draft.traced_plan); skipped != trace.skipped_use_work().end()) {
             draft.traced_use_invocations += skipped->second.invocations;
             draft.traced_use_compute += skipped->second.compute_operations;
+            draft.traced_once_use_invocations += skipped->second.once_invocations;
+            draft.traced_once_use_compute += skipped->second.once_compute_operations;
         }
     }
     // Every library operator a draft's plan holds must come from one of its uses (else evaluation could not
@@ -1404,18 +1413,29 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         plan.attention_plans.clear();
         plan.sage_plans.clear();
         // invocations and compute: the trace's, with its uses' part replaced by the evaluated uses'
-        std::uint64_t evaluated_invocations = 0;
-        double evaluated_compute = 0.0;
+        // (and the same for their once-a-stage part)
+        std::uint64_t evaluated_invocations = 0, evaluated_once_invocations = 0;
+        double evaluated_compute = 0.0, evaluated_once_compute = 0.0;
         for (std::size_t u = 0; u < program_.uses.size(); ++u) {
             if (!program_.uses[u].serves(k)) continue;
             if (prepared[u]->attach) prepared[u]->attach(plan);
-            evaluated_invocations += executions[u] * prepared[u]->invocations;
-            evaluated_compute += static_cast<double>(executions[u]) * prepared[u]->compute_operations;
+            const auto invocations = executions[u] * prepared[u]->invocations;
+            const auto compute = static_cast<double>(executions[u]) * prepared[u]->compute_operations;
+            evaluated_invocations += invocations;
+            evaluated_compute += compute;
+            if (program_.uses[u].once) {
+                evaluated_once_invocations += invocations;
+                evaluated_once_compute += compute;
+            }
         }
         plan.operator_invocations = plan.operator_invocations -
                                     std::min(plan.operator_invocations, draft.traced_use_invocations) +
                                     evaluated_invocations;
         plan.compute_operations = plan.compute_operations - draft.traced_use_compute + evaluated_compute;
+        plan.once_operator_invocations = plan.once_operator_invocations -
+                                         std::min(plan.once_operator_invocations, draft.traced_once_use_invocations) +
+                                         evaluated_once_invocations;
+        plan.once_compute_operations = plan.once_compute_operations - draft.traced_once_use_compute + evaluated_once_compute;
         result.plans.push_back(std::move(plan));
     }
     result.applies = true;

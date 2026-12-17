@@ -101,6 +101,13 @@ std::size_t operator_cache_entries() {
     return n;
 }
 
+namespace {
+thread_local int once_work_depth = 0;
+}
+OnceWorkScope::OnceWorkScope() { ++once_work_depth; }
+OnceWorkScope::~OnceWorkScope() { --once_work_depth; }
+bool OnceWorkScope::active() noexcept { return once_work_depth > 0; }
+
 OperatorUseScope::OperatorUseScope(const std::string& kind, const Shape& geometry, std::vector<std::int64_t> flags) {
     auto* scope = MetaOperatorPlanningScope::current();
     if (!scope) throw std::logic_error("plan: a library operator planned outside MetaOperatorPlanningScope");
@@ -111,13 +118,17 @@ OperatorUseScope::OperatorUseScope(const std::string& kind, const Shape& geometr
         use_ = trace->begin_use(kind, geometry, std::move(flags), &scope->plan());
         recorded_ = true;
         trace->note_use_totals(use_, prepared_->invocations, prepared_->compute_operations, prepared_->choice,
-                               prepared_->funding, prepared_->funding_is_peak);
+                               prepared_->funding, prepared_->funding_is_peak, OnceWorkScope::active());
     }
     try {
         auto& plan = scope->plan();
         if (prepared_->attach) prepared_->attach(plan);
         plan.operator_invocations += prepared_->invocations;
         plan.compute_operations += prepared_->compute_operations;
+        if (OnceWorkScope::active()) {
+            plan.once_operator_invocations += prepared_->invocations;
+            plan.once_compute_operations += prepared_->compute_operations;
+        }
     } catch (...) {   // (the destructor does not run for a constructor that throws)
         if (recorded_) trace->end_use(use_);
         throw;

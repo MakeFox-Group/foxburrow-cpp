@@ -80,6 +80,18 @@ private:
     bool recorded_ = false;
 };
 
+// While one is open on this thread, the operator uses made are work done once a stage, not once a forward
+// (StageResourcePlan::once_compute_operations): an exact trace counts them there, a template's use sites are
+// marked and evaluate there. Nested scopes are one.
+class OnceWorkScope {
+public:
+    OnceWorkScope();
+    ~OnceWorkScope();
+    OnceWorkScope(const OnceWorkScope&) = delete;
+    OnceWorkScope& operator=(const OnceWorkScope&) = delete;
+    static bool active() noexcept;
+};
+
 struct TracedUse {
     std::shared_ptr<const PreparedUse> prepared;
     std::vector<at::Tensor> workspaces;

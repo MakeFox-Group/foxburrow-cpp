@@ -680,6 +680,8 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
         into.compute_ms += plan.compute_ms;
         into.compute_operations += plan.compute_operations;
         into.operator_invocations += plan.operator_invocations;
+        into.once_compute_operations += plan.once_compute_operations;
+        into.once_operator_invocations += plan.once_operator_invocations;
         into.forward_count += plan.forward_count;
         const auto unite = [](auto& to, const auto& from) {
             for (const auto& item : from)

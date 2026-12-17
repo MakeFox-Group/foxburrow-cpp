@@ -318,6 +318,9 @@ struct MossStageSizes {
     std::optional<InpaintBox> box;
     // The stage's CPU-prepared picture at its own size (an enhance source, a reference picture); 0 without one.
     plan::Dim picture_h, picture_w;
+    // A denoise stage's reference latents (h, w each, in order): a plan's symbols; empty elsewhere (the DiT
+    // reads them from its inputs, so only a plan's input shapes need them).
+    std::vector<std::pair<plan::Dim, plan::Dim>> references;
     plan::Dim offset(std::size_t prompt) const;   // the prompt's row in the packed text (prompt_tokens.size(): its length)
 };
 
@@ -335,12 +338,13 @@ public:
     // or fb::meta_like); `sizes`: the trace's MossStageSizes (null: the request's own). `traced`: the plans
     // the drafts were traced into, alive until plan_stage returns (draft_of). A denoise draft's compute and
     // invocations are its replay's, and its forward count the replay's forwards: the plan's finish scales
-    // them to the run (scale_denoise_plans), but with reference pictures, which scale here (exact tier).
+    // them to the run (scale_denoise_plans), the reference pass (once a stage) left as it is.
     static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
         const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
         int width, int height, std::deque<StageResourcePlan>& traced);
     // A denoise plan's replay scaled to the run (resource_plans): its compute and invocations by the run's
-    // forwards over the replay's (its forward_count), and the run's forward count.
+    // forwards over the replay's (its forward_count), but their once-a-stage part (the reference pass), and the
+    // run's forward count.
     static void scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request, bool hires);
     // The request's MossStageSizes (its prompts: the prepared host's MOSS text; none without one).
     static MossStageSizes request_sizes(const GenerateParams& req);

@@ -9,6 +9,7 @@
 #include "foxburrow/moss_pipeline.hpp"
 #include "foxburrow/anima_image.hpp"
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_operator.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/fp_cache.hpp"
 #include "foxburrow/versioned_file_cache.hpp"
@@ -1624,11 +1625,6 @@ struct MossPipeline::Impl {
     MossStageSizes sizes(const GenerateParams& req) const {
         return plan_sizes ? *plan_sizes : MossPipeline::request_sizes(req);
     }
-    // A planning replay's count of the reference pass (prepare_references):
-    // it runs once a stage, so the plan scales the forwards around it and adds
-    // it once (resource_plans).
-    double reference_operations = 0.0;
-    std::uint64_t reference_invocations = 0;
     Bundle bundle;
     Qwen35TextEncoder text{nullptr};
     MossDiT dit{nullptr};
@@ -2200,20 +2196,17 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     // (inside the adapter scope: the edit LoRA shapes them as it shapes the rest).
     // The negative branch skips blocks, and its references skip them with it:
     // it reads its own cache (one settings copy names the blocks for both).
-    auto* reference_planning = meta ? MetaOperatorPlanningScope::current() : nullptr;
-    const double operations_before = reference_planning ? reference_planning->plan().compute_operations : 0.0;
-    const auto invocations_before = reference_planning ? reference_planning->plan().operator_invocations : 0;
     // (an edit has its own list: [moss] edit_uncond_skip_layers)
     const auto& uncond_skip = references.empty() ? settings.uncond_skip_layers : settings.edit_uncond_skip_layers;
     const bool negative_skips = any_guided_step && !uncond_skip.empty();
+    // (once a stage, not a forward: a plan's forward scaling leaves its work, plan::OnceWorkScope)
     MossReferenceCache negative_reference_cache;
-    const auto reference_cache = dit->prepare_references(references, settings.edit_layout == "image_frame",
-        negative_skips ? uncond_skip : std::vector<int>{},
-        negative_skips ? &negative_reference_cache : nullptr);
-    if (reference_planning) {
-        impl_->reference_operations = reference_planning->plan().compute_operations - operations_before;
-        impl_->reference_invocations = reference_planning->plan().operator_invocations - invocations_before;
-    }
+    const auto reference_cache = [&] {
+        const plan::OnceWorkScope once;
+        return dit->prepare_references(references, settings.edit_layout == "image_frame",
+                                       negative_skips ? uncond_skip : std::vector<int>{},
+                                       negative_skips ? &negative_reference_cache : nullptr);
+    }();
     const auto* refs = reference_cache.defined() ? &reference_cache : nullptr;
     const auto* negative_refs = negative_reference_cache.defined() ? &negative_reference_cache : refs;
     if (refs && !meta) {
@@ -2534,8 +2527,12 @@ void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, co
         const auto replayed = plan.forward_count;
         if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
         const double scale = static_cast<double>(forwards) / static_cast<double>(replayed);
-        plan.compute_operations *= scale;
-        plan.operator_invocations = static_cast<std::uint64_t>(static_cast<double>(plan.operator_invocations) * scale);
+        // (the reference pass, plan::OnceWorkScope, runs once a stage: only the forwards' part scales)
+        plan.compute_operations = (plan.compute_operations - plan.once_compute_operations) * scale +
+                                  plan.once_compute_operations;
+        plan.operator_invocations = static_cast<std::uint64_t>(
+            static_cast<double>(plan.operator_invocations - plan.once_operator_invocations) * scale) +
+            plan.once_operator_invocations;
         plan.forward_count = forwards;
     }
 }
@@ -2765,23 +2762,9 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         if (denoise) {
             const auto replayed = pipeline.impl_->dit->metadata_forward_count;
             if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
-            if (request.ref_images.empty()) {
-                // The replay's own work and forwards: scale_denoise_plans scales them to the run in the plan's
-                // finish, a fresh trace's and a template's answer alike.
-                draft.plan.forward_count = replayed;
-            } else {
-                // The reference pass is once a stage, not a forward: the forwards around it are scaled and it
-                // is added once (the exact tier: the key is never templated with reference pictures).
-                const auto forwards = denoise_forwards(request, hires);
-                const double once = pipeline.impl_->reference_operations;
-                const auto once_calls = pipeline.impl_->reference_invocations;
-                auto& counted = draft.plan;
-                counted.forward_count = forwards;
-                counted.compute_operations = (counted.compute_operations - once)
-                    * static_cast<double>(forwards) / static_cast<double>(replayed) + once;
-                counted.operator_invocations = static_cast<std::uint64_t>(
-                    static_cast<double>(counted.operator_invocations - once_calls) * forwards / replayed) + once_calls;
-            }
+            // The replay's own work and forwards: scale_denoise_plans scales them to the run in the plan's
+            // finish, a fresh trace's and a template's answer alike (the reference pass, once a stage, kept).
+            draft.plan.forward_count = replayed;
         }
         if (text) draft.plan.forward_count = request.prepared_host->moss_text->prompts.size();
         if (denoise && factors)

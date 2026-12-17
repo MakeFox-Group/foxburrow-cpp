@@ -501,8 +501,9 @@ void PlanTrace::end_use(std::uint32_t use) {
 }
 
 void PlanTrace::note_use_totals(std::uint32_t use, std::uint64_t invocations, double compute_operations,
-                                std::int64_t choice, std::size_t funding, bool funding_is_peak) {
+                                std::int64_t choice, std::size_t funding, bool funding_is_peak, bool once) {
     auto& u = state_->uses.at(use);
+    u.once = once;
     u.invocations += invocations;
     u.compute_operations += compute_operations;
     u.choice = choice;
@@ -563,6 +564,8 @@ void PlanTrace::skip_passes(std::uint32_t repeat, std::int64_t passes,
         auto& total = state_->skipped_work[plan];
         total.invocations += each.invocations * times;
         total.compute_operations += each.compute_operations * static_cast<double>(passes);
+        total.once_invocations += each.once_invocations * times;
+        total.once_compute_operations += each.once_compute_operations * static_cast<double>(passes);
     }
     state_->skipped_nonzero += nonzero * static_cast<std::size_t>(passes);
 }

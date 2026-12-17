@@ -901,6 +901,15 @@ Rules for this list (owner, 2026-12-16):
   Transition field is reset or swapped; nothing nests evaluate on a thread. LOW fixed (96a7be22, after
   round 17's compile: no behaviour change): one attached buffer an evaluation, index's loop walk .at()-checked,
   the values buffer's non-re-entrancy written at it.
+  ROUND 17 (build 6a265ccf; 8 SDXL 1/1, LTX a, b 1/1; 0 errors, discards): SDXL hires p50 1.36, p99 1.37
+  (UNDER); LTX text p50 1.69 (UNDER), p99 3.13; SDXL denoise_base (the steps-symbol variant, each job a new
+  step count, so each a template+verify) 2.2-6.4 ms. The contention theory DISPROVED: the same set re-run
+  against the warm store answered 7 jobs from the memo and evaluated one (a periodic check, nothing else
+  running) at 4.71 ms for 896x1152 -- slower than the same size in the busy round (2.4-2.5). So the cost is
+  the evaluation's own, larger cold (one job after idle: caches and clocks cold) than warm, i.e. what the
+  evaluation touches. Note hires replays 13,995 operations in 0.73 ms, base 14,363 in 1.62: the same work
+  at twice the time, so the base variant's replay does something hires' does not (more passes reused and
+  skipped: 35/123 against 20/64 -- the apply and skip checks are the suspects). Profiling.
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -1913,8 +1913,13 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    makes an ill-formed expression a false constant rather than an error: [expr.prim.req], the standard
    library's own test idiom) in src/plan_access.cpp, compiled by every build: ScalarValue converts to no
    integer and no Dim, and Shape{}, fb::empty, fb::view and fb::narrow refuse it, each beside a positive
-   control (Dim, int64) so a check broken for another reason fails rather than passing. The R3 half (a
-   deliberately unchecked path caught at runtime) needs the build: queued with the tests.
+   control (Dim, int64) so a check broken for another reason fails rather than passing.
+   *R3 half DONE (bf936e48, 12-17):* plan_rules_check safety (d): a size read past every accessor (x.sizes(),
+   the read plan_size_check refuses in src/ and so the one it could miss) records neither guard nor formula; the
+   template traced at n = 6 applies at n = 40 with the number frozen, R3 asks that binding verified (outside the
+   verified range), and R4's comparison against the n = 40 trace finds the frozen bytes under the real ones. The
+   accessor's read is the positive control (R4 finds nothing). PASSED (8 safety checks, 0 failures). Item 13
+   closed.
 14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
    §5.6) and the AST check's accessor list run over today's src/ (how many reads it flags, which files the
    exclusion list needs).

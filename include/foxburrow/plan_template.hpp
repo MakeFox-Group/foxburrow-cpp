@@ -16,6 +16,7 @@
 #include "foxburrow/stage_resource_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -225,6 +226,8 @@ struct EvaluationResult {
     std::vector<StageResourcePlan> plans;      // one per draft
     Signature signature;
     std::size_t nonzero_allocations = 0;
+    // (an applying evaluation's time by phase, ms: values and guards, library uses, replay, plans; GET /plan)
+    std::array<double, 4> phase_ms{};
 };
 
 // The operator invocations and compute a draft's uses add (each use counted once per pass it runs in).

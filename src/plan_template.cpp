@@ -4,6 +4,7 @@
 #include "foxburrow/size_class.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <map>
@@ -1372,6 +1373,12 @@ std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAlloc
 EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index,
                                        std::vector<ReplayAllocation>* record) const {
     EvaluationResult result;
+    auto phase_start = std::chrono::steady_clock::now();
+    const auto phase_end = [&](std::size_t phase) {
+        const auto now = std::chrono::steady_clock::now();
+        result.phase_ms[phase] = std::chrono::duration<double, std::milli>(now - phase_start).count();
+        phase_start = now;
+    };
     if (const auto bad = pool_.check_bindings(bindings); !bad.empty()) {
         result.reason = bad;
         return result;
@@ -1409,6 +1416,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         const auto divisor = values.at(operands[1]);
         result.signature.division_zero.push_back(divisor > 0 && floor_mod(dividend, divisor) == 0 ? 1 : 0);
     }
+    phase_end(0);
     // Library operators for the evaluated geometries.
     std::vector<std::shared_ptr<const PreparedUse>> prepared(program_.uses.size());
     std::vector<std::vector<std::size_t>> workspaces(program_.uses.size());
@@ -1432,9 +1440,11 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             return result;
         }
     }
+    phase_end(1);
     Replay replay(*this, values, workspaces, record);
     replay.run();
     result.nonzero_allocations = replay.nonzero;
+    phase_end(2);
     // Atoms, then the drafts' fields.
     const auto& atoms = pool_.atoms();
     std::vector<std::int64_t> atom_values(atoms.size(), 0);
@@ -1515,6 +1525,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         plan.once_compute_operations = plan.once_compute_operations - draft.traced_once_use_compute + evaluated_once_compute;
         result.plans.push_back(std::move(plan));
     }
+    phase_end(3);
     result.applies = true;
     return result;
 }

@@ -11,6 +11,7 @@
 #include "foxburrow/plan_template.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -196,6 +197,9 @@ struct PlanOpStats {
                                            //  excluded from both: execution needs them, and they are cached)
     std::vector<std::pair<std::string, std::uint64_t>> full_traces, discards;   // (reason, count)
     std::size_t keys = 0, variants = 0;   // (the template keys of this op the cache holds now, their variants)
+    // (the answering variant's evaluation by phase, mean ms: values and guards, library uses without their
+    //  preparation, replay, plans; what `answered` holds beyond their sum is variants tried that did not apply)
+    std::array<double, 4> phase_mean_ms{};
 };
 // For tests and the log: the cache's counts.
 struct PlanCacheStats {

@@ -8059,7 +8059,11 @@ void handle_one_request(
                                         {"answered", quantiles(t.answered)}, {"unanswered", quantiles(t.unanswered)},
                                         {"preparation", quantiles(t.preparation)},
                                         {"full_traces", counts(t.full_traces)}, {"discards", counts(t.discards)},
-                                        {"keys", t.keys}, {"variants", t.variants}});
+                                        {"keys", t.keys}, {"variants", t.variants},
+                                        {"phase_mean_ms", {{"values_guards", t.phase_mean_ms[0]},
+                                                           {"uses", t.phase_mean_ms[1]},
+                                                           {"replay", t.phase_mean_ms[2]},
+                                                           {"plans", t.phase_mean_ms[3]}}}});
                 if (!write_json(j)) break;
                 if (!req.keep_alive()) break;
                 continue;

@@ -562,8 +562,16 @@ public:
     struct OpRecord {
         EvaluationHistogram answered, unanswered, preparation;
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
+        std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
+        std::uint64_t phase_count = 0;
     };
     std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
+    static std::array<double, 4> phase_means(const OpRecord& record) {
+        std::array<double, 4> out{};
+        if (!record.phase_count) return out;
+        for (std::size_t p = 0; p < out.size(); ++p) out[p] = record.phase_total[p] / static_cast<double>(record.phase_count);
+        return out;
+    }
     // A full trace about to run (counted as it starts, inside the single flight: one count a trace run, the
     // failed ones included), by its reason's kind.
     void count_trace(const PlanRequest& request, const std::string& kind) {
@@ -582,7 +590,8 @@ public:
                 s.ops.push_back({name.first, name.second, record.answered.quantiles(), record.unanswered.quantiles(),
                                  record.preparation.quantiles(),
                                  {record.full_traces.begin(), record.full_traces.end()},
-                                 {record.discards.begin(), record.discards.end()}, 0, 0});   // (keys, variants: below)
+                                 {record.discards.begin(), record.discards.end()}, 0, 0,   // (keys, variants: below)
+                                 phase_means(record)});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -605,7 +614,7 @@ public:
             }
         // (keys held with no evaluation or trace since the start: loaded from the disk store, never asked)
         for (const auto& [name, counted] : per_op)
-            s.ops.push_back({name.first, name.second, {}, {}, {}, {}, {}, counted.first, counted.second});
+            s.ops.push_back({name.first, name.second, {}, {}, {}, {}, {}, counted.first, counted.second, {}});
         std::ranges::sort(s.ops, {}, [](const PlanOpStats& op) { return std::tie(op.family, op.op); });
         return s;
     }
@@ -989,6 +998,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 auto& record = cache.op_records_[timing_key];
                 record.answered.add(ms);
                 if (preparing > 0) record.preparation.add(preparing);
+                // (by phase; the uses' phase without the preparation, which is reported apart)
+                auto phases = r.phase_ms;
+                phases[1] = std::max(0.0, phases[1] - preparing);
+                for (std::size_t p = 0; p < phases.size(); ++p) record.phase_total[p] += phases[p];
+                ++record.phase_count;
             }
             answer = std::move(r.plans);
             answer_nonzero = r.nonzero_allocations;

@@ -1143,6 +1143,12 @@ struct SimState {
     PoolSimulation::FreeRuns free;   // ascending
     std::vector<std::size_t> new_slots;
 };
+// The longest cycle a loop's passes are tested for settling into (DECISION PERIODIC SETTLE): a best fit that
+// alternates between slots of different sizes repeats its passes with period 2 (SDXL DPM++ 2M on glucose, round
+// 34), a multistep history over k slots with period up to k. Each period P costs 3P middle passes run before the
+// test can pass; 4 covers every multistep order the samplers use.
+constexpr std::int64_t kSettlePeriods = 4;
+
 struct PassState {
     std::vector<SimState> sims;
     // live instances made in this loop's middle passes, relative to the pass: (site, age, deeper passes,
@@ -1520,6 +1526,20 @@ private:
         return true;
     }
 
+    // Whether the last passes repeat with `period` (the history holds 3 periods at least): each of the last
+    // period's passes the same shape as the pass a period before it, with the same rise over each of the last
+    // two periods (same_rise: none negative). Period 1 is the plain settle; a longer one is a cycle the pool
+    // settles into, the best fit alternating between slots of different sizes (SDXL DPM++ 2M: period 2).
+    static bool settled(const std::vector<PassState>& history, std::int64_t period) {
+        const auto at = [&](std::int64_t back) -> const PassState& {
+            return history[history.size() - 1 - static_cast<std::size_t>(back)];
+        };
+        for (std::int64_t j = 0; j < period; ++j)
+            if (!same_shape(at(j + period), at(j)) || !same_rise(at(j + 2 * period), at(j + period), at(j)))
+                return false;
+        return true;
+    }
+
     static bool same_rise(const PassState& a, const PassState& b, const PassState& c) {
         for (std::size_t k = 0; k < a.sims.size(); ++k) {
             const auto rise = [](std::size_t x, std::size_t y) { return static_cast<std::int64_t>(y) - static_cast<std::int64_t>(x); };
@@ -1544,8 +1564,13 @@ private:
         const auto head = static_cast<std::int64_t>(loop.head);
         const auto middle_end = loop.has_middle ? n - static_cast<std::int64_t>(loop.tail) : head;
         // Settling is tested only over passes past every middle free's reach back (a pass that frees an
-        // instance `reach` passes back must not free a head pass's, which the states do not show).
-        const auto window = static_cast<std::size_t>(std::max<std::int64_t>(3, loop_reach_[node] + 2));
+        // instance `reach` passes back must not free a head pass's, which the states do not show): at period P
+        // the first transition compared is the (3P-1)th last middle pass, so the history holds reach + 3P - 1.
+        const auto reach = loop_reach_[node];
+        const auto window_for = [reach](std::int64_t period) {
+            return static_cast<std::size_t>(std::max<std::int64_t>(3 * period, reach + 3 * period - 1));
+        };
+        const auto window = window_for(kSettlePeriods);
         std::vector<PassState> history;
         for (std::int64_t pass = 0; pass < n; ++pass) {
             frames_.back().pass = pass;
@@ -1569,16 +1594,18 @@ private:
                 windows_[k].pop_back();
                 if (!windows_[k].empty()) windows_[k].back() = std::max(windows_[k].back(), w);
             }
-            if (!middle || history.size() < window) continue;
+            if (!middle) continue;
             const auto remaining = middle_end - 1 - pass;
-            if (remaining <= 0) continue;
-            const auto& a = history[history.size() - 3];
-            const auto& b = history[history.size() - 2];
-            const auto& c = history.back();
-            if (!same_shape(b, c) || !same_rise(a, b, c)) continue;
-            skip(depth, pass, remaining, head, b, c, loop);
-            pass += remaining;
-            history.clear();
+            // (the shortest period the last passes repeat with; whole periods skipped, the rest run)
+            for (std::int64_t period = 1; period <= kSettlePeriods; ++period) {
+                const auto r = remaining / period * period;
+                if (r <= 0 || history.size() < window_for(period)) break;
+                if (!settled(history, period)) continue;
+                skip(depth, pass, r, head, history, period, loop);
+                pass += r;
+                history.clear();
+                break;
+            }
         }
         // (this run's survivors were made in the parent's current pass too)
         compact(depth);
@@ -1726,11 +1753,16 @@ private:
         return true;
     }
 
-    // The middle passes pass+1 .. pass+r are the same transition as pass: skipped exactly.
-    void skip(std::size_t depth, std::int64_t pass, std::int64_t r, std::int64_t head, const PassState& b,
-              const PassState& c, const ProgramLoop& loop) {
+    // The middle passes pass+1 .. pass+r (r whole periods) repeat the last period's transitions: skipped exactly.
+    void skip(std::size_t depth, std::int64_t pass, std::int64_t r, std::int64_t head,
+              const std::vector<PassState>& history, std::int64_t period, const ProgramLoop& loop) {
         passes_skipped += static_cast<std::uint64_t>(r);
-        // instances made in the middle: kept ones copied into every skipped pass, the rest moved r passes on
+        const auto periods = static_cast<std::size_t>(r / period);
+        const auto at = [&](std::int64_t back) -> const PassState& {
+            return history[history.size() - 1 - static_cast<std::size_t>(back)];
+        };
+        // instances made in the middle: kept ones copied into every skipped pass (from the last period's pass
+        // of its phase), the rest moved r passes on
         // (the loop's own list: the capture just before compacted it)
         std::vector<std::pair<InstanceKey, Instance>> moved, copies;
         auto& keys = made_[depth];
@@ -1741,8 +1773,8 @@ private:
             if (it == live_.end()) throw std::logic_error("plan: a skip read a freed allocation");
             if (key.passes[depth] >= head) {   // (the list holds only this run's instances)
                 if (is_kept(it->second.site, loop)) {
-                    if (key.passes[depth] == pass) {
-                        for (std::int64_t q = 1; q <= r; ++q) {
+                    if (const auto made = key.passes[depth]; made > pass - period) {
+                        for (auto q = made - pass + period; q <= r; q += period) {
                             auto k = key;
                             k.passes[depth] = pass + q;
                             copies.emplace_back(std::move(k), it->second);
@@ -1766,17 +1798,28 @@ private:
                 if (!live_.emplace(std::move(k), std::move(inst)).second)
                     throw std::logic_error("plan: a skipped pass's allocation collides with a live one");
             }
-        nonzero = checked_resource_add(nonzero, checked_resource_mul(c.nonzero, static_cast<std::size_t>(r)));
+        // (each period: the last period's passes again, in order; live and pool rise by a period's rise each)
+        std::size_t period_nonzero = 0;
+        for (std::int64_t j = 0; j < period; ++j) period_nonzero = checked_resource_add(period_nonzero, at(j).nonzero);
+        nonzero = checked_resource_add(nonzero, checked_resource_mul(period_nonzero, periods));
         for (std::size_t k = 0; k < sims_.size(); ++k) {
-            const auto live_rise = c.sims[k].live - b.sims[k].live;   // (same_rise: none negative)
-            const auto pool_rise = c.sims[k].pool - b.sims[k].pool;
-            const auto peak_rise = c.sims[k].window_peak - b.sims[k].window_peak;
+            const auto& c = at(0).sims[k];
+            const auto& b = at(period).sims[k];
+            const auto live_rise = c.live - b.live;   // (settled: none negative)
+            const auto pool_rise = c.pool - b.pool;
             std::vector<std::size_t> slots;
-            for (std::int64_t q = 0; q < r; ++q) slots.insert(slots.end(), c.sims[k].new_slots.begin(), c.sims[k].new_slots.end());
-            const auto peak = checked_resource_add(c.sims[k].window_peak,
-                                                   checked_resource_mul(peak_rise, static_cast<std::size_t>(r)));
-            sims_[k].extrapolate(checked_resource_mul(live_rise, static_cast<std::size_t>(r)),
-                                 checked_resource_mul(pool_rise, static_cast<std::size_t>(r)), slots, peak);
+            for (std::size_t q = 0; q < periods; ++q)
+                for (auto j = period - 1; j >= 0; --j)
+                    slots.insert(slots.end(), at(j).sims[k].new_slots.begin(), at(j).sims[k].new_slots.end());
+            // (the highest window over the skipped passes: each phase's, risen by its rise a period, in the last
+            //  period)
+            std::size_t peak = 0;
+            for (std::int64_t j = 0; j < period; ++j) {
+                const auto rise = at(j).sims[k].window_peak - at(j + period).sims[k].window_peak;
+                peak = std::max(peak, checked_resource_add(at(j).sims[k].window_peak, checked_resource_mul(rise, periods)));
+            }
+            sims_[k].extrapolate(checked_resource_mul(live_rise, periods), checked_resource_mul(pool_rise, periods),
+                                 slots, peak);
             if (!windows_[k].empty()) windows_[k].back() = std::max(windows_[k].back(), peak);
         }
     }

@@ -709,32 +709,36 @@ void check_safety() {
 // ---------------------------------------------------------------------------------------------------------------
 // 4. Step loops (Remaining work 9, Q-D): every sampler's step loop is an fb::plan_repeat whose settled middle
 // passes the replay skips, so a template's evaluation costs about the same at 40 steps as at 10. Each sampler is
-// traced on Meta with a stand-in denoiser (an elementwise step allocating like a forward), compiled and
-// evaluated at its own binding; the replay's operation count at 40 steps must stay within 1.5x of 10 steps'.
+// traced on Meta into a graph pool (as the UNet's forwards are) with a stand-in denoiser, compiled and evaluated
+// at its own binding; the replay's operation count at 40 steps must stay within 1.5x of 10 steps'. A ping-pong
+// loop joins them: its best fit alternates between a larger free slot and its own, so its passes settle with
+// period 2 (the live bytes alternate), as SDXL DPM++ 2M's did on glucose (round 34).
 
 void check_step_loops() {
     using foxburrow::Sampler;
-    const auto replay_ops = [](Sampler sampler, std::int64_t steps) {
-        plan::PlanTrace trace("steps:" + std::string(foxburrow::to_string(sampler)), 64, false);
+    using Stage = std::function<at::Tensor(const at::Tensor& x, std::int64_t steps)>;
+    const auto replay_ops = [](const std::string& name, const Stage& stage, std::int64_t steps) {
+        plan::PlanTrace trace("steps:" + name, 64, false);
         const auto n = trace.declare({"n", 8, 64}, 32);
         foxburrow::StageResourcePlan plan;
         std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
         {
-            foxburrow::MetaAllocationTraceScope scope(64);
-            const auto x = fb::empty({1, 4, n, n}, kF);
-            // (a real, decreasing sigma trajectory ending on 0, as the families build it)
-            const auto sigmas = at::cat({at::linspace(10.0, 0.1, steps, at::kFloat), at::zeros({1}, at::kFloat)});
-            const foxburrow::DenoiseFn denoise = [](const at::Tensor& v, double sigma) {
-                return (v * (1.0 / (1.0 + sigma))) + v;
-            };
-            const auto out = foxburrow::sample(sampler, x, sigmas, denoise, nullptr, 0.0);
-            fb::finish_trace(drafts.front(), scope, {out});
+            foxburrow::MetaAllocationTraceScope scope(64, true);
+            const auto x = fb::empty({1, 4, n * 8, n * 8}, kF);
+            fb::finish_trace(drafts.front(), scope, {stage(x, steps)});
         }
         trace.finish();
+        std::size_t nonzero = trace.skipped_nonzero();
+        for (const auto& a : trace.allocations()) nonzero += a.asked > 0 ? 1 : 0;
+        const std::vector<foxburrow::StageResourcePlan> traced{drafts.front().plan};
         const auto variant = plan::PlanVariant::compile(trace, std::move(drafts));
         const std::int64_t binding = 32;
         const auto result = variant->evaluate(std::span<const std::int64_t>(&binding, 1), -1);
         if (!result.applies) throw std::runtime_error("the template refused its own binding: " + result.reason);
+        // (the skipping replay's answer against the trace that ran every pass: exact, not over by a byte)
+        const auto differs = plan::compare_plans(result.plans, traced, result.nonzero_allocations, nonzero,
+                                                 plan::PlanComparison{"replay", "trace", 0});
+        if (!differs.empty()) fail("step loops: " + name + " at " + std::to_string(steps) + " steps: " + differs);
         // (the step loop's structure, printed beside a failure: head, middle, tail, and its frees' reach back)
         std::string loops;
         for (std::size_t l = 0; l < variant->program().loops.size(); ++l) {
@@ -745,13 +749,30 @@ void check_step_loops() {
         }
         return std::make_pair(result.replay_ops, loops);
     };
+    std::vector<std::pair<std::string, Stage>> stages;
     for (const auto sampler : {Sampler::EulerA, Sampler::Euler, Sampler::Heun, Sampler::DPMPP_2M,
                                Sampler::DPMPP_2M_SDE, Sampler::DPMPP_SDE, Sampler::DPMPP_2S_A, Sampler::UniPC,
-                               Sampler::DDIM}) {
-        const std::string name = foxburrow::to_string(sampler);
+                               Sampler::DDIM})
+        stages.emplace_back(foxburrow::to_string(sampler), [sampler](const at::Tensor& x, std::int64_t steps) {
+            // (a real, decreasing sigma trajectory ending on 0, as the families build it)
+            const auto sigmas = at::cat({at::linspace(10.0, 0.1, steps, at::kFloat), at::zeros({1}, at::kFloat)});
+            const foxburrow::DenoiseFn denoise = [](const at::Tensor& v, double sigma) {
+                return (v * (1.0 / (1.0 + sigma))) + v;
+            };
+            return foxburrow::sample(sampler, x, sigmas, denoise, nullptr, 0.0);
+        });
+    stages.emplace_back("ping-pong", [](const at::Tensor& x, std::int64_t steps) {
+        // (a free slot half again x's size before the loop: pass 1's result takes it and frees x's slot, pass 2's
+        //  takes x's slot back and frees the larger, ...)
+        { const auto larger = fb::empty({1, 6, fb::dim(x, 2), fb::dim(x, 3)}, kF); }
+        auto y = x * 2.0;
+        fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t) { y = y * 2.0; });
+        return y;
+    });
+    for (const auto& [name, stage] : stages) {
         try {
-            const auto [few, few_loops] = replay_ops(sampler, 10);
-            const auto [many, many_loops] = replay_ops(sampler, 40);
+            const auto [few, few_loops] = replay_ops(name, stage, 10);
+            const auto [many, many_loops] = replay_ops(name, stage, 40);
             std::printf("step loops: %-14s replay ops %6llu at 10 steps, %6llu at 40%s\n", name.c_str(),
                         static_cast<unsigned long long>(few), static_cast<unsigned long long>(many),
                         many_loops.c_str());

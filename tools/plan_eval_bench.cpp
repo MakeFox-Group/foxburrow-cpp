@@ -1,7 +1,7 @@
 // plan_eval_bench — a stored template's evaluation time, alone (design-unified-plan-system-2026-12-16.md
 // §12's 2 ms bar), out of the daemon: no other job's trace on the CPU, the same file a job's evaluation reads.
 //
-//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] <file.tpl | directory>...
+//   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <file.tpl | directory>...
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
@@ -78,6 +78,7 @@ int main(int argc, char** argv) {
     int cuda = 0;
     int repeat = 5;
     bool flush = false;
+    bool loops = false;   // (--loops: each variant's loops -- name, traced count, head, middle, tail, reach)
     int idle_ms = 0;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
@@ -85,6 +86,7 @@ int main(int argc, char** argv) {
         if (arg == "--cuda" && i + 1 < argc) cuda = std::atoi(argv[++i]);
         else if (arg == "--repeat" && i + 1 < argc) repeat = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--flush") flush = true;
+        else if (arg == "--loops") loops = true;
         else if (arg == "--idle" && i + 1 < argc) idle_ms = std::max(0, std::atoi(argv[++i]));
         else if (std::filesystem::is_directory(arg)) {
             for (const auto& entry : std::filesystem::directory_iterator(arg))
@@ -94,7 +96,7 @@ int main(int argc, char** argv) {
         }
     }
     if (files.empty()) {
-        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] <file.tpl | directory>...\n");
+        std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] <file.tpl | directory>...\n");
         return 2;
     }
     std::sort(files.begin(), files.end());
@@ -145,6 +147,7 @@ int main(int argc, char** argv) {
             for (const auto& s : sv.verified) combos = std::max(combos, s.size());
             std::vector<double> phase[4], bar;
             std::uint64_t ops = 0, reused = 0, skipped = 0, evaluations = 0, refused = 0;
+            std::vector<std::int64_t> evaluated;   // (the last evaluated binding: --loops prints the counts at it)
             for (std::size_t c = 0; c < combos; ++c) {
                 std::vector<std::int64_t> bindings;
                 for (const auto& s : sv.verified) {
@@ -174,6 +177,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     ++evaluations;
+                    evaluated = bindings;
                     for (int p = 0; p < 4; ++p) phase[p].push_back(result.phase_ms[p]);
                     bar.push_back(result.phase_ms[0] + result.phase_ms[2] + result.phase_ms[3]);
                     ops = result.replay_ops;
@@ -181,6 +185,19 @@ int main(int argc, char** argv) {
                     skipped = result.replay_skipped;
                 }
             }
+            if (loops && !evaluated.empty())
+                for (std::size_t l = 0; l < sv.variant->program().loops.size(); ++l) {
+                    const auto& loop = sv.variant->program().loops[l];
+                    const auto& pool = sv.variant->pool();
+                    std::vector<std::int64_t> values(pool.size(), 0);
+                    const auto nodes = pool.closure(std::span<const foxburrow::plan::ExprId>(&loop.count, 1));
+                    pool.evaluate(evaluated, values, nodes);
+                    std::printf("    loop %zu %s: count %lld (traced %lld), head %u %s tail %u, reach %lld, bodies %zu\n",
+                                l, loop.name.c_str(), static_cast<long long>(values.at(loop.count)),
+                                static_cast<long long>(loop.traced_count), loop.head,
+                                loop.has_middle ? "middle" : "no middle", loop.tail,
+                                static_cast<long long>(sv.variant->loop_reach().at(l)), loop.bodies.size());
+                }
             const auto worst = bar.empty() ? 0.0 : *std::max_element(bar.begin(), bar.end());
             std::printf("  variant %zu/%zu: %llu evaluations (%llu refused)  bar p50 %.3f worst %.3f ms  "
                         "[values %.3f uses %.3f replay %.3f plans %.3f]  ops %llu reused %llu skipped %llu  "

@@ -146,6 +146,19 @@ Rules for this list (owner, 2026-12-16):
     The template has no symbol; it is reused across all texts of one structure (the key never holds text).
     DUPLICATION converted in the same pass: Weights::bytes_under(prefix) replaces four hand loops (MOSS
     master_bytes deleted, MOSS streamed DiT, Anima blocks, SDXL UNet upload).
+    AUDIT 4 (12-17, Sonnet, f875c00e 0656e36f 9fe593c8), fixed or answered:
+    - HIGH finish_trace marks a trace's plan complete (plan_access.cpp finish_body), and the CLIP plan set
+      `complete` (baked or no stack) BEFORE it: an unbaked stack's plan read complete. Now set on the draft
+      after the finish; the P1d Qwen3 planner had the same order and is fixed the same way. (Anima's
+      component_drafts is right: it repoints `plan` at the draft after the finish.)
+    - LOW graph_pool unset on the CLIP request (its trace scope pools): set, and on the Qwen3 text request.
+      shared_model_plans (bgremover, gemma4 vision, the embedder) has the same gap; its callers open their
+      own (512, pooled) scope, so no number differs: noted, not changed.
+    - LOW work figures: LayerNorm and elementwise ops count only what the trace's rules count, as for every
+      traced plan (the hand port's explicit counts are gone): consistent across families, accepted.
+    - LOW the hires mask's keyed sizes split templates per base canvas: by design (above).
+    - NIT the x_hr comment overstated its check: reworded. NIT the CLIP shapes were built twice: once now
+      (weights from module_layout, the loader's per-tensor aligned storage); the shadowing name renamed.
   - [x] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the
     exact tier: onto the traced Qwen3/T5 encoders (Qwen3 is on Dims already), templated (tokens a symbol).
     RESEARCH (12-17, read in the code): the replay is text_plans (image_family_resource_plan.cpp), serving

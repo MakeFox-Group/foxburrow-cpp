@@ -476,6 +476,7 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     auto& key = request.key;
     request.templated = true;
     request.alignment = 512;
+    request.graph_pool = true;
     key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", max_depth)
        .count("family", static_cast<std::int64_t>(prepared.family));
     plan::key_content(key, "text_encoder", prepared.bundle.text_encoder);
@@ -535,9 +536,6 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
             auto& operators = traced.emplace_back();
             operators.attention_query_tile = query_tile;
             operators.forward_count = forwards;
-            // At-output factors add both retained storage and forward operators;
-            // their CPU preparation is integrated separately from base weights.
-            operators.complete = !anima || factors;
             std::optional<plan::PlanDraft> draft;
             {
                 MetaOperatorPlanningScope scope(card.cuda_index(), operators, workspace);
@@ -559,6 +557,9 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
                 }
                 draft.emplace(fb::draft_of(operators));
                 fb::finish_trace(*draft, trace, outputs);
+                // (after the finish, which marks a trace's plan complete) At-output factors add both retained
+                // storage and forward operators; an Anima plan without its prepared factors is not complete.
+                draft->plan.complete = !anima || factors;
             }
             // The residencies: depth zero materializes every layer; streamed alternatives retain only their
             // declared ring slots (the same operators).

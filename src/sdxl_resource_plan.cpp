@@ -409,6 +409,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     // Templated: every chunk is 77 tokens, so the key's structure fixes every size (no symbol).
     request.templated = true;
     request.alignment = 512;
+    request.graph_pool = true;
     request.finish = [&](std::vector<StageResourcePlan>& plans) {
         for (auto& plan : plans) {
             plan.retained_components = components;
@@ -419,43 +420,39 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         const auto dtype = prepared.inference_dtype;
         auto& plan = traced.emplace_back();
         plan.representation = "sdxl-clip-" + std::to_string(static_cast<int>(dtype));
-        plan.complete = prepared.baked || prepared.stack.empty();
-        // The weights: the restored modules' storage (constant work of the key's layouts, measured in its own
-        // scope, never the stage's trace or pool), and the streamed alternatives' blocks. A chunk streams the
-        // CLIP-L layers its penultimate output needs (all but the last) and every CLIP-G layer (the pooled
-        // output reads the final one): the encoders' forward(return_layer = -2).
-        std::size_t block_resident = 0, block_upload = 0, chunk_upload = 0;
-        ModuleLayout left_layer, right_layer;
-        {
-            const plan::PlanTracePause untraced;
-            MetaAllocationTraceScope weights(512);
-            auto shape = make_sdxl_clip_shape(prepared);
-            plan.resident_weights_bytes = weights.live_bytes();
-            plan.initial_h2d_bytes = checked_resource_add(resident_module_bytes(*shape.left, torch::kMeta),
-                                                          resident_module_bytes(*shape.right, torch::kMeta));
-            const auto blocks = [&](torch::nn::ModuleList& layers, std::size_t streamed) {
-                for (std::size_t i = 0; i < layers->size(); ++i) {
-                    const auto upload = resident_module_bytes(*layers[i], torch::kMeta);
-                    block_resident = checked_resource_add(block_resident, module_layout(*layers[i], dtype).bytes);
-                    block_upload = checked_resource_add(block_upload, upload);
-                    if (i < streamed) chunk_upload = checked_resource_add(chunk_upload, upload);
-                }
-            };
-            auto& left_layers = shape.left->encoder->layers;
-            auto& right_layers = shape.right->transformer->resblocks;
-            blocks(left_layers, left_layers->size() - 1);
-            blocks(right_layers, right_layers->size());
-            left_layer = module_layout(*left_layers[0], dtype);
-            right_layer = module_layout(*right_layers[0], dtype);
-        }
-        // The stage's encode, traced: every prompt's chunks through both encoders, the emphasis and the finite
-        // check, each prompt's conditioning copied to the host as it finishes (none stays on the card).
+        // The stage's encoders, shape-only on Meta, bound to the masters (constant work of the key's layouts:
+        // never the stage's trace or pool).
         SdxlClipShape encoders;
         {
             const plan::PlanTracePause untraced;
             const MetaAllocationTracePause unpooled;
             encoders = make_sdxl_clip_shape(prepared);
         }
+        // The weights: each tensor's aligned storage (module_layout, as the loader allocates them) and its
+        // bytes (the upload), and the streamed alternatives' blocks. A chunk streams the CLIP-L layers its
+        // penultimate output needs (all but the last) and every CLIP-G layer (the pooled output reads the final
+        // one): the encoders' forward(return_layer = -2).
+        plan.resident_weights_bytes = checked_resource_add(module_layout(*encoders.left, dtype).bytes,
+                                                           module_layout(*encoders.right, dtype).bytes);
+        plan.initial_h2d_bytes = checked_resource_add(resident_module_bytes(*encoders.left, torch::kMeta),
+                                                      resident_module_bytes(*encoders.right, torch::kMeta));
+        std::size_t block_resident = 0, block_upload = 0, chunk_upload = 0;
+        const auto blocks = [&](torch::nn::ModuleList& layers, std::size_t per_chunk) {
+            for (std::size_t i = 0; i < layers->size(); ++i) {
+                const auto upload = resident_module_bytes(*layers[i], torch::kMeta);
+                block_resident = checked_resource_add(block_resident, module_layout(*layers[i], dtype).bytes);
+                block_upload = checked_resource_add(block_upload, upload);
+                if (i < per_chunk) chunk_upload = checked_resource_add(chunk_upload, upload);
+            }
+        };
+        auto& left_layers = encoders.left->encoder->layers;
+        auto& right_layers = encoders.right->transformer->resblocks;
+        blocks(left_layers, left_layers->size() - 1);
+        blocks(right_layers, right_layers->size());
+        const auto left_layer = module_layout(*left_layers[0], dtype);
+        const auto right_layer = module_layout(*right_layers[0], dtype);
+        // The stage's encode, traced: every prompt's chunks through both encoders, the emphasis and the finite
+        // check, each prompt's conditioning copied to the host as it finishes (none stays on the card).
         std::size_t chunks = 0;
         MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
         MetaAllocationTraceScope trace(512, true);
@@ -466,6 +463,8 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         }
         auto draft = fb::draft_of(plan);
         fb::finish_trace(draft, trace, {});
+        // (after the finish, which marks a trace's plan complete: an unbaked LoRA stack's is not)
+        draft.plan.complete = prepared.baked || prepared.stack.empty();
         std::vector<plan::PlanDraft> alternatives;
         // Resident unless the INI opts in to streaming (see the VAE note above).
         if (!streamed) { alternatives.push_back(std::move(draft)); return alternatives; }

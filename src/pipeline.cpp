@@ -1747,7 +1747,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         } else {
             throw std::logic_error("hires denoise requires an upstream latent stage");
         }
-        // The hires latent's sizes: x_hr's own (checked against the request's hr size above), so in a plan's
+        // The hires latent's sizes: x_hr's own (its producer, hires_vae_encode_only, encodes a picture checked
+        // against the request's hr size; above, only the resume's recorded sizes are compared), so in a plan's
         // trace formulas of its symbols, never the first job's integers.
         const auto H_lat_hr = fb::dim(x_hr, 2), W_lat_hr = fb::dim(x_hr, 3);
 

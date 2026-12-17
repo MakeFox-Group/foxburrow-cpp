@@ -813,6 +813,15 @@ Rules for this list (owner, 2026-12-16):
   recording's survivors, compact). GET /plan replay_mean gains reused_passes. Proof by test: R3/R4 compare
   template answers to full traces, so a wrong transition shows as a discard; the diagnostics' record path
   runs without reuse, so a diagnosed mismatch compares against the plain replay.
+  AUDIT 34 (bdb28239): no HIGH; determinism, born classification, survivor re-keying, nesting and apply's
+  state proven. MEDIUM fixed (1497698d): a ranged free's loop count was taken as recorded -- a reference
+  through outer frames' Rel levels can reach a head body's loop in one context and the middle body's
+  (another node, another count) in the next, and a count that differs frees a different number of
+  instances with every recorded key still live: every FreeRange execution is now recorded with its count
+  (RangeCount) and re-read at the reusing pass's frames, mismatch = run. LOWs fixed: the duplicate check
+  hashed; an outermost loop's head and tail passes (run once an evaluation) not recorded; apply's comment
+  says the checks change nothing and a throw past them ends the evaluation as a run's would. Open (judged by
+  round 13's numbers): the second list walk per recorded middle pass.
 
 #### B. Keys marked exact-only (each a lost template)
 

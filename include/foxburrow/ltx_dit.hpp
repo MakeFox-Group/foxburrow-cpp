@@ -391,6 +391,7 @@ private:
 
     // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
     ComponentPayloadHash graph_captured_;   // the plan's graph component the capture was made under
+    bool graph_sage_ = false;               // the live Sage switch it was captured with (a reload clears it)
     ContentKey graph_weights_key_;
     ContentKey graph_key_;
     std::weak_ptr<LtxDiTImpl> graph_owner_;

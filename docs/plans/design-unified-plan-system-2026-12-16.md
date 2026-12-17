@@ -324,6 +324,27 @@ Rules for this list (owner, 2026-12-16):
   never evaluated; S1 refuses raw topk in checked sources (the Gemma MoE router converted; Gemma's sampling and
   the tagger, real tensors only, keep torch::topk: a sampling top-k may exceed 4096). The V head-dim source
   in the shared Sage buffers is V's own: sage_resource_plan refuses value_width != query_width, so it is Q's.
+  AUDIT (12-17, 673b6ed3 + f2476a51 + 951335d1 + 1a050c73): B14/B15, the LTX alias and the graph identity
+  verified correct (Math tiles, InPlace, needs_grad, use-nested repeat, arange stash vs rule, choice compare;
+  mbtopk's 9 + 3 sizeof(T) launches and seven buffers against TensorTopK.cu). FIXED:
+  - MEDIUM: C2's final form was vacuous: fb::meta_input's own allocation reads every input symbol, so only an
+    input built at plain sizes was caught, not plain sizes read past it. Now meta_input notes its storage
+    (PlanTrace::note_input, TraceAllocation::input, ProgramSite::input) and read_symbols leaves it out; an
+    empty input (numel 0, every allocation 0 bytes) declares no input symbol.
+  - LOW: CUB's scan size came from the engine's CCCL (CUDA 13.3, CUB 3.3.4), LibTorch's kernels from CUDA
+    13.2's (3.2): CUB tunes tiles per release. The query moved to src/torch_cub_sizes.cu, compiled with the
+    toolkit LibTorch names (build-version +cuXYZ -> /usr/local/cuda-X.Y/include/cccl first, that file alone;
+    CMake refuses a missing toolkit). prepare_use caches the answer per geometry and card.
+  - LOW: forward_av_graphed cleared a capture only for a valid plan component; now also with none, and when
+    the live Sage switch differs from the capture's (a reload between plan and run): the capture always
+    matches the forward that replays it, and a row published under a reloaded key self-heals on next use.
+  - LOW: the in-place sort launches nothing for k = 1 (Sort.cu returns at once): counted only for k > 1.
+  - NIT: S1's ::torch::topk never matches (torch reaches at:: by a using-directive): one name. The query
+    guards future checked sources; plan_access.cpp, gemma4_model.cpp and h3_veda.cpp are not checked sources
+    (their remaining plain reads are planner code), so it flags nothing today.
+  - NIT: stale check_templatable mentions marked superseded.
+  Kept: items > INT_MAX throws in the preparer at a real job's geometry only (evaluation runs at real
+  bindings), where LibTorch refuses the launch too.
 - [x] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". WRITTEN 673b6ed3.
   The backend is already the prepared operator's choice per evaluated geometry (its `choice` is compared at
   evaluation, so a binding where Flash or Efficient is chosen is not served by a Math variant); only the
@@ -1313,7 +1334,8 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - DECIDED (12-16) the diffusion text stages (image_family_resource_plan.cpp text_plans: Flux2, Z-Image,
   Anima) stay on the exact tier, now on the hand-written port (operator uses, counted work, one finish): their
   alternatives include query-tiled attention, whose Math backend is planned with plain sizes
-  (check_templatable: exact-only), and which alternatives exist is decided from the untiled plan's numbers (a
+  (check_templatable: exact-only; SUPERSEDED by B15, 673b6ed3: the Math loop is on Dims and check_templatable
+  is gone), and which alternatives exist is decided from the untiled plan's numbers (a
   tiled alternative is kept only when its workspace is smaller). A template of it would be discarded on its
   first trace. The SDXL CLIP plan stays exact for the same reason as before: every chunk is 77 tokens, so its
   key already names every size (no symbol to declare).
@@ -1326,7 +1348,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   - Entry 2 counts the Math backend's kernels (the casts, GQA expansions and mask bias before the loop; per
     tile matmul, scale, softmax, nan_to_num, matmul, copy, the bias add, the causal arange/compare/fill; the
     causal columns' arange): the simulation never executes them. Entries 0/1 keep 1 (the Meta path runs the
-    loop on Meta tensors; a Math use is exact-only either way, check_templatable). The order of the storage
+    loop on Meta tensors; a Math use was exact-only then, check_templatable, removed by B15). The order of the storage
     within simulated_attention is not modelled (all of it is live at the call's end); the input copies stay
     funded for dense operands (the run may match the plan with strided inputs, which execute copies).
   - simulated_reduction replays the walk's lifetimes (each step's buffers made and released when the walk

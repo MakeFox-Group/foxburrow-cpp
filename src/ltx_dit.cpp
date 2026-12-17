@@ -1756,7 +1756,9 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     // capture geometry and the switches baked into it): a capture made under another component is cleared, so
     // the resident row is always the one the stage's plan names and pins. (The shape and scalar checks below
     // still guard every replay.)
-    if (graph_ && graph_key_.valid() && graph_captured_ != graph_key_.hash)
+    // (no plan component, or the Sage switch reloaded since the capture: the capture is not this forward's)
+    if (graph_ && (!graph_key_.valid() || graph_captured_ != graph_key_.hash ||
+                   graph_sage_ != runtime_tuning().ltx_sage))
         clear_graph_storage_();
     auto* fb_ = foxburrow::current_fbcache();
     const auto execution_plan = StageResourcePlanScope::current();
@@ -1809,6 +1811,7 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
         graph_frame_rate_ = frame_rate;
         graph_cond_tokens_ = cond_tokens;
         graph_captured_ = graph_key_.hash;
+        graph_sage_ = runtime_tuning().ltx_sage;
         const auto result = ltx_graph_try_capture_(x_in, ax_in, v_context, a_context,
             sigma, pos, frame_rate, cond_tokens, cond_sigma, eager);
         graph_ready_ = result == GraphCaptureResult::Ready;

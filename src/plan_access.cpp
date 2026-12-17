@@ -149,7 +149,8 @@ foxburrow::plan::PreparedUse prepare_topk_use(int cuda_index, std::span<const st
     // two CUB scans of two kernels each, the gather; sbtopk: its one kernel; the in-place sort of a sorted
     // result)
     const bool multiblock = topk_multiblock(slices, slice);
-    use.invocations = (dense ? 0 : 1) + (multiblock ? 9 + 3 * item : 1) + (sorted && slices * k > 1 ? 1 : 0);
+    // (sortKeyValueInplace returns at once for a slice of one: Sort.cu)
+    use.invocations = (dense ? 0 : 1) + (multiblock ? 9 + 3 * item : 1) + (sorted && k > 1 ? 1 : 0);
     if (multiblock) {
         // get_items_per_thread (CUDA): 40 registers a thread, 256-thread blocks, items clamped to [4, 64]
         constexpr std::int64_t kBlockThreads = 256, kRadixDigits = 256;
@@ -375,7 +376,12 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
         throw std::logic_error("plan: a declared input shape does not match the job's tensor");
     const auto options = like.options().device(at::kMeta);
     const auto layout = input_layout(like);
-    if (layout.contiguous) return empty(sizes, options);
+    // (the input's own storage: made at its sizes, which only what the trace does with it reads, C2)
+    const auto noted = [](at::Tensor t) {
+        if (auto* trace = PlanTrace::active()) trace->note_input(t);
+        return t;
+    };
+    if (layout.contiguous) return noted(empty(sizes, options));
     Shape strides(sizes.size(), Dim(0));
     const auto n = layout.chain.size();
     for (auto k = n; k-- > 0;) {
@@ -400,7 +406,7 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
     auto out = at::empty_strided(traced_values(sizes), traced_values(strides), options);
     if (out.strides() != like.strides())
         throw std::logic_error("plan: a rebuilt input's strides do not match the job's tensor");
-    return out;
+    return noted(std::move(out));
 }
 
 at::Tensor prepared_input(const at::Tensor& host, const at::Device& device, const Shape& sizes) {

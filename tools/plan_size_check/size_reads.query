@@ -20,5 +20,5 @@ match cxxMemberCallExpr(callee(cxxMethodDecl(hasName("forward"), ofClass(cxxReco
 # A LibTorch operator whose CUDA kernel allocates scratch of its own is called through its fb:: wrapper, which
 # records the operator use that plans that scratch: topk (fb::topk, the "topk" use: PyTorch's multi-block
 # radix select's buffers and CUB scan storage, design B12 audit).
-match callExpr(callee(functionDecl(hasAnyName("::at::topk", "::torch::topk"))), unless(hasAncestor(functionDecl(hasName("::fb::topk")))), isExpansionInMainFile())
+match callExpr(callee(functionDecl(hasName("::at::topk"))), unless(hasAncestor(functionDecl(hasName("::fb::topk")))), isExpansionInMainFile())
 match cxxMemberCallExpr(callee(cxxMethodDecl(hasName("topk"), ofClass(cxxRecordDecl(anyOf(hasName("::at::TensorBase"), hasName("::at::Tensor")))))), isExpansionInMainFile())

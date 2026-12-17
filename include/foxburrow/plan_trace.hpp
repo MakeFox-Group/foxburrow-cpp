@@ -82,6 +82,7 @@ struct TraceAllocation {
     std::uint32_t maker = 0;      // the innermost operator open when it was made (name id)
     bool explained = false;
     bool freed = false;
+    bool input = false;           // a stage input's own storage (fb::meta_input): its sizes are not read by it
 };
 
 // A library operator's use (§5.3): its kind, its geometry as Dims, its flags. Evaluation prepares the
@@ -166,6 +167,9 @@ public:
     // simulation (ResourceLiveness::workspaces) with the allocation it recorded (on_planned_allocate's id).
     void note_workspace(const at::Tensor& workspace);
     void note_workspace(std::uint32_t allocation);
+    // fb::meta_input calls this with the input it built: making an input at its sizes is not reading them
+    // (design C2: an input's symbol must be read by what the trace does with it).
+    void note_input(const at::Tensor& input);
 
     // Repeats and regions (§5.2a), opened by fb::plan_repeat / fb::plan_region.
     std::uint32_t begin_repeat(std::string name, const Dim& count);

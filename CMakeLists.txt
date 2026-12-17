@@ -209,6 +209,19 @@ if(_fb_torch_ver MATCHES "^([0-9]+)\\.([0-9]+)")
     endif()
 endif()
 
+# The CCCL LibTorch's CUDA kernels were built with: its build-version's +cuXYZ names CUDA X.Y's toolkit.
+# src/torch_cub_sizes.cu asks CUB's size queries of that same CCCL (its include/cccl first, for that file
+# alone), so a planned CUB temp block is the one LibTorch allocates (CUB tunes its tiles per release).
+if(_fb_torch_ver MATCHES "\\+cu([0-9]+)([0-9])$")
+    set(_fb_torch_cccl "/usr/local/cuda-${CMAKE_MATCH_1}.${CMAKE_MATCH_2}/include/cccl")
+endif()
+if(NOT _fb_torch_cccl OR NOT EXISTS "${_fb_torch_cccl}/cub/version.cuh")
+    message(FATAL_ERROR "libtorch ${_fb_torch_ver}: its CUDA toolkit's CCCL headers (${_fb_torch_cccl}) are "
+                        "missing; install that toolkit's headers.")
+endif()
+message(STATUS "libtorch's CCCL: ${_fb_torch_cccl}")
+set_source_files_properties(src/torch_cub_sizes.cu PROPERTIES COMPILE_OPTIONS "-I${_fb_torch_cccl}")
+
 # libtorch's libkineto.a (profiler) references libcupti. 2.11 bundled cupti
 # in libtorch/lib with a hash suffix; 2.12 dropped the bundle and expects
 # the system CUDA toolkit's cupti. Prefer system, fall back to bundled.
@@ -431,6 +444,7 @@ add_library(foxburrow_core STATIC
     src/model_registry.cpp
     src/noise_blend.cpp
     src/reduction_plan.cu
+    src/torch_cub_sizes.cu
     src/flow_match_sampler.cpp
     src/flux_vae.cpp
     src/pipeline.cpp

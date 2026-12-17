@@ -517,6 +517,10 @@ void PlanTrace::note_workspace(const at::Tensor& workspace) {
     note_workspace(*id);
 }
 
+void PlanTrace::note_input(const at::Tensor& input) {
+    if (const auto id = detail::traced_allocation_id(input)) state_->allocations.at(*id).input = true;
+}
+
 void PlanTrace::note_workspace(std::uint32_t id) {
     auto& a = state_->allocations.at(id);
     // A zero-byte workspace is an allocation of 0 bytes (the Meta allocator records it) but no workspace of

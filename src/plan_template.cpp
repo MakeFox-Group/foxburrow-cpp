@@ -563,6 +563,7 @@ private:
                     }
                     if (a.maker < trace_.names().size()) site.maker = trace_.names()[a.maker];
                     if (a.use >= 0) site.maker += "/" + trace_.uses()[a.use].kind;
+                    site.input = a.input;
                     p_.sites.push_back(std::move(site));
                     p_.bodies[body].push_back({ProgramOp::Kind::Alloc, static_cast<std::uint32_t>(p_.sites.size() - 1)});
                     break;
@@ -843,7 +844,7 @@ std::vector<bool> PlanVariant::read_symbols() const {
     std::vector<bool> seen(pool_.size(), false), read(pool_.symbols().size(), false);
     std::vector<ExprId> stack;
     const auto root = [&](ExprId e) { if (e != kNoExpr) stack.push_back(e); };
-    for (const auto& site : program_.sites) if (site.use == kNoIndex) root(site.bytes);
+    for (const auto& site : program_.sites) if (site.use == kNoIndex && !site.input) root(site.bytes);
     for (const auto& loop : program_.loops) root(loop.count);
     for (const auto& u : program_.uses) for (const auto e : u.geometry) root(e);
     for (const auto& draft : drafts_) for (const auto& [field, e] : draft.fields) root(e);

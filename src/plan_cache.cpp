@@ -153,7 +153,9 @@ std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tenso
             out.push_back(PlanSize{-1, tensor.size(d)});
         } else {
             out.push_back(size(dim_name, tensor.size(d)));
-            if (out.back().symbol >= 0) input_symbols.push_back(static_cast<std::uint32_t>(out.back().symbol));
+            // (an empty input reads none of its sizes: its every allocation is 0 bytes)
+            if (out.back().symbol >= 0 && tensor.numel() > 0)
+                input_symbols.push_back(static_cast<std::uint32_t>(out.back().symbol));
         }
     }
     return out;
@@ -571,9 +573,9 @@ Traced template_trace(const PlanRequest& request) {
         out.plans = plans_of(drafts);
         try {
             out.variant = PlanVariant::compile(trace, std::move(drafts));
-            // C2: an input's declared sizes the template never reads mean the trace built that input at plain
-            // sizes (fb::meta_like where fb::meta_input was meant): one job's sizes served to every job of the
-            // key. Refused, so the key is served by exact traces. (A family size that an op does not read is
+            // C2: an input's declared sizes the template never reads (its own storage aside) mean the trace
+            // built that input at plain sizes (fb::meta_like where fb::meta_input was meant) or read them as
+            // plain numbers past it: one job's sizes served to every job of the key. Refused, so the key is served by exact traces. (A family size that an op does not read is
             // not refused: the image templates share one op's template across such a size's values on purpose.)
             const auto read = out.variant->read_symbols();
             for (const auto s : request.input_symbols)

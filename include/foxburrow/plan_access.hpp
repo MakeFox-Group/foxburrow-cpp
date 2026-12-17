@@ -177,8 +177,8 @@ void count_forwards(const Dim& forwards);
 void register_work_use();
 // Registers the "topk" operator use (fb::topk), with the other kinds.
 void register_topk_use();
-// CUB's InclusiveSumByKey temp storage for `items` uint32 values on the card (reduction_plan.cu): PyTorch's
-// multi-block topk scans with it twice, while its buffers are live.
+// CUB's InclusiveSumByKey temp storage for `items` uint32 values on the card (torch_cub_sizes.cu, asked of
+// LibTorch's own CCCL): PyTorch's multi-block topk scans with it twice, while its buffers are live.
 std::size_t topk_scan_storage_bytes(std::int64_t items, int cuda_index);
 
 // ---- code a template does not cover ----------------------------------------------------------------------------

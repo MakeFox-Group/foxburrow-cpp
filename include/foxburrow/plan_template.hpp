@@ -94,6 +94,9 @@ struct ProgramSite {               // one allocation of a body
     // The operator that made it in the trace compiled ("aten::conv2d", a use's kind): for diagnostics only,
     // never stored (a variant read from the store has none).
     std::string maker{};
+    // A stage input's own storage (fb::meta_input): read_symbols does not count its size as a read. Known
+    // only right after compiling (never stored), where C2 asks.
+    bool input = false;
 };
 
 // Where an allocation freed by a Free is, relative to the free (§5.2a's "lined up" rule, generalised):
@@ -189,7 +192,8 @@ public:
     std::size_t traced_nonzero_allocations() const noexcept { return traced_nonzero_; }
 
     // Per symbol: whether anything the template consumes reads it (an allocation's size, a repeat count, an
-    // operator's geometry, a plan field, a guard kept). A symbol it never reads is one its plans do not depend on.
+    // operator's geometry, a plan field, a guard kept), a stage input's own storage aside (made at the
+    // input's sizes, it does not read them). A symbol it never reads is one its plans do not depend on.
     std::vector<bool> read_symbols() const;
 
     // R3's entries (§4): the division nodes and loops whose facts a job's signature records.

@@ -756,12 +756,22 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     key.flag("stream_always", force_streamed).count("prefetch_depth", maximum_depth)
        .flag("prefetch_forced", runtime_tuning().prefetch_depth_override > 0);
     // The sampling loop's structure: the sampler and schedule pick the sigmas (their count is the loop's), the
-    // feature cache its rails. Steps are a key field, as H3's: the first and last steps and the cache rails
-    // differ, so the loop is not one repeated body.
+    // feature cache its rails. The step count is a SYMBOL where the step loop's passes follow only their
+    // places from the loop's ends (the first steps' warm-up in its head, the zero last sigma in its tail,
+    // DeepCache's alternation an exact loop, which a template answers at its one count): one template for
+    // every step count. It stays a key field where a pass's behaviour follows the step count itself: a
+    // scheduled prompt's switch step, img2img's and the hires pass's truncated schedule, and DDIM's own
+    // discretisation (its pass count is not the step count).
     key.flag("hires", hires);
-    key.choice("sampler", to_string(parse_sampler(request.sampler).value_or(Sampler::EulerA)));
+    const auto sampler = parse_sampler(request.sampler).value_or(Sampler::EulerA);
+    key.choice("sampler", to_string(sampler));
     key.choice("scheduler", to_string(parse_scheduler(request.scheduler).value_or(SigmaScheduler::Karras)));
-    key.count("steps", request.steps).count("hires_steps", request.hires_steps);
+    const bool advanced = generate_needs_advanced_cond(request);
+    const bool steps_symbol = !hires && !advanced && request.init_image.empty() && sampler != Sampler::DDIM;
+    std::optional<plan::PlanSize> steps_size;
+    if (steps_symbol) steps_size = plan_request.size("steps", request.steps);
+    else key.count("steps", request.steps);
+    key.count("hires_steps", request.hires_steps);
     key.count("hires_denoise", std::bit_cast<std::int32_t>(request.hires_denoise));
     key.count("hires_upscale", std::bit_cast<std::int32_t>(request.hires_upscale));
     key.count("cache_interval", std::max(1, request.cache_interval))
@@ -791,7 +801,6 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             (void)plan_request.tensor(role + ".pooled", found->second.pooled, {0, 1});
         }
         key.count("prompts", static_cast<std::int64_t>(conditioning.by_text.size()));
-        const bool advanced = generate_needs_advanced_cond(request);
         key.flag("advanced_prompt", advanced);
         if (advanced) key_sdxl_prompt_structure(key, request, conditioning);
     }
@@ -846,7 +855,11 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             }
             const plan::Shape latent_hw{plan::floordiv(height_size.in(symbols), 8),
                                         plan::floordiv(width_size.in(symbols), 8)};
-            return [&, model_ptr = &model, input, traced_request, latent_hw] {
+            const auto steps = steps_size ? steps_size->in(symbols) : plan::Dim(request.steps);
+            return [&, model_ptr = &model, input, traced_request, latent_hw, steps] {
+                // (the step loop's count: the steps symbol, when it is one)
+                std::optional<fb::PlanRepeatCount> steps_count;
+                if (steps_size) steps_count.emplace("sampler_steps", steps);
                 return std::vector<torch::Tensor>{sdxl_denoise_metadata_forward(prepared, traced_request,
                     conditioning, *model_ptr, hires, width, height, input, tokenizer, latent_hw)};
             };
@@ -880,7 +893,11 @@ std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeig
     const bool zsnr = first.zsnr < 0 ? prepared.checkpoint->ztsnr : first.zsnr != 0;
     key.flag("v_pred", v_pred).flag("zsnr", zsnr);
     key.choice("scheduler", to_string(parse_scheduler(first.scheduler).value_or(SigmaScheduler::Karras)));
-    key.count("steps", hires && first.hires_steps > 0 ? first.hires_steps : first.steps);
+    // (the steps a symbol on the base pass, as the single job's denoise has them: the full schedule's loop;
+    //  the hires pass's truncated schedule keeps them a key field)
+    std::optional<plan::PlanSize> steps_size;
+    if (hires) key.count("steps", first.hires_steps > 0 ? first.hires_steps : first.steps);
+    else steps_size = plan_request.size("steps", first.steps);
     if (hires) key.count("hires_denoise", std::bit_cast<std::int32_t>(first.hires_denoise));
     key.count("members", static_cast<std::int64_t>(members.size()));
     int chunks = 1;
@@ -927,7 +944,11 @@ std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeig
             } else {
                 latent_hw = {plan::floordiv(height_size->in(symbols), 8), plan::floordiv(width_size->in(symbols), 8)};
             }
-            return [&, model_ptr = &model, latents, latent_hw] {
+            const auto steps = steps_size ? steps_size->in(symbols) : plan::Dim(first.steps);
+            return [&, model_ptr = &model, latents, latent_hw, steps] {
+                // (the step loop's count: the steps symbol, when it is one)
+                std::optional<fb::PlanRepeatCount> steps_count;
+                if (steps_size) steps_count.emplace("sampler_steps", steps);
                 // The cohort's run itself, on Meta: each member's request with the checkpoint's markers resolved
                 // (a Meta pipeline has no checkpoint to detect them from).
                 SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, tokenizer);

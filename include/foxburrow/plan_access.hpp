@@ -200,6 +200,26 @@ enum class RepeatPasses { Kept, InPlace };
 void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
                  RepeatPasses kind = RepeatPasses::Kept);
 void plan_region(const std::string& name, const std::function<void()>& body);
+// A repeat's count as a symbol (§7: steps are a symbol, not a key field): inside the scope, an fb::plan_repeat
+// named `name` takes `count` (a symbol, or a formula of symbols) as its count. Its traced value must equal the
+// loop's own count, or the trace fails (exact tier, its reason counted): a loop the key builder counted wrong
+// never takes the symbol silently. The innermost binding of a name wins. Outside a trace, nothing.
+class PlanRepeatCount {
+public:
+    PlanRepeatCount(std::string name, Dim count);
+    ~PlanRepeatCount();
+    PlanRepeatCount(const PlanRepeatCount&) = delete;
+    PlanRepeatCount& operator=(const PlanRepeatCount&) = delete;
+    const std::string& name() const noexcept { return name_; }
+    const Dim& count() const noexcept { return count_; }
+    const PlanRepeatCount* outer() const noexcept { return outer_; }
+    static const PlanRepeatCount* innermost() noexcept;
+
+private:
+    std::string name_;
+    Dim count_;
+    const PlanRepeatCount* outer_;
+};
 // Runs body(start, length) over [0, total) in pieces of `chunk` (the last piece the remainder), as a repeat:
 // the middle pieces are identical, the last piece's start and length are formulas in the piece count.
 // `chunk` may itself be a formula (a piece size that follows the job's sizes).

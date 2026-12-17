@@ -674,6 +674,24 @@ Rules for this list (owner, 2026-12-16):
   to every family; (3) only if (2) leaves too much: step skipping sound by construction (each sampler
   step split into decide(i), its scalar choices, and run(i, choices), so the class IS the code's own
   decisions, gated on a denoise proven per-step uniform), with check traces recording every pass.
+  (1) DONE in code (12-17): fb::PlanRepeatCount (plan_access.hpp) binds a named repeat's count to a symbol;
+  plan_repeat takes it when its traced value equals the loop's own count, and otherwise FAILS the trace
+  (exact tier, the reason counted), so a wrongly counted loop never takes a symbol silently. SDXL's denoise
+  declares "steps" a symbol (plan_request.size) and binds "sampler_steps" to it in its trace, except where a
+  pass's behaviour follows the step count itself: the hires pass and img2img (a truncated schedule), a
+  scheduled or composable prompt (its switch step), DDIM (its own discretisation: range(0, 1000, 1000 //
+  steps) gives a pass count that is not the step count). The cohort's base pass alike. What keeps it sound:
+  passes whose behaviour follows their place from the loop's start or end fall in its head or tail (decide()
+  proves them per trace; UniPC's warm-up orders and lower_order_final ramp are both); a pattern inside the
+  middle (DeepCache) makes the loop exact, whose count_lo = count_hi pins the template to the traced count;
+  R3 verifies 8 step counts and the asked count inside the verified range before a template answers alone.
+  Sigmas live on the CPU (build_sigmas_for_sampler(..., kCPU)), so no device allocation follows the count.
+  Kept as key fields, with the reason: MOSS (its CFG interval guides a fraction band of the steps, which
+  moves with the count: denoise_forwards), H3 (FBCache's warm-up and final rails, its zero-sigma pattern
+  keyed per position), LTX (its per-step branch pattern keyed per position: sample_dit), Anima (its steps
+  keyed with its prompt schedules: to examine whether a plain prompt's steps can be a symbol).
+  TEST (round 9): SDXL keys at 20, 25 and 30 steps share one template (keys count), verify traces stop
+  after 8 step counts; 0 discards.
 
 #### B. Keys marked exact-only (each a lost template)
 

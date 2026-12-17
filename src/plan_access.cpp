@@ -599,10 +599,34 @@ at::Tensor matmul(const at::Tensor& a, const at::Tensor& b) {
 
 // ---- loops and regions -------------------------------------------------------------------------------------
 
-void plan_repeat(const std::string& name, const Dim& count, const std::function<void(std::int64_t)>& body,
+namespace {
+thread_local const PlanRepeatCount* repeat_counts = nullptr;
+}  // namespace
+
+PlanRepeatCount::PlanRepeatCount(std::string name, Dim count)
+    : name_(std::move(name)), count_(std::move(count)), outer_(repeat_counts) {
+    repeat_counts = this;
+}
+
+PlanRepeatCount::~PlanRepeatCount() { repeat_counts = outer_; }
+
+const PlanRepeatCount* PlanRepeatCount::innermost() noexcept { return repeat_counts; }
+
+void plan_repeat(const std::string& name, const Dim& loop_count, const std::function<void(std::int64_t)>& body,
                  RepeatPasses kind) {
-    const auto passes = count.traced_value();
+    const auto passes = loop_count.traced_value();
     auto* trace = PlanTrace::active();
+    // (a count bound to a symbol: PlanRepeatCount)
+    Dim count = loop_count;
+    if (trace)
+        for (auto* bound = PlanRepeatCount::innermost(); bound; bound = bound->outer()) {
+            if (bound->name() != name) continue;
+            if (bound->count().traced_value() == passes) count = bound->count();
+            else
+                trace->fail("plan: repeat " + name + " runs " + std::to_string(passes) +
+                            " passes, its bound count is " + std::to_string(bound->count().traced_value()));
+            break;
+        }
     // In-place passes with a pooled Meta trace to compare: once two middle passes in a row leave the Meta pool
     // as they found it, every middle pass after them repeats it, so their work is counted and they are not run
     // (§5.2a; exact, `qfix`). One rule for an exact plan and a recording trace, so both tiers count the same

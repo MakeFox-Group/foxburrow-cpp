@@ -8,6 +8,8 @@
 // evaluation order IS the storage order). Correctness never depends on simplification: normalisation exists
 // for compactness and for recognising equal guards.
 
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -148,7 +150,12 @@ private:
     std::vector<ExprId> args_;
     std::vector<SymbolInfo> symbols_;
     std::vector<AtomRef> atoms_;
-    std::unordered_map<Key, ExprId, KeyHash> interned_;
+    // (open addressing: interning runs for every allocation and size a trace records, and the node-based
+    //  std::unordered_map's pointer chasing was 2.3% of a burrow's CPU in a plan round, glucose 12-17; the
+    //  atoms by index, where a linear search made the compiler's atom lookups quadratic, 0.9%)
+    struct AtomHash { std::size_t operator()(const AtomRef&) const noexcept; };
+    boost::unordered_flat_map<AtomRef, std::uint32_t, AtomHash> atom_index_;
+    boost::unordered_flat_map<Key, ExprId, KeyHash> interned_;
     mutable std::vector<Range> ranges_;        // analyzer caches, grown lazily
     mutable std::vector<Modular> modulars_;
 };

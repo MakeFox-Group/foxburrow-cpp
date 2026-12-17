@@ -122,11 +122,17 @@ ExprId ExprPool::symbol(std::uint32_t index) {
     return intern(ExprOp::Symbol, index, {});
 }
 
+std::size_t ExprPool::AtomHash::operator()(const AtomRef& ref) const noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ULL ^ static_cast<std::uint64_t>(ref.kind);
+    h = (h ^ ref.body) * 0x100000001b3ULL;
+    h = (h ^ ref.index) * 0x100000001b3ULL;
+    return static_cast<std::size_t>(h);
+}
+
 ExprId ExprPool::atom(AtomRef ref) {
-    std::size_t index = 0;
-    for (; index < atoms_.size() && !(atoms_[index] == ref); ++index) {}
-    if (index == atoms_.size()) atoms_.push_back(ref);
-    return intern(ExprOp::Atom, static_cast<std::int64_t>(index), {});
+    const auto [it, added] = atom_index_.try_emplace(ref, static_cast<std::uint32_t>(atoms_.size()));
+    if (added) atoms_.push_back(ref);
+    return intern(ExprOp::Atom, static_cast<std::int64_t>(it->second), {});
 }
 
 std::pair<std::int64_t, ExprId> ExprPool::split_coefficient(ExprId id) {
@@ -552,6 +558,9 @@ void ExprPool::restore(std::vector<SymbolInfo> symbols, std::vector<AtomRef> ato
     }
     symbols_ = std::move(symbols);
     atoms_ = std::move(atoms);
+    atom_index_.clear();
+    for (std::size_t i = 0; i < atoms_.size(); ++i)
+        atom_index_.try_emplace(atoms_[i], static_cast<std::uint32_t>(i));
     nodes_ = std::move(nodes);
     args_ = std::move(args);
     interned_.clear();

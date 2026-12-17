@@ -9,7 +9,9 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
        allocations and frees, a free written as the age of what it frees), and whether each is balanced
        (live bytes equal at every repetition's start), as plan_repeat requires.
 
-  qc   Prediction at an unseen size: within traces of one op and one structure, each allocation's tensor
+  qc   Prediction at an unseen size: within traces of one op and one folded structure (folded(): every loop
+       and tile grid folded to its first, one middle and last pass, so traces of any count compare), each
+       allocation's tensor
        (from qa's attribution) has its dimensions fitted as formulas of the job's sizes on all sizes but
        one; the held-out size's allocations are predicted, the engine's Meta allocator (lora.cpp: 512
        alignment, best-fit graph-pool slots when the trace has a pool) is replayed on them, and the
@@ -94,11 +96,12 @@ def workspace_allocations(trace):
             stack.append(e[1]); marked = marked or e[1] == "fb::workspace"
         elif e[0] == "end" and stack: stack.pop()
         elif e[0] == "a" and "fb::workspace" in stack: out.add(e[3])
+    unmarked = False
     if not marked and not _warned_unmarked:
         maker = {e[3]: trace.allocs[n][1] for n, e in enumerate(e for e in trace.events if e[0] == "a")}
         unmarked = any(len(sizes) == 1 and item == 1 and maker.get(k) == "aten::empty"
                        for k, (sizes, item) in tensor_of_each_allocation(trace).items())
-    if not marked and not _warned_unmarked and unmarked:
+    if unmarked:
         # (1-D byte buffers and no record: the trace may predate the record, and its library workspaces be
         #  fitted as formulas -- or they are formula buffers of that shape, which is right)
         _warned_unmarked.append(True)
@@ -143,8 +146,9 @@ def qa():
         print(f"{op} | {tied} | {untied} ({100 * untied / max(1, tied + untied):.2f}%) | {worst}")
 
 def token_keys(trace):
-    """-> (one structural key an event: the operator's name, "/" an end, "A" an allocation, "F<n>" the free of
-    the allocation n back; live charged bytes before each event, and after the last)"""
+    """-> (keys, live): one structural key per event (an operator's name; "/" for an end; "A" for an
+    allocation; "F<n>" for the free of the allocation made n allocations earlier), and the live charged bytes
+    before each event plus after the last."""
     keys, live, before, made, charged = [], 0, [], 0, {}
     for e in trace.events:
         before.append(live)
@@ -164,40 +168,92 @@ def tokens_and_live(trace):
     ids = {}
     return [ids.setdefault(key, len(ids)) for key in keys], before
 
-_folded = {}
+_folded = {}   # id(trace) -> (trace, result): the trace is held, so its id is never reused meanwhile
 def folded(trace):
-    """-> (signature, {allocation number: key}): the trace's structure with every tandem repeat (repeats(), the
-    innermost inside each kept pass too) folded to its first pass, one middle pass and its last pass (two
-    passes stay two: the template's cases 2, 3 and 4-or-more, §5.2a), and each allocation keyed by its place
-    in that folded structure; every later middle pass's allocations take the first middle pass's keys. Traces
-    of different tile counts (a tiled decode's grid, per axis) or loop counts then share a signature and line
-    up allocation by allocation (Remaining work 3)."""
-    if id(trace) in _folded: return _folded[id(trace)]
+    """-> (signature, {allocation number: key}): the trace's structure with every tandem repeat (repeats())
+    folded to its first pass, one middle pass and its last pass (two passes stay two: the template's cases 2,
+    3 and 4-or-more, §5.2a), and each allocation keyed by its place in that folded structure; the later middle
+    passes' allocations take the first middle pass's keys. Folded in rounds until a round folds nothing: a
+    2-D grid whose row period repeats() misses (its candidates are the commonest gaps, where the column period
+    dominates) has its columns folded first, after which its rows are identical and fold in the next round.
+    Traces of different tile counts (a tiled decode's grid, per axis) or loop counts then share a signature
+    and line up allocation by allocation (Remaining work 3)."""
+    if id(trace) in _folded: return _folded[id(trace)][1]
     keys, _ = token_keys(trace)
     ids = {}
     tokens = [ids.setdefault(key, len(ids)) for key in keys]
     rep = list(range(len(tokens)))
-    def visit(lo, hi):
-        if hi - lo < 64: return                       # (repeats() needs 4 k-grams)
-        for start, L, c in repeats(tokens[lo:hi]):
-            s0 = lo + start
-            if c >= 3:
-                for j in range(2, c - 1):             # the later middle passes onto the first middle pass
-                    for o in range(L): rep[s0 + j * L + o] = s0 + L + o
-                kept = (s0, s0 + L, s0 + (c - 1) * L)
-            else:
-                kept = tuple(s0 + j * L for j in range(c))
-            for p in kept: visit(p, p + L)
-    visit(0, len(tokens))
+    alive = list(range(len(tokens)))      # (the original indices still in the folded stream)
+    while True:
+        stream = [tokens[i] for i in alive]
+        drop = set()
+        def visit(lo, hi):
+            if hi - lo < 64: return                   # (repeats() needs 4 k-grams)
+            for start, L, c in repeats(stream[lo:hi]):
+                s0 = lo + start
+                if c >= 3:
+                    for j in range(2, c - 1):         # the later middle passes onto the first middle pass
+                        for o in range(L):
+                            rep[alive[s0 + j * L + o]] = alive[s0 + L + o]; drop.add(s0 + j * L + o)
+                    kept = (s0, s0 + L, s0 + (c - 1) * L)
+                else:
+                    kept = tuple(s0 + j * L for j in range(c))
+                for p in kept: visit(p, p + L)
+        visit(0, len(stream))
+        if not drop: break
+        alive = [i for p, i in enumerate(alive) if p not in drop]
     def find(i):
         while rep[i] != i: i = rep[i]
         return i
-    canon = [find(i) for i in range(len(tokens))]
-    place = {i: n for n, i in enumerate(i for i in range(len(tokens)) if canon[i] == i)}
-    signature = hashlib.blake2b("\x1f".join(keys[i] for i in place).encode(), digest_size=8).hexdigest()
-    key_of = {e[3]: place[canon[i]] for i, e in enumerate(trace.events) if e[0] == "a"}
-    _folded[id(trace)] = (signature, key_of)
-    return _folded[id(trace)]
+    place = {i: n for n, i in enumerate(alive)}
+    signature = hashlib.blake2b("\x1f".join(keys[i] for i in alive).encode(), digest_size=8).hexdigest()
+    key_of = {e[3]: place[find(i)] for i, e in enumerate(trace.events) if e[0] == "a"}
+    _folded[id(trace)] = (trace, (signature, key_of))
+    return _folded[id(trace)][1]
+
+def folded_groups(minimum):
+    """-> {(model, card, op, trace position, folded signature): [(symbols, trace)]} over the selected files,
+    each trace at its first symbols; and the (model, card, op, position) whose traces split over more than
+    one signature, with each part's size (printed by the callers: a split shrinks a group unseen)."""
+    groups = collections.defaultdict(list)
+    for path in sorted(trace_dir.glob("*.trace")):
+        op = op_of(path)
+        if only and only not in path.name: continue
+        job = job_of(path)
+        for header, traces in parse(path):
+            for position, t in enumerate(traces):
+                if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
+                groups[(job.get("model", "?"), card_of(path), op, position, folded(t)[0])].append(
+                    (symbols_of(header, job, t), t))
+    parts = collections.defaultdict(list)
+    for key, samples in groups.items():
+        parts[key[:4]].append(len({tuple(sym) for sym, _ in samples}))
+    for where, sizes in sorted(parts.items()):
+        if len(sizes) > 1 and any(n < minimum for n in sizes):
+            print(f"note: {' / '.join(map(str, where))} splits over {len(sizes)} folded structures, sizes "
+                  f"{sorted(sizes, reverse=True)}: parts under {minimum} sizes are not judged")
+    return groups
+
+def keyed(items):
+    """For traces of one folded structure: (key_of, tied, asked, library, varied), each per trace: tied {key:
+    the tensor (qa's rule) of the largest allocation the key stands for}, asked {key: the largest bytes asked},
+    library {keys under an fb::workspace record}, varied {keys whose allocations (a loop's later middle passes)
+    asked different bytes: a size that grows pass by pass, which one formula of the sizes does not hold}."""
+    key_of = [folded(t)[1] for _, t in items]
+    tied, asked, library, varied = [], [], [], []
+    for (_, t), keys in zip(items, key_of):
+        ties, workspaces_of = tensor_of_each_allocation(t), workspace_allocations(t)
+        by_key, sizes_of, lib, var = {}, {}, set(), set()
+        for e in t.events:
+            if e[0] != "a": continue
+            key = keys[e[3]]
+            if key in sizes_of and sizes_of[key] != e[1]: var.add(key)
+            sizes_of[key] = max(sizes_of.get(key, 0), e[1])
+            if e[3] in workspaces_of: lib.add(key)
+            if e[3] in ties and (key not in by_key or nbytes(ties[e[3]]) > nbytes(by_key[key])):
+                by_key[key] = ties[e[3]]
+        tied.append(by_key); asked.append(sizes_of); library.append(lib); varied.append(var)
+    return key_of, tied, asked, library, varied
 
 def repeats(tokens, k=16, periods=48):
     """The outermost tandem repeats of a token stream -> [(start, L, count)], non-overlapping.
@@ -410,18 +466,9 @@ def job_of(path):
     return jobs[int(m[2])] if int(m[2]) < len(jobs) else {}
 
 def qc():
-    import re as _re
-    groups = collections.defaultdict(list)     # (model, card, op, position, signature) -> [(symbols, trace)]
-    for path in sorted(trace_dir.glob("*.trace")):
-        op = op_of(path)
-        if only and only not in path.name: continue
-        job = job_of(path)
-        for header, traces in parse(path):
-            for position, t in enumerate(traces):
-                if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
-                groups[(job.get("model", "?"), card_of(path), op, position, folded(t)[0])].append(
-                    (symbols_of(header, job, t), t))
-    print("model / card / op / trace | sizes | allocations predicted (workspaces from the trace) | peak and pool "
+    groups = folded_groups(5)
+    print("model / card / op / trace | sizes | folded allocations predicted (workspaces from the trace; varied: "
+          "a loop's passes asked different bytes, predicted at the largest) | peak and pool "
           "predicted - traced, MiB, per held-out size (never under, at most 32 over is the bar; under "
           f"{VERDICT_SIZES} sizes the verdict is indicative only)")
     verdict = collections.Counter()
@@ -430,22 +477,9 @@ def qc():
         for sym, t in samples: distinct.setdefault(tuple(sym), t)
         if len(distinct) < 5: continue          # (with fewer, a held-out fit has too few points to mean anything)
         items = list(distinct.items())
-        # Each trace's allocations by folded key (folded()): its tensor and its bytes, the largest of the
-        # allocations a key stands for (the later middle passes), so a fit is never under any of them.
-        key_of = [folded(t)[1] for _, t in items]
-        tied, asked, library = [], [], []
-        for (_, t), keys in zip(items, key_of):
-            ties, sizes_of, lib = tensor_of_each_allocation(t), {}, set()
-            by_key = {}
-            workspaces_of = workspace_allocations(t)
-            for e in t.events:
-                if e[0] != "a": continue
-                key = keys[e[3]]
-                sizes_of[key] = max(sizes_of.get(key, 0), e[1])
-                if e[3] in workspaces_of: lib.add(key)
-                if e[3] in ties and (key not in by_key or nbytes(ties[e[3]]) > nbytes(by_key[key])):
-                    by_key[key] = ties[e[3]]
-            tied.append(by_key); asked.append(sizes_of); library.append(lib)
+        # Each trace's allocations by folded key: its tensor and its bytes, the largest of the allocations a key
+        # stands for (a loop's later middle passes), so a fit is never under any of them.
+        key_of, tied, asked, library, varied = keyed(items)
         numbers = sorted(asked[0])
         results, predicted_all, total_all, workspaces = [], 0, 0, 0
         tier = "" if len(items) >= VERDICT_SIZES else "indicative "
@@ -489,23 +523,14 @@ def qc():
             under = peak < t_h.peak or (t_h.pool and pool < t_h.pool)          # zero tolerance: one byte is under
             verdict[tier + ("under" if under else "over32" if max(delta, pool_delta) > 32 else "ok")] += 1
         print(f"{model} / {card} / {op} / {position} | {len(items)} | {predicted_all}/{total_all} "
-              f"({workspaces} workspaces) | {' '.join(results)}")
+              f"({workspaces} workspaces, {len(set().union(*varied))} varied) | {' '.join(results)}")
     print("held-out predictions:", dict(verdict))
 
 def qb():
-    """Q-B: within each structure (one op, one trace position, one structure) seen at >= 4 sizes, is every
-    dimension of every allocation's tensor a formula of the sizes (fit_value on ALL sizes)?"""
-    import re as _re
-    groups = collections.defaultdict(list)
-    for path in sorted(trace_dir.glob("*.trace")):
-        op = op_of(path)
-        if only and only not in path.name: continue
-        job = job_of(path)
-        for header, traces in parse(path):
-            for position, t in enumerate(traces):
-                if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
-                groups[(job.get("model", "?"), card_of(path), op, position, t.signature)].append(
-                    (symbols_of(header, job, t), t))
+    """Q-B: within each folded structure (one op, one trace position; folded(): loops and tile grids of any
+    count) seen at >= 4 sizes, is every dimension of every allocation's tensor a formula of the sizes
+    (fit_value on ALL sizes)? Keys whose loop passes asked different bytes are counted apart (varied)."""
+    groups = folded_groups(4)
     totals = collections.defaultdict(lambda: [0, 0, 0, collections.Counter()])
     for (model, card, op, position, _), samples in groups.items():
         distinct = {}
@@ -513,14 +538,15 @@ def qb():
         if len(distinct) < 4: continue
         items = list(distinct.items())
         xs = [list(k) for k, _ in items]
-        tied = [tensor_of_each_allocation(t) for _, t in items]
-        library = workspace_allocations(items[0][1])
-        numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
+        key_of, tied, asked, library, varied = keyed(items)
+        any_varied = set().union(*varied)
         memo, row = {}, totals[op]
         row[2] += 1
-        for k in numbers:
-            if k in library:
+        for k in sorted(asked[0]):
+            if k in library[0]:
                 row[3]["(a library workspace: from the prepared operator, §5.5)"] += 1; row[0] += 1; continue
+            if k in any_varied:
+                row[3]["(varied: a loop's passes asked different bytes)"] += 1; row[1] += 1; continue
             if not all(k in td for td in tied) or len({len(td[k][0]) for td in tied}) != 1:
                 row[1] += 1; row[3]["(no common tensor rank)"] += 1; continue
             ok = True
@@ -528,10 +554,10 @@ def qb():
                 ys = tuple(td[k][0][d] for td in tied)
                 if ys not in memo: memo[ys] = fit_value(xs, list(ys)) is not None
                 if not memo[ys]:
-                    maker = next((a[1] for a in [items[0][1].allocs[numbers.index(k)]]), "?")
-                    ok = False; row[3][f"{maker} {str(ys)[:70]}"] += 1; break
+                    ok = False; row[3][f"key {k} {str(ys)[:70]}"] += 1; break
             row[0 if ok else 1] += 1
-    print("op | structures at >= 4 sizes | allocations whose every dimension is a formula | not | commonest unfitted value lists")
+    print("op | folded structures at >= 4 sizes | folded allocations whose every dimension is a formula | not | "
+          "commonest unfitted value lists")
     for op, (good, bad, n, worst) in sorted(totals.items()):
         print(f"{op} | {n} | {good} | {bad} ({100 * bad / max(1, good + bad):.2f}%) | {worst.most_common(3)}")
 

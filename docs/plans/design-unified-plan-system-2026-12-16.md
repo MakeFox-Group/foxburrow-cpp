@@ -1008,6 +1008,16 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    fits per key (the largest of the allocations a key stands for, so never under any of them), then expands
    the prediction back over the held-out trace's own tile count and replays it. Traces of different tile or
    loop counts now compare. Measured with the new traces.
+   AUDIT 13 (12-17, Sonnet; 0c27761b): no HIGH. Fixed (MEDIUM): the fold now runs in rounds until one folds
+   nothing, so a grid whose row period repeats() misses (its candidates are the commonest gaps, where the
+   column period dominates) folds its columns first and its then-identical rows next, and every trace of
+   one grid reaches the same form; keys whose aliased loop passes asked different bytes are counted
+   (`varied`, a size growing pass by pass that one formula of the sizes does not hold; qc predicts them at
+   the largest, qb counts them apart); qb moved onto the folded keys (one grouping, folded_groups, and one
+   per-key aggregation, keyed, shared with qc), so Q-B and Q-C judge the same populations; a (model, card,
+   op, position) whose traces split over several folded structures is printed. (LOW/NIT) the memo holds
+   its traces (no id reuse); the warning's flag always defined; headers say folded allocations;
+   docstrings.
 4. **Video lengths:** prod uses four length classes (121, 241, 361, 481 frames; 361 is never traced yet).
    Trace H3 and LTX at all four at 8 or more sizes each, plus four more lengths of the model's `8k + 1` form
    (e.g. 49, 81, 161, 201) so a held-out length has 8 lengths behind it; predict each held-out length.

@@ -21,6 +21,7 @@
 #include "foxburrow/h3_veda.hpp"          // Veda sparse attention: per-denoise setup
 #include "foxburrow/h3_latent_upscaler.hpp"   // the two-pass path's 2x latent upscaler
 #include "foxburrow/sage_attention.hpp"   // sage_fp8_supported: the sparse kernel's card requirement
+#include "foxburrow/plan_access.hpp"   // plan_repeat: the step loop
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/noise_blend.hpp"   // make_job_generator: the seeded noise between sampler steps
 #include "foxburrow/stage_bus.hpp"
@@ -870,7 +871,11 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     } else {
         torch::Tensor old_den_v, old_den_a;
         double old_sigma_down = 0.0;
-        for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
+        // (the step loop as a plan repeat, as sampler.cpp's: a template stores the steps once and replays a settled
+        //  middle once; every pass runs here)
+        const auto passes = std::max<std::int64_t>(0, static_cast<std::int64_t>(sig.size()) - 1);
+        fb::plan_repeat("sampler_steps", foxburrow::plan::Dim(passes), [&](std::int64_t pass) {
+            const auto i = static_cast<std::size_t>(pass);
             auto [v_v, v_a] = velocity(x_v, x_a, sig[i], static_cast<int>(i));
             const double s_i = sig[i], s_dn = sig[i + 1];
             torch::Tensor den_v, den_a;
@@ -889,7 +894,7 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
                 if (!audio_kept) x_a = eh * x_a + h * (b1 * den_a + b2 * old_den_a);
             }
             old_den_v = den_v; old_den_a = den_a; old_sigma_down = s_dn;
-        }
+        });
     }
     if (audio_scale != 1.0) x_a = x_a / audio_scale;
     return {x_v, x_a};

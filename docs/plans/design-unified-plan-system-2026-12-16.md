@@ -575,6 +575,13 @@ Rules for this list (owner, 2026-12-16):
   is unchanged (no trace: every pass runs; `continue` became `return` in the lambda bodies).
   TEST (next build): target_steps (8 SDXL jobs, 20-30 steps, Euler A, DPM++ 2M, DPM++ 2S a, DDIM, Heun)
   for templates compiled with a middle, the evaluation time at prod step counts, and 0 discards.
+  AUDIT 24 (57ec2438): no HIGH. LOW fixed: three step loops were left flat: UniPC's (sampler.cpp; steps
+  from 1, a history of up to three model outputs), LTX's own (ltx_pipeline.cpp, FBCache's step set per
+  pass) and H3's hand-written Euler / RES 2M (minimax_h3_pipeline.cpp): now repeats alike, so every
+  sampler step loop in the engine is one. Correction: a 30-step template replays the head (at most 4), two
+  middle passes and the tail (at most 4): 4-10 passes. Watched: inner repeats nested in a step loop share
+  one structural position, so a pin on one step's inner loop pins it for every step (a pinned Kept loop is
+  exact; only a pinned loop with skipped passes is refused, and only InPlace loops skip).
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -1141,7 +1141,10 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
         const int refine_steps = two_stage ? static_cast<int>(ltx_refine_sigmas().size()) - 1 : 0;
         const int steps_before = refining ? req.steps : 0;
         const int steps_total = (refining ? req.steps : steps) + refine_steps;
-        for (int i = 0; i < steps; ++i) {
+        // (the step loop as a plan repeat, as sampler.cpp's: a template stores the steps once and replays a settled
+        //  middle once; every pass runs here)
+        fb::plan_repeat("sampler_steps", foxburrow::plan::Dim(steps), [&](std::int64_t pass) {
+            const int i = static_cast<int>(pass);
             // Per-step progress AND the cancellation poll (report_step does both
             // -- see progress.cpp). Without this a cancelled LTX job kept its GPU
             // lane until every step finished.
@@ -1185,7 +1188,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
                     x = den0 * a0.alpha_t + d0 * a0.sigma_down;
                     if (a0.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a0.alpha_t * a0.sigma_up);
                 }
-                continue;
+                return;
             }
             // One batched forward covering both branches when CFG is on.
             auto xb  = do_cfg ? torch::cat({x_in, x_in}, 0) : x_in;
@@ -1237,7 +1240,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
                 x = den * a.alpha_t + d * a.sigma_down;
                 if (a.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);
             }
-        }
+        });
         if (fbcache_.active)
             spdlog::info("[ltx] fbcache: skipped {}/{} steps ({}% of the stack avoided)",
                          fbcache_.skipped, steps,

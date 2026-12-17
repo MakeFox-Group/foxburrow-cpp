@@ -1177,7 +1177,9 @@ torch::Tensor sample_unipc(
     sigma_hist.push_back(sigma0);
     x = vp_of(sigma0).first * x;   // VE → VP: x_vp = alpha(sigma0) · x_ve
 
-    for (int64_t step = 1; step <= N; ++step) {
+    // (the step loop as a plan repeat, as the samplers above; its steps count from 1)
+    fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t pass) {
+        const std::int64_t step = pass + 1;
         const double sigma_t = sig_cpu[step].item<double>();
         const bool terminal  = (sigma_t <= 0.0);
 
@@ -1209,7 +1211,7 @@ torch::Tensor sample_unipc(
                 sigma_hist.erase(sigma_hist.begin());
             }
         }
-    }
+    });
     return x;
 }
 

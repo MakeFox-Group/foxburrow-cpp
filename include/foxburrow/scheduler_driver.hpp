@@ -314,7 +314,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;
     // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.
     bool start_plan_worker_locked(std::size_t limit);
-    // A background replay is queued and may run now (plan_mu_ held): plan_background_running_.
+    // A background replay is queued and may run now (plan_mu_ held): plan_limit_.
     bool background_may_run_locked() const;
     std::uint64_t            plan_task_serial_ = 0;   // under plan_mu_
     std::mutex               plan_mu_;        // a leaf: nothing else is taken under it
@@ -329,9 +329,8 @@ private:
     // plan_queue_ is empty, so no replay placement waits for is ever queued behind one, in this pass or a later
     // one. Moved to plan_queue_ by the pass that finds its card taking the job.
     std::deque<PlanTask>     plan_background_queue_;
-    // Background replays running, and the thread limit the last pass set (both under plan_mu_). At most
-    // plan_limit_ - 1 run at once, so one worker is always left for the replays placement waits for.
-    std::size_t              plan_background_running_ = 0;
+    // The thread limit the last pass set (under plan_mu_): a background replay starts only while one more busy
+    // worker leaves a thread under it, for the replays placement waits for.
     std::size_t              plan_limit_ = 2;
     // The workers: started by the tick when a replay would otherwise wait for
     // a thread, gone again after half a minute without work (a thread that

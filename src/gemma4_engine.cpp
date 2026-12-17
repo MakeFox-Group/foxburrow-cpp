@@ -1938,8 +1938,9 @@ void Engine::run_largest_steps() {
     run(T, fewest, prompt_lane_);
     run(T, std::max(fewest, std::min<std::int64_t>(config_.slots, T)), prompt_lane_);
     // Decodes past the largest graph run eagerly, every slot at once at most: one row each, and every slot
-    // at its most rows (kMaxDecodeRows: a draft or forced tokens), which forms prompt keys and takes the
-    // grouped experts on the decode lane.
+    // at its most rows (kMaxDecodeRows), which forms prompt keys and takes the grouped experts on the decode
+    // lane. One row sampled a part, as there: an eager step is never drafted (a draft's room is the largest
+    // graph's rows less the step's, none past it), so its extra rows are forced tokens, read and not drawn.
     if (graphs_.empty() || graphs_.back()->batch < config_.slots) run(config_.slots, config_.slots, decode_lane_);
     if (graphs_.empty() || graphs_.back()->batch < config_.slots * kMaxDecodeRows)
         run(config_.slots * kMaxDecodeRows, config_.slots, decode_lane_);

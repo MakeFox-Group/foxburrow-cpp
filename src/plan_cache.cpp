@@ -835,7 +835,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         // verification; a plan worker's build is what answers otherwise, Stage::resource_plans_for_inputs)
         if (!answer) return unbuilt(request, memo_key, log, generation, cache.unshared(memo_key));
         log("memo");
-        return finished(request, std::move(*answer));
+        return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});
     }
     std::size_t variants_seen = 0;
     if (!answer) {
@@ -968,7 +968,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     }
     if (used && request.memoize) cache.remember(memo_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");
-    return finished(request, std::move(*answer), AnswerKind{generation, answer_traced && !used});
+    return finished(request, std::move(*answer), AnswerKind{generation, answer_traced});   // (false for a variant's)
 }
 
 }  // namespace foxburrow::plan

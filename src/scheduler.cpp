@@ -694,8 +694,13 @@ PlacementDecision Scheduler::place(const Stage& stage,
             if (plans.read) plans.read(card.cuda_index());
             return read;
         } catch (const PlanNotBuilt& missing) {
-            spdlog::info("[placement] stage={} cuda={}: built plan not remembered, rebuilt by a plan worker: {}",
-                         stage.id(), card.cuda_index(), missing.what());
+            // (an unshared key repeats every pass for a composite, which never reads one: said at debug)
+            if (missing.unshared)
+                spdlog::debug("[placement] stage={} cuda={}: an unshared key not in this build's book: {}",
+                              stage.id(), card.cuda_index(), missing.what());
+            else
+                spdlog::info("[placement] stage={} cuda={}: built plan not remembered, rebuilt by a plan worker: {}",
+                             stage.id(), card.cuda_index(), missing.what());
             plans.missed(card.cuda_index(), missing);
             return {};
         }

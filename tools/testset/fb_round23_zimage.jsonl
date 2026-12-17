@@ -1,0 +1,2 @@
+{"_case": "ladder", "cfg": 1.0, "height": 512, "kind": "generate", "model": "z_image_turbo_bf16", "prompt": "a red fox walking through tall grass at dusk, soft wind, warm", "sampler": "Euler A", "seed": 700085, "steps": 2, "width": 512}
+{"_case": "ladder", "cfg": 1.0, "height": 768, "kind": "generate", "model": "z_image_turbo_bf16", "prompt": "a red fox walking through tall grass at dusk, soft wind, warm", "sampler": "Euler A", "seed": 700086, "steps": 2, "width": 640}

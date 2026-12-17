@@ -406,6 +406,16 @@ Rules for this list (owner, 2026-12-16):
   seat plan; its device frees then could not record their fences. Now a function-local static made on first
   use (after CUDA), destroyed before the runtime as statics go in reverse construction order: the convention
   the other model holders follow. Verify: no quarantine at the next exit.
+  (b) the discards by reason (run log): sdxl text_encode 2 "rule for aten::index: index other than one
+  tensor on the first dimension" (clip_g.cpp's pooled row, last.index({batch_idx, eos_idx}): two index
+  tensors); anima text_encode 2 "aten::repeat_interleave has no shape rule" (attention_plan.cpp's grouped
+  K/V, repeat_interleave(heads / kv_heads, 1)); moss hires_encode 2 and vae_decode 10 "repeat flux2_* skipped
+  N settled passes but its passes do not compile to one repeated middle". WRITTEN for the first two:
+  plan_rules index is ATen's advanced indexing (TensorAdvancedIndexing.cpp: index tensors broadcast to B;
+  adjacent ones replaced in place by B, apart ones B first then the unnamed dimensions; a mask, its size the
+  data's, unsupported; a None item has no layout slot), and repeat_interleave (integer repeats: dim's size
+  times r, or the flattened numel times r with no dim; a tensor of repeats only with output_size; a 0-d tensor
+  along a dim unsupported). The MOSS repeat discards: investigating.
 
 #### B. Keys marked exact-only (each a lost template)
 

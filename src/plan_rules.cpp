@@ -773,18 +773,70 @@ void index_select(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
-// index(self, indices): one integer index on the first dimension (a gather of rows: index.shape + self's other
-// sizes). A boolean index's size is the data's, and several indices broadcast: neither is ruled.
+// index(self, indices): ATen's advanced indexing (TensorAdvancedIndexing.cpp, index's meta via
+// make_info/restride_src). `indices` holds at most self's rank entries, None or an integer tensor; the defined
+// ones broadcast together to B. When they sit at adjacent positions, B replaces them in place (self's sizes
+// before the first, B, then self's sizes after the last); when apart, B comes first, then every dimension no
+// index names (in order, the trailing ones beyond the list included). A mask (bool or uint8) selects as many
+// elements as are true: a size from the data, not ruled. (A None item has no layout: list items flattened.)
 void index(RuleCall& call) {
     const auto& in = call.layout(0).sizes;
     if (in.empty()) throw RuleUnsupported("index of a 0-d tensor");
     const auto list = call.inputs.at(1).toListRef();
-    if (list.size() != 1 || !list[0].isTensor() || !list[0].toTensor().defined())
-        throw RuleUnsupported("index other than one tensor on the first dimension");
-    const auto type = list[0].toTensor().scalar_type();
-    if (type != c10::kLong && type != c10::kInt) throw RuleUnsupported("index by a mask (bool or uint8)");
-    Shape out = call.layout(1).sizes;
-    out.insert(out.end(), in.begin() + 1, in.end());
+    if (list.size() > in.size()) throw RuleUnsupported("more indices than dimensions");
+    std::vector<const Shape*> indexed;
+    std::vector<bool> named(in.size(), false);
+    std::size_t layout = 0, first = in.size(), last = 0;
+    for (std::size_t p = 0; p < list.size(); ++p) {
+        if (!list[p].isTensor()) continue;
+        const auto& t = list[p].toTensor();
+        const auto k = layout++;
+        if (!t.defined()) continue;
+        if (t.scalar_type() != c10::kLong && t.scalar_type() != c10::kInt)
+            throw RuleUnsupported("index by a mask (bool or uint8)");
+        indexed.push_back(&call.layout(1, k).sizes);
+        named[p] = true;
+        first = std::min(first, p);
+        last = p;
+    }
+    if (indexed.empty()) throw RuleUnsupported("index with no index tensor");
+    const Shape b = broadcast(call, indexed);
+    bool adjacent = true;
+    for (std::size_t p = first; p <= last; ++p) adjacent = adjacent && named[p];
+    Shape out;
+    if (adjacent) {
+        out.insert(out.end(), in.begin(), in.begin() + static_cast<std::ptrdiff_t>(first));
+        out.insert(out.end(), b.begin(), b.end());
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(last) + 1, in.end());
+    } else {
+        out = b;
+        for (std::size_t p = 0; p < in.size(); ++p)
+            if (!named[p]) out.push_back(in[p]);
+    }
+    if (out_alias(call, out)) return;
+    call.result = {fresh(out, out_tensor(call))};
+}
+
+// repeat_interleave(self, repeats, dim=None, *, output_size=None): with integer repeats r, dim d's size times
+// r, or with no dim the flattened tensor's (numel times r, 1-d). With a tensor of repeats the size is their sum
+// (data): ruled only when output_size gives it. repeat_interleave(repeats) alone (no self) is data: not ruled.
+void repeat_interleave(RuleCall& call) {
+    if (call.input_count() < 2 || !call.is_tensor(0)) throw RuleUnsupported("repeat_interleave of repeats alone");
+    const auto& in = call.layout(0).sizes;
+    std::optional<Dim> along;   // (the repeated dimension's new size)
+    std::optional<std::size_t> d;
+    if (call.has_integer(2)) {
+        if (in.empty()) throw RuleUnsupported("repeat_interleave of a 0-d tensor along a dim");
+        d = static_cast<std::size_t>(wrap_dim(call.integer(2), in.size()));
+    }
+    const Dim base = d ? in[*d] : product(in);
+    if (call.has_integer(1)) along = base * call.dim_argument(1);
+    else if (call.has_integer(3)) along = call.dim_argument(3);
+    else throw RuleUnsupported("repeat_interleave by a tensor of repeats without output_size");
+    Shape out;
+    if (!d) out = {*along};
+    else { out = in; out[*d] = *along; }
+    if (out_alias(call, out)) return;
     call.result = {fresh(out, out_tensor(call))};
 }
 
@@ -960,6 +1012,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::repeat"}, repeat);
         ruled({"aten::index_select"}, index_select);
         ruled({"aten::index"}, index);
+        ruled({"aten::repeat_interleave"}, repeat_interleave);
         ruled({"aten::embedding"}, embedding);
         ruled({"aten::convolution"}, convolution);
         ruled({"aten::avg_pool2d"}, avg_pool2d);

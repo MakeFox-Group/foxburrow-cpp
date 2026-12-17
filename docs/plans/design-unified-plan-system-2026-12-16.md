@@ -38,13 +38,18 @@ Rules for this list (owner, 2026-12-16):
 - [x] ~~SDXL VAE tile=0 template discards: scale-factor upsample traced as a constant; fb::interpolate with
   {2H, 2W} Dims at every model-forward site (SDXL VAE, Flux2 x2, LTX TAE)~~ 8d38d78b; audited; targeted test
   target_sdxl_vae.ini 12/12, no discards.
+- [x] ~~SDXL VAE decode tile=0 at 1024x680 workspace_reuse_bytes mismatch (Build progress (e))~~ same root
+  cause as the constant upsample; target_sdxl_vae.ini includes 1024x680: no discard.
 - [x] ~~Upscaler plan builds 17-31 s (plan_tile_groups kept the whole last row)~~ d1560aa8.
 - [x] ~~PlanBook, detached composite builds, R4 replay diagnosis, audits' findings~~ (Build progress below).
 
 ### The plan-system build
 - [ ] **P1** Every site of §0 onto plan_stage with a typed PlanKey, in §11's order (H3, SDXL, LTX,
   MOSS/Anima, standalone models, training on the exact tier), each family's model code onto Dim as it moves.
-- [ ] **P2** §9 deletions.
+- [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
+  lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
+  list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check
+  bookkeeping) deleted for plan_cache.
 - [ ] **P3** Remaining work items 1-6 and 8-14 (section above "Contents"); item 7 is done. Each is crossed off
   there and here when measured.
 
@@ -163,8 +168,8 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **E3** Bot /current reply fails MESSAGE_TOO_LONG (prod bot; fix in makefoxsrv, prod restart by the
   owner). RESEARCH.
 - [ ] **E4** Prod DB query timeout seen by the monitor. RESEARCH.
-- [ ] **E5** glucose SIGTERM hung for the full 600 s stop timeout (SchedulerDriver::stop join, recorded
-  12-16 18:36). RESEARCH.
+- [x] ~~**E5** glucose SIGTERM hung for the full 600 s stop timeout~~ both causes fixed (a56eafcd traces skip
+  settled passes; placement no longer asks a lane another job reserves), recorded at 12-16 18:36.
 
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420

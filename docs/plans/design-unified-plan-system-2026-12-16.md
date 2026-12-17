@@ -204,7 +204,7 @@ Rules for this list (owner, 2026-12-16):
   - [x] **P1e** LTX text encode (ltx_resource_plan.cpp:284 default) is exact: templated with the context
     tokens T a symbol (§7). FOUND DONE (12-17 read): 8d1f3b8a templated it (Gemma 3 on Dims, one
     encode_context for the stage and its plan, each prompt's padded length and real-token count symbols).
-  - [ ] **P1f** Content digests where a layout belongs: shared_model_plans keys `digest("model")` (the
+  - [x] **P1f** Content digests where a layout belongs: shared_model_plans keys `digest("model")` (the
     prepared model's content key); the image family keys LoRA factor, master and merge digests. A plan
     depends on layouts, never contents (§5.6): each becomes a layout hash; contents stay only in the
     per-job finish (component keys). Training keeps its per-stage digest (exact tier, §7).
@@ -240,6 +240,8 @@ Rules for this list (owner, 2026-12-16):
     LOW plan_master throws for a non-Model<> (explicit, all callers are Model<>). LOW body-0 alignment now 512
     (upscaler's input allocates there; the finish reads the inner scope: no number changes). NITs: CLIP
     comment says slot size; weight_sizes matches add(Weights).
+    H3, LTX and SDXL checked: their components were already named in finish, and their keys hold no content
+    digest. P1f complete (81f77fca).
   - [x] **P1g** The exact-only paths B1-B15 (section B). (B1-B17 done, section B.)
   - [ ] **P1h** The SDXL cohort composite's members as symbols (D4).
 - [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):

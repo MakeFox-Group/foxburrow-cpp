@@ -827,34 +827,28 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
     }
     for (const auto& u : v->program_.uses)
         for (const auto e : u.geometry) atom_free(e, "an operator's geometry");
-    // Every declared symbol is read by the template (design C2): an allocation's size, a repeat count, an
-    // operator's geometry, a plan field or a guard. A size the family declares but the trace never followed
-    // is a template of one job's sizes served to every other (an input traced at plain sizes, as the LTX
-    // guide encode was, B16): refused, so the key is served by exact traces and the log names the symbol.
-    {
-        std::vector<bool> seen(v->pool_.size(), false), read(v->pool_.symbols().size(), false);
-        std::vector<ExprId> stack;
-        const auto root = [&](ExprId e) { if (e != kNoExpr) stack.push_back(e); };
-        for (const auto& site : v->program_.sites) if (site.use == kNoIndex) root(site.bytes);
-        for (const auto& loop : v->program_.loops) root(loop.count);
-        for (const auto& u : v->program_.uses) for (const auto e : u.geometry) root(e);
-        for (const auto& draft : v->drafts_) for (const auto& [field, e] : draft.fields) root(e);
-        for (const auto& g : v->guards_) { root(g.lhs); root(g.rhs); }
-        while (!stack.empty()) {
-            const auto e = stack.back();
-            stack.pop_back();
-            if (seen[e]) continue;
-            seen[e] = true;
-            const auto& node = v->pool_.node(e);
-            if (node.op == ExprOp::Symbol) read.at(static_cast<std::size_t>(node.k)) = true;
-            for (const auto operand : v->pool_.operands(e)) stack.push_back(operand);
-        }
-        for (std::size_t i = 0; i < read.size(); ++i)
-            if (!read[i])
-                throw TemplateUnsupported("symbol " + v->pool_.symbols()[i].name + " is declared but the trace "
-                                          "never reads it (an input traced at plain sizes?)");
-    }
     return v;
+}
+
+std::vector<bool> PlanVariant::read_symbols() const {
+    std::vector<bool> seen(pool_.size(), false), read(pool_.symbols().size(), false);
+    std::vector<ExprId> stack;
+    const auto root = [&](ExprId e) { if (e != kNoExpr) stack.push_back(e); };
+    for (const auto& site : program_.sites) if (site.use == kNoIndex) root(site.bytes);
+    for (const auto& loop : program_.loops) root(loop.count);
+    for (const auto& u : program_.uses) for (const auto e : u.geometry) root(e);
+    for (const auto& draft : drafts_) for (const auto& [field, e] : draft.fields) root(e);
+    for (const auto& g : guards_) { root(g.lhs); root(g.rhs); }
+    while (!stack.empty()) {
+        const auto e = stack.back();
+        stack.pop_back();
+        if (seen[e]) continue;
+        seen[e] = true;
+        const auto& node = pool_.node(e);
+        if (node.op == ExprOp::Symbol) read.at(static_cast<std::size_t>(node.k)) = true;
+        for (const auto operand : pool_.operands(e)) stack.push_back(operand);
+    }
+    return read;
 }
 
 // ---- evaluation --------------------------------------------------------------------------------------------

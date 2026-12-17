@@ -110,6 +110,9 @@ struct PlanRequest {
     // family puts such a size in the key (count) and passes it as a constant.
     std::vector<SymbolInfo> symbols{};
     std::vector<std::int64_t> bindings{};
+    // The symbols tensor() declared: an input's sizes, which the trace builds the input at (fb::meta_input), so
+    // its template must read them (design C2).
+    std::vector<std::uint32_t> input_symbols{};
     // false: the exact tier only (training, a family not yet on Dim).
     bool templated = true;
     // A key that names one stage (training: its run state is in no typed field): no other job shares it, so its

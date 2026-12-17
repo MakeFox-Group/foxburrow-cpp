@@ -185,6 +185,10 @@ public:
     // The trace's own counts, to check the template's replay against (R4).
     std::size_t traced_nonzero_allocations() const noexcept { return traced_nonzero_; }
 
+    // Per symbol: whether anything the template consumes reads it (an allocation's size, a repeat count, an
+    // operator's geometry, a plan field, a guard kept). A symbol it never reads is one its plans do not depend on.
+    std::vector<bool> read_symbols() const;
+
     // R3's entries (§4): the division nodes and loops whose facts a job's signature records.
     const std::vector<ExprId>& division_nodes() const noexcept { return divisions_; }
 

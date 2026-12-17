@@ -345,14 +345,16 @@ Rules for this list (owner, 2026-12-16):
   any other torch::nn::functional call and any stock frontend module forward except containers, SiLU,
   Dropout, Identity. Verified by the S1 check over the checked sources in the next build.
 
-- [x] **C2** (found 12-17, B16) A template that never reads a declared symbol is one job's sizes served to
-  every job of its key: an input traced at plain sizes (fb::meta_like where fb::meta_input was meant), or two
-  symbols of one value of which the trace reads one. Nothing refused it. WRITTEN f2476a51: PlanVariant::compile
-  walks every expression the template consumes (allocation sizes, repeat counts, use geometries, plan
-  fields, guards) and refuses (TemplateUnsupported: the key is served by exact traces, the reason naming the
-  symbol) when a declared symbol is unreached. A symbol reached only by a guard proved true is refused too
-  (sound but needless: the family should not declare it). The milestone tests read every
-  "declared but the trace never reads" reason and fix the family's declarations.
+- [x] **C2** (found 12-17, B16) An input whose declared sizes the trace never reads was built at plain sizes
+  (fb::meta_like where fb::meta_input was meant): the template is one job's sizes served to every job of its
+  key, and nothing refused it. FIRST FORM (f2476a51) refused any unread symbol in PlanVariant::compile; WRONG,
+  withdrawn the same day: the image templates (moss_template, anima_template) declare every family size for
+  every op on purpose, so an op that never reads a size shares one template across its values (sound: its
+  plans do not depend on it). FINAL FORM: PlanRequest records the symbols tensor() declares (an input's
+  sizes: input_symbols); after compiling, template_trace asks the variant which symbols anything it consumes
+  reads (PlanVariant::read_symbols: allocation sizes, repeat counts, use geometries, plan fields, kept guards)
+  and refuses the template when an input's size is unread (the key served by exact traces, the reason naming
+  the size). The milestone tests read every such reason.
 
 #### D. Items earlier audits "accepted" (each is a defect to fix)
 

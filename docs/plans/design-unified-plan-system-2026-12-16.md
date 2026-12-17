@@ -539,6 +539,15 @@ Rules for this list (owner, 2026-12-16):
   every variant. FIXED (written): the writer encodes a variant once (variants are immutable after compile;
   a cache by address, checked by weak_ptr, pruned of dead variants). PROFILE 2 runs 16 unseen SDXL sizes
   so the UNet's replay is what is sampled.
+  AUDIT 23 (06feab12, 150802d9): no HIGH/MEDIUM. The cache's exit-time destruction (the detached writer
+  outliving statics) was fixed in 150802d9; LOW fixed: the store's own mutex, directory and hash were
+  ordinary statics the writer reads at exit too: now never destroyed alike. Kept: the cache holds one
+  encoding per live stored variant (what the store writes anyway), dead ones until the next prune (at most
+  twice the live set).
+  PROFILES 2-3: perf -p samples only the threads alive when it attaches, and plan evaluations run on job
+  threads made later: profile 2 (16 unseen SDXL sizes, 34 UNet evaluations answered) sampled no replay at
+  all, and encode_variant again at 4,196 samples (420 ms: the fix above). perf -a needs root (paranoid 1):
+  run under sudo.
 
 #### B. Keys marked exact-only (each a lost template)
 

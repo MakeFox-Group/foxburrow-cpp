@@ -135,9 +135,10 @@ StageResourcePlan read_plan(Reader& r) {
 
 // ---- files -----------------------------------------------------------------------------------------------------
 
-std::mutex mu;
-std::filesystem::path directory;   // empty: memory only
-std::string hash;
+// (never destroyed, like writer_state: the detached writer reads them while statics are torn down)
+std::mutex& mu = *new std::mutex;
+std::filesystem::path& directory = *new std::filesystem::path;   // empty: memory only
+std::string& hash = *new std::string;
 int lock_fd = -1;
 
 std::string sha256(std::string_view bytes) {

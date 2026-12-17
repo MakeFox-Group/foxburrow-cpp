@@ -340,6 +340,7 @@ private:
     }
 
     // Tokens of a list, for comparing passes (nested loops encoded pass by pass).
+    static constexpr std::uint32_t kNoAllocation = std::numeric_limits<std::uint32_t>::max();
     // (an allocation's maker, for a refusal's words)
     std::string maker_of(std::uint32_t a) const {
         const auto& allocation = trace_.allocations().at(a);
@@ -350,7 +351,8 @@ private:
 
     // `marks` (when given): where each of the list's own records begins in `out`, and what it is.
     void encode(const RawList& list, Chain& chain, std::vector<std::int64_t>& out,
-                std::vector<std::pair<std::size_t, std::string>>* marks = nullptr) {
+                std::vector<std::pair<std::size_t, std::string>>* marks = nullptr,
+                std::vector<std::uint32_t>* mark_allocations = nullptr) {
         const auto& allocations = trace_.allocations();
         std::uint32_t loop_ordinal = 0;
         for (std::size_t i = 0; i < list.size(); ++i) {
@@ -358,21 +360,15 @@ private:
             if (marks) {
                 std::string what;
                 switch (item.kind) {
-                    case RawItem::Kind::Alloc: {
-                        const auto& a = allocations.at(item.id);
-                        what = "allocation by " + maker_of(item.id);
-                        if (a.use < 0 && a.formula != kNoExpr) {
-                            auto formula = trace_.pool().to_string(a.formula);
-                            if (formula.size() > 240) formula = formula.substr(0, 240) + "...";
-                            what += " of " + formula;
-                        }
-                        break;
-                    }
+                    // (the formula is added for the one record a refusal names: record() below)
+                    case RawItem::Kind::Alloc: what = "allocation by " + maker_of(item.id); break;
                     case RawItem::Kind::Free: what = "free of " + maker_of(item.id); break;
                     case RawItem::Kind::Use: what = "operator " + trace_.uses().at(item.id).kind; break;
                     case RawItem::Kind::Loop: what = "repeat " + trace_.repeats()[loops_[item.id].repeat].name; break;
                 }
                 marks->emplace_back(out.size(), std::move(what));
+                if (mark_allocations)
+                    mark_allocations->push_back(item.kind == RawItem::Kind::Alloc ? item.id : kNoAllocation);
             }
             switch (item.kind) {
                 case RawItem::Kind::Alloc: {
@@ -600,13 +596,22 @@ private:
                 const auto record = [&](std::int64_t p) -> std::string {
                     std::vector<std::int64_t> again;
                     std::vector<std::pair<std::size_t, std::string>> m;
+                    std::vector<std::uint32_t> allocated;
                     chain.push_back({loop_id, p, ordinal_here});
-                    encode(loop.passes[static_cast<std::size_t>(p)], chain, again, &m);
+                    encode(loop.passes[static_cast<std::size_t>(p)], chain, again, &m, &allocated);
                     chain.pop_back();
                     if (at >= again.size()) return "its end (" + std::to_string(m.size()) + " records)";
                     std::string what = "its end";
                     std::size_t index = 0;
                     for (std::size_t r = 0; r < m.size() && m[r].first <= at; ++r) { what = m[r].second; index = r; }
+                    if (index < allocated.size() && allocated[index] != kNoAllocation) {
+                        const auto& a = trace_.allocations().at(allocated[index]);
+                        if (a.use < 0 && a.formula != kNoExpr) {
+                            auto formula = trace_.pool().to_string(a.formula);
+                            if (formula.size() > 240) formula = formula.substr(0, 240) + "...";
+                            what += " of " + formula;
+                        }
+                    }
                     return "record " + std::to_string(index) + " of " + std::to_string(m.size()) + " (" + what + ")";
                 };
                 best.why += "; pass " + std::to_string(*parts) + " parts from pass " + std::to_string(*parts - 1) +

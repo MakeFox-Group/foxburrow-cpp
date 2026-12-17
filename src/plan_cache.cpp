@@ -980,6 +980,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         auto timing_key = std::pair{request.key.family(), request.key.op()};   // (made before mu_ is taken)
         for (std::size_t i = 0; i < variants.size() && !answer; ++i) {
             EvaluationResult r;
+            const auto variant_prepared_before = operator_preparation_ms();   // (this variant's alone: its phases)
             try {
                 r = variants[i].variant->evaluate(request.bindings, request.key.cuda_index());
             } catch (const std::exception& e) {
@@ -1000,7 +1001,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 if (preparing > 0) record.preparation.add(preparing);
                 // (by phase; the uses' phase without the preparation, which is reported apart)
                 auto phases = r.phase_ms;
-                phases[1] = std::max(0.0, phases[1] - preparing);
+                phases[1] = std::max(0.0, phases[1] - (operator_preparation_ms() - variant_prepared_before));
                 for (std::size_t p = 0; p < phases.size(); ++p) record.phase_total[p] += phases[p];
                 ++record.phase_count;
             }

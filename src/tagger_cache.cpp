@@ -900,7 +900,9 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         // other side at its least: 1 for the first two, 2 for the third (whose sides reach maxseq / 2). In
         // rows-then-columns order every new side lay past the range verified so far, and in the third key a
         // row of 2 held its height at one value seen while the width ran, so every grid of rows 2 to 9 traced
-        // (1,402 traces of R3's values check, 268 of its range, in a 5,044-grid sweep: 12-17). The set of
+        // (1,402 traces of R3's values check, 268 of its range, in a 5,044-grid sweep: 12-17). (A side under 9
+        // has fewer than R3's eight values to give: its key traces every grid, as before; side is the edge
+        // limit over 16, at least 9 for any limit of 144 pixels or more.) The set of
         // grids, the seat (each field's largest over every grid) and the largest grid (ties by rank) are
         // unchanged.
         std::vector<std::pair<int, int>> first;

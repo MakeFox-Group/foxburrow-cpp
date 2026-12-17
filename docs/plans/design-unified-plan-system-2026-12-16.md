@@ -473,6 +473,11 @@ Rules for this list (owner, 2026-12-16):
   libc's _dl_addr at 3.2%: plan_trace.cpp stable_site ran dladdr for every guard a trace records; now
   remembered per thread (a few thousand code addresses, in modules never unloaded). The rest of the profile
   is model loading (kernel copies, memcg charge, ZFS decompression) and shares under 0.6%.
+  AUDIT 19 (7dfaa6d3..381af332): no HIGH/MEDIUM. Fixed: the uses phase subtracts only the answering
+  variant's own preparation; a refusal renders the formula of the one record it names only; the sweep's
+  comment states that a side under 9 cannot give R3 eight values (its key traces every grid; side is at
+  least 9 for an edge limit of 144 px or more). Kept: the site cache per thread (plan workers are long-lived;
+  nothing in the tree dlcloses).
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -469,8 +469,11 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     request.templated = true;
     request.alignment = 512;
     request.graph_pool = true;
+    // [defaults] always_stream = diffusion_qwen3: only the streamed residencies (the encoder Anima, Z-Image and
+    // Flux2 share), as h3_dit's and anima_dit's labels do for theirs.
+    const bool stream_forced = runtime_tuning().stream_always("diffusion_qwen3");
     key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", max_depth)
-       .count("family", static_cast<std::int64_t>(prepared.family));
+       .count("family", static_cast<std::int64_t>(prepared.family)).flag("stream_forced", stream_forced);
     plan::key_source(key, "text_encoder", prepared.bundle.text_encoder);
     key.flag("text_lora_factors", factors != nullptr).layout("text_lora_factors.layout", plan::layout_of(factors));
     key.flag("anima_text", anima);
@@ -554,7 +557,7 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
             }
             // The residencies: depth zero materializes every layer; streamed alternatives retain only their
             // declared ring slots (the same operators).
-            for (int depth = 0; depth <= std::min(max_depth, model.layers); ++depth) {
+            for (int depth = stream_forced ? 1 : 0; depth <= std::min(max_depth, model.layers); ++depth) {
                 auto copy = *draft;
                 auto& plan = copy.plan;
                 plan.representation = "diffusion-qwen3-" + std::to_string(static_cast<int>(dtype)) +

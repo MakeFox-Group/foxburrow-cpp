@@ -135,6 +135,7 @@ struct DitChoices {
     bool graph = false;      // a captured-graph alternative is offered
     bool resident_only = false;
     bool stream_gated = false;
+    bool stream_forced = false;   // [defaults] always_stream = ltx_dit: only the streamed alternatives (H3's rule)
 };
 
 // `context`, `guide`: the trace's Meta inputs (fb::meta_input at the template's sizes; the guide undefined
@@ -250,6 +251,8 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         p.initial_h2d_bytes = plan.initial_h2d_bytes > block_h2d ? plan.initial_h2d_bytes - block_h2d : 0;
         drafts.push_back(std::move(streamed));
     }
+    if (choices.stream_forced)
+        std::erase_if(drafts, [](const plan::PlanDraft& d) { return !d.plan.streamed; });
     return drafts;
 }
 }
@@ -416,8 +419,10 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             choices.resident_only = gpu_config.resident_stages.count(op) > 0;
             choices.stream_gated = gpu_config.stream_when_best.count(op) > 0;
         }
+        // (a card that keeps this stage resident is not overridden: resident_only wins, as it returns first)
+        choices.stream_forced = tuning.stream_always("ltx_dit");
         key.flag("graph", choices.graph).flag("resident_only", choices.resident_only)
-           .flag("stream_gated", choices.stream_gated);
+           .flag("stream_gated", choices.stream_gated).flag("stream_forced", choices.stream_forced);
         plan_request.templated = true;
         plan_request.trace = [&](std::span<const plan::Dim> symbols) {
             const LtxPipeline::LatentDims dims{lt.in(symbols), lh.in(symbols), lw.in(symbols), blh.in(symbols),

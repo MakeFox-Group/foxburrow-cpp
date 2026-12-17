@@ -225,7 +225,7 @@ Rules for this list (owner, 2026-12-16):
   (report block, window), so its key is new every time and a template would never be read again: the exact
   tier is the designed home of a one-off key (§5.4). Kept: the key carries both switches, so a diagnostic
   never shares a production key.
-- [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention". IN PROGRESS. P1's H3 step is done (every family is on
+- [x] **B11** h3_resource_plan.cpp:687 "H3 VDN attention". WRITTEN c7031f52 (audit pending). P1's H3 step is done (every family is on
   plan_stage, P1 status), so templating VDN is owed here. VDN is a trained replacement attention (vdn_dir
   weights), configured off everywhere today, but it is a model feature that may serve production (E1).
   DESIGN: H3VdnCtx's geometry (text_len, video_start, F, L, grid_h, grid_w) becomes plan::Dim (constants in a
@@ -233,7 +233,7 @@ Rules for this list (owner, 2026-12-16):
   frame count's own structure: per-frame windows are separate kernels); the VDN kernels' Meta branches
   (h3_vdn_kernels.cu, E1) take their sizes from their tensors through fb:: (the .cu is not S1-parsed: kept
   by review, §S1 note in CMakeLists).
-- [ ] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention". IN PROGRESS. Veda is ON in production-shaped
+- [x] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention". WRITTEN 693c94dd (audit pending). Veda is ON in production-shaped
   config on glucose (conf/foxburrow.ini: veda_models = minimax_h3_fl2va_pruned_w4a8_mixed_veda).
   RESEARCH (h3_veda.cpp read in full 12-17): the "data-dependent kernels" note is wrong for allocations. No
   allocation depends on tensor contents: every shape is a deterministic function of the geometry and the
@@ -255,6 +255,10 @@ Rules for this list (owner, 2026-12-16):
   them changes images. Prior art: PyTorch's unbacked/backed SymInts for data-derived sizes
   (torch._dynamo "mark_dynamic" and size-oblivious guards) treat a size computed outside the graph as an
   input symbol: the same idea.
+  B11 FOUND: the planner built VDN's geometry from the request's plain MinimaxH3Geom (grid.lat_t, lat_h),
+  the run from the pack; one h3_vdn_context now serves both (duplication removed). fb::as_strided and
+  fb::storage_offset added (the overlapping chunk windows); h3_vdn.cpp, inpaint_common.cpp, regional.cpp,
+  h3_veda_plan.cpp joined the S1 check (each now on a templated trace).
 - [ ] **B13** ltx_resource_plan.cpp:146 and ltx_dit.cpp:1752 "LTX CUDA graph: the capture layout is the job's sizes".
   RESEARCH.
 - [ ] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". RESEARCH.

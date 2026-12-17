@@ -874,6 +874,18 @@ Rules for this list (owner, 2026-12-16):
   IN CODE (round 16): Gemma3's period repeat holds its sliding layers as a repeat of their own (d25a7432),
   so a sliding layer's pass is reusable as soon as the allocator repeats from one layer to the next, not
   only from one whole period to the next (LTX text ran 5 of 8 periods in full).
+  AUDIT 38 (3de3da3b, d25a7432, f9cd05a0): no HIGH/MEDIUM; the layer order proven unchanged, nested
+  same-name repeats harmless (repeats are ids; only "sampler_steps" is bound by name). Correction taken: the
+  nesting helps the inner MIDDLE sliding passes only -- the inner head starts where the period does, and
+  the full-attention layer is straight-line in the period body.
+  ROUND 16 (build f9cd05a0; 8 SDXL 1/1, LTX a, b 1/1; 0 errors, discards): LTX text p50 2.12 ms (4.14), p99
+  3.00, 19,003 operations (33,848), 46 passes reused. SDXL denoise_base p50 2.65, p99 6.15. FINDING (the
+  variant=i/n field): the slow 1024x1024 answers were variant 1/1 -- not variants tried, but evaluations
+  made while that key's R3 verification traces ran on other threads (each ~1 s of CPU and allocation; the
+  log shows them interleaved), i.e. the learning phase's contention; the uncontended SDXL answers are
+  2.1-2.8 ms. Still over the bar: replay ~1.7, values ~0.4, plans ~0.45, uses ~0.3.
+  CUT (for round 17): a draft attaches each distinct prepared use once (alike uses share one; attach
+  searches the plan's list, so attaching every use cost uses x distinct operators).
 
 #### B. Keys marked exact-only (each a lost template)
 

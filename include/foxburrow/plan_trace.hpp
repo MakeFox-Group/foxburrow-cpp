@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace at { class Tensor; }
@@ -110,6 +111,15 @@ struct RepeatRecord {
     std::int64_t count_value = 0;
     std::uint32_t begin = 0, end = 0;    // event positions of RepeatBegin / RepeatEnd
     std::vector<std::uint32_t> pass_ends;
+    // Middle passes not run (fb::plan_repeat, once the pool settled): recorded passes + skipped = count_value.
+    std::int64_t skipped = 0;
+};
+
+// What skipped passes' operator uses would have added to one plan (OperatorUse::plan), so a template can
+// replace the trace's use totals with its evaluated ones without counting the skipped passes twice.
+struct SkippedUseWork {
+    std::uint64_t invocations = 0;
+    double compute_operations = 0.0;
 };
 
 struct RegionRecord {
@@ -156,6 +166,10 @@ public:
     // Repeats and regions (§5.2a), opened by fb::plan_repeat / fb::plan_region.
     std::uint32_t begin_repeat(std::string name, const Dim& count);
     void end_pass(std::uint32_t repeat);
+    // `passes` middle passes of `repeat` are not run, each the same as the last pass recorded (the pool left
+    // as it found it): each would have added `work` (per plan) and `nonzero` nonzero allocations.
+    void skip_passes(std::uint32_t repeat, std::int64_t passes,
+                     const std::unordered_map<const void*, SkippedUseWork>& work, std::size_t nonzero);
     void end_repeat(std::uint32_t repeat);
     std::uint32_t begin_region(std::string name);
     void end_region(std::uint32_t region);
@@ -174,6 +188,9 @@ public:
     const std::vector<GuardRecord>& guards() const noexcept;
     const std::vector<RepeatRecord>& repeats() const noexcept;
     const std::vector<RegionRecord>& regions() const noexcept;
+    // The skipped passes' totals (skip_passes): per plan, and their nonzero allocations.
+    const std::unordered_map<const void*, SkippedUseWork>& skipped_use_work() const noexcept;
+    std::size_t skipped_nonzero() const noexcept;
     const std::vector<std::string>& names() const noexcept;
     const std::vector<TraceBody>& bodies() const noexcept;
     // The body of a scope (created when the scope has made no allocation yet).

@@ -656,7 +656,8 @@ private:
         ProgramLoop compiled;
         compiled.name = r.name;
         compiled.count = r.count;
-        compiled.traced_count = n;
+        // (the count the trace ran: its recorded passes and the settled middle passes it skipped)
+        compiled.traced_count = r.count_value;
         compiled.head = d.head;
         compiled.tail = d.middle ? d.tail : 0;
         compiled.has_middle = d.middle;
@@ -681,6 +682,10 @@ private:
         auto& done = p_.loops[node];
         const auto& bounds = bounds_of(loop_id);
         const bool exact = !d.middle || d.pinned || bounds.pinned;
+        // A loop whose bodies serve its recorded passes only cannot stand for passes the trace skipped.
+        if (exact && r.skipped)
+            unsupported("repeat " + r.name + " skipped " + std::to_string(r.skipped) +
+                        " settled passes but its passes do not compile to one repeated middle");
         done.count_lo = exact ? n : std::max(d.lo, bounds.lo);
         done.count_hi = exact ? n : std::numeric_limits<std::int64_t>::max();
         if (d.middle) {
@@ -778,6 +783,15 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
         for (const auto k : v->program_.uses[site].drafts) {
             v->drafts_[k].traced_use_invocations += trace.uses()[t].invocations;
             v->drafts_[k].traced_use_compute += trace.uses()[t].compute_operations;
+        }
+    }
+    // The uses of passes the trace skipped (fb::plan_repeat): in the trace's totals, extrapolated, and replaced
+    // by the evaluated uses' like every recorded use.
+    for (auto& draft : v->drafts_) {
+        if (!draft.traced_plan) continue;
+        if (const auto skipped = trace.skipped_use_work().find(draft.traced_plan); skipped != trace.skipped_use_work().end()) {
+            draft.traced_use_invocations += skipped->second.invocations;
+            draft.traced_use_compute += skipped->second.compute_operations;
         }
     }
     // Every library operator a draft's plan holds must come from one of its uses (else evaluation could not

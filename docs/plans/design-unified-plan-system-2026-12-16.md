@@ -898,6 +898,23 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   VAE decode R2 "allocation (7 MiB) made by aten::bmm is no output's storage": a composite's inner bmm result
   freed inside it (matmul/linear on a non-contiguous operand). The R2 message now names the outermost
   operator too.
+- 12-16 testset 3 result: 12 ok, 5 error, 6 interrupted (stopped early). ROOT CAUSE of every failure: a
+  recording trace ran EVERY pass of a repeat (§5.2a says "the body is traced once"; only the exact path
+  skipped settled passes). The SDXL VAE decode's tile ladder goes down to tile=1: on an 80x96 latent that's
+  thousands of tile groups, each run through the decoder. One candidate cost 11-46 s, one stage's build
+  150 s (prod's exact path: 0.3-0.6 s for the whole build). The plan workers were busy for minutes, so
+  other jobs' stages were never placed: the stall watchdog (Anima, 300 s with no stage started) and
+  client timeouts. FIX: plan_repeat is one loop with one settle rule for both paths. A recording trace
+  skips the middle once two passes in a row leave the Meta pool unchanged (settling by pass 5, within the
+  compiler's 4 head passes) and keeps the last 4 passes (the compiler's largest tail), which is stricter
+  than the exact path's 1. The skipped passes are recorded (RepeatRecord::skipped; per plan, the skipped
+  uses' invocations and compute; skipped nonzero allocations). The scope's compute, invocations and
+  forwards are extrapolated as on the exact path. The compiler sets traced_count to the real count and
+  adds each draft's skipped use work to traced_use_* (else evaluation counts it twice). A skipped repeat
+  that doesn't compile to one middle is unsupported. template_trace adds the skipped nonzero allocations.
+  The new variant's self-check and R4 still compare the template against this trace. Limitation: a
+  count_forwards inside a skipped body would leave its symbolic sum short (none exist; every
+  count_forwards sits outside its repeat).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

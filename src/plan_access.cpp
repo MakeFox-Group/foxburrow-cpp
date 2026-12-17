@@ -264,44 +264,73 @@ void plan_repeat(const std::string& name, const Dim& count, const std::function<
                  RepeatPasses kind) {
     const auto passes = count.traced_value();
     auto* trace = PlanTrace::active();
-    if (!trace) {
-        // An exact plan (no recording trace) of in-place passes: once a middle pass leaves the Meta pool as it
-        // found it, every pass up to the last repeats it, so their work is counted and they are not run. The
-        // first and last always run (either may differ: a strip with no halo above it, plan_chunks' shorter
-        // last piece), and the first is never the pass that stands for the others. Only with a pooled trace
-        // to compare (else every pass runs).
-        auto* planning = kind == RepeatPasses::InPlace && foxburrow::meta_pool_active()
-            ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
+    // In-place passes with a pooled Meta trace to compare: once a middle pass leaves the Meta pool as it found
+    // it, every middle pass after it repeats it, so their work is counted and they are not run (§5.2a; exact,
+    // `qfix`). The first pass always runs and never stands for the others (a strip with no halo above it).
+    // An exact plan (no recording trace) runs the last pass (plan_chunks' shorter last piece). A recording
+    // trace keeps what the template compiler reads (plan_template.cpp decide): two settled passes in a row,
+    // after at most four head passes, and the last four passes (its largest tail: an edge tile's halo), so
+    // a tile grid of thousands of tiles is traced in a handful of passes, not run through the model per tile.
+    // Without a pooled trace every pass runs.
+    auto* planning = kind == RepeatPasses::InPlace && foxburrow::meta_pool_active()
+        ? foxburrow::MetaOperatorPlanningScope::current() : nullptr;
+    const std::int64_t tail_kept = trace ? 4 : 1;
+    const int settled_needed = trace ? 2 : 1;
+    const std::int64_t last_settling_pass = trace ? 5 : passes;
+    const auto id = trace ? trace->begin_repeat(name, count) : 0u;
+    int settled = 0;
+    try {
         for (std::int64_t pass = 0; pass < passes; ++pass) {
-            const bool may_skip = planning && pass >= 1 && pass + 2 < passes;
+            const bool may_skip = planning && pass >= 1 && pass <= last_settling_pass && pass + tail_kept + 1 < passes;
             const auto before_pool = may_skip ? foxburrow::current_meta_pool_state() : foxburrow::MetaPoolState{};
             const double operations = may_skip ? planning->plan().compute_operations : 0.0;
             const std::uint64_t invocations = may_skip ? planning->plan().operator_invocations : 0;
             const std::uint64_t forwards = may_skip ? planning->plan().forward_count : 0;
+            // (a recording trace: where this pass's records begin, and what skipped passes had added before it)
+            const auto uses_before = may_skip && trace ? trace->uses().size() : 0;
+            const auto allocations_before = may_skip && trace ? trace->allocations().size() : 0;
+            const auto skipped_before = may_skip && trace ? trace->skipped_use_work()
+                                                          : std::unordered_map<const void*, foxburrow::plan::SkippedUseWork>{};
+            const auto skipped_nonzero_before = may_skip && trace ? trace->skipped_nonzero() : 0;
             body(pass);
-            if (may_skip && before_pool == foxburrow::current_meta_pool_state()) {
-                const auto remaining = passes - pass - 2;
-                auto& counted = planning->plan();
-                counted.compute_operations += (counted.compute_operations - operations) * static_cast<double>(remaining);
-                counted.operator_invocations += (counted.operator_invocations - invocations) *
-                                                static_cast<std::uint64_t>(remaining);
-                counted.forward_count += (counted.forward_count - forwards) * static_cast<std::uint64_t>(remaining);
-                pass += remaining;
+            if (trace) trace->end_pass(id);
+            if (!may_skip) continue;
+            settled = before_pool == foxburrow::current_meta_pool_state() ? settled + 1 : 0;
+            if (settled < settled_needed) continue;
+            const auto remaining = passes - pass - 1 - tail_kept;
+            auto& counted = planning->plan();
+            counted.compute_operations += (counted.compute_operations - operations) * static_cast<double>(remaining);
+            counted.operator_invocations += (counted.operator_invocations - invocations) *
+                                            static_cast<std::uint64_t>(remaining);
+            counted.forward_count += (counted.forward_count - forwards) * static_cast<std::uint64_t>(remaining);
+            if (trace) {
+                // One pass's records, inner repeats' skipped passes included, repeated `remaining` times.
+                std::unordered_map<const void*, foxburrow::plan::SkippedUseWork> work;
+                const auto& uses = trace->uses();
+                for (auto u = uses_before; u < uses.size(); ++u) {
+                    auto& each = work[uses[u].plan];
+                    each.invocations += uses[u].invocations;
+                    each.compute_operations += uses[u].compute_operations;
+                }
+                for (const auto& [plan, total] : trace->skipped_use_work()) {
+                    const auto before = skipped_before.find(plan);
+                    auto& each = work[plan];
+                    each.invocations += total.invocations - (before == skipped_before.end() ? 0 : before->second.invocations);
+                    each.compute_operations += total.compute_operations -
+                                               (before == skipped_before.end() ? 0.0 : before->second.compute_operations);
+                }
+                std::size_t nonzero = trace->skipped_nonzero() - skipped_nonzero_before;
+                const auto& allocations = trace->allocations();
+                for (auto a = allocations_before; a < allocations.size(); ++a) nonzero += allocations[a].asked > 0 ? 1 : 0;
+                trace->skip_passes(id, remaining, work, nonzero);
             }
-        }
-        return;
-    }
-    const auto id = trace->begin_repeat(name, count);
-    try {
-        for (std::int64_t pass = 0; pass < passes; ++pass) {
-            body(pass);
-            trace->end_pass(id);
+            pass += remaining;
         }
     } catch (...) {
-        trace->fail("plan: repeat " + name + " ended by an exception");
+        if (trace) trace->fail("plan: repeat " + name + " ended by an exception");
         throw;
     }
-    trace->end_repeat(id);
+    if (trace) trace->end_repeat(id);
 }
 
 void exact_only(const std::string& why) {

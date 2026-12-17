@@ -104,6 +104,8 @@ struct PlanTrace::State {
     std::vector<GuardRecord> guards;
     std::vector<RepeatRecord> repeats;
     std::vector<RegionRecord> regions;
+    std::unordered_map<const void*, SkippedUseWork> skipped_work;   // skip_passes
+    std::size_t skipped_nonzero = 0;
     std::vector<std::string> names;
     std::unordered_map<std::string, std::uint32_t> name_ids;
     std::vector<std::int64_t> symbol_values;
@@ -547,12 +549,25 @@ void PlanTrace::end_pass(std::uint32_t repeat) {
     state_->push(EventKind::PassEnd, repeat);
 }
 
+void PlanTrace::skip_passes(std::uint32_t repeat, std::int64_t passes,
+                            const std::unordered_map<const void*, SkippedUseWork>& work, std::size_t nonzero) {
+    if (passes <= 0) return;
+    state_->repeats.at(repeat).skipped += passes;
+    const auto times = static_cast<std::uint64_t>(passes);
+    for (const auto& [plan, each] : work) {
+        auto& total = state_->skipped_work[plan];
+        total.invocations += each.invocations * times;
+        total.compute_operations += each.compute_operations * static_cast<double>(passes);
+    }
+    state_->skipped_nonzero += nonzero * static_cast<std::size_t>(passes);
+}
+
 void PlanTrace::end_repeat(std::uint32_t repeat) {
     auto& r = state_->repeats.at(repeat);
     r.end = static_cast<std::uint32_t>(state_->events.size());
-    if (static_cast<std::int64_t>(r.pass_ends.size()) != r.count_value)
-        state_->fail("plan: repeat " + r.name + " ran " + std::to_string(r.pass_ends.size()) + " passes, its count is " +
-                     std::to_string(r.count_value));
+    if (static_cast<std::int64_t>(r.pass_ends.size()) + r.skipped != r.count_value)
+        state_->fail("plan: repeat " + r.name + " ran " + std::to_string(r.pass_ends.size()) + " passes and skipped " +
+                     std::to_string(r.skipped) + ", its count is " + std::to_string(r.count_value));
     state_->push(EventKind::RepeatEnd, repeat);
 }
 
@@ -597,6 +612,10 @@ const std::vector<OperatorUse>& PlanTrace::uses() const noexcept { return state_
 const std::vector<GuardRecord>& PlanTrace::guards() const noexcept { return state_->guards; }
 const std::vector<RepeatRecord>& PlanTrace::repeats() const noexcept { return state_->repeats; }
 const std::vector<RegionRecord>& PlanTrace::regions() const noexcept { return state_->regions; }
+const std::unordered_map<const void*, SkippedUseWork>& PlanTrace::skipped_use_work() const noexcept {
+    return state_->skipped_work;
+}
+std::size_t PlanTrace::skipped_nonzero() const noexcept { return state_->skipped_nonzero; }
 const std::vector<std::string>& PlanTrace::names() const noexcept { return state_->names; }
 const std::vector<TraceBody>& PlanTrace::bodies() const noexcept { return state_->bodies; }
 std::uint32_t PlanTrace::body_of(const MetaAllocationTraceScope& scope) {

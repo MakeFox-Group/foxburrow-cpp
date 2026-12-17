@@ -555,6 +555,7 @@ Traced template_trace(const PlanRequest& request) {
         drafts = request.trace(symbols);
         trace.finish();
         for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
+        out.nonzero += trace.skipped_nonzero();   // (the settled passes fb::plan_repeat skipped)
         out.plans = plans_of(drafts);
         try {
             out.variant = PlanVariant::compile(trace, std::move(drafts));

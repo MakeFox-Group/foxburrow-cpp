@@ -994,7 +994,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 // TEXT ENCODER streams (25B params would be ~50 GiB dequantised)
                 // and the DiT stays packed and resident. Two autoencoders, and
                 // the audio one is small enough to keep alongside the video one.
-                p = std::make_unique<MinimaxH3Pipeline>(w->device, c10::kBFloat16);
+                p = std::make_unique<MinimaxH3Pipeline>(w->device, family_compute_dtype(ModelFamily::MinimaxH3, dtype));
                 break;
             }
             case ModelFamily::LTX: {
@@ -1003,7 +1003,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 // co-fit on 16 GiB, so the stage DAG + VRAM ledger sequence
                 // them. The tokenizer is read from the encoder checkpoint
                 // itself, so there is no external tokenizer to thread through.
-                p = std::make_unique<LtxPipeline>(w->device, c10::kBFloat16);
+                p = std::make_unique<LtxPipeline>(w->device, family_compute_dtype(ModelFamily::LTX, dtype));
                 break;
             }
             default:
@@ -2039,7 +2039,7 @@ void Dispatcher::prepare_generate_host(GenerateParams& req, Job& owner) {
 std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
     const PreparedGenerateHost& prepared, const std::vector<ModelSubkind>& components,
     const LtxTextPreparationPlan* ltx_text_plan, const HostPreparationStep* additional) {
-    const auto family_dtype = prepared.family == ModelFamily::Anima ? c10::kBFloat16 : config_.inference_dtype;
+    const auto family_dtype = family_compute_dtype(prepared.family, config_.inference_dtype);
     auto storage = std::make_shared<PreparedHostStorage>();
     std::vector<const ModelSource*> sources;
     const auto add = [&](const ModelSource& source) {
@@ -2202,7 +2202,7 @@ std::shared_ptr<PreparedHostStorage> Dispatcher::prepare_generate_stage_host(
                     qwen_host_tensor_dtype(source->header(), key, family_dtype));
             if (source == &prepared.bundle.primary) {
                 if (prepared.family == ModelFamily::ZImage || prepared.family == ModelFamily::Flux2)
-                    conversions.emplace_back(key, torch::kBFloat16);
+                    conversions.emplace_back(key, family_dtype);
                 else if (prepared.family == ModelFamily::MinimaxH3 && h3_host_fp32_weight(key, dtype))
                     conversions.emplace_back(key, torch::kFloat32);
                 else if (prepared.family == ModelFamily::Anima && c10::isFloatingType(dtype))

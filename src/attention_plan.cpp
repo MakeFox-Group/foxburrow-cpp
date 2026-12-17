@@ -678,7 +678,7 @@ std::string geometry_text(const AttentionGeometry& g) {
            " q" + std::to_string(g.query_tokens) + " k" + std::to_string(g.key_tokens) + " w" +
            std::to_string(g.query_width) + "/" + std::to_string(g.value_width) + " " + c10::toString(g.dtype) +
            (g.causal ? " causal" : "") + (g.has_mask ? " mask[" + mask + (g.boolean_mask ? " bool]" : "]") : "") +
-           (g.gqa ? " gqa" : "") + (g.normalize_inputs ? "" : " dense") + (g.requires_lse ? " lse" : "") +
+           (g.gqa ? " gqa" : "") + (g.requires_lse ? " lse" : "") +
            (g.deterministic ? " deterministic" : "");
 }
 }  // namespace
@@ -702,10 +702,17 @@ at::Tensor managed_attention(const at::Tensor& q, const at::Tensor& k,
     if (!stage) throw std::logic_error("attention has no committed stage resource plan");
     for (const auto& plan : stage->attention_plans)
         if (plan && plan->matches(q.get_device(), geometry)) return plan->execute(q, k, v, mask, scale);
-    // (named in full: which geometry ran, and every one the plan declared)
+    // (named: which geometry ran, and the plan's declared ones with their cards, the first eight)
     std::string declared;
-    for (const auto& plan : stage->attention_plans)
-        if (plan) declared += (declared.empty() ? "" : "; ") + geometry_text(plan->geometry());
+    std::size_t listed = 0, total = 0;
+    for (const auto& plan : stage->attention_plans) {
+        if (!plan) continue;
+        if (listed++ < 8)
+            declared += (declared.empty() ? "" : "; ") + geometry_text(plan->geometry()) + " on cuda:" +
+                        std::to_string(plan->device());
+        ++total;
+    }
+    if (total > 8) declared += "; ... " + std::to_string(total - 8) + " more";
     throw std::logic_error("attention geometry was not declared before stage admission: ran " + geometry_text(geometry) +
                            " on cuda:" + std::to_string(q.get_device()) + ", declared [" + declared + "]");
 }

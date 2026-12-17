@@ -2074,7 +2074,7 @@ public:
             // too, after the DiT's)
             Qwen3Model qwen_shape{nullptr};
             if (train::trains_text_encoders(params))
-                qwen_shape = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
+                qwen_shape = make_diffusion_qwen3_shape(ModelFamily::Anima, family_fixed_dtype(ModelFamily::Anima).value());
             train::layout_adapters(train::TrainModules{&*shape, nullptr, nullptr,
                                                        qwen_shape ? &*qwen_shape : nullptr}, params, state);
             train::initialise_state(state, params.optimizer, params.seed);
@@ -4585,7 +4585,7 @@ public:
             // its weights are not counted as the stage's activations (the
             // DiT's twin is made the same way, by the planning pipeline).
             Qwen3Model qwen{nullptr};
-            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
+            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, family_fixed_dtype(ModelFamily::Anima).value());
             for (const auto& [graph, checkpoint, micro] : train_plan_modes(params, card,
                      train_graph_shapes(dataset, begin_, end_).size())) {
             AnimaPipeline::ComponentPlanRequest components;
@@ -4840,7 +4840,7 @@ public:
             // (the text encoder's shape twin: outside the replay, as in the
             // segment's plan)
             Qwen3Model qwen{nullptr};
-            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
+            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, family_fixed_dtype(ModelFamily::Anima).value());
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag() + (te ? ":te=1" : "");
             components.dit = true;
@@ -5040,7 +5040,7 @@ public:
             // (the text encoder's shape twin: outside the replay, as in the
             // segment's plan)
             Qwen3Model qwen{nullptr};
-            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, c10::kBFloat16);
+            if (te) qwen = make_diffusion_qwen3_shape(ModelFamily::Anima, family_fixed_dtype(ModelFamily::Anima).value());
             AnimaPipeline::ComponentPlanRequest components;
             components.label = op_tag() + (te ? ":te=1" : "");
             components.dit = true;

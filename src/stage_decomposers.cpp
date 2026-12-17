@@ -262,7 +262,7 @@ public:
         std::shared_ptr<const PreparedLtxImage> prepared_image;
         if (target->op_tag() == "ltx_image_encode") {
             image_plan = LtxPipeline::plan_image(job->params(),
-                LtxPipeline::geometry_for(job->params()), torch::kBFloat16);
+                LtxPipeline::geometry_for(job->params()), family_compute_dtype(ModelFamily::LTX, dispatcher->config().inference_dtype));
             image_step = HostPreparationStep{
                 {image_plan->key, image_plan->destination_bytes, image_plan->peak_bytes},
                 [&](PreparedHostStorage& result) {
@@ -2173,7 +2173,8 @@ public:
         if (width_ <= 0 || height_ <= 0 || width_ % 16 || height_ % 16)
             throw std::invalid_argument("Flux2 noise geometry must be divisible by 16");
         const auto tokens = checked_resource_mul(height_ / 16, width_ / 16);
-        return {noise_resource_plan(*this, card, {1, static_cast<std::int64_t>(tokens), 128}, c10::kBFloat16)};
+        return {noise_resource_plan(*this, card, {1, static_cast<std::int64_t>(tokens), 128},
+            family_fixed_dtype(ModelFamily::Flux2).value())};
     }
 
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();

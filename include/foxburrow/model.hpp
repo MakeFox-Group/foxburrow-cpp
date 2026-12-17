@@ -32,16 +32,23 @@ namespace foxburrow {
 
 // The dtype a family's diffusion pipeline computes in: ONE answer for the dispatcher that builds the pipeline and
 // the resource plans that trace it (Z-Image's text plan traced at the configured Half while its pipeline ran
-// bfloat16, so every Z-Image text encode was refused at its first attention, 2026-12-17). Z-Image, Flux2, Anima
-// and MOSS compute in bfloat16; every other family in the configured inference dtype.
-inline c10::ScalarType family_compute_dtype(ModelFamily f, c10::ScalarType configured) {
+// bfloat16, so every Z-Image text encode was refused at its first attention, 2026-12-17; its host preparation
+// converted at a third, independent answer). Z-Image, Flux2, Anima, MOSS, LTX and H3 compute in bfloat16; every
+// other family (SDXL, SD1.5) in the configured inference dtype.
+// A family whose dtype is its own, not the configuration's: that dtype; none for the configured families.
+inline std::optional<c10::ScalarType> family_fixed_dtype(ModelFamily f) {
     switch (f) {
         case ModelFamily::ZImage:
         case ModelFamily::Flux2:
         case ModelFamily::Anima:
-        case ModelFamily::Moss: return c10::kBFloat16;
-        default: return configured;
+        case ModelFamily::Moss:
+        case ModelFamily::LTX:
+        case ModelFamily::MinimaxH3: return c10::kBFloat16;
+        default: return std::nullopt;
     }
+}
+inline c10::ScalarType family_compute_dtype(ModelFamily f, c10::ScalarType configured) {
+    return family_fixed_dtype(f).value_or(configured);
 }
 
 

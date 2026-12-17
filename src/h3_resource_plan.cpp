@@ -168,7 +168,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto& cpu = *prepared->h3_inputs;
     const auto geometry = MinimaxH3Pipeline::geometry_for(req);
     const auto base = MinimaxH3Pipeline::base_geometry_for(req);
-    const auto dtype = torch::kBFloat16;
+    const auto dtype = family_compute_dtype(ModelFamily::MinimaxH3, dispatcher->config().inference_dtype);
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     const auto& op = stage.op_tag();
     const auto& tuning = runtime_tuning();

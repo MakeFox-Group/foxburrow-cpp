@@ -32,6 +32,7 @@ enum class AttentionBackend { Empty, Flash, Efficient, Math };
 class AttentionPlan final {
 public:
     const AttentionGeometry& geometry() const noexcept { return geometry_; }
+    int device() const noexcept { return device_; }
     AttentionBackend backend() const noexcept { return backend_; }
     std::size_t workspace_bytes() const noexcept { return workspace_; }
     std::size_t output_bytes() const noexcept { return output_; }

@@ -273,7 +273,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
     const auto job = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
     TORCH_CHECK(job, "LTX stage lost its admitted generation attempt");
     auto request = job->params(); request.resolved_loras = prepared->loras;
-    const auto dtype = torch::kBFloat16;
+    const auto dtype = family_compute_dtype(ModelFamily::LTX, dispatcher->config().inference_dtype);
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     const auto& op = stage.op_tag();
     const auto geometry = LtxPipeline::geometry_for(request);

@@ -581,7 +581,7 @@ AnimaDiT make_anima_dit_shape(const PreparedGenerateHost& prepared) {
         if (const auto module_name = anima_dit_module_name(name)) modules.push_back(*module_name);
     ShapeModuleConstructionScope shape;
     AnimaDiT model(2048, anima_dit_block_count(modules));
-    model->to(torch::kMeta, c10::kBFloat16);
+    model->to(torch::kMeta, family_fixed_dtype(ModelFamily::Anima).value());
     return model;
 }
 
@@ -1842,7 +1842,7 @@ std::vector<ContentKey> AnimaPipeline::plan_components(const Stage& stage, const
         if (!dit) throw std::logic_error("Anima plan lost prepared DiT ownership");
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaDit;
         keys.push_back({reference, component_representation_hash(
-            anima_dit_payload(dit->key().hash, plan.streamed, plan.prefetch_depth), c10::kBFloat16, "anima_dit")});
+            anima_dit_payload(dit->key().hash, plan.streamed, plan.prefetch_depth), family_fixed_dtype(ModelFamily::Anima).value(), "anima_dit")});
     }
     if (components.vae_decode || components.vae_encode) {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaVae;
@@ -1861,7 +1861,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
     const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced) {
     if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
-    const auto compute_dtype = c10::kBFloat16;
+    const auto compute_dtype = family_fixed_dtype(ModelFamily::Anima).value();
     const auto& op = components.label;
     const bool denoise = components.dit;
     const bool decode = components.vae_decode;

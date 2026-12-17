@@ -1823,19 +1823,43 @@ bool SchedulerDriver::load_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
 void SchedulerDriver::seat_taggers() {
     if (!Gpus::initialised()) return;
     std::vector<std::pair<int, std::future<void>>> waiting;
+    // THE SEATS ARE SIZED SIDE BY SIDE, one thread per card (each sweep plans every token grid: seconds), then
+    // claimed and loaded in turn at the sizes found.
+    struct Sizing {
+        Gpu* card;
+        std::shared_ptr<ModelBase> prepared;
+        std::future<std::optional<fb::VmmSpace::ExecutionBudget>> size;
+    };
+    std::vector<Sizing> sizings;
     for (auto* lane : Gpus::instance().tagger_lanes()) {
         auto& card = lane->card();
-        const int cuda = card.cuda_index();
         const auto model = card.tagger_model();
         std::shared_ptr<ModelBase> prepared;
         try {
             prepared = global_tagger_cache().prepare(model);
         } catch (const std::exception& error) {
             spdlog::error("[tagger] cuda={} tagger '{}' cannot be read ({}); the card runs no tagger until it can",
-                          cuda, model, error.what());
+                          card.cuda_index(), model, error.what());
             card.defer_tagger_seat();
             continue;
         }
+        auto size = std::async(std::launch::async, [&card, prepared]() mutable {
+            return size_tagger_seat(card, prepared);
+        });
+        sizings.push_back({&card, std::move(prepared), std::move(size)});
+    }
+    for (auto& sizing : sizings) {
+        auto& card = *sizing.card;
+        const int cuda = card.cuda_index();
+        const auto model = card.tagger_model();
+        auto prepared = std::move(sizing.prepared);
+        const auto sized = sizing.size.get();
+        if (!sized) {
+            card.defer_tagger_seat();
+            spdlog::error("[tagger] cuda={} tagger '{}' was not seated at startup", cuda, model);
+            continue;
+        }
+        card.note_tagger_size(*sized);
         auto done = std::make_shared<std::promise<void>>();
         auto loaded = done->get_future();
         if (seat_tagger(card, std::move(prepared), std::move(done)))

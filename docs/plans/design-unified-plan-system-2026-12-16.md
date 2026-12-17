@@ -3282,6 +3282,12 @@ Every family is correct at every step: a family not yet moved is served by the e
   owner requirement. Speed work is NOT a gate: complete every larger item and the whole plan first; evaluation
   time is measured and reported, not chased, until then. (State at the ruling: SDXL 0.6-0.85 ms of CPU work,
   1.3-2.1 ms on an idle-clocked core; LTX text 0.6 ms; every other op under it.)
+- **OWNER RULINGS 12-17 (later the same hour):**
+  1. DEADLINE: SDXL, MOSS, Anima, H3 and LTX fully ready on the new plan system within a few hours.
+  2. PERFORMANCE BAR: the new system must not be generally worse than the old plan system; finer speed
+     work waits until after release. (The old system's per-job planning was the 14-40 ms full-trace and
+     ResourceLiveness path; template answers are 0.6-2 ms, memo hits ~0.)
+  3. ORDER: complete the larger items and the whole plan before any performance nitpicking.
 - **Time:** stage Ready to plan, per op, against §1. Accepted: a template evaluation takes at most 2 ms at the
   99th percentile for every op, measured on Glucose (measured so far, Q-F, as a replay bound only: SDXL denoise,
   Anima DiT, MOSS VAE decode, LTX VAE decode, H3 DiT, LTX DiT and the H3 VAE decode on its old tiling; every

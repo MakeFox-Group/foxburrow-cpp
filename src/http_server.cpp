@@ -8031,11 +8031,8 @@ void handle_one_request(
             }
 
 
-            // === GET /taggers, /bgremovers, /upscalers — auxiliary model lists.
-            // Returns a stable shape per entry: name, kind, pinned_on (list of
-            // GPU indices), loaded_on (currently-resident GPU indices).
+            // === GET /plan — the plan cache's counts and evaluation times (design §12, Q-F).
             if (req.method() == http::verb::get && path_only == "/plan") {
-                // The plan cache's counts and its template answers' times per op (design §12, Q-F).
                 const auto stats = foxburrow::plan::plan_cache_stats();
                 nlohmann::json j;
                 j["keys"] = stats.keys;
@@ -8047,14 +8044,23 @@ void handle_one_request(
                 j["memo_hits"] = stats.memo_hits;
                 j["exact_hits"] = stats.exact_hits;
                 j["failures"] = stats.failures;
+                const auto quantiles = [](const foxburrow::plan::PlanEvaluationQuantiles& q) {
+                    return nlohmann::json{{"count", q.count}, {"p50_ms", q.p50_ms}, {"p99_ms", q.p99_ms},
+                                          {"max_ms", q.max_ms}};
+                };
                 j["evaluation"] = nlohmann::json::array();
                 for (const auto& t : stats.evaluation)
-                    j["evaluation"].push_back({{"family", t.family}, {"op", t.op}, {"count", t.count},
-                                               {"p50_ms", t.p50_ms}, {"p99_ms", t.p99_ms}, {"max_ms", t.max_ms}});
+                    j["evaluation"].push_back({{"family", t.family}, {"op", t.op},
+                                               {"answered", quantiles(t.answered)},
+                                               {"unanswered", quantiles(t.unanswered)}});
                 if (!write_json(j)) break;
                 if (!req.keep_alive()) break;
                 continue;
             }
+
+            // === GET /taggers, /bgremovers, /upscalers — auxiliary model lists.
+            // Returns a stable shape per entry: name, kind, pinned_on (list of
+            // GPU indices), loaded_on (currently-resident GPU indices).
             if (req.method() == http::verb::get && path_only == "/taggers") {
                 auto names = global_tagger_cache().available_names();
                 std::sort(names.begin(), names.end());

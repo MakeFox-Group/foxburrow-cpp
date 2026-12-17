@@ -44,12 +44,20 @@ template <class T> concept MakesShape = requires(T v) { Shape{v}; };
 template <class T> concept SizesEmpty = requires(T v) { fb::empty({v}, at::TensorOptions{}); };
 template <class T> concept SizesView = requires(T v, const at::Tensor& t) { fb::view(t, {v}); };
 template <class T> concept SizesNarrow = requires(T v, const at::Tensor& t) { fb::narrow(t, 0, v, v); };
+template <class T> concept SizesReshape = requires(T v, const at::Tensor& t) { fb::reshape(t, {v}); };
+template <class T> concept SizesExpand = requires(T v, const at::Tensor& t) { fb::expand(t, {v}); };
+template <class T> concept SizesZeros = requires(T v) { fb::zeros({v}, at::TensorOptions{}); };
+template <class T> concept SizesFull = requires(T v) { fb::full({v}, at::Scalar(0), at::TensorOptions{}); };
 static_assert(!std::convertible_to<ScalarValue, std::int64_t> && !std::convertible_to<ScalarValue, Dim>);
 static_assert(!std::constructible_from<Dim, ScalarValue>);
 static_assert(MakesShape<Dim> && MakesShape<std::int64_t> && !MakesShape<ScalarValue>);
 static_assert(SizesEmpty<Dim> && SizesEmpty<std::int64_t> && !SizesEmpty<ScalarValue>);
 static_assert(SizesView<Dim> && !SizesView<ScalarValue>);
 static_assert(SizesNarrow<Dim> && !SizesNarrow<ScalarValue>);
+static_assert(SizesReshape<Dim> && !SizesReshape<ScalarValue>);
+static_assert(SizesExpand<Dim> && !SizesExpand<ScalarValue>);
+static_assert(SizesZeros<Dim> && !SizesZeros<ScalarValue>);
+static_assert(SizesFull<Dim> && !SizesFull<ScalarValue>);
 }  // namespace safety
 
 namespace {

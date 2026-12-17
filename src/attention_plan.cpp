@@ -496,8 +496,14 @@ at::Tensor AttentionPlan::execute(const at::Tensor& query, const at::Tensor& key
                             : (upstream.to(at::kFloat) * saved->out.transpose(1, 2).to(at::kFloat))
                                   .sum(-1).transpose(-2, -1).contiguous();
                         at::Tensor workspace;
-                        if (storage.workspace_bytes)
+                        if (storage.workspace_bytes) {
+                            // (the prepared kernel's: marked as a library workspace in the whole trace, but
+                            //  not through scope->workspace(), whose library_workspace_bytes training's graph
+                            //  storage adds to a pool that already holds this allocation)
+                            const PlanStructureScope::Workspace record(
+                                static_cast<std::size_t>(storage.workspace_bytes));
                             workspace = at::empty({storage.workspace_bytes}, options.dtype(at::kByte));
+                        }
                         return {grad_q.transpose(1, 2), grad_k.transpose(1, 2), grad_v.transpose(1, 2)};
                     }
                     auto result = at::_scaled_dot_product_efficient_attention_backward(grads.at(0),

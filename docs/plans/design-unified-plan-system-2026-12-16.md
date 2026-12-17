@@ -1034,6 +1034,16 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    workspace_allocations() takes the allocations made under that record; qc predicts them as the prepared
    operator's (the traced bytes) and qb counts them as such; the 1-D-byte `aten::empty` shape rule is gone
    from both, so a formula buffer of that shape is fitted. Needs traces from the new build (with the tests).
+   AUDIT 10 (12-17, Sonnet; 40bdb958, cf889553, 1276d7a5): no HIGH/MEDIUM. Fixed: efficient attention's
+   backward byte workspace (attention_plan.cpp, made outside scope->workspace()) marked with the record
+   directly (not through workspace(), whose library_workspace_bytes training's graph storage would add on top
+   of the pool already holding it); ~Workspace never throws (a close that cannot be written marks the trace
+   broken); prove.py warns once when traces predate the record; item 13's checks widened to reshape, expand,
+   zeros and full. Kept: blind op/end pairing (shared by every prove.py walker, the file is balanced).
+   AUDIT 11 (12-17, Sonnet; cd2c3599): no HIGH/MEDIUM. Fixed: §13.2 no longer points at the deleted
+   evalbench/dump; evaluations that found no variant are timed too (`unanswered`); a variant's first
+   evaluation (operator preparation) documented as measured; NaN-safe bucket test; the histogram key built
+   before mu_; the route's banner and header comments placed right; include order.
 13. **`Dim::scalar()` misuse test** in §12's safety tests: a scalar routed into a shape fails to compile, and
    a deliberately unchecked path is caught by R3.
    *Compile half WRITTEN (12-17):* concept-based negative checks (a requires-expression inside a concept
@@ -2746,8 +2756,7 @@ writes, so traces from any number of runs and job sets can share one directory. 
 ### 13.2 The questions (`prove.py <trace dir> <question> [file-name substring] [--why]`)
 
 The substring picks an op, a model or a card (e.g. `sdxl_denoise_base.cuda1`, `ltx_dit_sample`); it is the
-first argument after the question that does not start with `--`, and flags may go anywhere. `dump` takes
-trace file PATHS instead (`prove.py <dir> dump <path> [...]`). Python buffers the
+first argument after the question that does not start with `--`, and flags may go anywhere. Python buffers the
 output when it is redirected to a file, so a long run prints nothing until it finishes. Runs over every op
 take up to about 50 minutes of CPU: they are offline analyses, run in the background and only when needed;
 prefer one op (a substring) at a time, which takes seconds to minutes.
@@ -2757,17 +2766,15 @@ prefer one op (a substring) at a time, which takes seconds to minutes.
 | `qa` | Every allocation is the storage of a tensor that its operator, or an operator enclosing it, returns | 0 unexplained | 7.33 M allocations, 31 ops: 0 unexplained |
 | `qsim` | The replica of the engine's Meta allocator (512 alignment, best-fit graph-pool slots) reproduces each trace's peak and pool | equal to the byte on every trace | 420 of 420 |
 | `qdet` | The same stage at the same sizes gives the same trace | identical within one card model | 61 of 86 pairs identical; all 25 differences are 5080 vs 5090 |
-| `qb` | Within one structure seen at 4 or more sizes, every dimension of every allocated tensor is a formula in §5.1's language | everything fits except library byte workspaces (§5.5) | 100% for SDXL denoise, H3 DiT, LTX DiT/connect/VAE, H3 audio, MOSS VAE/text (Q-B); tiled decodes not yet measurable |
-| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peak AND pool (zero tolerance). Groups by card; groups under 5 sizes and empty traces are not judged, 5-7 sizes are printed "indicative". Library byte workspaces are taken from the trace and counted. `--why` lists mispredicted allocations | never under, at most 32 MiB over, at 8 or more sizes | to the byte on peak and pool: SDXL denoise 12 of 12, H3 DiT fl2va 11 of 11 (ref2va 7 of 8, the 8th +10.4 MiB), LTX DiT 1,568 of 1,568 |
+| `qb` | Within one structure seen at 4 or more sizes, every dimension of every allocated tensor is a formula in §5.1's language | everything fits except library workspaces (§5.5: the allocations under a trace's `fb::workspace` record) | 100% for SDXL denoise, H3 DiT, LTX DiT/connect/VAE, H3 audio, MOSS VAE/text (Q-B); tiled decodes not yet measurable |
+| `qc` | Leave one size out: fit on the other sizes, predict the held-out size, replay the allocator, compare peak AND pool (zero tolerance). Groups by card; groups under 5 sizes and empty traces are not judged, 5-7 sizes are printed "indicative". Library workspaces (under an `fb::workspace` record) are taken from the trace and counted; a trace from before that record warns. `--why` lists mispredicted allocations | never under, at most 32 MiB over, at 8 or more sizes | to the byte on peak and pool: SDXL denoise 12 of 12, H3 DiT fl2va 11 of 11 (ref2va 7 of 8, the 8th +10.4 MiB), LTX DiT 1,568 of 1,568 |
 | `qfix` | Exact loop skipping: the allocator state settles after 1-3 passes, and skipping the rest gives the same peak and pool | 0 "SKIP CHANGED THE RESULT" | 0 failures on every op; prints the share of events still replayed |
 | `qd`, `ql` | Earlier loop reports | (superseded by `qfix`: `ql`'s two-pass column cut passes by age and is invalid) | |
-| `dump` | Writes the largest trace of each named file as events for `evalbench` | | |
 
-Evaluation time: `prove.py <dir> dump <trace files>` writes `<name>.events` to the temp directory; build
-`g++ -O2 -std=c++20 tools/testset/plan_paths/evalbench.cpp -o evalbench` and run `evalbench <events
-files>`. It times formula evaluation plus allocator replay on the whole event list (no loop skipped, the
-worst case), with the engine's linear slot scan and with an ordered multiset. Multiply by the share of events
-`qfix` says are still replayed. The bar is 2 ms (§12).
+Evaluation time: the engine measures it (Remaining work 2): `curl http://<burrow>:15888/plan` gives each
+op's template answers (`answered`: count, p50, p99, max in ms) and the evaluations that found no variant
+(`unanswered`). The bar is 2 ms at p99 (§12). (evalbench.cpp, the earlier synthetic-formula bound, is
+deleted; its table above is history.)
 
 Other tools: `analyse.py` (live answers while a run is going), `report.py` (code paths per op from the
 daemon's `[plan-structure]` lines), `diff.py` and `converge.py`/`converge.sh` (where two traces split, and
@@ -2822,9 +2829,8 @@ with 4 such sizes added, it was predicted to the byte.
 
 **Then** capture traces (13.1) and run, for the family's ops: `qa` (0 unexplained), `qsim` (every trace exact),
 `qdet` (identical within a card model), `qb` (everything but workspaces fits), `qc` (never under, at most 32
-MiB over, on every held-out size, at 8 or more sizes), `qfix` (0 failures), and `evalbench` (its whole-trace
-time times `qfix`'s share of events still replayed, under 2 ms; the bar itself is §12's p99 of the real
-evaluator).
+MiB over, on every held-out size, at 8 or more sizes), `qfix` (0 failures), and GET /plan after the family's
+jobs (every op's `answered` p99 under 2 ms, §12).
 Record each result in "Open questions" when it is measured. An op that fails any of them stays on the exact
 tier until the failure is understood and fixed.
 

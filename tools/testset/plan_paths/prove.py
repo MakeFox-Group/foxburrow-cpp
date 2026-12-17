@@ -88,12 +88,19 @@ def workspace_allocations(trace):
     written by MetaOperatorPlanningScope::workspace): the evaluator takes these from the operator prepared for
     the job's geometry (§5.5), as execution does. Classified from the trace's operator records, never from a
     shape, so a formula buffer that happens to be 1-D bytes is still fitted."""
-    stack, out = [], set()
+    stack, out, marked = [], set(), False
     for e in trace.events:
-        if e[0] == "op": stack.append(e[1])
+        if e[0] == "op":
+            stack.append(e[1]); marked = marked or e[1] == "fb::workspace"
         elif e[0] == "end" and stack: stack.pop()
         elif e[0] == "a" and "fb::workspace" in stack: out.add(e[3])
+    if not marked and not _warned_unmarked and any(op == "aten::empty" for _, op in trace.allocs):
+        # (a trace from before the record: its library workspaces would be fitted as formulas, silently)
+        _warned_unmarked.append(True)
+        print("warning: traces without an fb::workspace record (captured before 1276d7a5?): their library "
+              "workspaces are fitted as formulas; capture them again", file=sys.stderr)
     return out
+_warned_unmarked = []   # (once a run)
 
 def tensor_of_each_allocation(trace):
     """-> {allocation number: (sizes, item)} for allocations tied to a returned tensor (qa's rule)."""

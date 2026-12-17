@@ -1236,6 +1236,7 @@ void describe(std::string& text, const c10::IValue& value) {
 }
 struct PlanStructureScope::Trace {
     std::string body;
+    bool broken = false;   // (a record that could not be closed: the file is not written)
     std::unordered_map<std::string, std::uint32_t> ids;
     std::uint32_t id(const std::string& text) {
         const auto [found, added] = ids.try_emplace(text, static_cast<std::uint32_t>(ids.size()));
@@ -1260,8 +1261,15 @@ PlanStructureScope::Workspace::Workspace(std::size_t bytes) : bytes_(bytes), ope
 }
 PlanStructureScope::Workspace::~Workspace() {
     // (closed even when the allocation threw, so the file's operator nesting stays whole; the scope that
-    //  opened it is still the active one: a workspace is made and returned inside one build)
-    if (open_ && tracing()) ended(std::to_string(bytes_) + ":1");
+    //  opened it is still the active one: a workspace is made and returned inside one build. A destructor
+    //  must not throw: a close that cannot be written leaves the nesting unbalanced, so the trace is marked
+    //  broken and never written, rather than written wrong.)
+    if (!open_ || !tracing()) return;
+    try {
+        ended(std::to_string(bytes_) + ":1");
+    } catch (...) {
+        active_plan_structure->trace_->broken = true;
+    }
 }
 void PlanStructureScope::begun(const void*& build, std::size_t& ordinal) {
     if (!active_plan_structure) return;
@@ -1341,7 +1349,9 @@ void PlanStructureScope::log(const std::string& stage, const std::string& op, in
         each += fmt::format("{}{}/{}/{:016x}/{:016x}", each.empty() ? "" : ",", record.operators,
                             record.allocations, record.sequence, record.operator_set);
     }
-    if (trace_) {
+    if (trace_ && trace_->broken) {
+        spdlog::warn("[plan-structure] stage={} op={}: the whole trace lost a record and is not written", stage, op);
+    } else if (trace_) {
         // One file a build: <directory>/<stage with / as _>.<op>.trace
         std::string name = stage + "." + op + ".cuda" + std::to_string(cuda) + (ahead ? ".ahead" : "") + ".trace";
         for (auto& letter : name) if (letter == '/' || letter == ' ') letter = '_';

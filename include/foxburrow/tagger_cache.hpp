@@ -166,9 +166,9 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
 // geometries (the NaFlex sequence is padded to its whole length; only the
 // position embedding's resize differs), so the plan of the grid with the most
 // working memory, each byte field raised to its largest over every grid,
-// serves every picture and is the seat's budget. The card's last seat's
-// (Gpu::claim_tag_stage commits it only while that seat is Ready with the
-// stage's tagger); null before any seat is sized.
+// serves every picture and is the seat's budget. The plan of the card's
+// seat once a load under it has succeeded (load_seated_tagger); null before
+// that, and from when the card sizes its seat again until the next load.
 std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card);
 // Whether the card's last seat was sized for this tagger source (its payload
 // digest): a held seat is kept for a source that has not changed, without

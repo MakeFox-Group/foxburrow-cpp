@@ -452,11 +452,9 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     const auto demands = component_transfer_demand();
     // The code this op's first run on the card will make the driver load, kept
     // free by admission as external bytes (lazy native code:
-    // native_kernel_residency.hpp). Nothing once the op has run here.
-    // (not a tag stage: it runs in the tagger's seat, which is its whole
-    // reservation and is sized without it; its code is charged after it runs)
-    const auto native_code = sched_class() == SchedulingClass::Tag
-        ? std::size_t{0} : native_code_forecast(card.cuda_index(), op_tag());
+    // native_kernel_residency.hpp). Nothing once the op has run here. (A tag
+    // stage is never planned: it commits its seat's plan, Gpu::claim_tag_stage.)
+    const auto native_code = native_code_forecast(card.cuda_index(), op_tag());
     const auto placeable = card.placeable_vram();
     for (auto& plan : plans) {
         if (!demands.empty()) {

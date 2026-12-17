@@ -18,6 +18,9 @@
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/convolution_plan.hpp"     // the seat plan's operator plans
+#include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/sage_resource_plan.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -25,15 +28,16 @@
 #include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/stage_resource_plan.hpp"
-#include <climits>
 #include <ATen/Context.h>
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
+#include <optional>
 #include <set>
 #include <map>
 #include <mutex>
@@ -707,16 +711,17 @@ plan::PlanDraft plan_tagger_grid(const std::shared_ptr<TaggerModel>& model, cons
 }
 
 // A tag job's plan for the token grid `grid`, from plan_stage: the grid's sides are the template's symbols (a
-// side of 1 a key count, PlanRequest::size). `memoize`: false for the seat's sweep (PlanRequest::memoize).
+// side of 1 a key count, PlanRequest::size). Never remembered: the seat's sweep asks thousands of grids once
+// (PlanRequest::memoize).
 StageResourcePlan tagger_grid_plan(const std::shared_ptr<TaggerModel>& model,
                                    const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
-                                   std::pair<int, int> grid, bool memoize) {
+                                   std::pair<int, int> grid) {
     auto plans = shared_model_plans("tag", "tagger", prepared, card,
         {{"grid_high", grid.first, 1}, {"grid_wide", grid.second, 1}},
         [&](std::size_t workspace, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced) {
             return std::vector<plan::PlanDraft>{
                 plan_tagger_grid(model, card, sizes[0], sizes[1], workspace, traced.emplace_back())};
-        }, memoize);
+        }, /*memoize=*/false);
     return std::move(plans.front());
 }
 }  // namespace
@@ -740,18 +745,31 @@ std::size_t tagger_input_copy_bytes(const Tagger& tagger, c10::ScalarType dtype)
 // Per card and tagger source, as tagger_seat_budget found them: the token
 // grid (rows, columns) whose plan holds the most working memory (the picture
 // the seat's first forward is run with), and the seat's plan.
-// (one per card: a seat sized again, for another tagger source, replaces it)
+// (one per card: a seat sized again, for another tagger source, replaces it. A card is a tagger card for the
+// life of the process (main.cpp's mark_tagger), so a record is never orphaned; it holds the source it was sized
+// from, through the plan's prepared model, only until the card sizes again, and the seat holds that source
+// loaded meanwhile in any case)
 struct SeatRecord {
     std::string source;   // the tagger source's payload digest
     std::pair<int, int> largest{1, 1};
     std::shared_ptr<const StageResourcePlan> plan;
+    // (a load into the seat succeeded under this plan: only then do tag jobs commit it, so a plan sized for
+    // another source is never committed to the tagger already on the card)
+    bool loaded = false;
 };
 std::mutex seat_mutex;
 std::map<int, SeatRecord> seats;
 
-// Each byte field of `into` raised to `grid`'s (the seat holds every grid's largest), and any operator plan
-// `grid` holds that `into` does not (every grid's are the same geometries: none is expected).
-void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid) {
+// Each byte field of `into` raised to `grid`'s (one plan serves every picture, so it holds every grid's
+// largest of each), and any operator plan `grid` holds that `into` has none matching (every grid's are the same
+// geometries: none is expected; matched by geometry, not by pointer, so a re-prepared plan is not doubled).
+// Every grid of one tagger has the same layout of working memory (StageResourcePlan::workspace_bytes: reused or
+// not), so the raised plan's working memory is at least every grid's own; grids that differ there are a defect
+// of the trace, said at once, never summed into a figure below one of them.
+void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int cuda) {
+    if ((into.workspace_reuse_bytes == 0) != (grid.workspace_reuse_bytes == 0))
+        throw std::logic_error("tagger seat: token grids plan working memory in different layouts "
+                               "(reused in one, not in another)");
     for (auto field : {&StageResourcePlan::resident_weights_bytes, &StageResourcePlan::streaming_ring_bytes,
                        &StageResourcePlan::graph_storage_bytes, &StageResourcePlan::workspace_reuse_bytes,
                        &StageResourcePlan::retained_input_bytes, &StageResourcePlan::input_copy_bytes,
@@ -759,14 +777,22 @@ void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid) {
                        &StageResourcePlan::library_workspace_bytes, &StageResourcePlan::transient_load_bytes,
                        &StageResourcePlan::external_bytes, &StageResourcePlan::first_run_code_bytes})
         into.*field = std::max(into.*field, grid.*field);
-    const auto merge = [](auto& mine, const auto& theirs) {
+    const auto merge = [](auto& mine, const auto& theirs, const auto& same) {
         for (const auto& plan : theirs)
-            if (std::find(mine.begin(), mine.end(), plan) == mine.end()) mine.push_back(plan);
+            if (std::none_of(mine.begin(), mine.end(), [&](const auto& held) { return same(*held, *plan); }))
+                mine.push_back(plan);
     };
-    merge(into.attention_plans, grid.attention_plans);
-    merge(into.convolution_plans, grid.convolution_plans);
-    merge(into.nvfp4_plans, grid.nvfp4_plans);
-    merge(into.sage_plans, grid.sage_plans);
+    merge(into.attention_plans, grid.attention_plans,
+          [cuda](const AttentionPlan& a, const AttentionPlan& b) { return a.matches(cuda, b.geometry()); });
+    merge(into.convolution_plans, grid.convolution_plans,
+          [cuda](const ConvolutionPlan& a, const ConvolutionPlan& b) { return a.matches(cuda, b.geometry()); });
+    merge(into.nvfp4_plans, grid.nvfp4_plans, [](const nvfp4::LinearPlan& a, const nvfp4::LinearPlan& b) {
+        return a.cuda_index == b.cuda_index && a.m == b.m && a.n == b.n && a.k == b.k && a.with_bias == b.with_bias
+            && a.workspace_bytes == b.workspace_bytes;
+    });
+    merge(into.sage_plans, grid.sage_plans, [](const SageAttentionPlan& a, const SageAttentionPlan& b) {
+        return a.matches(b.cuda_index, b.geometry, b.return_lse);
+    });
 }
 }  // namespace
 
@@ -782,7 +808,7 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     std::vector<StageResourcePlan> others;
     // (each grid's plan as a job of that grid gets it: evaluated from the key's template, never remembered)
     const auto hold = [&](std::pair<int, int> grid) {
-        auto plan = tagger_grid_plan(model, prepared, card, grid, false);
+        auto plan = tagger_grid_plan(model, prepared, card, grid);
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
         if (!seat || plan.workspace_bytes() > largest_working) {
             largest = grid;
@@ -790,12 +816,12 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
             if (seat) others.push_back(std::move(*seat));
             seat = std::move(plan);
         } else {
-            raise_seat_plan(*seat, plan);
+            raise_seat_plan(*seat, plan, card.cuda_index());
         }
     };
     // (the seat's plan and budget, remembered for every tag job and the seat's first forward)
     const auto remember = [&] {
-        for (const auto& other : others) raise_seat_plan(*seat, other);
+        for (const auto& other : others) raise_seat_plan(*seat, other, card.cuda_index());
         budget.bytes[0] = seat->durable_bytes();
         budget.bytes[1] = seat->workspace_bytes();
         budget.bytes[2] = seat->external_bytes;
@@ -830,17 +856,21 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns, ++grids)
             hold({rows, columns});
     remember();
+    // (working: the one plan's, which holds each part at its largest over every grid; the largest single
+    // picture's beside it, so what serving every picture with one plan costs is in the log)
     spdlog::info("[tagger] seat cuda={} {}: {} grids sized in {:.0f} ms; durable {} MiB, working {} MiB "
-                 "(largest at {}x{}), external {} MiB", card.cuda_index(), model->blueprint()->architecture(), grids,
+                 "(largest picture {} MiB at {}x{}), external {} MiB", card.cuda_index(),
+                 model->blueprint()->architecture(), grids,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
-                 budget.bytes[0] >> 20, budget.bytes[1] >> 20, largest.first, largest.second, budget.bytes[2] >> 20);
+                 budget.bytes[0] >> 20, budget.bytes[1] >> 20, largest_working >> 20, largest.first, largest.second,
+                 budget.bytes[2] >> 20);
     return budget;
 }
 
 std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card) {
     std::lock_guard lock(seat_mutex);
     const auto found = seats.find(card.cuda_index());
-    return found == seats.end() ? nullptr : found->second.plan;
+    return found == seats.end() || !found->second.loaded ? nullptr : found->second.plan;
 }
 
 bool tagger_seat_sized_for(const Gpu& card, const ModelBase& prepared) {
@@ -918,6 +948,10 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     stream.synchronize();
     if (!scores.defined() || !torch::isfinite(scores).all().item<bool>())
         throw std::runtime_error("the tagger's first forward on this card returned non-finite scores");
+    // (the plan this tagger was loaded and run under is the one its tag jobs commit: tagger_seat_plan)
+    std::lock_guard lock(seat_mutex);
+    if (const auto found = seats.find(card.cuda_index()); found != seats.end() && found->second.plan == seat.plan)
+        found->second.loaded = true;
 }
 
 namespace {

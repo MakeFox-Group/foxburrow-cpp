@@ -1723,7 +1723,6 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
             // SIZED ON THE TAGGER LANE'S OWN THREAD, never on the scheduler's: the sweep plans every token grid
             // a picture can make (seconds). The seat stays due meanwhile, so the card starts nothing else
             // (Gpu::try_claim_stage), and the pass this task wakes claims it at the size found.
-            if (runner == tagger_runners_.end() || !lane) return false;
             busy->store(true, std::memory_order_release);
             const bool posted = runner->second->run_task([this, &card, prepared, busy]() mutable {
                 if (const auto worked_out = size_tagger_seat(card, prepared)) card.note_tagger_size(*worked_out);
@@ -1921,8 +1920,8 @@ void SchedulerDriver::unload_tagger(Gpu& card, std::shared_ptr<Lane::BusyHold> h
             if (still_withheld)
                 spdlog::warn("[tagger] cuda={} {} for the training job on this card", cuda, what);
             else if (resize)
-                spdlog::warn("[tagger] cuda={} {}: the tagger's file is no longer the size the seat was taken "
-                             "for, and the seat is taken again at the new one", cuda, what);
+                spdlog::warn("[tagger] cuda={} {}: the tagger's source (its weights or its labels) has changed "
+                             "since the seat was sized, and the seat is sized and taken again for it", cuda, what);
             else
                 spdlog::warn("[tagger] cuda={} {}; the training job it left for has left the card meanwhile, "
                              "and the seat is taken again now", cuda, what);

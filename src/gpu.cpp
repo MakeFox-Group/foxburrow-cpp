@@ -2374,7 +2374,7 @@ bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& 
     // A TAG JOB IS NEVER PLANNED: it commits its seat's plan (tagger_seat_plan), made once when the seat was
     // sized for every token grid a picture can make, so it fits the seat by construction.
     const auto seat_plan = tagger_seat_plan(*this);
-    if (!seat_plan || !seat_plan->complete) { reason = "this card's tagger seat is not sized"; return false; }
+    if (!seat_plan || !seat_plan->complete) { reason = "this card's tagger is not loaded in its seat"; return false; }
     auto plan = *seat_plan;
     StageClaim claim;
     claim.stage = stage.id();

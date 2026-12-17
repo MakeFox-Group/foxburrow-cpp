@@ -648,6 +648,28 @@ Rules for this list (owner, 2026-12-16):
   too but has a middle of 6 passes: three periods (the evidence a rise needs) are the whole middle, so nothing is
   left to skip; the cost is bounded by that length (1.76 ms with caches flushed), and a longer hires pass skips.
   Kept: three samples per phase stay required (two cannot tell a rise from a one-off).
+  AUDIT 60 (Sonnet, 7f7f77fc + 66db5a80): no case under the full replay; period 1 unchanged. Fixed (e8e3a4bb):
+  the test proved no period-2 path ran (now replay_cycled, a new EvaluationResult field and GET /plan
+  replay_mean.cycled_passes, must be > 0 for the cycle stages), had no kept-at-P>1, period-3, nested or
+  cross-count case (all added: compiled at 40 steps, evaluated at 40, 41, 80, each against a fresh trace exactly),
+  and a loose ops bound (now: the 80-step replay at most 1.1x the 40-step one, and it must skip); count_class
+  capped at 4 while a middle now reaches 14 passes before skipping: class 4 is now a middle too short to settle
+  and 5 one the replay skips (both exact, by different paths, each verified by R3 before trusted); the history
+  accessor written twice (back_of); stale comments. Three mutations of the period skip (kept copies a period
+  short, nonzero of one phase, new slots of one phase) each fail the check.
+  FOUND by the cross-count case and FIXED (e8e3a4bb, DECISION ESCAPE TAIL): a step loop whose tail decide()
+  chose as 0 (Euler, DDIM, flow-match Euler: their last step is like the middle ones) was pinned to its traced
+  step count, because its last pass's result is freed after the loop and a middle pass cannot be named from
+  outside its loop (bound_free: "a middle pass's allocation freed from outside its loop"). Every such template
+  served one step count (the SDXL Euler keys carried 4 variants each for it). Now bound_free records, per loop
+  position, the tail that would hold each escaping pass among the last 4 (tail_need_), and the loops are decided
+  again with at least that tail and every free bounded again until no tail grows (at most 4, so it ends); a tail
+  pass is named from the end, so the free resolves at any count. Euler and DDIM: tail 1, every count; UniPC: tail
+  4 (its history of three model outputs is freed after the loop). An escaping pass further back than 4 still
+  pins (exact), as before. This is the epilogue of a software-pipelined loop holding the iterations whose values
+  live out of the loop (Rau 1994, above; Lam 1988: live-out values are taken from the epilogue's copies).
+  To verify live: round 35 adds an Euler job at two step counts of one size (the second answered by the first's
+  variant).
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:

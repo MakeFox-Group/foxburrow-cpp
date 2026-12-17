@@ -770,6 +770,9 @@ Rules for this list (owner, 2026-12-16):
   settling inside). The next lever, if round 12 stays above the bar, is fewer operations, not cheaper ones:
   an inner loop entered again with the same entry state (up to the rises a settled outer loop proves) can
   reuse its last run's transition instead of replaying it (the (3) of the step-class REVISED order).
+  AUDIT 33 (78b040e4, b2913b85): no HIGH/MEDIUM/LOW; the shift and mask proven exact for every int64 (C++20
+  defines a negative right shift as arithmetic; INT64_MIN, b=1 and b=2^62 checked), every caller reads the
+  result only; the in-place compaction proven, the end-of-loop compact still needed (non-middle passes).
 
 #### B. Keys marked exact-only (each a lost template)
 

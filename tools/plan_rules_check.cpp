@@ -1,6 +1,9 @@
 // plan_rules_check — §12's unit tests of the plan system (design-unified-plan-system-2026-12-16.md §12, P4a-c).
 //
-//   plan_rules_check [--seed N] [--trials T] [--only SUBSTRING]
+//   plan_rules_check [--seed N] [--trials T] [--only SUBSTRING] [--operators]
+//
+// --operators: prints every operator the selected cases run (name, inputs, outputs as RecordFunction hands them
+// to an observer), to see what a rule is given.
 //
 // HOST-ONLY: LibTorch's Meta tensors, no CUDA, no daemon. Three parts, each printing its failures and a count;
 // the exit status is 0 only when every check passes.
@@ -33,6 +36,7 @@
 #include "foxburrow/plan_trace.hpp"
 
 #include <ATen/ATen.h>
+#include <ATen/record_function.h>
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -622,17 +626,33 @@ int main(int argc, char** argv) {
     std::uint64_t seed = 20261217;
     int trials = 24;
     std::string only;
+    bool operators = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
         else if (arg == "--trials" && i + 1 < argc) trials = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--only" && i + 1 < argc) only = argv[++i];
+        else if (arg == "--operators") operators = true;
         else {
-            std::fprintf(stderr, "usage: plan_rules_check [--seed N] [--trials T] [--only SUBSTRING]\n");
+            std::fprintf(stderr, "usage: plan_rules_check [--seed N] [--trials T] [--only SUBSTRING] [--operators]\n");
             return 2;
         }
     }
     rng.seed(seed);
+    std::optional<at::CallbackHandle> observer;
+    if (operators)
+        observer = at::addThreadLocalCallback(
+            at::RecordFunctionCallback(
+                [](const at::RecordFunction& f) -> std::unique_ptr<at::ObserverContext> {
+                    std::printf("  begin %s inputs %zu\n", f.name(), f.inputs().size());
+                    return nullptr;
+                },
+                [](const at::RecordFunction& f, at::ObserverContext*) {
+                    std::printf("  end   %s outputs %zu\n", f.name(), f.outputs().size());
+                })
+                .scopes({at::RecordScope::FUNCTION})
+                .needsInputs(true)
+                .needsOutputs(true));
     try {
         // (the daemon's trace environment: its Meta operator kernels -- stock LibTorch has none for many
         //  operators -- and the Meta allocator a PlanTrace's simulation reads)
@@ -647,6 +667,7 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         fail(std::string("the check itself threw: ") + e.what());
     }
+    if (observer) at::removeCallback(*observer);
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
 }

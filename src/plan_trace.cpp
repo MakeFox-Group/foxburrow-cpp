@@ -74,7 +74,27 @@ struct Frame {
     std::vector<std::uint32_t> pending;     // allocations made inside, not yet explained
     bool unknown = false;                   // no rule: a failure only if it touches a Meta tensor
     bool meta_input = false;                // a Meta tensor among its inputs
+    std::vector<c10::IValue> child_outputs; // the outputs of the last operator nested inside it
 };
+
+// An operator's outputs. LibTorch's RecordFunction hands an observer NO outputs for some operators
+// (aten::logical_not/logical_and/logical_or, where, __lshift__/__rshift__, the functional and its out= form
+// alike: measured by plan_rules_check --operators, 2026-12-17), so those are recovered: an out= form's outputs
+// are its out arguments, and a functional's are those of the operator it ran inside (its out= form).
+std::vector<c10::IValue> operator_outputs(const at::RecordFunction& function, const Frame& frame) {
+    const auto given = function.outputs();
+    if (!given.empty()) return {given.begin(), given.end()};
+    const auto schema = function.operator_schema();
+    if (!schema || schema->returns().empty()) return {};
+    std::vector<c10::IValue> outputs;
+    const auto inputs = function.inputs();
+    const auto& arguments = schema->arguments();
+    for (std::size_t i = 0; i < arguments.size() && i < inputs.size(); ++i)
+        if (arguments[i].is_out()) outputs.push_back(inputs[i]);
+    if (!outputs.empty()) return outputs;
+    if (frame.child_outputs.size() == schema->returns().size()) return frame.child_outputs;
+    return {};
+}
 
 bool any_meta(const c10::IValue& value) {
     const auto meta = [](const at::Tensor& t) { return t.defined() && t.device().is_meta(); };
@@ -281,14 +301,15 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
     state->frames.pop_back();
     state->push(EventKind::OpEnd, frame.name);
     auto* trace = state->owner;
+    auto outputs = operator_outputs(function, frame);
+    if (!state->frames.empty()) state->frames.back().child_outputs = outputs;
     bool touches_meta = frame.meta_input;
-    for (const auto& output : function.outputs()) touches_meta = touches_meta || any_meta(output);
+    for (const auto& output : outputs) touches_meta = touches_meta || any_meta(output);
     if (frame.unknown && touches_meta)
         state->fail(std::string("operator ") + function.name() + " has no shape rule");
     if (frame.kind == FrameKind::Owner && trace && touches_meta) {
         RuleCall call(function.name(), *trace, std::move(frame.inputs), std::move(frame.input_layouts));
-        const auto outputs = function.outputs();
-        call.outputs.assign(outputs.begin(), outputs.end());
+        call.outputs = std::move(outputs);
         for (const auto& v : call.outputs) flatten_tensors(v, call.output_list);
         const auto& tensors = call.output_list;
         bool ruled = true;

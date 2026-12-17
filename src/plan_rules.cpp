@@ -181,6 +181,23 @@ void reduction(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
+// argmax/argmin(self, dim=None, keepdim=False): with no dim, the index into the flattened tensor (0-d); with
+// one, that dim removed (or kept as 1). Its contents are indices: the size is structure only.
+void argreduce(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    Shape out;
+    if (call.has_integer(1)) {
+        const auto d = static_cast<std::size_t>(wrap_dim(call.integer(1), in.size()));
+        const bool keepdim = call.input_count() > 2 && call.inputs[2].isBool() && call.inputs[2].toBool();
+        for (std::size_t k = 0; k < in.size(); ++k) {
+            if (k != d) out.push_back(in[k]);
+            else if (keepdim) out.push_back(Dim(1));
+        }
+    }
+    if (out_alias(call, out)) return;
+    call.result = {fresh(out, out_tensor(call))};
+}
+
 // topk(self, k, dim, largest, sorted): values and indices, `dim` replaced by k (fb::topk's Dim).
 void topk(RuleCall& call) {
     const auto& in = call.layout(0).sizes;
@@ -897,6 +914,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
               elementwise);
         ruled({"aten::sum", "aten::mean"}, reduction);
         ruled({"aten::topk"}, topk);
+        ruled({"aten::argmax", "aten::argmin"}, argreduce);
         ruled({"aten::cumprod", "aten::_softmax", "aten::flip"}, same_shape_fresh);
         ruled({"aten::mm"}, mm);
         ruled({"aten::bmm"}, bmm);

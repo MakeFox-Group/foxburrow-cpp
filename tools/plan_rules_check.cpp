@@ -1,0 +1,613 @@
+// plan_rules_check — §12's unit tests of the plan system (design-unified-plan-system-2026-12-16.md §12, P4a-c).
+//
+//   plan_rules_check [--seed N] [--trials T] [--only SUBSTRING]
+//
+// HOST-ONLY: LibTorch's Meta tensors, no CUDA, no daemon. Three parts, each printing its failures and a count;
+// the exit status is 0 only when every check passes.
+//
+// 1. RULES, DIFFERENTIAL (P4a). Every case below runs one operator on Meta inputs inside a PlanTrace whose sizes
+//    are symbols (R1 compares the rule's layout with LibTorch's own output at the traced numbers), then
+//    evaluates the rule's output layout -- sizes, strides and offset as formulas -- at T other random bindings
+//    and compares each with LibTorch's stock Meta kernel run at those sizes. A binding at which a guard the
+//    trace recorded does not hold is skipped (the template would not answer it). Our own Meta operator
+//    overrides (install_meta_operator_planning) are not installed: the reference is LibTorch's.
+// 2. EXPRESSIONS (P4b). Random expression trees over three small-ranged symbols, built through ExprPool's
+//    normalising builders, against a plain interpreter of the same tree at EVERY binding of the ranges; the
+//    analyzer's range() and modular() facts and prove()'s verdicts on random guards checked against the same
+//    brute force.
+// 3. SAFETY (P4c, item 13's R3 half). A layout deliberately made wrong is caught by R1 at the next operator;
+//    an operator with no rule fails the trace (no template: the exact tier); a size read as a plain number
+//    (raw_size, Dim::value) is recorded as a guard that a different binding fails; a template compiled from a
+//    trace with such a guard refuses that binding (applies false, the failed guard named).
+//
+// A rule that throws RuleUnsupported on a case is reported as UNSUPPORTED (a modelling gap, the exact tier in
+// service), not as a pass.
+
+#include "foxburrow/lora.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_expr.hpp"
+#include "foxburrow/plan_template.hpp"
+#include "foxburrow/plan_trace.hpp"
+
+#include <ATen/ATen.h>
+#include <torch/torch.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <optional>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace plan = foxburrow::plan;
+using plan::Dim;
+using plan::Shape;
+
+namespace {
+
+std::mt19937_64 rng;
+int failures = 0;
+
+std::int64_t pick(std::int64_t lo, std::int64_t hi) {
+    return std::uniform_int_distribution<std::int64_t>(lo, hi)(rng);
+}
+
+void fail(const std::string& what) {
+    ++failures;
+    std::printf("FAIL %s\n", what.c_str());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1. Rules, differential
+
+struct Symbol {
+    const char* name;
+    std::int64_t lo, hi;
+};
+struct Case {
+    std::string name;
+    std::vector<Symbol> symbols;
+    // Runs the operator; `d` are the symbols (Dims of the trace, or plain constants outside it).
+    std::function<std::vector<at::Tensor>(const std::vector<Dim>& d)> run;
+    // Optional: a binding is valid only when this holds (an operator's own precondition).
+    std::function<bool(const std::vector<std::int64_t>&)> valid = {};
+};
+
+const at::TensorOptions kF = at::TensorOptions().device(at::kMeta).dtype(at::kFloat);
+const at::TensorOptions kH = at::TensorOptions().device(at::kMeta).dtype(at::kBFloat16);
+const at::TensorOptions kL = at::TensorOptions().device(at::kMeta).dtype(at::kLong);
+const at::TensorOptions kB = at::TensorOptions().device(at::kMeta).dtype(at::kBool);
+
+at::Tensor in(const Shape& s, const at::TensorOptions& o = kF) { return fb::empty(s, o); }
+
+std::vector<Case> cases() {
+    std::vector<Case> c;
+    const std::vector<Symbol> abc{{"a", 1, 9}, {"b", 1, 9}, {"c", 1, 9}};
+    using T = std::vector<at::Tensor>;
+    using D = const std::vector<Dim>&;
+    // Unary elementwise and their in-place forms.
+    const std::vector<std::pair<std::string, std::function<at::Tensor(const at::Tensor&)>>> unary{
+        {"abs", [](auto& x) { return at::abs(x); }}, {"acos", [](auto& x) { return at::acos(x); }},
+        {"cos", [](auto& x) { return at::cos(x); }}, {"exp", [](auto& x) { return at::exp(x); }},
+        {"floor", [](auto& x) { return at::floor(x); }}, {"log", [](auto& x) { return at::log(x); }},
+        {"neg", [](auto& x) { return at::neg(x); }}, {"reciprocal", [](auto& x) { return at::reciprocal(x); }},
+        {"relu", [](auto& x) { return at::relu(x); }}, {"round", [](auto& x) { return at::round(x); }},
+        {"rsqrt", [](auto& x) { return at::rsqrt(x); }}, {"sigmoid", [](auto& x) { return at::sigmoid(x); }},
+        {"silu", [](auto& x) { return at::silu(x); }}, {"sin", [](auto& x) { return at::sin(x); }},
+        {"sqrt", [](auto& x) { return at::sqrt(x); }}, {"square", [](auto& x) { return at::square(x); }},
+        {"tanh", [](auto& x) { return at::tanh(x); }}, {"gelu", [](auto& x) { return at::gelu(x); }},
+        {"gelu_tanh", [](auto& x) { return at::gelu(x, "tanh"); }},
+        {"isfinite", [](auto& x) { return at::isfinite(x); }}, {"isinf", [](auto& x) { return at::isinf(x); }},
+        {"isnan", [](auto& x) { return at::isnan(x); }}, {"clone", [](auto& x) { return at::clone(x); }},
+        {"contiguous", [](auto& x) { return x.contiguous(); }}, {"detach", [](auto& x) { return x.detach(); }},
+        {"nan_to_num", [](auto& x) { return at::nan_to_num(x); }},
+        {"leaky_relu", [](auto& x) { return at::leaky_relu(x, 0.1); }},
+        {"clamp", [](auto& x) { return at::clamp(x, -1.0, 1.0); }},
+        {"clamp_min", [](auto& x) { return at::clamp_min(x, 0.0); }},
+        {"clamp_max", [](auto& x) { return at::clamp_max(x, 1.0); }},
+        {"pow_scalar", [](auto& x) { return at::pow(x, 2.0); }},
+        {"to_half", [](auto& x) { return x.to(at::kBFloat16); }},
+        {"logical_not", [](auto& x) { return at::logical_not(x); }},
+        {"softmax", [](auto& x) { return at::softmax(x, -1); }},
+        {"softmax_dim0", [](auto& x) { return at::softmax(x, 0); }},
+        {"cumprod", [](auto& x) { return at::cumprod(x, 1); }},
+        {"empty_like", [](auto& x) { return at::empty_like(x); }},
+        {"zeros_like", [](auto& x) { return at::zeros_like(x); }},
+        {"ones_like", [](auto& x) { return at::ones_like(x); }},
+        {"relu_", [](auto& x) { auto y = x.clone(); return y.relu_(); }},
+        {"silu_", [](auto& x) { auto y = x.clone(); return at::silu_(y); }},
+        {"gelu_", [](auto& x) { auto y = x.clone(); return at::gelu_(y); }},
+        {"mul_", [](auto& x) { auto y = x.clone(); return y.mul_(2.0); }},
+        {"add_", [](auto& x) { auto y = x.clone(); return y.add_(x); }},
+        {"fill_", [](auto& x) { auto y = x.clone(); return y.fill_(1.0); }},
+        {"zero_", [](auto& x) { auto y = x.clone(); return y.zero_(); }},
+        {"copy_", [](auto& x) { auto y = at::empty_like(x); return y.copy_(x); }},
+        {"normal_", [](auto& x) { auto y = x.clone(); return y.normal_(); }},
+        {"tril_", [](auto& x) { auto y = x.clone(); return y.tril_(); }},
+        {"triu_", [](auto& x) { auto y = x.clone(); return y.triu_(); }},
+        {"clamp_", [](auto& x) { auto y = x.clone(); return y.clamp_(-1.0, 1.0); }},
+        {"rsqrt_", [](auto& x) { auto y = x.clone(); return y.rsqrt_(); }},
+        {"square_", [](auto& x) { auto y = x.clone(); return y.square_(); }},
+        {"reciprocal_", [](auto& x) { auto y = x.clone(); return y.reciprocal_(); }},
+        {"nan_to_num_", [](auto& x) { auto y = x.clone(); return y.nan_to_num_(); }},
+        {"masked_fill_", [](auto& x) { auto y = x.clone(); return y.masked_fill_(at::isnan(x), 0.0); }},
+        {"flip", [](auto& x) { return at::flip(x, {0, 2}); }},
+        {"transpose", [](auto& x) { return x.transpose(0, 2); }},
+        {"permute", [](auto& x) { return x.permute({2, 0, 1}); }},
+        {"movedim", [](auto& x) { return x.movedim(0, 2); }},
+        {"unsqueeze", [](auto& x) { return x.unsqueeze(1); }},
+        {"flatten", [](auto& x) { return x.flatten(1); }},
+        {"select", [](auto& x) { return x.select(1, 0); }},
+        {"sum", [](auto& x) { return x.sum({1}); }}, {"sum_keep", [](auto& x) { return x.sum({0, 2}, true); }},
+        {"sum_all", [](auto& x) { return x.sum(); }}, {"mean", [](auto& x) { return x.mean({-1}); }},
+        {"mean_keep", [](auto& x) { return x.mean({1}, true); }},
+        {"argmax", [](auto& x) { return x.argmax(-1); }}, {"argmin_keep", [](auto& x) { return x.argmin(1, true); }},
+        {"argmax_all", [](auto& x) { return x.argmax(); }},
+        {"layer_norm", [](auto& x) { return at::layer_norm(x, {x.size(2)}); }},
+        {"pad_reflect", [](auto& x) { return at::pad(x.unsqueeze(0), {1, 1}, "reflect"); }},
+        {"pad_replicate", [](auto& x) { return at::pad(x.unsqueeze(0), {1, 2}, "replicate"); }},
+        {"constant_pad_nd", [](auto& x) { return at::constant_pad_nd(x, {1, 2, 0, 3}); }},
+        {"repeat_interleave", [](auto& x) { return x.repeat_interleave(2, 1); }},
+        {"chunk0", [](auto& x) { return x.chunk(1, 0)[0]; }},
+        {"split0", [](auto& x) { return x.split(1, 0)[0]; }},
+        {"unfold", [](auto& x) { return x.unfold(2, 1, 1); }},
+        {"t", [](auto& x) { return x.flatten(1).t(); }},
+        {"_to_copy", [](auto& x) { return at::_to_copy(x, kH); }},
+    };
+    for (const auto& [name, op] : unary)
+        c.push_back({name, abc, [op](D d) -> T { return {op(in({d[0], d[1], d[2]}))}; }});
+    // Binary elementwise, broadcasting both ways.
+    const std::vector<std::pair<std::string, std::function<at::Tensor(const at::Tensor&, const at::Tensor&)>>> binary{
+        {"add", [](auto& x, auto& y) { return at::add(x, y); }}, {"sub", [](auto& x, auto& y) { return at::sub(x, y); }},
+        {"mul", [](auto& x, auto& y) { return at::mul(x, y); }}, {"div", [](auto& x, auto& y) { return at::div(x, y); }},
+        {"pow", [](auto& x, auto& y) { return at::pow(x, y); }}, {"eq", [](auto& x, auto& y) { return at::eq(x, y); }},
+        {"ne", [](auto& x, auto& y) { return at::ne(x, y); }}, {"lt", [](auto& x, auto& y) { return at::lt(x, y); }},
+        {"le", [](auto& x, auto& y) { return at::le(x, y); }}, {"gt", [](auto& x, auto& y) { return at::gt(x, y); }},
+        {"ge", [](auto& x, auto& y) { return at::ge(x, y); }},
+        {"logical_and", [](auto& x, auto& y) { return at::logical_and(x, y); }},
+        {"logical_or", [](auto& x, auto& y) { return at::logical_or(x, y); }},
+        {"where", [](auto& x, auto& y) { return at::where(at::gt(x, 0), x, y); }},
+        {"masked_fill", [](auto& x, auto& y) { return x.expand_as(at::add(x, y)).masked_fill(at::gt(y, 0), 1.0); }},
+        {"addcmul", [](auto& x, auto& y) { return at::addcmul(x, x, y); }},
+        {"expand_as", [](auto& x, auto& y) { return x.expand_as(at::add(x, y)); }},
+    };
+    for (const auto& [name, op] : binary) {
+        c.push_back({name + "_bcast_left", abc, [op](D d) -> T { return {op(in({d[0], 1, d[2]}), in({d[1], 1}))}; }});
+        c.push_back({name + "_same", abc, [op](D d) -> T { return {op(in({d[0], d[1], d[2]}), in({d[0], d[1], d[2]}))}; }});
+    }
+    const std::vector<std::pair<std::string, std::function<at::Tensor(const at::Tensor&, const at::Tensor&)>>> integer{
+        {"bitwise_and", [](auto& x, auto& y) { return at::bitwise_and(x, y); }},
+        {"bitwise_or", [](auto& x, auto& y) { return at::bitwise_or(x, y); }},
+        {"bitwise_xor", [](auto& x, auto& y) { return at::bitwise_xor(x, y); }},
+        {"bitwise_left_shift", [](auto& x, auto& y) { return at::bitwise_left_shift(x, y); }},
+        {"bitwise_right_shift", [](auto& x, auto& y) { return at::bitwise_right_shift(x, y); }},
+        {"__and__", [](auto& x, auto& y) { return x.__and__(y); }},
+        {"__or__", [](auto& x, auto& y) { return x.__or__(y); }},
+        {"__xor__", [](auto& x, auto& y) { return x.__xor__(y); }},
+        {"__lshift__", [](auto& x, auto& y) { return x.__lshift__(y); }},
+        {"__rshift__", [](auto& x, auto& y) { return x.__rshift__(y); }},
+        {"bitwise_not", [](auto& x, auto&) { return at::bitwise_not(x); }},
+        {"__iand__", [](auto& x, auto& y) { auto z = x.clone(); return z.__iand__(y); }},
+        {"__ior__", [](auto& x, auto& y) { auto z = x.clone(); return z.__ior__(y); }},
+        {"__ixor__", [](auto& x, auto& y) { auto z = x.clone(); return z.__ixor__(y); }},
+        {"__ilshift__", [](auto& x, auto& y) { auto z = x.clone(); return z.__ilshift__(y); }},
+        {"__irshift__", [](auto& x, auto& y) { auto z = x.clone(); return z.__irshift__(y); }},
+    };
+    for (const auto& [name, op] : integer)
+        c.push_back({name, abc, [op](D d) -> T { return {op(in({d[0], d[1], d[2]}, kL), in({d[1], d[2]}, kL))}; }});
+    // Shapes through the Dim wrappers.
+    c.push_back({"view", abc, [](D d) -> T { return {fb::view(in({d[0], d[1], d[2]}), {d[0] * d[1], d[2]})}; }});
+    c.push_back({"reshape_t", abc, [](D d) -> T {
+        return {fb::reshape(in({d[0], d[1], d[2]}).transpose(0, 1), {d[1], d[0] * d[2]})}; }});
+    c.push_back({"expand", abc, [](D d) -> T { return {fb::expand(in({d[0], 1, d[2]}), {d[0], d[1], d[2]})}; }});
+    c.push_back({"unflatten", abc, [](D d) -> T { return {fb::unflatten(in({d[0] * d[1], d[2]}), 0, {d[0], d[1]})}; }});
+    c.push_back({"repeat", abc, [](D d) -> T { return {fb::repeat(in({d[0], d[2]}), {d[1], 2})}; }});
+    c.push_back({"narrow", abc, [](D d) -> T { return {fb::narrow(in({d[0] + d[1], d[2]}), 0, d[1], d[0])}; }});
+    c.push_back({"slice", abc, [](D d) -> T { return {fb::slice(in({d[0] + d[1], d[2]}), 0, d[1], d[0] + d[1])}; }});
+    c.push_back({"slice_step", abc, [](D d) -> T { return {fb::slice(in({d[0], d[1] * 2}), 1, 0, d[1] * 2, 2)}; }});
+    c.push_back({"as_strided", abc, [](D d) -> T {
+        return {fb::as_strided(in({d[0] * d[1] * d[2]}), {d[0], d[1]}, {d[1] * d[2], d[2]}, d[2] - 1)}; }});
+    c.push_back({"squeeze", abc, [](D d) -> T { return {in({d[0], 1, d[2]}).squeeze(1)}; }});
+    c.push_back({"cat", abc, [](D d) -> T { return {at::cat({in({d[0], d[2]}), in({d[1], d[2]})}, 0)}; }});
+    c.push_back({"cat1", abc, [](D d) -> T { return {at::cat({in({d[0], d[1]}), in({d[0], d[2]})}, 1)}; }});
+    c.push_back({"stack", abc, [](D d) -> T { return {at::stack({in({d[0], d[1]}), in({d[0], d[1]})}, 1)}; }});
+    c.push_back({"meshgrid", abc, [](D d) -> T {
+        return at::meshgrid({fb::arange(d[0], kF), fb::arange(d[1], kF)}, "ij"); }});
+    c.push_back({"pixel_shuffle", abc, [](D d) -> T { return {at::pixel_shuffle(in({1, d[0] * 4, d[1], d[2]}), 2)}; }});
+    c.push_back({"topk", abc, [](D d) -> T {
+        auto [v, i] = fb::topk(in({d[0], d[1] + 2}), 2); return {v, i}; }});
+    // Matrix products.
+    c.push_back({"mm", abc, [](D d) -> T { return {at::mm(in({d[0], d[1]}), in({d[1], d[2]}))}; }});
+    c.push_back({"bmm", abc, [](D d) -> T { return {at::bmm(in({d[0], d[1], d[2]}), in({d[0], d[2], d[1]}))}; }});
+    c.push_back({"addmm", abc, [](D d) -> T { return {at::addmm(in({d[2]}), in({d[0], d[1]}), in({d[1], d[2]}))}; }});
+    c.push_back({"matmul_2d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[1], d[2]}))}; }});
+    c.push_back({"matmul_3d_2d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1], d[2]}), in({d[2], 5}))}; }});
+    c.push_back({"matmul_4d", abc, [](D d) -> T {
+        return {fb::matmul(in({2, d[0], d[1], d[2]}), in({2, d[0], d[2], d[1]}))}; }});
+    c.push_back({"matmul_bcast", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1], d[2]}), in({1, d[2], 3}))}; }});
+    c.push_back({"matmul_1d", abc, [](D d) -> T { return {fb::matmul(in({d[0], d[1]}), in({d[1]}))}; }});
+    c.push_back({"linear", abc, [](D d) -> T { return {fb::linear(in({d[0], d[1], 8}), in({6, 8}, kF), in({6}))}; }});
+    c.push_back({"linear_t", abc, [](D d) -> T {
+        return {fb::linear(in({d[0], 8, d[1]}).transpose(1, 2), in({6, 8}, kF), in({6}))}; }});
+    c.push_back({"linear_nobias", abc, [](D d) -> T { return {fb::linear(in({d[0], 8}), in({6, 8}, kF))}; }});
+    c.push_back({"outer", abc, [](D d) -> T { return {at::outer(in({d[0]}), in({d[1]}))}; }});
+    // Norms, convolutions, pooling, resampling.
+    c.push_back({"group_norm", abc, [](D d) -> T { return {at::group_norm(in({d[0], 8, d[1], d[2]}), 4)}; }});
+    c.push_back({"group_norm_affine", abc, [](D d) -> T {
+        return {at::group_norm(in({d[0], 8, d[1], d[2]}), 4, in({8}), in({8}))}; }});
+    c.push_back({"layer_norm_affine", abc, [](D d) -> T {
+        return {at::layer_norm(in({d[0], d[1], 8}), {8}, in({8}), in({8}))}; }});
+    c.push_back({"conv2d", abc, [](D d) -> T { return {at::conv2d(in({d[0], 3, d[1] + 2, d[2] + 2}), in({5, 3, 3, 3}))}; }});
+    c.push_back({"conv2d_pad_stride", abc, [](D d) -> T {
+        return {at::conv2d(in({d[0], 3, d[1], d[2]}), in({5, 3, 3, 3}), in({5}), {2, 2}, {1, 1})}; }});
+    c.push_back({"conv1d", abc, [](D d) -> T { return {at::conv1d(in({d[0], 3, d[1] + 2}), in({4, 3, 3}))}; }});
+    c.push_back({"conv3d", abc, [](D d) -> T {
+        return {at::conv3d(in({1, 2, d[0] + 2, d[1] + 2, d[2] + 2}), in({4, 2, 3, 3, 3}))}; }});
+    c.push_back({"conv_transpose1d", abc, [](D d) -> T {
+        return {at::conv_transpose1d(in({d[0], 3, d[1]}), in({3, 4, 3}), {}, 2)}; }});
+    c.push_back({"avg_pool2d", abc, [](D d) -> T { return {at::avg_pool2d(in({d[0], 3, d[1] * 2, d[2] * 2}), {2, 2})}; }});
+    c.push_back({"interpolate_nearest", abc, [](D d) -> T {
+        return {fb::interpolate(in({1, 3, d[1], d[2]}), {d[1] * 2, d[2] * 2}, "nearest")}; }});
+    c.push_back({"interpolate_bilinear", abc, [](D d) -> T {
+        return {fb::interpolate(in({1, 3, d[1], d[2]}), {d[1] * 2, d[2] + 1}, "bilinear")}; }});
+    c.push_back({"interpolate_bicubic_aa", abc, [](D d) -> T {
+        return {fb::interpolate(in({1, 3, d[1] * 2, d[2] * 2}), {d[1], d[2]}, "bicubic", false, true)}; }});
+    c.push_back({"pad_wrapper", abc, [](D d) -> T { return {fb::pad(in({1, 2, d[1], d[2]}), {1, 1, 2, 2}, "reflect")}; }});
+    // Factories and indexing.
+    c.push_back({"empty", abc, [](D d) -> T { return {fb::empty({d[0], d[1]}, kF)}; }});
+    c.push_back({"zeros", abc, [](D d) -> T { return {fb::zeros({d[0], d[1]}, kF)}; }});
+    c.push_back({"ones", abc, [](D d) -> T { return {fb::ones({d[0]}, kH)}; }});
+    c.push_back({"full", abc, [](D d) -> T { return {fb::full({d[0], d[2]}, 2.0, kF)}; }});
+    c.push_back({"randn", abc, [](D d) -> T { return {fb::randn({d[0], d[1]}, kF)}; }});
+    c.push_back({"arange", abc, [](D d) -> T { return {fb::arange(d[0] + d[1], kL)}; }});
+    c.push_back({"arange2", abc, [](D d) -> T { return {fb::arange(d[1], d[0] + d[1], kF)}; }});
+    c.push_back({"index_select", abc, [](D d) -> T {
+        return {at::index_select(in({d[0], d[1]}), 0, fb::empty({d[2]}, kL))}; }});
+    c.push_back({"embedding", abc, [](D d) -> T { return {at::embedding(in({10, d[1]}), fb::empty({d[0], d[2]}, kL))}; }});
+    c.push_back({"index", abc, [](D d) -> T {
+        return {at::index(in({d[0], d[1]}), {std::optional<at::Tensor>(fb::empty({d[2]}, kL))})}; }});
+    c.push_back({"searchsorted", abc, [](D d) -> T { return {at::searchsorted(in({d[0]}), in({d[1], d[2]}).flatten())}; }});
+    c.push_back({"index_copy_", abc, [](D d) -> T {
+        auto t = in({d[0], d[1]}); return {t.index_copy_(0, fb::empty({d[0]}, kL), in({d[0], d[1]}))}; }});
+    return c;
+}
+
+// The layout a rule left on `t` (formulas), evaluated at `values` (the pool's evaluation at another binding).
+struct Concrete {
+    std::vector<std::int64_t> sizes, strides;
+    std::int64_t offset = 0;
+};
+// A Dim's formula, read while its trace is alive (a Dim's expression is not readable once its trace ends).
+struct Formula {
+    plan::ExprId e = plan::kNoExpr;
+    std::int64_t constant = 0;
+};
+Formula formula(const Dim& d) { return d.is_symbolic() ? Formula{d.expr(), 0} : Formula{plan::kNoExpr, d.traced_value()}; }
+std::int64_t value_of(const Formula& f, const std::vector<std::int64_t>& values) {
+    return f.e == plan::kNoExpr ? f.constant : values.at(f.e);
+}
+struct LayoutFormula {
+    std::vector<Formula> sizes, strides;
+    Formula offset;
+};
+
+void check_rules(int trials, const std::string& only) {
+    int cases_run = 0, unsupported = 0, compared = 0, skipped = 0;
+    for (const auto& k : cases()) {
+        if (!only.empty() && k.name.find(only) == std::string::npos) continue;
+        ++cases_run;
+        std::vector<std::int64_t> a;
+        for (const auto& s : k.symbols) a.push_back(pick(s.lo, s.hi));
+        if (k.valid && !k.valid(a)) continue;
+        std::optional<plan::PlanTrace> trace;
+        trace.emplace("rules_check:" + k.name, 64, false);
+        std::vector<Dim> dims;
+        for (std::size_t i = 0; i < k.symbols.size(); ++i)
+            dims.push_back(trace->declare({k.symbols[i].name, k.symbols[i].lo, k.symbols[i].hi}, a[i]));
+        std::vector<at::Tensor> outputs;
+        std::vector<LayoutFormula> layouts;
+        try {
+            outputs = k.run(dims);
+            for (const auto& t : outputs) {
+                const auto l = trace->layout_of(t);
+                LayoutFormula f;
+                for (const auto& d : l.sizes) f.sizes.push_back(formula(d));
+                for (const auto& d : l.strides) f.strides.push_back(formula(d));
+                f.offset = formula(l.offset);
+                layouts.push_back(std::move(f));
+            }
+        } catch (const std::exception& e) {
+            if (trace->failure().empty()) trace->fail(e.what());
+        }
+        if (!trace->failure().empty()) {
+            const auto& why = trace->failure();
+            if (why.rfind("R1", 0) == 0) fail(k.name + ": " + why);
+            else {
+                ++unsupported;
+                std::printf("UNSUPPORTED %s: %s\n", k.name.c_str(), why.c_str());
+            }
+            continue;
+        }
+        // Every node the layouts and guards read, evaluated at random other bindings.
+        trace->finish();
+        const plan::ExprPool pool = trace->pool();   // (a copy: the trace ends before the reference runs)
+        std::vector<plan::ExprId> roots;
+        for (const auto& l : layouts) {
+            for (const auto& f : l.sizes) if (f.e != plan::kNoExpr) roots.push_back(f.e);
+            for (const auto& f : l.strides) if (f.e != plan::kNoExpr) roots.push_back(f.e);
+            if (l.offset.e != plan::kNoExpr) roots.push_back(l.offset.e);
+        }
+        for (const auto& g : trace->guards()) { roots.push_back(g.guard.lhs); roots.push_back(g.guard.rhs); }
+        const auto nodes = pool.closure(roots);
+        std::vector<plan::GuardRecord> guards = trace->guards();
+        trace.reset();   // (the reference runs outside any trace)
+        for (int t = 0; t < trials; ++t) {
+            std::vector<std::int64_t> b;
+            for (const auto& s : k.symbols) b.push_back(pick(s.lo, s.hi));
+            if (k.valid && !k.valid(b)) { ++skipped; continue; }
+            std::vector<std::int64_t> values(pool.size(), 0);
+            try {
+                pool.evaluate(b, values, nodes);
+            } catch (const std::exception&) {
+                ++skipped;   // (a formula undefined here: a guard protects it)
+                continue;
+            }
+            bool applies = true;
+            for (const auto& g : guards) applies = applies && plan::ExprPool::holds(g.guard, values);
+            if (!applies) { ++skipped; continue; }
+            std::vector<Dim> plain(b.begin(), b.end());
+            std::vector<at::Tensor> reference;
+            try {
+                reference = k.run(plain);
+            } catch (const std::exception& e) {
+                fail(k.name + ": LibTorch refused a binding every guard allows: " + e.what());
+                continue;
+            }
+            ++compared;
+            for (std::size_t o = 0; o < layouts.size() && o < reference.size(); ++o) {
+                Concrete expected;
+                for (const auto& d : layouts[o].sizes) expected.sizes.push_back(value_of(d, values));
+                for (const auto& d : layouts[o].strides) expected.strides.push_back(value_of(d, values));
+                expected.offset = value_of(layouts[o].offset, values);
+                const auto& r = reference[o];
+                const bool sizes_ok = expected.sizes == r.sizes().vec();
+                // (strides of a size-1 dimension are not observable: compared only where the size exceeds 1)
+                bool strides_ok = expected.strides.size() == static_cast<std::size_t>(r.dim());
+                for (std::int64_t i = 0; strides_ok && i < r.dim(); ++i)
+                    strides_ok = r.size(i) <= 1 || expected.strides[static_cast<std::size_t>(i)] == r.stride(i);
+                const bool offset_ok = r.numel() == 0 || expected.offset == r.storage_offset();
+                if (!sizes_ok || !strides_ok || !offset_ok) {
+                    std::string text = k.name + " output " + std::to_string(o) + " at (";
+                    for (const auto v : b) text += std::to_string(v) + ",";
+                    text += "): rule sizes " + c10::str(c10::IntArrayRef(expected.sizes)) + " strides " +
+                            c10::str(c10::IntArrayRef(expected.strides)) + " offset " + std::to_string(expected.offset) +
+                            ", LibTorch " + c10::str(r.sizes()) + " " + c10::str(r.strides()) + " " +
+                            std::to_string(r.storage_offset());
+                    fail(text);
+                    break;
+                }
+            }
+        }
+    }
+    std::printf("rules: %d cases, %d comparisons, %d skipped (guards), %d unsupported\n", cases_run, compared,
+                skipped, unsupported);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2. Expressions
+
+struct Tree {
+    enum Op { Const, Sym, Add, Sub, Mul, Div, Ceil, Mod, Min, Max } op;
+    std::int64_t k = 0;
+    std::vector<Tree> kids;
+};
+
+Tree random_tree(int depth, bool positive) {
+    if (depth == 0 || pick(0, 3) == 0) {
+        if (positive || pick(0, 1)) return pick(0, 1) ? Tree{Tree::Sym, pick(0, 2), {}} : Tree{Tree::Const, pick(1, 7), {}};
+        return Tree{Tree::Const, pick(-5, 7), {}};
+    }
+    // (a divisor is kept positive: a symbol, a positive constant, or a sum of such)
+    const auto op = positive ? static_cast<Tree::Op>(pick(0, 1) ? Tree::Add : Tree::Max)
+                             : static_cast<Tree::Op>(pick(Tree::Add, Tree::Max));
+    if (op == Tree::Div || op == Tree::Ceil || op == Tree::Mod)
+        return Tree{op, 0, {random_tree(depth - 1, false), random_tree(depth - 1, true)}};
+    return Tree{op, 0, {random_tree(depth - 1, positive), random_tree(depth - 1, positive)}};
+}
+
+std::int64_t floor_div_ref(std::int64_t a, std::int64_t b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); }
+
+std::int64_t reference(const Tree& t, const std::int64_t* s) {
+    switch (t.op) {
+        case Tree::Const: return t.k;
+        case Tree::Sym: return s[t.k];
+        default: break;
+    }
+    const auto a = reference(t.kids[0], s), b = reference(t.kids[1], s);
+    switch (t.op) {
+        case Tree::Add: return a + b;
+        case Tree::Sub: return a - b;
+        case Tree::Mul: return a * b;
+        case Tree::Div: return floor_div_ref(a, b);
+        case Tree::Ceil: return floor_div_ref(a + b - 1, b);
+        case Tree::Mod: return a - floor_div_ref(a, b) * b;
+        case Tree::Min: return std::min(a, b);
+        case Tree::Max: return std::max(a, b);
+        default: throw std::logic_error("tree op");
+    }
+}
+
+plan::ExprId build(plan::ExprPool& pool, const Tree& t) {
+    switch (t.op) {
+        case Tree::Const: return pool.constant(t.k);
+        case Tree::Sym: return pool.symbol(static_cast<std::uint32_t>(t.k));
+        default: break;
+    }
+    const auto a = build(pool, t.kids[0]), b = build(pool, t.kids[1]);
+    switch (t.op) {
+        case Tree::Add: return pool.add(a, b);
+        case Tree::Sub: return pool.sub(a, b);
+        case Tree::Mul: return pool.mul(a, b);
+        case Tree::Div: return pool.floordiv(a, b);
+        case Tree::Ceil: return pool.ceildiv(a, b);
+        case Tree::Mod: return pool.mod(a, b);
+        case Tree::Min: return pool.min(a, b);
+        case Tree::Max: return pool.max(a, b);
+        default: throw std::logic_error("tree op");
+    }
+}
+
+void check_expressions(int trials) {
+    int trees = 0, guards = 0;
+    for (int t = 0; t < trials * 20; ++t) {
+        plan::ExprPool pool;
+        // three symbols, small ranges, one with a modulus
+        const plan::SymbolInfo infos[3] = {{"x", 1, 9}, {"y", 2, 8, 2, 0}, {"z", 1, 6}};
+        for (const auto& info : infos) pool.add_symbol(info);
+        const auto ta = random_tree(4, false), tb = random_tree(4, false);
+        const auto ea = build(pool, ta), eb = build(pool, tb);
+        const auto range = pool.range(ea);
+        const auto modular = pool.modular(ea);
+        const plan::Relation rel = static_cast<plan::Relation>(pick(0, 5));
+        const plan::Guard guard{ea, eb, rel};
+        const auto truth = pool.prove(guard);
+        const std::vector<plan::ExprId> roots{ea, eb};
+        const auto nodes = pool.closure(roots);
+        bool ever = false, always = true;
+        ++trees;
+        for (std::int64_t x = 1; x <= 9; ++x)
+            for (std::int64_t y = 2; y <= 8; y += 2)
+                for (std::int64_t z = 1; z <= 6; ++z) {
+                    const std::int64_t s[3] = {x, y, z};
+                    std::vector<std::int64_t> values(pool.size(), 0);
+                    pool.evaluate(std::span<const std::int64_t>(s, 3), values, nodes);
+                    const auto va = reference(ta, s), vb = reference(tb, s);
+                    const auto at = [&](plan::ExprId e) { return e == plan::kNoExpr ? 0 : values[e]; };
+                    if (at(ea) != va || at(eb) != vb) {
+                        fail("expression " + pool.to_string(ea) + " / " + pool.to_string(eb) + " at (" +
+                             std::to_string(x) + "," + std::to_string(y) + "," + std::to_string(z) + "): pool " +
+                             std::to_string(at(ea)) + "," + std::to_string(at(eb)) + " reference " +
+                             std::to_string(va) + "," + std::to_string(vb));
+                        goto next_tree;
+                    }
+                    if (va < range.lo || va > range.hi)
+                        fail("range of " + pool.to_string(ea) + " [" + std::to_string(range.lo) + ", " +
+                             std::to_string(range.hi) + "] misses " + std::to_string(va));
+                    if (modular.modulus == 0 ? va != modular.residue
+                                             : modular.modulus > 1 &&
+                                                   va - floor_div_ref(va, modular.modulus) * modular.modulus != modular.residue)
+                        fail("modular fact of " + pool.to_string(ea) + " (" + std::to_string(modular.modulus) + ", " +
+                             std::to_string(modular.residue) + ") misses " + std::to_string(va));
+                    const bool holds = plan::ExprPool::holds(guard, values);
+                    ever = ever || holds;
+                    always = always && holds;
+                }
+        ++guards;
+        if (truth == plan::Truth::True && !always)
+            fail("prove: True for a guard that fails: " + pool.to_string(ea) + " rel " + std::to_string(int(rel)) +
+                 " " + pool.to_string(eb));
+        if (truth == plan::Truth::False && ever)
+            fail("prove: False for a guard that holds: " + pool.to_string(ea) + " rel " + std::to_string(int(rel)) +
+                 " " + pool.to_string(eb));
+    next_tree:;
+    }
+    std::printf("expressions: %d trees at every binding, %d guards proved\n", trees, guards);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 3. Safety
+
+void check_safety() {
+    int checks = 0;
+    // (a) A layout made wrong on purpose is caught by R1 at the next operator.
+    {
+        plan::PlanTrace trace("safety:r1", 64, false);
+        const auto n = trace.declare({"n", 2, 64}, 6);
+        auto x = fb::empty({n, 4}, kF);
+        auto wrong = trace.layout_of(x);
+        wrong.sizes[0] = n + 1;   // (the rule's world disagrees with LibTorch's)
+        trace.set_layout(x, wrong);
+        try { (void)at::relu(x); } catch (const std::exception&) {}
+        ++checks;
+        if (trace.failure().rfind("R1", 0) != 0) fail("safety: a wrong layout was not caught by R1 (" + trace.failure() + ")");
+    }
+    // (b) An operator with no rule fails the trace: no template, the exact tier.
+    {
+        plan::PlanTrace trace("safety:no_rule", 64, false);
+        const auto n = trace.declare({"n", 2, 64}, 6);
+        auto x = fb::empty({n, 4}, kF);
+        try { (void)at::cumsum(x, 0); } catch (const std::exception&) {}
+        ++checks;
+        if (trace.failure().empty()) fail("safety: an operator with no rule (aten::cumsum) left the trace templatable");
+    }
+    // (c) A size read as a plain number is a guard a different binding fails, and the template refuses it.
+    for (const bool through_value : {false, true}) {
+        plan::PlanTrace trace("safety:plain", 64, false);
+        const auto n = trace.declare({"n", 2, 64}, 6);
+        auto x = fb::empty({n, 4}, kF);
+        const std::int64_t plain = through_value ? fb::dim(x, 0).value() : fb::raw_size(x, 0);
+        // (a loop whose count was read as a plain number: unchecked, were the read not a guard)
+        for (std::int64_t i = 0; i < plain; ++i) x = at::relu(x);
+        trace.finish();
+        ++checks;
+        bool pinned = false;
+        const auto& pool = trace.pool();
+        for (const auto& g : trace.guards()) {
+            std::vector<plan::ExprId> roots{g.guard.lhs, g.guard.rhs};
+            const auto nodes = pool.closure(roots);
+            std::vector<std::int64_t> values(pool.size(), 0);
+            const std::int64_t other = 7;
+            pool.evaluate(std::span<const std::int64_t>(&other, 1), values, nodes);
+            pinned = pinned || !plan::ExprPool::holds(g.guard, values);
+        }
+        const char* how = through_value ? "Dim::value()" : "raw_size";
+        if (!pinned) {
+            fail(std::string("safety: a size read through ") + how + " records no guard that n = 7 fails");
+            continue;
+        }
+        try {
+            const auto variant = plan::PlanVariant::compile(trace, {});
+            const std::int64_t other = 7;
+            const auto result = variant->evaluate(std::span<const std::int64_t>(&other, 1), -1);
+            ++checks;
+            if (result.applies || !result.failed_guard)
+                fail(std::string("safety: a template whose size was read through ") + how + " answered n = 7");
+        } catch (const std::exception& e) {
+            fail(std::string("safety: compiling the ") + how + " trace threw: " + e.what());
+        }
+    }
+    std::printf("safety: %d checks\n", checks);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::uint64_t seed = 20261217;
+    int trials = 24;
+    std::string only;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg == "--trials" && i + 1 < argc) trials = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--only" && i + 1 < argc) only = argv[++i];
+        else {
+            std::fprintf(stderr, "usage: plan_rules_check [--seed N] [--trials T] [--only SUBSTRING]\n");
+            return 2;
+        }
+    }
+    rng.seed(seed);
+    foxburrow::initialize_lora_preparation_planner();   // (the Meta allocator a PlanTrace's simulation reads)
+    torch::NoGradGuard no_grad;
+    check_rules(trials, only);
+    if (only.empty()) {
+        check_expressions(trials);
+        check_safety();
+    }
+    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}

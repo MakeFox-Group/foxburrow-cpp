@@ -1288,6 +1288,12 @@ target_link_libraries(gemma4_sample_check PRIVATE foxburrow_core Threads::Thread
 add_executable(plan_eval_bench EXCLUDE_FROM_ALL tools/plan_eval_bench.cpp)
 target_link_libraries(plan_eval_bench PRIVATE foxburrow_core Threads::Threads)
 
+# plan_rules_check — §12's unit tests of the unified plan system, host-only (Meta tensors): every shape rule
+# against LibTorch's own Meta kernels over random shapes, the expression pool against brute force, and the
+# R1/R3 safety checks.
+add_executable(plan_rules_check EXCLUDE_FROM_ALL tools/plan_rules_check.cpp)
+target_link_libraries(plan_rules_check PRIVATE foxburrow_core Threads::Threads)
+
 # gemma4_engine_bench — the engine's decode with several conversations at once
 # at a given context, on real text, no reference (and profiler-captured).
 add_executable(gemma4_engine_bench EXCLUDE_FROM_ALL tools/gemma4_engine_bench.cpp)

@@ -216,14 +216,18 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                           sliding ? slide_mask : full_mask);
     };
     // The stack as a repeat of its attention periods (run_blocks): every period is `sliding_period - 1`
-    // sliding-window layers and one full-attention layer, so periods are alike where single layers never are
-    // two in a row (a repeat of layers compiles exact). The layers past the last whole period, a repeat of
-    // their own.
+    // sliding-window layers -- a repeat of their own, alike -- and one full-attention layer, so periods are
+    // alike where single layers never are two in a row (a flat repeat of layers compiles exact). The inner
+    // repeat lets a template replay reuse a sliding layer's pass as soon as the allocator repeats from one
+    // layer to the next, not only from one whole period to the next. The layers past the last whole period,
+    // a repeat of their own.
     const auto layers = static_cast<std::size_t>(cfg_.layers);
     const auto period = static_cast<std::size_t>(cfg_.sliding_period);   // (> 0: the layers' own modulus)
     const auto periods = layers / period;
     run_blocks(nullptr, 0, periods, [&](std::size_t group) {
-        for (std::size_t index = group * period; index < (group + 1) * period; ++index) layer(index);
+        const auto first = group * period, global = first + period - 1;
+        run_blocks(nullptr, first, global, layer);
+        layer(global);
     });
     if (periods * period < layers) run_blocks(nullptr, periods * period, layers, layer);
     states.select(1, cfg_.layers).copy_(fb::narrow(norm->forward(x), 1, T - real_tokens, real_tokens));

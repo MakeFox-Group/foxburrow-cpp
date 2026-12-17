@@ -575,8 +575,11 @@ Traced template_trace(const PlanRequest& request) {
             out.variant = PlanVariant::compile(trace, std::move(drafts));
             // C2: an input's declared sizes the template never reads (its own storage aside) mean the trace
             // built that input at plain sizes (fb::meta_like where fb::meta_input was meant) or read them as
-            // plain numbers past it: one job's sizes served to every job of the key. Refused, so the key is served by exact traces. (A family size that an op does not read is
-            // not refused: the image templates share one op's template across such a size's values on purpose.)
+            // plain numbers past it: one job's sizes served to every job of the key. Refused, so the key is
+            // served by exact traces. (A family size that an op does not read is not refused: the image
+            // templates share one op's template across such a size's values on purpose. An input whose sizes
+            // reach the plan only through its own storage, held to the end, is refused too: slower, never wrong;
+            // the milestone tests read every such reason.)
             const auto read = out.variant->read_symbols();
             for (const auto s : request.input_symbols)
                 if (!read.at(s)) {

@@ -220,8 +220,12 @@ if(NOT _fb_torch_cccl OR NOT EXISTS "${_fb_torch_cccl}/cub/version.cuh")
                         "missing; install them alone with the header-only package cuda-cccl-X-Y of that "
                         "toolkit (NVIDIA's CUDA repo; LibTorch +cu132: dnf install cuda-cccl-13-2).")
 endif()
-message(STATUS "libtorch's CCCL: ${_fb_torch_cccl}")
-set_source_files_properties(src/torch_cub_sizes.cu PROPERTIES COMPILE_OPTIONS "-I${_fb_torch_cccl}")
+file(STRINGS "${_fb_torch_cccl}/cub/version.cuh" _fb_torch_cub REGEX "^#define CUB_VERSION [0-9]+")
+string(REGEX REPLACE "^#define CUB_VERSION ([0-9]+).*" "\\1" _fb_torch_cub "${_fb_torch_cub}")
+message(STATUS "libtorch's CCCL: ${_fb_torch_cccl} (CUB ${_fb_torch_cub})")
+# (the file static_asserts that this CUB, not the default toolkit's, is the one its include path found)
+set_source_files_properties(src/torch_cub_sizes.cu PROPERTIES
+    COMPILE_OPTIONS "-I${_fb_torch_cccl};-DFB_TORCH_CUB_VERSION=${_fb_torch_cub}")
 
 # libtorch's libkineto.a (profiler) references libcupti. 2.11 bundled cupti
 # in libtorch/lib with a hash suffix; 2.12 dropped the bundle and expects

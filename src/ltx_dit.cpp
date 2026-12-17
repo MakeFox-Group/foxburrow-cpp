@@ -1767,6 +1767,9 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
         || (fb_ && fb_->active))
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
                           cond_tokens, cond_sigma);
+    // (a plan that funds a graph names its component: begin_graph_stage was not called)
+    if (!graph_key_.valid())
+        throw std::logic_error("LTX DiT: the stage's plan funds a CUDA graph but names no graph component");
 
     const auto xs   = plain(x_in);
     const auto axs  = plain(ax_in);

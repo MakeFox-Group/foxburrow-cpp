@@ -1569,7 +1569,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
             const auto& committed = selection->plan;
             spdlog::info("[stage-plan] job={} stage={} op={} cuda={} representation={} "
                          "tile={}x{}x{} batch={} attention_tile={} streamed={} "
-                         "workspace_mib={:.1f} operators={} compute_ms={:.3f} "
+                         "workspace_mib={:.1f} operators={} once_operators={} compute_ms={:.3f} "
                          "transfer_ms={:.3f} eviction_ms={:.3f} total_ms={:.3f} "
                          "shared_weight_mib={:.3f} initial_h2d_mib={:.3f} "
                          "forward_h2d_mib={:.3f} forwards={} compute_reference={} "
@@ -1580,7 +1580,7 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
                          committed.tile_height, committed.tile_frames, committed.tile_batch,
                          committed.attention_query_tile, committed.streamed,
                          committed.workspace_bytes() / (1024.0 * 1024.0),
-                         committed.operator_invocations, committed.compute_ms,
+                         committed.operator_invocations, committed.once_operator_invocations, committed.compute_ms,
                          selection->transfer_cost_ms, selection->eviction_cost_ms,
                          selection->total_cost_ms,
                          selection->shared_weight_bytes / (1024.0 * 1024.0),

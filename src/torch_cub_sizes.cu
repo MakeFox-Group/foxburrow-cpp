@@ -16,6 +16,9 @@
 #include <limits>
 #include <stdexcept>
 
+static_assert(CUB_VERSION == FB_TORCH_CUB_VERSION,
+              "torch_cub_sizes.cu found another CUB than LibTorch's toolkit's (include order changed?)");
+
 namespace fb {
 // cub::DeviceScan::InclusiveSumByKey's temp storage over `items` uint32 keys and values: what PyTorch's mbtopk
 // scans withinKCounts and kthCounts with (at::cuda::cub::inclusive_sum_by_key, CUB_WRAPPER: the size query,

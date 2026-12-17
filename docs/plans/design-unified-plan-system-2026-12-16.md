@@ -367,6 +367,18 @@ Rules for this list (owner, 2026-12-16):
     guards future checked sources; plan_access.cpp, gemma4_model.cpp and h3_veda.cpp are not checked sources
     (their remaining plain reads are planner code), so it flags nothing today.
   - NIT: stale check_templatable mentions marked superseded.
+  AUDIT 2 (12-17, 1be09b28 + ab56729a; no critical/high): once-work traced correct on every path (once <=
+  total proven: exact, repeat extrapolation, template evaluation; store, R4, finish), MOSS inputs' order and
+  shapes match the decomposer (stage_decomposers.cpp), the key separates every reference-pass dependency,
+  CUB's versioned inline namespaces keep 3.2 and 3.3 apart. FIXED (next commit): CMake reads CUB_VERSION from
+  LibTorch's toolkit and torch_cub_sizes.cu static_asserts it found that CUB (an include-order change can no
+  longer pass silently); scale_denoise_plans throws if once exceeds the whole; a funded LTX graph with no plan
+  component throws instead of recapturing each forward; text_embed_plan's per-shape multiplication scales the
+  once fields; the committed-plan log shows once_operators; a comment wrapped. ACCEPTED, with reasons: C2
+  refuses an input whose sizes reach the plan only through its own storage (slower, never wrong; the
+  milestone tests read every reason); an empty input declares no input symbol (all its allocations are 0
+  bytes); the +cuXYZ regex is PyTorch's tag form (one-digit minor, cu118..cu132) and a source-built LibTorch
+  without it is not a fleet build.
   Kept: items > INT_MAX throws in the preparer at a real job's geometry only (evaluation runs at real
   bindings), where LibTorch refuses the launch too.
 - [x] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". WRITTEN 673b6ed3.

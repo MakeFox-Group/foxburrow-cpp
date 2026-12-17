@@ -2527,6 +2527,9 @@ void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, co
         const auto replayed = plan.forward_count;
         if (!replayed) throw std::logic_error("MOSS metadata sampling executed no forwards");
         const double scale = static_cast<double>(forwards) / static_cast<double>(replayed);
+        if (plan.once_operator_invocations > plan.operator_invocations ||
+            plan.once_compute_operations > plan.compute_operations)
+            throw std::logic_error("MOSS plan: its once-a-stage work exceeds its whole work");
         // (the reference pass, plan::OnceWorkScope, runs once a stage: only the forwards' part scales)
         plan.compute_operations = (plan.compute_operations - plan.once_compute_operations) * scale +
                                   plan.once_compute_operations;

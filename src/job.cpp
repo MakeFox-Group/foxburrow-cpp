@@ -664,6 +664,8 @@ StageResourcePlan text_embed_plan(const std::shared_ptr<ModelBase>& prepared, co
         plan.compute_ms *= static_cast<double>(times);
         plan.compute_operations *= static_cast<double>(times);
         plan.operator_invocations *= times;
+        plan.once_compute_operations *= static_cast<double>(times);   // (each forward is its own plan's stage)
+        plan.once_operator_invocations *= times;
         plan.forward_count *= times;
         if (!merged) {
             merged = std::move(plan);

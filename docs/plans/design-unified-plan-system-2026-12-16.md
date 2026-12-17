@@ -471,16 +471,24 @@ Rules for this list (owner, 2026-12-16):
       plan would fail Arena::ensure_ring (depth now in the payload and plan_components, as Anima's);
       config_check read the retired defrag field. MEDIUM: Z-Image's decode had dropped the request's
       tile_overlap (restored: request, else max(8, tile/8)); a card's prefetch_depth = 0 (old "auto") now names
-      no ceiling. FOUND: the DiT host master was captured for resident loads too, duplicating the whole file in
-      RAM (18 GB for klein-9b): now streamed loads only. Kept by decision: stream_blocks throws where MOSS used to
+      no ceiling. The DiT host master was captured for resident loads too: now streamed loads only. CORRECTED
+      (12-17, after audit 46): this was NOT an 18 GB duplicate as first written: capture_file_to_host takes
+      materialize_ready views of the source's prepared storage (conversions are made once, on the CPU
+      preparation stage, and memoised), so any number of masters over one file share its physical pages;
+      the change saves a master object and its build billing only. Kept by decision: stream_blocks throws where MOSS used to
       clamp (blocks above the resident count are a planner error, never silently clamped). LOW/NIT fixed: dead
       Flux2VAEImpl::decode and the streaming source's fallback path, replayed LoRA logs, stale comments, the
       tool's duplicated overlap formula. (eeb23dc6's message says ten retired knobs: the table has nine.)
     - OWNER 12-17: "we dont use zimg or flux right now, skip them": their code must compile; no Z-Image/Flux2
-      runtime round. Open for their return (audit 46, no HIGH): MEDIUM the depth in the streamed DiT payload
-      gives each depth its own ComponentModel and so its own full host master (one master per file shared by
-      the depth-keyed device components, or a session that re-rings on a depth change, is the fix); LOW Z-Image's
-      DiTStreamingSource::file and its setter are dead; NIT a stale "fallback" comment in flux2_pipeline.cpp.
+      runtime round. Audit 46 (no HIGH): its MEDIUM (one host master per depth payload) is NOT a cost: masters
+      are views of the source's one prepared storage (above), as the diffusion-Qwen3 masters per depth already
+      were. LOW/NIT FIXED: the dead file-fallback field and its setter removed from all three streaming
+      sources (Qwen3StreamingSource, DiTStreamingSource, Flux2DiTStreamingSource: enabled by the host master
+      only), the stale comment, the now-unused <filesystem> includes. plan_rules_check (build 26): one FAIL,
+      meshgrid: arange(6, dtype=float) refused as ambiguous because the dtype argument (kFloat = 6) is
+      integer-encoded; the new isnan case shifted the seed's draws onto 6. FIXED 361e2fbc: enum-typed arguments
+      (ScalarType, Layout, MemoryFormat, from the operator schema) never make a size ambiguous; in production
+      it was a needless exact-tier fallback whenever a size equalled an enum value.
     - [ ] Build 26 + round 26 (served families only: plan_rules_check, target_plan_p1, target_h3_vae,
       target_sdxl_vae) (Z-Image resident and always_stream = zimage_dit with glucose's
       deny lifted for the run; Flux2 if a checkpoint is present; target_plan_p1 regression).

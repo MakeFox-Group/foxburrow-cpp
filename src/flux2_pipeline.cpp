@@ -368,8 +368,7 @@ struct Flux2Pipeline::Impl {
                 }
                 if (!streamed) return;
 
-                // Install the block-streaming source ONTO the module. Blocks
-                // stream from the host master; the path is only the fallback.
+                // Install the block-streaming source ONTO the module: blocks stream from the host master.
                 Flux2DiTStreamingSource ssrc;
                 ssrc.host = host_w;      // stream from RAM
                 ssrc.device = dev;

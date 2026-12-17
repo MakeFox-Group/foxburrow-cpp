@@ -10,7 +10,6 @@
 #include <mutex>
 #include <torch/torch.h>
 
-#include <filesystem>
 
 #include <functional>
 #include <memory>
@@ -75,9 +74,6 @@ ZImageLoraResolution zimage_resolve_lora(ZImageLora& lora);
 // PCIe transfer per generation for the ability to run the bf16 DiT on a
 // card that can't hold all 11.46 GiB of params at once (e.g. RTX 4070 12GB).
 struct DiTStreamingSource {
-    // FALLBACK ONLY -- see Qwen3StreamingSource::file. Path, re-opened per
-    // block only when no host master is set.
-    std::filesystem::path file;
     // HOST MASTER holding every streamed block at the ready dtype. When set the
     // prefetcher reads RAM and never touches the mmap -- see BlockPrefetcher::
     // configure_host. Without it these multi-GiB DiTs re-read from DISK on every
@@ -102,7 +98,7 @@ struct DiTStreamingSource {
     // eviction correctly: dropping this DiT returns its slot bytes AND its ring
     // span, and those rings are gigabytes.
     std::string tenant;
-    bool enabled() const { return host != nullptr || !file.empty(); }
+    bool enabled() const { return host != nullptr; }   // (the host master is the only source)
 };
 
 }  // namespace foxburrow

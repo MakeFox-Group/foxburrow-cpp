@@ -463,7 +463,6 @@ struct ZImagePipeline::Impl {
 
                 DiTStreamingSource ssrc;
                 ssrc.host = host_w;      // stream from RAM
-                ssrc.file = src.path();  // fallback path only; the master (host) is the source
                 ssrc.mapper = mapper;    // shares the same prefix-aware mapper
                 ssrc.device = dev;
                 ssrc.dtype = dt;

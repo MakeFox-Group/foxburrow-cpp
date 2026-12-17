@@ -34,7 +34,6 @@
 
 #include <torch/torch.h>
 
-#include <filesystem>
 #include <memory>
 #include <string>
 

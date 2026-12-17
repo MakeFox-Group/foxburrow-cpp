@@ -1283,13 +1283,13 @@ target_link_libraries(gemma4_attention_check PRIVATE foxburrow_core Threads::Thr
 add_executable(gemma4_sample_check EXCLUDE_FROM_ALL tools/gemma4_sample_check.cpp)
 target_link_libraries(gemma4_sample_check PRIVATE foxburrow_core Threads::Threads)
 
-# gemma4_engine_bench — the engine's decode with several conversations at once
-# at a given context, on real text, no reference (and profiler-captured).
 # plan_eval_bench — a stored template's evaluation time alone, out of the daemon (the unified plan
-# system's 2 ms bar): every variant of the given .tpl files evaluated at its own verified bindings.
+# system): every variant of the given .tpl files evaluated at its own verified bindings.
 add_executable(plan_eval_bench EXCLUDE_FROM_ALL tools/plan_eval_bench.cpp)
 target_link_libraries(plan_eval_bench PRIVATE foxburrow_core Threads::Threads)
 
+# gemma4_engine_bench — the engine's decode with several conversations at once
+# at a given context, on real text, no reference (and profiler-captured).
 add_executable(gemma4_engine_bench EXCLUDE_FROM_ALL tools/gemma4_engine_bench.cpp)
 target_link_libraries(gemma4_engine_bench PRIVATE foxburrow_core Threads::Threads)
 

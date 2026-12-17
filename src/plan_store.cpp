@@ -576,7 +576,8 @@ std::optional<StoredKey> load(const std::string& key) {
     }
     if (dir.empty()) return std::nullopt;
     const auto path = dir / (key_digest(key) + ".tpl");
-    if (!std::filesystem::exists(path)) return std::nullopt;
+    std::error_code missing;
+    if (!std::filesystem::exists(path, missing)) return std::nullopt;   // (an error here reads as no file, as the open did)
     try {
         auto [stored_key, state] = read_file(path);
         if (stored_key != key) throw std::runtime_error("another key with the same digest");

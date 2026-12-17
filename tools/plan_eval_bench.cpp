@@ -10,7 +10,8 @@
 // trace's workspace count and kernel choice for its evaluated geometry (so the variant applies) and workspaces sized from the geometry
 // (product of its values x 2 bytes, capped at 512 MiB, halved per further workspace): the replay's
 // operations, reuses and skips are the real program's, the bytes it simulates approximate. The bar's time
-// is the evaluation's CPU work, which this measures; the uses phase is the stand-ins' (not the bar's). --flush writes 256 MiB between evaluations, so each starts
+// is the evaluation's CPU work, which this measures; the uses phase is the stand-ins' (not the bar's), and
+// the stand-ins attach nothing, so the plans phase omits the real operators' attach. --flush writes 256 MiB between evaluations, so each starts
 // with cold caches, as a job after idle does; --idle sleeps MS before each (the core's clock falls back
 // as it would between jobs). Prints per variant the phases' medians (values and guards,
 // uses, replay, plans) and the bar's time (all but uses) at its median and worst, and the replay's counts.
@@ -21,14 +22,19 @@
 #include "foxburrow/plan_template.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <set>
+#include <span>
 #include <tuple>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <thread>

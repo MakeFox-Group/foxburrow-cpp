@@ -704,6 +704,27 @@ Rules for this list (owner, 2026-12-16):
   "(the step count: a key field)" comments.
   TEST (round 9): SDXL keys at 20, 25 and 30 steps share one template (keys count), verify traces stop
   after 8 step counts; 0 discards.
+  ROUND 9 (build f0a8c07b, 12-17 03:56; steps variety 10/10 (one 1024x1024 key at 10 step counts from 20
+  to 40), plan_p1 25/25, target_steps_eval 17/17, h3_vae 2/2; 0 errors, 0 overdrafts, quarantines and
+  discards). Layer stacks as repeats (f82fa30d, 90029c6a), answered evaluation, round 8 -> 9: Anima text
+  encode 11.66 -> 4.14 ms, Anima DiT 1.99 -> 0.90, MOSS DiT 2.08 -> 1.56, SDXL text encode 0.65 -> 0.36;
+  unchanged: LTX text encode 12.8 ms (Gemma 3's every-sixth global layer: no two alike layers in a row, so
+  the stack compiles exact); MOSS text encode 1.52 -> 1.93 (n=2, noise level). Steps as a symbol: SDXL's
+  denoise_base keys 8 -> 6 across more jobs; the 10 step counts shared one key, each verified (R3 wants 8
+  values; the 9th and 10th were inside the verified range and verified again only for the range rule).
+  NOT MET: SDXL denoise answered p50 5.17 ms, p99 22.75 ms (the 40-step answer). The replay settles a
+  loop after three alike middle passes (run_loop: window = max(3, reach + 2), same_shape and same_rise),
+  about 0.8 ms a UNet pass: head (<= 4) + 3 + tail (<= 4) passes at best, and the 40-step answer replayed
+  about 27 (its middle passes' allocator states not yet alike: the pool still growing). The startup
+  pixel-ceiling probes trace at the asking job's step count (850-1100 ms at 20 steps; not a regression).
+  Profile (perf -a, matching binary): ExprPool interning 2.3% of the burrow's CPU (node-based
+  std::unordered_map) and ExprPool::atom 0.9% (a linear search over the atoms: quadratic in a trace's
+  atoms): fixed in code (boost::unordered_flat_map intern table, an atom index), not yet measured.
+  OPEN, the 2 ms bar for a stepped denoise (next): the replay's cost is passes x per-pass cost; both are
+  to come down: (a) why the middle does not settle within a few passes at 40 steps; (b) whether the skip
+  can follow from the compile-time proof (decide() proved the middle bodies identical) without
+  simulating three passes per loop level; (c) the per-pass cost of a UNet forward's replay. And the LTX
+  text encoder: a repeat over Gemma's 6-layer periods (alike), not its layers.
 
 #### B. Keys marked exact-only (each a lost template)
 

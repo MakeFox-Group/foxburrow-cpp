@@ -159,8 +159,13 @@ Rules for this list (owner, 2026-12-16):
   construction), the seat's first forward runs under it, tagger_resource_plan and TagStage's picture size
   removed. Verified by a tag job after the build.
 - [ ] **D2** A card the workers passed over (another job's reservation) offers no plans, so "won't fit" and the
-  reroute wait until it frees. RESEARCH.
-- [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. RESEARCH.
+  reroute wait until it frees. Finding: ask filtered on accepts_job_family, a momentary condition. The capture
+  gate is process-wide (vmm_space.hpp:475), so a build on a busy card is no new kind of interference.
+  WRITTEN 4fbd04d2: ask covers every card the stage may run on (online, not defragmenting, not OOM-marked,
+  lane config, pin). It excludes a card designated for another job's training unless the job is already
+  reserved there. Verified after the build: no "not plannable yet" on reserved cards.
+- [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. Removed by D2 (the ask
+  no longer reads the reservations that change within the tick). WRITTEN 4fbd04d2.
 - [ ] **D4** Composite give-up warning repeats once per job end; a key that moves faster than its build gets about
   one build per job end. RESEARCH.
 - [x] ~~**D5** Books and the memo keep operator plans across a card reset.~~ Not a defect, proven: the plans

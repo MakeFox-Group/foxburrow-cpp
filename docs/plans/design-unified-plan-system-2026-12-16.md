@@ -424,6 +424,49 @@ Rules for this list (owner, 2026-12-16):
     1..max) alternatives from the block layouts; the VAE tile set and batch from the plan (vae_tile_halvings),
     never a free-VRAM poll; LoRAs as the plan's traced work; the seeded reservations and ensure_vram_for_stage
     removed (the committed plan is the reservation, as for every migrated family).
+    IMPLEMENTED (12-17):
+    - [x] Z-Image (8686075f): ZImagePipeline::resource_plans replays stage_dit_sample / stage_vae_decode on Meta
+      over shape modules checked against the file headers; resident (no LoRA, no always_stream = zimage_dit)
+      and streamed depth alternatives; forward_count from the replay's own forwards; the VAE over the tile
+      ladder (vae_tile_halvings, kZImageMinVaeTile = 8) and batch ladder; plan_components keyed as the
+      loaders' caches (":dit" / ":dit:streamed", bf16, "s3_dit"; ":vae", fp32, "vae"). load_dit follows the
+      committed plan (a held DiT of the other representation is let go). expected_* bytes, the prefetch
+      setter, ensure_vram_for_stage and the Component enum removed. Self-caught before build: placeholders
+      for forward_count and depth (now the replay's count and the block count), a CUDAGuard on Meta
+      (OptionalCUDAGuard).
+    - [x] Flux2 (66368cdc, eeb23dc6): the DiT on the shared streamed walk (one forward over run_blocks, the
+      walk's default release; its synchronous load/sync/unload loop and forward_streamed removed); the same
+      planner shape as Z-Image (resident unless always_stream = flux2_dit; streamed 1..max); load_dit by plan;
+      the VAE decode tiled by the plan's tile and batch over the decoder's own latent (MOSS's decode); a
+      missing DiT or VAE tensor now throws (it was logged and the parameter left uninitialised).
+    - [x] Duplication found and converted on the way: the FLUX.2 VAE's patch/unpatch, decoder latent,
+      patched latent, tile overlap and minimum tile (MOSS and Flux2 had two copies, flux2_vae.hpp now);
+      streaming_ring_bytes and stream_blocks (54b62433), one ring arithmetic for every streamed residency:
+      Anima, MOSS, H3, SDXL VAE and Z-Image counted each ring entry UNALIGNED while Arena::ensure_ring carves
+      align_up(entry) (512 B), an under-count of up to 511 B per slot per layout; LTX and the Qwen3 text plan
+      were right; now all are.
+    - [x] FOUND: the per-card [GPU-...] prefetch_depth was ignored by every planner (each read [defaults];
+      only the old Flux2/Z-Image setters read the card's), and the image families ignored
+      prefetch_depth_override. ONE answer now, card_streaming_depths(card, family_ceiling): the override
+      forces its depth (the only one offered); else the card's own value; else a family's measured ceiling
+      (H3 DiT 16, H3 text [minimax_h3] text_prefetch_depth, LTX 4: unchanged behaviour on a default card);
+      else [defaults] prefetch_depth. Every planner (SDXL VAE/CLIP/UNet, H3, LTX, Anima DiT/VAE, MOSS,
+      Z-Image, Flux2, diffusion Qwen3) uses it and keys its maximum and forced flag. card_gpu_config is the
+      one card-to-[GPU-...] lookup (four sites had their own, one silently falling back to [defaults] for a
+      card without a lane: it now throws).
+    - [x] Dead code removed: reserve_for_stage and StageComponent (no callers left), Flux2's
+      ensure_vram_for_stage/Component/set_dit_prefetch_depth, the Z-Image/Flux2/ESRGAN seed coefficients,
+      configure_lookahead's ignored parameters and its auto-tuner documentation (the depth is the plan's).
+      FOUND: ten [defaults] knobs (vram_admission_reject, vram_emptycache_min_reclaim_mib,
+      vram_prefetch_reserve_mib, the four defrag/frag keys, ...) were parsed into fields nothing read while
+      main.cpp claimed the parser rejected them: now one warn-by-name table (with the two retired video keys),
+      fields and example-INI entries removed.
+    - [x] The "image-family-operator-migration" placeholder removed: every family that reaches
+      image_family_resource_plans (Z-Image, Flux2, Anima, MOSS) has its planner; any other now throws.
+    - [ ] Build 26 + audit 45 + round 26 (Z-Image resident and always_stream = zimage_dit with glucose's
+      deny lifted for the run; Flux2 if a checkpoint is present; target_plan_p1 regression).
+    - Recorded, not done: Z-Image's DiT/VAE plans are the exact tier (sizes and inputs keyed); a template over
+      the token count is a later speed item, not a correctness one (evaluation stays inside ruling 2's bar).
   - **ROUND 22 (every converted walk forced to stream):** plan_rules_check PASSED; H3 DiT (2 stages), H3 text
     (Qwen3 encoder walk, 1), LTX DiT (1), Anima DiT and its diffusion-Qwen3 text (1 each) all streamed=true and
     passed, 0 [error] lines. The Z-Image job was refused by glucose's configuration (every lane's

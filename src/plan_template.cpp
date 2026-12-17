@@ -1213,10 +1213,18 @@ private:
         live_.erase(it);
     }
 
-    // A ranged free's count, at the loop frames `ctx`, told to every recording (each checks it when reused).
+    // A ranged free's count, at the loop frames `ctx`, told to every recording it can vary for (each checks it
+    // when reused). The count is a loop node's; the node is reached through the bodies of the reference's levels.
+    // Up to a recording's depth those are the frames' own bodies -- fixed by the recorded (loop node, body) --
+    // unless a level reads an earlier pass (Rel, always the last shared level), whose body may be another;
+    // inside the pass every body repeats. So only a Rel at or above the recording's depth can change it.
     void note_range(std::uint32_t ref, std::size_t level, std::int64_t count, const std::vector<Frame>& ctx) {
+        const auto& reference = p_.refs[ref];
+        if (reference.shared == 0 || reference.levels[reference.shared - 1].kind != LevelRef::Kind::Rel) return;
+        const auto rel_depth = static_cast<std::size_t>(reference.shared - 1);
         for (auto& r : recs_)
-            r.ranges.push_back({ref, level, std::vector<Frame>(ctx.begin() + static_cast<std::ptrdiff_t>(r.depth) + 1, ctx.end()),
+            if (rel_depth <= r.depth)
+                r.ranges.push_back({ref, level, std::vector<Frame>(ctx.begin() + static_cast<std::ptrdiff_t>(r.depth) + 1, ctx.end()),
                                 count});
     }
 

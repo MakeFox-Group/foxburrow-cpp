@@ -190,11 +190,13 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                     const std::int64_t active_overlap = requested_overlap >= shortest
                         ? shortest / 4 : requested_overlap;
                     const auto edge = (extent + (count - 1) * active_overlap + count - 1) / count;
-                    const auto aligned = ((edge + 7) / 8) * 8;
+                    // (the breakpoint on the ladder: the rung at or above it keeps the grid at `count` tiles or
+                    // fewer, and every size's breakpoints are rungs, so their keys are shared: tile_ladder)
+                    const auto rung = tile_rung_at_or_above(edge);
                     // Smaller candidates use the existing fallback, where
                     // overlap clamps change the grid instead of this formula.
-                    if (aligned <= active_overlap || aligned >= largest) continue;
-                    tiles.push_back(static_cast<int>(aligned));
+                    if (rung <= active_overlap || rung >= largest) continue;
+                    tiles.push_back(static_cast<int>(rung));
                 }
             }
         }

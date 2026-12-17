@@ -31,23 +31,28 @@ inline std::vector<std::int64_t> tile_starts(std::int64_t extent, std::int64_t t
     return starts;
 }
 
-// The tile edges a tiled pass tries after its untiled form, the shrinking fallback of every tiled VAE and
-// upscaler plan: the rungs of one fixed ladder, the powers of two and their halves again (1, 2, 3, 4, 6, 8, 12,
-// 16, 24, 32, 48, 64, 96, 128, 192, ...: neighbours at most 1.5x apart), from the largest at most half the
-// longest side (every rung then cuts a side into three tiles or more, a real saving) down to the smallest at
-// least `minimum`; none when no rung lies between. One ladder, never the side halved: halved edges are each
-// size's own (76, 38, 19 at a 152 side), so every size keyed its own (tile, batch) plans and none was shared
-// (glucose round 32, 2026-12-17: 177 of 224 SDXL decode traces were new keys). This is Tiled VAE's own ladder
-// (decoder tiles 64/96/128/192 by card memory; ComfyUI's VAEDecodeTiled steps tiles by 32 px).
+// The one tile ladder of every tiled VAE and upscaler plan: the powers of two and their halves again (1, 2, 3,
+// 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, ...: neighbours at most 1.5x apart). Every tile edge a plan
+// offers is a rung, never a size's own number: halved edges are each size's own (76, 38, 19 at a 152 side), so
+// every size keyed its own (tile, batch) plans and none was shared (glucose round 32, 2026-12-17: 177 of 224 SDXL
+// decode traces were new keys). This is Tiled VAE's own ladder (decoder tiles 64/96/128/192 by card memory;
+// ComfyUI's VAEDecodeTiled steps tiles by 32 px).
+// The smallest rung at or above v (v >= 1).
+inline std::int64_t tile_rung_at_or_above(std::int64_t v) {
+    std::int64_t power = 1;
+    while (power * 2 <= v) power *= 2;
+    if (power >= v) return power;
+    return power + power / 2 >= v && power >= 2 ? power + power / 2 : power * 2;
+}
+// The shrinking fallback: every rung from the largest at most half the longest side (at least two tiles a
+// side, three once the tiles overlap) down to the smallest at least `minimum`, largest first; none when no
+// rung lies between.
 inline std::vector<int> tile_ladder(std::int64_t longest, std::int64_t minimum) {
     std::vector<int> out;
     const std::int64_t half = longest / 2;
-    for (std::int64_t power = 1; power <= half; power *= 2) {
-        for (const std::int64_t rung : {power, power + power / 2}) {   // (power 1: 1 and 1 again, deduplicated)
-            if (rung <= half && rung >= minimum && (out.empty() || out.back() != rung))
-                out.push_back(static_cast<int>(rung));
-        }
-    }
+    for (std::int64_t rung = tile_rung_at_or_above(std::max<std::int64_t>(1, minimum)); rung <= half;
+         rung = tile_rung_at_or_above(rung + 1))
+        out.push_back(static_cast<int>(rung));
     std::reverse(out.begin(), out.end());
     return out;
 }

@@ -1464,7 +1464,7 @@ Rules for this list (owner, 2026-12-16):
   halvings stop at tile_pad (1 px when the pad is 0). Behaviour: a card on which only a tile smaller than
   the halo would fit no longer takes that upscale (told to the owner).
   VERIFIED (12-17): round 26 planned the upscaler (family=upscale op=rrdb, 4 plans) with halvings stopping at tile_pad; 0 errors.
-  (Since E5 the ladder is tile_ladder's fixed rungs, stopping at the first rung at or above tile_pad.)
+  (Since E6 the ladder is tile_ladder's fixed rungs, stopping at the first rung at or above tile_pad.)
 - [x] **D8** The tagger seat sweep costs about 2 s per seat sizing. Finding: the cost was on the scheduler
   thread: each load retry of an empty-held seat swept again only to notice a changed file by size, and a
   stale seat was sized in seat_tagger on that thread. WRITTEN 11780f63: the retry compares the source's
@@ -1554,7 +1554,7 @@ Rules for this list (owner, 2026-12-16):
 - [x] ~~**E5** glucose SIGTERM hung for the full 600 s stop timeout~~ both causes fixed (a56eafcd traces skip
   settled passes; placement no longer asks a lane another job reserves), recorded at 12-16 18:36.
 
-- [ ] **E5** Tiled VAE and upscaler plans keyed per size (found by round 32, 2026-12-17). Every tiled
+- [ ] **E6** Tiled VAE and upscaler plans keyed per size (found by round 32, 2026-12-17). Every tiled
   candidate is its own key (the tile edge and the batch are structure, key fields: §11), and the shrinking
   fallback offered each size its own edges (the longer side halved: 76, 38, 19, 9 at 1216 px), so a new size
   shared almost none of its keys: glucose round 32's 4 SDXL jobs made 224 vae_decode traces, 177 of them new
@@ -1577,8 +1577,16 @@ Rules for this list (owner, 2026-12-16):
   ladder of powers of two and their halves again (1, 2, 3, 4, 6, 8, 12, ..., 64, 96, 128, 192: Tiled VAE's own
   decoder ladder), at most half the side (every rung cuts a side into three tiles or more, as the halving's first
   rung did with any overlap) and at least the minimum; neighbours 1.5x apart, finer than the halving's 2x; still
-  one small set for every size. An RRDB pad that is no rung (10) starts at the next rung (12). SDXL keeps its
-  breakpoints on top. To verify: the next round's vae_decode "no variant yet" count against round 32's.
+  one small set for every size. An RRDB pad that is no rung (10) starts at the next rung (12).
+  AUDIT 57 (Sonnet): SDXL's grid breakpoints (8-aligned edges where a tile row disappears) were still each
+  size's own numbers (2-4 unshared keys a size). Each breakpoint is now snapped up to its rung
+  (tile_rung_at_or_above: the grid stays at that count or fewer, the tile at most 1.5x the breakpoint), so every
+  SDXL candidate is a rung too and the whole candidate set of every family is one fixed ladder. Measured cost of
+  the finer ladder per job (replica): SDXL 832x1216 decode candidates 16 against 15 before, MOSS/FLUX.2 3-4
+  against 2, Z-Image 7-8 against 4, RRDB at 1024 px 12 against 6 (each also times its batch halvings), all
+  shared across sizes, so R3's coverage fills once per rung instead of never. An RRDB input of 20-23 px (half
+  its side under the first rung, 12) offers no tiled candidate (it had tile 10); such an input fits untiled on
+  every card. To verify: the next round's vae_decode "no variant yet" count against round 32's.
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
 (run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,
@@ -1976,7 +1984,7 @@ H3 at prod's 8 steps with a 520-word prompt ran. Item 9: SDXL at 30 (DPM++ 2M), 
 25 (Heun, hires 1.5x, 15 hires steps), Anima at 30 (Euler A) and 20 (DPM++ 2M), MOSS at 40 ran. 0 [error]
 lines, 0 discards, 0 failures in /plan. Answered p99: sdxl denoise_base 1.26 ms, denoise_hires 1.71, vae_decode
 0.56, h3_audio_decode 1.90 (under the 2 ms bar). Full traces by kind as R3 asked them (sdxl denoise_base: 3
-division entries, 1 symbol's values; denoise_hires and vae_decode: a symbol's range). Found: E5 (tiled plans
+division entries, 1 symbol's values; denoise_hires and vae_decode: a symbol's range). Found: E6 (tiled plans
 keyed per size), fixed.
 
 14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
@@ -2439,7 +2447,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     upsamples by fb::interpolate to twice the size, the crop by fb::narrow). Forwards counted by
     fb::count_forwards.
   - The upscaler's sizes: height and width symbols (modulus the unshuffle factor), batch a key count. Its
-    tile candidates (tile_ladder's fixed rungs, or the override; E5) and each candidate's tile-batch halvings are
+    tile candidates (tile_ladder's fixed rungs, or the override; E6) and each candidate's tile-batch halvings are
     structure: keyed as lists, computed from the request's sizes outside the trace.
 - DONE (12-16) upscaler templated (the DESIGN entry above, acc62941 and f9b25151): ModelPlanSize and
   ModelPlanBuilder; the four exact standalone builders wrap their plans in drafts_of; the upscaler's plan is

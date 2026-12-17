@@ -420,7 +420,7 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
             // (down to the tile halo and no further: a tile of side t computes (t + 2 pad)^2 pixels for t^2,
             // so below t = pad every smaller tile saves at most (3/2)^2 of memory in all while the work grows
             // from 9x without bound. The model's own halo, not a chosen number; a pad of 0 goes down to 1 px.)
-            // (the shrinking fallback, tile_ladder: its smallest edge the power of two at or above the halo)
+            // (the shrinking fallback, tile_ladder: its smallest edge the first rung at or above the halo)
             for (const int tile : tile_ladder(std::max(h, w), std::max(tile_pad, 1))) tiles.push_back(tile);
         } else {
             tiles.push_back(tile_override);

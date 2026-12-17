@@ -3278,6 +3278,10 @@ Every family is correct at every step: a family not yet moved is served by the e
   counts, on every sample.
 - **Reuse:** traces per op over a testset run and a prod-shaped run. Accepted: a trace only on a new code path
   or a symbol's first variation; for each templated op, one template per key and at most 8 stored variants in any region.
+- **OWNER RULING 12-17:** the 2 ms figure below was my own acceptance number (design v3, 12-16), never an
+  owner requirement. Speed work is NOT a gate: complete every larger item and the whole plan first; evaluation
+  time is measured and reported, not chased, until then. (State at the ruling: SDXL 0.6-0.85 ms of CPU work,
+  1.3-2.1 ms on an idle-clocked core; LTX text 0.6 ms; every other op under it.)
 - **Time:** stage Ready to plan, per op, against §1. Accepted: a template evaluation takes at most 2 ms at the
   99th percentile for every op, measured on Glucose (measured so far, Q-F, as a replay bound only: SDXL denoise,
   Anima DiT, MOSS VAE decode, LTX VAE decode, H3 DiT, LTX DiT and the H3 VAE decode on its old tiling; every

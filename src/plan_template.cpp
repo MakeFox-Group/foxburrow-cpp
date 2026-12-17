@@ -5,6 +5,7 @@
 
 #include <boost/container/small_vector.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -1061,6 +1062,13 @@ struct OutsideFree {   // a free of an instance made before the pass
     std::size_t charged = 0;
     std::uint32_t sim = 0;
 };
+struct RangeCount {   // a ranged free's loop count, read at the pass (a reference through outer frames may
+                      // reach another body's loop elsewhere: the count is checked, not assumed)
+    std::uint32_t ref = 0;
+    std::size_t level = 0;
+    std::vector<Frame> deeper;
+    std::int64_t count = 0;
+};
 struct SimTransition {
     PoolSimulation::FreeRuns entry, exit;
     std::int64_t live_change = 0;
@@ -1075,6 +1083,7 @@ struct Survivor {   // an instance the pass made, live at its end
 struct Transition {
     std::vector<SimTransition> sims;
     std::vector<OutsideFree> frees;
+    std::vector<RangeCount> ranges;
     std::vector<Survivor> survivors;
     std::size_t nonzero = 0;
 };
@@ -1085,6 +1094,7 @@ struct Recording {   // an open pass being recorded
     std::vector<std::size_t> live, slots;
     std::vector<PoolSimulation::FreeRuns> free;
     std::vector<OutsideFree> frees;
+    std::vector<RangeCount> ranges;
 };
 
 class Replay {
@@ -1177,7 +1187,8 @@ private:
                     while (ref.levels[lv].kind != LevelRef::Kind::RangeAsc && ref.levels[lv].kind != LevelRef::Kind::RangeDesc)
                         ++lv;
                     // (the count of the ranged loop is resolved inside `resolve`; iterate its passes)
-                    const auto n = range_count(ref, lv);
+                    const auto n = range_count(ref, lv, frames_);
+                    note_range(op.a, lv, n, frames_);
                     const auto lo = ref.levels[lv].k, hi = n - 1 - ref.levels[lv].k2;
                     if (ref.levels[lv].kind == LevelRef::Kind::RangeAsc)
                         for (auto p = lo; p <= hi; ++p) free(op.a, std::make_pair(lv, p));
@@ -1202,6 +1213,13 @@ private:
         live_.erase(it);
     }
 
+    // A ranged free's count, at the loop frames `ctx`, told to every recording (each checks it when reused).
+    void note_range(std::uint32_t ref, std::size_t level, std::int64_t count, const std::vector<Frame>& ctx) {
+        for (auto& r : recs_)
+            r.ranges.push_back({ref, level, std::vector<Frame>(ctx.begin() + static_cast<std::ptrdiff_t>(r.depth) + 1, ctx.end()),
+                                count});
+    }
+
     // A free of `inst`, at the loop frames `ctx`, told to every recording whose pass it predates.
     void note_outside(std::uint32_t ref, const RangePass& range, const Instance& inst, const std::vector<Frame>& ctx) {
         for (auto& r : recs_) {
@@ -1220,10 +1238,10 @@ private:
         return body_loops_[begin + ordinal];
     }
 
-    std::int64_t range_count(const ProgramRef& ref, std::size_t range_level) const {
+    std::int64_t range_count(const ProgramRef& ref, std::size_t range_level, const std::vector<Frame>& frames) const {
         std::uint32_t body = 0;
         for (std::size_t i = 0; i < range_level; ++i) {
-            const auto [b, pass] = step(ref, i, body, std::nullopt, frames_);
+            const auto [b, pass] = step(ref, i, body, std::nullopt, frames);
             (void)pass;
             body = b;
         }
@@ -1418,6 +1436,12 @@ private:
             ++passes_reused;
             return;
         }
+        // (an outermost loop's head or tail pass runs once an evaluation: nothing to reuse it for)
+        const auto& loop = p_.loops[node];
+        if (depth == 0 && !(loop.has_middle && body == loop.bodies.at(loop.head))) {
+            run_body(body);
+            return;
+        }
         begin_recording(depth);
         run_body(body);   // (may record inner passes: memo_ grows; no iterator is held across it)
         memo_.insert_or_assign(id, finish_recording(depth));
@@ -1442,6 +1466,7 @@ private:
         Transition t;
         t.nonzero = nonzero - r.nonzero;
         t.frees = std::move(r.frees);
+        t.ranges = std::move(r.ranges);
         for (std::size_t k = 0; k < sims_.size(); ++k) {
             const auto& sim = sims_[k];
             SimTransition st;
@@ -1462,35 +1487,46 @@ private:
         return t;
     }
 
-    // Applies `t` to the innermost open pass when it applies: the free lists as it found them, and each outside
-    // free (re-resolved at the pass's frames by the replay's own reference reading) naming a live instance of
-    // the size and simulation it freed. Changes nothing when it does not apply.
+    // Applies `t` to the innermost open pass when it applies: the free lists as it found them, every ranged
+    // free's loop count as it read it, and each outside free (re-resolved at the pass's frames by the replay's
+    // own reference reading) naming a live instance of the size and simulation it freed. The checks change
+    // nothing, so a transition that does not apply leaves the pass to run; past them, a throw (a replay fault)
+    // ends the evaluation as a run's would.
     bool apply(const Transition& t, std::size_t depth) {
         for (std::size_t k = 0; k < sims_.size(); ++k)
             if (sims_[k].free_runs() != t.sims[k].entry) return false;
-        std::vector<InstanceKey> freed;
-        freed.reserve(t.frees.size());
         std::vector<Frame> ctx;
-        const auto context = [&](const OutsideFree& f) -> const std::vector<Frame>& {
+        const auto context = [&](const std::vector<Frame>& deeper) -> const std::vector<Frame>& {
             ctx.assign(frames_.begin(), frames_.end());
-            ctx.insert(ctx.end(), f.deeper.begin(), f.deeper.end());
+            ctx.insert(ctx.end(), deeper.begin(), deeper.end());
             return ctx;
         };
+        for (const auto& c : t.ranges) {
+            try {
+                if (range_count(p_.refs[c.ref], c.level, context(c.deeper)) != c.count) return false;
+            } catch (const std::logic_error&) {
+                return false;
+            }
+        }
+        std::vector<InstanceKey> freed;
+        freed.reserve(t.frees.size());
+        boost::unordered_flat_set<InstanceKey, InstanceKeyHash> distinct;
         for (const auto& f : t.frees) {
             InstanceKey key;
             try {
-                key = resolve(p_.refs[f.ref], f.range, context(f));
+                key = resolve(p_.refs[f.ref], f.range, context(f.deeper));
             } catch (const std::logic_error&) {
                 return false;   // (run instead: the run says what is wrong)
             }
             const auto it = live_.find(key);
             if (it == live_.end() || it->second.charged != f.charged || it->second.sim != f.sim) return false;
-            if (std::find(freed.begin(), freed.end(), key) != freed.end()) return false;
+            if (!distinct.insert(key).second) return false;
             freed.push_back(std::move(key));
         }
+        for (const auto& c : t.ranges) note_range(c.ref, c.level, c.count, context(c.deeper));
         for (std::size_t i = 0; i < t.frees.size(); ++i) {
             const auto it = live_.find(freed[i]);
-            note_outside(t.frees[i].ref, t.frees[i].range, it->second, context(t.frees[i]));
+            note_outside(t.frees[i].ref, t.frees[i].range, it->second, context(t.frees[i].deeper));
             live_.erase(it);
         }
         for (std::size_t k = 0; k < sims_.size(); ++k) {

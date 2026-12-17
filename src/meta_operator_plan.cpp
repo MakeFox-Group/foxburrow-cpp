@@ -133,6 +133,43 @@ at::Tensor& abs_out_meta(const at::Tensor& input, at::Tensor& output) {
     }
     return output;
 }
+// Stock LibTorch's Meta forms of these operators leave the out argument at its empty starting shape and hand a
+// RecordFunction observer no outputs (plan_rules_check --operators, 2026-12-17): a plan trace through one could
+// not be ruled. They are computed here as their CPU kernels are, through TensorIterator (which resizes `out`
+// to the broadcast shape in the inputs' memory format), so the trace sees a real output.
+at::TensorIterator meta_iterator(at::Tensor& out, std::initializer_list<const at::Tensor*> inputs) {
+    at::TensorIteratorConfig config;
+    config.check_all_same_dtype(false).add_output(out);
+    for (const auto* input : inputs) config.add_const_input(*input);
+    return config.build();
+}
+at::Tensor& logical_not_out_meta(const at::Tensor& self, at::Tensor& out) {
+    (void)meta_iterator(out, {&self});
+    return out;
+}
+at::Tensor& logical_and_out_meta(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
+    (void)meta_iterator(out, {&self, &other});
+    return out;
+}
+at::Tensor& logical_or_out_meta(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
+    (void)meta_iterator(out, {&self, &other});
+    return out;
+}
+at::Tensor where_self_meta(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other) {
+    auto out = at::empty({0}, self.options().dtype(at::result_type(self, other)));
+    (void)meta_iterator(out, {&condition, &self, &other});
+    return out;
+}
+at::Tensor shift_tensor_meta(const at::Tensor& self, const at::Tensor& other) {
+    auto out = at::empty({0}, self.options().dtype(at::result_type(self, other)));
+    (void)meta_iterator(out, {&self, &other});
+    return out;
+}
+at::Tensor shift_scalar_meta(const at::Tensor& self, const at::Scalar& other) {
+    auto out = at::empty({0}, self.options().dtype(at::result_type(self, other)));
+    (void)meta_iterator(out, {&self});
+    return out;
+}
 at::Tensor relu_meta(const at::Tensor& input) {
     TORCH_CHECK(input.scalar_type() != at::kBool, "Boolean inputs not supported for relu");
     return at::clamp_min(input, 0);
@@ -462,6 +499,14 @@ void install_meta_operator_planning() {
         implementation->impl("abs.out", TORCH_FN(abs_out_meta));
         implementation->impl("pow.Scalar", TORCH_FN(pow_scalar_meta));
         implementation->impl("nan_to_num.out", TORCH_FN(nan_to_num_out_meta));
+        implementation->impl("logical_not.out", TORCH_FN(logical_not_out_meta));
+        implementation->impl("logical_and.out", TORCH_FN(logical_and_out_meta));
+        implementation->impl("logical_or.out", TORCH_FN(logical_or_out_meta));
+        implementation->impl("where.self", TORCH_FN(where_self_meta));
+        implementation->impl("__lshift__.Tensor", TORCH_FN(shift_tensor_meta));
+        implementation->impl("__lshift__.Scalar", TORCH_FN(shift_scalar_meta));
+        implementation->impl("__rshift__.Tensor", TORCH_FN(shift_tensor_meta));
+        implementation->impl("__rshift__.Scalar", TORCH_FN(shift_scalar_meta));
     });
 }
 ResourceLiveness::Value simulated_convolution(ResourceLiveness& live, const plan::Shape& input, c10::ScalarType dtype,

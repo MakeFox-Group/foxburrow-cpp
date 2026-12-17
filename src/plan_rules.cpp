@@ -621,6 +621,26 @@ void cat(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
+// stack: its own rule, not a transparent composite. LibTorch's decomposition (cat, then a view to sizes it
+// computes as plain numbers) would pin those sizes as constants, guarded only by the element count, so a
+// binding of equal count but other sizes would be answered with the traced shape (plan_rules_check, 12-17:
+// [4, 2, 9] answered for [6, 2, 6], 72 elements each).
+void stack(RuleCall& call) {
+    const auto d_arg = call.has_integer(1) ? call.integer(1) : 0;
+    const auto& layouts = call.input_layouts.at(0);
+    if (layouts.empty()) throw RuleUnsupported("stack of nothing");
+    const auto& base = layouts.front().sizes;
+    for (std::size_t i = 1; i < layouts.size(); ++i) {
+        if (layouts[i].sizes.size() != base.size()) throw RuleUnsupported("stack ranks differ");
+        for (std::size_t k = 0; k < base.size(); ++k)
+            call.require(base[k], Relation::EQ, layouts[i].sizes[k], "stack inputs agree in size");
+    }
+    const auto d = static_cast<std::size_t>(wrap_dim(d_arg, base.size() + 1));
+    Shape out = base;
+    out.insert(out.begin() + static_cast<std::ptrdiff_t>(d), Dim(static_cast<std::int64_t>(layouts.size())));
+    call.result = {fresh(out, out_tensor(call))};
+}
+
 // contiguous: an alias when the layout is already contiguous (decided on Dims), else a copy.
 bool symbolic_contiguous(RuleCall& call, const Layout& l) {
     Dim expected(1);
@@ -1007,6 +1027,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::split"}, split);
         ruled({"aten::chunk"}, chunk);
         ruled({"aten::cat"}, cat);
+        ruled({"aten::stack"}, stack);
         ruled({"aten::contiguous"}, contiguous);
         ruled({"aten::clone", "aten::_to_copy"}, clone_like);
         ruled({"aten::copy_"}, copy_into);
@@ -1044,7 +1065,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         //  ruled operator's own temporaries)
         transparent({"aten::isinf", "aten::isnan", "aten::isfinite"});
         transparent({"aten::to", "aten::conv1d", "aten::conv2d", "aten::conv3d", "aten::conv_transpose1d",
-                     "aten::layer_norm", "aten::group_norm", "aten::softmax", "aten::stack", "aten::movedim",
+                     "aten::layer_norm", "aten::group_norm", "aten::softmax", "aten::movedim",
                      "aten::pad", "aten::_pad_enum",
                      // (its nested view/reshape takes fb::unflatten's whole shape)
                      "aten::unflatten"});

@@ -138,7 +138,9 @@ void H3VdnBranchImpl::quantize_out_proj_fp8() {
     // Per-tensor E4M3: scale = amax / 448. Quantised once; the bf16 copy is
     // dropped so the branch does not pay for both.
     auto w32 = to_out_linear_w.to(torch::kFloat32);
-    auto amax = w32.abs().max().clamp_min(1e-12);
+    // (amax: the dedicated reduction, with a Meta kernel, so the load replays on Meta for the plan; the full
+    // max() has none in LibTorch 2.13; the value is the same)
+    auto amax = w32.abs().amax().clamp_min(1e-12);
     to_out_linear_scale = (amax / fp8::kE4M3Max).to(torch::kFloat32);
     to_out_linear_fp8 = (w32 / to_out_linear_scale).to(torch::kFloat8_e4m3fn).contiguous();
     to_out_linear_w = torch::Tensor{};

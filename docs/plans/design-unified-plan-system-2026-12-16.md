@@ -730,6 +730,16 @@ Rules for this list (owner, 2026-12-16):
   bodies run, their operations, passes counted unrun), so the stepped-denoise replay's cost is measured
   as passes x operations, not guessed. AUDIT 30 (ExprPool): no HIGH/MEDIUM; LOW fixed (an atom indexed
   only after it is appended); NITs fixed (an unused include, the include order).
+  AUDIT 31 (fbc7d71b): no HIGH/MEDIUM; fixed: the periods' guard the layers' own modulus lacks (dropped), an
+  empty remainder repeat (skipped), the counters' units said. BUILD NOTE: the S1 size-read check
+  (tools/plan_size_check, clang-query) flagged gemma3_encoder.cpp's long-standing TORCH_CHECK reads once an
+  #include <algorithm> preceded the ATen headers; without it the check passes (the include was not needed).
+  ROUND 10 (build 1ae29cc4; steps variety 10/10, one LTX job 1/1; 0 errors, discards): SDXL denoise_base
+  answered p50 10.1 ms, p99 13.9 (n=22, the step-count jobs: 20-40 steps) -- replay 7.1 ms of it, running
+  287 bodies and 24,149 program operations an evaluation and counting 195 passes unrun: about 0.3 us an
+  operation, settle captures included. Next: where the replay's time goes per operation (perf, the replay's
+  own frames), then the cuts. The LTX job's text encode was a fresh trace (Gemma's new period repeat: a new
+  template), so its evaluation time awaits a second LTX prompt.
 
 #### B. Keys marked exact-only (each a lost template)
 

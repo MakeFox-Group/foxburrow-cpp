@@ -183,6 +183,8 @@ void SchedulerDriver::stop() {
             std::lock_guard lock(plan_mu_);
             plan_stop_ = true;
             dropped.swap(plan_queue_);
+            for (auto& task : plan_background_queue_) dropped.push_back(std::move(task));
+            plan_background_queue_.clear();
         }
         plan_cv_.notify_all();
         plan_workers_.join();
@@ -1136,7 +1138,7 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     std::unordered_map<StageId, std::unordered_set<int>> ahead_failed;
     // Cards on which a stage's background replay threw (PlanBuild::background_failed), and, filled by `ask`,
     // the cards each pooled stage may run on that refuse it now: replayed in the background, never waited for.
-    std::unordered_map<StageId, std::unordered_set<int>> background_failed, refusing;
+    std::unordered_map<StageId, std::unordered_set<int>> background_failed, refusing, accepting;
     // Cards that are offline now. A replay still queued or running on one is
     // written off below: on a card that has stopped answering it never
     // returns, and its stage, placed only once every replay has ended, would
@@ -1235,16 +1237,11 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     continue;
             }
             const int cuda = card.cuda_index();
-            // (as placement's card_accepts_job asks it; a video's drain card is taken as accepting, its plan
-            // wanted ready by the time it frees: owner, 2026-10-16)
-            const auto drain = video_drain_card_.find(owner->id() + "@" + std::to_string(owner->attempt_id()));
-            const bool accepts = !training.empty() || (drain != video_drain_card_.end() && drain->second == cuda)
-                || card.accepts_job_family(stage->model_ref().family, owner->id(), owner->attempt_id(),
-                                           owner->kind() == JobKind::Embed, stage.get());
+            const bool accepts = plan_card_accepts(card, *stage, *owner);
+            (accepts ? accepting : refusing)[stage->id()].insert(cuda);
             const auto failed_behind = background_failed.find(stage->id());
             const bool failed_in_background = failed_behind != background_failed.end() && failed_behind->second.count(cuda);
             if (!accepts) {
-                refusing[stage->id()].insert(cuda);
                 if (failed_in_background || captures_settling) continue;
             } else if (failed_in_background) {
                 asked.erase(cuda);   // (an ordinary replay now, retries and giving up and all)
@@ -1329,9 +1326,6 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         ask(next, job, /*ahead=*/true);
     }
     std::erase_if(plan_asked_, [&](const auto& entry) { return !pooled.count(entry.first); });
-    // (the ordinary replays queued ahead of the background ones: a stage placement waits for is never queued
-    // behind a build only "won't fit" reads)
-    std::stable_partition(tasks.begin(), tasks.end(), [](const PlanTask& task) { return !task.background; });
 
     // Enough threads to replay a few stages on every card at once, and no
     // more: each thread that has planned on a card keeps that card's library
@@ -1374,18 +1368,31 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         build.cards[task_cuda] = false;
         // (a replay made ahead takes seconds and nothing is waiting for it:
         // this pass does not give it the moment below)
-        if (!task.ahead) queued.push_back(id);
-        plan_queue_.push_back(std::move(task));
+        if (!task.ahead && !task.background) queued.push_back(id);
+        (task.background ? plan_background_queue_ : plan_queue_).push_back(std::move(task));
     }
+    // A background replay still queued whose card now takes the job: placement waits for it from this pass
+    // (waits_for), so it is an ordinary replay now, in the ordinary queue, its throw counted as any.
+    std::erase_if(plan_background_queue_, [&](PlanTask& task) {
+        const auto found = accepting.find(task.stage->id());
+        if (found == accepting.end() || !found->second.count(gpus.lane(task.lane).card().cuda_index())) return false;
+        task.background = false;
+        queued.push_back(task.stage->id());
+        plan_queue_.push_back(std::move(task));
+        return true;
+    });
     for (const auto& [id, cuda] : taken_up)
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
             found->second.ahead_failed.erase(cuda);
     for (const auto& [id, cuda] : background_taken_up)
-        if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
+        if (const auto found = plan_builds_.find(id); found != plan_builds_.end()) {
             found->second.background_failed.erase(cuda);
+            found->second.rebuilds.erase(cuda);   // (its background rebuilds are not counted against it)
+        }
     // (a composite's build queued by placement, build_detached, waits for a worker no task above started)
-    if (!plan_queue_.empty() && plan_idle_ == 0 && plan_threads_ < limit) (void)start_plan_worker_locked(limit);
-    if (!tasks.empty() || !plan_queue_.empty()) plan_cv_.notify_all();
+    const bool queued_any = !plan_queue_.empty() || !plan_background_queue_.empty();
+    if (queued_any && plan_idle_ == 0 && plan_threads_ < limit) (void)start_plan_worker_locked(limit);
+    if (!tasks.empty() || queued_any) plan_cv_.notify_all();
     // What placement waits for: a stage's replays on the cards that take it now (a card that refuses it is
     // replayed in the background, `refusing`, and read whenever its plan is there).
     const auto waits_for = [&](const StageId& id, const PlanBuild& build) {
@@ -1409,7 +1416,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             // Every replay of the stage has ended. It is placed on the cards
             // that were replayed; with every card given up it has none.
             if (build.given_up.empty()) continue;
-            if (build.cards.empty()) status.failed.emplace(id, build.error);
+            // (failed only with no card left at all: a card whose background replay threw is asked again,
+            // as an ordinary replay, once it takes the job)
+            if (build.cards.empty() && build.background_failed.empty()) status.failed.emplace(id, build.error);
             else status.given_up.emplace(id, build.given_up);
             continue;
         }
@@ -1497,14 +1506,16 @@ void SchedulerDriver::plan_worker() {
     for (;;) {
         ++plan_idle_;
         const bool work = plan_cv_.wait_for(lock, kPlanWorkerIdle,
-            [this] { return plan_stop_ || !plan_queue_.empty(); });
+            [this] { return plan_stop_ || !plan_queue_.empty() || !plan_background_queue_.empty(); });
         --plan_idle_;
         if (plan_stop_ || !work) {
             --plan_threads_;
             return;
         }
-        auto task = std::move(plan_queue_.front());
-        plan_queue_.pop_front();
+        // (a background replay only when no other waits: plan_background_queue_)
+        auto& from = plan_queue_.empty() ? plan_background_queue_ : plan_queue_;
+        auto task = std::move(from.front());
+        from.pop_front();
         lock.unlock();
         if (!task.detached.empty()) {
             // A composite's build (build_detached): its answers into the plan cache, its book kept for the
@@ -1659,9 +1670,11 @@ void SchedulerDriver::plan_worker() {
                     // Once the stage is ready the card is asked for in the
                     // ordinary way (start_plan_builds), retries and all.
                     build.ahead_failed.insert(cuda);
-                } else if (task_background) {
+                } else if (task_background && !failure.empty()) {
                     // (a card that refused the job when asked: its throw is not the stage's fate either; asked
-                    // again, as an ordinary replay, once the card takes the job: start_plan_builds)
+                    // again, as an ordinary replay, once the card takes the job: start_plan_builds. Only
+                    // skipped -- its card offline, the stage no longer wanted -- it is asked again below, as
+                    // any skipped replay.)
                     build.background_failed.insert(cuda);
                 } else if (!failure.empty() && ++build.failures[cuda] >= kPlanReplayAttempts) {
                     build.given_up.insert(cuda);   // (stays asked: not queued again)
@@ -2182,6 +2195,14 @@ bool SchedulerDriver::plan_built(const StageId& stage, int cuda_index) {
     return card != found->second.cards.end() && card->second;
 }
 
+bool SchedulerDriver::plan_card_accepts(const Gpu& card, const Stage& stage, const Job& owner) const {
+    if (stage.sched_class() == SchedulingClass::Train) return true;
+    const auto drain = video_drain_card_.find(owner.id() + "@" + std::to_string(owner.attempt_id()));
+    if (drain != video_drain_card_.end() && drain->second == card.cuda_index()) return true;
+    return card.accepts_job_family(stage.model_ref().family, owner.id(), owner.attempt_id(),
+                                   owner.kind() == JobKind::Embed, &stage);
+}
+
 void SchedulerDriver::rebuild_plan(const StageId& stage, int cuda_index) {
     // (a card that refuses the job now, read only so that placement can tell "won't fit anywhere": its
     // unreadable plan is rebuilt in the background, never counted toward giving the card up, as a background
@@ -2190,11 +2211,7 @@ void SchedulerDriver::rebuild_plan(const StageId& stage, int cuda_index) {
     if (const auto pooled = ready_pool_.get(stage); pooled && pooled->stage) {
         if (const auto owner = WorkQueue::instance().get_job_for_stage(stage); owner && Gpus::initialised())
             for (const auto* card : Gpus::instance().all())
-                if (card->cuda_index() == cuda_index)
-                    refuses = card->training_owner().empty()
-                        && !card->accepts_job_family(pooled->stage->model_ref().family, owner->id(),
-                                                     owner->attempt_id(), owner->kind() == JobKind::Embed,
-                                                     pooled->stage.get());
+                if (card->cuda_index() == cuda_index) refuses = !plan_card_accepts(*card, *pooled->stage, *owner);
     }
     {
         std::lock_guard lock(plan_mu_);
@@ -2204,7 +2221,12 @@ void SchedulerDriver::rebuild_plan(const StageId& stage, int cuda_index) {
         // (asked again by the next pass, as a replay that threw is: start_plan_builds' `again`)
         if (const auto card = build.cards.find(cuda_index); card != build.cards.end() && card->second) {
             build.cards.erase(card);
-            if (refuses) {
+            if (refuses && ++build.rebuilds[cuda_index] >= kPlanReplayAttempts) {
+                // (unreadable however often it is rebuilt, on a card that refuses the job: never the stage's
+                // fate, and not rebuilt again until the card takes it, then as an ordinary replay with its
+                // attempts afresh: start_plan_builds)
+                build.background_failed.insert(cuda_index);
+            } else if (refuses) {
                 build.again.push_back(cuda_index);   // (the gate does not wait for a refusing card's)
             } else if (++build.rebuilds[cuda_index] >= kPlanReplayAttempts) {
                 build.given_up.insert(cuda_index);   // (stays asked: not queued again)
@@ -2811,11 +2833,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                                 leader = owner](int cuda, const PlanNotBuilt& missing) {
                     if (missing.unshared || !leader) return;
                     for (const auto* card : Gpus::instance().all())
-                        if (card->cuda_index() == cuda
-                            && !card->accepts_job_family(composite->model_ref().family, leader->id(),
-                                                         leader->attempt_id(), leader->kind() == JobKind::Embed,
-                                                         composite.get()))
-                            return;
+                        if (card->cuda_index() == cuda && !plan_card_accepts(*card, *composite, *leader)) return;
                     build_detached(composite, composite_inputs, cuda, cohort);
                 };
                 plans.read = [this, composite = stage, width](int cuda) {

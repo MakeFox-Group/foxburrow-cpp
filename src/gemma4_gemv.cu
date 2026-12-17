@@ -2017,8 +2017,14 @@ torch::Tensor int4_experts_grouped(const torch::Tensor& x, const torch::Tensor& 
                                                 offsets.data_ptr<int>(), tiles.data_ptr<int>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     // [P, H], expert order
-    const auto xs = scratch ? at::index_select_out(scratch->xs.narrow(0, 0, P), x, 0, order.floor_divide(top_k))
-                            : x.index_select(0, order.floor_divide(top_k)).contiguous();
+    // (the scratch's view is named: index_select_out takes its out as a Tensor&)
+    torch::Tensor xs;
+    if (scratch) {
+        xs = scratch->xs.narrow(0, 0, P);
+        at::index_select_out(xs, x, 0, order.floor_divide(top_k));
+    } else {
+        xs = x.index_select(0, order.floor_divide(top_k)).contiguous();
+    }
 
     const auto max_tiles = static_cast<unsigned>((P + kBM - 1) / kBM + E);
     require(max_tiles <= 65535, "too many (token, expert) pairs for one grouped launch (row tiles past the grid's y)");

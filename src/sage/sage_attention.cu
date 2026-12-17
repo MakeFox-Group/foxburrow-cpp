@@ -306,7 +306,13 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
 {
     TORCH_CHECK(sage_fp8_supported(v_in.device()),
                 "sage_attn_fp8_vdn_window: FP8 unsupported on this card (caller must check)");
-    const c10::cuda::CUDAGuard guard(v_in.device());
+    // On the planning device every tensor below is declared exactly as the
+    // real run allocates it, and no kernel is launched (as sage_attn_fp8_veda).
+    const bool planning = q_in.is_meta();
+    auto* scope = planning ? MetaOperatorPlanningScope::current() : nullptr;
+    TORCH_CHECK(!planning || scope, "sage_attn_fp8_vdn_window: metadata execution requires a native planning scope");
+    std::optional<c10::cuda::CUDAGuard> guard;
+    if (!planning) guard.emplace(v_in.device());
     // Token-major in and out: [S,H,D] IS the quantisers' NHD layout with B=1
     // (unsqueeze, no copy), and the attention kernel reads by stride, so the
     // three [S,H,D] -> [H,S,D] transposes the HND form needed (1.8 ms at 15 s)
@@ -321,26 +327,6 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
         : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
     auto f32 = q.options().dtype(torch::kFloat32);
 
-    // Quantise ONCE for the whole sequence: same recipe as sage_attn_impl. The
-    // smooth_k mean shift is a per-query constant across ALL keys, so the
-    // single-pass softmax inside the kernel is exactly invariant to it (no LSE
-    // leaves this kernel, so nothing to correct).
-    constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
-    auto km = k.mean(1, false);                                   // [1,H,D]
-    auto q_int8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
-    auto k_int8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
-    auto q_scale = torch::empty({1, h, ((S + BLKQ - 1) / BLKQ) * (BLKQ / WARPQ)}, f32);
-    auto k_scale = torch::empty({1, h, (S + BLKK - 1) / BLKK}, f32);
-    quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
-    quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
-    constexpr float kVScaleMax = 2.25f;
-    const int64_t padded_len = ((S + 63) / 64) * 64;
-    auto v_tpp = torch::empty({1, head_dim, h, padded_len}, v.options());   // NHD target [1,D,H,padded]
-    transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
-    auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
-    auto v_scale = torch::empty({1, h, head_dim}, f32);
-    scale_fuse_quant_cuda(v_tpp, v_fp8, v_scale, S, kVScaleMax, kTensorLayout);
-
     VdnWindowParams w{};
     w.video_start      = static_cast<uint32_t>(spec.video_start);
     w.tokens_per_frame = static_cast<uint32_t>(spec.tokens_per_frame);
@@ -350,7 +336,56 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     w.radius           = static_cast<uint32_t>(std::max<int64_t>(0, spec.radius));
     TORCH_CHECK(w.video_end <= static_cast<uint32_t>(S), "sage_attn_fp8_vdn_window: video past S");
 
+    // Quantise ONCE for the whole sequence: same recipe as sage_attn_impl. The
+    // smooth_k mean shift is a per-query constant across ALL keys, so the
+    // single-pass softmax inside the kernel is exactly invariant to it (no LSE
+    // leaves this kernel, so nothing to correct).
+    constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
+    auto km = reduce_tensor(k, 1, Fp32Reduction::Mean);           // [1,H,D], a planned reduction
+    auto q_int8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
+    auto k_int8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
+    auto q_scale = torch::empty({1, h, ((S + BLKQ - 1) / BLKQ) * (BLKQ / WARPQ)}, f32);
+    auto k_scale = torch::empty({1, h, (S + BLKK - 1) / BLKK}, f32);
+    constexpr float kVScaleMax = 2.25f;
+    const int64_t padded_len = ((S + 63) / 64) * 64;
+    auto v_tpp = torch::empty({1, head_dim, h, padded_len}, v.options());   // NHD target [1,D,H,padded]
+    auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
+    auto v_scale = torch::empty({1, h, head_dim}, f32);
     auto o = torch::empty(q.sizes(), q.options());
+    if (planning) {
+        // Work in the dense kernel's unit (4 x heads x queries x keys x width),
+        // by each row's key set (the kernel's): a dense row (globals, both
+        // anchor frames, the tail; every row of two frames or fewer) reads every
+        // key; an inner frame's row reads the globals, both anchor frames and
+        // the tail, and the inner frames of its chunk window.
+        const double L = static_cast<double>(w.tokens_per_frame);
+        const double total = static_cast<double>(S);
+        double pairs = 0;
+        if (w.num_frames <= 2) {
+            pairs = total * total;
+        } else {
+            const double dense_rows = static_cast<double>(w.video_start) + 2 * L + (total - static_cast<double>(w.video_end));
+            const double shared_keys = dense_rows;   // the same rows are every inner row's shared keys
+            pairs = dense_rows * total;
+            for (uint32_t f = 1; f + 1 < w.num_frames; ++f) {
+                const uint32_t c = f / w.chunk;
+                const uint32_t lo = c >= w.radius ? (c - w.radius) * w.chunk : 0u;
+                const uint32_t hi = std::min<uint32_t>((c + w.radius + 1) * w.chunk - 1, w.num_frames - 1);
+                const double inner = static_cast<double>(std::min<uint32_t>(hi, w.num_frames - 2)) -
+                                     static_cast<double>(std::max<uint32_t>(lo, 1u)) + 1;
+                pairs += L * (shared_keys + L * std::max(0.0, inner));
+            }
+        }
+        // (the window's parameters are contents: a constant of this trace, whose path is planned exactly)
+        fb::count_work(fb::Dim(static_cast<std::int64_t>(std::llround(
+            4.0 * static_cast<double>(h) * pairs * static_cast<double>(head_dim)))), 6);
+        return o.squeeze(0);
+    }
+    quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
+    quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
+    transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
+    scale_fuse_quant_cuda(v_tpp, v_fp8, v_scale, S, kVScaleMax, kTensorLayout);
+
     qk_int8_sv_f8_vdn_window_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, w, sm_scale, kTensorLayout);
     return o.squeeze(0);   // [S,H,D]
 }

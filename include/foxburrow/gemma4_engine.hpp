@@ -283,14 +283,15 @@ private:
     struct Lane {
         std::optional<c10::cuda::CUDAStream> main, experts;
         std::vector<at::cuda::CUDAEvent> fork, join;
-        // The keys its prompt steps' global layers form ahead, a context's at
-        // most (prompt_key_scratch): the prompt lane's; a decode step forms
-        // none.
+        // The keys its steps' global layers form ahead for parts of more than
+        // one row, a context's at most (prompt_key_scratch): a prompt chunk's,
+        // and a decode step's drafts or forced tokens.
         torch::Tensor prompt_keys;
         // Its steps' routed-expert pairs (expert_scratch), at its largest
-        // step's (prompt: max_step_tokens; decode: every slot with its longest
-        // draft); none on a lane whose steps never take the grouped path.
-        std::optional<ExpertScratch> experts;
+        // step's (prompt: max_step_tokens; decode: every slot at
+        // kMaxDecodeRows); none on a lane whose steps never take the grouped
+        // path.
+        std::optional<ExpertScratch> expert_pairs;
     };
     // The most tokens one step on the prompt lane reads: its budget
     // (step_tokens), and the rest of the one image a chunk's budget ends

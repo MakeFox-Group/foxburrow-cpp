@@ -188,6 +188,10 @@ constexpr std::int64_t kMinMatch = 3, kMaxMatch = 16, kMaxDraft = 8;
 // Jump-forward (§5.6): the most forced tokens taken after one sampled (the
 // rest are forced again after these: a decode step stays within a graph).
 constexpr std::int64_t kMaxForced = 8;
+// The most rows one sequence reads in a decode step: its sampled token and
+// either its draft or its forced tokens (a draft is never read under a
+// grammar, and forced tokens come only from one: may_draft).
+constexpr std::int64_t kMaxDecodeRows = 1 + std::max(kMaxDraft, kMaxForced);
 
 // A spent thinking budget closes the thought at its next sentence end, or this
 // many tokens past the budget (never mid-word: the 10-29 cut closed thoughts
@@ -433,9 +437,10 @@ Engine::~Engine() {
 
 std::int64_t Engine::max_step_tokens() const {
     // (a chunk never cuts an image: the one its budget ends inside is read whole, at most kMaxSoftTokens - 1
-    // past the budget; with no vision projection no image comes)
+    // past the budget; with no vision projection no image comes. A chunk spans sequences, each at most a
+    // context: every slot's whole context is the most one can hold.)
     const std::int64_t past = w_.vision_projection.defined() ? kMaxSoftTokens - 1 : 0;
-    return std::min(config_.context, config_.step_tokens + past);
+    return std::min(config_.slots * config_.context, config_.step_tokens + past);
 }
 
 std::vector<std::int64_t> Engine::image_rows(const GenerationRequest& request) {
@@ -939,14 +944,18 @@ void Engine::loop() {
         const auto experts_for = [&](Lane& lane, std::int64_t rows) {
             if (rows <= kGemvChunkTokens || !int4_experts_grouped_fits(c.hidden, c.expert_intermediate)) return;
             const c10::cuda::CUDAStreamGuard on_lane(*lane.main);
-            lane.experts = expert_scratch(rows * c.top_k, c.hidden, c.expert_intermediate, device);
+            lane.expert_pairs = expert_scratch(rows * c.top_k, c.hidden, c.expert_intermediate, device);
         };
-        {
-            const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
-            prompt_lane_.prompt_keys = prompt_key_scratch(config_.context, device);
+        // Both lanes form prompt keys: a decode step's part of drafts or forced
+        // tokens spans up to three global query tiles (kMaxDecodeRows), each of
+        // which would otherwise form its context's keys again. At most a
+        // context's keys a step (attach_prompt_keys keeps those that gain most).
+        for (Lane* lane : {&prompt_lane_, &decode_lane_}) {
+            const c10::cuda::CUDAStreamGuard on_lane(*lane->main);
+            lane->prompt_keys = prompt_key_scratch(config_.context, device);
         }
         experts_for(prompt_lane_, max_step_tokens());
-        experts_for(decode_lane_, config_.slots * (1 + kMaxDraft));
+        experts_for(decode_lane_, config_.slots * kMaxDecodeRows);
     }
     const c10::cuda::CUDAStreamGuard stream_guard(*decode_lane_.main);
     torch::NoGradGuard no_grad;
@@ -1708,8 +1717,6 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts, const Lane
         std::vector<std::array<std::int64_t, 3>> candidates;
         for (const auto& p : parts)
             if (p.to - p.from > 1) candidates.push_back({p.s->slot, p.to, p.to - p.from});
-        if (!candidates.empty() && !lane.prompt_keys.defined())
-            throw std::logic_error("gemma4 engine: prompt parts on a lane without a prompt-key scratch");
         if (!candidates.empty())
             attach_prompt_keys(batch.attention, std::move(candidates), lane.prompt_keys, config_.slots, device);
     }
@@ -1880,8 +1887,8 @@ void Engine::run_largest_steps() {
         return torch::from_blob(v.data(), {static_cast<std::int64_t>(v.size())}, type).to(device);
     };
     // T tokens as `parts` sequences (rows 0..parts-1), each at the context's
-    // end, each sampled: one part forms the most prompt keys, one a slot
-    // samples the most rows.
+    // end, each sampled: the fewest parts form the most prompt keys, one a
+    // slot samples the most rows.
     const auto run = [&](std::int64_t T, std::int64_t parts, Lane& lane) {
         const c10::cuda::CUDAStreamGuard on_lane(*lane.main);
         std::vector<std::int64_t> tokens(static_cast<std::size_t>(T), 0), positions64(static_cast<std::size_t>(T)), sample_rows;
@@ -1923,9 +1930,11 @@ void Engine::run_largest_steps() {
         lane.main->synchronize();
         if (lane.experts) lane.experts->synchronize();
     };
+    // (no part longer than a context, as no sequence is: T needs this many at least)
     const auto T = max_step_tokens();
-    run(T, 1, prompt_lane_);
-    run(T, std::min<std::int64_t>(config_.slots, T), prompt_lane_);
+    const auto fewest = (T + config_.context - 1) / config_.context;
+    run(T, fewest, prompt_lane_);
+    run(T, std::max(fewest, std::min<std::int64_t>(config_.slots, T)), prompt_lane_);
     // Decodes past the largest graph run eagerly, every slot at once at most.
     if (graphs_.empty() || graphs_.back()->batch < config_.slots) run(config_.slots, config_.slots, decode_lane_);
     // The dearest draw, on the decode lane: every slot grammar-masked, top-p
@@ -2079,14 +2088,14 @@ torch::Tensor Engine::forward(const StepBatch& b, Lane& lane) {
                 {
                     const c10::cuda::CUDAStreamGuard on_experts(*lane.experts);
                     experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live,
-                                                  lane.experts ? &*lane.experts : nullptr);
+                                                  lane.expert_pairs ? &*lane.expert_pairs : nullptr);
                 }
                 dense = ops::dense_mlp(L, a.m, true);
                 join.join();
             } else {
                 dense = ops::dense_mlp(L, a.m, true);
                 experts = ops::routed_experts(w_, L, a.x, a.u, true, a.r, b.live,
-                                              lane.experts ? &*lane.experts : nullptr);
+                                              lane.expert_pairs ? &*lane.expert_pairs : nullptr);
             }
             const bool last = l + 1 == w_.layers.size();
             auto f = feed_forward_tail(a.x, dense.contiguous(), experts.contiguous(), L.post_ffw_norm_1,

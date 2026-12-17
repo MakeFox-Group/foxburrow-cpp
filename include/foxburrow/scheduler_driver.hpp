@@ -323,6 +323,10 @@ private:
     // that a tick decides what to queue without holding plan_mu_.
     std::unordered_map<StageId, std::unordered_set<int>> plan_asked_;
     std::deque<PlanTask>     plan_queue_;
+    // Replays on cards that refused the job when asked (PlanTask::background): a worker takes one only when
+    // plan_queue_ is empty, so no replay placement waits for is ever queued behind one, in this pass or a later
+    // one. Moved to plan_queue_ by the pass that finds its card taking the job.
+    std::deque<PlanTask>     plan_background_queue_;
     // The workers: started by the tick when a replay would otherwise wait for
     // a thread, gone again after half a minute without work (a thread that
     // has planned on a card keeps that card's library handles while it lives).
@@ -341,6 +345,12 @@ private:
     // Placement found the stage's built plan for that card no longer remembered (PlacementPlans::missed): the
     // card is asked again by the next pass.
     void rebuild_plan(const StageId& stage, int cuda_index);
+    // Whether `card` takes `owner`'s `stage` now, as plan builds read it (tick thread: it reads
+    // video_drain_card_). A training stage is taken by its designated card (start_plan_builds asks no other);
+    // a video's drain card is taken as accepting, its plan wanted ready by the time it frees (owner,
+    // 2026-10-16); otherwise Gpu::accepts_job_family. The one test of start_plan_builds' ask, rebuild_plan and
+    // a composite's missed builds, so that what placement waits for and what is rebuilt agree.
+    bool plan_card_accepts(const Gpu& card, const Stage& stage, const Job& owner) const;
     // Placement read `stage`'s plans whole on the card: its rebuilds there are no longer in a row. Any thread.
     void read_plan(const StageId& stage, int cuda_index);
     // Whether that card's replay for the stage kept throwing and was given up

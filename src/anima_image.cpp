@@ -9,6 +9,8 @@
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/vmm_space.hpp"
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 namespace foxburrow {
 namespace {
 // The encoded picture a plan prepares: the request's source image, or one of its references.
@@ -188,5 +190,10 @@ std::shared_ptr<const PreparedAnimaImage> prepare_anima_image(
     const auto model = std::dynamic_pointer_cast<AnimaImageModel>(base);
     if (!model) throw std::logic_error("Anima prepared image cache type mismatch");
     return std::shared_ptr<const PreparedAnimaImage>(model,model->image.get());
+}
+const PreparedAnimaImage& prepared_picture(const GenerateParams& request, const char* family) {
+    if (!request.prepared_anima_image)
+        throw std::logic_error(std::string(family) + " image GPU stage has no CPU-prepared inputs");
+    return *request.prepared_anima_image;
 }
 }

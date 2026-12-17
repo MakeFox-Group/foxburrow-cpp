@@ -26,4 +26,7 @@ struct PreparedAnimaImage {
 AnimaImagePreparationPlan plan_anima_image(const GenerateParams& request, int width, int height, int reference = -1);
 std::shared_ptr<const PreparedAnimaImage> prepare_anima_image(
     const GenerateParams& request, const AnimaImagePreparationPlan& plan);
+// The request's CPU-prepared picture for a GPU stage of `family` (its name in the error when there is none).
+// Its sizes are checked where it enters the device (fb::prepared_input).
+const PreparedAnimaImage& prepared_picture(const GenerateParams& request, const char* family);
 }

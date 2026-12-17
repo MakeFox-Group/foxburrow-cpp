@@ -792,6 +792,24 @@ void convolution(RuleCall& call) {
     call.result = {fresh(out, out_tensor(call))};
 }
 
+// avg_pool2d(self, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override): the
+// convolution's side formula (dilation 1; an empty stride is the kernel). ceil_mode's last-window rule
+// (PyTorch pooling_output_shape) is not ruled.
+void avg_pool2d(RuleCall& call) {
+    const auto& in = call.layout(0).sizes;
+    if (in.size() != 3 && in.size() != 4) throw RuleUnsupported("avg_pool2d input rank");
+    const auto kernel = call.integers(1);
+    auto stride = call.integers(2);
+    const auto padding = call.integers(3);
+    if (call.inputs.at(4).toBool()) throw RuleUnsupported("avg_pool2d ceil_mode");
+    if (stride.empty()) stride = kernel;
+    const auto at = [](const std::vector<std::int64_t>& v, std::size_t k) { return v.size() == 1 ? v[0] : v.at(k); };
+    Shape out(in.begin(), in.end() - 2);
+    for (std::size_t k = 0; k < 2; ++k)
+        out.push_back(conv_output_side(in[in.size() - 2 + k], Dim(at(kernel, k)), at(stride, k), at(padding, k), 1));
+    call.result = {fresh(out, out_tensor(call))};
+}
+
 void native_layer_norm(RuleCall& call) {
     // (input, normalized_shape, weight, bias, eps) -> (out, mean, rstd)
     const auto& in = call.layout(0).sizes;
@@ -910,6 +928,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::index"}, index);
         ruled({"aten::embedding"}, embedding);
         ruled({"aten::convolution"}, convolution);
+        ruled({"aten::avg_pool2d"}, avg_pool2d);
         ruled({"aten::native_layer_norm"}, native_layer_norm);
         ruled({"aten::native_group_norm"}, native_group_norm);
         ruled({"aten::meshgrid"}, meshgrid);

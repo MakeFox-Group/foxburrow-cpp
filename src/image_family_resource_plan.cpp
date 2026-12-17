@@ -191,10 +191,11 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
         if (!real.empty() || !request.prepared_anima_image) return {};
         t.templated = true;
         t.layout.picture = true;
-        if (reference)
+        if (reference) {
             t.tiles = vae_tile_halvings(request, request.prepared_anima_image->width, request.prepared_anima_image->height,
                                         MossPipeline::min_vae_tile(true));
-    else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
+        }
+    } else if (op == "moss_dit_sample" || op == "moss_dit_sample_hires") {
         if (!request.ref_images.empty() || real.size() != 2 || real[0].dim() != 3) return {};
         const auto hidden = real[0].size(2);
         const bool is_hires = op == "moss_dit_sample_hires";
@@ -237,7 +238,7 @@ ImageTemplate moss_template(const std::string& op, const GenerateParams& request
 // Anima: grid h, w, hires grid h, w (latent / 2), then each prompt's Qwen3 tokens, then each prompt's T5 tokens,
 // then the picture sizes.
 AnimaStageSizes anima_sizes(const std::vector<plan::Dim>& flat, const ImageSizeLayout& layout) {
-    AnimaStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}};
+    AnimaStageSizes sizes{flat.at(0), flat.at(1), flat.at(2), flat.at(3), {}, {}, {}, {}, {}};
     const auto prompts = static_cast<std::ptrdiff_t>(layout.prompts);
     sizes.qwen_tokens.assign(flat.begin() + 4, flat.begin() + 4 + prompts);
     sizes.t5_tokens.assign(flat.begin() + 4 + prompts, flat.begin() + 4 + 2 * prompts);

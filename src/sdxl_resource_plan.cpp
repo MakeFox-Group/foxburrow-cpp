@@ -123,7 +123,10 @@ std::optional<std::array<plan::PlanSize, 4>> key_prepared_inpaint(plan::PlanRequ
         {"img_proc_hwc", &inpaint->img_proc_hwc}, {"mask_proc", &inpaint->mask_proc},
         {"encode_image", &inpaint->encode_image}};
     for (const auto& [name, t] : pictures) plan_request.key_layout(std::string("inpaint.") + name, *t);
-    if (!inpaint->full_res) return std::nullopt;
+    // (the decode pastes only without hires: sdxl_vae_decode_pixels)
+    const bool pastes = inpaint->active && inpaint->full_res && request.hires_upscale <= 1.001f;
+    key.flag("inpaint.pastes", pastes);
+    if (!pastes) return std::nullopt;
     return std::array<plan::PlanSize, 4>{plan_request.size("inpaint.box.x1", inpaint->x1),
                                          plan_request.size("inpaint.box.y1", inpaint->y1),
                                          plan_request.size("inpaint.box.height", inpaint->y2 - inpaint->y1),

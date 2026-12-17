@@ -2578,7 +2578,7 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
     // separate stage from init/denoise, so the overlay state can't be carried in
     // locals — recompute it deterministically from req (same blurred mask → same
     // crop the encode used). Restores unmasked pixels exactly and uncrops the
-    // full-res patch back into the (output-scaled) crop box. SKIPPED when hires is
+    // full-res patch back into its crop box. SKIPPED when hires is
     // active (Enhance): the whole-frame base composite + hires refine already
     // yield masked=inpaint + unmasked=original-enhanced; pasting the raw
     // (bilinear-upscaled) original back would un-enhance the unmasked region.
@@ -2588,12 +2588,10 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
         const auto Hout = fb::dim(img_01, 2), Wout = fb::dim(img_01, 3);
         InpaintPrep ip = prepare_inpaint(req, img.device(), Hout, Wout);
         if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
-            auto to_out = [&](const torch::Tensor& t) {
-                if (fb::dim(t, 2) == Hout && fb::dim(t, 3) == Wout) return t;
-                return fb::interpolate(t, {Hout, Wout}, "bilinear");
-            };
-            auto orig_o = to_out(ip.orig_img).to(img_01.dtype());
-            auto mask_o = to_out(ip.overlay_mask).clamp(0.0f, 1.0f).to(img_01.dtype());
+            // (job.cpp rounds an SDXL request to multiples of 8, so the pictures are the decoded size:
+            // prepare_inpaint checks it)
+            auto orig_o = ip.orig_img.to(img_01.dtype());
+            auto mask_o = ip.overlay_mask.clamp(0.0f, 1.0f).to(img_01.dtype());
             torch::Tensor decoded_full;
             if (ip.full_res) {
                 // (the box lies inside the canvas by construction, crop_region and expand_region: the old
@@ -2601,7 +2599,7 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
                 const auto own = inpaint_box(ip.x1, ip.y1, ip.x2, ip.y2);
                 decoded_full = paste_inpaint_box(orig_o, img_01, box ? *box : own, 0.0, 1.0);
             } else {
-                decoded_full = to_out(img_01).to(img_01.dtype());
+                decoded_full = img_01;
             }
             img_01 = blend_inpaint_overlay(orig_o, decoded_full, mask_o).clamp(0.0f, 1.0f);
         }

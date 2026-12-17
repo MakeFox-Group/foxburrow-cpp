@@ -7,6 +7,7 @@
 // plans that are an exact Meta replay of those methods.
 
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/anima_image.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/content_digest.hpp"
 #include "foxburrow/fp_cache.hpp"
@@ -1914,14 +1915,6 @@ int MossPipeline::latent_extent(int pixels) { return std::max(1, (pixels + kLate
 
 namespace {
 
-const PreparedAnimaImage& image_inputs(const GenerateParams& req, int width = 0, int height = 0) {
-    if (!req.prepared_anima_image) throw std::logic_error("MOSS image GPU stage has no CPU-prepared inputs");
-    const auto& prepared = *req.prepared_anima_image;
-    if ((width && prepared.width != width) || (height && prepared.height != height))
-        throw std::logic_error("MOSS prepared image geometry differs from its GPU stage");
-    return prepared;
-}
-
 std::int64_t request_seed(const GenerateParams& req) {
     return req.seed == -1 ? static_cast<std::int64_t>(std::random_device{}()) : req.seed;
 }
@@ -1978,7 +1971,7 @@ int MossPipeline::reference_index(const std::string& op) {
 torch::Tensor MossPipeline::stage_ref_encode(const GenerateParams& req) {
     torch::NoGradGuard no_grad;
     const auto sizes = impl_->sizes(req);   // (the reference at its own size: picture_h x picture_w)
-    return encode_pixels(fb::prepared_input(image_inputs(req).original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w}));
+    return encode_pixels(fb::prepared_input(prepared_picture(req, "MOSS").original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w}));
 }
 
 MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GenerateParams& req) {
@@ -1996,7 +1989,7 @@ MossPipeline::InitLatentOutput MossPipeline::stage_init_latent(const GeneratePar
     const auto pixel_h = latent_h * kLatentStride, pixel_w = latent_w * kLatentStride;
     InpaintConditioning inpaint;
     if (!req.init_mask.empty()) inpaint = stage_inpaint_encode(req, false);
-    const auto& pixels = image_inputs(req);
+    const auto& pixels = prepared_picture(req, "MOSS");
     auto image = fb::prepared_input(pixels.cropped, impl_->device, {1, 3, pixel_h, pixel_w});
     torch::Tensor repaint;
     if (!req.init_mask.empty() && req.inpaint_fill != 1) {
@@ -2021,7 +2014,7 @@ MossPipeline::InpaintConditioning MossPipeline::stage_inpaint_encode(const Gener
     const auto sizes = impl_->sizes(req);
     const auto& h = hires_canvas ? sizes.hires_h : sizes.latent_h;
     const auto& w = hires_canvas ? sizes.hires_w : sizes.latent_w;
-    const auto& pixels = image_inputs(req);
+    const auto& pixels = prepared_picture(req, "MOSS");
     InpaintConditioning result;
     result.clean = encode_pixels(fb::prepared_input(pixels.cropped, impl_->device, {1, 3, h * kLatentStride, w * kLatentStride}));
     auto repaint = fb::prepared_input(pixels.mask_cropped, impl_->device, {1, 1, h * kLatentStride, w * kLatentStride});
@@ -2396,7 +2389,7 @@ torch::Tensor MossPipeline::stage_vae_decode(const GenerateParams& req, const to
     if (inpaint_only_masked(req)) {
         // (the original picture is CPU-prepared at the decode's size; the box is the stage sizes')
         const auto height = fb::dim(latent, 2) * kLatentStride, width = fb::dim(latent, 3) * kLatentStride;
-        const auto& pixels = image_inputs(req);
+        const auto& pixels = prepared_picture(req, "MOSS");
         if (pixels.box.full_res) {
             const auto box = impl_->sizes(req).box;
             if (!box) throw std::logic_error("MOSS inpaint paste has no box");
@@ -2427,7 +2420,7 @@ GeneratedImage MossPipeline::stage_pack_image(const GenerateParams&, const torch
 torch::Tensor MossPipeline::stage_decode_init_pixels(const GenerateParams& req) {
     if (req.init_image.empty()) throw std::runtime_error("MOSS enhance: no init_image");
     const auto sizes = impl_->sizes(req);   // (the source at its own size: picture_h x picture_w)
-    return fb::prepared_input(image_inputs(req).original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w});
+    return fb::prepared_input(prepared_picture(req, "MOSS").original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w});
 }
 
 torch::Tensor MossPipeline::stage_esrgan_upscale(const GenerateParams& req, const torch::Tensor& base) {
@@ -2476,7 +2469,7 @@ torch::Tensor MossPipeline::stage_hires_init(const GenerateParams& req, const to
 torch::Tensor MossPipeline::stage_encode_init_only(const GenerateParams& req) {
     if (req.init_image.empty()) throw std::runtime_error("MOSS enhance: no init_image");
     const auto sizes = impl_->sizes(req);
-    return encode_pixels(fb::prepared_input(image_inputs(req).original, impl_->device,
+    return encode_pixels(fb::prepared_input(prepared_picture(req, "MOSS").original, impl_->device,
                                             {1, 3, sizes.latent_h * kLatentStride, sizes.latent_w * kLatentStride}));
 }
 

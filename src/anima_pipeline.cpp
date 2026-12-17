@@ -260,14 +260,6 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
 
 // CPU preparation publishes one immutable crop box with its funded pixels.
 // GPU stages and their metadata replay consume the same coordinates.
-static const PreparedAnimaImage& anima_image_inputs(const GenerateParams& req, int width = 0, int height = 0) {
-    if (!req.prepared_anima_image) throw std::logic_error("Anima image GPU stage has no CPU-prepared inputs");
-    const auto& prepared = *req.prepared_anima_image;
-    if ((width && prepared.width != width) || (height && prepared.height != height))
-        throw std::logic_error("Anima prepared image geometry differs from its GPU stage");
-    return prepared;
-}
-
 // inpaint_fill=0 ("fill"): bleed the surrounding (keep) colours inward across the masked region so
 // the init isn't anchored to the original masked content. Push-pull pyramid (avg-pool down until the
 // hole is a single covered pixel, then blend each finer level's known pixels back up) — robust at any
@@ -1114,7 +1106,7 @@ AnimaPipeline::InitLatentOutput AnimaPipeline::stage_init_latent(const GenerateP
 
     torch::NoGradGuard ng;
     const auto Himg = Hlat * 8, Wimg = Wlat * 8;
-    const auto& pixels = anima_image_inputs(req);
+    const auto& pixels = prepared_picture(req, "Anima");
     const bool inpaint = !req.init_mask.empty();
     auto img_pm1 = fb::prepared_input(pixels.cropped, impl_->device, {1, 3, Himg, Wimg});
 
@@ -1164,7 +1156,7 @@ AnimaPipeline::InpaintConditioning AnimaPipeline::stage_inpaint_encode(const Gen
     const auto Wlat = (hires_canvas ? sizes.hires_grid_w : sizes.grid_w) * 2;
     const auto Himg = Hlat * 8, Wimg = Wlat * 8;
     InpaintConditioning result;
-    const auto& pixels = anima_image_inputs(req);
+    const auto& pixels = prepared_picture(req, "Anima");
     auto img_pm1 = fb::prepared_input(pixels.cropped, impl_->device, {1, 3, Himg, Wimg});
     result.clean = encode_image_to_latent(img_pm1, "inpaint_vae_encode");
     auto repaint = fb::prepared_input(pixels.mask_cropped, impl_->device, {1, 1, Himg, Wimg});
@@ -1598,7 +1590,7 @@ torch::Tensor AnimaPipeline::stage_decode_init_pixels(const GenerateParams& req)
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
     const auto sizes = impl_->sizes(req);   // (the source at its own size: picture_h x picture_w)
-    return fb::prepared_input(anima_image_inputs(req).original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w});
+    return fb::prepared_input(prepared_picture(req, "Anima").original, impl_->device, {1, 3, sizes.picture_h, sizes.picture_w});
 }
 
 // ─────────────────────── hires (LATENT-upscale) pass ────────────────────────
@@ -1636,7 +1628,7 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
     const auto sizes = impl_->sizes(req);
-    auto img_pm1 = fb::prepared_input(anima_image_inputs(req).original, impl_->device,
+    auto img_pm1 = fb::prepared_input(prepared_picture(req, "Anima").original, impl_->device,
                                       {1, 3, sizes.grid_h * 16, sizes.grid_w * 16});
     return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]
 }
@@ -1724,11 +1716,11 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     // use the prepared crop coordinates to feather-composite into the original so the unmasked
     // region stays byte-exact original. No-op for whole-frame / non-inpaint (box.full_res == false).
     // (the original picture is CPU-prepared at the decode's size; the box is the stage sizes')
-    if (inpaint_only_masked(req) && anima_image_inputs(req).box.full_res) {
+    if (inpaint_only_masked(req) && prepared_picture(req, "Anima").box.full_res) {
         const auto box = impl_->sizes(req).box;
         if (!box) throw std::logic_error("Anima inpaint paste has no box");
         const auto Himg = Hlat * 8, Wimg = Wlat * 8;
-        const auto& pixels = anima_image_inputs(req);
+        const auto& pixels = prepared_picture(req, "Anima");
         auto orig = fb::prepared_input(pixels.original, impl_->device, {1, 3, Himg, Wimg});
         auto overlay = fb::prepared_input(pixels.mask_original, impl_->device, {1, 1, Himg, Wimg});
         if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));

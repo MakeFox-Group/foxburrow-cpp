@@ -218,7 +218,9 @@ WriterState& writer_state() {
 // the writer's CPU over 16 SDXL jobs (perf, glucose 12-17). Only the writer thread calls this. An entry
 // whose variant is gone is pruned when the cache outgrows twice what it held after the last prune.
 const std::string& encoded(const std::shared_ptr<const PlanVariant>& v) {
-    static std::unordered_map<const PlanVariant*, std::pair<std::weak_ptr<const PlanVariant>, std::string>> cache;
+    // (never destroyed, like writer_state: the detached writer may run while statics are torn down)
+    static auto& cache =
+        *new std::unordered_map<const PlanVariant*, std::pair<std::weak_ptr<const PlanVariant>, std::string>>;
     static std::size_t prune_at = 64;
     if (const auto it = cache.find(v.get()); it != cache.end() && it->second.first.lock() == v) return it->second.second;
     if (cache.size() >= prune_at) {

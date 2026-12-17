@@ -1413,7 +1413,7 @@ Rules for this list (owner, 2026-12-16):
 
 #### D. Items earlier audits "accepted" (each is a defect to fix)
 
-- [ ] **D1** Gpu::claim_tag_stage (gpu.cpp) still plans on the scheduler thread outside PlanNoTraceScope; tag
+- [x] **D1** Gpu::claim_tag_stage (gpu.cpp) still plans on the scheduler thread outside PlanNoTraceScope; tag
   stages are placed outside the plan workers. First attempt (worker-built tag plans, 932d9551) reverted on
   the owner's question "Do we even need to plan a tagger stage?? The tagger is excluded from the scheduler
   normally, it just exists always loaded on cards that use it." Finding: no. The seat is sized over every
@@ -1423,6 +1423,9 @@ Rules for this list (owner, 2026-12-16):
   plan per card, claim_tag_stage commits it (no planning, nothing traced, the undersized warning gone by
   construction), the seat's first forward runs under it, tagger_resource_plan and TagStage's picture size
   removed. Verified by a tag job after the build.
+  VERIFIED (12-17, round 29, build 29): the tag job passed (seat committed at boot: "seated in 554 ms: 1524 MiB
+  held for good"). Round 28's tag failure was the test line (width/height, which a tag request no longer
+  takes since this item): fb_release_utilities.jsonl's line corrected to _input_width/_input_height (79e9c044).
 - [x] **D2** A card the workers passed over (another job's reservation) offers no plans, so "won't fit" and the
   reroute wait until it frees. Finding: ask filtered on accepts_job_family, a momentary condition. The capture
   gate is process-wide (vmm_space.hpp:475), so a build on a busy card is no new kind of interference.
@@ -1477,6 +1480,17 @@ Rules for this list (owner, 2026-12-16):
   wrapper makes the same tensors on Meta and returns before the launch. Templating VDN (B11) belongs to P1's
   H3 step: its window loop's count follows F, a structure guard of the H3 key once H3's sizes are Dims.
   Verified after the build by an H3 job with the VDN switch on, on glucose's test config only.
+  FIRST RUN (12-17, rounds 28-29: vdn = true, veda_models off, glucose test config, restored after): the H3
+  DiT plan with VDN had never run. Found in order, each FIXED: (1) the out-projection's FP8 scale used the
+  full max(), no Meta kernel in LibTorch 2.13: amax() (79e9c044, same value); (2) the text state's
+  cholesky_inverse, no Meta kernel: a stand-in allocating what CUDA's MAGMA path does, the result and a
+  working clone freed on return (PyTorch BatchLinearAlgebra.cpp cholesky_inverse_out_info; cuda/linalg
+  apply_cholesky_inverse) (b05794eb); (3) a probe (every op the VDN code calls, run on Meta outside the
+  engine) and the rule table: cumsum, softplus, amax, linalg_vector_norm, eye, baddbmm (out=),
+  linalg_cholesky_ex had no plan rule (the key would have been served by exact traces): ruled, each with a
+  plan_rules_check case (c888cd4c). The probe also showed flip and abs lack stock Meta kernels: the engine
+  registers both (meta_operator_plan.cpp). Audit 50 LOWs fixed (3d7e10a6: the unused h3_vdn_resident_bytes
+  removed; the load line not logged for the Meta replay). Round 30 reruns the VDN job.
 - [x] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). Found on the LLM VM (maltose's GPU VM):
   346 refusals on the LLM card's stock allocator, each with the bytes free in the cache, followed by
   torch's empty-cache retry (a card sync). Callers: gemma4 attention_global's per-step prompt keys (up to

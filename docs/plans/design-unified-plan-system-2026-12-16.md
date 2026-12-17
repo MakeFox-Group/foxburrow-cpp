@@ -1586,7 +1586,10 @@ Rules for this list (owner, 2026-12-16):
   against 2, Z-Image 7-8 against 4, RRDB at 1024 px 12 against 6 (each also times its batch halvings), all
   shared across sizes, so R3's coverage fills once per rung instead of never. An RRDB input of 20-23 px (half
   its side under the first rung, 12) offers no tiled candidate (it had tile 10); such an input fits untiled on
-  every card. To verify: the next round's vae_decode "no variant yet" count against round 32's.
+  every card. AUDIT 58 (Sonnet): a request overlap under 8 let a snapped breakpoint reach rungs 1-7, under
+  SDXL's encode minimum of 8 (the 8-alignment had kept that floor): breakpoints under the minimum are skipped.
+  Snapping merges neighbouring counts (count 4 and 3 at a 120 side both reach 48) and drops a breakpoint whose
+  rung reaches the side (100 at 120 becomes 128, a single tile): the coarser candidate set is the intent. To verify: the next round's vae_decode "no variant yet" count against round 32's.
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
 (run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,

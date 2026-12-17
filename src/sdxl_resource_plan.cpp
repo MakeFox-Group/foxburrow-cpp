@@ -195,7 +195,8 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                     const auto rung = tile_rung_at_or_above(edge);
                     // Smaller candidates use the existing fallback, where
                     // overlap clamps change the grid instead of this formula.
-                    if (rung <= active_overlap || rung >= largest) continue;
+                    // (and never under the minimum: an overlap under 8 lets a breakpoint reach rungs 1-7)
+                    if (rung <= active_overlap || rung >= largest || rung < minimum) continue;
                     tiles.push_back(static_cast<int>(rung));
                 }
             }

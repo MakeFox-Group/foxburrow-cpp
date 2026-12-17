@@ -37,12 +37,13 @@ inline std::vector<std::int64_t> tile_starts(std::int64_t extent, std::int64_t t
 // every size keyed its own (tile, batch) plans and none was shared (glucose round 32, 2026-12-17: 177 of 224 SDXL
 // decode traces were new keys). This is Tiled VAE's own ladder (decoder tiles 64/96/128/192 by card memory;
 // ComfyUI's VAEDecodeTiled steps tiles by 32 px).
-// The smallest rung at or above v (v >= 1).
+
+// The smallest rung at or above v (1 for v <= 1).
 inline std::int64_t tile_rung_at_or_above(std::int64_t v) {
     std::int64_t power = 1;
     while (power * 2 <= v) power *= 2;
     if (power >= v) return power;
-    return power + power / 2 >= v && power >= 2 ? power + power / 2 : power * 2;
+    return power + power / 2 >= v ? power + power / 2 : power * 2;   // (power >= 2 here: v > 1)
 }
 // The shrinking fallback: every rung from the largest at most half the longest side (at least two tiles a
 // side, three once the tiles overlap) down to the smallest at least `minimum`, largest first; none when no

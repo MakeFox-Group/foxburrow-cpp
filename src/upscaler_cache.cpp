@@ -416,7 +416,11 @@ std::vector<StageResourcePlan> upscaler_resource_plans(
         std::vector<int> tiles;
         if (tile_override <= 0) {
             tiles.push_back(0);
-            for (int tile = static_cast<int>(std::max(h, w) / 2); tile > 0; tile /= 2) tiles.push_back(tile);
+            // (halved down to the tile halo and no further: a tile of side t computes (t + 2 pad)^2 pixels for
+            // t^2, so below t = pad every halving saves at most (3/2)^2 of memory in all while the work grows
+            // from 9x without bound. The model's own halo, not a chosen number; a pad of 0 halves to 1 px.)
+            const int smallest = std::max(tile_pad, 1);
+            for (int tile = static_cast<int>(std::max(h, w) / 2); tile >= smallest; tile /= 2) tiles.push_back(tile);
         } else {
             tiles.push_back(tile_override);
         }

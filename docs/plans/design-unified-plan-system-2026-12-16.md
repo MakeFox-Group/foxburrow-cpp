@@ -365,7 +365,18 @@ Rules for this list (owner, 2026-12-16):
     once (per-draft sums, attach deduplicated per draft and use group) and atom-free value nodes are split
     from atom-reading ones (atom_nodes_). Audit 40 (bench, plan_store read_file): exists() could throw
     (error_code form now), the CMake comment order and the bench's includes and notes; all fixed.
-  - **ALL PLAN CODE WRITTEN except P4e** (12-17). Then: one build, one glucose restart, the milestone tests
+  - [ ] **P4i** plan_rules_check FIRST RUN (12-17, build fdae5d75): 183 cases, 4079 comparisons, expressions
+    480 trees exhaustive and every prove() verdict right, safety 6 checks: ALL PASS except two groups:
+    (1) aten::logical_not/logical_and/logical_or/where/__lshift__/__rshift__ reach their rules with NO outputs
+    (RecordFunction gives the observer none for these: "missing output 0"), so a trace through one fails and
+    its key is served exact (never wrong, slower). Fix: give these rules their outputs (investigate why the
+    observer's outputs are empty for these composites). (2) aten::stack on two equal inputs: every other
+    binding refused by a guard (the rule pins a size). Both open; neither is on a released family's measured
+    path (rounds 1-18 traced every family's ops with 0 discards). Audit 42 (streaming conversions): HIGH
+    keyed_block_source stripped the host prefix first, breaking diffusion-Qwen3 hosts that keep file keys:
+    FIXED fdae5d75 (given form first). LOW items: H3/LTX manifests count every tensor under a block prefix
+    (harmless for resident sources); S3 group order implicit; Qwen3/S3 sessions model-lifetime as before.
+  - **ALL PLAN CODE WRITTEN** (12-17; P4e done, see above). Then: one build, one glucose restart, the milestone tests
     (target_plan_p1, target_h3_vae, target_sdxl_vae, plan_rules_check, the P3 measurements), the bar being
     "not generally worse than the old plan system" (ruling 2).
 

@@ -231,7 +231,7 @@ struct Qwen3ModelImpl : torch::nn::Module {
     Qwen3StreamingSource streamer_;
     // Forward declared so the header doesn't drag in cuda_runtime; lives in
     // qwen3_encoder.cpp with the rest of the streaming machinery.
-    std::unique_ptr<class BlockPrefetcher> prefetcher_;
+    std::unique_ptr<class StreamedBlockSequence> stream_session_;   // the shared streamed walk (run_layers_)
     bool streaming_() const;
     void run_layers_(const std::function<void(std::size_t)>& layer);
 };

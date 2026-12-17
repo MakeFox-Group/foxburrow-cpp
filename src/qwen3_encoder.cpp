@@ -594,43 +594,34 @@ std::pair<torch::Tensor, torch::Tensor> Qwen3ModelImpl::build_freqs_(
     return {emb.cos().to(dtype), emb.sin().to(dtype)};
 }
 
-bool Qwen3ModelImpl::streaming_() const { return streamer_.enabled() && prefetcher_; }
+bool Qwen3ModelImpl::streaming_() const { return streamer_.enabled() && stream_session_; }
 
-// Runs layer(i) over every decoder layer as one plan repeat (run_blocks): resident, or streamed, each layer's
-// H->D weight load issued `lookahead` layers ahead on the prefetcher's copy stream and its GPU storage
-// dropped after its forward (the caching allocator defers the free until the forward's kernels finish).
-// Per-tensor FP8 / NVFP4 dispatch runs inside the loader callback, so the prefetcher stays format-agnostic.
-// The one copy of the stack loop the three encodes share.
+// Runs layer(i) over every decoder layer as one plan repeat (run_blocks): resident, or streamed through the
+// shared StreamedBlockSequence (each layer's H->D load issued the committed lookahead ahead on the copy stream,
+// its GPU storage dropped after its forward). Per-tensor FP8 / NVFP4 dispatch runs inside the loader, so the
+// session stays format-agnostic. The one copy of the stack loop the three encodes share.
 void Qwen3ModelImpl::run_layers_(const std::function<void(std::size_t)>& layer) {
     const auto N = layers->size();
-    // (the prefetcher made lazily: without it a streamed model would forward on its layers' CPU-empty
-    //  placeholder weights; named before configure_lookahead, which claims the ring)
-    if (streamer_.enabled() && !prefetcher_ && N > 0) {
-        prefetcher_ = std::make_unique<BlockPrefetcher>(streamer_.device, streamer_.dtype);
-        prefetcher_->set_tenant(streamer_.tenant);
-        prefetcher_->configure_host(streamer_.host.get(), /*mapper=*/{});
-        prefetcher_->configure_lookahead(0, streamer_.prefetch_depth);
+    // (the session made lazily, on the first streamed encode, and kept with the model as its rings are)
+    if (streamer_.enabled() && !stream_session_ && N > 0) {
+        if (!streamer_.host) throw std::logic_error("Qwen3 streaming requires a prepared host master");
+        std::vector<std::string> prefixes;
+        std::vector<StreamedBlockSequence::Block> sequence;
+        for (std::size_t i = 0; i < N; ++i) {
+            prefixes.push_back("model.layers." + std::to_string(i) + ".");
+            const auto index = static_cast<int>(i);
+            sequence.push_back({prefixes.back(), layers[i], "qwen3-layer",
+                                [this, index](const Weights&) {
+                                    stream_load_qwen_layer(*layers[static_cast<std::size_t>(index)], index, streamer_,
+                                                           /*sync_at_end=*/false);
+                                },
+                                [this, i] { stream_unload_qwen_layer(*layers[i]); }});
+        }
+        stream_session_ = std::make_unique<StreamedBlockSequence>(keyed_block_source(streamer_.host, prefixes),
+                                                                  streamer_.device, streamer_.dtype, streamer_.tenant,
+                                                                  std::move(sequence));
     }
-    if (!streaming_()) {
-        run_blocks(nullptr, 0, N, layer);
-        return;
-    }
-    prefetcher_->reset();
-    const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
-    const auto issue = [&](int index) {
-        auto& block = *layers[static_cast<std::size_t>(index)];
-        prefetcher_->prefetch_via_loader("qwen3-layer", [&block, index, this]() {
-            stream_load_qwen_layer(block, index, streamer_, /*sync_at_end=*/false);
-        });
-    };
-    for (int j = 0; j < D; ++j) issue(j);
-    run_blocks(nullptr, 0, N, [&](std::size_t i) {
-        prefetcher_->wait_for_next();
-        layer(i);
-        if (const int next = static_cast<int>(i) + D; next < static_cast<int>(N)) issue(next);
-        stream_unload_qwen_layer(*layers[i]);
-    });
-    prefetcher_->synchronize();
+    run_blocks(stream_session_.get(), 0, N, layer);
 }
 
 torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids) {

@@ -706,7 +706,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             cache.taylor_order = tuning.h3_fbcache_taylor_order;
             cache.total_steps = static_cast<int>(sigmas.size()) - 1;
             FBCacheScope cache_scope(&cache);
-            // Measurement and experiment contexts read plain numbers: a key with one on is the exact tier's.
+            // The measurement contexts read plain numbers: a key with one on is the exact tier's (design B10).
             H3AttnProfileCtx profile;
             profile.active = tuning.h3_attn_profile;
             profile.report_block = tuning.h3_attn_profile_block;
@@ -718,15 +718,10 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 profile.frame_rows = grid.lat_h * grid.lat_w / (config.patch_h * config.patch_w);
             }
             H3AttnProfileScope profile_scope(&profile);
+            // VDN at the pack's Dims (design B11): its frame count is pinned by a guard, its rows follow the
+            // symbols.
             H3VdnCtx vdn;
-            if (tuning.h3_vdn) {
-                fb::exact_only("H3 VDN attention (an experiment)");
-                vdn.enabled = model->has_vdn() && grid.lat_t >= tuning.h3_vdn_min_frames;
-                vdn.text_len = pack.text_len.value(); vdn.video_start = pack.video_start.value();
-                vdn.num_frames = grid.lat_t;
-                vdn.tokens_per_frame = grid.frame_rows(); vdn.grid_h = grid.lat_h / config.patch_h;
-                vdn.grid_w = grid.lat_w / config.patch_w;
-            }
+            if (tuning.h3_vdn) vdn = h3_vdn_context(pack, config, model->has_vdn(), tuning.h3_vdn_min_frames);
             H3VdnScope vdn_scope(&vdn);
             auto rope = minimax_h3_rope(pack.position_ids, model->rope_inv_freq, meta, dtype);
             text = model->refine_text(states[0].to(dtype));

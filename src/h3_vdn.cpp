@@ -46,7 +46,7 @@ torch::Tensor silu_l2(const torch::Tensor& x) { return l2norm_last(torch::silu(x
 // ~2x slower, Cholesky + triangular solve + matmul (the reference's spelling)
 // is within noise of this and one launch longer.
 torch::Tensor inv_i_plus_a(const torch::Tensor& A32) {
-    const int64_t d = A32.size(-1);
+    const int64_t d = fb::raw_size(A32, -1);   // (the head width: a constant)
     auto eye = torch::eye(d, A32.options()).expand_as(A32);
     auto chol = torch::linalg_cholesky(A32 + eye);
     return torch::cholesky_inverse(chol, /*upper=*/false);
@@ -62,7 +62,7 @@ torch::Tensor inv_i_plus_a(const torch::Tensor& A32) {
 // serial form's F launches at ~20 us are the floor here, not its arithmetic.
 void affine_prefix_scan(const torch::Tensor& T, const torch::Tensor& I,
                         const torch::Tensor& start, torch::Tensor& bank) {
-    const int64_t F = T.size(0);
+    const int64_t F = fb::raw_size(T, 0);   // (the inner frames: plain, a plan's guard)
     torch::Tensor state = start;
     for (int64_t f = 0; f < F; ++f) {
         auto row = bank[f];
@@ -90,6 +90,20 @@ frame_statistics(const torch::Tensor& kf, const torch::Tensor& vf,
 
 H3VdnCtx* current_h3_vdn() { return tls_vdn; }
 void      set_current_h3_vdn(H3VdnCtx* c) { tls_vdn = c; }
+
+H3VdnCtx h3_vdn_context(const MinimaxH3Pack& pack, const MinimaxH3Config& config, bool equipped, int min_frames) {
+    H3VdnCtx ctx;
+    // (a guard in a plan trace: the template serves the frame counts on its side of the threshold)
+    ctx.enabled = equipped && pack.lat_t >= plan::Dim(min_frames);
+    ctx.text_len = pack.text_len;
+    ctx.video_start = pack.video_start;
+    // (the frame count shapes the windows' loops: plain, pinned by a guard in a plan trace when VDN runs)
+    ctx.num_frames = ctx.enabled ? pack.lat_t.value() : 0;
+    ctx.grid_h = plan::floordiv(pack.lat_h, config.patch_h);
+    ctx.grid_w = plan::floordiv(pack.lat_w, config.patch_w);
+    ctx.tokens_per_frame = ctx.grid_h * ctx.grid_w;   // (the pack's frame_rows)
+    return ctx;
+}
 
 std::vector<std::pair<int64_t, int64_t>>
 h3_vdn_window_bounds(int64_t num_frames, int radius, int chunk) {
@@ -134,7 +148,7 @@ std::size_t H3VdnBranchImpl::vram_bytes() const {
                                    &beta_w, &gate_down_w, &gate_up_w, &gate_up_b, &norm_w,
                                    &k_sp_w, &k_tm_w, &v_sp_w, &v_tm_w})
         if (t->defined() && t->is_cuda())
-            n += static_cast<std::size_t>(t->numel() * t->element_size());
+            n += static_cast<std::size_t>(fb::weight_numel(*t) * t->element_size());
     return n;
 }
 
@@ -162,9 +176,9 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
         const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
         const H3VdnCtx& ctx,
         const std::vector<std::pair<int64_t, int64_t>>& bounds) const {
-    const int64_t S = q.size(0);
-    const int64_t F = ctx.num_frames, L = ctx.tokens_per_frame;
-    const int64_t vs = ctx.video_start, ve = ctx.video_end();
+    const auto S = fb::dim(q, 0);
+    const int64_t F = ctx.num_frames;
+    const auto L = ctx.tokens_per_frame, vs = ctx.video_start, ve = ctx.video_end();
     const int64_t K = std::max(1, ctx.chunk), R = ctx.radius;
     const int64_t Hh = heads_, d_ = head_dim_;
     (void)bounds;   // the chunk arithmetic below IS window_bounds() for chunk mode
@@ -206,17 +220,17 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     // two anchor frames attend the whole sequence exactly -- the "rows" half of
     // anchor_frames="both" plus the rows the mask never restricts.
     {
-        std::vector<std::pair<int64_t, int64_t>> runs;   // [start, len)
+        std::vector<std::pair<plan::Dim, plan::Dim>> runs;   // [start, len)
         if (vs > 0) runs.emplace_back(0, vs);
         runs.emplace_back(vs, L);                        // frame 0
         if (F > 1) runs.emplace_back(ve - L, L);         // frame F-1
         if (S > ve) runs.emplace_back(ve, S - ve);
         std::vector<torch::Tensor> qs;
-        for (const auto& [s0, n] : runs) qs.push_back(qT.narrow(2, s0, n));
+        for (const auto& [s0, n] : runs) qs.push_back(fb::narrow(qT, 2, s0, n));
         auto od = attn(qs.size() == 1 ? qs[0] : torch::cat(qs, 2), kT, vT);
-        int64_t off = 0;
+        plan::Dim off = 0;
         for (const auto& [s0, n] : runs) {
-            out.narrow(2, s0, n).copy_(od.narrow(2, off, n));
+            fb::narrow(out, 2, s0, n).copy_(fb::narrow(od, 2, off, n));
             off += n;
         }
     }
@@ -237,17 +251,17 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
             const int64_t hi = std::min<int64_t>(F - 1, (c + R + 1) * K - 1);
             std::vector<torch::Tensor> ks, vs_;
             if (lo <= 1) {
-                ks.push_back(kT.narrow(2, 0, vs + (hi + 1) * L));
-                vs_.push_back(vT.narrow(2, 0, vs + (hi + 1) * L));
+                ks.push_back(fb::narrow(kT, 2, 0, vs + L * (hi + 1)));
+                vs_.push_back(fb::narrow(vT, 2, 0, vs + L * (hi + 1)));
             } else {
-                ks.push_back(kT.narrow(2, 0, vs + L));            vs_.push_back(vT.narrow(2, 0, vs + L));
-                ks.push_back(kT.narrow(2, vs + lo * L, (hi - lo + 1) * L));
-                vs_.push_back(vT.narrow(2, vs + lo * L, (hi - lo + 1) * L));
+                ks.push_back(fb::narrow(kT, 2, 0, vs + L));       vs_.push_back(fb::narrow(vT, 2, 0, vs + L));
+                ks.push_back(fb::narrow(kT, 2, vs + L * lo, L * (hi - lo + 1)));
+                vs_.push_back(fb::narrow(vT, 2, vs + L * lo, L * (hi - lo + 1)));
             }
-            if (hi < F - 1) { ks.push_back(kT.narrow(2, ve - L, L)); vs_.push_back(vT.narrow(2, ve - L, L)); }
-            if (S > ve)     { ks.push_back(kT.narrow(2, ve, S - ve)); vs_.push_back(vT.narrow(2, ve, S - ve)); }
-            const int64_t r0 = vs + qf0 * L, rn = (qf1 - qf0 + 1) * L;
-            out.narrow(2, r0, rn).copy_(attn(qT.narrow(2, r0, rn), torch::cat(ks, 2), torch::cat(vs_, 2)));
+            if (hi < F - 1) { ks.push_back(fb::narrow(kT, 2, ve - L, L)); vs_.push_back(fb::narrow(vT, 2, ve - L, L)); }
+            if (S > ve)     { ks.push_back(fb::narrow(kT, 2, ve, S - ve)); vs_.push_back(fb::narrow(vT, 2, ve, S - ve)); }
+            const auto r0 = vs + L * qf0, rn = L * (qf1 - qf0 + 1);
+            fb::narrow(out, 2, r0, rn).copy_(attn(fb::narrow(qT, 2, r0, rn), torch::cat(ks, 2), torch::cat(vs_, 2)));
         }
         wclk.mark(H3VdnCtx::kWinEdge);
         return out.squeeze(0).transpose(0, 1);
@@ -261,14 +275,14 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     // softmaxes merge exactly through their log-sum-exps. The previous form
     // attended globals+window per chunk, which re-quantised the global keys
     // with every chunk and was 2x the cost of this at 15 s.
-    const int64_t inner0 = vs + L, inner_n = (F - 2) * L;
+    const auto inner0 = vs + L, inner_n = L * (F - 2);
     torch::Tensor oA, lA;
     {
         std::vector<torch::Tensor> ks, vs_;
-        ks.push_back(kT.narrow(2, 0, vs + L));            vs_.push_back(vT.narrow(2, 0, vs + L));
-        ks.push_back(kT.narrow(2, ve - L, L));            vs_.push_back(vT.narrow(2, ve - L, L));
-        if (S > ve) { ks.push_back(kT.narrow(2, ve, S - ve)); vs_.push_back(vT.narrow(2, ve, S - ve)); }
-        std::tie(oA, lA) = attn_lse(qT.narrow(2, inner0, inner_n),
+        ks.push_back(fb::narrow(kT, 2, 0, vs + L));       vs_.push_back(fb::narrow(vT, 2, 0, vs + L));
+        ks.push_back(fb::narrow(kT, 2, ve - L, L));       vs_.push_back(fb::narrow(vT, 2, ve - L, L));
+        if (S > ve) { ks.push_back(fb::narrow(kT, 2, ve, S - ve)); vs_.push_back(fb::narrow(vT, 2, ve, S - ve)); }
+        std::tie(oA, lA) = attn_lse(fb::narrow(qT, 2, inner0, inner_n),
                                     torch::cat(ks, 2), torch::cat(vs_, 2));   // [1,H,inner_n,d], [1,H,inner_n]
     }
     wclk.mark(H3VdnCtx::kWinGlobal);
@@ -284,10 +298,10 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
         const int64_t lo = (c - R) * K, hi = (c + R + 1) * K - 1;
         return lo >= 1 && hi <= F - 2 && (c + 1) * K - 1 <= F - 2;
     };
-    auto merge_into = [&](int64_t r0, int64_t rn, const torch::Tensor& oB, const torch::Tensor& lB) {
+    auto merge_into = [&](const plan::Dim& r0, const plan::Dim& rn, const torch::Tensor& oB, const torch::Tensor& lB) {
         // rows r0.. of the pack == rows (r0 - inner0).. of part A
-        auto a_o = oA.narrow(2, r0 - inner0, rn), a_l = lA.narrow(2, r0 - inner0, rn);
-        out.narrow(2, r0, rn).copy_(merge_attention_partials(a_o, a_l, oB, lB));
+        auto a_o = fb::narrow(oA, 2, r0 - inner0, rn), a_l = fb::narrow(lA, 2, r0 - inner0, rn);
+        fb::narrow(out, 2, r0, rn).copy_(merge_attention_partials(a_o, a_l, oB, lB));
     };
     constexpr int64_t kBatch = 8;
     std::vector<char> done(static_cast<std::size_t>(nchunks), 0);
@@ -297,17 +311,17 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
         while (c0 + B < nchunks && B < kBatch && interior(c0 + B)) ++B;
         const int64_t lo0 = (c0 - R) * K;
         auto win = [&](const torch::Tensor& t) {           // [B,H,Wf*L,d] overlapping view
-            return t.as_strided({B, Hh, Wf * L, d_}, {K * L * d_, S * d_, d_, 1},
-                                t.storage_offset() + (vs + lo0 * L) * d_).contiguous();
+            return fb::as_strided(t, {B, Hh, L * Wf, d_}, {L * (K * d_), S * d_, d_, 1},
+                                  fb::storage_offset(t) + (vs + L * lo0) * d_).contiguous();
         };
-        const int64_t r0 = vs + c0 * K * L, rn = B * K * L;
-        auto qb = qT.narrow(2, r0, rn).view({Hh, B, K * L, d_}).permute({1, 0, 2, 3}).contiguous();
+        const auto r0 = vs + L * (c0 * K), rn = L * (B * K);
+        auto qb = fb::view(fb::narrow(qT, 2, r0, rn), {Hh, B, L * K, d_}).permute({1, 0, 2, 3}).contiguous();
         auto kb = win(kT), vb = win(vT);
         wclk.mark(H3VdnCtx::kWinBatchPrep);
         auto [ob, lb] = attn_lse(qb, kb, vb);            // [B,H,K*L,d], [B,H,K*L]
         wclk.mark(H3VdnCtx::kWinBatchAttn);
-        merge_into(r0, rn, ob.permute({1, 0, 2, 3}).reshape({1, Hh, rn, d_}),
-                   lb.permute({1, 0, 2}).reshape({1, Hh, rn}));
+        merge_into(r0, rn, fb::reshape(ob.permute({1, 0, 2, 3}), {1, Hh, rn, d_}),
+                   fb::reshape(lb.permute({1, 0, 2}), {1, Hh, rn}));
         wclk.mark(H3VdnCtx::kWinMerge);
         for (int64_t b = 0; b < B; ++b) done[static_cast<std::size_t>(c0 + b)] = 1;
         c0 += B - 1;
@@ -319,14 +333,14 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
         if (qf0 > qf1) continue;
         const int64_t lo = std::max<int64_t>(1, (c - R) * K);          // anchors excluded:
         const int64_t hi = std::min<int64_t>(F - 2, (c + R + 1) * K - 1);   // part A has them
-        const int64_t r0 = vs + qf0 * L, rn = (qf1 - qf0 + 1) * L;
+        const auto r0 = vs + L * qf0, rn = L * (qf1 - qf0 + 1);
         if (lo > hi) {   // nothing but anchors in the window: part A is the whole answer
-            out.narrow(2, r0, rn).copy_(oA.narrow(2, r0 - inner0, rn));
+            fb::narrow(out, 2, r0, rn).copy_(fb::narrow(oA, 2, r0 - inner0, rn));
             continue;
         }
-        auto [ob, lb] = attn_lse(qT.narrow(2, r0, rn),
-                                 kT.narrow(2, vs + lo * L, (hi - lo + 1) * L),
-                                 vT.narrow(2, vs + lo * L, (hi - lo + 1) * L));
+        auto [ob, lb] = attn_lse(fb::narrow(qT, 2, r0, rn),
+                                 fb::narrow(kT, 2, vs + L * lo, L * (hi - lo + 1)),
+                                 fb::narrow(vT, 2, vs + L * lo, L * (hi - lo + 1)));
         merge_into(r0, rn, ob, lb);
     }
     wclk.mark(H3VdnCtx::kWinEdge);
@@ -343,7 +357,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
         const torch::Tensor& k_raw_t, const torch::Tensor& v_raw_t,
         int64_t Fi, const H3VdnCtx& ctx,
         const std::vector<std::pair<int64_t, int64_t>>& inner_bounds) const {
-    const int64_t L = ctx.tokens_per_frame, gh = ctx.grid_h, gw = ctx.grid_w;
+    const auto L = ctx.tokens_per_frame, gh = ctx.grid_h, gw = ctx.grid_w;
     const int64_t H = heads_, d = head_dim_, C = H * d;
     const auto dt = xv.scalar_type();
     const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(xv.device());
@@ -363,8 +377,8 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     // (cuDNN's grouped conv wanted a 5.2 GiB workspace at 15 s; ATen's native
     // depthwise needed NCHW copies and ran at 10 ms.)
     auto spatial = [&](const torch::Tensor& tokens, const torch::Tensor& sp_w) {
-        return vdnk::dwconv5x5_nhwc(tokens.reshape({Fi, gh, gw, C}), sp_w.view({C, 25}))
-                   .view({Fi, L, C});                                              // [Fi,L,C]
+        return fb::view(vdnk::dwconv5x5_nhwc(fb::reshape(tokens, {Fi, gh, gw, C}), sp_w.view({C, 25})),
+                        {Fi, L, C});                                               // [Fi,L,C]
     };
     // beta first: the temporal kernel folds it into its outputs.
     auto beta_rows = torch::sigmoid(fb::matmul(xv, beta_w.t()).to(torch::kFloat32));   // [Fi*L,H]
@@ -384,7 +398,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
                                beta_rows, /*head_major=*/true, /*want_feature=*/false);
     v_sp = torch::Tensor{};
     clk.mark(H3VdnCtx::kConvTm);
-    auto q_f = vdnk::tconv_act2(q_raw_v.reshape({Fi, L, C}), {}, H, d, /*l2norm=*/true,
+    auto q_f = vdnk::tconv_act2(fb::reshape(q_raw_v, {Fi, L, C}), {}, H, d, /*l2norm=*/true,
                                 {}, /*head_major=*/true, /*want_feature=*/true).feature;   // [Fi,H,L,d]
     clk.mark(H3VdnCtx::kFeatures);
 
@@ -395,9 +409,9 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     //   which is the property the inverse needs, and which the reference
     //   buys with two full fp32 copies of k (its (k*beta)^T k spelling rounds
     //   the two operands differently). B = (v*beta)^T k the same way.
-    auto X  = kk.scaled.view({Fi * H, L, d});
-    auto KF = kk.feature.view({Fi * H, L, d});
-    auto VB = vv.scaled.view({Fi * H, L, d});
+    auto X  = fb::view(kk.scaled, {Fi * H, L, d});
+    auto KF = fb::view(kk.feature, {Fi * H, L, d});
+    auto VB = fb::view(vv.scaled, {Fi * H, L, d});
     auto A = vdnk::bf16_gemm_tn_f32(X, X).view({Fi, H, d, d});
     A = 0.5 * (A + A.transpose(-1, -2));                                       // belt: fp32 order noise
     auto B = vdnk::bf16_gemm_tn_f32(VB, KF).view({Fi, H, d, d});               // [Fi,H,dv,dk]
@@ -410,7 +424,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     torch::Tensor fmean;
     {
         const StockReductionMirror reductions;
-        fmean = xv.view({Fi, L, hidden_}).mean(1, /*keepdim=*/false, torch::kFloat32);
+        fmean = fb::view(xv, {Fi, L, hidden_}).mean(1, /*keepdim=*/false, torch::kFloat32);
     }
     auto delta = fb::matmul(fmean, alpha_down_w.to(torch::kFloat32).t());
     delta = fb::matmul(delta, alpha_up_w.to(torch::kFloat32).t()) + alpha_dt_bias;
@@ -419,12 +433,11 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
 
     // --- 0. text state: the prompt as ONE delta-rule chunk into a zero state
     torch::Tensor text_state;                                       // [H,d_v,d_k] fp32
-    if (x_text.defined() && x_text.size(0) > 0) {
-        const int64_t Lt = x_text.size(0);
-        auto kt = silu_l2(k_raw_t).view({1, Lt, H, d}).permute({0, 2, 1, 3});
-        auto vt = torch::silu(v_raw_t).view({1, Lt, H, d}).permute({0, 2, 1, 3});
-        auto bt = torch::sigmoid(fb::matmul(x_text, beta_w.t()))
-                      .view({1, Lt, H}).permute({0, 2, 1});
+    if (x_text.defined() && fb::dim(x_text, 0) > 0) {
+        const auto Lt = fb::dim(x_text, 0);
+        auto kt = fb::view(silu_l2(k_raw_t), {1, Lt, H, d}).permute({0, 2, 1, 3});
+        auto vt = fb::view(torch::silu(v_raw_t), {1, Lt, H, d}).permute({0, 2, 1, 3});
+        auto bt = fb::view(torch::sigmoid(fb::matmul(x_text, beta_w.t())), {1, Lt, H}).permute({0, 2, 1});
         auto [At, Bt] = frame_statistics(kt, vt, bt);              // [1,H,d,d]
         auto inv_t = inv_i_plus_a(At);
         text_state = (0.5 * fb::matmul(Bt, inv_t))[0];          // TEXT_STATE_SCALE
@@ -495,8 +508,9 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
         const torch::Tensor& q_raw, const torch::Tensor& k_raw,
         const torch::Tensor& v_raw, const H3VdnCtx& ctx) {
     torch::NoGradGuard ng;
-    const int64_t S = x.size(0);
-    const int64_t F = ctx.num_frames, L = ctx.tokens_per_frame;
+    const auto S = fb::dim(x, 0);
+    const int64_t F = ctx.num_frames;
+    const auto L = ctx.tokens_per_frame;
     const int64_t C = static_cast<int64_t>(heads_) * head_dim_;
     if (F <= 0 || L <= 0 || ctx.video_end() > S || ctx.grid_h * ctx.grid_w != L)
         throw std::runtime_error("h3-vdn: pack geometry does not describe this sequence");
@@ -525,7 +539,7 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
                     .to(softmax_out.scalar_type());                 // [S,H]
     Out o;
     softmax_out.mul_(gate.unsqueeze(-1));            // in place: no second S*C tensor
-    o.softmax_flat = softmax_out.reshape({S, C});
+    o.softmax_flat = fb::reshape(softmax_out, {S, C});
     softmax_out = torch::Tensor{};
     clk.mark(H3VdnCtx::kGate);
 
@@ -535,7 +549,7 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
     // is exact on the anchors, so the branch drops them from its input and its
     // readout rows there are zero (not added at all).
     const int64_t Fi = F - 2;
-    const int64_t row0 = ctx.video_start + L, rows = Fi * L;
+    const auto row0 = ctx.video_start + L, rows = L * Fi;
     std::vector<std::pair<int64_t, int64_t>> inner_bounds;
     inner_bounds.reserve(static_cast<std::size_t>(Fi));
     for (int64_t t = 1; t <= F - 2; ++t)
@@ -543,13 +557,13 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
                                   bounds[static_cast<std::size_t>(t)].second - 1);
     torch::Tensor x_text, k_t, v_t;
     if (ctx.text_len > 0) {
-        x_text = x.narrow(0, 0, ctx.text_len);
-        k_t = k_raw.narrow(0, 0, ctx.text_len);
-        v_t = v_raw.narrow(0, 0, ctx.text_len);
+        x_text = fb::narrow(x, 0, 0, ctx.text_len);
+        k_t = fb::narrow(k_raw, 0, 0, ctx.text_len);
+        v_t = fb::narrow(v_raw, 0, 0, ctx.text_len);
     }
-    auto readout = linear_readout_(x.narrow(0, row0, rows),
-                                   q_raw.narrow(0, row0, rows), k_raw.narrow(0, row0, rows),
-                                   v_raw.narrow(0, row0, rows),
+    auto readout = linear_readout_(fb::narrow(x, 0, row0, rows),
+                                   fb::narrow(q_raw, 0, row0, rows), fb::narrow(k_raw, 0, row0, rows),
+                                   fb::narrow(v_raw, 0, row0, rows),
                                    x_text, k_t, v_t, Fi, ctx, inner_bounds);   // [rows, C]
     SectionClock clk2(ctx);
     if (to_out_linear_fp8.defined() && readout.scalar_type() == torch::kBFloat16)
@@ -608,7 +622,7 @@ int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSou
         if (!e) throw std::runtime_error("h3-vdn: missing tensor " + key + " in " + bpath.string());
         auto t = transfer_prepared_tensor(bw.materialize(key).to(dt), device);
         std::vector<int64_t> exp(shape);
-        if (t.sizes().vec() != exp)
+        if (fb::weight_sizes(t) != exp)
             throw std::runtime_error("h3-vdn: " + key + " has an unexpected shape");
         return t;
     };
@@ -684,12 +698,13 @@ int load_h3_vdn(MinimaxH3DiTImpl& dit, const ModelSource& branch, const ModelSou
 
         auto A = transfer_prepared_tensor(aw.materialize(key).to(dtype), device);            // [r, in]
         auto B = transfer_prepared_tensor(aw.materialize(base + b_suf).to(dtype), device);   // [rows, r]
-        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1))
+        const auto a_sizes = fb::weight_sizes(A), b_sizes = fb::weight_sizes(B);
+        if (a_sizes.size() != 2 || b_sizes.size() != 2 || a_sizes[0] != b_sizes[1])
             throw std::runtime_error("h3-vdn: adapter " + base + " rank mismatch");
         const int64_t rows_expected = row_size ? row_size : cfg.hidden;
-        if (B.size(0) != rows_expected)
+        if (b_sizes[0] != rows_expected)
             throw std::runtime_error("h3-vdn: adapter " + base + " B has " +
-                                     std::to_string(B.size(0)) + " rows, expected " +
+                                     std::to_string(b_sizes[0]) + " rows, expected " +
                                      std::to_string(rows_expected));
         nn::LinearImpl::LoraRec rec;
         rec.A = A;

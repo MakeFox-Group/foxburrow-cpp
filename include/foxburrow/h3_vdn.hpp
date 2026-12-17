@@ -50,6 +50,8 @@
 // the scan states and alpha are fp32; features, B's operands, the readout and
 // the softmax branch are the activation dtype (bf16).
 
+#include "foxburrow/plan_dim.hpp"
+
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -65,20 +67,22 @@ class ModelSource;
 // pipeline for the duration of one denoise (H3VdnScope); consulted by every
 // block's attention. `enabled` false = the ordinary dense path, even when the
 // branch weights are loaded.
+// The row counts are Dims (plain in a job, a plan trace's formulas of its symbols: design B11); the frame
+// count is a plain number, its per-frame windows the loops' structure (a plan pins it by a guard).
 struct H3VdnCtx {
-    bool    enabled          = false;
-    int64_t text_len         = 0;   // prompt rows [0, text_len): the linear branch's text state
-    int64_t video_start      = 0;   // first target-video row in the pack
-    int64_t num_frames       = 0;   // F: latent frames
-    int64_t tokens_per_frame = 0;   // L: patched tokens per frame (h-major, w-minor)
-    int64_t grid_h           = 0;   // patched frame grid, grid_h * grid_w == L
-    int64_t grid_w           = 0;
+    bool      enabled          = false;
+    plan::Dim text_len         = 0;   // prompt rows [0, text_len): the linear branch's text state
+    plan::Dim video_start      = 0;   // first target-video row in the pack
+    int64_t   num_frames       = 0;   // F: latent frames
+    plan::Dim tokens_per_frame = 0;   // L: patched tokens per frame (h-major, w-minor)
+    plan::Dim grid_h           = 0;   // patched frame grid, grid_h * grid_w == L
+    plan::Dim grid_w           = 0;
     int     chunk            = 5;   // softmax window: chunk-aligned, K frames per chunk
     int     radius           = 1;   // chunks each side of the query's own chunk
     // Every row outside [video_start, video_start + F*L) is a GLOBAL row: dense
     // in both directions. In our pack those are text, keyframe-conditioning and
     // audio, all before video_start.
-    int64_t video_end() const { return video_start + num_frames * tokens_per_frame; }
+    plan::Dim video_end() const { return video_start + tokens_per_frame * num_frames; }
 
     // Section profiling ([minimax_h3] attn_profile). When on, the branch
     // synchronises the device around each section and accumulates wall time
@@ -116,6 +120,12 @@ private:
     H3VdnCtx* prev_;
 };
 
+struct MinimaxH3Pack;
+struct MinimaxH3Config;
+// The VDN geometry of a pack: the run's, or a plan trace's at its symbols (the planner and the pipeline
+// share it). `equipped`: the DiT carries the branch weights; it runs from `min_frames` latent frames.
+H3VdnCtx h3_vdn_context(const MinimaxH3Pack& pack, const MinimaxH3Config& config, bool equipped, int min_frames);
+
 // Per-frame inclusive softmax window [lo, hi] over frame indices, UNCLAMPED,
 // exactly window_bounds() in the reference. chunk <= 0 is the centred frame
 // window |t_q - t_k| <= radius; chunk K is the chunk-aligned window.
@@ -144,7 +154,7 @@ struct H3VdnBranchImpl : torch::nn::Module {
     struct Out {
         torch::Tensor softmax_flat;
         torch::Tensor linear_rows;
-        int64_t       linear_row0 = 0;
+        plan::Dim     linear_row0 = 0;
     };
     Out forward(const torch::Tensor& x,
                 const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,

@@ -12,6 +12,8 @@
 // BEFORE this, and the linear projections keep our existing static-fp8 GEMM. The
 // masked regional path stays on bf16 SDPA (this kernel is maskless/causal-only).
 
+#include "foxburrow/plan_dim.hpp"
+
 #include <torch/torch.h>
 
 namespace foxburrow {
@@ -87,8 +89,10 @@ sage_attn_fp8_lse(const torch::Tensor& q, const torch::Tensor& k, const torch::T
 // exact single-pass softmax per row -- no partial merge. Each 128-row query
 // block visits only the 64-row key blocks its rows' key sets touch. REQUIRES
 // sage_fp8_supported(): throws otherwise (the caller has a dense fallback).
+// The row counts are Dims (a plan trace's formulas, design B11); the frames and the window are plain.
 struct SageWindowSpec {
-    int64_t video_start, tokens_per_frame, num_frames, chunk, radius;
+    plan::Dim video_start, tokens_per_frame;
+    int64_t num_frames, chunk, radius;
 };
 torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q, const torch::Tensor& k,
                                        const torch::Tensor& v, const SageWindowSpec& spec,

@@ -1402,21 +1402,15 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // switch is on AND this DiT was equipped at load; the two disagreeing (a
     // cached module built before the switch flipped) runs dense, and says so.
     foxburrow::H3VdnCtx vdn;
-    vdn.enabled          = runtime_tuning().h3_vdn && dit && dit->has_vdn()
-                         && cur.lat_t >= runtime_tuning().h3_vdn_min_frames;
-    vdn.text_len         = pack.text_len.value();
-    vdn.video_start      = pack.video_start.value();
-    vdn.num_frames       = cur.lat_t;
-    vdn.tokens_per_frame = apf.frame_rows;
-    vdn.grid_h           = cur.lat_h / cfg.patch_h;
-    vdn.grid_w           = cur.lat_w / cfg.patch_w;
+    if (runtime_tuning().h3_vdn)
+        vdn = foxburrow::h3_vdn_context(pack, cfg, dit && dit->has_vdn(), runtime_tuning().h3_vdn_min_frames);
     vdn.profile          = runtime_tuning().h3_attn_profile;   // section attribution
     if (runtime_tuning().h3_vdn && !vdn.enabled)
         spdlog::warn("[minimax-h3] vdn requested but this DiT carries no branch weights — dense attention");
     if (vdn.enabled)
         spdlog::info("[minimax-h3] VDN hybrid attention ON: F={} L={} grid={}x{} window chunk={} radius={} text_rows={}",
-                     vdn.num_frames, vdn.tokens_per_frame, vdn.grid_h, vdn.grid_w,
-                     vdn.chunk, vdn.radius, vdn.text_len);
+                     vdn.num_frames, vdn.tokens_per_frame.value(), vdn.grid_h.value(), vdn.grid_w.value(),
+                     vdn.chunk, vdn.radius, vdn.text_len.value());
     foxburrow::H3VdnScope _vdnscope(&vdn);
 
     // Veda sparse attention (h3_veda.hpp). Armed for this denoise when the

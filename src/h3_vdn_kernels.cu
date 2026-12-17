@@ -453,15 +453,16 @@ TconvOut tconv_act2(const torch::Tensor& x, const torch::Tensor& w_tm,
     const int F = (int)xc.size(0), L = (int)xc.size(1), C = (int)xc.size(2);
     TORCH_CHECK(C == heads * head_dim, "tconv_act: C != heads*head_dim");
     TORCH_CHECK(want_feature || scale.defined(), "tconv_act: nothing to produce");
-    const auto shape = head_major ? std::vector<int64_t>{F, heads, L, head_dim}
-                                  : std::vector<int64_t>{(int64_t)F * L, heads, head_dim};
+    // (on Meta at the trace's Dims: L follows a plan's symbols, design B11)
+    const auto Fd = fb::dim(xc, 0), Ld = fb::dim(xc, 1);
+    const auto shape = head_major ? fb::Shape{Fd, heads, Ld, head_dim} : fb::Shape{Fd * Ld, heads, head_dim};
     TconvOut r;
-    if (want_feature) r.feature = torch::empty(shape, xc.options());
+    if (want_feature) r.feature = fb::empty(shape, xc.options());
     torch::Tensor sc;
     if (scale.defined()) {
         TORCH_CHECK(scale.numel() == (int64_t)F * L * heads, "tconv_act: scale must be [F*L, H]");
         sc = scale.to(torch::kFloat32).contiguous();
-        r.scaled = torch::empty(shape, xc.options());
+        r.scaled = fb::empty(shape, xc.options());
     }
     if (w_tm.defined()) TORCH_CHECK(w_tm.numel() == (int64_t)C * 5, "tconv_act: w_tm must be [C,5]");
     auto wc = w_tm.defined() ? w_tm.contiguous() : torch::Tensor{};
@@ -499,7 +500,7 @@ torch::Tensor epilogue(const torch::Tensor& readout, const torch::Tensor& norm_w
     auto gp = gate_pre.contiguous();
     TORCH_CHECK(gp.size(0) == (int64_t)F * L && gp.size(1) == (int64_t)H * d, "epilogue: gate_pre [F*L, H*d]");
     auto nw = norm_w.to(torch::kBFloat16).contiguous();
-    auto out = torch::empty({(int64_t)F * L, (int64_t)H * d}, r.options());
+    auto out = fb::empty({fb::dim(r, 0) * fb::dim(r, 2), fb::dim(r, 1) * fb::dim(r, 3)}, r.options());
     if (r.is_meta()) return out;   // (planning: the same tensors, no launch)
     const c10::cuda::CUDAGuard g(r.device());
     auto stream = at::cuda::getCurrentCUDAStream();

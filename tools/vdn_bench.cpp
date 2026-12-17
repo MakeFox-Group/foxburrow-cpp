@@ -45,8 +45,8 @@ namespace {
 // keys the mask admits (globals, anchors, the chunk window). Slow, obvious.
 torch::Tensor reference_window(const torch::Tensor& q, const torch::Tensor& k,
                                const torch::Tensor& v, const H3VdnCtx& ctx) {
-    const int64_t S = q.size(0), F = ctx.num_frames, L = ctx.tokens_per_frame;
-    const int64_t vs = ctx.video_start, ve = ctx.video_end();
+    const int64_t S = q.size(0), F = ctx.num_frames, L = ctx.tokens_per_frame.value();
+    const int64_t vs = ctx.video_start.value(), ve = ctx.video_end().value();
     auto qT = q.transpose(0, 1).unsqueeze(0).contiguous();
     auto kT = k.transpose(0, 1).unsqueeze(0).contiguous();
     auto vT = v.transpose(0, 1).unsqueeze(0).contiguous();
@@ -83,7 +83,7 @@ torch::Tensor reference_linear_readout(const H3VdnBranchImpl& br, const torch::T
                                        const torch::Tensor& k_raw_t, const torch::Tensor& v_raw_t,
                                        int64_t Fi, const H3VdnCtx& ctx,
                                        const std::vector<std::pair<int64_t, int64_t>>& inner_bounds) {
-    const int64_t L = ctx.tokens_per_frame, gh = ctx.grid_h, gw = ctx.grid_w;
+    const int64_t L = ctx.tokens_per_frame.value(), gh = ctx.grid_h.value(), gw = ctx.grid_w.value();
     const int64_t H = br.heads_, d = br.head_dim_, C = H * d, hidden = br.hidden_;
     const auto dt = xv.scalar_type();
     auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(xv.device());

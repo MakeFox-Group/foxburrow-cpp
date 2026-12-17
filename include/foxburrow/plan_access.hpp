@@ -33,6 +33,7 @@ Dim dim(const at::Tensor& t, std::int64_t i);
 Shape shape(const at::Tensor& t);
 Dim numel(const at::Tensor& t);
 Dim stride(const at::Tensor& t, std::int64_t i);
+Dim storage_offset(const at::Tensor& t);
 // A plain number; inside a trace it pins the template to this value (records the equality guard). For a
 // weight's or a layout's size this is a constant of the key, and the guard always holds.
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i);
@@ -63,6 +64,8 @@ at::Tensor expand(const at::Tensor& t, const Shape& sizes);
 at::Tensor unflatten(const at::Tensor& t, std::int64_t d, const Shape& sizes);
 at::Tensor repeat(const at::Tensor& t, const Shape& repeats);
 at::Tensor narrow(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& length);
+// A view at explicit sizes, strides and storage offset (all Dims: an overlapping window's formulas).
+at::Tensor as_strided(const at::Tensor& t, const Shape& sizes, const Shape& strides, const Dim& offset);
 at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& end, std::int64_t step = 1);
 at::Tensor empty(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor zeros(const Shape& sizes, const at::TensorOptions& options);

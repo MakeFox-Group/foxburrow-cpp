@@ -87,6 +87,11 @@ Dim stride(const at::Tensor& t, std::int64_t i) {
     return Dim(t.stride(i));
 }
 
+Dim storage_offset(const at::Tensor& t) {
+    if (auto* trace = PlanTrace::active()) return trace->layout_of(t).offset;
+    return Dim(t.storage_offset());
+}
+
 std::int64_t raw_size(const at::Tensor& t, std::int64_t i) { return dim(t, i).value(); }
 
 std::int64_t rank(const at::Tensor& t) { return t.dim(); }
@@ -184,6 +189,14 @@ at::Tensor narrow(const at::Tensor& t, std::int64_t d, const Dim& start, const D
     stash_bounds("aten::narrow", start, length);
     stash_bounds("aten::slice", start, start + length);
     return t.narrow(d, start.traced_value(), length.traced_value());
+}
+
+at::Tensor as_strided(const at::Tensor& t, const Shape& sizes, const Shape& strides, const Dim& offset) {
+    // (as_strided(self, size, stride, storage_offset): each argument's Dims by position)
+    stash_shape("aten::as_strided", sizes, 1);
+    stash_shape("aten::as_strided", strides, 2);
+    stash_dim("aten::as_strided", offset, 3);
+    return t.as_strided(traced_values(sizes), traced_values(strides), offset.traced_value());
 }
 
 at::Tensor slice(const at::Tensor& t, std::int64_t d, const Dim& start, const Dim& end, std::int64_t step) {

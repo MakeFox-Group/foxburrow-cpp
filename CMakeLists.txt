@@ -701,6 +701,7 @@ set(FB_PLAN_CHECKED_SOURCES
     src/inpaint_common.cpp
     src/regional.cpp
     src/h3_veda_plan.cpp
+    src/h3_vdn.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).

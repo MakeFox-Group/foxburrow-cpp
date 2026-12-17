@@ -311,8 +311,51 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     const bool planning = q_in.is_meta();
     auto* scope = planning ? MetaOperatorPlanningScope::current() : nullptr;
     TORCH_CHECK(!planning || scope, "sage_attn_fp8_vdn_window: metadata execution requires a native planning scope");
+    if (planning) {
+        // The plan (design B11): the same tensors at the trace's Dims, and the work in the dense kernel's unit
+        // (4 x heads x queries x keys x width) by each row's key set (the kernel's): a dense row (globals, both
+        // anchor frames, the tail; every row of two frames or fewer) reads every key; an inner frame's row
+        // reads the globals, both anchor frames and the tail, and the inner frames of its chunk window. The
+        // frames and the window are plain (the loop's structure), the rows formulas.
+        using foxburrow::plan::align_up;
+        using foxburrow::plan::ceildiv;
+        TORCH_CHECK(fb::rank(q_in) == 3, "sage_attn_fp8_vdn_window: [S,H,D] only");
+        const auto S = fb::dim(q_in, 0), h = fb::dim(q_in, 1), head_dim = fb::dim(q_in, 2);
+        const auto q = q_in.contiguous().unsqueeze(0), k = k_in.contiguous().unsqueeze(0), v = v_in.contiguous().unsqueeze(0);
+        const auto f32 = q.options().dtype(torch::kFloat32);
+        constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
+        const auto km = reduce_tensor(k, 1, Fp32Reduction::Mean);
+        const auto q_int8 = fb::empty({1, S, h, head_dim}, q.options().dtype(torch::kInt8));
+        const auto k_int8 = fb::empty({1, S, h, head_dim}, k.options().dtype(torch::kInt8));
+        const auto q_scale = fb::empty({1, h, ceildiv(S, BLKQ) * (BLKQ / WARPQ)}, f32);
+        const auto k_scale = fb::empty({1, h, ceildiv(S, BLKK)}, f32);
+        const auto v_tpp = fb::empty({1, head_dim, h, align_up(S, 64)}, v.options());
+        const auto v_fp8 = fb::empty({1, head_dim, h, align_up(S, 64)}, v.options().dtype(torch::kFloat8_e4m3fn));
+        const auto v_scale = fb::empty({1, h, head_dim}, f32);
+        auto o = fb::empty({1, S, h, head_dim}, q.options());
+        const auto L = spec.tokens_per_frame, video_start = spec.video_start;
+        const int64_t frames = spec.num_frames, chunk = std::max<int64_t>(1, spec.chunk);
+        const int64_t radius = std::max<int64_t>(0, spec.radius);
+        plan::Dim pairs = 0;
+        if (frames <= 2) {
+            pairs = S * S;
+        } else {
+            const auto dense_rows = video_start + L * 2 + (S - (video_start + L * frames));
+            // (the same rows are every inner row's shared keys)
+            int64_t window_frames = 0;
+            for (int64_t f = 1; f + 1 < frames; ++f) {
+                const int64_t c = f / chunk;
+                const int64_t lo = c >= radius ? (c - radius) * chunk : 0;
+                const int64_t hi = std::min<int64_t>((c + radius + 1) * chunk - 1, frames - 1);
+                window_frames += std::max<int64_t>(0, std::min<int64_t>(hi, frames - 2) - std::max<int64_t>(lo, 1) + 1);
+            }
+            pairs = dense_rows * S + L * dense_rows * (frames - 2) + L * L * window_frames;
+        }
+        fb::count_work(pairs * h * head_dim * 4, 6);
+        return o.squeeze(0);
+    }
     std::optional<c10::cuda::CUDAGuard> guard;
-    if (!planning) guard.emplace(v_in.device());
+    guard.emplace(v_in.device());
     // Token-major in and out: [S,H,D] IS the quantisers' NHD layout with B=1
     // (unsqueeze, no copy), and the attention kernel reads by stride, so the
     // three [S,H,D] -> [H,S,D] transposes the HND form needed (1.8 ms at 15 s)
@@ -328,10 +371,12 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     auto f32 = q.options().dtype(torch::kFloat32);
 
     VdnWindowParams w{};
-    w.video_start      = static_cast<uint32_t>(spec.video_start);
-    w.tokens_per_frame = static_cast<uint32_t>(spec.tokens_per_frame);
+    // (a run's Dims are plain numbers)
+    const int64_t video_start = spec.video_start.value(), tokens_per_frame = spec.tokens_per_frame.value();
+    w.video_start      = static_cast<uint32_t>(video_start);
+    w.tokens_per_frame = static_cast<uint32_t>(tokens_per_frame);
     w.num_frames       = static_cast<uint32_t>(spec.num_frames);
-    w.video_end        = static_cast<uint32_t>(spec.video_start + spec.num_frames * spec.tokens_per_frame);
+    w.video_end        = static_cast<uint32_t>(video_start + spec.num_frames * tokens_per_frame);
     w.chunk            = static_cast<uint32_t>(std::max<int64_t>(1, spec.chunk));
     w.radius           = static_cast<uint32_t>(std::max<int64_t>(0, spec.radius));
     TORCH_CHECK(w.video_end <= static_cast<uint32_t>(S), "sage_attn_fp8_vdn_window: video past S");
@@ -352,35 +397,6 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
     auto v_scale = torch::empty({1, h, head_dim}, f32);
     auto o = torch::empty(q.sizes(), q.options());
-    if (planning) {
-        // Work in the dense kernel's unit (4 x heads x queries x keys x width),
-        // by each row's key set (the kernel's): a dense row (globals, both
-        // anchor frames, the tail; every row of two frames or fewer) reads every
-        // key; an inner frame's row reads the globals, both anchor frames and
-        // the tail, and the inner frames of its chunk window.
-        const double L = static_cast<double>(w.tokens_per_frame);
-        const double total = static_cast<double>(S);
-        double pairs = 0;
-        if (w.num_frames <= 2) {
-            pairs = total * total;
-        } else {
-            const double dense_rows = static_cast<double>(w.video_start) + 2 * L + (total - static_cast<double>(w.video_end));
-            const double shared_keys = dense_rows;   // the same rows are every inner row's shared keys
-            pairs = dense_rows * total;
-            for (uint32_t f = 1; f + 1 < w.num_frames; ++f) {
-                const uint32_t c = f / w.chunk;
-                const uint32_t lo = c >= w.radius ? (c - w.radius) * w.chunk : 0u;
-                const uint32_t hi = std::min<uint32_t>((c + w.radius + 1) * w.chunk - 1, w.num_frames - 1);
-                const double inner = static_cast<double>(std::min<uint32_t>(hi, w.num_frames - 2)) -
-                                     static_cast<double>(std::max<uint32_t>(lo, 1u)) + 1;
-                pairs += L * (shared_keys + L * std::max(0.0, inner));
-            }
-        }
-        // (the window's parameters are contents: a constant of this trace, whose path is planned exactly)
-        fb::count_work(fb::Dim(static_cast<std::int64_t>(std::llround(
-            4.0 * static_cast<double>(h) * pairs * static_cast<double>(head_dim)))), 6);
-        return o.squeeze(0);
-    }
     quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
     quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
     transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);

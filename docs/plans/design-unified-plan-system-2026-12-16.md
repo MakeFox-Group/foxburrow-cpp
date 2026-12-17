@@ -9,6 +9,96 @@ made for this design is the H3 tiling the owner accepted for a visual A/B (Q-H, 
 6716034f); the trace capture used by the proofs (`plan_trace_dir`, §13.1) is an existing diagnostic, off in
 service. Every discovery is written into this file the moment it is made (owner, 2026-12-16).
 
+## TASK LIST: every task required to complete the current work (the ONE list)
+
+Rules for this list (owner, 2026-12-16):
+- "You keep ONE design plan file with ALL tasks required to complete the current work." This file is it.
+  No side files: every task, finding and discovery is here.
+- "_THE_ design file, the one you originally wrote before starting work, and each item you've completed must
+  be crossed off and each new discovery must be added when you find it." A task is crossed off (`- [x]`
+  with ~~text~~ and the commit) the moment it is done; a discovery is added here the moment it is made.
+- "Do not leave open items. If you find an issue or bug, stop everything and fix ALL issues before the next
+  build and tests." "Tests running while bugs exist are wasted." No build and no test while an unchecked
+  bug item exists.
+- "And do not bypass or work around issues; you must always be working FORWARD to the best possible
+  design." "You have to be building the PERFECT and BEST version of this." A degradation (exact-only, a
+  discarded template, a fallback) is a defect to fix, never "safe" or "accepted".
+- "They need to be targetted tests." Each fix is tested by a targeted set (tools/testset/target_*.ini); the
+  full canonical set runs only at milestones.
+- The design includes searching every bit of code for duplication and correcting it: each fix first finds
+  every other site of its pattern and converts all of them, reusing the existing mechanism.
+
+### Done today (crossed off)
+- [x] ~~SDXL VAE tile=0 template discards: scale-factor upsample traced as a constant; fb::interpolate with
+  {2H, 2W} Dims at every model-forward site (SDXL VAE, Flux2 x2, LTX TAE)~~ 8d38d78b; audited; targeted test
+  target_sdxl_vae.ini 12/12, no discards.
+- [x] ~~Upscaler plan builds 17-31 s (plan_tile_groups kept the whole last row)~~ d1560aa8.
+- [x] ~~PlanBook, detached composite builds, R4 replay diagnosis, audits' findings~~ (Build progress below).
+
+### The plan-system build
+- [ ] **P1** Every site of §0 onto plan_stage with a typed PlanKey, in §11's order (H3, SDXL, LTX,
+  MOSS/Anima, standalone models, training on the exact tier), each family's model code onto Dim as it moves.
+- [ ] **P2** §9 deletions.
+- [ ] **P3** Remaining work items 1-6 and 8-14 (section above "Contents"); item 7 is done. Each is crossed off
+  there and here when measured.
+
+### Known issues (each fixed before the next build)
+#### A. Templates the compiler rejects
+
+- [ ] **A1** H3 VAE decode: "R2: allocation 711 (7340032 bytes) made by aten::bmm inside aten::linear is no output's
+  storage". Reproduced by tools/testset/target_h3_vae.ini (2 jobs, 33 s). Site: minimax_h3_vae.cpp:489,
+  `x_embedder->forward(z.flatten(2).transpose(1, 2))`, a linear on a transposed (non-contiguous) [B, N, C]
+  input. LibTorch's linear sends it to matmul, which does not fold it into one mm but runs bmm on the
+  strided operand. The plan rules (plan_rules.cpp: linear, matmul, bmm) do not model that path's result.
+  FORWARD FIX: the rules follow LibTorch's own matmul decomposition (not a .contiguous() at the call
+  site, which would change the kernel and the output bits). Status: RESEARCH.
+
+#### B. Keys marked exact-only (each a lost template)
+
+- [ ] **B1** moss_pipeline.cpp:1995 "a MOSS init latent from a source picture". RESEARCH.
+- [ ] **B2** moss_pipeline.cpp:2398 "the MOSS decode's inpaint paste". RESEARCH.
+- [ ] **B3** anima_pipeline.cpp:1104 "an Anima init latent from a source picture". RESEARCH.
+- [ ] **B4** anima_pipeline.cpp:1263 "Anima regional prompting". RESEARCH.
+- [ ] **B5** anima_pipeline.cpp:1730 "the Anima decode's inpaint paste". RESEARCH.
+- [ ] **B6** cosmos_dit.cpp:245 "Anima regional cross-attention". RESEARCH.
+- [ ] **B7** pipeline.cpp:2608 "SDXL full-res inpaint paste-back reads the request's size". RESEARCH.
+- [ ] **B8** sdxl_resource_plan.cpp:289 "a non-contiguous SDXL VAE source". RESEARCH.
+- [ ] **B9** h3_resource_plan.cpp:149 "a non-contiguous H3 input". RESEARCH.
+- [ ] **B10** h3_resource_plan.cpp:679 "H3 attention profile or window simulation". RESEARCH.
+- [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention (an experiment)". RESEARCH.
+- [ ] **B12** h3_resource_plan.cpp:709 "H3 Veda sparse attention (data-dependent kernels)". RESEARCH.
+- [ ] **B13** ltx_resource_plan.cpp:146 and ltx_dit.cpp:1752 "LTX CUDA graph: the capture layout is the job's sizes".
+  RESEARCH.
+- [ ] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". RESEARCH.
+- [ ] **B15** attention_plan.cpp:586 "empty attention is planned with plain sizes". RESEARCH.
+
+#### C. The compiler accepts a wrong template silently
+
+- [ ] **C1** An allocation that follows the picture can be recorded as a constant (the SDXL VAE upsample's
+  scale-factor output, fixed in 8d38d78b) and is caught only by R4 at the next size. FORWARD FIX: the trace
+  knows when an operator whose inputs carry symbolic sizes produces an output with no symbolic size; that
+  is an unexplained shape, refused at trace time, so no such template is ever stored. RESEARCH.
+
+#### D. Items earlier audits "accepted" (each is a defect to fix)
+
+- [ ] **D1** Gpu::claim_tag_stage (gpu.cpp) still plans on the scheduler thread outside PlanNoTraceScope; tag
+  stages are placed outside the plan workers. RESEARCH.
+- [ ] **D2** A card the workers passed over (another job's reservation) offers no plans, so "won't fit" and the
+  reroute wait until it frees. RESEARCH.
+- [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. RESEARCH.
+- [ ] **D4** Composite give-up warning repeats once per job end; a key that moves faster than its build gets about
+  one build per job end. RESEARCH.
+- [ ] **D5** Books and the memo keep operator plans across a card reset. RESEARCH.
+- [ ] **D6** The templated tier under the scope answers only from the memo or a book, so a new size waits for a
+  worker build. RESEARCH (is a variant evaluation off the scheduler thread the forward design?).
+- [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. RESEARCH.
+- [ ] **D8** The tagger seat sweep costs about 2 s per seat sizing. RESEARCH.
+
+#### E. Other bugs in the burrow seen this session
+
+- [ ] **E1** H3 VDN planning bug (recorded earlier as out of scope). RESEARCH.
+- [ ] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). RESEARCH.
+
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
 (run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,
@@ -318,8 +408,8 @@ Owner's orders, 2026-12-16:
 - "Do not leave open items. If you find an issue or bug, stop everything and fix ALL issues before the next
   build and tests." "Tests running while bugs exist are wasted."
 - "And do not bypass or work around issues; you must always be working FORWARD to the best possible design."
-- "These rules must also go into the design file." The known-issue list these rules govern is
-  docs/plans/design-template-coverage-2026-12-16.md.
+- "These rules must also go into the design file." "You keep ONE design plan file with ALL tasks required to
+  complete the current work." The TASK LIST at the top of this file is that list.
 - On Q-H: "b is acceptable if visual testing shows no quality loss."
 - "Make sure the design file includes instructions on how to do these tests and what info is needed in the
   future when we add new model families." (§13.)
@@ -1097,9 +1187,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   sizes, and the stage is fb::exact_only ("a MOSS init latent from a source picture") just before them, so
   it is never templated. Not plan-traced: BiRefNet, training, and preprocessing resizes (would need the
   conversion if ever traced symbolically).
-- OPEN: a constant formula for an allocation that follows the picture is accepted silently and caught only
-  by R4 at the next size. Worth a compile-time check (a constant allocation whose operator's inputs are
-  symbolic), to be designed before building.
+- (Moved to the TASK LIST as C1.)
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

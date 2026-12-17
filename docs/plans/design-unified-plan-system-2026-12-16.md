@@ -146,9 +146,20 @@ Rules for this list (owner, 2026-12-16):
 - [x] **B1** moss_pipeline.cpp:1995 "a MOSS init latent from a source picture". WRITTEN f130dbe1.
 - [x] **B2** moss_pipeline.cpp:2398 "the MOSS decode's inpaint paste". WRITTEN 1ff5bdf7 + f130dbe1.
 - [x] **B3** anima_pipeline.cpp:1104 "an Anima init latent from a source picture". WRITTEN f130dbe1.
-- [ ] **B4** anima_pipeline.cpp:1263 "Anima regional prompting". RESEARCH.
+- [x] **B4** anima_pipeline.cpp:1263 "Anima regional prompting". WRITTEN db5ff3b1 (with B6).
+  ROOT CAUSE: build_region_masks took plain sizes and sliced each region's rectangle, the feather's radius
+  was ceil(3 * 0.12 * min(h, w)) in doubles, and RegionalAttnState held plain grid numbers; the key carried
+  the rectangles as reals. DESIGN: the masks are made at the latent's Dims; a rectangle is CONTENTS (row and
+  column comparisons fill the same 1s the slice filled, so no allocation follows a rectangle), the radius is
+  the exact integer formula min(ceildiv(9m, 25), m - 1) (proof in regional.cpp: 0.12f's error is < 1e-8 m and
+  9m/25 is an integer or >= 0.04 from the next one, so equal for m < 5e6), the kernel arange(2r+1) - r;
+  mask_for_seq_len/set_grid on Dims with the fallback's choices as guards. The key keeps only the structure
+  (region count, prompt indices, per-region negatives, base present); the base ratio is contents (the branch
+  runs whenever a base exists: base_ratio defaults to 0.2 when not > 0). The unused feather parameter is gone.
+  Reference behaviour: hako-mikan sd-webui-regional-prompter attention mode (per-region cross-attention
+  composited by masks), kept value for value.
 - [x] **B5** anima_pipeline.cpp:1730 "the Anima decode's inpaint paste". WRITTEN 1ff5bdf7 + f130dbe1.
-- [ ] **B6** cosmos_dit.cpp:245 "Anima regional cross-attention". RESEARCH (with B4).
+- [x] **B6** cosmos_dit.cpp:245 "Anima regional cross-attention". WRITTEN db5ff3b1 (see B4).
 - [x] **B7** pipeline.cpp:2608 "SDXL full-res inpaint paste-back reads the request's size". WRITTEN 09912ff0.
   ROOT CAUSE (B1-B3, B5, B7, one cause): every CPU-prepared picture (source, crop, masks) entered a trace
   through transfer_prepared_tensor, i.e. `.to(meta)` with plain sizes, and the paste box was plain integers,

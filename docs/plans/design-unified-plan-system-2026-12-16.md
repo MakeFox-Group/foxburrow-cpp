@@ -166,7 +166,12 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **D5** Books and the memo keep operator plans across a card reset. RESEARCH.
 - [ ] **D6** The templated tier under the scope answers only from the memo or a book, so a new size waits for a
   worker build. RESEARCH (is a variant evaluation off the scheduler thread the forward design?).
-- [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. RESEARCH.
+- [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. Research: no published floor (chaiNNer
+  pre-estimates a tile from VRAM since v0.14.0; auto_split implementations recurse into quadrants with a
+  32 px overlap). From the model: a tile t with halo p computes (t+2p)^2 for t^2; below t = p the memory
+  saved by all further halvings is at most (3/2)^2 while work grows from 9x without bound. WRITTEN 7d1af8f3:
+  halvings stop at tile_pad (1 px when the pad is 0). Behaviour: a card on which only a tile smaller than
+  the halo would fit no longer takes that upscale (told to the owner).
 - [ ] **D8** The tagger seat sweep costs about 2 s per seat sizing. Finding: the cost was on the scheduler
   thread: each load retry of an empty-held seat swept again only to notice a changed file by size, and a
   stale seat was sized in seat_tagger on that thread. WRITTEN 11780f63: the retry compares the source's
@@ -2285,3 +2290,7 @@ tier until the failure is understood and fixed.
 23. Meta vs device strides for convolution: https://github.com/reflopai/reflop/issues/123 ; FakeTensor
     memory estimation underestimates: https://arxiv.org/html/2602.17817v2 ;
     https://dev-discuss.pytorch.org/t/how-to-measure-memory-usage-from-your-model-without-running-it/2024
+24. Tiled upscaling practice (D7): chaiNNer v0.14.0 release notes (auto tile pre-estimated from VRAM),
+    https://newreleases.io/project/github/chaiNNer-org/chaiNNer/release/v0.14.0 ; chaiNNer auto_split
+    (issue 2715), https://www.github.com/chaiNNer-org/chaiNNer/issues/2715 ; recursive quadrant split with
+    overlap, https://huggingface.co/spaces/Deddy/Free_Image_Restoration/blob/main/utils/dataops.py

@@ -647,7 +647,7 @@ std::vector<StageResourcePlan> unbuilt(const PlanRequest& request, const std::st
         }
     }
     throw PlanNotBuilt("plan: " + request.key.op() + " is not built for these sizes on cuda " +
-                       std::to_string(request.key.cuda_index()));
+                       std::to_string(request.key.cuda_index()) + (unshared ? " (an unshared key)" : ""), unshared);
 }
 
 }  // namespace
@@ -819,6 +819,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
 
     std::optional<std::vector<StageResourcePlan>> answer;
     std::size_t answer_nonzero = 0;
+    bool answer_traced = false;   // (the memo's answer was a full trace's: PlanBook::Answer::traced)
     std::shared_ptr<const PlanVariant> used;
     std::size_t used_index = 0;
     Signature used_signature;
@@ -826,6 +827,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (auto memo = check_due ? std::nullopt : cache.memo(memo_key); memo && memo->generation == generation) {
         answer = std::move(memo->plans);
         answer_nonzero = memo->nonzero;
+        answer_traced = memo->traced;
     }
 
     if (PlanNoTraceScope::active()) {
@@ -966,7 +968,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     }
     if (used && request.memoize) cache.remember(memo_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");
-    return finished(request, std::move(*answer), AnswerKind{generation, false});
+    return finished(request, std::move(*answer), AnswerKind{generation, answer_traced && !used});
 }
 
 }  // namespace foxburrow::plan

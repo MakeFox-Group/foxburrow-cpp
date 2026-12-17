@@ -1396,7 +1396,7 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
     {
         std::lock_guard lock(plan_mu_);
         // (one build per composite key at a time; none past the row's limit until it is read)
-        if (plan_stop_ || detached_builds_.count(key) || composite_unshared_.count(key)) return;
+        if (plan_stop_ || detached_builds_.count(key)) return;
         if (const auto misses = composite_misses_.find(key);
             misses != composite_misses_.end() && misses->second >= kPlanReplayAttempts) return;
         PlanTask task;
@@ -1463,7 +1463,6 @@ void SchedulerDriver::plan_worker() {
                     return member->state() == StageState::Ready && owner && !terminal_job(owner);
                 });
             std::shared_ptr<PlanBook> book;
-            bool met_unshared = false;
             if (wanted) {
                 const auto started = std::chrono::steady_clock::now();
                 try {
@@ -1473,10 +1472,8 @@ void SchedulerDriver::plan_worker() {
                     // answer, which is its own cohort's trace only)
                     if (const auto built = task.stage->plan_book(cuda)) {
                         book = std::make_shared<PlanBook>();
-                        for (const auto& [memo_key, answer] : built->answers) {
-                            if (answer.unshared) met_unshared = true;
-                            else book->answers.emplace(memo_key, answer);
-                        }
+                        for (const auto& [memo_key, answer] : built->answers)
+                            if (!answer.unshared) book->answers.emplace(memo_key, answer);
                     }
                     spdlog::info("[plan-build] composite {} elapsed_ms={:.0f}", task.detached,
                                  std::chrono::duration<double, std::milli>(
@@ -1496,11 +1493,8 @@ void SchedulerDriver::plan_worker() {
             if (const auto entry = detached_builds_.find(key); entry != detached_builds_.end() &&
                 entry->second.task == task_id)
                 detached_builds_.erase(entry);
-            if (met_unshared && composite_unshared_.insert(key).second)
-                spdlog::warn("[plan-build] composite {}: its plans include a key never shared (each cohort traces "
-                             "its own), so it is never readable at placement; not built again (its cohort narrows)",
-                             key);
-            // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not)
+            // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not; said once
+            // as the row reaches its limit)
             if (wanted && ++composite_misses_[key] == kPlanReplayAttempts)
                 spdlog::warn("[plan-build] composite {}: built {} times without being read; not built again "
                              "until it is or a job ends (its cohort narrows)", key, kPlanReplayAttempts);
@@ -2662,7 +2656,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             if (stage->id() == original_stage->id()) {
                 const auto pooled_id = original_stage->id();
                 plans.ready = [this, pooled_id](int cuda) { return plan_built(pooled_id, cuda); };
-                plans.missed = [this, pooled_id](int cuda) { rebuild_plan(pooled_id, cuda); };
+                plans.missed = [this, pooled_id](int cuda, const PlanNotBuilt&) { rebuild_plan(pooled_id, cuda); };
                 plans.read = [this, pooled_id](int cuda) { read_plan(pooled_id, cuda); };
             } else {
                 std::vector<StageId> members;
@@ -2674,8 +2668,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // the last build on each card made answers what the plan cache no longer remembers)
                 const auto width = cohort_members.size();
                 adopt_composite_books(*stage, width);
-                plans.missed = [this, composite = stage, composite_inputs = inputs, cohort = cohort_members](int cuda) {
-                    build_detached(composite, composite_inputs, cuda, cohort);
+                // (a key unshared is never answered for a composite at placement: no build, the cohort narrows)
+                plans.missed = [this, composite = stage, composite_inputs = inputs,
+                                cohort = cohort_members](int cuda, const PlanNotBuilt& missing) {
+                    if (!missing.unshared) build_detached(composite, composite_inputs, cuda, cohort);
                 };
                 plans.read = [this, composite = stage, width](int cuda) {
                     read_detached(composite_key(*composite, cuda, width));

@@ -696,7 +696,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
         } catch (const PlanNotBuilt& missing) {
             spdlog::info("[placement] stage={} cuda={}: built plan not remembered, rebuilt by a plan worker: {}",
                          stage.id(), card.cuda_index(), missing.what());
-            plans.missed(card.cuda_index());
+            plans.missed(card.cuda_index(), missing);
             return {};
         }
     };

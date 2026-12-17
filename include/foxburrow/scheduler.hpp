@@ -183,7 +183,7 @@ void install_gpu_placement_preference(
 // Called from the placing thread and score_and_pick's helpers: the callbacks are thread-safe.
 struct PlacementPlans {
     std::function<bool(int cuda)> ready;
-    std::function<void(int cuda)> missed;
+    std::function<void(int cuda, const PlanNotBuilt& missing)> missed;
     std::function<void(int cuda)> read;
 };
 

@@ -220,7 +220,10 @@ private:
     bool previous_;
 };
 struct PlanNotBuilt : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    PlanNotBuilt(const std::string& what, bool unshared_key) : std::runtime_error(what), unshared(unshared_key) {}
+    // The key is unshared (each build traces its own): answered at placement only from the book of the build
+    // that traced it, never from another's (a composite, made anew each pass, has no build of its own there).
+    bool unshared = false;
 };
 
 // The answers one plan build received from plan_stage, by memo key (before each request's own finish): what a

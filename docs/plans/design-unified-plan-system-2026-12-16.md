@@ -1037,6 +1037,15 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     composite gets at most one build per job end and still recovers.
   - LOW: an exact-tier check mismatch records its fresh answer as unshared (no wasted rebuild).
   - NIT: stage.hpp includes <utility> for std::exchange.
+- AUDIT of adb28b1c: no CRITICAL or HIGH (the 6202e062 HIGH is verified fixed); 2 MEDIUM, 2 LOW. FIXES:
+  - MEDIUM: composite_unshared_ (op@cuda x width) was far coarser than a memo key: one cohort at one size
+    killed that width's batching on that card for the process. Removed. PlanNotBuilt now says whether the
+    missing key is unshared (unbuilt() knows it). The composite's `missed` builds nothing only for that
+    precise miss; the cohort narrows. PlacementPlans::missed now receives the PlanNotBuilt.
+  - MEDIUM: a memo-served templated answer was recorded as untraced even when the memo's was a trace, so the
+    book refused what the memo reads. Now it records memo->traced (and untraced for a variant's answer).
+  - ACCEPTED LOW: while a composite stays given up, the warning repeats once per job end (bounded); job end
+    also lowers counts below the limit, so a fast-moving key gets about one build per job end.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

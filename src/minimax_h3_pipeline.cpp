@@ -1430,13 +1430,8 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
         // running it dense would be a different model under the same name.
         if (!foxburrow::sage_fp8_supported(device_))
             throw std::runtime_error("h3: model '" + req.model + "' runs Veda sparse attention, which this card cannot (no fp8 tensor cores)");
-        foxburrow::H3VedaGeometry vg;
-        vg.seq_len = pack.total.value(); vg.text_len = pack.text_len.value();
-        vg.cond_rows = (pack.cond_rows - pack.ref_rows).value();
-        vg.video_start = pack.video_start.value(); vg.lat_t = cur.lat_t;
-        vg.grid_h = cur.lat_h / cfg.patch_h; vg.grid_w = cur.lat_w / cfg.patch_w;
         const auto line = foxburrow::h3_veda_prepare(veda, foxburrow::h3_dir() / runtime_tuning().h3_veda_predictor,
-            vg, cfg.num_heads, cfg.head_dim, cfg.num_layers, device_);
+            foxburrow::h3_veda_geometry(pack, cfg), cfg.num_heads, cfg.head_dim, cfg.num_layers, device_);
         veda.profile = runtime_tuning().h3_attn_profile;
         spdlog::info("[minimax-h3] Veda sparse attention ON for model '{}': {} video tokens, {}",
                      req.model, pack.video_rows.value(), line);

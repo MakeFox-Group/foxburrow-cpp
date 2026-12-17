@@ -127,7 +127,7 @@ public:
     // right after patchify (Anima/Cosmos: AnimaDiTImpl::forward). mask_for_seq_len uses it to
     // resize region_masks to the EXACT grid: the cross-attn only sees a scalar seq_len, and a
     // NON-square grid (e.g. 6×23 = 138) can't be recovered from that scalar by uniform-downscale
-    // guessing. 0 ⇒ not published (e.g. SDXL) → fall back to the square-ish k-heuristic.
+    // guessing. Not published (grid_published false: SDXL) → the square-ish k-heuristic.
     plan::Dim grid_h, grid_w;
     bool grid_published = false;
     void set_grid(const plan::Dim& h, const plan::Dim& w) { grid_h = h; grid_w = w; grid_published = true; }
@@ -138,7 +138,7 @@ public:
     torch::Tensor mask_for_seq_len(const plan::Dim& seq_len);
 
 private:
-    struct CachedMask { int64_t seq_len; torch::Tensor mask; };
+    struct CachedMask { plan::Dim seq_len; torch::Tensor mask; };
     std::vector<CachedMask> cache_;
     // Identity of the region_masks the cache_ entries were derived from. When
     // region_masks is reassigned (e.g. a hires pass rebuilds it at a new resolution),

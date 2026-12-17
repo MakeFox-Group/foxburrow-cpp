@@ -276,16 +276,19 @@ RegionalPromptResult parse_regional_prompt(const std::string& positive,
 
 // Separable Gaussian blur over H,W of a [N,1,H,W] mask (each region blurred independently),
 // replicate-padded so edge regions keep their weight. sigma is in latent units.
+namespace {
 // The feather: sigma = kRegionFeather * min(h, w), radius = min(ceil(3 sigma), min(h, w) - 1). With the float
-// 0.12f in double arithmetic, ceil(3 sigma) equals ceil(9m/25) for every side m: the float's error is below
-// 1e-8 m, and 9m/25 is either an integer (where the double falls just under it and ceil returns it) or at
-// least 0.04 under the next one. So the radius is an exact formula of the sides, and the pads and kernel that
-// depend on it follow a plan's symbols.
+// 0.12f in double arithmetic, ceil(3 sigma) equals ceil(9m/25) for every side m below 4,971,039 (checked
+// exhaustively; latent sides are below 2^14): the float's error is about 8e-9 m, and 9m/25 is either an
+// integer (where the double falls just under it and ceil returns it) or at least 0.04 under the next one.
+// So the radius is an exact formula of the sides, and the pads and kernel that depend on it follow a plan's
+// symbols.
 constexpr float kRegionFeather = 0.12f;
 plan::Dim region_feather_radius(const plan::Dim& h, const plan::Dim& w) {
     const auto m = plan::min(h, w);
     return plan::min(plan::ceildiv(m * 9, 25), m - 1);
 }
+}  // namespace
 
 static torch::Tensor gaussian_blur_hw(const torch::Tensor& m, const plan::Dim& radius, double sigma) {
     if (radius < plan::Dim(1) || sigma <= 0.0) return m;
@@ -355,16 +358,16 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(const plan::Dim& seq_len) {
     // would otherwise return a stale mask.
     const void* cur = region_masks.defined() ? static_cast<const void*>(region_masks.unsafeGetTensorImpl()) : nullptr;
     if (cur != cache_basis_) { cache_.clear(); cache_basis_ = cur; }
-    // (keyed by the number: within one forward each length has one shape, as the guards below fix it)
+    // (a hit compares the Dims: inside a plan's trace two lengths equal at this size are equal by a guard)
     const auto length = seq_len.scalar().as_scalar_argument();
-    for (const auto& c : cache_) if (c.seq_len == length) return c.mask;
+    for (const auto& c : cache_) if (c.seq_len == seq_len) return c.mask;
 
     TORCH_CHECK(region_masks.defined(), "RegionalAttnState: region_masks not set");
     const auto full_h = fb::dim(region_masks, 2);
     const auto full_w = fb::dim(region_masks, 3);
 
     if (seq_len == full_h * full_w) {
-        cache_.push_back({length, region_masks});
+        cache_.push_back({seq_len, region_masks});
         return region_masks;
     }
 
@@ -401,7 +404,7 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(const plan::Dim& seq_len) {
     auto s = (resized.device().is_cpu() ? resized.sum(0, true) : reduce_tensor(resized.contiguous(), 0, Fp32Reduction::Sum, true)).clamp_min(1e-8);
     resized = resized / s;
 
-    cache_.push_back({length, resized});
+    cache_.push_back({seq_len, resized});
     return resized;
 }
 

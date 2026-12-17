@@ -402,8 +402,32 @@ torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q_in, const torch::Tensor&
     const bool planning = q_in.is_meta();
     auto* scope = planning ? MetaOperatorPlanningScope::current() : nullptr;
     TORCH_CHECK(!planning || scope, "sage_attn_fp8_veda: metadata execution requires a native planning scope");
+    if (planning) {
+        // The plan (design B12): the same tensors at the trace's Dims (the tile count N and the list width
+        // follow the planner's derived symbols), and the work in the dense kernel's unit (4 x heads x queries
+        // x keys x width): a video query tile reads its listed tiles and the global ones, a global query tile
+        // reads everything. The video tile count is the tile lists' second size.
+        TORCH_CHECK(fb::rank(q_in) == 3, "sage_attn_fp8_veda: [N,H,D] only");
+        const auto S = fb::dim(q_in, 0), h = fb::dim(q_in, 1), head_dim = fb::dim(q_in, 2);
+        const auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
+        const auto f32 = q.options().dtype(torch::kFloat32);
+        constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
+        const auto km = reduce_tensor(k.unsqueeze(0), 1, Fp32Reduction::Mean);
+        const auto q_int8 = fb::empty({1, S, h, head_dim}, q.options().dtype(torch::kInt8));
+        const auto k_int8 = fb::empty({1, S, h, head_dim}, k.options().dtype(torch::kInt8));
+        const auto q_scale = fb::empty({1, h, plan::floordiv(S, BLKQ) * (BLKQ / WARPQ)}, f32);
+        const auto k_scale = fb::empty({1, h, plan::floordiv(S, BLKK)}, f32);
+        const auto v_tpp = fb::empty({1, head_dim, h, S}, v.options());
+        const auto v_fp8 = fb::empty({1, head_dim, h, S}, v.options().dtype(torch::kFloat8_e4m3fn));
+        const auto v_scale = fb::empty({1, h, head_dim}, f32);
+        auto o = fb::empty({1, S, h, head_dim}, q.options());
+        const auto tiles = plan::floordiv(S, 128), video = fb::dim(tile_index, 1), listed = fb::dim(tile_index, 2);
+        const auto pairs = video * (listed + (tiles - video)) + (tiles - video) * tiles;
+        fb::count_work(pairs * h * head_dim * (4 * 128 * 128), 6);
+        return o.squeeze(0);
+    }
     std::optional<c10::cuda::CUDAGuard> guard;
-    if (!planning) guard.emplace(v_in.device());
+    guard.emplace(v_in.device());
     // Tile-ordered [N,H,D] IS the quantisers' NHD layout with B=1.
     constexpr int kTensorLayout = 0;   // NHD
     TORCH_CHECK(q_in.dim() == 3, "sage_attn_fp8_veda: [N,H,D] only");
@@ -432,18 +456,6 @@ torch::Tensor sage_attn_fp8_veda(const torch::Tensor& q_in, const torch::Tensor&
     auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
     auto v_scale = torch::empty({1, h, head_dim}, f32);
     auto o = torch::empty(q.sizes(), q.options());
-    if (planning) {
-        // Work in the dense kernel's unit (4 x heads x queries x keys x width):
-        // a video query tile reads its listed tiles and the global ones, a
-        // global query tile reads everything.
-        const double tiles = static_cast<double>(S / 128), video = static_cast<double>(num_video_tiles);
-        const double listed = static_cast<double>(tile_index.size(2));
-        const double pairs = video * (listed + (tiles - video)) + (tiles - video) * tiles;
-        // (the tile lists are contents: a constant of this trace, whose path is planned exactly)
-        fb::count_work(fb::Dim(static_cast<std::int64_t>(std::llround(
-            4.0 * static_cast<double>(h) * pairs * 128.0 * 128.0 * static_cast<double>(head_dim)))), 6);
-        return o.squeeze(0);
-    }
     quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
     quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
     transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);

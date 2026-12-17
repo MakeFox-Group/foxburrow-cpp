@@ -37,6 +37,8 @@
 // dense kernel would consume.
 #pragma once
 
+#include "foxburrow/plan_dim.hpp"
+
 #include <torch/torch.h>
 
 #include <array>
@@ -157,6 +159,26 @@ struct VedaTileLayout {
     std::vector<int32_t> host_valid_count;   // valid_count on the host (selection widths)
 };
 
+// The selection's blocks of a layout (selection.py): the generated block first (the kernel's first list
+// segment), then the references' when they are tiled. A block's list width is every key tile with a real
+// row when its budget keeps all, else the budget's k_hi.
+struct VedaSelectionBlock { int64_t start, stop; const VedaBudget* budget; int64_t real_tokens; };
+std::vector<VedaSelectionBlock> veda_selection_blocks(const VedaTileLayout& layout, const VedaBudget& generated,
+                                                      const VedaBudget& reference);
+int64_t veda_block_width(const VedaSelectionBlock& block, const VedaTileLayout& layout);
+
+// A plan's view of one tile shape's layout (design B12): the counts are Dims (the planner's derived symbols,
+// computed per job by veda_numbers), the two flags structure. Every tensor of the sparse path is a formula of
+// these.
+struct VedaPlannedLayout {
+    plan::Dim n_video, n_ref, n_global, seq_len;
+    bool padding = false;               // some video tile has padding slots (pad_count_f exists)
+    bool empty = false;                 // some video tile has no real row (video_ok_f exists)
+    std::vector<plan::Dim> widths;      // per selection block, generated first
+    plan::Dim n_tiles() const { return n_video + n_global; }
+    plan::Dim num_slots() const { return n_tiles() * kVedaTile; }
+};
+
 // `spans`: the tiled spans in packed order, each with its tile shape; the LAST
 // one is the target. Throws std::invalid_argument on overlap or overrun.
 VedaTileLayout veda_build_layout(const std::vector<std::pair<VedaSpan, VedaTileShape>>& spans,
@@ -232,6 +254,10 @@ struct H3VedaCtx {
     // Share of full-attention work actually done, 0 when nothing ran.
     double compute_fraction() const;
 
+    // In a plan's trace (Meta): each tile shape's layout as the planner's Dims, set before h3_veda_prepare.
+    std::map<std::tuple<int64_t, int64_t, int64_t>, VedaPlannedLayout> planned;
+    const VedaPlannedLayout& planned_for(const VedaTileShape& shape) const;
+
     // Caches, per geometry.
     struct HeadGroup { VedaTileShape shape; torch::Tensor heads; int64_t count = 0; };
     std::map<std::tuple<int64_t, int64_t, int64_t>, VedaTileLayout> layouts;
@@ -259,6 +285,34 @@ struct H3VedaGeometry {
     int64_t video_start = 0;   // first row of the target video (the last segment)
     int64_t lat_t = 0, grid_h = 0, grid_w = 0;   // target token grid
 };
+
+// A job's Veda numbers (design B12), computed by the run's own functions (h3_veda_prepare's choice, the
+// layouts, the selection widths): the chosen plan and the flags are a plan key's structure, the counts and
+// widths its derived symbols. One entry per tile shape the plan uses, in VedaTileShape order.
+struct VedaShapeNumbers {
+    VedaTileShape shape;
+    int64_t n_video = 0, n_ref = 0, n_global = 0;
+    bool padding = false, empty = false;
+    std::vector<int64_t> widths;
+};
+struct VedaNumbers {
+    std::string plan;
+    std::vector<VedaShapeNumbers> shapes;
+};
+VedaNumbers veda_numbers(const std::filesystem::path& predictor, const H3VedaGeometry& geometry, int heads,
+                         int64_t head_dim, int layers);
+
+// The plan of one Veda attention call (h3_veda_plan.cpp): every tensor the real call makes, at the planned
+// layout's Dims, in the same order. q is a Meta tensor [S, H, D].
+torch::Tensor veda_attention_plan(const torch::Tensor& q, H3VedaCtx& ctx);
+// The layout's device tensors on Meta at the planned Dims, in veda_build_layout's order.
+VedaTileLayout veda_meta_layout(const VedaPlannedLayout& planned, torch::Device device);
+
+struct MinimaxH3Pack;
+struct MinimaxH3Config;
+// The geometry of a pack built at plain sizes (a job's, or the planner's at the job's): the target video is
+// the pack's last segment, its token grid the latent's over the patch.
+H3VedaGeometry h3_veda_geometry(const MinimaxH3Pack& pack, const MinimaxH3Config& config);
 
 // Arms `ctx` for one denoise: loads the predictor onto `device`, checks it
 // against the DiT (heads, head_dim, layers), lays out the spans and picks the

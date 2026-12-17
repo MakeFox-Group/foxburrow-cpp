@@ -571,6 +571,7 @@ add_library(foxburrow_core STATIC
     src/h3_vdn.cpp
     src/h3_vdn_kernels.cu
     src/h3_veda.cpp
+    src/h3_veda_plan.cpp
     src/h3_latent_upscaler.cpp
     src/ltx_latent_upsampler.cpp
     src/minimax_h3_vae.cpp
@@ -699,6 +700,7 @@ set(FB_PLAN_CHECKED_SOURCES
     src/upscaler_cache.cpp
     src/inpaint_common.cpp
     src/regional.cpp
+    src/h3_veda_plan.cpp
 )
 # Headers whose inline code is on the traced path, checked through every checked source that includes them
 # (their paths, as a regex, for clang-query's isExpansionInFileMatching; a dependency of every stamp).

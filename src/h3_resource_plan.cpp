@@ -19,6 +19,7 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/fbcache.hpp"
 #include "foxburrow/h3_vdn.hpp"
+#include "foxburrow/h3_veda.hpp"
 #include "foxburrow/prepared_generate_model.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/size_class.hpp"
@@ -550,6 +551,44 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     const auto condition_sizes = request.tensor("condition", condition_like);
     const auto keyframes = h3_keyframe_frames(req, geometry.frames);
     key.flag("init_image", !req.init_image.empty()).flag("end_image", !req.end_image.empty());
+    // Veda (design B12): its plan and layout numbers, computed per job by the run's own functions from the
+    // pass's pack at the job's sizes (the trace builds the same pack at the symbols). The chosen plan and the
+    // flags are structure; the tile counts and list widths are derived symbols.
+    struct VedaShapeSymbols {
+        VedaTileShape shape;
+        plan::PlanSize n_video, n_ref, n_global;
+        bool padding, empty;
+        std::vector<plan::PlanSize> widths;
+    };
+    std::vector<VedaShapeSymbols> veda_symbols;
+    H3VedaGeometry veda_geometry;
+    if (veda_on) {
+        const auto plain_grids = [](const std::vector<std::array<plan::PlanSize, 2>>& refs) {
+            std::vector<std::array<plan::Dim, 2>> out;
+            for (const auto& r : refs) out.push_back({r[0].value, r[1].value});
+            return out;
+        };
+        std::vector<plan::Dim> plain_ends;
+        for (const auto& e : run_ends) plain_ends.push_back(e.value);
+        const auto plain = MinimaxH3Pack::build(config, cpu.text->tags, tokens.value, latent_sizes[2].value,
+                                                latent_sizes[3].value, latent_sizes[4].value, audio_sizes[3].value,
+                                                keyframes, geometry.frames, meta, plain_grids(pass_refs), plain_ends);
+        veda_geometry = h3_veda_geometry(plain, config);
+        const auto numbers = veda_numbers(h3_dir() / tuning.h3_veda_predictor, veda_geometry, config.num_heads,
+                                          config.head_dim, config.num_layers);
+        key.choice("veda.plan", numbers.plan).count("veda.shapes", static_cast<std::int64_t>(numbers.shapes.size()));
+        for (const auto& entry : numbers.shapes) {
+            const auto name = "veda." + entry.shape.str();
+            key.flag(name + ".padding", entry.padding).flag(name + ".empty", entry.empty)
+               .count(name + ".blocks", static_cast<std::int64_t>(entry.widths.size()));
+            VedaShapeSymbols declared{entry.shape, request.size(name + ".n_video", entry.n_video),
+                                      request.size(name + ".n_ref", entry.n_ref),
+                                      request.size(name + ".n_global", entry.n_global), entry.padding, entry.empty, {}};
+            for (std::size_t b = 0; b < entry.widths.size(); ++b)
+                declared.widths.push_back(request.size(name + ".width." + std::to_string(b), entry.widths[b]));
+            veda_symbols.push_back(std::move(declared));
+        }
+    }
     request.alignment = 512;
     request.graph_pool = true;
 
@@ -699,17 +738,23 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                 video = noise * sigmas.front() + upscaled * (1.0 - sigmas.front());
             }
             // Veda sparse attention, under the pipeline's own conditions (minimax_h3_pipeline.cpp): the
-            // predictor's device copy and every tensor of the sparse path are part of this trace. Its sparse
-            // kernels are data-dependent: the exact tier (design Q-E).
+            // predictor's device copy and every tensor of the sparse path are part of this trace, at the
+            // planner's derived symbols (design B12; the plan's choice is the key's).
             H3VedaCtx veda;
             if (veda_on) {
-                fb::exact_only("H3 Veda sparse attention (data-dependent kernels)");
-                H3VedaGeometry vg;
-                vg.seq_len = pack.total.value(); vg.text_len = pack.text_len.value();
-                vg.cond_rows = (pack.cond_rows - pack.ref_rows).value();
-                vg.video_start = pack.video_start.value(); vg.lat_t = grid.lat_t;
-                vg.grid_h = grid.lat_h / config.patch_h; vg.grid_w = grid.lat_w / config.patch_w;
-                (void)h3_veda_prepare(veda, h3_dir() / tuning.h3_veda_predictor, vg,
+                for (const auto& declared : veda_symbols) {
+                    VedaPlannedLayout planned;
+                    planned.n_video = declared.n_video.in(symbols);
+                    planned.n_ref = declared.n_ref.in(symbols);
+                    planned.n_global = declared.n_global.in(symbols);
+                    planned.seq_len = pack.total;
+                    planned.padding = declared.padding;
+                    planned.empty = declared.empty;
+                    for (const auto& width : declared.widths) planned.widths.push_back(width.in(symbols));
+                    veda.planned.emplace(std::make_tuple(declared.shape.t, declared.shape.h, declared.shape.w),
+                                         std::move(planned));
+                }
+                (void)h3_veda_prepare(veda, h3_dir() / tuning.h3_veda_predictor, veda_geometry,
                                       config.num_heads, config.head_dim, config.num_layers, meta);
             }
             H3VedaScope veda_scope(&veda);

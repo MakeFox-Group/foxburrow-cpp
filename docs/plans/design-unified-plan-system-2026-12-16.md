@@ -1918,8 +1918,12 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    the read plan_size_check refuses in src/ and so the one it could miss) records neither guard nor formula; the
    template traced at n = 6 applies at n = 40 with the number frozen, R3 asks that binding verified (outside the
    verified range), and R4's comparison against the n = 40 trace finds the frozen bytes under the real ones. The
-   accessor's read is the positive control (R4 finds nothing). PASSED (8 safety checks, 0 failures). Item 13
-   closed.
+   accessor's read is the positive control (R4 finds nothing). PASSED (8 safety checks, 0 failures).
+   AUDIT 54 (Sonnet): R4 is one-directional by design (an answer over the trace's by up to 32 MiB is accepted,
+   being safe), so the case now runs both directions (7a84ce4c): traced at 6 and asked 40, R4 refuses; traced at
+   40 and asked 6, R4 accepts the safe over-answer; asked 64, past every verified value, R3's range rule traces
+   it in full and R4 refuses the frozen number there. So an unchecked read can over-reserve below its traced
+   value and is caught at the first binding above it. PASSED (0 failures). Item 13 closed.
 14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
    §5.6) and the AST check's accessor list run over today's src/ (how many reads it flags, which files the
    exclusion list needs).

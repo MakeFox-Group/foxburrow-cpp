@@ -865,6 +865,15 @@ Rules for this list (owner, 2026-12-16):
   the bindings and checks their count; no bounds check per node; no atom pass over the atom-free guards.
   Kept: the info line for an over-bar evaluation whatever the request (the tagger's evaluations are 0.1 ms;
   one over the bar is worth seeing).
+  ROUND 15 (build 1ea7b884; 8 SDXL 1/1, LTX a, b 1/1; 0 errors, discards): SDXL denoise_base p50 2.65 ms
+  (3.31), p99 8.47; values_guards 0.39 (0.56); hires p50 1.45 (UNDER). LTX text MEASURED: p50 4.14, p99 8.35
+  (two evaluations, one a card), replay 5.05 for the same 33,848 operations. FINDING: the slow SDXL answers
+  are all the 1024x1024 jobs (4.3-8.5 ms; every other size 2.1-2.2): the size most variants exist for, so
+  likely several variants tried before the one that applies, each failing late (the uses phase: "operator
+  chooses kernel"). The log line now names the answering variant's position (variant=i/n) to prove it.
+  IN CODE (round 16): Gemma3's period repeat holds its sliding layers as a repeat of their own (d25a7432),
+  so a sliding layer's pass is reusable as soon as the allocator repeats from one layer to the next, not
+  only from one whole period to the next (LTX text ran 5 of 8 periods in full).
 
 #### B. Keys marked exact-only (each a lost template)
 

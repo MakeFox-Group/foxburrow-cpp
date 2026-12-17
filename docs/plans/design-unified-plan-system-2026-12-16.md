@@ -415,7 +415,15 @@ Rules for this list (owner, 2026-12-16):
   adjacent ones replaced in place by B, apart ones B first then the unnamed dimensions; a mask, its size the
   data's, unsupported; a None item has no layout slot), and repeat_interleave (integer repeats: dim's size
   times r, or the flattened numel times r with no dim; a tensor of repeats only with output_size; a 0-d tensor
-  along a dim unsupported). The MOSS repeat discards: investigating.
+  along a dim unsupported). The MOSS repeat discards: the recorder (plan_access.cpp plan_repeat) skips once
+  two passes in a row leave the Meta pool as they found it, but the compiler (plan_template.cpp decide) needs
+  a middle of at least two passes with identical tokens (each allocation's formula, each free's reference,
+  each operator's geometry) after at most four head passes, and refuses a skipped loop whose bodies serve
+  only its recorded passes. The two criteria can disagree (flux2 resnet conv1 reads its input on demand:
+  a pass may free what an earlier pass made). WRITTEN: the refusal names its cause: with no middle, which
+  recorded passes repeat their predecessor and the record where the first that does not parts from it; when
+  pinned, the free that pinned it (its maker, the pass it was made in and freed in, which rule). The next
+  run says which, and the fix follows from it.
 
 #### B. Keys marked exact-only (each a lost template)
 

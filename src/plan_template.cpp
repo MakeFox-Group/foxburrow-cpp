@@ -191,6 +191,7 @@ struct LoopDecision {
     bool middle = false;
     bool pinned = false;          // valid for its traced count only
     std::int64_t lo = 0;          // with a middle: the least count it serves
+    std::string why;              // with no middle: where the passes differ (the refusal names it)
 };
 
 class Compiler {
@@ -338,11 +339,31 @@ private:
     }
 
     // Tokens of a list, for comparing passes (nested loops encoded pass by pass).
-    void encode(const RawList& list, Chain& chain, std::vector<std::int64_t>& out) {
+    // (an allocation's maker, for a refusal's words)
+    std::string maker_of(std::uint32_t a) const {
+        const auto& allocation = trace_.allocations().at(a);
+        std::string out = allocation.maker < trace_.names().size() ? trace_.names()[allocation.maker] : "?";
+        if (allocation.use >= 0) out += "/" + trace_.uses()[allocation.use].kind;
+        return out;
+    }
+
+    // `marks` (when given): where each of the list's own records begins in `out`, and what it is.
+    void encode(const RawList& list, Chain& chain, std::vector<std::int64_t>& out,
+                std::vector<std::pair<std::size_t, std::string>>* marks = nullptr) {
         const auto& allocations = trace_.allocations();
         std::uint32_t loop_ordinal = 0;
         for (std::size_t i = 0; i < list.size(); ++i) {
             const auto& item = list[i];
+            if (marks) {
+                std::string what;
+                switch (item.kind) {
+                    case RawItem::Kind::Alloc: what = "allocation by " + maker_of(item.id); break;
+                    case RawItem::Kind::Free: what = "free of " + maker_of(item.id); break;
+                    case RawItem::Kind::Use: what = "operator " + trace_.uses().at(item.id).kind; break;
+                    case RawItem::Kind::Loop: what = "repeat " + trace_.repeats()[loops_[item.id].repeat].name; break;
+                }
+                marks->emplace_back(out.size(), std::move(what));
+            }
             switch (item.kind) {
                 case RawItem::Kind::Alloc: {
                     const auto& a = allocations.at(item.id);
@@ -426,9 +447,17 @@ private:
     struct Bounds {
         bool pinned = false;     // its traced count only
         std::int64_t lo = 0;     // the least count its bodies serve
+        std::string why;         // the first free that pinned it (the refusal names it)
     };
     std::map<std::vector<std::uint32_t>, Bounds> bounds_;
     Bounds& bounds_of(std::uint32_t loop) { return bounds_[loop_position_.at(loop)]; }
+    void pin(std::uint32_t loop, std::uint32_t a, std::int64_t made, std::int64_t freed, const char* how) {
+        auto& b = bounds_of(loop);
+        if (!b.pinned)
+            b.why = "the free of " + maker_of(a) + " (made in pass " + std::to_string(made) + ", freed in pass " +
+                    std::to_string(freed) + "): " + how;
+        b.pinned = true;
+    }
 
     // Every free of the trace (every raw pass, not only the compiled ones), as compile_list will emit it.
     void bound_list(const RawList& list, Chain& chain) {
@@ -482,10 +511,11 @@ private:
                 const auto q = chain[i].pass, target = pos.chain[i].pass;
                 if (q >= n - t) {
                     const auto m = q - (n - t);
-                    if (target < h) bounds_of(loop).pinned = true;
+                    if (target < h) pin(loop, a, target, q, "a tail pass freeing a head pass's allocation");
                     else if (target < n - t) bounds_of(loop).lo = std::max(bounds_of(loop).lo, h + t + back - m);
                 } else if (q >= h && target < h && n - t - h <= back) {
-                    bounds_of(loop).pinned = true;
+                    pin(loop, a, target, q, "a middle pass freeing a head pass's allocation, at a distance the "
+                                            "middle passes never freed each other's");
                 }
             }
             ++i;
@@ -496,7 +526,8 @@ private:
             const auto& level = pos.chain[i];
             const auto& d = decisions_.at(level.loop);
             const auto n = static_cast<std::int64_t>(loops_[level.loop].passes.size());
-            if (d.middle && level.pass >= d.head && n - 1 - level.pass >= d.tail) bounds_of(level.loop).pinned = true;
+            if (d.middle && level.pass >= d.head && n - 1 - level.pass >= d.tail)
+                pin(level.loop, a, level.pass, -1, "a middle pass's allocation freed from outside its loop");
         }
     }
 
@@ -504,6 +535,7 @@ private:
         const auto& loop = loops_[loop_id];
         const auto n = static_cast<std::int64_t>(loop.passes.size());
         std::vector<std::vector<std::int64_t>> tokens(static_cast<std::size_t>(n));
+        std::vector<std::vector<std::pair<std::size_t, std::string>>> marks(static_cast<std::size_t>(n));
         auto chain = chain_of_loop(loop_id);
         const auto ordinal_here = [&]() -> std::uint32_t {
             // this loop's ordinal in its parent list
@@ -518,7 +550,8 @@ private:
         }();
         for (std::int64_t p = 0; p < n; ++p) {
             chain.push_back({loop_id, p, ordinal_here});
-            encode(loop.passes[static_cast<std::size_t>(p)], chain, tokens[static_cast<std::size_t>(p)]);
+            encode(loop.passes[static_cast<std::size_t>(p)], chain, tokens[static_cast<std::size_t>(p)],
+                   &marks[static_cast<std::size_t>(p)]);
             chain.pop_back();
         }
         LoopDecision best;
@@ -533,8 +566,35 @@ private:
                 for (auto p = h + 1; p < n - t && same; ++p) same = tokens[p] == tokens[h];
                 if (!same) continue;
                 // (at least two middle passes, as the trace had; bound_free raises it for the references)
-                best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false, h + t + 2};
+                best = LoopDecision{static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(t), true, false, h + t + 2, {}};
                 found = true;
+            }
+        }
+        if (!found) {
+            // (which passes repeat their predecessor, and where the first that does not after pass 1 parts from
+            //  it: the record each holds at the first differing token)
+            std::string same;
+            std::optional<std::int64_t> parts;
+            for (std::int64_t p = 1; p < n; ++p) {
+                const bool equal = tokens[static_cast<std::size_t>(p)] == tokens[static_cast<std::size_t>(p - 1)];
+                same += equal ? 'Y' : 'N';
+                if (!equal && p >= 2 && !parts) parts = p;
+            }
+            best.why = std::to_string(n) + " recorded passes, each the same as the one before: " + same;
+            if (parts) {
+                const auto& a = tokens[static_cast<std::size_t>(*parts - 1)];
+                const auto& b = tokens[static_cast<std::size_t>(*parts)];
+                std::size_t at = 0;
+                while (at < a.size() && at < b.size() && a[at] == b[at]) ++at;
+                const auto record = [&](std::int64_t p) -> std::string {
+                    const auto& m = marks[static_cast<std::size_t>(p)];
+                    std::string what = "its end";
+                    std::size_t index = 0;
+                    for (std::size_t r = 0; r < m.size() && m[r].first <= at; ++r) { what = m[r].second; index = r; }
+                    return "record " + std::to_string(index) + " of " + std::to_string(m.size()) + " (" + what + ")";
+                };
+                best.why += "; pass " + std::to_string(*parts) + " parts from pass " + std::to_string(*parts - 1) +
+                            " at " + record(*parts) + " against " + record(*parts - 1);
             }
         }
         decisions_[loop_id] = best;
@@ -688,7 +748,8 @@ private:
         // A loop whose bodies serve its recorded passes only cannot stand for passes the trace skipped.
         if (exact && r.skipped)
             unsupported("repeat " + r.name + " skipped " + std::to_string(r.skipped) +
-                        " settled passes but its passes do not compile to one repeated middle");
+                        " settled passes but its passes do not compile to one repeated middle: " +
+                        (!d.middle ? d.why : d.pinned ? std::string("its decision is pinned") : bounds.why));
         done.count_lo = exact ? n : std::max(d.lo, bounds.lo);
         done.count_hi = exact ? n : std::numeric_limits<std::int64_t>::max();
         if (d.middle) {

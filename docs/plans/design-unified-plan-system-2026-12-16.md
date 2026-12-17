@@ -26,6 +26,9 @@ Rules for this list (owner, 2026-12-16):
 - "EVEN IF you find issues that are not related, they go into the same design file and get fixed
   immediately." Unrelated bugs (other subsystems, the bot, other hosts in scope) go in section E below and
   are fixed in the same pass; nothing is set aside as "out of scope" of this list.
+- "Do extensive web research and look at the bleeding edge of science to solve each problem or decision
+  that arises, even minor ones." Every item below records the research (sources cited in Sources) before
+  its fix is chosen.
 - "They need to be targetted tests." Each fix is tested by a targeted set (tools/testset/target_*.ini); the
   full canonical set runs only at milestones.
 - The design includes searching every bit of code for duplication and correcting it: each fix first finds

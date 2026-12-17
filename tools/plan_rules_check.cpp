@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
@@ -645,51 +646,59 @@ void check_safety() {
         }
     }
     // (d) A size read past every accessor (x.sizes(): no guard, no formula; plan_size_check refuses it in src/,
-    // so this is the read that check would miss) is caught at run time: the template applies at a new binding
-    // with the traced number frozen in, R3 asks that binding verified (a symbol value it has not seen), and R4,
-    // the verification's comparison, finds the frozen bytes under the real trace's. The accessor's read is the
-    // positive control: R4 finds nothing.
+    // so this is the read that check would miss) is caught at run time. The template applies at any binding with
+    // the traced number frozen in. R4 (compare_plans) refuses an answer UNDER the trace's and accepts one over by
+    // at most 32 MiB (over is safe), so: traced small and asked larger, R4 refuses; traced large and asked
+    // smaller, R4 accepts the safe over-answer, and the binding that would be under (larger than every verified
+    // value) is outside R3's verified range, so the cache traces it in full (r3_missing) and R4 refuses it
+    // there. The accessor's read is the positive control: R4 finds nothing at any of them.
     {
         // One trace at n = value: x [n, 1024] read for its row count, y [rows, 1024] made from it, y the output.
-        const auto traced = [](std::int64_t value, bool raw, std::size_t& nonzero) {
+        struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
+                        std::size_t nonzero = 0; };
+        const auto traced = [](std::int64_t value, bool raw) {
+            Traced out;
             plan::PlanTrace trace("safety:r3", 64, false);
             const auto n = trace.declare({"n", 2, 64}, value);
             foxburrow::StageResourcePlan plan;
-            auto draft = fb::draft_of(plan);
+            std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
             {
                 foxburrow::MetaAllocationTraceScope scope(64);
                 const auto x = fb::empty({n, 1024}, kF);
                 const auto y = raw ? at::empty({x.sizes()[0], 1024}, kF) : fb::empty({fb::dim(x, 0), 1024}, kF);
-                fb::finish_trace(draft, scope, {y});
+                fb::finish_trace(drafts.front(), scope, {y});
             }
             trace.finish();
-            nonzero = trace.skipped_nonzero();
-            for (const auto& a : trace.allocations()) nonzero += a.asked > 0 ? 1 : 0;
-            auto plans = std::vector<foxburrow::StageResourcePlan>{draft.plan};
-            return std::make_pair(plan::PlanVariant::compile(trace, {std::move(draft)}), std::move(plans));
+            out.nonzero = trace.skipped_nonzero();
+            for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
+            out.plans.push_back(drafts.front().plan);
+            out.variant = plan::PlanVariant::compile(trace, std::move(drafts));
+            return out;
+        };
+        // R4 at `asked` for the template traced at `at`: empty when it accepts.
+        const auto r4 = [&](std::int64_t at, std::int64_t asked, bool raw) -> std::string {
+            const auto t = traced(at, raw);
+            const auto answer = t.variant->evaluate(std::span<const std::int64_t>(&asked, 1), -1);
+            if (!answer.applies) throw std::runtime_error("the template refused n = " + std::to_string(asked) + " (" +
+                                                          answer.reason + ")");
+            const auto fresh = traced(asked, raw);
+            return plan::compare_plans(answer.plans, fresh.plans, answer.nonzero_allocations, fresh.nonzero);
         };
         for (const bool raw : {true, false}) {
-            const char* how = raw ? "x.sizes()" : "fb::dim";
+            const std::string how = raw ? "x.sizes()" : "fb::dim";
             try {
-                std::size_t traced_nonzero = 0, fresh_nonzero = 0;
-                const auto [variant, traced_plans] = traced(6, raw, traced_nonzero);
-                const std::int64_t other = 40;
-                const auto answer = variant->evaluate(std::span<const std::int64_t>(&other, 1), -1);
-                const auto [fresh_variant, fresh_plans] = traced(other, raw, fresh_nonzero);
-                (void)fresh_variant;
                 ++checks;
-                if (!answer.applies) {
-                    // (a guard refusing n = 40 would be a stronger catch than R4's; neither read records one)
-                    fail(std::string("safety: the ") + how + " template refused n = 40 (" + answer.reason + ")");
-                    continue;
+                const auto up = r4(6, 40, raw), down = r4(40, 6, raw), past = r4(40, 64, raw);
+                if (raw) {
+                    if (up.empty()) fail("safety: x.sizes() traced at 6 answered n = 40 and R4 found nothing");
+                    if (!down.empty()) fail("safety: R4 refused x.sizes()'s safe over-answer at n = 6: " + down);
+                    if (past.empty()) fail("safety: x.sizes() traced at 40 answered n = 64 and R4 found nothing");
+                } else {
+                    for (const auto* d : {&up, &down, &past})
+                        if (!d->empty()) fail("safety: R4 refused the fb::dim template: " + *d);
                 }
-                // R3: n = 40 lies outside the one value verified (6), so a full trace is due (r3_missing's rule).
-                const auto diff = plan::compare_plans(answer.plans, fresh_plans, answer.nonzero_allocations, fresh_nonzero);
-                if (raw && diff.empty())
-                    fail("safety: a size read through x.sizes() answered n = 40 and R4 found nothing");
-                if (!raw && !diff.empty()) fail("safety: R4 refused the fb::dim template at n = 40: " + diff);
             } catch (const std::exception& e) {
-                fail(std::string("safety: the ") + how + " R3 case threw: " + e.what());
+                fail("safety: the " + how + " R3/R4 case threw: " + e.what());
             }
         }
     }

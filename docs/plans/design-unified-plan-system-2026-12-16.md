@@ -834,6 +834,15 @@ Rules for this list (owner, 2026-12-16):
   until every symbol has 8 verified values and the asked value lies inside the verified range; a key's
   first ~8 sizes pay it, then never again (the store keeps it across restarts). So the cost to cut is the
   recording of a step loop: 25 Meta UNet forwards at about 45 ms each.
+  MEASURED (12-17, round 26, build 26, fresh build hash so every key cold): plan-build per stage 0.22-1.02 s on
+  a key's first sizes (sdxl_vae_decode_final 0.75-0.88 s: 21-29 traces of ~30-55 ms, one per tile and batch
+  alternative, all R3 verification; 491 traced against 183 template answers in the 2-minute window, the
+  template share growing as sizes verify); template evaluation p50 0.17 ms, p99 2.3 ms. The cold cost is per
+  key and per build hash (each deploy re-verifies; §8 keeps it across restarts of one build). OPEN (perf,
+  after release by ruling 3): a stage's verification traces of its independent alternatives run one after
+  another on one thread; they can run on the plan pool's threads together, and the next stage of a running
+  job can be planned ahead from its request-derived input shapes (the training segments' ahead replay,
+  extended), which would take the cold cost off the job's path entirely.
   WHY every step is recorded (the owner asked): the settle test (plan_repeat, plan_access.cpp) compares the
   Meta pool only; a step's allocations can also follow CPU state the pool does not show (a multistep
   sampler's history, the zero last sigma, a churn band, a cache rail's position, a scheduled prompt's

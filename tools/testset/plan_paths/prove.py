@@ -94,11 +94,17 @@ def workspace_allocations(trace):
             stack.append(e[1]); marked = marked or e[1] == "fb::workspace"
         elif e[0] == "end" and stack: stack.pop()
         elif e[0] == "a" and "fb::workspace" in stack: out.add(e[3])
-    if not marked and not _warned_unmarked and any(op == "aten::empty" for _, op in trace.allocs):
-        # (a trace from before the record: its library workspaces would be fitted as formulas, silently)
+    if not marked and not _warned_unmarked:
+        maker = {e[3]: trace.allocs[n][1] for n, e in enumerate(e for e in trace.events if e[0] == "a")}
+        unmarked = any(len(sizes) == 1 and item == 1 and maker.get(k) == "aten::empty"
+                       for k, (sizes, item) in tensor_of_each_allocation(trace).items())
+    if not marked and not _warned_unmarked and unmarked:
+        # (1-D byte buffers and no record: the trace may predate the record, and its library workspaces be
+        #  fitted as formulas -- or they are formula buffers of that shape, which is right)
         _warned_unmarked.append(True)
-        print("warning: traces without an fb::workspace record (captured before 1276d7a5?): their library "
-              "workspaces are fitted as formulas; capture them again", file=sys.stderr)
+        print("warning: traces with 1-D byte buffers and no fb::workspace record: they may predate the record "
+              "(1276d7a5), in which case their library workspaces are fitted as formulas; capture them again",
+              file=sys.stderr)
     return out
 _warned_unmarked = []   # (once a run)
 
@@ -136,9 +142,10 @@ def qa():
         worst = ", ".join(f"{n} {c} ({sizes[n] / 2**20:.0f})" for n, c in names.most_common(5))
         print(f"{op} | {tied} | {untied} ({100 * untied / max(1, tied + untied):.2f}%) | {worst}")
 
-def tokens_and_live(trace):
-    """-> (token ids, live charged bytes before each event)"""
-    ids, tokens, live, before, made, charged = {}, [], 0, [], 0, {}
+def token_keys(trace):
+    """-> (one structural key an event: the operator's name, "/" an end, "A" an allocation, "F<n>" the free of
+    the allocation n back; live charged bytes before each event, and after the last)"""
+    keys, live, before, made, charged = [], 0, [], 0, {}
     for e in trace.events:
         before.append(live)
         if e[0] == "op": key = e[1]
@@ -147,9 +154,50 @@ def tokens_and_live(trace):
             key = "A"; made += 1; charged[e[3]] = e[2]; live += e[2]
         else:
             key = "F%d" % (made - e[1]); live -= charged.pop(e[1], 0)
-        tokens.append(ids.setdefault(key, len(ids)))
+        keys.append(key)
     before.append(live)
-    return tokens, before
+    return keys, before
+
+def tokens_and_live(trace):
+    """-> (token ids, live charged bytes before each event)"""
+    keys, before = token_keys(trace)
+    ids = {}
+    return [ids.setdefault(key, len(ids)) for key in keys], before
+
+_folded = {}
+def folded(trace):
+    """-> (signature, {allocation number: key}): the trace's structure with every tandem repeat (repeats(), the
+    innermost inside each kept pass too) folded to its first pass, one middle pass and its last pass (two
+    passes stay two: the template's cases 2, 3 and 4-or-more, §5.2a), and each allocation keyed by its place
+    in that folded structure; every later middle pass's allocations take the first middle pass's keys. Traces
+    of different tile counts (a tiled decode's grid, per axis) or loop counts then share a signature and line
+    up allocation by allocation (Remaining work 3)."""
+    if id(trace) in _folded: return _folded[id(trace)]
+    keys, _ = token_keys(trace)
+    ids = {}
+    tokens = [ids.setdefault(key, len(ids)) for key in keys]
+    rep = list(range(len(tokens)))
+    def visit(lo, hi):
+        if hi - lo < 64: return                       # (repeats() needs 4 k-grams)
+        for start, L, c in repeats(tokens[lo:hi]):
+            s0 = lo + start
+            if c >= 3:
+                for j in range(2, c - 1):             # the later middle passes onto the first middle pass
+                    for o in range(L): rep[s0 + j * L + o] = s0 + L + o
+                kept = (s0, s0 + L, s0 + (c - 1) * L)
+            else:
+                kept = tuple(s0 + j * L for j in range(c))
+            for p in kept: visit(p, p + L)
+    visit(0, len(tokens))
+    def find(i):
+        while rep[i] != i: i = rep[i]
+        return i
+    canon = [find(i) for i in range(len(tokens))]
+    place = {i: n for n, i in enumerate(i for i in range(len(tokens)) if canon[i] == i)}
+    signature = hashlib.blake2b("\x1f".join(keys[i] for i in place).encode(), digest_size=8).hexdigest()
+    key_of = {e[3]: place[canon[i]] for i, e in enumerate(trace.events) if e[0] == "a"}
+    _folded[id(trace)] = (signature, key_of)
+    return _folded[id(trace)]
 
 def repeats(tokens, k=16, periods=48):
     """The outermost tandem repeats of a token stream -> [(start, L, count)], non-overlapping.
@@ -371,7 +419,7 @@ def qc():
         for header, traces in parse(path):
             for position, t in enumerate(traces):
                 if t.peak is None or not t.allocs: continue      # (an empty trace proves nothing)
-                groups[(job.get("model", "?"), card_of(path), op, position, t.signature)].append(
+                groups[(job.get("model", "?"), card_of(path), op, position, folded(t)[0])].append(
                     (symbols_of(header, job, t), t))
     print("model / card / op / trace | sizes | allocations predicted (workspaces from the trace) | peak and pool "
           "predicted - traced, MiB, per held-out size (never under, at most 32 over is the bar; under "
@@ -382,22 +430,35 @@ def qc():
         for sym, t in samples: distinct.setdefault(tuple(sym), t)
         if len(distinct) < 5: continue          # (with fewer, a held-out fit has too few points to mean anything)
         items = list(distinct.items())
-        tied = [tensor_of_each_allocation(t) for _, t in items]
-        library = [workspace_allocations(t) for _, t in items]
-        numbers = [e[3] for e in items[0][1].events if e[0] == "a"]
+        # Each trace's allocations by folded key (folded()): its tensor and its bytes, the largest of the
+        # allocations a key stands for (the later middle passes), so a fit is never under any of them.
+        key_of = [folded(t)[1] for _, t in items]
+        tied, asked, library = [], [], []
+        for (_, t), keys in zip(items, key_of):
+            ties, sizes_of, lib = tensor_of_each_allocation(t), {}, set()
+            by_key = {}
+            workspaces_of = workspace_allocations(t)
+            for e in t.events:
+                if e[0] != "a": continue
+                key = keys[e[3]]
+                sizes_of[key] = max(sizes_of.get(key, 0), e[1])
+                if e[3] in workspaces_of: lib.add(key)
+                if e[3] in ties and (key not in by_key or nbytes(ties[e[3]]) > nbytes(by_key[key])):
+                    by_key[key] = ties[e[3]]
+            tied.append(by_key); asked.append(sizes_of); library.append(lib)
+        numbers = sorted(asked[0])
         results, predicted_all, total_all, workspaces = [], 0, 0, 0
         tier = "" if len(items) >= VERDICT_SIZES else "indicative "
         for h in range(len(items)):
             train = [i for i in range(len(items)) if i != h]
             sym_h, t_h = items[h]
-            sizes, predicted = {}, 0
+            predicted_of, predicted = {}, 0
             for k in numbers:
                 xs = [list(items[i][0]) for i in train]
                 if k in library[h]:
                     # a library operator's workspace: the evaluator takes it from the operator prepared
                     # for the job's geometry (§5.5), as execution does -- the traced value
-                    sizes[k] = next(e[1] for e in t_h.events if e[0] == "a" and e[3] == k)
-                    predicted += 1; workspaces += 1; continue
+                    predicted_of[k] = asked[h][k]; predicted += 1; workspaces += 1; continue
                 if all(k in tied[i] for i in train) and len({len(tied[i][k][0]) for i in train}) == 1:
                     dims = []
                     for d in range(len(tied[train[0]][k][0])):
@@ -405,21 +466,23 @@ def qc():
                         if f is None: dims = None; break
                         dims.append(f(list(sym_h)))
                     if dims is not None:
-                        sizes[k] = nbytes((tuple(dims), tied[train[0]][k][1])); predicted += 1; continue
-                f = fit_value(xs, [next(e[1] for e in items[i][1].events if e[0] == "a" and e[3] == k) for i in train])
+                        predicted_of[k] = nbytes((tuple(dims), tied[train[0]][k][1])); predicted += 1; continue
+                f = fit_value(xs, [asked[i].get(k, 0) for i in train])
                 if f is not None:
-                    sizes[k] = -(-max(0, f(list(sym_h))) // 512) * 512; predicted += 1; continue
-                sizes[k] = None
+                    predicted_of[k] = -(-max(0, f(list(sym_h))) // 512) * 512; predicted += 1; continue
+                predicted_of[k] = None
             total_all += len(numbers); predicted_all += predicted
-            if any(v is None for v in sizes.values()):
+            if any(v is None for v in predicted_of.values()):
                 results.append("unpredicted"); verdict[tier + "unpredicted"] += 1; continue
+            sizes = {e[3]: predicted_of[key_of[h][e[3]]] for e in t_h.events if e[0] == "a"}
             peak, pool = simulate(t_h, sizes)
             delta = (peak - t_h.peak) / 2**20
             pool_delta = (pool - t_h.pool) / 2**20 if t_h.pool else delta
             if "--why" in FLAGS and (peak != t_h.peak or (t_h.pool and pool != t_h.pool)):
                 actual = {e[3]: e[1] for e in t_h.events if e[0] == "a"}
-                wrong = [(k, sizes[k], actual[k], t_h.allocs[numbers.index(k)][1],
-                          tied[h].get(k, ((), 0))[0]) for k in numbers if sizes[k] != actual[k]]
+                maker = {e[3]: t_h.allocs[n][1] for n, e in enumerate(e for e in t_h.events if e[0] == "a")}
+                wrong = [(k, sizes[k], actual[k], maker[k],
+                          tied[h].get(key_of[h][k], ((), 0))[0]) for k in actual if sizes[k] != actual[k]]
                 print(f"   held out {sym_h[:4]}: {len(wrong)} allocations mispredicted, e.g.",
                       [(w[3], w[4], f"pred {w[1]} actual {w[2]}") for w in wrong[:4]])
             results.append(f"{delta:+.1f}/{pool_delta:+.1f}")

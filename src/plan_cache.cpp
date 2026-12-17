@@ -946,7 +946,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             {
                 std::lock_guard lock(cache.mu_);
                 ++cache.stats_.evaluations;
-                cache.evaluation_times_[std::move(timing_key)].answered.add(ms);
+                cache.evaluation_times_[timing_key].answered.add(ms);
             }
             answer = std::move(r.plans);
             answer_nonzero = r.nonzero_allocations;
@@ -958,7 +958,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluating)
                                 .count();
             std::lock_guard lock(cache.mu_);
-            cache.evaluation_times_[std::move(timing_key)].unanswered.add(ms);
+            cache.evaluation_times_[timing_key].unanswered.add(ms);
         }
     }
 

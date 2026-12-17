@@ -1001,6 +1001,13 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
 3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN
    are predicted at held-out sizes, and LTX `decode_tiled` and the upscaler by their own count formulas (§5.8).
+   *Tool WRITTEN (12-17):* prove.py's folded(): every tandem repeat (repeats(), innermost inside each kept
+   pass too, so a 2-D grid folds per axis) folded to its first pass, one middle pass and its last pass (two
+   stay two: the cases 2, 3 and 4-or-more), each allocation keyed by its place in the folded structure, the
+   later middle passes' allocations on the first middle pass's keys. qc groups by the folded signature and
+   fits per key (the largest of the allocations a key stands for, so never under any of them), then expands
+   the prediction back over the held-out trace's own tile count and replays it. Traces of different tile or
+   loop counts now compare. Measured with the new traces.
 4. **Video lengths:** prod uses four length classes (121, 241, 361, 481 frames; 361 is never traced yet).
    Trace H3 and LTX at all four at 8 or more sizes each, plus four more lengths of the model's `8k + 1` form
    (e.g. 49, 81, 161, 201) so a held-out length has 8 lengths behind it; predict each held-out length.
@@ -1044,6 +1051,10 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    evalbench/dump; evaluations that found no variant are timed too (`unanswered`); a variant's first
    evaluation (operator preparation) documented as measured; NaN-safe bucket test; the histogram key built
    before mu_; the route's banner and header comments placed right; include order.
+   AUDIT 12 (12-17, Sonnet; 9b51e3c7): no HIGH/MEDIUM. Fixed: the old-trace warning fires only on 1-D byte
+   buffers without the record, worded "may predate"; a Workspace begin that fails half-written marks the
+   trace broken; the timing key copied at both sites, never moved. Kept: the backward record is not a
+   PlanTrace Workspace atom (training plans are exact-tier; it was not one before either).
 13. **`Dim::scalar()` misuse test** in §12's safety tests: a scalar routed into a shape fails to compile, and
    a deliberately unchecked path is caught by R3.
    *Compile half WRITTEN (12-17):* concept-based negative checks (a requires-expression inside a concept

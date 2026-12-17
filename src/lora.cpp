@@ -1257,7 +1257,13 @@ void PlanStructureScope::ended(const std::string& outputs) {
     trace.body += "x" + std::to_string(trace.id(outputs)) + "\n";
 }
 PlanStructureScope::Workspace::Workspace(std::size_t bytes) : bytes_(bytes), open_(tracing()) {
-    if (open_) event("fb::workspace|i" + std::to_string(bytes));
+    if (!open_) return;
+    try {
+        event("fb::workspace|i" + std::to_string(bytes));
+    } catch (...) {   // (a begin half written: the trace is not written; the failure is the caller's)
+        active_plan_structure->trace_->broken = true;
+        throw;
+    }
 }
 PlanStructureScope::Workspace::~Workspace() {
     // (closed even when the allocation threw, so the file's operator nesting stays whole; the scope that

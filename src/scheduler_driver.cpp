@@ -1223,10 +1223,6 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             if (pin && *pin != lane) continue;
             const auto& card = gpus.lane(lane).card();
             if (card.power_status() != Gpu::Power::Online) continue;
-            if (card.defragging()) {
-                passing[stage->id()].insert(card.cuda_index());
-                continue;
-            }
             if (stage->oom_devices().count(card.cuda_index())) continue;
             if (!gpu_stage_allowed(lane, *stage)) continue;
             if (!training.empty() && card.training_owner() != training) continue;
@@ -1246,6 +1242,11 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     continue;
             }
             const int cuda = card.cuda_index();
+            // (a card the stage could otherwise use, passed over only while it defragments: `passing`)
+            if (card.defragging()) {
+                passing[stage->id()].insert(cuda);
+                continue;
+            }
             const bool accepts = plan_card_accepts(card, *stage, *owner);
             (accepts ? accepting : refusing)[stage->id()].insert(cuda);
             const auto failed_behind = background_failed.find(stage->id());
@@ -1403,8 +1404,10 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     // (a replay never waits for a thread while one may still be started: the promoted ones too)
     while (plan_queue_.size() > available && plan_threads_ < limit && start_plan_worker_locked(limit))
         ++available;
+    // (not for background replays the gate holds now: such a worker would only wait out its idle time)
     const bool queued_any = !plan_queue_.empty() || !plan_background_queue_.empty();
-    if (queued_any && plan_idle_ == 0 && plan_threads_ < limit) (void)start_plan_worker_locked(limit);
+    if ((!plan_queue_.empty() || background_may_run_locked()) && plan_idle_ == 0 && plan_threads_ < limit)
+        (void)start_plan_worker_locked(limit);
     if (!tasks.empty() || queued_any) plan_cv_.notify_all();
     // What placement waits for: a stage's replays on the cards that take it now (a card that refuses it is
     // replayed in the background, `refusing`, and read whenever its plan is there).
@@ -1439,9 +1442,21 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                     if (const auto found = seen->find(id); found != seen->end() && found->second.count(cuda)) return true;
                 return false;
             };
-            if (build.cards.empty() && std::ranges::none_of(build.background_failed, may_take))
+            if (build.cards.empty() && std::ranges::none_of(build.background_failed, may_take)) {
                 status.failed.emplace(id, build.error);
-            else status.given_up.emplace(id, build.given_up);
+            } else {
+                // (held only for cards that refuse the job now and whose background replays threw: said once,
+                // so the stage's wait is not silent)
+                if (build.cards.empty() && !std::exchange(build.held_for_refusing_noted, true)) {
+                    std::string cards;
+                    for (const int cuda : build.background_failed)
+                        if (may_take(cuda)) cards += (cards.empty() ? "" : ",") + std::to_string(cuda);
+                    spdlog::warn("[plan] stage={}: every card that takes it now is given up ({}); it waits for "
+                                 "a card that refuses it now, whose background replay threw: cuda {}",
+                                 id, build.error, cards);
+                }
+                status.given_up.emplace(id, build.given_up);
+            }
             continue;
         }
         // A replay that threw is asked again by the next pass, and the stage
@@ -1533,6 +1548,9 @@ void SchedulerDriver::plan_worker() {
     std::unique_lock lock(plan_mu_);
     for (;;) {
         ++plan_idle_;
+        // (idle again, one busy fewer: a background replay the gate held may start now. This worker asks
+        // itself below; a peer is woken for any more, and asks once this one has taken its own.)
+        if (background_may_run_locked()) plan_cv_.notify_one();
         const bool work = plan_cv_.wait_for(lock, kPlanWorkerIdle,
             [this] { return plan_stop_ || !plan_queue_.empty() || background_may_run_locked(); });
         --plan_idle_;

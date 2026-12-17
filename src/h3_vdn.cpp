@@ -16,10 +16,10 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <utility>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 #include <string>
 
 namespace foxburrow {

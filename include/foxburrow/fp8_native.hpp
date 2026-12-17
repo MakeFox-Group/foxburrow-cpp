@@ -44,15 +44,27 @@ inline constexpr double kE4M3Max = 448.0;
 // Cached per-device after first call to avoid repeated cudaGetDeviceProperties.
 bool has_fp8_tensorcores(torch::Device device);
 
-// Dynamic per-row activation quantisation. Given a contiguous BF16
-// tensor of shape (..., K), returns:
-//   .x_fp8   — same leading dims, dtype Float8_E4M3FN
-//   .x_scale — shape (M, 1) Float32 where M = prod(leading dims)
+// fp8 GEMM ACCUMULATION MODE.
 //
-// Per-row (not per-tensor) because activations in transformer layers
-// can have very different magnitudes across tokens, and a single per-
-// tensor scale would clip the high-magnitude rows or under-utilise
-// the e4m3 range for low-magnitude ones.
+// use_fast_accum=false selects cuBLASLt's higher-precision fp8 accumulation,
+// which is a DIFFERENT kernel family from the fast path. The residual SDXL NaN
+// is now bracketed to exactly this call: it needs fp8 AND more than one lane on
+// the card, both measured at matched sample sizes on one build —
+//
+//     fp8 ON,  3 lanes   192 generations   14 retries
+//     fp8 OFF, 3 lanes   193 generations    0 retries
+//     fp8 ON,  1 lane    214 generations    0 retries
+//
+// with weights, activation scales, inputs, pins, calibration state, the arena's
+// deferred-free discipline and the cuBLASLt handle/workspace all eliminated by
+// direct measurement. What is left is the GEMM itself under concurrent streams,
+// The accumulation mode was tested against that bracket and is NOT the cause:
+// fast_accum=true gave 12 retries in 122 generations against 14 in 192 with it
+// off — no improvement, and it costs accuracy. Left false.
+inline constexpr bool kFp8FastAccum = false;
+// (One mode for every fp8 GEMM, scaled_gemm's: the H3 VDN out-projection follows it too; tools/vdn_bench
+// times both modes for that layer.)
+
 // The one fp8 GEMM every native fp8 linear runs (LinearImpl's promoted and recorded paths, fp8_scaled_linear):
 // out[M, N] = (x_fp8 * x_scale) @ (w_fp8 * w_scale)^T (+ bias) in out_dtype, through _scaled_mm (w_fp8 (N, K)
 // row-major: its .t() is the column-major second operand, no copy). On a Meta x (a plan's trace) the same

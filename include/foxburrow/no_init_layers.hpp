@@ -52,24 +52,8 @@
 
 namespace foxburrow::nn {
 
-// fp8 GEMM ACCUMULATION MODE.
-//
-// use_fast_accum=false selects cuBLASLt's higher-precision fp8 accumulation,
-// which is a DIFFERENT kernel family from the fast path. The residual SDXL NaN
-// is now bracketed to exactly this call: it needs fp8 AND more than one lane on
-// the card, both measured at matched sample sizes on one build —
-//
-//     fp8 ON,  3 lanes   192 generations   14 retries
-//     fp8 OFF, 3 lanes   193 generations    0 retries
-//     fp8 ON,  1 lane    214 generations    0 retries
-//
-// with weights, activation scales, inputs, pins, calibration state, the arena's
-// deferred-free discipline and the cuBLASLt handle/workspace all eliminated by
-// direct measurement. What is left is the GEMM itself under concurrent streams,
-// The accumulation mode was tested against that bracket and is NOT the cause:
-// fast_accum=true gave 12 retries in 122 generations against 14 in 192 with it
-// off — no improvement, and it costs accuracy. Left false.
-inline constexpr bool kFp8FastAccum = false;
+// fp8 GEMM accumulation mode: fp8::kFp8FastAccum (fp8_native.hpp), with its measurements.
+using foxburrow::fp8::kFp8FastAccum;
 
 // A real std::atomic that a torch::nn::Cloneable can hold as a member.
 //

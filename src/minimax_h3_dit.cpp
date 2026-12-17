@@ -23,7 +23,6 @@
 #include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
-#include "foxburrow/host_block_source.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -1765,25 +1764,17 @@ MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;
 void MinimaxH3DiTImpl::begin_stream_session() {
     if (!stream_host_ || stream_session_)
         throw std::logic_error("H3 streaming session requires an idle prepared host master");
-    const auto keys = stream_host_->keys();
-    std::vector<HostBlockDescriptor> descriptors;
+    std::vector<std::string> prefixes;
     std::vector<StreamedBlockSequence::Block> sequence;
     for (std::size_t i = 0; i < blocks_.size(); ++i) {
-        const auto prefix = "blocks." + std::to_string(i) + ".";
-        HostBlockDescriptor descriptor{prefix, {}};
-        for (const auto& key : keys)
-            if (key.rfind(prefix, 0) == 0)
-                descriptor.tensors.push_back({key, key, stream_host_->get(key)->scalar_type()});
-        descriptors.push_back(std::move(descriptor));
+        prefixes.push_back("blocks." + std::to_string(i) + ".");
         const auto index = static_cast<int>(i);
-        sequence.push_back({prefix, blocks_[i].ptr(), "h3-block",
+        sequence.push_back({prefixes.back(), blocks_[i].ptr(), "h3-block",
                             [this, index](const Weights&) { load_block(index); },
                             [this, index] { free_block(index); }});
     }
-    auto manifest = std::make_shared<HostBlockManifest>(stream_host_->label(), *stream_host_, descriptors);
-    stream_session_ = std::make_shared<StreamedBlockSequence>(
-        HostBlockSource::resident(std::move(manifest), stream_host_), device_, dtype_, std::string{},
-        std::move(sequence));
+    stream_session_ = std::make_shared<StreamedBlockSequence>(keyed_block_source(stream_host_, prefixes), device_,
+                                                              dtype_, std::string{}, std::move(sequence));
 }
 
 void MinimaxH3DiTImpl::end_stream_session() { stream_session_.reset(); }

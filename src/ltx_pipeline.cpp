@@ -1265,6 +1265,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                            device_.index());
     const auto graph_stage = c10::make_scope_exit([&dit] { dit->end_graph_stage(); });
     record_module_stream(*dit, device_);
+    // The streamed blocks' session is this stage's: its rings retire on every exit while the guard still
+    // excludes another stage (Anima's, MOSS's and H3's rule).
+    const auto stream_release = c10::make_scope_exit([&dit] { dit->end_stream_session(); });
+    if (dit->streaming()) dit->begin_stream_session();
     // A two-stage request's upsampler and latent statistics live for this
     // stage only: they are its activation, counted by its plan's trace.
     std::optional<Refine> refine;

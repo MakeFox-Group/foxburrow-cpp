@@ -270,6 +270,12 @@ private:
     std::uint64_t session_attempt_ = 0;
 };
 
+// A resident host source whose block i is every host tensor under prefixes[i] (a file key, or the host's
+// stripped form): for streamed blocks whose loader reads the host by name in the file's own representation
+// (packed or quantised tensors the module's parameters do not mirror). Throws when a block has no tensor.
+std::shared_ptr<HostBlockSource> keyed_block_source(const std::shared_ptr<const Weights>& host,
+                                                    const std::vector<std::string>& prefixes);
+
 // Runs forward(index) for every index in [begin, end): through `session` (weights streamed block by block)
 // when there is one, else directly. Either way the blocks are one plan repeat (fb::plan_repeat, kind Kept):
 // a plan trace records every block, the template compiler stores alike blocks once (a transformer's

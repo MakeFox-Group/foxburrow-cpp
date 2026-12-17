@@ -255,7 +255,7 @@ TORCH_MODULE(LtxConnector);
 
 class LtxDiTImpl : public torch::nn::Module {
 public:
-    // Out-of-line: prefetcher_ is a unique_ptr to an incomplete type here.
+    // Out-of-line: stream_session_ is a unique_ptr to an incomplete type here.
     ~LtxDiTImpl();
     explicit LtxDiTImpl(const LtxDiTConfig& cfg = {});
 
@@ -310,18 +310,19 @@ public:
     void load(const WeightSource& f, const std::filesystem::path& path,
               torch::Device device, c10::ScalarType dtype);
 
-    // Per-block load/free, used by the streaming forward.
-    // Block streaming with lookahead: issue_prefetch_ queues a block's H2D on the
-    // copy stream, prime_prefetch_ fills the pipeline before the forward loop.
-    void issue_prefetch_(int idx);
-    int  prime_prefetch_();
-    std::unique_ptr<class BlockPrefetcher> prefetcher_;
+    // Per-block load/free, used by the streaming forward. The walk is the shared
+    // StreamedBlockSequence (run_blocks), as every other streamed model's; its
+    // session is the denoise stage's: begin_stream_session when the stage takes
+    // the module, end_stream_session (its rings retired) when it leaves.
+    void begin_stream_session();
+    void end_stream_session();
+    bool streaming() const noexcept { return cfg_.stream_blocks; }
+    std::unique_ptr<class StreamedBlockSequence> stream_session_;
 
     void load_block(SafetensorsFile* f, int idx, torch::Device device,
                     c10::ScalarType dtype);
     void free_block(int idx);
-    // Streaming step without the prefetcher: master path reads RAM; fallback
-    // opens stream_path_ for this block, loads, drops.
+    // A streamed block's load from the host master (the session's loader).
     void load_block_streamed_(int idx);
 
     // Single-block entry point, for the numerical diff against ComfyUI.

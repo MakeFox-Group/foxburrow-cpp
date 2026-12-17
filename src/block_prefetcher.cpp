@@ -266,6 +266,26 @@ void BlockPrefetcher::retire_host_sources(bool wait_all) {
     }
 }
 
+std::shared_ptr<HostBlockSource> keyed_block_source(const std::shared_ptr<const Weights>& host,
+                                                    const std::vector<std::string>& prefixes) {
+    if (!host || prefixes.empty()) throw std::logic_error("keyed block source requires prepared host storage");
+    const auto keys = host->keys();
+    const auto& component = host->prefix();
+    std::vector<HostBlockDescriptor> descriptors;
+    for (const auto& given : prefixes) {
+        // (a file key's component prefix removed: the host holds stripped keys)
+        const auto prefix = !component.empty() && given.rfind(component, 0) == 0 ? given.substr(component.size()) : given;
+        HostBlockDescriptor descriptor{prefix, {}};
+        for (const auto& key : keys)
+            if (key.rfind(prefix, 0) == 0) descriptor.tensors.push_back({key, key, host->get(key)->scalar_type()});
+        if (descriptor.tensors.empty())
+            throw std::logic_error("keyed block source: no host tensor under " + prefix + " in " + host->label());
+        descriptors.push_back(std::move(descriptor));
+    }
+    auto manifest = std::make_shared<HostBlockManifest>(host->label(), *host, descriptors);
+    return HostBlockSource::resident(std::move(manifest), host);
+}
+
 StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<const Weights> host,
     torch::Device device, c10::ScalarType dtype, std::string tenant,
     std::vector<Block> blocks)

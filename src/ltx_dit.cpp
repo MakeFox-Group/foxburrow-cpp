@@ -837,7 +837,6 @@ std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
 // env override that used to live here was dead: the startup tripwire aborts
 // the daemon on any FOXBURROW_* variable (no env-var tunables), so the only
 // thing setting it could do was refuse to start.
-static int ltx_prefetch_depth(int cfg) { return cfg; }
 
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                   double sigma, const torch::Tensor& pos, double frame_rate,
@@ -878,25 +877,12 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
     auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
 
     auto pe = build_rope(pos, x.device(), dt, frame_rate);
-    if (!cfg_.stream_blocks) {
-        run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t i) {
-            x = blocks_[i]->forward(x, context, ts, prompt_ts, pe, cond_tokens);
-        });
-    } else {
-        // Stream with lookahead: block i+depth is pulled over PCIe on a copy
-        // stream while the compute stream is still forwarding block i, so the
-        // bus and the SMs are busy at the same time instead of taking turns.
-        TORCH_CHECK(stream_host_ || !stream_path_.empty(), "ltx-dit: streaming without a source");
-        const int depth = ltx_prefetch_depth(cfg_.prefetch_depth) > 0 ? prime_prefetch_() : 0;
-        run_blocks(nullptr, 0, static_cast<std::size_t>(cfg_.num_layers), [&](std::size_t index) {
-            const auto i = static_cast<int>(index);
-            auto& b = blocks_[index];
-            if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
-            else load_block_streamed_(i);
-            x = b->forward(x, context, ts, prompt_ts, pe, cond_tokens);
-            free_block(i);
-        });
-    }
+    // One walk, resident or streamed (the stage's session: block i+depth crosses PCIe on the copy stream
+    // while block i computes).
+    if (cfg_.stream_blocks && !stream_session_) throw std::logic_error("streamed LTX forward has no execution session");
+    run_blocks(stream_session_.get(), 0, blocks_.size(), [&](std::size_t i) {
+        x = blocks_[i]->forward(x, context, ts, prompt_ts, pe, cond_tokens);
+    });
 
     // Final modulation then project back to latent channels.
     return proj_out->forward(output_modulation(rms_norm_plain(x, cfg_.eps), scale_shift_table, emb_ts, cond_tokens));
@@ -1125,29 +1111,27 @@ LtxDiTImpl::~LtxDiTImpl() {
     try { clear_graph_storage_(); } catch (...) {}
 }
 
-void LtxDiTImpl::issue_prefetch_(int idx) {
-    if (idx < 0 || idx >= cfg_.num_layers) return;
-    prefetcher_->prefetch_via_loader("ltx-block", 
-        [this, idx] { load_block_streamed_(idx); });
+// The stage's streaming session over the host master: block i is every host tensor under
+// "model.diffusion_model.transformer_blocks.<i>.", loaded by load_block_streamed_ and released by free_block.
+void LtxDiTImpl::begin_stream_session() {
+    if (!stream_host_ || stream_session_)
+        throw std::logic_error("LTX streaming session requires an idle prepared host master");
+    std::vector<std::string> prefixes;
+    std::vector<StreamedBlockSequence::Block> sequence;
+    for (std::size_t i = 0; i < blocks_.size(); ++i) {
+        prefixes.push_back("model.diffusion_model.transformer_blocks." + std::to_string(i) + ".");
+        const auto index = static_cast<int>(i);
+        sequence.push_back({prefixes.back(), blocks_[i].ptr(), "ltx-block",
+                            [this, index](const Weights&) { load_block_streamed_(index); },
+                            [this, index] { free_block(index); }});
+    }
+    stream_session_ = std::make_unique<StreamedBlockSequence>(keyed_block_source(stream_host_, prefixes),
+                                                              stream_device_, stream_dtype_, std::string{},
+                                                              std::move(sequence));
+    spdlog::info("[ltx-dit] streaming session over {} blocks", blocks_.size());
 }
 
-// Create the prefetcher on first use and fill the pipeline with `depth` blocks
-// before the loop body runs. Returns the depth in use.
-//
-// Depth costs depth x per-block bytes of extra residency (~290 MiB each here),
-// which is the whole point of the trade: a couple of blocks in flight buys full
-// overlap, while holding all 48 would be the 13.9 GiB we stream to avoid.
-int LtxDiTImpl::prime_prefetch_() {
-    if (!prefetcher_) {
-        prefetcher_ = std::make_unique<BlockPrefetcher>(stream_device_, stream_dtype_);
-        prefetcher_->configure_lookahead(0, cfg_.prefetch_depth);
-        spdlog::info("[ltx-dit] block prefetch depth {}", prefetcher_->lookahead());
-    }
-    prefetcher_->reset();
-    const int depth = std::max(1, prefetcher_->lookahead());
-    for (int i = 0; i < std::min(depth, cfg_.num_layers); ++i) issue_prefetch_(i);
-    return depth;
-}
+void LtxDiTImpl::end_stream_session() { stream_session_.reset(); }
 
 // The block buffers are FILLED on the prefetcher's COPY stream and READ on the
 // COMPUTE stream. The free below is observed by the caching allocator on
@@ -1444,48 +1428,34 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     av.v_cross_pe = ltx_split_rope(vt, cfg_.audio_dim, cfg_.audio_heads, 10000.0, x.device(), dt);
     av.a_cross_pe = av.a_pe;
 
-    TORCH_CHECK(stream_host_ || !stream_path_.empty() || !cfg_.stream_blocks, "ltx-dit: no stream source");
-    const int depth = (cfg_.stream_blocks && ltx_prefetch_depth(cfg_.prefetch_depth) > 0)
-                          ? prime_prefetch_() : 0;
+    if (cfg_.stream_blocks && !stream_session_) throw std::logic_error("streamed LTX forward has no execution session");
+    auto* const session = stream_session_.get();
 
     // FIRST-BLOCK CACHE (installed by the pipeline only for the NON-distilled
     // schedule; the 8-step distilled ladder never sees one). The joint AV
     // forward carries TWO streams, so residuals are cached as one flattened
     // concat [video || audio] and split back on forecast. Batched CFG (row 0
     // cond, row 1 uncond) rides inside the same tensors, so ONE decision
-    // covers both branches — conservatively: if either branch moves, the
-    // relative-L1 is elevated and the step computes. On a RESIDENT card a
-    // skip step costs block 0 only; when streaming, the walk (wait/issue/
-    // free, no forward) is preserved so the prefetch pairing stays even.
+    // covers both branches -- conservatively: if either branch moves, the
+    // relative-L1 is elevated and the step computes. Block 0 is a walk of its
+    // own and the rest a second one, each pairing every prefetch with its wait:
+    // a skip step costs block 0 only, resident or streamed.
     auto* fbc = foxburrow::current_fbcache();
     const bool fb_on = fbc && fbc->active && cfg_.num_layers > 1;
     bool fb_skipped = false;
     torch::Tensor after0_x, after0_ax;
-
-    for (int i = 0; i < cfg_.num_layers; ++i) {
-        auto& b = blocks_[static_cast<std::size_t>(i)];
-        if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
-        else if (cfg_.stream_blocks) {
-            load_block_streamed_(i);
+    const auto run_block = [&](std::size_t i) {
+        auto out = blocks_[i]->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av, cond_tokens);
+        if (fb_on && i == 0) {
+            fb_skipped = fbc->decide_skip(at::cat({(out.first - x).flatten(), (out.second - ax).flatten()}, 0));
+            after0_x = out.first;
+            after0_ax = out.second;
         }
-        if (!fb_skipped) {
-            auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av,
-                                     cond_tokens);
-            if (fb_on && i == 0) {
-                auto res = at::cat({(out.first - x).flatten(),
-                                    (out.second - ax).flatten()}, 0);
-                after0_x  = out.first;
-                after0_ax = out.second;
-                fb_skipped = fbc->decide_skip(res);
-                x = out.first; ax = out.second;
-                if (fb_skipped && !cfg_.stream_blocks) break;
-                // streaming: fall through and keep walking the queue
-            } else {
-                x = out.first; ax = out.second;
-            }
-        }
-        if (cfg_.stream_blocks) free_block(i);
-    }
+        x = out.first; ax = out.second;
+    };
+    const auto first = fb_on ? std::size_t{1} : std::size_t{0};
+    if (fb_on) run_blocks(session, 0, 1, run_block);
+    if (!fb_skipped) run_blocks(session, first, blocks_.size(), run_block);
     if (fb_on) {
         if (fb_skipped) {
             auto fc = fbc->cur().forecast(fbc->step, fbc->taylor_order)

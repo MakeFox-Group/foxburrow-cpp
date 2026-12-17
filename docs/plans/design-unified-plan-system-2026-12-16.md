@@ -1060,6 +1060,12 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    traces themselves: the daemon now counts every full trace by its reason's kind and every discard by its
    kind, per op (GET /plan `full_traces`, `discards`), which answers the rest on real traffic: glucose's
    tests now, the fleet once the owner rolls it out.
+   AUDIT 14 (12-17, Sonnet; 44302e25, a8664084): no HIGH. Fixed: (MEDIUM) the exact tier's traces counted
+   too (a new binding, an unshared key, the periodic check), and every count moved to where the trace starts,
+   inside the single flight (one count a trace run, not a job waiting on it); the discard kind capped at 48
+   characters; the header says what is counted and that exact-by-design keys are not discards; a due check
+   that also lacks coverage is documented as counted under the coverage; qb's varied keys in their own column,
+   out of the verdict. Kept: folded_groups prints its notes once a question (one question a run).
 11. **Nested loops and H3's temporal chunks:** capture equal-stride H3 VAE decode traces (the A/B build) and
    run `qfix` on them (§5.2a nested loops); confirm the temporal chunk loop's first, middle and last bodies
    (§5.8).

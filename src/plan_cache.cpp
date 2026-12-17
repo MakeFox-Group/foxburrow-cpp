@@ -558,6 +558,12 @@ public:
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
     };
     std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
+    // A full trace about to run (counted as it starts, inside the single flight: one count a trace run, the
+    // failed ones included), by its reason's kind.
+    void count_trace(const PlanRequest& request, const std::string& kind) {
+        std::lock_guard lock(mu_);
+        ++op_records_[{request.key.family(), request.key.op()}].full_traces[kind];
+    }
 
     // (entry locks are taken after mu_ is released: everywhere else an entry's lock is taken first)
     PlanCacheStats stats() {
@@ -690,9 +696,10 @@ void discard_template(TemplateEntry& e, const PlanRequest& request, const std::s
                   request.key.family(), request.key.op(), request.key.cuda_index(), request.detail, why);
     std::lock_guard lock(Cache::instance().mu_);
     ++Cache::instance().stats_.failures;
-    // (the reason's kind: its text before the first ':' or '(')
+    // (the reason's kind: its text before the first ':' or " (", at most 48 characters so a caller without a
+    //  delimiter cannot grow the map without bound)
     ++Cache::instance().op_records_[{request.key.family(), request.key.op()}]
-          .discards[why.substr(0, std::min(why.find(':'), why.find(" (")))];
+          .discards[why.substr(0, std::min({why.find(':'), why.find(" ("), std::size_t{48}}))];
 }
 
 // The memo and the in-flight builds are per card index: a built plan holds operator plans prepared for its
@@ -801,6 +808,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             return finished(request, memo->plans);
         }
         if (cache.unshared(memo_key)) {
+            cache.count_trace(request, "exact: an unshared key");
             auto own = exact_trace(request);
             log("exact-unshared");
             return finished(request, std::move(own), AnswerKind{.unshared = true});
@@ -817,6 +825,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 return memo->plans;
             }
             const auto started = std::chrono::steady_clock::now();
+            cache.count_trace(request, "exact: a new binding");
             auto built = exact_trace(request);
             Memo memo{0, built, 0, true};
             if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(1)) memo.next_check = kCheckInterval;
@@ -848,6 +857,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             } check_end{memo_key, kind};
             std::optional<std::vector<StageResourcePlan>> fresh;
             try {
+                cache.count_trace(request, "exact: periodic check");
                 fresh = exact_trace(request);
             } catch (const std::exception& e) {
                 // (the check is not the caller's business: its failure keeps the remembered plan)
@@ -987,22 +997,22 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
     }
     if (!answer || !verify_reason.empty() || check_due) {
-        {
-            // (the reason's kind, not its text: a symbol's name or an index would split one reason many ways)
-            const auto kind = !answer ? std::string(variants_seen ? "no variant applies" : "no variant yet")
+        // (the reason's kind, not its text: a symbol's name or an index would split one reason many ways; a
+        //  due check that also lacks R3 coverage is counted as the coverage: one trace serves both)
+        const auto trace_kind = !answer ? std::string(variants_seen ? "no variant applies" : "no variant yet")
                 : verify_reason.starts_with("division entry") ? std::string("R3: a division entry")
                 : verify_reason.starts_with("loop count class") ? std::string("R3: a loop count class")
                 : verify_reason.ends_with("outside its verified range") ? std::string("R3: a symbol's range")
                 : verify_reason.starts_with("symbol ") ? std::string("R3: a symbol's values")
                 : !verify_reason.empty() ? verify_reason.substr(0, verify_reason.find(':'))
                 : std::string("periodic check");
-            std::lock_guard lock(cache.mu_);
-            ++cache.op_records_[{request.key.family(), request.key.op()}].full_traces[kind];
-        }
         std::shared_ptr<const Traced> traced_ptr;
         try {
             traced_ptr = std::make_shared<const Traced>(
-                cache.once<Traced>(cache.trace_flights, memo_key, [&] { return template_trace(request); }));
+                cache.once<Traced>(cache.trace_flights, memo_key, [&] {
+                    cache.count_trace(request, trace_kind);
+                    return template_trace(request);
+                }));
         } catch (const std::exception& e) {
             {
                 std::lock_guard lock(entry->mu);

@@ -185,9 +185,10 @@ struct PlanEvaluationQuantiles {
     std::uint64_t count = 0;
     double p50_ms = 0, p99_ms = 0, max_ms = 0;
 };
-// Per family and op since start, also: why each full trace ran (no variant applied, which R3 coverage was
-// missing, the periodic check) and why templates were discarded (the variant limit among them): how many
-// jobs still bring a trace, and why, on real traffic (Remaining work 10).
+// Per family and op since start, also: each full trace run, by why it ran (templated keys: no variant
+// applied, which R3 coverage was missing, the periodic check; exact keys: a new binding, an unshared key, the
+// periodic check), and why templates were discarded (the variant limit among them; a key exact by design is
+// not a discard and is not counted): how many traces real traffic still brings, and why (Remaining work 10).
 struct PlanOpStats {
     std::string family, op;
     PlanEvaluationQuantiles answered, unanswered;

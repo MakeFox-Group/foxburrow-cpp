@@ -531,7 +531,7 @@ def qb():
     count) seen at >= 4 sizes, is every dimension of every allocation's tensor a formula of the sizes
     (fit_value on ALL sizes)? Keys whose loop passes asked different bytes are counted apart (varied)."""
     groups = folded_groups(4)
-    totals = collections.defaultdict(lambda: [0, 0, 0, collections.Counter()])
+    totals = collections.defaultdict(lambda: [0, 0, 0, collections.Counter(), 0])
     for (model, card, op, position, _), samples in groups.items():
         distinct = {}
         for sym, t in samples: distinct.setdefault(tuple(sym), t)
@@ -546,7 +546,7 @@ def qb():
             if k in library[0]:
                 row[3]["(a library workspace: from the prepared operator, §5.5)"] += 1; row[0] += 1; continue
             if k in any_varied:
-                row[3]["(varied: a loop's passes asked different bytes)"] += 1; row[1] += 1; continue
+                row[4] += 1; continue
             if not all(k in td for td in tied) or len({len(td[k][0]) for td in tied}) != 1:
                 row[1] += 1; row[3]["(no common tensor rank)"] += 1; continue
             ok = True
@@ -557,9 +557,9 @@ def qb():
                     ok = False; row[3][f"key {k} {str(ys)[:70]}"] += 1; break
             row[0 if ok else 1] += 1
     print("op | folded structures at >= 4 sizes | folded allocations whose every dimension is a formula | not | "
-          "commonest unfitted value lists")
-    for op, (good, bad, n, worst) in sorted(totals.items()):
-        print(f"{op} | {n} | {good} | {bad} ({100 * bad / max(1, good + bad):.2f}%) | {worst.most_common(3)}")
+          "varied (a loop's passes asked different bytes: apart) | commonest unfitted value lists")
+    for op, (good, bad, n, worst, apart) in sorted(totals.items()):
+        print(f"{op} | {n} | {good} | {bad} ({100 * bad / max(1, good + bad):.2f}%) | {apart} | {worst.most_common(3)}")
 
 def qsim():
     """The simulator against the recorded peaks and pools, with the traced sizes."""

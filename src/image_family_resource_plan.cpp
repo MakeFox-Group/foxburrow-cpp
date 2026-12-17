@@ -656,17 +656,20 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     };
     const auto anima_dit = dit_op && prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr;
     if (dit_op) key.flag("anima_dit", anima_dit != nullptr).layout("anima_dit.layout", master_layout(anima_dit));
-    if (text_op && prepared->family == ModelFamily::Moss) {
-        const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr;
-        key.flag("moss_text_master", master != nullptr).layout("moss_text_master.layout", master_layout(master));
-    }
+    // (MOSS: its masters, MossPipeline::masters -- the text master, the DiT the stage runs)
+    const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
+    const bool moss = prepared->family == ModelFamily::Moss;
+    if (moss && !owner) throw std::logic_error("image resource planning lost its owning job");
+    const auto moss_masters = moss ? MossPipeline::masters(*prepared, op, owner->params()) : MossPipeline::Masters{};
+    if (text_op && moss)
+        key.flag("moss_text_master", moss_masters.text != nullptr)
+           .layout("moss_text_master.layout", master_layout(moss_masters.text));
     // (the [anima] settings the replay reads, reloadable live)
     const auto& anima = runtime_tuning().anima;
     key.flag("anima_sage", anima.sage_enabled).flag("anima_fused", anima.fused_kernels)
        .flag("anima_cfg_interval", anima.cfg_interval_enabled).flag("fbcache", fbcache_enabled());
     // The job's settings. Only the Anima and MOSS replays read the job itself; the other families' text
     // and placeholder plans, asked for after their job is gone (a cancel racing a claim), are keyed without it.
-    const auto owner = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(stage.id()));
     const bool reads_job = prepared->family == ModelFamily::Moss
         || (prepared->family == ModelFamily::Anima && !text_op);
     if (!owner && reads_job) throw std::logic_error("image resource planning lost its owning job");
@@ -730,10 +733,10 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (prepared->anima_text) key_anima_text(key, *prepared->anima_text, !image_template.templated);
     key_anima_image(plan_request, storage ? storage->anima_image.get() : nullptr, image_template.templated);
     if (prepared->family == ModelFamily::Moss) {
-        // The DiT the stage runs (MossPipeline::dit_selection, taken once: the key and the finish's components
+        // The DiT the stage runs (MossPipeline::masters, taken once: the key, the trace, the finish's components
         // alike): its master's layout, its factors' layout, whether it is a baked master (folded already), and
         // whether this stage merges a pending bake (no streaming) with the merge's device bytes (the trace's).
-        const auto selection = MossPipeline::dit_selection(*prepared, dit_op);
+        const auto& selection = moss_masters;
         const auto& factors_moss = selection.factors;
         key.flag("moss_dit", selection.master != nullptr).layout("moss_dit.layout", master_layout(selection.master))
            .flag("moss_dit.baked", selection.master &&
@@ -773,16 +776,15 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             const auto [flat, metadata] = trace_inputs(symbols);
             const auto sizes = image_template.templated ? std::optional(moss_sizes(flat, image_template.layout)) : std::nullopt;
             return MossPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
-                                                height, traced);
+                                                height, traced, &moss_masters);
         };
         // Every answer: a denoise draft is its replay's work, scaled to the run's forwards (the reference pass,
         // once a stage, kept); the components are the job's; the prepared masters (and the DiT's LoRA factors)
         // ride each attempt's plans, the loaders reading them from the committed plan.
         std::vector<std::shared_ptr<ModelBase>> owners;
         if (op == "moss_text_encode") {
-            const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr;
-            if (!master) throw std::logic_error("MOSS plan lost prepared text ownership");
-            owners.push_back(master);
+            if (!moss_masters.text) throw std::logic_error("MOSS plan lost prepared text ownership");
+            owners.push_back(moss_masters.text);
         } else if (dit_op) {
             if (!selection.master) throw std::logic_error("MOSS plan lost prepared DiT ownership");
             owners.push_back(selection.master);
@@ -813,7 +815,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             const auto [flat, metadata] = trace_inputs(symbols);
             const auto sizes = image_template.templated ? std::optional(anima_sizes(flat, image_template.layout)) : std::nullopt;
             return AnimaPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
-                                                 height, traced);
+                                                 height, traced, anima_dit);
         };
         // Every answer: the components are the job's (the DiT master's: the key's snapshot), and the DiT
         // master rides each attempt's plans.

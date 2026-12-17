@@ -2550,9 +2550,15 @@ MossRoles moss_roles(const std::string& op, const GenerateParams& request) {
 }
 }  // namespace
 
-MossPipeline::DitSelection MossPipeline::dit_selection(const PreparedGenerateHost& prepared, bool denoise) {
-    DitSelection selection;
-    if (!denoise) return selection;
+MossPipeline::Masters MossPipeline::masters(const PreparedGenerateHost& prepared, const std::string& op,
+                                            const GenerateParams& request) {
+    const auto roles = moss_roles(op, request);
+    Masters selection;
+    if (roles.text) {
+        selection.text = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
+        if (!selection.text) throw std::logic_error("MOSS text planning preceded weight preparation");
+    }
+    if (!roles.denoise) return selection;
     selection.master = prepared.moss_dit_weights ? prepared.moss_dit_weights->snapshot() : nullptr;
     if (!selection.master) throw std::logic_error("MOSS DiT planning preceded weight preparation");
     selection.factors = prepared.dit_lora_factors ? prepared.dit_lora_factors->snapshot() : nullptr;
@@ -2572,7 +2578,7 @@ MossPipeline::DitSelection MossPipeline::dit_selection(const PreparedGenerateHos
 }
 
 std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const GenerateParams& request,
-    const DitSelection& dit, const StageResourcePlan& plan) {
+    const Masters& dit, const StageResourcePlan& plan) {
     if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto roles = moss_roles(stage.op_tag(), request);
@@ -2580,10 +2586,9 @@ std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const 
     auto reference = stage.model_ref();
     std::vector<ContentKey> components;
     if (roles.text) {
-        const auto master = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
-        if (!master) throw std::logic_error("MOSS plan lost prepared text ownership");
+        if (!dit.text) throw std::logic_error("MOSS plan lost prepared text ownership");
         reference.subkind = ModelSubkind::MossText;
-        components.push_back({reference, component_representation_hash(master->key().hash, dtype, "moss_text")});
+        components.push_back({reference, component_representation_hash(dit.text->key().hash, dtype, "moss_text")});
     }
     if (roles.denoise) {
         if (!dit.master) throw std::logic_error("MOSS plan lost prepared DiT ownership");
@@ -2602,7 +2607,7 @@ std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const 
 
 std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
-    int width, int height, std::deque<StageResourcePlan>& traced) {
+    int width, int height, std::deque<StageResourcePlan>& traced, const Masters* given) {
     if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
     const auto& prepared = *request.prepared_host;
     const auto op = stage.op_tag();
@@ -2619,9 +2624,10 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     }
     const bool vae = roles.vae();
 
-    const auto selection = dit_selection(prepared, denoise);
+    // (the caller's snapshot, shared with its key and components; one taken here otherwise)
+    const auto selection = given ? *given : masters(prepared, op, request);
     const auto& dit_master = selection.master;
-    const auto text_master = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
+    const auto& text_master = selection.text;
     const auto& factors = selection.factors;
     const auto& pending_bake = selection.pending;
     const bool merging = selection.merging;
@@ -2759,7 +2765,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             replay_plan->prepared_models.push_back(dit_master);
             if (factors) replay_plan->prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
         }
-        StageResourcePlanScope selection(replay_plan);
+        StageResourcePlanScope replay_scope(replay_plan);
         MetaOperatorPlanningScope operators(card.cuda_index(), plan, card.total_vram_bytes());
         torch::AutoGradMode grad(false);
         MetaAllocationTraceScope trace(512, true);

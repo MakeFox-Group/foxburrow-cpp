@@ -108,9 +108,12 @@ public:
     // One draft per alternative. `inputs`: the stage's inputs on Meta (fb::meta_input at the template's sizes,
     // or fb::meta_like); `sizes`: the trace's AnimaStageSizes (null: the request's own). `traced`: the plans
     // the drafts were traced into, alive until plan_stage returns (draft_of).
+    // `dit`: the caller's snapshot of the prepared DiT master (shared with its key and components); null: one
+    // taken here.
     static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
         const std::vector<torch::Tensor>& inputs, const AnimaStageSizes* sizes, const GenerateParams& req,
-        int width, int height, std::deque<StageResourcePlan>& traced);
+        int width, int height, std::deque<StageResourcePlan>& traced,
+        const std::shared_ptr<PreparedAnimaWeights>& dit = nullptr);
     // The request's AnimaStageSizes (its prompts: the prepared host's Anima text; none without one).
     static AnimaStageSizes request_sizes(const GenerateParams& req);
     // The request's latent sides (width, height; /8, each snapped up to even for the 2x2 patch) and its
@@ -134,8 +137,10 @@ public:
         std::function<void(AnimaPipeline&, torch::Tensor& output, InpaintConditioning& inpaint)> body;
     };
     // The drafts (traced into `traced`, alive until plan_stage returns), and for a caller that takes plans
-    // as they are (training: the exact tier) the drafts' plans. `sizes`: as resource_plans.
-    static std::vector<plan::PlanDraft> component_drafts(const Stage& stage, const Gpu& card,
+    // as they are (training: the exact tier) the drafts' plans. `sizes`: as resource_plans; `dit`: the prepared
+    // DiT master snapshot the plans are traced from (a DiT stage's; none otherwise).
+    static std::vector<plan::PlanDraft> component_drafts(const std::shared_ptr<PreparedAnimaWeights>& dit,
+        const Gpu& card,
         const GenerateParams& req, int width, int height, const ComponentPlanRequest& components,
         const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced);
     static std::vector<StageResourcePlan> component_plans(const Stage& stage, const Gpu& card,

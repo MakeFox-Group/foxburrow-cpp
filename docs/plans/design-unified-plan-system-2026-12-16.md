@@ -242,6 +242,11 @@ Rules for this list (owner, 2026-12-16):
     comment says slot size; weight_sizes matches add(Weights).
     H3, LTX and SDXL checked: their components were already named in finish, and their keys hold no content
     digest. P1f complete (81f77fca).
+    AUDIT 7 (12-17, Sonnet, 81f77fca), fixed: HIGH component_drafts' `stage` was unused (warnings are errors):
+    it now takes the key's DiT snapshot in its place. LOW the traces took their own snapshots: MOSS has one
+    MossPipeline::Masters (text master and DiT, MossRoles) for key, trace, components and owners; Anima's
+    trace takes the key's DiT snapshot (resource_plans' `dit`). NIT the replay scope no longer shadows it.
+    Equivalence of every component key, key completeness and the training path: verified by the audit.
   - [x] **P1g** The exact-only paths B1-B15 (section B). (B1-B17 done, section B.)
   - [ ] **P1h** The SDXL cohort composite's members as symbols (D4).
     RESEARCH (12-17, read): SdxlDenoiseComposite::resource_plans (stage_decomposers.cpp) plans the cohort as
@@ -266,6 +271,16 @@ Rules for this list (owner, 2026-12-16):
     (3) the single planner's UNet alternatives (weights, FP8 expansion, query-tile pair and its dominance
     test) factored into one helper both planners use. (4) Deleted: metadata_batch_width/execution_batch in
     sdxl_generate_impl and sdxl_denoise_metadata_forward, and sdxl_denoise_resource_plans' batch_width.
+    WRITTEN (12-17, unbuilt): SDXLPipeline::generate_batch_no_decode (one fused function, both passes; the
+    two old ones deleted; on Meta: the metadata UNet, no residency, handle release or NaN read; conditioning
+    via fb::prepared_input; the latent sides Dims; the claimed hires latent converted where it lies, as
+    transfer_prepared_tensor returns a same-device tensor). sdxl_cohort_resource_plans + SdxlCohortMember
+    (key: key_sdxl_unet, v_pred, zsnr, scheduler, the pass's steps, hires strength, members, padded chunks,
+    inputs; base canvas symbols, hires the first latent's sides with the others' layouts keyed). The single
+    planner's UNet alternatives are sdxl_unet_alternatives (SdxlUnetOptions: width, streamable, forced
+    stream, depth), its UNet key key_sdxl_unet, both shared. The composite calls the cohort planner;
+    metadata_batch_width/execution_batch (7 sites) and batch_width deleted. RNG unchanged: the same
+    generators, seeds and draws in the same order (fb::randn calls at::randn with the generator).
 - [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
   list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check

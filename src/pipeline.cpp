@@ -683,7 +683,6 @@ static GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                          const SdxlHiresLatentResume* hires_resume = nullptr,
                                          const torch::Tensor& initial_latent_input = {},
                                          SDXLUNet* metadata_unet = nullptr,
-                                         int metadata_batch_width = 1,
                                          const plan::Shape* metadata_latent_hw = nullptr);
 
 }  // anonymous namespace
@@ -695,7 +694,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                   const SdxlPreEncodedIn* pre,
                                   const SdxlHiresLatentResume* hires_resume,
                                   const torch::Tensor& initial_latent_input, SDXLUNet* metadata_unet,
-                                  int metadata_batch_width, const plan::Shape* metadata_latent_hw) {
+                                  const plan::Shape* metadata_latent_hw) {
     // Handles released on EVERY exit, throws included (D2). The staged
     // mid-function releases stay — they free bytes earlier on success; this
     // guarantees the floor.
@@ -747,7 +746,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     }
     const auto device = mgr.device();
     const auto dtype  = mgr.inference_dtype();
-    const int execution_batch = metadata_unet ? std::max(1, metadata_batch_width) : 1;
 
     // Auto-detect prediction type from checkpoint markers (forge convention:
     // a "v_pred" key in the state_dict means v-prediction; "ztsnr" means use
@@ -1059,12 +1057,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
     // Batch [uncond, cond] together for CFG.
     auto context_batch    = torch::cat({neg.sequence, pos.sequence}, /*dim=*/0).to(dtype);
     auto added_cond_batch = torch::cat({added_cond_neg, added_cond_pos}, /*dim=*/0).to(dtype);
-    if (execution_batch > 1) {
-        context_batch = torch::cat({neg.sequence.repeat({execution_batch, 1, 1}),
-                                    pos.sequence.repeat({execution_batch, 1, 1})}, 0).to(dtype);
-        added_cond_batch = torch::cat({added_cond_neg.repeat({execution_batch, 1}),
-                                       added_cond_pos.repeat({execution_batch, 1})}, 0).to(dtype);
-    }
 
 
 
@@ -1347,18 +1339,15 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // img2img / inpaint: x_init = init_latent + noise * sigma_start.
         auto noise = foxburrow::build_init_noise_for(gen,
             req.subseed, req.subseed_strength,
-            {execution_batch, 4, H_latent, W_latent}, device);
+            {1, 4, H_latent, W_latent}, device);
         const double sigma_start = sigmas[0].item<double>();
-        auto init = init_latent.to(torch::kFloat32);
-        if (execution_batch > 1 && fb::dim(init, 0) == 1)
-            init = init.repeat({execution_batch, 1, 1, 1});
-        x = init + noise * sigma_start;
+        x = init_latent.to(torch::kFloat32) + noise * sigma_start;
         x = x.to(dtype);
     } else {
         // t2i: pure noise at sigma_max.
         x = foxburrow::build_init_noise_for(gen,
             req.subseed, req.subseed_strength,
-            {execution_batch, 4, H_latent, W_latent}, device);
+            {1, 4, H_latent, W_latent}, device);
         // k-diffusion convention: scale initial noise by sigma_max.
         x = x * sigmas[0].item<double>();
         x = x.to(dtype);
@@ -1741,8 +1730,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                     + std::to_string(hr_height));
             }
             x_hr = transfer_prepared_tensor(hires_resume->x_hr_cpu.to(dtype), device);
-            if (execution_batch > 1 && fb::dim(x_hr, 0) == 1)
-                x_hr = x_hr.repeat({execution_batch, 1, 1, 1});
             spdlog::info("sdxl hires-resume: using upstream x_hr {} from CPU", fb::sizes_text(x_hr));
         } else {
             throw std::logic_error("hires denoise requires an upstream latent stage");
@@ -1823,7 +1810,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         // sample() call.
         auto gen_hr = foxburrow::make_job_generator(
             device, static_cast<uint64_t>(seed) + 0x9E3779B97F4A7C15ULL);
-        auto noise_hr = fb::randn({execution_batch, 4, H_lat_hr, W_lat_hr}, gen_hr,
+        auto noise_hr = fb::randn({1, 4, H_lat_hr, W_lat_hr}, gen_hr,
                                   torch::TensorOptions().dtype(torch::kFloat32).device(device));
         x_hr = x_hr.to(torch::kFloat32) + noise_hr * sigma_start;
         x_hr = x_hr.to(dtype);
@@ -1834,12 +1821,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
         auto added_cond_neg_hr = make_added_cond(
             neg.pooled, req.height, req.width, 0, 0, hr_height, hr_width).to(device);
         added_cond_batch = torch::cat({added_cond_neg_hr, added_cond_pos_hr}, /*dim=*/0).to(dtype);
-        if (execution_batch > 1) {
-            // Text conditioning is already batched above and does not change
-            // with image size. Reuse the existing text tensor.
-            added_cond_batch = torch::cat({added_cond_neg_hr.repeat({execution_batch, 1}),
-                                           added_cond_pos_hr.repeat({execution_batch, 1})}, 0).to(dtype);
-        }
 
         // 4b) Regional conditioning must follow into the hires pass. Without
         //     this, ATTENTION mode loses its scope (hires refines with the
@@ -1980,7 +1961,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
 torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
     SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input,
-    const ClipBPE& tokenizer, int batch_width, const plan::Shape& latent_hw) {
+    const ClipBPE& tokenizer, const plan::Shape& latent_hw) {
     SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, tokenizer);
     if (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred)
         request.prediction = PredictionType::VPrediction;
@@ -1992,7 +1973,7 @@ torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
         request.hires_upscale = 1.0f;
     }
     (void)sdxl_generate_impl(pipeline, request, &output, &conditioning,
-        hires ? &resume : nullptr, hires ? torch::Tensor{} : input, &unet, batch_width, &latent_hw);
+        hires ? &resume : nullptr, hires ? torch::Tensor{} : input, &unet, &latent_hw);
     return output.x_final;
 }
 
@@ -2047,141 +2028,211 @@ torch::Tensor SDXLPipeline::initial_vae_encode_only(const GenerateParams& req) {
 }
 
 std::vector<SDXLPipeline::PreDecodeResult>
-SDXLPipeline::generate_base_batch_no_decode(
-    const std::vector<BaseDenoiseBatchItem>& items) {
-    if (items.size() < 2)
-        throw std::invalid_argument("SDXL denoise batch requires at least two members");
+SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& items, bool hires,
+                                       const std::vector<torch::Tensor>& pre_noise_latents,
+                                       SDXLUNet* metadata_unet, const plan::Shape* latent_hw) {
+    const char* pass = hires ? "hires" : "base";
+    if (items.size() < 2 || (hires && items.size() != pre_noise_latents.size()))
+        throw std::invalid_argument(std::string("SDXL ") + pass + " batch has an invalid member set");
     if (items.size() > 16)
-        throw std::invalid_argument("SDXL denoise batch exceeds the hard width ceiling");
+        throw std::invalid_argument(std::string("SDXL ") + pass + " batch exceeds the hard width ceiling");
     const auto* first_request = items.front().request;
-    const auto first_sampler = first_request && !first_request->sampler.empty()
-        ? parse_sampler(first_request->sampler) : std::optional<Sampler>{Sampler::EulerA};
-    const auto first_scheduler = first_request && !first_request->scheduler.empty()
-        ? parse_scheduler(first_request->scheduler)
-        : std::optional<SigmaScheduler>{SigmaScheduler::Karras};
-    if (!first_sampler || !first_scheduler)
-        throw std::invalid_argument("fused SDXL request has an invalid sampler or scheduler");
-    for (const auto& item : items) {
-        if (!item.request || !item.prompts || !item.prompts->valid())
-            throw std::logic_error("SDXL denoise batch has incomplete prepared input");
-        const auto sampler = item.request->sampler.empty()
-            ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(item.request->sampler);
-        const auto scheduler = item.request->scheduler.empty()
-            ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
-            : parse_scheduler(item.request->scheduler);
-        const auto resolved_prediction = item.request->prediction == PredictionType::Epsilon
-            && detected_v_prediction() ? PredictionType::VPrediction : item.request->prediction;
-        const auto first_prediction = first_request->prediction == PredictionType::Epsilon
-            && detected_v_prediction() ? PredictionType::VPrediction : first_request->prediction;
-        const int resolved_zsnr = item.request->zsnr < 0
-            ? (detected_ztsnr() ? 1 : 0) : item.request->zsnr;
-        const int first_zsnr = first_request->zsnr < 0
-            ? (detected_ztsnr() ? 1 : 0) : first_request->zsnr;
-        if (!sampler || !scheduler || *sampler != *first_sampler
-            || *scheduler != *first_scheduler || *sampler != Sampler::EulerA
-            || item.request->width != first_request->width
-            || item.request->height != first_request->height
-            || item.request->steps != first_request->steps
-            || resolved_prediction != first_prediction || resolved_zsnr != first_zsnr
-            || !item.request->init_image.empty() || !item.request->init_mask.empty()
-            || item.request->subseed_strength != 0.0f
-            || item.request->cache_interval > 1
-            || generate_needs_advanced_cond(*item.request))
-            throw std::invalid_argument("SDXL request is outside the exact fused EulerA base path");
+    if (!first_request) throw std::logic_error("SDXL denoise batch has no request");
+    const auto& first = *first_request;
+    const auto sampler_of = [](const GenerateParams& request) {
+        return request.sampler.empty() ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(request.sampler);
+    };
+    const auto scheduler_of = [](const GenerateParams& request) {
+        return request.scheduler.empty() ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
+                                         : parse_scheduler(request.scheduler);
+    };
+    const auto resolved_prediction = [&](const GenerateParams& request) {
+        return request.prediction == PredictionType::Epsilon && detected_v_prediction()
+            ? PredictionType::VPrediction : request.prediction;
+    };
+    const auto resolved_zsnr = [&](const GenerateParams& request) {
+        return request.zsnr < 0 ? (detected_ztsnr() ? 1 : 0) : request.zsnr;
+    };
+    const auto pass_steps = [hires](const GenerateParams& request) {
+        return hires && request.hires_steps > 0 ? request.hires_steps : request.steps;
+    };
+    const auto first_sampler = sampler_of(first);
+    const auto first_scheduler = scheduler_of(first);
+    // Every member on the exact fused EulerA path, sharing what the one widened forward and the one schedule
+    // read; the hires pass also its refinement (its strength, steps and upscale).
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (!item.request || !item.prompts || !item.prompts->valid() || (hires && !pre_noise_latents[i].defined()))
+            throw std::logic_error(std::string("SDXL ") + pass + " batch has incomplete prepared input");
+        const auto& request = *item.request;
+        const auto sampler = sampler_of(request);
+        const auto scheduler = scheduler_of(request);
+        const bool shared = sampler && scheduler && first_sampler && first_scheduler
+            && *sampler == Sampler::EulerA && *sampler == *first_sampler && *scheduler == *first_scheduler
+            && request.width == first.width && request.height == first.height
+            && pass_steps(request) == pass_steps(first)
+            && resolved_prediction(request) == resolved_prediction(first)
+            && resolved_zsnr(request) == resolved_zsnr(first)
+            && request.subseed_strength == 0.0f && request.cache_interval <= 1 && request.init_mask.empty()
+            && !generate_needs_advanced_cond(request);
+        const bool pass_shared = hires
+            ? request.hires_denoise == first.hires_denoise && request.hires_upscale == first.hires_upscale
+              && request.denoising_strength == first.denoising_strength && request.hires_cache_interval <= 1
+            : request.init_image.empty();
+        if (!shared || !pass_shared)
+            throw std::invalid_argument(std::string("SDXL request is outside the exact fused EulerA ") + pass + " path");
     }
 
     HandleScope handles{this};
-    apply_vae_dtype(*items.front().request);
+    apply_vae_dtype(first);
     torch::NoGradGuard no_grad;
     const auto device = this->device();
     const auto dtype = inference_dtype();
-    const auto& first = *items.front().request;
+    const bool meta = device.is_meta();   // (a plan's trace: the cohort planner, sdxl_cohort_resource_plans)
+    if (meta != (metadata_unet != nullptr))
+        throw std::logic_error("fused SDXL denoise takes a metadata UNet exactly on Meta");
     const int64_t batch = static_cast<int64_t>(items.size());
+    // The canvas the pass denoises: the base pass's the request's (in a plan, the symbols' latent sides); the
+    // hires pass's the upscaled one (its latent sides the pre-noise latents').
+    const auto [canvas_width, canvas_height] = hires ? hires_ratio_size(first, 64)
+                                                     : std::pair{first.width, first.height};
+    plan::Dim h(canvas_height / 8), w(canvas_width / 8);
+    if (latent_hw && !hires) { h = latent_hw->at(0); w = latent_hw->at(1); }
+    if (hires) { h = fb::dim(pre_noise_latents.front(), 2); w = fb::dim(pre_noise_latents.front(), 3); }
+    if (h.traced_value() != canvas_height / 8 || w.traced_value() != canvas_width / 8)
+        throw std::invalid_argument(std::string("fused SDXL ") + pass + " latent geometry differs from the request");
 
-    auto hold = ensure_vram_for_stage(0, {ComponentKind::UNet});
-    auto& unet = get_unet();
-    if (unet->streaming())
-        throw std::logic_error("fused SDXL denoise requires a resident UNet plan");
-    const auto token = token_unet();
-    if (token == kNoTenant) throw std::logic_error("fused SDXL UNet has no residency token");
-    hold.adopt(device.index(), token);
-    auto access = access_unet({});
-
-    DDPMSchedule schedule;
-    int resolved_zsnr = first.zsnr;
-    if (resolved_zsnr < 0) resolved_zsnr = detected_ztsnr() ? 1 : 0;
-    if (resolved_zsnr > 0) {
-        schedule.sigmas = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
-        schedule.log_sigmas = torch::log(schedule.sigmas);
+    // The UNet: resident and pinned for the run (on Meta the plan's shape-only module).
+    auto& unet = meta ? *metadata_unet : unet_slot();
+    TenancyPins hold;
+    LoraScope access;
+    if (!meta) {
+        hold = ensure_vram_for_stage(0, {ComponentKind::UNet});
+        (void)get_unet();
+        const auto token = token_unet();
+        if (token == kNoTenant) throw std::logic_error("fused SDXL UNet has no residency token");
+        hold.adopt(device.index(), token);
+        access = access_unet({});
     }
-    auto sigmas = build_sigmas_for_sampler(Sampler::EulerA, *first_scheduler, first.steps,
-                                           schedule, torch::Device(torch::kCPU))
-                      .to(torch::kFloat32);
+    if (unet->streaming())
+        throw std::logic_error(std::string("fused SDXL ") + pass + " denoise requires a resident UNet plan");
 
-    std::vector<torch::Tensor> neg_seq, pos_seq, neg_pooled, pos_pooled;
-    std::vector<float> cfg_values;
-    neg_seq.reserve(items.size()); pos_seq.reserve(items.size());
-    neg_pooled.reserve(items.size()); pos_pooled.reserve(items.size());
-    cfg_values.reserve(items.size());
+    // The schedule: the base pass's full one (zero-terminal-SNR rescaled when the checkpoint or the request
+    // asks); the hires pass's the natural DDPM schedule truncated by its strength (zSNR changes the full-noise
+    // base schedule, not the refinement strength).
+    DDPMSchedule schedule;
+    torch::Tensor sigmas;
+    if (!hires) {
+        if (resolved_zsnr(first) > 0) {
+            schedule.sigmas = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
+            schedule.log_sigmas = torch::log(schedule.sigmas);
+        }
+        sigmas = build_sigmas_for_sampler(Sampler::EulerA, *first_scheduler, pass_steps(first), schedule,
+                                          torch::Device(torch::kCPU)).to(torch::kFloat32);
+    } else {
+        const auto full_sigmas = build_sigmas_for_sampler(Sampler::EulerA, *first_scheduler, pass_steps(first),
+                                                          schedule, torch::Device(torch::kCPU)).to(torch::kFloat32);
+        const int total = static_cast<int>(fb::raw_size(full_sigmas, 0));
+        const int steps_n = total - 1;
+        const float strength = std::clamp(first.hires_denoise, 0.0f, 1.0f);
+        const int t_enc = static_cast<int>(std::min(strength, 0.999f) * static_cast<float>(steps_n));
+        const int start_idx = std::clamp(steps_n - t_enc - 1, 0, total - 1);
+        sigmas = full_sigmas.slice(0, start_idx, total).contiguous();
+    }
+    const auto sigma_cpu = sigmas.to(torch::kCPU, torch::kDouble);
+    const double sigma_start = sigma_cpu[0].item<double>();
+
+    // The conditioning: every member padded on the host to the cohort's chunk count with the "" prompt (as the
+    // single path pads one job's sides), one [B, 77c, 2048] per side and one pooled sent to the card.
     int chunks = 1;
     for (const auto& item : items) {
-        const auto& req = *item.request;
-        const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
-        const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
+        const auto& request = *item.request;
+        const auto pos_it = item.prompts->by_text.find(request.positive_prompt);
+        const auto neg_it = item.prompts->by_text.find(request.negative_prompt);
         if (pos_it == item.prompts->by_text.end() || neg_it == item.prompts->by_text.end()
             || !item.prompts->by_text.contains(""))
-            throw std::logic_error("fused SDXL conditioning text was not prepared");
+            throw std::logic_error(std::string("fused SDXL ") + pass + " conditioning text was not prepared");
         chunks = std::max({chunks, pos_it->second.num_chunks, neg_it->second.num_chunks});
     }
-    const auto padded_sequence = [chunks](const auto& side, const auto& empty) {
+    const auto padded_sequence = [chunks](const EncodedPrompt& side, const EncodedPrompt& empty) {
         if (side.num_chunks >= chunks) return side.sequence;
-        return torch::cat({side.sequence,
-            empty.sequence.repeat({1, chunks - side.num_chunks, 1})}, 1);
+        return torch::cat({side.sequence, empty.sequence.repeat({1, chunks - side.num_chunks, 1})}, 1);
     };
+    std::vector<torch::Tensor> neg_seq, pos_seq, neg_pooled, pos_pooled;
+    std::vector<float> cfg_values;
+    std::vector<int64_t> sequence_shape, pooled_shape;
     for (const auto& item : items) {
-        const auto& req = *item.request;
-        const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
-        const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
+        const auto& request = *item.request;
+        const auto& pos = item.prompts->by_text.at(request.positive_prompt);
+        const auto& neg = item.prompts->by_text.at(request.negative_prompt);
         const auto& empty = item.prompts->by_text.at("");
-        pos_seq.push_back(padded_sequence(pos_it->second, empty).to(dtype));
-        neg_seq.push_back(padded_sequence(neg_it->second, empty).to(dtype));
-        pos_pooled.push_back(pos_it->second.pooled.to(dtype));
-        neg_pooled.push_back(neg_it->second.pooled.to(dtype));
-        cfg_values.push_back(req.cfg_scale);
+        auto pos_sequence = padded_sequence(pos, empty);
+        auto neg_sequence = padded_sequence(neg, empty);
+        if (sequence_shape.empty()) {
+            // (the encoded conditioning: host tensors of the job, their shapes read plainly)
+            sequence_shape = fb::weight_sizes(pos_sequence);
+            pooled_shape = fb::weight_sizes(pos.pooled);
+        }
+        if (fb::weight_sizes(pos_sequence) != sequence_shape || fb::weight_sizes(neg_sequence) != sequence_shape
+            || fb::weight_sizes(pos.pooled) != pooled_shape || fb::weight_sizes(neg.pooled) != pooled_shape)
+            throw std::invalid_argument(std::string("fused SDXL ") + pass + " conditioning shapes differ");
+        pos_seq.push_back(pos_sequence.to(dtype));
+        neg_seq.push_back(neg_sequence.to(dtype));
+        pos_pooled.push_back(pos.pooled.to(dtype));
+        neg_pooled.push_back(neg.pooled.to(dtype));
+        cfg_values.push_back(request.cfg_scale);
     }
-    auto neg_seq_batch = transfer_prepared_tensor(torch::cat(neg_seq, 0), device);
-    auto pos_seq_batch = transfer_prepared_tensor(torch::cat(pos_seq, 0), device);
-    auto neg_pool_batch = transfer_prepared_tensor(torch::cat(neg_pooled, 0), device);
-    auto pos_pool_batch = transfer_prepared_tensor(torch::cat(pos_pooled, 0), device);
-    auto context = torch::cat({neg_seq_batch, pos_seq_batch}, 0);
-    auto added = torch::cat({
-        make_added_cond(neg_pool_batch, first.height, first.width, 0, 0,
-                        first.height, first.width).to(device, dtype),
-        make_added_cond(pos_pool_batch, first.height, first.width, 0, 0,
-                        first.height, first.width).to(device, dtype)}, 0);
-    auto cfg = torch::tensor(cfg_values,
-        torch::TensorOptions().dtype(dtype).device(device)).view({batch, 1, 1, 1});
+    // (host tensors of the cohort, their sizes the key's: on Meta, metadata at them)
+    const auto send = [&](const std::vector<torch::Tensor>& rows) {
+        const auto host = torch::cat(rows, 0);
+        return fb::prepared_input(host, device, fb::shape(host));
+    };
+    const auto context = torch::cat({send(neg_seq), send(pos_seq)}, 0);
+    const auto neg_pool_batch = send(neg_pooled);
+    const auto pos_pool_batch = send(pos_pooled);
+    const auto added = torch::cat({
+        make_added_cond(neg_pool_batch, first.height, first.width, 0, 0, canvas_height, canvas_width).to(device, dtype),
+        make_added_cond(pos_pool_batch, first.height, first.width, 0, 0, canvas_height, canvas_width).to(device, dtype)},
+        0);
+    const auto cfg = torch::tensor(cfg_values, torch::TensorOptions().dtype(dtype).device(device)).view({batch, 1, 1, 1});
 
+    // Each member's own generator and initial row: the base pass's noise at the schedule's first sigma, the
+    // hires pass's pre-noise latent plus its noise (a generator offset from the base pass's seed).
     std::vector<at::Generator> generators;
-    std::vector<torch::Tensor> initial_rows;
-    generators.reserve(items.size()); initial_rows.reserve(items.size());
+    std::vector<torch::Tensor> rows;
+    generators.reserve(items.size());
+    rows.reserve(items.size());
     std::random_device random;
-    const int64_t h = first.height / 8, w = first.width / 8;
-    for (const auto& item : items) {
-        int64_t seed = item.request->seed;
+    const auto latent_options = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        int64_t seed = items[i].request->seed;
         if (seed == -1) {
             seed = (static_cast<int64_t>(random()) << 32) | random();
             if (seed < 0) seed = -seed;
         }
-        generators.push_back(make_job_generator(device, static_cast<std::uint64_t>(seed)));
-        auto noise = build_init_noise_for(generators.back(), item.request->subseed, 0.0f,
-                                           {1, 4, h, w}, device);
-        initial_rows.push_back(noise * sigmas[0].item<double>());
+        if (!hires) {
+            generators.push_back(make_job_generator(device, static_cast<std::uint64_t>(seed)));
+            const auto noise = build_init_noise_for(generators.back(), items[i].request->subseed, 0.0f,
+                                                    {1, 4, h, w}, device);
+            rows.push_back((noise * sigma_start).to(dtype));
+            continue;
+        }
+        const auto& latent = pre_noise_latents[i];
+        if (fb::rank(latent) != 4 || fb::dim(latent, 0) != 1 || fb::dim(latent, 1) != 4
+            || fb::dim(latent, 2) != h || fb::dim(latent, 3) != w)
+            throw std::invalid_argument("fused SDXL hires latent geometry differs");
+        generators.push_back(make_job_generator(device, static_cast<std::uint64_t>(seed) + 0x9E3779B97F4A7C15ULL));
+        const auto noise = fb::randn({1, 4, h, w}, generators.back(), latent_options);
+        // (the claimed latent is on the card -- in a plan's trace, metadata at the symbols: converted there;
+        // a host one is sent)
+        const auto hydrated = latent.device() == device
+            ? latent.to(torch::kFloat32) : fb::prepared_input(latent.to(torch::kFloat32), device, fb::shape(latent));
+        rows.push_back((hydrated + noise * sigma_start).to(dtype));
     }
-    auto x = torch::cat(initial_rows, 0).to(dtype);
-    const bool v_pred = (first.prediction == PredictionType::VPrediction)
-                     || (first.prediction == PredictionType::Epsilon && detected_v_prediction());
-    const auto sigma_cpu = sigmas.to(torch::kCPU, torch::kDouble);
+    auto x = torch::cat(rows, 0);
+
+    // The EulerA loop: one widened forward per step over every member's uncond and cond rows.
+    const bool v_pred = resolved_prediction(first) == PredictionType::VPrediction;
     const int64_t steps = fb::raw_size(sigmas, 0) - 1;
     std::map<double, float> timestep_cache;
     for (int64_t step = 0; step < steps; ++step) {
@@ -2189,8 +2240,7 @@ SDXLPipeline::generate_base_batch_no_decode(
         for (const auto& item : items) {
             const bool cancelled = item.cancelled && item.cancelled();
             any_live |= !cancelled;
-            if (item.progress && !cancelled)
-                item.progress(static_cast<int>(step), static_cast<int>(steps));
+            if (!cancelled && item.progress) item.progress(static_cast<int>(step), static_cast<int>(steps));
         }
         if (!any_live) throw CancelledSignal{};
         const double sigma = sigma_cpu[step].item<double>();
@@ -2204,291 +2254,52 @@ SDXLPipeline::generate_base_batch_no_decode(
         auto scaled = x * c_in;
         auto model_input = torch::cat({scaled, scaled}, 0);
         auto timesteps = torch::full({batch * 2}, found->second,
-            torch::TensorOptions().dtype(torch::kFloat32).device(device));
+                                     torch::TensorOptions().dtype(torch::kFloat32).device(device));
         auto model_output = unet->forward(model_input, timesteps, context, added, nullptr);
         auto branches = model_output.chunk(2, 0);
         auto guided = branches[0] + cfg * (branches[1] - branches[0]);
         auto model_out = guided.to(x.dtype());
         auto denoised = v_pred
-            ? x * (1.0 / (sigma * sigma + 1.0))
-                + model_out * (-sigma / std::sqrt(sigma * sigma + 1.0))
+            ? x * (1.0 / (sigma * sigma + 1.0)) + model_out * (-sigma / std::sqrt(sigma * sigma + 1.0))
             : x - sigma * model_out;
         double sigma_up = 0.0, sigma_down = 0.0;
         if (sigma_next > 0.0) {
-            const double up_sq = sigma_next * sigma_next
-                * (sigma * sigma - sigma_next * sigma_next) / (sigma * sigma);
+            const double up_sq = sigma_next * sigma_next * (sigma * sigma - sigma_next * sigma_next) / (sigma * sigma);
             sigma_up = std::min(sigma_next, std::sqrt(std::max(0.0, up_sq)));
-            sigma_down = std::sqrt(std::max(0.0,
-                sigma_next * sigma_next - sigma_up * sigma_up));
+            sigma_down = std::sqrt(std::max(0.0, sigma_next * sigma_next - sigma_up * sigma_up));
         }
         x = x + ((x - denoised) / sigma) * (sigma_down - sigma);
         if (sigma_next > 0.0) {
             std::vector<torch::Tensor> noises;
             noises.reserve(items.size());
             for (int64_t row = 0; row < batch; ++row)
-                noises.push_back(torch::randn({1, 4, h, w}, generators[row], x.options()));
+                noises.push_back(fb::randn({1, 4, h, w}, generators[row], x.options()));
             x = x + torch::cat(noises, 0) * sigma_up;
         }
     }
-    release_unet_handle();
     std::vector<PreDecodeResult> results;
     results.reserve(items.size());
-    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
-        x.options().dtype(torch::kInt32));
+    if (meta) {
+        // (a plan's trace: every row a view of the one latent; no value to check)
+        for (int64_t row = 0; row < batch; ++row)
+            results.push_back({x.slice(0, row, row + 1), canvas_width, canvas_height, {}});
+        return results;
+    }
+    release_unet_handle();
+    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(), x.options().dtype(torch::kInt32));
     for (int64_t row = 0; row < batch; ++row) {
         if (items[row].cancelled && items[row].cancelled()) {
-            results.push_back({{}, first.width, first.height, {}});
+            results.push_back({{}, canvas_width, canvas_height, {}});
             continue;
         }
         auto output = x.slice(0, row, row + 1).detach();
         first_bad.fill_(std::numeric_limits<int>::max());
         fp8::nan_flag_first(output, 0, first_bad);
         if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
-            results.push_back({{}, first.width, first.height,
-                               "fused SDXL denoise produced nonfinite latent"});
+            results.push_back({{}, canvas_width, canvas_height,
+                               std::string("fused SDXL ") + pass + " denoise produced nonfinite latent"});
         else
-            results.push_back({std::move(output), first.width, first.height, {}});
-    }
-    return results;
-}
-
-std::vector<SDXLPipeline::PreDecodeResult>
-SDXLPipeline::generate_hires_batch_no_decode(
-    const std::vector<BaseDenoiseBatchItem>& items,
-    const std::vector<torch::Tensor>& pre_noise_latents) {
-    if (items.size() < 2 || items.size() != pre_noise_latents.size())
-        throw std::invalid_argument("SDXL hires batch has an invalid member set");
-    if (items.size() > 16)
-        throw std::invalid_argument("SDXL hires batch exceeds the hard width ceiling");
-    const auto* first_request = items.front().request;
-    if (!first_request)
-        throw std::logic_error("SDXL hires batch has no request");
-    const auto first_sampler = first_request->sampler.empty()
-        ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(first_request->sampler);
-    const auto first_scheduler = first_request->scheduler.empty()
-        ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
-        : parse_scheduler(first_request->scheduler);
-    const int first_steps = first_request->hires_steps > 0
-        ? first_request->hires_steps : first_request->steps;
-    const float first_strength = std::clamp(first_request->hires_denoise, 0.0f, 1.0f);
-    const auto resolved_prediction = [&](const GenerateParams& request) {
-        return request.prediction == PredictionType::Epsilon && detected_v_prediction()
-            ? PredictionType::VPrediction : request.prediction;
-    };
-    const auto resolved_zsnr = [&](const GenerateParams& request) {
-        return request.zsnr < 0 ? (detected_ztsnr() ? 1 : 0) : request.zsnr;
-    };
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        const auto& item = items[i];
-        if (!item.request || !item.prompts || !item.prompts->valid()
-            || !pre_noise_latents[i].defined())
-            throw std::logic_error("SDXL hires batch has incomplete prepared input");
-        const auto sampler = item.request->sampler.empty()
-            ? std::optional<Sampler>{Sampler::EulerA} : parse_sampler(item.request->sampler);
-        const auto scheduler = item.request->scheduler.empty()
-            ? std::optional<SigmaScheduler>{SigmaScheduler::Karras}
-            : parse_scheduler(item.request->scheduler);
-        const int steps = item.request->hires_steps > 0
-            ? item.request->hires_steps : item.request->steps;
-        if (!sampler || !scheduler || !first_sampler || !first_scheduler
-            || *sampler != Sampler::EulerA || *sampler != *first_sampler
-            || *scheduler != *first_scheduler || steps != first_steps
-            || item.request->hires_denoise != first_request->hires_denoise
-            || item.request->width != first_request->width
-            || item.request->height != first_request->height
-            || item.request->hires_upscale != first_request->hires_upscale
-            || item.request->denoising_strength != first_request->denoising_strength
-            || resolved_prediction(*item.request) != resolved_prediction(*first_request)
-            || resolved_zsnr(*item.request) != resolved_zsnr(*first_request)
-            || item.request->subseed_strength != 0.0f
-            || item.request->cache_interval > 1
-            || item.request->hires_cache_interval > 1
-            || !item.request->init_mask.empty()
-            || generate_needs_advanced_cond(*item.request))
-            throw std::invalid_argument("SDXL request is outside the exact fused EulerA hires path");
-    }
-
-    HandleScope handles{this};
-    apply_vae_dtype(*first_request);
-    torch::NoGradGuard no_grad;
-    const auto device = this->device();
-    const auto dtype = inference_dtype();
-    const int64_t batch = static_cast<int64_t>(items.size());
-    const auto [hr_width, hr_height] = hires_ratio_size(*first_request, 64);
-    const int64_t h = hr_height / 8, w = hr_width / 8;
-
-    auto hold = ensure_vram_for_stage(0, {ComponentKind::UNet});
-    auto& unet = get_unet();
-    if (unet->streaming())
-        throw std::logic_error("fused SDXL hires denoise requires a resident UNet plan");
-    const auto token = token_unet();
-    if (token == kNoTenant) throw std::logic_error("fused SDXL UNet has no residency token");
-    hold.adopt(device.index(), token);
-    auto access = access_unet({});
-
-    // Hires/img2img always derives its truncated schedule from the natural
-    // DDPM schedule.  zSNR changes the full-noise base schedule, not the
-    // user-facing refinement strength.
-    DDPMSchedule natural_schedule;
-    auto full_sigmas = build_sigmas_for_sampler(
-        Sampler::EulerA, *first_scheduler, first_steps, natural_schedule,
-        torch::Device(torch::kCPU)).to(torch::kFloat32);
-    const int total = static_cast<int>(fb::raw_size(full_sigmas, 0));
-    const int steps_n = total - 1;
-    const int t_enc = static_cast<int>(std::min(first_strength, 0.999f)
-                                       * static_cast<float>(steps_n));
-    const int start_idx = std::clamp(steps_n - t_enc - 1, 0, total - 1);
-    auto sigmas = full_sigmas.slice(0, start_idx, total).contiguous();
-    const double sigma_start = sigmas[0].item<double>();
-
-    std::vector<torch::Tensor> neg_seq, pos_seq, neg_pooled, pos_pooled;
-    std::vector<float> cfg_values;
-    neg_seq.reserve(items.size()); pos_seq.reserve(items.size());
-    neg_pooled.reserve(items.size()); pos_pooled.reserve(items.size());
-    cfg_values.reserve(items.size());
-    int chunks = 1;
-    for (const auto& item : items) {
-        const auto& req = *item.request;
-        const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
-        const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
-        if (pos_it == item.prompts->by_text.end() || neg_it == item.prompts->by_text.end()
-            || !item.prompts->by_text.contains(""))
-            throw std::logic_error("fused SDXL hires conditioning text was not prepared");
-        chunks = std::max({chunks, pos_it->second.num_chunks, neg_it->second.num_chunks});
-    }
-    const auto padded_sequence = [chunks](const auto& side, const auto& empty) {
-        if (side.num_chunks >= chunks) return side.sequence;
-        return torch::cat({side.sequence,
-            empty.sequence.repeat({1, chunks - side.num_chunks, 1})}, 1);
-    };
-    std::vector<int64_t> sequence_shape, pooled_shape;
-    for (const auto& item : items) {
-        const auto& req = *item.request;
-        const auto pos_it = item.prompts->by_text.find(req.positive_prompt);
-        const auto neg_it = item.prompts->by_text.find(req.negative_prompt);
-        const auto& empty = item.prompts->by_text.at("");
-        const auto pos_sequence = padded_sequence(pos_it->second, empty);
-        const auto neg_sequence = padded_sequence(neg_it->second, empty);
-        if (sequence_shape.empty()) {
-            // (the encoded conditioning: host tensors of the job, their shapes read plainly)
-            sequence_shape = fb::weight_sizes(pos_sequence);
-            pooled_shape = fb::weight_sizes(pos_it->second.pooled);
-        }
-        if (fb::weight_sizes(pos_sequence) != sequence_shape
-            || fb::weight_sizes(neg_sequence) != sequence_shape
-            || fb::weight_sizes(pos_it->second.pooled) != pooled_shape
-            || fb::weight_sizes(neg_it->second.pooled) != pooled_shape)
-            throw std::invalid_argument("fused SDXL hires conditioning shapes differ");
-        pos_seq.push_back(pos_sequence.to(dtype));
-        neg_seq.push_back(neg_sequence.to(dtype));
-        pos_pooled.push_back(pos_it->second.pooled.to(dtype));
-        neg_pooled.push_back(neg_it->second.pooled.to(dtype));
-        cfg_values.push_back(req.cfg_scale);
-    }
-    auto neg_seq_batch = transfer_prepared_tensor(torch::cat(neg_seq, 0), device);
-    auto pos_seq_batch = transfer_prepared_tensor(torch::cat(pos_seq, 0), device);
-    auto neg_pool_batch = transfer_prepared_tensor(torch::cat(neg_pooled, 0), device);
-    auto pos_pool_batch = transfer_prepared_tensor(torch::cat(pos_pooled, 0), device);
-    auto context = torch::cat({neg_seq_batch, pos_seq_batch}, 0);
-    auto added = torch::cat({
-        make_added_cond(neg_pool_batch, first_request->height, first_request->width, 0, 0,
-                        hr_height, hr_width).to(device, dtype),
-        make_added_cond(pos_pool_batch, first_request->height, first_request->width, 0, 0,
-                        hr_height, hr_width).to(device, dtype)}, 0);
-    auto cfg = torch::tensor(cfg_values,
-        torch::TensorOptions().dtype(dtype).device(device)).view({batch, 1, 1, 1});
-
-    std::vector<at::Generator> generators;
-    std::vector<torch::Tensor> rows;
-    generators.reserve(items.size()); rows.reserve(items.size());
-    std::random_device random;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        auto latent = pre_noise_latents[i];
-        if (fb::rank(latent) != 4 || fb::dim(latent, 0) != 1 || fb::dim(latent, 1) != 4
-            || fb::dim(latent, 2) != h || fb::dim(latent, 3) != w)
-            throw std::invalid_argument("fused SDXL hires latent geometry differs");
-        int64_t seed = items[i].request->seed;
-        if (seed == -1) {
-            seed = (static_cast<int64_t>(random()) << 32) | random();
-            if (seed < 0) seed = -seed;
-        }
-        generators.push_back(make_job_generator(
-            device, static_cast<std::uint64_t>(seed) + 0x9E3779B97F4A7C15ULL));
-        auto noise = torch::randn({1, 4, h, w}, generators.back(),
-            torch::TensorOptions().dtype(torch::kFloat32).device(device));
-        auto hydrated = transfer_prepared_tensor(latent.to(torch::kFloat32), device);
-        rows.push_back((hydrated + noise * sigma_start).to(dtype));
-    }
-    auto x = torch::cat(rows, 0);
-    const bool v_pred = resolved_prediction(*first_request) == PredictionType::VPrediction;
-    const auto sigma_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    const int64_t denoise_steps = fb::raw_size(sigmas, 0) - 1;
-    std::map<double, float> timestep_cache;
-    for (int64_t step = 0; step < denoise_steps; ++step) {
-        bool any_live = false;
-        for (const auto& item : items) {
-            const bool cancelled = item.cancelled && item.cancelled();
-            any_live |= !cancelled;
-            if (!cancelled && item.progress)
-                item.progress(static_cast<int>(step), static_cast<int>(denoise_steps));
-        }
-        if (!any_live) throw CancelledSignal{};
-        const double sigma = sigma_cpu[step].item<double>();
-        const double sigma_next = sigma_cpu[step + 1].item<double>();
-        auto found = timestep_cache.find(sigma);
-        if (found == timestep_cache.end()) {
-            const float value = natural_schedule.sigma_to_t(
-                torch::tensor({sigma}, torch::kFloat32)).item<float>();
-            found = timestep_cache.emplace(sigma, value).first;
-        }
-        const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
-        auto scaled = x * c_in;
-        auto model_input = torch::cat({scaled, scaled}, 0);
-        auto timesteps = torch::full({batch * 2}, found->second,
-            torch::TensorOptions().dtype(torch::kFloat32).device(device));
-        auto model_output = unet->forward(model_input, timesteps, context, added, nullptr);
-        auto branches = model_output.chunk(2, 0);
-        auto guided = branches[0] + cfg * (branches[1] - branches[0]);
-        auto model_out = guided.to(x.dtype());
-        auto denoised = v_pred
-            ? x * (1.0 / (sigma * sigma + 1.0))
-                + model_out * (-sigma / std::sqrt(sigma * sigma + 1.0))
-            : x - sigma * model_out;
-        double sigma_up = 0.0, sigma_down = 0.0;
-        if (sigma_next > 0.0) {
-            const double up_sq = sigma_next * sigma_next
-                * (sigma * sigma - sigma_next * sigma_next) / (sigma * sigma);
-            sigma_up = std::min(sigma_next, std::sqrt(std::max(0.0, up_sq)));
-            sigma_down = std::sqrt(std::max(0.0,
-                sigma_next * sigma_next - sigma_up * sigma_up));
-        }
-        x = x + ((x - denoised) / sigma) * (sigma_down - sigma);
-        if (sigma_next > 0.0) {
-            std::vector<torch::Tensor> noises;
-            noises.reserve(items.size());
-            for (int64_t row = 0; row < batch; ++row)
-                noises.push_back(torch::randn({1, 4, h, w}, generators[row], x.options()));
-            x = x + torch::cat(noises, 0) * sigma_up;
-        }
-    }
-    release_unet_handle();
-    std::vector<PreDecodeResult> results;
-    results.reserve(items.size());
-    auto first_bad = torch::full({1}, std::numeric_limits<int>::max(),
-        x.options().dtype(torch::kInt32));
-    for (int64_t row = 0; row < batch; ++row) {
-        if (items[row].cancelled && items[row].cancelled()) {
-            results.push_back({{}, hr_width, hr_height, {}});
-            continue;
-        }
-        auto output = x.slice(0, row, row + 1).detach();
-        first_bad.fill_(std::numeric_limits<int>::max());
-        fp8::nan_flag_first(output, 0, first_bad);
-        if (transfer_prepared_scalar<int>(first_bad) != std::numeric_limits<int>::max())
-            results.push_back({{}, hr_width, hr_height,
-                               "fused SDXL hires denoise produced nonfinite latent"});
-        else
-            results.push_back({std::move(output), hr_width, hr_height, {}});
+            results.push_back({std::move(output), canvas_width, canvas_height, {}});
     }
     return results;
 }

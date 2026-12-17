@@ -1771,7 +1771,7 @@ GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
 
 std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const AnimaStageSizes* sizes, const GenerateParams& request,
-    int width, int height, std::deque<StageResourcePlan>& traced) {
+    int width, int height, std::deque<StageResourcePlan>& traced, const std::shared_ptr<PreparedAnimaWeights>& dit) {
     const auto op = stage.op_tag();
     auto components = stage_components(op, request);
     const bool denoise = components.dit;
@@ -1801,7 +1801,10 @@ std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, c
         else if (op == "anima_enhance_source") output = pipeline.stage_decode_init_pixels(request);
         else throw std::logic_error("Anima operation has no resource implementation: " + op);
     };
-    return component_drafts(stage, card, request, width, height, components, sizes, traced);
+    if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
+    const auto& weights = request.prepared_host->anima_dit_weights;
+    return component_drafts(dit ? dit : (weights ? weights->snapshot() : nullptr), card, request, width, height,
+                            components, sizes, traced);
 }
 
 std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage, const Gpu& card,
@@ -1811,7 +1814,7 @@ std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage
     const auto dit = prepared.anima_dit_weights ? prepared.anima_dit_weights->snapshot() : nullptr;
     std::deque<StageResourcePlan> traced;
     std::vector<StageResourcePlan> plans;
-    for (auto& draft : component_drafts(stage, card, request, width, height, components, nullptr, traced)) {
+    for (auto& draft : component_drafts(dit, card, request, width, height, components, nullptr, traced)) {
         draft.plan.retained_components = plan_components(stage, request, components, dit, draft.plan);
         plans.push_back(std::move(draft.plan));
     }
@@ -1852,7 +1855,8 @@ std::vector<ContentKey> AnimaPipeline::plan_components(const Stage& stage, const
     return keys;
 }
 
-std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage, const Gpu& card,
+std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_ptr<PreparedAnimaWeights>& dit,
+    const Gpu& card,
     const GenerateParams& request, int width, int height, const ComponentPlanRequest& components,
     const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced) {
     if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
@@ -1863,7 +1867,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage,
     const bool decode = components.vae_decode;
     const bool encode = components.vae_encode;
     const bool vae_needed = decode || encode;
-    auto weights = prepared.anima_dit_weights ? prepared.anima_dit_weights->snapshot() : nullptr;
+    const auto& weights = dit;
     if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
     const std::vector<int> tiles = vae_needed ? vae_tile_halvings(request, width, height, min_vae_tile(encode))
                                               : std::vector<int>{0};

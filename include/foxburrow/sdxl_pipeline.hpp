@@ -3,6 +3,7 @@
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/sdxl_component_owner.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/plan_dim.hpp"
 #include "foxburrow/tokenization.hpp"
 
 #include <torch/torch.h>
@@ -471,16 +472,13 @@ public:
     PreDecodeResult generate_base_no_decode(const GenerateParams& req,
                                             const EncodedPrompts* pre,
                                             const torch::Tensor& initial_latent = {});
-    // Exact multi-request Euler-Ancestral base denoise. Every row owns its
-    // request generator; only the immutable UNet forward is widened.
-    std::vector<PreDecodeResult> generate_base_batch_no_decode(
-        const std::vector<BaseDenoiseBatchItem>& items);
-    // Exact multi-request Euler-Ancestral hires refinement.  Each item supplies
-    // its own pre-noise latent and RNG; the immutable UNet forward alone is
-    // widened across requests.
-    std::vector<PreDecodeResult> generate_hires_batch_no_decode(
-        const std::vector<BaseDenoiseBatchItem>& items,
-        const std::vector<torch::Tensor>& pre_noise_latents);
+    // Exact multi-request Euler-Ancestral denoise, the base pass or (`hires`) the hires refinement, each item
+    // its own request generator (and, hires, its own pre-noise latent); only the immutable UNet forward is
+    // widened. On Meta (a cohort plan's trace, sdxl_cohort_resource_plans) `metadata_unet` is the plan's
+    // shape-only UNet and `latent_hw` the base pass's latent sides as the plan's symbols.
+    std::vector<PreDecodeResult> generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& items,
+        bool hires, const std::vector<torch::Tensor>& pre_noise_latents = {}, SDXLUNet* metadata_unet = nullptr,
+        const plan::Shape* latent_hw = nullptr);
     GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                        int width, int height,
                                        const GenerateParams& req);

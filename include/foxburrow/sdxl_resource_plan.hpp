@@ -31,15 +31,25 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
 torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
     SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input,
-    const ClipBPE& tokenizer, int batch_width, const plan::Shape& latent_hw);
+    const ClipBPE& tokenizer, const plan::Shape& latent_hw);
 // The lightest denoise requests (no source, mask, variation, regional, scheduled or composable prompt): the
 // ones a card's picture ceiling is measured from (sdxl_request_pixel_ceiling). Every request is templated.
 bool sdxl_denoise_is_plain(const GenerateParams& request);
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
-    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer,
-    int batch_width = 1);
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer);
+// An SDXL denoise cohort's plans (SdxlDenoiseComposite): its own key, the cohort's structure only (the UNet, the
+// resolved prediction and zSNR, the pass's schedule, its width and padded chunk count, the canvas as symbols;
+// never a member's prompt, seed or guidance), its trace the fused run itself on Meta
+// (SDXLPipeline::generate_batch_no_decode). Resident only; none under the INI's always-stream.
+struct SdxlCohortMember {
+    const GenerateParams* request = nullptr;
+    const SDXLPipeline::EncodedPrompts* conditioning = nullptr;
+};
+std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeights& prepared,
+    const std::vector<SdxlCohortMember>& members, const Gpu& card, bool hires, int width, int height,
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer);
 
 // Asks for the card's exact SDXL picture ceiling (pixel_ceiling.hpp) with the
 // weights and prompts a denoise stage's plan build has in hand. Taken up only

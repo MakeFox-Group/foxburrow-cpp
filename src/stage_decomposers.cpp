@@ -1052,13 +1052,14 @@ public:
         const auto prepared = request.prepared_sdxl ? request.prepared_sdxl->snapshot() : nullptr;
         const auto& context = contexts_.front();
         if (!prepared || !context || !context->encoded.valid()) return {};
-        auto plans = sdxl_denoise_resource_plans(*prepared, context->encoded, request,
-            card, members_.front()->fusion_hires(), members_.front()->fusion_width(),
-            members_.front()->fusion_height(),
-            inputs, dispatcher_for_generate()->clip_tokenizer(), static_cast<int>(members_.size()));
-        plans.erase(std::remove_if(plans.begin(), plans.end(),
-            [](const auto& plan) { return plan.streamed; }), plans.end());
-        return plans;
+        std::vector<SdxlCohortMember> members;
+        for (std::size_t i = 0; i < members_.size(); ++i) {
+            if (!contexts_[i] || !contexts_[i]->encoded.valid()) return {};
+            members.push_back({&requests_[i], &contexts_[i]->encoded});
+        }
+        return sdxl_cohort_resource_plans(*prepared, members, card, members_.front()->fusion_hires(),
+            members_.front()->fusion_width(), members_.front()->fusion_height(), inputs,
+            dispatcher_for_generate()->clip_tokenizer());
     }
     void run(Lane& lane, StageBus& bus) override {
         deferred_failures_.clear();
@@ -1098,9 +1099,7 @@ public:
                 }
             }
         }
-        auto results = members_.front()->fusion_hires()
-            ? pipe->generate_hires_batch_no_decode(items, latents)
-            : pipe->generate_base_batch_no_decode(items);
+        auto results = pipe->generate_batch_no_decode(items, members_.front()->fusion_hires(), latents);
         for (std::size_t i = 0; i < members_.size(); ++i) {
             if (members_[i]->withdrawn()) continue;
             const auto owner = WorkQueue::instance().get_job_for_stage(members_[i]->id());

@@ -592,12 +592,148 @@ void key_sdxl_prompt_structure(plan::PlanKey& key, const GenerateParams& request
     }
     schedules("prompt.negative", request.negative_prompt);
 }
+// A denoise plan's UNet in its key: its layout (every SDXL UNet of one layout runs the same kernels on the same
+// shapes, whatever checkpoint or baked LoRA stack fills it: maltose 2026-09-21 built 1,590 plans for 310 reuses
+// keyed on contents), its dtype and representation settings, and the live settings its forward reads.
+void key_sdxl_unet(plan::PlanKey& key, const PreparedSdxlWeights& prepared) {
+    key.layout("unet", sdxl_unet_layout_hash(prepared));
+    key.count("dtype", static_cast<std::int64_t>(prepared.inference_dtype));
+    key_sdxl_tuning(key, prepared.unet_tuning);
+    // (the UNet's forward reads these two from the live settings, not the snapshot: unet.cpp)
+    key.flag("live_sage", runtime_tuning().sdxl.sage_enabled)
+       .flag("live_fp8_conv_probe", runtime_tuning().sdxl.fp8_conv_probe);
+}
+
+// A denoise plan's UNet alternatives: the shape-only UNet's weights (and their FP8 expansion where the card has
+// no FP8 tensor cores), traced once per query tile (native, then 128 where it needs less library workspace),
+// each resident, or streamed at every depth when the INI opts in (`streamable` plans only: the fused cohort
+// path runs resident). `forward` makes the stage's inputs (before the trace: retained inputs) and returns the
+// traced run (its outputs). One routine for the single denoise planner and the cohort planner.
+struct SdxlUnetOptions {
+    int batch_width = 1;
+    bool streamable = true;
+    bool force_streamed = false;
+    int maximum_depth = 1;
+};
+using SdxlUnetRun = std::function<std::vector<torch::Tensor>()>;
+std::vector<plan::PlanDraft> sdxl_unet_alternatives(const PreparedSdxlWeights& prepared, const Gpu& card,
+    std::size_t workspace, const SdxlUnetOptions& options, std::array<StageResourcePlan, 2>& traced_plans,
+    const std::function<SdxlUnetRun(SDXLUNet& model)>& forward) {
+    const bool force_streamed = options.streamable && options.force_streamed;
+    std::vector<plan::PlanDraft> alternatives;
+    for (std::size_t alternative = 0; alternative < traced_plans.size(); ++alternative) {
+        const std::int64_t query_tile = alternative ? 128 : 0;
+        auto model = sdxl_unet_shape(prepared);
+        auto& plan = traced_plans[alternative];
+        const auto layout = sdxl_unet_layout(model);
+        plan.representation = "sdxl-unet-layout:" + std::to_string(layout.hash)
+            + ":attention-tile=" + std::to_string(query_tile)
+            + ":batch=" + std::to_string(options.batch_width);
+        plan.tile_batch = options.batch_width;
+        plan.attention_query_tile = query_tile;
+        plan.resident_weights_bytes = layout.bytes;
+        const auto convolution_repack_bytes = sdxl_unet_convolution_repack_bytes(model);
+        std::size_t maximum_block = 0;
+        bool unsupported_stream_representation = false;
+        for (const auto& [prefix, block] : model->stream_blocks()) {
+            std::vector<SlotTensor> descriptors;
+            std::size_t upload = 0;
+            const auto add = [&](auto entries) {
+                for (const auto& entry : entries) {
+                    const auto& tensor = entry.value();
+                    if (!tensor.defined() || fb::weight_bytes(tensor) == 0) continue;
+                    descriptors.push_back({entry.key(), tensor.scalar_type(), fb::weight_sizes(tensor)});
+                    upload = checked_resource_add(upload, fb::weight_bytes(tensor));
+                    if (tensor.scalar_type() == c10::kFloat8_e4m3fn && !fp8::has_fp8_tensorcores(card.device()))
+                        unsupported_stream_representation = true;
+                }
+            };
+            add(block->named_parameters(true)); add(block->named_buffers(true));
+            maximum_block = std::max(maximum_block, tensor_layout(descriptors).bytes);
+            model->planned_block_uploads.push_back(upload);
+        }
+        if (prepared.unet_blocks) {
+            for (const auto& block : prepared.unet_blocks->blocks())
+                for (const auto& tensor : block.tensors)
+                    plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
+        } else {
+            plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
+                prepared.unet_representation->bytes_under(""));
+        }
+        if (!fp8::has_fp8_tensorcores(card.device())) {
+            // (constant work of the weights: measured in its own scope, never in the stage's trace)
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
+            for (const auto& entry : model->named_modules()) {
+                auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
+                auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
+                const bool fp8_linear = linear && linear->weight_fp8.defined() && fb::weight_bytes(linear->weight_fp8);
+                if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
+                MetaAllocationTraceScope expansion(512);
+                if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
+                else convolution->expand_fp8_to_dense(prepared.inference_dtype);
+                const auto retained = expansion.live_bytes();
+                plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
+                plan.transient_load_bytes = std::max(plan.transient_load_bytes, expansion.peak_bytes() - retained);
+            }
+        }
+        // (the stage's inputs, made before the trace: retained inputs, never its activations)
+        const auto run = forward(model);
+        MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
+        MetaAllocationTraceScope trace(512, true);
+        const auto outputs = run();
+        auto draft = fb::draft_of(plan);
+        fb::finish_trace(draft, trace, outputs);
+        if (force_streamed && unsupported_stream_representation)
+            throw std::runtime_error("SDXL FP8 streaming requires native FP8 support on the selected device");
+        // SDXL runs RESIDENT; the streamed UNet only when the INI opts in: offered freely, value() chose it
+        // whenever peers pinned another UNet (sucrose 2026-09-21 23:07, 47 s denoise vs ~5 s).
+        if (!force_streamed) {
+            auto resident = draft;
+            resident.plan.transient_load_bytes = checked_resource_add(resident.plan.transient_load_bytes,
+                                                                      convolution_repack_bytes);
+            alternatives.push_back(std::move(resident));
+        }
+        if (force_streamed && !unsupported_stream_representation && maximum_block) {
+            const auto block_layout = tensor_layout({{"sdxl-unet-block", c10::kByte,
+                {static_cast<std::int64_t>(maximum_block)}}});
+            for (int depth = runtime_tuning().prefetch_depth_override > 0 ? options.maximum_depth : 1;
+                 depth <= options.maximum_depth; ++depth) {
+                auto streamed = draft;
+                auto& p = streamed.plan;
+                p.compute_reference = plan.representation;
+                p.streamed = true;
+                p.prefetch_depth = depth;
+                p.representation += ":stream=" + std::to_string(depth);
+                p.resident_weights_bytes = 0;
+                p.initial_h2d_bytes = 0;
+                p.h2d_bytes_per_forward = model->planned_upload_bytes;
+                p.forward_count = 1;
+                p.streaming_layouts = {{"sdxl-unet-block", block_layout.hash, maximum_block}};
+                p.streaming_ring_bytes = checked_resource_mul(maximum_block, static_cast<std::size_t>(depth + 1));
+                alternatives.push_back(std::move(streamed));
+            }
+        }
+        // The tiled-query alternative only where it needs less library workspace than the native one.
+        if (!query_tile) {
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause descriptors;
+            bool dominated = true;
+            for (const auto& native : plan.attention_plans) {
+                const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
+                if (tiled->workspace_bytes() < native->workspace_bytes()) { dominated = false; break; }
+            }
+            if (dominated) break;
+        }
+    }
+    return alternatives;
+}
 }  // namespace
 
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
     const GenerateParams& request, const Gpu& card, bool hires, int width, int height,
-    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer, int batch_width) {
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
     if ((!prepared.unet_representation && !prepared.unet_blocks) || !conditioning.valid()) return {};
     torch::NoGradGuard no_grad;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
@@ -606,15 +742,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     auto& key = plan_request.key;
     plan_request.detail = "width=" + std::to_string(width) + " height=" + std::to_string(height);
 
-    // The weights: the UNet's layout (every SDXL UNet of one layout runs the same kernels on the same shapes,
-    // whatever checkpoint or baked LoRA stack fills it: maltose 2026-09-21 built 1,590 plans for 310 reuses
-    // keyed on contents), its representation settings, the checkpoint markers the request inherits.
-    key.layout("unet", sdxl_unet_layout_hash(prepared));
-    key.count("dtype", static_cast<std::int64_t>(prepared.inference_dtype));
-    key_sdxl_tuning(key, prepared.unet_tuning);
-    // (the UNet's forward reads these two from the live settings, not the snapshot: unet.cpp)
-    key.flag("live_sage", runtime_tuning().sdxl.sage_enabled)
-       .flag("live_fp8_conv_probe", runtime_tuning().sdxl.fp8_conv_probe);
+    key_sdxl_unet(key, prepared);
     const bool v_pred = request.prediction == PredictionType::VPrediction
         || (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred);
     key.count("prediction", static_cast<std::int64_t>(request.prediction)).flag("v_pred", v_pred);
@@ -630,7 +758,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     // The sampling loop's structure: the sampler and schedule pick the sigmas (their count is the loop's), the
     // feature cache its rails. Steps are a key field, as H3's: the first and last steps and the cache rails
     // differ, so the loop is not one repeated body.
-    key.flag("hires", hires).count("batch_width", batch_width);
+    key.flag("hires", hires);
     key.choice("sampler", to_string(parse_sampler(request.sampler).value_or(Sampler::EulerA)));
     key.choice("scheduler", to_string(parse_scheduler(request.scheduler).value_or(SigmaScheduler::Karras)));
     key.count("steps", request.steps).count("hires_steps", request.hires_steps);
@@ -703,63 +831,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     // Both query-tile alternatives' plan objects live until the trace returns (draft_of).
     std::array<StageResourcePlan, 2> traced_plans;
     plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-        std::vector<plan::PlanDraft> alternatives;
-        for (std::size_t alternative = 0; alternative < traced_plans.size(); ++alternative) {
-            const std::int64_t query_tile = alternative ? 128 : 0;
-            auto model = sdxl_unet_shape(prepared);
-            auto& plan = traced_plans[alternative];
-            const auto layout = sdxl_unet_layout(model);
-            plan.representation = "sdxl-unet-layout:" + std::to_string(layout.hash)
-                + ":attention-tile=" + std::to_string(query_tile)
-                + ":batch=" + std::to_string(batch_width);
-            plan.tile_batch = batch_width;
-            plan.attention_query_tile = query_tile;
-            plan.resident_weights_bytes = layout.bytes;
-            const auto convolution_repack_bytes = sdxl_unet_convolution_repack_bytes(model);
-            std::size_t maximum_block = 0;
-            bool unsupported_stream_representation = false;
-            for (const auto& [prefix, block] : model->stream_blocks()) {
-                std::vector<SlotTensor> descriptors;
-                std::size_t upload = 0;
-                const auto add = [&](auto entries) {
-                    for (const auto& entry : entries) {
-                        const auto& tensor = entry.value();
-                        if (!tensor.defined() || fb::weight_bytes(tensor) == 0) continue;
-                        descriptors.push_back({entry.key(), tensor.scalar_type(), fb::weight_sizes(tensor)});
-                        upload = checked_resource_add(upload, fb::weight_bytes(tensor));
-                        if (tensor.scalar_type() == c10::kFloat8_e4m3fn && !fp8::has_fp8_tensorcores(card.device()))
-                            unsupported_stream_representation = true;
-                    }
-                };
-                add(block->named_parameters(true)); add(block->named_buffers(true));
-                maximum_block = std::max(maximum_block, tensor_layout(descriptors).bytes);
-                model->planned_block_uploads.push_back(upload);
-            }
-            if (prepared.unet_blocks) {
-                for (const auto& block : prepared.unet_blocks->blocks())
-                    for (const auto& tensor : block.tensors)
-                        plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
-            } else {
-                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
-                    prepared.unet_representation->bytes_under(""));
-            }
-            if (!fp8::has_fp8_tensorcores(card.device())) {
-                // (constant work of the weights: measured in its own scope, never in the stage's trace)
-                const plan::PlanTracePause untraced;
-                const MetaAllocationTracePause unpooled;
-                for (const auto& entry : model->named_modules()) {
-                    auto* linear = dynamic_cast<nn::LinearImpl*>(entry.value().get());
-                    auto* convolution = dynamic_cast<nn::Conv2dImpl*>(entry.value().get());
-                    const bool fp8_linear = linear && linear->weight_fp8.defined() && fb::weight_bytes(linear->weight_fp8);
-                    if (!fp8_linear && !(convolution && convolution->fp8_ready())) continue;
-                    MetaAllocationTraceScope expansion(512);
-                    if (fp8_linear) linear->expand_fp8_to_dense(prepared.inference_dtype);
-                    else convolution->expand_fp8_to_dense(prepared.inference_dtype);
-                    const auto retained = expansion.live_bytes();
-                    plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, retained);
-                    plan.transient_load_bytes = std::max(plan.transient_load_bytes, expansion.peak_bytes() - retained);
-                }
-            }
+        return sdxl_unet_alternatives(prepared, card, workspace, {1, true, force_streamed, maximum_depth},
+                                      traced_plans, [&](SDXLUNet& model) -> SdxlUnetRun {
             torch::Tensor input;
             if (!inputs.empty()) input = fb::meta_input(inputs.front(), plan::dims_of(input_sizes, symbols));
             // (the mask at the canvas symbols or the keyed sizes, in a copy of the prepared pixels the trace
@@ -771,56 +844,109 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
                     : plan::Shape{1, 1, height_size.in(symbols), width_size.in(symbols)});
                 traced_request.prepared_inpaint = std::move(traced_inpaint);
             }
-            MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
-            MetaAllocationTraceScope trace(512, true);
-            const auto output = sdxl_denoise_metadata_forward(prepared, traced_request, conditioning,
-                model, hires, width, height, input, tokenizer, batch_width,
-                plan::Shape{plan::floordiv(height_size.in(symbols), 8), plan::floordiv(width_size.in(symbols), 8)});
-            auto draft = fb::draft_of(plan);
-            fb::finish_trace(draft, trace, {output});
-            if (force_streamed && unsupported_stream_representation)
-                throw std::runtime_error("SDXL FP8 streaming requires native FP8 support on the selected device");
-            // SDXL runs RESIDENT; the streamed UNet only when the INI opts in: offered freely, value() chose it
-            // whenever peers pinned another UNet (sucrose 2026-09-21 23:07, 47 s denoise vs ~5 s).
-            if (!force_streamed) {
-                auto resident = draft;
-                resident.plan.transient_load_bytes = checked_resource_add(resident.plan.transient_load_bytes,
-                                                                          convolution_repack_bytes);
-                alternatives.push_back(std::move(resident));
-            }
-            if (force_streamed && !unsupported_stream_representation && maximum_block) {
-                const auto block_layout = tensor_layout({{"sdxl-unet-block", c10::kByte,
-                    {static_cast<std::int64_t>(maximum_block)}}});
-                for (int depth = runtime_tuning().prefetch_depth_override > 0 ? maximum_depth : 1;
-                     depth <= maximum_depth; ++depth) {
-                    auto streamed = draft;
-                    auto& p = streamed.plan;
-                    p.compute_reference = plan.representation;
-                    p.streamed = true;
-                    p.prefetch_depth = depth;
-                    p.representation += ":stream=" + std::to_string(depth);
-                    p.resident_weights_bytes = 0;
-                    p.initial_h2d_bytes = 0;
-                    p.h2d_bytes_per_forward = model->planned_upload_bytes;
-                    p.forward_count = 1;
-                    p.streaming_layouts = {{"sdxl-unet-block", block_layout.hash, maximum_block}};
-                    p.streaming_ring_bytes = checked_resource_mul(maximum_block, static_cast<std::size_t>(depth + 1));
-                    alternatives.push_back(std::move(streamed));
-                }
-            }
-            // The tiled-query alternative only where it needs less library workspace than the native one.
-            if (!query_tile) {
-                const plan::PlanTracePause untraced;
-                const MetaAllocationTracePause descriptors;
-                bool dominated = true;
-                for (const auto& native : plan.attention_plans) {
-                    const auto tiled = prepare_attention(card.cuda_index(), native->geometry(), 128);
-                    if (tiled->workspace_bytes() < native->workspace_bytes()) { dominated = false; break; }
-                }
-                if (dominated) break;
-            }
+            const plan::Shape latent_hw{plan::floordiv(height_size.in(symbols), 8),
+                                        plan::floordiv(width_size.in(symbols), 8)};
+            return [&, model_ptr = &model, input, traced_request, latent_hw] {
+                return std::vector<torch::Tensor>{sdxl_denoise_metadata_forward(prepared, traced_request,
+                    conditioning, *model_ptr, hires, width, height, input, tokenizer, latent_hw)};
+            };
+        });
+    };
+    return plan::plan_stage(plan_request);
+}
+
+std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeights& prepared,
+    const std::vector<SdxlCohortMember>& members, const Gpu& card, bool hires, int width, int height,
+    const std::vector<torch::Tensor>& inputs, const ClipBPE& tokenizer) {
+    if ((!prepared.unet_representation && !prepared.unet_blocks) || members.size() < 2) return {};
+    for (const auto& member : members)
+        if (!member.request || !member.conditioning || !member.conditioning->valid()) return {};
+    // The fused path runs the UNet resident: under the INI's always-stream there is no cohort plan.
+    if (runtime_tuning().stream_always("sdxl_unet")) return {};
+    torch::NoGradGuard no_grad;
+    const auto& first = *members.front().request;
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    plan::PlanRequest plan_request{plan::PlanKey("sdxl", hires ? "cohort_hires" : "cohort_base",
+                                                  card.cuda_index(), workspace)};
+    auto& key = plan_request.key;
+    plan_request.detail = "width=" + std::to_string(width) + " height=" + std::to_string(height)
+                        + " members=" + std::to_string(members.size());
+    // The cohort's structure only (what every member shares, by the fusion rules; never a member's own
+    // prompt, seed or guidance): the UNet, the resolved prediction and zSNR, the pass's schedule, the
+    // width, the padded chunk count, and the canvas as symbols.
+    key_sdxl_unet(key, prepared);
+    const bool v_pred = first.prediction == PredictionType::VPrediction
+        || (first.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred);
+    const bool zsnr = first.zsnr < 0 ? prepared.checkpoint->ztsnr : first.zsnr != 0;
+    key.flag("v_pred", v_pred).flag("zsnr", zsnr);
+    key.choice("scheduler", to_string(parse_scheduler(first.scheduler).value_or(SigmaScheduler::Karras)));
+    key.count("steps", hires && first.hires_steps > 0 ? first.hires_steps : first.steps);
+    if (hires) key.count("hires_denoise", std::bit_cast<std::int32_t>(first.hires_denoise));
+    key.count("members", static_cast<std::int64_t>(members.size()));
+    int chunks = 1;
+    for (const auto& member : members)
+        for (const auto* text : {&member.request->positive_prompt, &member.request->negative_prompt}) {
+            const auto found = member.conditioning->by_text.find(*text);
+            if (found == member.conditioning->by_text.end()) return {};
+            chunks = std::max(chunks, found->second.num_chunks);
         }
-        return alternatives;
+    key.count("chunks", chunks);
+    // The canvas: the base pass's width and height (its latent their eighths); the hires pass's latents, every
+    // member's at the first's sizes (their layouts keyed: fb::meta_input checks the sizes).
+    std::optional<plan::PlanSize> width_size, height_size;
+    std::vector<plan::PlanSize> latent_sizes;
+    key.count("inputs", static_cast<std::int64_t>(inputs.size()));
+    if (hires) {
+        if (inputs.size() != members.size()) return {};
+        latent_sizes = plan_request.tensor("latent", inputs.front(), {0, 1});
+        for (std::size_t i = 1; i < inputs.size(); ++i)
+            plan_request.key_layout("latent." + std::to_string(i), inputs[i]);
+    } else {
+        width_size = plan_request.size("width", width, 8);
+        height_size = plan_request.size("height", height, 8);
+    }
+    plan_request.templated = true;
+    plan_request.alignment = 512;
+    plan_request.graph_pool = true;
+    plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
+        for (auto& plan : plans) plan.retained_components = {prepared.unet_key};
+    };
+    std::array<StageResourcePlan, 2> traced_plans;   // (alive until the trace returns: draft_of)
+    plan_request.trace = [&](std::span<const plan::Dim> symbols) {
+        const SdxlUnetOptions options{static_cast<int>(members.size()), false, false, 1};
+        return sdxl_unet_alternatives(prepared, card, workspace, options, traced_plans,
+                                      [&](SDXLUNet& model) -> SdxlUnetRun {
+            std::vector<torch::Tensor> latents;
+            plan::Shape latent_hw;
+            if (hires) {
+                const auto dims = plan::dims_of(latent_sizes, symbols);
+                for (const auto& input : inputs) latents.push_back(fb::meta_input(input, dims));
+            } else {
+                latent_hw = {plan::floordiv(height_size->in(symbols), 8), plan::floordiv(width_size->in(symbols), 8)};
+            }
+            return [&, model_ptr = &model, latents, latent_hw] {
+                // The cohort's run itself, on Meta: each member's request with the checkpoint's markers resolved
+                // (a Meta pipeline has no checkpoint to detect them from).
+                SDXLPipeline pipeline(torch::Device(torch::kMeta), prepared.inference_dtype, tokenizer);
+                std::vector<GenerateParams> resolved;
+                resolved.reserve(members.size());
+                for (const auto& member : members) {
+                    auto request = *member.request;
+                    if (request.prediction == PredictionType::Epsilon && prepared.checkpoint->v_pred)
+                        request.prediction = PredictionType::VPrediction;
+                    if (request.zsnr < 0) request.zsnr = prepared.checkpoint->ztsnr ? 1 : 0;
+                    resolved.push_back(std::move(request));
+                }
+                std::vector<SDXLPipeline::BaseDenoiseBatchItem> items;
+                for (std::size_t i = 0; i < members.size(); ++i)
+                    items.push_back({&resolved[i], members[i].conditioning, {}, {}});
+                const auto results = pipeline.generate_batch_no_decode(items, hires, latents, model_ptr,
+                                                                       hires ? nullptr : &latent_hw);
+                std::vector<torch::Tensor> outputs;
+                for (const auto& result : results) outputs.push_back(result.x_final);
+                return outputs;
+            };
+        });
     };
     return plan::plan_stage(plan_request);
 }
@@ -884,7 +1010,7 @@ void sdxl_request_pixel_ceiling(std::shared_ptr<const PreparedSdxlWeights> prepa
                 inputs.push_back(torch::empty({1, 4, height / 8, width / 8},
                     torch::TensorOptions().dtype(prepared->inference_dtype)));
             const auto plans = sdxl_denoise_resource_plans(*prepared, conditioning, sized,
-                on, hires, width, height, inputs, *tokenizer, /*batch_width=*/1);
+                on, hires, width, height, inputs, *tokenizer);
             std::size_t smallest = 0;
             for (const auto& plan : plans)
                 if (plan.complete && (smallest == 0 || plan.total_bytes() < smallest)) smallest = plan.total_bytes();

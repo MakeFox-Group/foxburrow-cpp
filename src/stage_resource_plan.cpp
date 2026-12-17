@@ -421,6 +421,13 @@ void key_generate_request(plan::PlanKey& key, const GenerateParams& r, bool size
 }
 #undef FB_GENERATE_PARAMS_PLAN
 
+void key_schedule(plan::PlanKey& key, const std::string& name, const std::vector<std::pair<int, std::size_t>>& entries) {
+    key.count(name, static_cast<std::int64_t>(entries.size()));
+    for (std::size_t i = 0; i < entries.size(); ++i)
+        key.count(name + "." + std::to_string(i) + ".end", entries[i].first)
+           .count(name + "." + std::to_string(i) + ".prompt", static_cast<std::int64_t>(entries[i].second));
+}
+
 int card_vae_tile_batch(const Gpu& card) {
     auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("VAE planning has no dispatcher configuration");

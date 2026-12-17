@@ -330,6 +330,10 @@ namespace plan { class PlanKey; }
 // unclassed does not compile). `sizes` false: the picture's and the hires target's width and height are only
 // keyed as set or not, for a family whose template takes them as symbols (PlanRequest::size).
 void key_generate_request(plan::PlanKey& key, const GenerateParams& request, bool sizes = true);
+// A prompt's step schedule in the key: its (end step, prompt) entries, the prompt as the family identifies
+// its structure (Anima/MOSS: the prepared prompt's index; SDXL: the text's chunk count). One form for
+// every family's scheduled prompts.
+void key_schedule(plan::PlanKey& key, const std::string& name, const std::vector<std::pair<int, std::size_t>>& entries);
 
 class Gpu;
 // The most VAE tiles one forward batches on `card` when the request names none: its lane's setting

@@ -107,6 +107,12 @@ Rules for this list (owner, 2026-12-16):
     chunks), the negative's schedules, the padding text's chunks.
     end_image: no SDXL code reads it. So EVERY SDXL denoise is templated; the text-digest exact path is
     deleted. sdxl_denoise_is_plain remains only as the picture ceiling's "lightest request" test.
+    DUPLICATION FOUND AND CONVERTED (same pass): the SdxlTuning completeness check was a hand-written
+    aggregate count (AnyField/BraceInitialisable): now aggregate_fields<SdxlTuning> == 12. key_schedule
+    (Anima/MOSS) moved to stage_resource_plan.{hpp,cpp} and the SDXL structure key uses it. The region
+    rectangles are NOT keyed: build_region_masks (regional.cpp, shared by SDXL and Anima) compares rows and
+    columns to the bounds inside a latent-sized mask, so no allocation follows a rectangle (the Anima key's
+    own reasoning).
   - [ ] **P1c** SDXL CLIP (sdxl_resource_plan.cpp:602) is a hand-written ResourceLiveness simulation on the
     exact tier: moved onto the traced encoder on Dims, templated (chunks per prompt C a symbol, §7).
   - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the

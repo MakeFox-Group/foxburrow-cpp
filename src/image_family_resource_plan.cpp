@@ -31,13 +31,6 @@ namespace {
 // What an image plan's key adds for the parts of a job the builders read beyond its settings
 // (key_generate_request): the prepared Anima or MOSS prompt layout (every prompt's lengths, the schedules,
 // the regions), the prepared source picture (its size, crop box and tensors), the stage's model reference.
-// A step schedule ((end step, prompt) pairs) in the key.
-void key_schedule(plan::PlanKey& key, const std::string& name, const std::vector<std::pair<int, std::size_t>>& entries) {
-    key.count(name, static_cast<std::int64_t>(entries.size()));
-    for (std::size_t i = 0; i < entries.size(); ++i)
-        key.count(name + "." + std::to_string(i) + ".end", entries[i].first)
-           .count(name + "." + std::to_string(i) + ".prompt", static_cast<std::int64_t>(entries[i].second));
-}
 void key_composable(plan::PlanKey& key, const std::vector<std::pair<float, std::size_t>>& prompts) {
     key.count("composable_prompts", static_cast<std::int64_t>(prompts.size()));
     for (std::size_t i = 0; i < prompts.size(); ++i)

@@ -26,6 +26,7 @@
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/aggregate_fields.hpp"
 #include "foxburrow/regional.hpp"
 #include "foxburrow/tokenization.hpp"
 
@@ -654,14 +655,8 @@ namespace foxburrow {
 namespace {
 // Every SdxlTuning field picks code or a weights representation: all of them are in the key. A field added to
 // the struct fails this assertion until it is keyed below.
-// Its field count: an aggregate takes at most as many initialisers as it has fields, so a new field of any type
-// trips this (a sizeof check missed a bool landing in padding: audit 5).
-struct AnyField { template <class T> operator T() const; };
-template <class T, class... A> concept BraceInitialisable = requires { T{std::declval<A>()...}; };
-static_assert(BraceInitialisable<SdxlTuning, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField,
-                                 AnyField, AnyField, AnyField, AnyField, AnyField> &&
-              !BraceInitialisable<SdxlTuning, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField, AnyField,
-                                  AnyField, AnyField, AnyField, AnyField, AnyField, AnyField>,
+// Its field count (aggregate_fields: a sizeof check missed a bool landing in padding, audit 5).
+static_assert(aggregate_fields<SdxlTuning> == 12,
               "a new SdxlTuning field must be added to key_sdxl_tuning (and this count of 12)");
 void key_sdxl_tuning(plan::PlanKey& key, const SdxlTuning& t) {
     key.flag("fp8", t.fp8_enabled).flag("fp8_per_channel", t.fp8_per_channel)
@@ -707,9 +702,10 @@ namespace {
 // chunk count (the encoded tensors' sizes follow the chunks; the padding to the longest is the impl's).
 void key_sdxl_prompt_structure(plan::PlanKey& key, const GenerateParams& request,
                                const SDXLPipeline::EncodedPrompts& conditioning) {
+    // (a text the conditioning lacks: the impl throws "undeclared SDXL conditioning text"; keyed as 0)
     const auto chunks = [&](const std::string& text) -> std::int64_t {
         const auto found = conditioning.by_text.find(text);
-        return found == conditioning.by_text.end() ? -1 : found->second.num_chunks;
+        return found == conditioning.by_text.end() ? 0 : found->second.num_chunks;
     };
     key.count("prompt.empty.chunks", chunks(""));   // (the padding's text)
     const bool regional = detect_regional_keywords(request.positive_prompt);
@@ -721,12 +717,12 @@ void key_sdxl_prompt_structure(plan::PlanKey& key, const GenerateParams& request
         key.count("prompt.regions", static_cast<std::int64_t>(parsed.regions.size()))
            .flag("prompt.region_negatives", parsed.has_per_region_neg)
            .count("prompt.base.chunks", parsed.base_prompt.empty() ? -1 : chunks(parsed.base_prompt));
+        // (the rectangles are contents: build_region_masks fills masks at the latent's sizes whatever they
+        // are, as the Anima key says)
         for (std::size_t i = 0; i < parsed.regions.size(); ++i) {
             const auto& r = parsed.regions[i];
             const auto at = "prompt.region." + std::to_string(i);
-            // (the rectangle: its masks are made at the latent's size, their edges from these fractions)
-            key.real(at + ".x0", r.x0).real(at + ".y0", r.y0).real(at + ".x1", r.x1).real(at + ".y1", r.y1)
-               .count(at + ".chunks", chunks(r.prompt))
+            key.count(at + ".chunks", chunks(r.prompt))
                .count(at + ".negative.chunks", parsed.has_per_region_neg ? chunks(r.negative) : -1);
         }
         return;
@@ -740,10 +736,9 @@ void key_sdxl_prompt_structure(plan::PlanKey& key, const GenerateParams& request
             {".base", parse_prompt_schedule(text, base_steps)},
             {".hires", parse_prompt_schedule(text, hires_steps, base_steps, 1.0)}};
         for (const auto& [pass, schedule] : passes) {
-            key.count(name + pass, static_cast<std::int64_t>(schedule.size()));
-            for (std::size_t e = 0; e < schedule.size(); ++e)
-                key.count(name + pass + "." + std::to_string(e) + ".end", schedule[e].end_at_step)
-                   .count(name + pass + "." + std::to_string(e) + ".chunks", chunks(schedule[e].text));
+            std::vector<std::pair<int, std::size_t>> entries;
+            for (const auto& e : schedule) entries.emplace_back(e.end_at_step, static_cast<std::size_t>(chunks(e.text)));
+            key_schedule(key, name + pass, entries);
         }
     };
     const auto terms = parse_composable(request.positive_prompt);

@@ -457,7 +457,8 @@ int card_vae_tile_batch(const Gpu& card) {
 
 StreamingDepths card_streaming_depths(const Gpu& card, int family_ceiling) {
     if (const int forced = runtime_tuning().prefetch_depth_override; forced > 0) return {forced, true};
-    if (const auto own = card_gpu_config(card).prefetch_depth) return {std::max(1, *own), false};
+    // (a card's 0, the old "auto", names no ceiling: the family's or [defaults]' then)
+    if (const auto own = card_gpu_config(card).prefetch_depth; own && *own > 0) return {*own, false};
     return {std::max(1, family_ceiling > 0 ? family_ceiling : planning_dispatcher().defaults().prefetch_depth), false};
 }
 

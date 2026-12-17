@@ -709,7 +709,7 @@ public:
                // WHICH LANE of the card is asking (Pipeline::lane_slot).
                //
                // A STREAMED component gets one device copy PER LANE, because
-               // stream_unload_block re-seats block parameters in place and
+               // the streamed walk re-binds block parameters in place and
                // drives a module-member prefetcher -- two lanes on one module
                // corrupt each other mid-forward. A fully-resident component
                // ignores this entirely: Model::slot_of() collapses it to 0

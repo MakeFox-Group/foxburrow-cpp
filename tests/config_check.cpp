@@ -85,14 +85,13 @@ int main(int argc, char** argv) {
         fixture.rejects("[ltx]\nfbcache_taylor_order=3", "[ltx] fbcache_taylor_order");
         fixture.rejects("[ltx]\nfbcache_warmup=-1", "[ltx] fbcache_warmup");
         fixture.rejects("[anima]\nfbcache_max_consec_skips=-1", "[anima] fbcache_max_consec_skips");
-        fixture.rejects("[defaults]\ndefrag_fragmentation_threshold=1.1", "[defaults] defrag_fragmentation_threshold");
         fixture.rejects("[scheduler]\nurgency_premium_budget_ms=-1", "[scheduler] urgency_premium_budget_ms");
         for (const std::string value : {"0", "-1", "1e100", "1e-100"})
             fixture.rejects("[sdxl]\nfp8_act_headroom=" + value, "[sdxl] fp8_act_headroom");
         require(fixture.parse("[ltx]\nsched_terminal=0\neta=1").ltx.eta == 1, "valid LTX boundary failed");
         require(fixture.parse("[ltx]\nsched_terminal=0.999999").ltx.sched_terminal < 1, "valid terminal rejected");
-        require(fixture.parse("[defaults]\ndefrag_fragmentation_threshold=0").defaults.defrag_fragmentation_threshold == 0,
-                "defrag disable sentinel rejected");
+        // (a retired no-effect knob is warned by name and ignored, never a parse failure)
+        (void)fixture.parse("[defaults]\ndefrag_fragmentation_threshold=0");
         if (argc > 1) {
             const auto example = foxburrow::load_config_from_ini(argv[1]);
             require(!example.caches.pools.empty(), "example has no active pools");

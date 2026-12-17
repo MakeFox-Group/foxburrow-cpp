@@ -138,7 +138,7 @@ int main(int argc, char** argv) {
         return v->decoder->forward_streamed(v->post_quant_conv->forward(z));
     });
     auto tiled = run("decode tiled", vae, meta, z32, [tile](Flux2VAE& v, const torch::Tensor& z) {
-        return tiled_vae_decode(v, z, tile, std::max(8, tile / 4), 1);
+        return tiled_vae_decode(v, z, tile, flux2_vae_tile_overlap(tile), 1);
     });
     std::printf("decode PSNR vs plain: streamed %.2f dB, tiled %.2f dB; input round trip (plain) %.2f dB\n",
                 psnr(streamed, plain), psnr(tiled, plain), psnr(plain.clamp(-1, 1), image));

@@ -542,8 +542,4 @@ torch::Tensor Flux2VAEImpl::decoder_latent(const torch::Tensor& z) {
     return flux2_unpatch(z * s + m);
 }
 
-torch::Tensor Flux2VAEImpl::decode(const torch::Tensor& z_in) {
-    return decoder->forward(post_quant_conv->forward(decoder_latent(z_in)));
-}
-
 }  // namespace foxburrow

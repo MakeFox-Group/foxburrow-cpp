@@ -51,8 +51,6 @@ namespace foxburrow {
 // DiTStreamingSource does. Flux2 has NO LoRA path, so there is no per-block
 // LoRA merge here.
 struct Flux2DiTStreamingSource {
-    // FALLBACK ONLY -- see Qwen3StreamingSource::file.
-    std::filesystem::path file;
     // HOST MASTER: every streamed block at the ready dtype. Set => blocks come
     // from RAM and the mmap is never touched on the hot path.
     // OWNING — see ComponentModel::LoadFn. Read per block per step, so its
@@ -423,17 +421,15 @@ TORCH_MODULE(SingleStreamBlock);
 //   single_stream_modulation,
 //   final_layer.{norm_final, linear, adaLN_modulation.1}
 // ---------------------------------------------------------------------------
-struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
+struct Flux2DiTImpl : torch::nn::Module {
     // Default-constructible (klein-9b-kv params) so the holder works with
     // ComponentModuleCache<Flux2DiT>, which default-constructs HolderT() before
     // the loader closure reassigns it via `m = Flux2DiT(params)`. Mirrors
     // S3DiTImpl / Qwen3ModelImpl which both default all ctor args.
-    Flux2DiTImpl(const Klein9BParams& params = Klein9BParams{}) : params_(params) {
-        Flux2DiTImpl::reset();
-    }
-    // (out of line: the streamed session's type is complete in flux2_dit.cpp)
+    // (constructor and destructor out of line: the streamed session's type is complete in flux2_dit.cpp)
+    Flux2DiTImpl(const Klein9BParams& params = Klein9BParams{});
     ~Flux2DiTImpl();
-    void reset() override;
+    void reset();   // (builds the submodules; a plain Module: it owns a streamed-walk session, never cloned)
 
     // Text-to-image forward. Inputs:
     //   x:        [B, L_img, in_channels]      packed latent (post pixel-shuffle)

@@ -395,8 +395,8 @@ public:
 
     // WHICH LANE OF ITS CARD this pipeline instance runs on (Lane::split_slot).
     //
-    // Streamed components need a device copy PER LANE -- stream_unload_block
-    // re-seats block parameters in place and drives a module-member prefetcher,
+    // Streamed components need a device copy PER LANE -- the streamed walk
+    // (StreamedBlockSequence) re-binds block parameters in place and drives a module-member prefetcher,
     // so two lanes sharing one module corrupt each other's forward. This is how
     // that identity reaches ComponentStore::get.
     //
@@ -412,8 +412,8 @@ public:
     //
     // Every family used to answer "what must survive the eviction I am about to
     // plan" from its own held tokens -- six re-inventions of one idea, which is
-    // what Stage::keep_set() was specified to replace and why this plan lists
-    // ensure_vram_for_stage for deletion.
+    // what Stage::keep_set() was specified to replace (the families'
+    // ensure_vram_for_stage reservations are gone: the committed plan reserves).
     //
     // Installed here rather than threaded through ~10 pipeline signatures
     // because it is per-STAGE-INVOCATION state and a pipeline is per-LANE:

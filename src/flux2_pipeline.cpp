@@ -23,7 +23,6 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/state_dict_loader.hpp"
-#include "foxburrow/cost_model.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
@@ -141,10 +140,11 @@ ComponentStore<Flux2DiT>& flux2_dit_cache() {
     return inst;
 }
 
-// The DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation (a
-// resident and a streamed module are different components). One answer for the loaders and plan_components.
-ComponentPayloadHash flux2_dit_payload(const std::string& content_tag, bool streamed) {
-    return payload_hash_of(content_tag + (streamed ? ":dit:streamed" : ":dit"));
+// The DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation: a
+// resident module (depth 0) and a streamed one at each prefetch depth are different components (a streamed
+// module's session holds its rings at its depth). One answer for the loaders and plan_components.
+ComponentPayloadHash flux2_dit_payload(const std::string& content_tag, int depth) {
+    return payload_hash_of(content_tag + ":dit" + (depth ? ":streamed:" + std::to_string(depth) : std::string{}));
 }
 ComponentPayloadHash flux2_vae_payload(const std::string& content_tag) {
     return payload_hash_of(content_tag + ":vae");
@@ -166,7 +166,7 @@ struct Flux2Pipeline::Impl {
     Bundle bundle;
     // Lane identity, mirrored from the owning Pipeline so the component loads
     // below can key their device copy per lane. Streamed components need one
-    // copy per lane (stream_unload_block re-seats parameters in place); fully
+    // copy per lane (the streamed walk re-binds parameters in place); fully
     // resident ones collapse to slot 0 in Model::slot_of and stay shared.
     int lane_slot = 0;
 
@@ -198,9 +198,9 @@ struct Flux2Pipeline::Impl {
     // Flux2DiT module — its raw SafetensorsFile* is kept alive by the cache's
     // src_pin, not a pipeline member.)
 
-    // The representation load_dit last loaded: the committed plan's (load_dit lets a held DiT of the other kind
-    // go). The block lookahead is the plan's, read by the streamed walk itself.
-    bool dit_streamed = false;
+    // The representation load_dit last loaded: the committed plan's prefetch depth, 0 when resident (load_dit
+    // lets a held DiT of another representation go).
+    int dit_depth = 0;
 
     // (The `Life` liveness guard is DELETED, same as Z-Image's. It documented
     // hooks that capture a shared_ptr<Life> and check `alive` before touching
@@ -306,7 +306,8 @@ struct Flux2Pipeline::Impl {
         const auto plan = StageResourcePlanScope::current();
         if (!plan || !plan->complete) throw std::logic_error("Flux2 DiT load has no committed resource plan");
         const bool streamed = plan->streamed;
-        if (dit_loaded && dit_streamed != streamed) unload_dit_inner();
+        const int depth = streamed ? plan->prefetch_depth : 0;
+        if (dit_loaded && dit_depth != depth) unload_dit_inner();
         if (dit_loaded) return dit;
         if (!bundle.primary) throw std::runtime_error("Flux2: no DiT");
         spdlog::info("[{}] loading Flux2 DiT ({})", device.str(), streamed ? "streaming blocks" : "resident");
@@ -318,7 +319,7 @@ struct Flux2Pipeline::Impl {
         // "flux2" family) sound. src_pin = the bundle's DiT SafetensorsFile shared_ptr:
         // the Flux2DiTStreamingSource installed below holds a RAW SafetensorsFile* into
         // it, so the pin MUST be that shared_ptr or the streaming source dangles.
-        const auto payload = flux2_dit_payload(bundle.primary->content_tag(), streamed);
+        const auto payload = flux2_dit_payload(bundle.primary->content_tag(), depth);
         auto loaded = flux2_dit_cache().get(
             payload, device, inference_dtype, "flux2_dit",
             stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
@@ -371,7 +372,6 @@ struct Flux2Pipeline::Impl {
                 // stream from the host master; the path is only the fallback.
                 Flux2DiTStreamingSource ssrc;
                 ssrc.host = host_w;      // stream from RAM
-                ssrc.file = src.path();  // fallback path only; the master (host) is the source
                 ssrc.device = dev;
                 ssrc.dtype = dt;
                 m->set_streaming_source(std::move(ssrc));
@@ -381,10 +381,12 @@ struct Flux2Pipeline::Impl {
             /*stream_total_bytes=*/0,
             // Whole file (empty prefix): this file holds only the DiT, and its
             // streamed keys are block-prefixed rather than sharing one prefix.
-            /*host_fn=*/[src = bundle.primary](torch::Device, c10::ScalarType dt) {
-                auto f = src.read();
-                return capture_file_to_host(*f, "", "flux2:dit", dt, /*ready=*/true);
-            },
+            // (a streamed plan's only: a resident DiT loads from the file and never reads a master)
+            /*host_fn=*/streamed ? ComponentStore<Flux2DiT>::HostFn(
+                [src = bundle.primary](torch::Device, c10::ScalarType dt) {
+                    auto f = src.read();
+                    return capture_file_to_host(*f, "", "flux2:dit", dt, /*ready=*/true);
+                }) : ComponentStore<Flux2DiT>::HostFn{},
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
             /*lane_slot=*/lane_slot);
@@ -393,7 +395,7 @@ struct Flux2Pipeline::Impl {
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
         // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         dit_loaded = true;
-        dit_streamed = streamed;
+        dit_depth = depth;
         return dit;
     }
 
@@ -714,7 +716,7 @@ std::vector<ContentKey> Flux2Pipeline::plan_components(const Stage& stage, const
     if (op == "flux2_dit_sample") {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::Flux2Dit;
         keys.push_back({reference, component_representation_hash(
-            flux2_dit_payload(bundle.primary.content_tag(), plan.streamed),
+            flux2_dit_payload(bundle.primary.content_tag(), plan.streamed ? plan.prefetch_depth : 0),
             family_fixed_dtype(ModelFamily::Flux2).value(), "flux2_dit")});
     } else if (op == "flux2_vae_decode") {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::Flux2Vae;
@@ -777,7 +779,7 @@ std::vector<plan::PlanDraft> Flux2Pipeline::resource_plans(const Stage& stage, c
                     plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, bytes);
                 }
                 // (the streamed walk's blocks, each group's: their layouts are the rings')
-                const auto add_block = [&](const torch::nn::Module& block) {
+                const auto add_block = [&](torch::nn::Module& block) {
                     const auto layout = module_layout(block, dtype);
                     ++block_count;
                     block_storage = checked_resource_add(block_storage, layout.bytes);
@@ -793,7 +795,7 @@ std::vector<plan::PlanDraft> Flux2Pipeline::resource_plans(const Stage& stage, c
                 replay_dit = dit;
                 pipeline.impl_->dit = dit;
                 pipeline.impl_->dit_loaded = true;
-                pipeline.impl_->dit_streamed = false;
+                pipeline.impl_->dit_depth = 0;
             } else {
                 auto vae = Flux2VAE();
                 vae->to(torch::kMeta, torch::kFloat32);

@@ -419,6 +419,7 @@ void Flux2DiTImpl::reset() {
         Flux2LastLayer(params_.hidden_size, params_.in_channels));
 }
 
+Flux2DiTImpl::Flux2DiTImpl(const Klein9BParams& params) : params_(params) { reset(); }
 Flux2DiTImpl::~Flux2DiTImpl() = default;
 
 // The whole forward (precompute, then the step): what a single call needs.

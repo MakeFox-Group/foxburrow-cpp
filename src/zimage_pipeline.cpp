@@ -182,18 +182,19 @@ ComponentStore<FluxAutoencoderKL>& zimage_vae_cache() {
 // forward at a time" — that is FALSE: one-task-per-GPU is enforced per LANE
 // (Lane::busy_, per-lane active_job_) while this copy is keyed by physical cuda
 // ordinal, so with parallel_stages > 1 both lanes of a card get the SAME module.
-// The forward does not merely read it: stream_unload_block re-seats block
-// parameters onto CPU tensors mid-forward and one member BlockPrefetcher is
-// driven from the forwarding thread.
+// A streamed forward does not merely read it: the streamed walk re-binds block
+// parameters mid-forward and one member session is driven from the forwarding
+// thread.
 ComponentStore<S3DiT>& zimage_dit_cache() {
     static ComponentStore<S3DiT> inst;
     return inst;
 }
 
-// The S3-DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation (a
-// resident and a streamed module are different components). One answer for the loaders and plan_components.
-ComponentPayloadHash zimage_dit_payload(const std::string& content_tag, bool streamed) {
-    return payload_hash_of(content_tag + (streamed ? ":dit:streamed" : ":dit"));
+// The S3-DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation: a
+// resident module (depth 0) and a streamed one at each prefetch depth are different components (a streamed
+// module's session holds its rings at its depth, as Anima's). One answer for the loaders and plan_components.
+ComponentPayloadHash zimage_dit_payload(const std::string& content_tag, int depth) {
+    return payload_hash_of(content_tag + ":dit" + (depth ? ":streamed:" + std::to_string(depth) : std::string{}));
 }
 ComponentPayloadHash zimage_vae_payload(const std::string& content_tag) {
     return payload_hash_of(content_tag + ":vae");
@@ -234,10 +235,10 @@ struct ZImagePipeline::Impl {
     TenantId tok_dit = kNoTenant;
     // STREAMED-FORWARD GUARD for the shared DiT copy.
     //
-    // forward_streamed does not merely read these weights — stream_unload_block
-    // re-seats every parameter of a block onto a CPU tensor via set_data() while
-    // the next block prefetches, and it drives ONE S3DiTImpl-member
-    // BlockPrefetcher from whatever thread is forwarding. The copy is keyed by
+    // A streamed forward does not merely read these weights — the streamed walk
+    // re-binds every parameter of a block (to its ring entry, then back to Meta)
+    // while the next block prefetches, and it drives ONE S3DiTImpl-member
+    // session from whatever thread is forwarding. The copy is keyed by
     // physical cuda ordinal, so under parallel_stages > 1 both lanes of a card
     // get the SAME module: lane B would turn block i's weights into CPU tensors
     // while lane A is inside block_forward_fn on them, with two threads mutating
@@ -279,9 +280,74 @@ struct ZImagePipeline::Impl {
     // ComponentModel*, neither of which points at this Impl. See the note in
     // ~Impl.)
 
-    // The representation load_dit last loaded: the committed plan's (streamed or resident; load_dit lets a held
-    // DiT of the other kind go). The block lookahead is the plan's, read by the streamed walk itself.
-    bool dit_streamed = false;
+    // The representation load_dit last loaded: the committed plan's prefetch depth, 0 when resident (load_dit
+    // lets a held DiT of another representation go).
+    int dit_depth = 0;
+
+    Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
+        : device(d), inference_dtype(dt), tokenizer(tok) {}
+
+    ~Impl() {
+        // No liveness flag to flip: no eviction hook points at this Impl at all.
+        // No registry tokens are forgotten here: the Qwen3 / S3-DiT / VAE registry
+        // entries now ALL belong to the content-addressed caches (qwen_module_cache(),
+        // zimage_dit_cache(), zimage_vae_cache()), not this pipeline. Dropping the
+        // holder members below releases our use_count refs; each cache's own eviction
+        // hook reclaims the GPU copy once the last holder releases. Calling
+        // reg->forget here would yank a cache's entry out from under it (the prior VAE
+        // bug, now extended to Qwen3 + S3-DiT).
+        qwen = Qwen3Model(nullptr);
+        dit  = S3DiT(nullptr);
+        vae  = FluxAutoencoderKL(nullptr);
+    }
+
+    void empty_cache() {
+        if (device.is_cuda()) {
+            // STOCK only — the full sweep is the 51648e9 regression class: on a
+            // carved device cca::emptyCache routes through the installed
+            // allocator and decommits every idle arena granule, which on
+            // maltose made each shed cost the card its warm set (denoise
+            // regression). zimage is served by NO burrow today, so this was
+            // dormant — the conversion is done now so enabling the family
+            // somewhere does not re-run that incident.
+            fb::FbCudaAllocator::instance().emptyStockCache();
+        }
+    }
+    void unload_qwen() {
+        if (qwen_loaded) {
+            spdlog::info("[{}] unloading Qwen3", device.str());
+            // Qwen3 is now content-shared in qwen_module_cache(): the registry token +
+            // entry belong to the CACHE, not this pipeline. Just drop our holder ref
+            // (clear our token reference WITHOUT touching the registry) — the cache's
+            // own eviction hook reclaims the GPU copy once the last holder (use_count)
+            // releases. Calling reg->forget here would yank the cache's entry.
+            tok_qwen = kNoTenant;
+            qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
+        }
+    }
+    void unload_dit() {
+        if (dit_loaded) {
+            spdlog::info("[{}] unloading S3-DiT", device.str());
+            // S3-DiT is now content-shared in zimage_dit_cache(): the registry token +
+            // entry belong to the CACHE, not this pipeline. Drop our holder ref only;
+            // the cache's eviction hook reclaims the GPU copy once use_count falls.
+            tok_dit = kNoTenant;
+            dit = S3DiT(nullptr); dit_loaded = false; empty_cache();
+        }
+    }
+    void unload_vae() {
+        if (vae_loaded) {
+            spdlog::info("[{}] unloading VAE", device.str());
+            // The VAE is now content-shared in zimage_vae_cache(): the registry
+            // token + entry belong to the CACHE, not this pipeline. Just drop our
+            // holder ref (and forget our token reference WITHOUT touching the
+            // registry) — the cache's own eviction hook reclaims the GPU copy once
+            // the last holder (use_count) releases. Calling reg->forget here would
+            // yank the cache's entry out from under it.
+            tok_vae = kNoTenant;
+            vae = FluxAutoencoderKL(nullptr); vae_loaded = false; empty_cache();
+        }
+    }
 
     void unload_all() {
         unload_qwen();
@@ -307,7 +373,8 @@ struct ZImagePipeline::Impl {
         const auto plan = StageResourcePlanScope::current();
         if (!plan || !plan->complete) throw std::logic_error("Z-Image DiT load has no committed resource plan");
         const bool streamed = plan->streamed;
-        if (dit_loaded && dit_streamed != streamed) unload_dit();
+        const int depth = streamed ? plan->prefetch_depth : 0;
+        if (dit_loaded && dit_depth != depth) unload_dit();
         if (dit_loaded) return dit;
         if (!bundle.primary) throw std::runtime_error("Z-Image: no DiT bundle");
 
@@ -340,7 +407,7 @@ struct ZImagePipeline::Impl {
         // src_pin = the bundle's DiT SafetensorsFile shared_ptr: the DiTStreamingSource
         // below holds a RAW SafetensorsFile* into it, so the pin MUST be that shared_ptr
         // or the streaming source dangles.
-        const auto payload = zimage_dit_payload(bundle.primary->content_tag(), streamed);
+        const auto payload = zimage_dit_payload(bundle.primary->content_tag(), depth);
         auto loaded = zimage_dit_cache().get(
             payload, device, inference_dtype, "s3_dit",
             stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
@@ -409,10 +476,12 @@ struct ZImagePipeline::Impl {
             // file for. Whole file (empty prefix): the DiT's streamed keys go
             // through a `mapper`, not a fixed prefix, and this file holds only
             // the DiT.
-            /*host_fn=*/[src = bundle.primary](torch::Device, c10::ScalarType dt) {
-                auto f = src.read();
-                return capture_file_to_host(*f, "", "zimage:s3_dit", dt, /*ready=*/true);
-            },
+            // (a streamed plan's only: a resident DiT loads from the file and never reads a master)
+            /*host_fn=*/streamed ? ComponentStore<S3DiT>::HostFn(
+                [src = bundle.primary](torch::Device, c10::ScalarType dt) {
+                    auto f = src.read();
+                    return capture_file_to_host(*f, "", "zimage:s3_dit", dt, /*ready=*/true);
+                }) : ComponentStore<S3DiT>::HostFn{},
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
             /*lane_slot=*/lane_slot);
@@ -421,7 +490,7 @@ struct ZImagePipeline::Impl {
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
         // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         dit_loaded = true;
-        dit_streamed = streamed;
+        dit_depth = depth;
         return dit;
     }
 
@@ -656,13 +725,13 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     auto& dit = impl_->load_dit();
     // A resident DiT is one shared module: a LoRA merged into it would compound every step and reach every job
     // on the card, so a plan with LoRAs is streamed (merged into each freshly loaded block); never otherwise.
-    if (!replay && !impl_->dit_streamed && !req.resolved_loras.empty())
+    if (!replay && impl_->dit_depth == 0 && !req.resolved_loras.empty())
         throw std::logic_error("a resident Z-Image DiT plan was committed for a job with LoRAs");
 
     // ---- 3) Flow-match Euler sampling ----
     // EXCLUSIVE for the whole sampling loop. The streamed forward MUTATES this
-    // shared per-card copy — stream_unload_block re-seats block parameters onto
-    // CPU tensors mid-forward, set_streamer_loras writes the module's own LoRA
+    // shared per-card copy — the streamed walk re-binds block parameters
+    // mid-forward, set_streamer_loras writes the module's own LoRA
     // vector, and one member BlockPrefetcher is driven from the forwarding
     // thread. Two lanes on one card hold the SAME module, so this must be
     // serialised rather than merely ordered.
@@ -701,14 +770,14 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
             if (resolved.bound == 0)
                 throw std::runtime_error("lora '" + L.name + "' has no tensor the Z-Image model takes "
                                          "(none of its keys names a main block's projection in a spelling that is read)");
-            if (resolved.unread > 0)
+            if (resolved.unread > 0 && !replay)   // (once per run, not per plan trace)
                 spdlog::warn("[{}] Z-Image LoRA '{}': {} of its modules are of nothing a LoRA is applied to here "
                              "(e.g. '{}') and are left out; {} are applied",
                              device.str(), L.name, resolved.unread, resolved.unread_example, resolved.bound);
             lora_failures.push_back(L.failure);
             dit_loras.emplace_back(std::move(L));
         }
-        if (!dit_loras.empty()) {
+        if (!dit_loras.empty() && !replay) {
             spdlog::info("[{}] Z-Image LoRAs: {} active", device.str(), dit_loras.size());
             for (const auto& l : dit_loras) {
                 spdlog::info("  - {} (scale={:.3f})", l.name, l.scale);
@@ -824,9 +893,8 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     }
 
     // Don't unconditionally unload the DiT here. EXPECTATIONS §5(2):
-    // "Maximise model residency". The VAE decode's own
-    // ensure_vram_for_stage will evict the DiT lazily if the decode
-    // budget actually requires it. Keeping the DiT resident lets the
+    // "Maximise model residency". The VAE decode's committed plan
+    // evicts the DiT lazily if its reservation actually requires it. Keeping the DiT resident lets the
     // scheduler's residency_bonus co-locate subsequent same-checkpoint
     // requests on this GPU.
     // Let go of this pipeline's handle so the component becomes EVICTABLE
@@ -871,7 +939,9 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
                              SharedModuleGuard::Mode::Shared);
     record_module_stream(*vae, device);
     // (tiled_vae_decode decodes whole-frame when the tile covers the latent)
-    torch::Tensor img = tiled_vae_decode(vae, z_for_vae, tile_lat, /*overlap=*/8, selected.tile_batch);
+    // (the request's overlap, else an eighth of the tile, at least 8: the decode's rule before the plan system)
+    const int overlap = req.vae_tile_overlap > 0 ? req.vae_tile_overlap : std::max(8, tile_lat / 8);
+    torch::Tensor img = tiled_vae_decode(vae, z_for_vae, tile_lat, overlap, selected.tile_batch);
     if (device.is_meta()) {
         impl_->vae = FluxAutoencoderKL(nullptr); impl_->vae_loaded = false;
         return img;
@@ -933,7 +1003,7 @@ std::vector<ContentKey> ZImagePipeline::plan_components(const Stage& stage, cons
     if (op == "zimage_dit_sample") {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::ZImageS3Dit;
         keys.push_back({reference, component_representation_hash(
-            zimage_dit_payload(bundle.primary.content_tag(), plan.streamed),
+            zimage_dit_payload(bundle.primary.content_tag(), plan.streamed ? plan.prefetch_depth : 0),
             family_fixed_dtype(ModelFamily::ZImage).value(), "s3_dit")});
     } else if (op == "zimage_vae_decode") {
         auto reference = stage.model_ref(); reference.subkind = ModelSubkind::ZImageVae;
@@ -1019,7 +1089,7 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
                 replay_dit = dit;
                 pipeline.impl_->dit = dit;
                 pipeline.impl_->dit_loaded = true;
-                pipeline.impl_->dit_streamed = false;
+                pipeline.impl_->dit_depth = 0;
             } else {
                 auto vae = FluxAutoencoderKL();
                 vae->to(torch::kMeta, torch::kFloat32);

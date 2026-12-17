@@ -804,8 +804,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         const auto evaluated = evaluation_ms >= 0 ? fmt::format(" eval_ms={:.3f}", evaluation_ms) : std::string();
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
+        // (a template evaluation over the 2 ms bar is said, whatever the stage's whole time)
         if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||
-             !request.memoize) && ms < 50.0)
+             !request.memoize) && ms < 50.0 && evaluation_ms <= 2.0)
             spdlog::debug("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}{}", request.key.family(),
                           request.key.op(), request.key.cuda_index(), request.detail, outcome, ms, evaluated);
         else

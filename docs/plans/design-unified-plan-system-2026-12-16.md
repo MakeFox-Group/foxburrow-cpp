@@ -1553,6 +1553,25 @@ Rules for this list (owner, 2026-12-16):
 - [x] ~~**E5** glucose SIGTERM hung for the full 600 s stop timeout~~ both causes fixed (a56eafcd traces skip
   settled passes; placement no longer asks a lane another job reserves), recorded at 12-16 18:36.
 
+- [ ] **E5** Tiled VAE and upscaler plans keyed per size (found by round 32, 2026-12-17). Every tiled
+  candidate is its own key (the tile edge and the batch are structure, key fields: §11), and the shrinking
+  fallback offered each size its own edges (the longer side halved: 76, 38, 19, 9 at 1216 px), so a new size
+  shared almost none of its keys: glucose round 32's 4 SDXL jobs made 224 vae_decode traces, 177 of them new
+  keys ("no variant yet"), and 54 vae_encode; about 2 s of tracing per new size, never amortised (prod has 99
+  TXT2IMG sizes a day, item 10). The same halving ladder was written four times (SDXL, LTX VAE, RRDB upscaler,
+  vae_tile_halvings for MOSS, Anima, FLUX.2 and Z-Image). FIX (044fc12c): one tile_ladder (tile_starts.hpp),
+  the powers of two from the largest at most half the longest side down to the minimum, used by all four
+  (vae_tile_halvings renamed vae_tile_ladder); SDXL's grid breakpoints (8-aligned edges where a tile row
+  disappears) kept on top. Research: no published tiler derives its tile edges from the picture size; ComfyUI's
+  VAEDecodeTiled offers tile_size in 32 px steps, 64-4096, overlap cut to a quarter of the tile when too large
+  [docs.comfy.org/built-in-nodes/VAEDecodeTiled]; Tiled VAE (multidiffusion-upscaler, ComfyUI-TiledDiffusion
+  tiled_vae.py, vae_optimize.py) picks from a fixed ladder per card memory (decoder 192/128/96/64 latent). The
+  powers of two lose nothing the fallback is for (it is used only below the breakpoints, where memory, not
+  work, decides); an upscaler's smallest edge becomes the power of two at or above its halo (at most 2x coarser,
+  inside the halo's own argument). The symbolic tile (one key per batch and card, the tile a symbol: TileAxis
+  over Dims, ceildiv by an expression, which ExprPool supports) is the further step; not taken now because the
+  key count is already a small fixed set and the feather masks read the tile length as a number
+  (make_feather_1d). To verify: the next round's vae_decode "no variant yet" count against round 32's.
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
 (run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,

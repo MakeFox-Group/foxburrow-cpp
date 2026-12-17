@@ -15,6 +15,7 @@
 #include <ATen/cuda/CUDAContext.h>
 
 #include <algorithm>
+#include <concepts>
 #include <limits>
 #include <span>
 #include <tuple>
@@ -32,6 +33,24 @@ using foxburrow::plan::PlanTrace;
 using foxburrow::plan::stash_dim;
 using foxburrow::plan::stash_shape;
 using foxburrow::plan::traced_values;
+
+// The safety checks of §12 (work item 13), proven where every build compiles them: a size taken as a scalar
+// (Dim::scalar(), S1: no guard recorded) can never become a shape. A ScalarValue converts to no integer and no
+// Dim, and no shape-taking wrapper accepts one; each negative check has its positive control beside it, so a
+// check that stops compiling for some other reason fails instead of passing vacuously.
+namespace safety {
+using foxburrow::plan::ScalarValue;
+template <class T> concept MakesShape = requires(T v) { Shape{v}; };
+template <class T> concept SizesEmpty = requires(T v) { fb::empty({v}, at::TensorOptions{}); };
+template <class T> concept SizesView = requires(T v, const at::Tensor& t) { fb::view(t, {v}); };
+template <class T> concept SizesNarrow = requires(T v, const at::Tensor& t) { fb::narrow(t, 0, v, v); };
+static_assert(!std::convertible_to<ScalarValue, std::int64_t> && !std::convertible_to<ScalarValue, Dim>);
+static_assert(!std::constructible_from<Dim, ScalarValue>);
+static_assert(MakesShape<Dim> && MakesShape<std::int64_t> && !MakesShape<ScalarValue>);
+static_assert(SizesEmpty<Dim> && SizesEmpty<std::int64_t> && !SizesEmpty<ScalarValue>);
+static_assert(SizesView<Dim> && !SizesView<ScalarValue>);
+static_assert(SizesNarrow<Dim> && !SizesNarrow<ScalarValue>);
+}  // namespace safety
 
 namespace {
 

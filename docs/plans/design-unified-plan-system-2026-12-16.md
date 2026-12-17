@@ -1010,9 +1010,18 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    operator's planning scope) so a formula buffer of that shape is fitted, not exempted.
 13. **`Dim::scalar()` misuse test** in §12's safety tests: a scalar routed into a shape fails to compile, and
    a deliberately unchecked path is caught by R3.
+   *Compile half WRITTEN (12-17):* concept-based negative checks (a requires-expression inside a concept
+   makes an ill-formed expression a false constant rather than an error: [expr.prim.req], the standard
+   library's own test idiom) in src/plan_access.cpp, compiled by every build: ScalarValue converts to no
+   integer and no Dim, and Shape{}, fb::empty, fb::view and fb::narrow refuse it, each beside a positive
+   control (Dim, int64) so a check broken for another reason fails rather than passing. The R3 half (a
+   deliberately unchecked path caught at runtime) needs the build: queued with the tests.
 14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
    §5.6) and the AST check's accessor list run over today's src/ (how many reads it flags, which files the
    exclusion list needs).
+   *ANSWERED (read 12-17):* the X-macro migration was superseded by P1a (aggregate_fields counts, the
+   GenerateParams plan-class list checked against the struct); the AST check is built and runs in every
+   build (tools/plan_size_check: clang-query over the sources, plan_size_check target). Item 14 closed.
 
 Owner's orders, 2026-12-16:
 - "Re-assess the entire plan system as it exists now across all families."

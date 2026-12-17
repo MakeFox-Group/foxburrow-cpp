@@ -677,9 +677,7 @@ AnimaDiT& AnimaPipeline::load_dit(
     if (streamed) {
         if (!plan->complete || depth < 1 || plan->streaming_layouts.empty())
             throw std::logic_error("Anima streamed DiT requires a complete block layout");
-        for (const auto& key : prepared->weights.keys())
-            if (key.starts_with("blocks."))
-                total_blocks = checked_resource_add(total_blocks, fb::weight_bytes(*prepared->weights.get(key)));
+        total_blocks = prepared->weights.bytes_under("blocks.");
     }
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
     auto loaded = anima_dit_cache().get(payload, impl_->device, impl_->dtype, "anima_dit",

@@ -7,6 +7,7 @@
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/resource_liveness.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
 
 #include <ATen/cuda/CUDAContext.h>
@@ -722,6 +723,13 @@ const torch::Tensor* Weights::get(std::string_view stripped_key) const {
     auto it = params_.find(std::string(stripped_key));
     if (it == params_.end()) return nullptr;
     return &it->second;
+}
+
+std::size_t Weights::bytes_under(std::string_view key_prefix) const {
+    std::size_t total = 0;
+    for (const auto& [key, tensor] : params_)
+        if (key.starts_with(key_prefix)) total = checked_resource_add(total, fb::weight_bytes(tensor));
+    return total;
 }
 
 std::vector<std::string> Weights::keys() const {

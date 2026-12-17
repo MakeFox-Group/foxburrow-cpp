@@ -16,6 +16,18 @@
 #include <string>
 
 namespace foxburrow {
+
+struct PreparedSdxlPrompt;
+
+// Encode one side (positive OR negative) of a prompt: the concatenated [1, 77*N, 2048] sequence and the pooled
+// [1, 1280] from the first chunk (A1111 convention). The text stage runs it, and its plan traces it on Meta.
+struct EncodedSide {
+    torch::Tensor sequence;   // [1, 77*N, 2048]
+    torch::Tensor pooled;     // [1, 1280]
+    int num_chunks;
+};
+EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
+                                   const PreparedSdxlPrompt& prepared, torch::Device device);
 class HostBlockSource;
 
 

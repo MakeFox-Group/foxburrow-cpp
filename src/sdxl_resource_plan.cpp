@@ -889,9 +889,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
                     for (const auto& tensor : block.tensors)
                         plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.bytes);
             } else {
-                for (const auto& entry : prepared.unet_representation->keys())
-                    plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
-                        fb::weight_bytes(*prepared.unet_representation->get(entry)));
+                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes,
+                    prepared.unet_representation->bytes_under(""));
             }
             if (!fp8::has_fp8_tensorcores(card.device())) {
                 // (constant work of the weights: measured in its own scope, never in the stage's trace)

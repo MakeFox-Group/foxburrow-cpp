@@ -228,6 +228,9 @@ public:
 
     // Storage after casting floating tensors; integer buffers retain their dtype.
     std::size_t bytes_as(c10::ScalarType target_dtype) const;
+    // The logical bytes of the tensors whose (stripped) key starts with `key_prefix` ("" = every tensor): a
+    // component's streamed blocks, or one part of its upload.
+    std::size_t bytes_under(std::string_view key_prefix) const;
 
     // Look up by stripped key. Returns nullptr if absent.
     const torch::Tensor* get(std::string_view stripped_key) const;

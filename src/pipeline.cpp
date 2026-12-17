@@ -462,12 +462,16 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
         .clone();
     auto w = transfer_prepared_tensor(w_host, z.device());  // Keep fp32 emphasis weights.
 
+    // A plan's trace (Meta) runs every device operation and reads no value: its means read as 1, so it takes the
+    // rescale branch (one more multiply than a skipped renorm: the larger), and the token rows' sums below are
+    // reduced but not read.
+    const auto  host_mean = [](const torch::Tensor& mean) {
+        return mean.is_meta() ? 1.0f : transfer_prepared_scalar<float>(mean);
+    };
     const auto  zf        = z.to(torch::kFloat32);
-    const float orig_mean = transfer_prepared_scalar<float>(
-        reduce_fp32(zf.contiguous(), -1, Fp32Reduction::Mean));
+    const float orig_mean = host_mean(reduce_fp32(zf.contiguous(), -1, Fp32Reduction::Mean));
     auto        zw        = zf * w.unsqueeze(0).unsqueeze(-1);   // fp32 throughout
-    const float new_mean  = transfer_prepared_scalar<float>(
-        reduce_fp32(zw.contiguous(), -1, Fp32Reduction::Mean));
+    const float new_mean  = host_mean(reduce_fp32(zw.contiguous(), -1, Fp32Reduction::Mean));
 
     // The mean can still land near zero (SDXL penultimate outputs are roughly
     // zero-centered), which is what the 1e-4 skip is for. Make every rejection
@@ -507,10 +511,9 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     float sound = 0.0f;
     if (emphasis_reads_token_rows(weights)) {   // positive, not uniform, not scaled down above
         std::vector<float> rows(wv.size(), 0.0f);
-        {
+        if (const auto reduced = reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum); !reduced.is_meta()) {
             const auto sums = transfer_prepared_tensor(
-                reduce_fp32(zf.contiguous(), 2, Fp32Reduction::Sum).contiguous(),
-                torch::Device(torch::kCPU)).reshape({-1});
+                reduced.contiguous(), torch::Device(torch::kCPU)).reshape({-1});
             if (fb::weight_numel(sums) != static_cast<int64_t>(rows.size()) || sums.scalar_type() != torch::kFloat32)
                 throw std::logic_error("emphasis: the token rows' sums do not match the weights");
             std::memcpy(rows.data(), sums.data_ptr<float>(), rows.size() * sizeof(float));
@@ -557,14 +560,7 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
     return zw.to(z.dtype());
 }
 
-// Encode one side (positive OR negative) of a prompt: produces the full
-// concatenated [1, 77*N, 2048] sequence and the pooled [1, 1280] from the
-// first chunk (A1111 convention).
-struct EncodedSide {
-    torch::Tensor sequence;   // [1, 77*N, 2048]
-    torch::Tensor pooled;     // [1, 1280]
-    int num_chunks;
-};
+}  // namespace
 
 EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
                           const PreparedSdxlPrompt& prepared, torch::Device device) {
@@ -593,6 +589,8 @@ EncodedSide encode_prepared_prompt(CLIPLEncoder& clip_l, CLIPGEncoder& clip_g,
     auto seq   = torch::cat({seq_l, seq_g}, /*dim=*/-1);  // [1, 77N, 2048]
     return {seq, first_pooled, N};
 }
+
+namespace {
 
 // ---- CONDITIONING TRIPWIRE for the paths encode_prompts_only does NOT cover.
 //

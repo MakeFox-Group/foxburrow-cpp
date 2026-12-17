@@ -1770,10 +1770,7 @@ MossDiT& MossPipeline::load_dit(const PreparedGenerateHost& prepared) {
     impl_->dit = MossDiT{nullptr};
     const auto config = dit_config_of(prepared.bundle.primary);
     std::size_t streamed_bytes = 0;
-    if (streamed)
-        for (const auto& key : master->weights.keys())
-            if (key.starts_with("layers.")) streamed_bytes = checked_resource_add(streamed_bytes,
-                fb::weight_bytes(*master->weights.get(key)));
+    if (streamed) streamed_bytes = master->weights.bytes_under("layers.");
     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("MOSS-DiT"));
     auto loaded = moss_dit_cache().get(payload, impl_->device, impl_->dtype, "moss_dit",
         stage_model_or("MOSS-DiT"), 0.5, prepared.bundle.primary.path(),
@@ -2469,13 +2466,6 @@ torch::Tensor MossPipeline::stage_encode_init_only(const GenerateParams& req) {
 // ---- resource planning ------------------------------------------------------------
 
 namespace {
-std::size_t master_bytes(const Weights& weights, const std::function<bool(const std::string&)>& include) {
-    std::size_t bytes = 0;
-    for (const auto& key : weights.keys())
-        if (!include || include(key)) bytes = checked_resource_add(bytes, fb::weight_bytes(*weights.get(key)));
-    return bytes;
-}
-
 // The run's DiT forwards of a denoise stage: every step's branches (one prompt, or each composed part), and the
 // negative branch on the steps inside the guidance interval (run_sampler: step i's fraction is i / steps).
 std::uint64_t denoise_forwards(const GenerateParams& request, bool hires) {
@@ -2602,8 +2592,7 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                 throw std::logic_error("MOSS text master does not match its module");
             text_resident = weights.live_bytes();
-            text_upload = master_bytes(text_master->weights, [](const std::string& key) {
-                return !key.starts_with("embed_tokens."); });
+            text_upload = text_master->weights.bytes_under("") - text_master->weights.bytes_under("embed_tokens.");
         }
         if (denoise) {
             dit_config = dit_config_of(prepared.bundle.primary);
@@ -2621,8 +2610,8 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                 throw std::logic_error("MOSS DiT master does not match its module");
             dit_resident = weights.live_bytes();
-            dit_upload = master_bytes(dit_master->weights, {});
-            dit_block_upload = master_bytes(dit_master->weights, [](const std::string& key) { return key.starts_with("layers."); });
+            dit_upload = dit_master->weights.bytes_under("");
+            dit_block_upload = dit_master->weights.bytes_under("layers.");
             for (std::size_t index = 0; index < shape->layers->size(); ++index) {
                 const auto layout = module_layout(*shape->layers[index], dtype);
                 dit_blocks = checked_resource_add(dit_blocks, layout.bytes);

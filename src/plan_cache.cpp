@@ -933,15 +933,31 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             }
         }
 
+        // R4: the template's answer against the trace (a pure comparison, made before the lock so that a failure
+        // can be explained outside it: the variant used and the trace's own replayed side by side, which
+        // prepares operators).
+        const auto r4_diff = answer ? compare_plans(*answer, traced.plans, answer_nonzero, traced.nonzero)
+                                    : std::string();
+        std::string replays;
+        if (!r4_diff.empty() && used && traced.variant) {
+            try {
+                std::vector<ReplayAllocation> template_record, trace_record;
+                (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record);
+                (void)traced.variant->evaluate(request.bindings, request.key.cuda_index(), &trace_record);
+                replays = diagnose_replays(*used, template_record, *traced.variant, trace_record);
+            } catch (const std::exception& e) {
+                replays = std::string("the replays could not be compared: ") + e.what();
+            }
+        }
         std::lock_guard lock(entry->mu);
         end_check();
         if (entry->generation != generation || entry->exact_only) {
             // (discarded meanwhile)
         } else if (answer) {
-            // R4: the template's answer against the trace.
-            const auto diff = compare_plans(*answer, traced.plans, answer_nonzero, traced.nonzero);
+            const auto& diff = r4_diff;
             if (!diff.empty()) {
-                discard_template(*entry, request, (check_due ? "periodic check: " : "verification: ") + diff);
+                discard_template(*entry, request, (check_due ? "periodic check: " : "verification: ") + diff +
+                                                      (replays.empty() ? "" : " [replays: " + replays + "]"));
             } else if (used && used_index < entry->variants.size() && entry->variants[used_index].variant == used) {
                 r3_pass(entry->variants[used_index], used_signature, request.bindings);
                 persist(*entry, key);

@@ -89,6 +89,9 @@ struct ProgramSite {               // one allocation of a body
     std::uint32_t sim = 0;         // which TraceBody's simulation counts it
     std::uint32_t use = kNoIndex;  // a workspace: the use site, and which of its workspaces
     std::uint32_t workspace = 0;
+    // The operator that made it in the trace compiled ("aten::conv2d", a use's kind): for diagnostics only,
+    // never stored (a variant read from the store has none).
+    std::string maker{};
 };
 
 // Where an allocation freed by a Free is, relative to the free (§5.2a's "lined up" rule, generalised):
@@ -150,6 +153,17 @@ struct Program {
 
 // ---- a variant: one compiled trace with the conditions it is valid under ------------------------------------
 struct EvaluationResult;
+// One allocation an evaluation's replay made, in order (PlanVariant::evaluate's `record`): its site, its
+// aligned bytes, and its simulation's pool after it.
+struct ReplayAllocation {
+    std::uint32_t site = 0;
+    std::size_t bytes = 0;
+    std::size_t pool_after = 0;
+};
+// Where two replays of one key part (diagnose_replays): the first allocation whose bytes differ and the first
+// after which their pools differ, said with each side's maker. Empty when they agree.
+std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAllocation>& a_record,
+                             const PlanVariant& b, const std::vector<ReplayAllocation>& b_record);
 
 class PlanVariant {
 public:
@@ -159,7 +173,9 @@ public:
     // Evaluates for `bindings` (one value per symbol, in declaration order). `cuda_index` prepares the
     // operators. An evaluation that finds this variant does not apply (a guard, a loop count outside its
     // bodies) returns a result with `applies` false and the reason.
-    EvaluationResult evaluate(std::span<const std::int64_t> bindings, int cuda_index) const;
+    // `record`, when given, receives every allocation the replay makes (ReplayAllocation).
+    EvaluationResult evaluate(std::span<const std::int64_t> bindings, int cuda_index,
+                              std::vector<ReplayAllocation>* record = nullptr) const;
 
     const ExprPool& pool() const noexcept { return pool_; }
     const Program& program() const noexcept { return program_; }

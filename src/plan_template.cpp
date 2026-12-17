@@ -561,7 +561,9 @@ private:
                             unsupported("allocation " + std::to_string(item.id) + " has no formula");
                         site.bytes = a.formula;
                     }
-                    p_.sites.push_back(site);
+                    if (a.maker < trace_.names().size()) site.maker = trace_.names()[a.maker];
+                    if (a.use >= 0) site.maker += "/" + trace_.uses()[a.use].kind;
+                    p_.sites.push_back(std::move(site));
                     p_.bodies[body].push_back({ProgramOp::Kind::Alloc, static_cast<std::uint32_t>(p_.sites.size() - 1)});
                     break;
                 }
@@ -875,8 +877,8 @@ struct PassState {
 class Replay {
 public:
     Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
-           const std::vector<std::vector<std::size_t>>& workspaces)
-        : p_(v.program()), values_(values), workspaces_(workspaces) {
+           const std::vector<std::vector<std::size_t>>& workspaces, std::vector<ReplayAllocation>* record)
+        : p_(v.program()), values_(values), workspaces_(workspaces), record_(record) {
         for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
         windows_.resize(sims_.size());
     }
@@ -890,6 +892,7 @@ private:
     const Program& p_;
     const std::vector<std::int64_t>& values_;
     const std::vector<std::vector<std::size_t>>& workspaces_;
+    std::vector<ReplayAllocation>* record_;   // (diagnostics: every allocation, when given)
     std::vector<Frame> frames_;
     std::unordered_map<InstanceKey, Instance, InstanceKeyHash> live_;
     std::vector<std::vector<std::size_t>> windows_;   // per sim: the window peaks of the open passes
@@ -928,6 +931,7 @@ private:
                     if (bytes) ++nonzero;
                     const auto charged = sims_[site.sim].allocate(bytes);
                     note_live(site.sim);
+                    if (record_) record_->push_back({op.a, bytes, sims_[site.sim].pool()});
                     InstanceKey key{body, ordinal++, passes()};
                     std::vector<std::uint32_t> loops;
                     loops.reserve(frames_.size());
@@ -1217,7 +1221,36 @@ std::int64_t count_class(std::int64_t n) { return n <= 0 ? 0 : std::min<std::int
 
 }  // namespace
 
-EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index) const {
+std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAllocation>& a_record,
+                             const PlanVariant& b, const std::vector<ReplayAllocation>& b_record) {
+    const auto maker = [](const PlanVariant& v, std::uint32_t site) {
+        const auto& m = v.program().sites.at(site).maker;
+        return m.empty() ? std::string("(unknown)") : m;
+    };
+    const auto common = std::min(a_record.size(), b_record.size());
+    std::string out;
+    for (std::size_t i = 0; i < common; ++i) {
+        if (a_record[i].bytes == b_record[i].bytes) continue;
+        out += "first differing allocation " + std::to_string(i) + ": " + std::to_string(a_record[i].bytes) + " bytes by " +
+               maker(a, a_record[i].site) + " against " + std::to_string(b_record[i].bytes) + " by " +
+               maker(b, b_record[i].site);
+        break;
+    }
+    for (std::size_t i = 0; i < common; ++i) {
+        if (a_record[i].pool_after == b_record[i].pool_after) continue;
+        out += std::string(out.empty() ? "" : "; ") + "pools part after allocation " + std::to_string(i) + " (" +
+               maker(a, a_record[i].site) + "): " + std::to_string(a_record[i].pool_after) + " against " +
+               std::to_string(b_record[i].pool_after);
+        break;
+    }
+    if (a_record.size() != b_record.size())
+        out += std::string(out.empty() ? "" : "; ") + std::to_string(a_record.size()) + " allocations against " +
+               std::to_string(b_record.size());
+    return out;
+}
+
+EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index,
+                                       std::vector<ReplayAllocation>* record) const {
     EvaluationResult result;
     if (const auto bad = pool_.check_bindings(bindings); !bad.empty()) {
         result.reason = bad;
@@ -1279,7 +1312,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             return result;
         }
     }
-    Replay replay(*this, values, workspaces);
+    Replay replay(*this, values, workspaces, record);
     replay.run();
     result.nonzero_allocations = replay.nonzero;
     // Atoms, then the drafts' fields.

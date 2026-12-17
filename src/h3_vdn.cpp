@@ -49,6 +49,18 @@ torch::Tensor inv_i_plus_a(const torch::Tensor& A32) {
     const int64_t d = fb::raw_size(A32, -1);   // (the head width: a constant)
     auto eye = torch::eye(d, A32.options()).expand_as(A32);
     auto chol = torch::linalg_cholesky(A32 + eye);
+    if (chol.is_meta()) {
+        // cholesky_inverse has no Meta kernel (LibTorch 2.13). On CUDA (PyTorch BatchLinearAlgebra.cpp,
+        // cholesky_inverse_out / _out_info, and cuda/linalg's apply_cholesky_inverse) the result is a copy of the
+        // factor, and a batch goes to MAGMA, which solves against an identity written into the result with a
+        // full-size working clone of the factor, freed on return; its info vector lives on the host. The same
+        // two device allocations here (a single matrix goes to cuSOLVER: the clone then over-counts it by one
+        // matrix, never under).
+        const auto sizes = fb::shape(chol);
+        auto result = fb::empty(sizes, chol.options());
+        { const auto working = fb::empty(sizes, chol.options()); }
+        return result;
+    }
     return torch::cholesky_inverse(chol, /*upper=*/false);
 }
 

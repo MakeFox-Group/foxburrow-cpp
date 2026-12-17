@@ -501,7 +501,9 @@ Rules for this list (owner, 2026-12-16):
       ltx_dit_sample (the aligned ring sizes and card_streaming_depths in use). plan_rules_check: the meshgrid
       FAIL remained: c10::Argument::type() is the boxed form (int for an enum); the enum is real_type().
       FIXED 65ffd655.
-    - [ ] Build 28: plan_rules_check passes; glucose restarted onto it (Z-Image resident and always_stream = zimage_dit with glucose's
+    - [x] Build 28 (65ffd655; audit 49 of it: no findings): plan_rules_check PASSED 0 failures (183 cases,
+      480 guards proved); glucose restarted onto it 12-17 15:2x, answering in 15 s, 0 [error] lines at boot.
+      Ready for prod traffic (owner: glucose returns to prod within the hour, ready or not). (Z-Image resident and always_stream = zimage_dit with glucose's
       deny lifted for the run; Flux2 if a checkpoint is present; target_plan_p1 regression).
     - Recorded, not done: Z-Image's DiT/VAE plans are the exact tier (sizes and inputs keyed); a template over
       the token count is a later speed item, not a correctness one (evaluation stays inside ruling 2's bar).

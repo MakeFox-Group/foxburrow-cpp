@@ -42,6 +42,9 @@ public:
     std::vector<c10::IValue> outputs;                 // set before the rule runs
     std::vector<at::Tensor> output_list;              // the output tensors, flattened (lists expanded)
     std::vector<Layout> result;                       // the rule's output: one per output tensor, flattened
+    // Per input, from the operator's schema: an integer-encoded enum (ScalarType, Layout, MemoryFormat), never a
+    // size, so its value never makes a size argument ambiguous (arange(6, dtype=float): kFloat is 6).
+    std::vector<bool> enum_arguments;
 
     std::size_t input_count() const noexcept { return inputs.size(); }
     bool is_tensor(std::size_t i) const;

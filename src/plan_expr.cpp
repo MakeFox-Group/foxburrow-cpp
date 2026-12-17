@@ -130,9 +130,13 @@ std::size_t ExprPool::AtomHash::operator()(const AtomRef& ref) const noexcept {
 }
 
 ExprId ExprPool::atom(AtomRef ref) {
-    const auto [it, added] = atom_index_.try_emplace(ref, static_cast<std::uint32_t>(atoms_.size()));
-    if (added) atoms_.push_back(ref);
-    return intern(ExprOp::Atom, static_cast<std::int64_t>(it->second), {});
+    // (the atom appended before it is indexed: an index never names an atom that is not there)
+    if (const auto found = atom_index_.find(ref); found != atom_index_.end())
+        return intern(ExprOp::Atom, static_cast<std::int64_t>(found->second), {});
+    const auto index = static_cast<std::uint32_t>(atoms_.size());
+    atoms_.push_back(ref);
+    atom_index_.emplace(ref, index);
+    return intern(ExprOp::Atom, static_cast<std::int64_t>(index), {});
 }
 
 std::pair<std::int64_t, ExprId> ExprPool::split_coefficient(ExprId id) {

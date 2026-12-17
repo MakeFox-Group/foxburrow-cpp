@@ -564,8 +564,12 @@ public:
         std::map<std::string, std::uint64_t> full_traces, discards;   // (reason, count)
         std::array<double, 4> phase_total{};   // (the answering variant's evaluation by phase, summed)
         std::uint64_t phase_count = 0;
+        std::uint64_t replay_bodies = 0, replay_ops = 0, replay_skipped = 0;   // (summed over phase_count)
     };
     std::map<std::pair<std::string, std::string>, OpRecord> op_records_;   // (family, op)
+    static double mean(std::uint64_t total, std::uint64_t count) {
+        return count ? static_cast<double>(total) / static_cast<double>(count) : 0.0;
+    }
     static std::array<double, 4> phase_means(const OpRecord& record) {
         std::array<double, 4> out{};
         if (!record.phase_count) return out;
@@ -591,7 +595,9 @@ public:
                                  record.preparation.quantiles(),
                                  {record.full_traces.begin(), record.full_traces.end()},
                                  {record.discards.begin(), record.discards.end()}, 0, 0,   // (keys, variants: below)
-                                 phase_means(record)});
+                                 phase_means(record), mean(record.replay_bodies, record.phase_count),
+                                 mean(record.replay_ops, record.phase_count),
+                                 mean(record.replay_skipped, record.phase_count)});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -1004,6 +1010,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 phases[1] = std::max(0.0, phases[1] - (operator_preparation_ms() - variant_prepared_before));
                 for (std::size_t p = 0; p < phases.size(); ++p) record.phase_total[p] += phases[p];
                 ++record.phase_count;
+                record.replay_bodies += r.replay_bodies;
+                record.replay_ops += r.replay_ops;
+                record.replay_skipped += r.replay_skipped;
             }
             answer = std::move(r.plans);
             answer_nonzero = r.nonzero_allocations;

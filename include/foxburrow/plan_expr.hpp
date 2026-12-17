@@ -8,16 +8,15 @@
 // evaluation order IS the storage order). Correctness never depends on simplification: normalisation exists
 // for compactness and for recognising equal guards.
 
-#include <boost/unordered/unordered_flat_map.hpp>
-
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <boost/unordered/unordered_flat_map.hpp>
 
 namespace foxburrow::plan {
 

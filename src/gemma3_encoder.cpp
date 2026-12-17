@@ -11,6 +11,7 @@
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/pinned_staging.hpp"
+#include <algorithm>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/ScalarOps.h>
 
@@ -205,7 +206,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     // only the real-token suffix, so copy that suffix into its final history
     // storage before the next layer releases the full activation.
     auto states = fb::empty({B, static_cast<int64_t>(cfg_.layers) + 1, real_tokens, cfg_.hidden}, fopt);
-    run_blocks(nullptr, 0, static_cast<std::size_t>(cfg_.layers), [&](std::size_t index) {
+    const auto layer = [&](std::size_t index) {
         const auto i = static_cast<std::int64_t>(index);
         spdlog::debug("[gemma-layer] device={} index={}", device.str(), i);
         states.select(1, i).copy_(fb::narrow(x, 1, T - real_tokens, real_tokens));
@@ -214,7 +215,18 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
         x = L->forward(x, sliding ? rope_l[0] : rope_g[0],
                           sliding ? rope_l[1] : rope_g[1],
                           sliding ? slide_mask : full_mask);
+    };
+    // The stack as a repeat of its attention periods (run_blocks): every period is `sliding_period - 1`
+    // sliding-window layers and one full-attention layer, so periods are alike where single layers never are
+    // two in a row (a repeat of layers compiles exact). The layers past the last whole period, a repeat of
+    // their own.
+    const auto layers = static_cast<std::size_t>(cfg_.layers);
+    const auto period = static_cast<std::size_t>(std::max(1, cfg_.sliding_period));
+    const auto periods = layers / period;
+    run_blocks(nullptr, 0, periods, [&](std::size_t group) {
+        for (std::size_t index = group * period; index < (group + 1) * period; ++index) layer(index);
     });
+    run_blocks(nullptr, periods * period, layers, layer);
     states.select(1, cfg_.layers).copy_(fb::narrow(norm->forward(x), 1, T - real_tokens, real_tokens));
     return states;   // [B, layers+1, real_tokens, hidden]
 }

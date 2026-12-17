@@ -725,6 +725,11 @@ Rules for this list (owner, 2026-12-16):
   can follow from the compile-time proof (decide() proved the middle bodies identical) without
   simulating three passes per loop level; (c) the per-pass cost of a UNet forward's replay. And the LTX
   text encoder: a repeat over Gemma's 6-layer periods (alike), not its layers.
+  IN CODE (12-17, for round 10): Gemma 3's stack runs as a repeat of its attention periods (5 sliding +
+  1 full), the remainder a repeat of its own. GET /plan reports each op's replay work (replay_mean:
+  bodies run, their operations, passes counted unrun), so the stepped-denoise replay's cost is measured
+  as passes x operations, not guessed. AUDIT 30 (ExprPool): no HIGH/MEDIUM; LOW fixed (an atom indexed
+  only after it is appended); NITs fixed (an unused include, the include order).
 
 #### B. Keys marked exact-only (each a lost template)
 

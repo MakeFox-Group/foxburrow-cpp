@@ -1028,6 +1028,7 @@ public:
     }
 
     void run() { run_body(0); }
+    std::uint64_t bodies_run = 0, ops_run = 0, passes_skipped = 0;   // (EvaluationResult's replay_*)
 
     std::vector<PoolSimulation> sims_;
     std::size_t nonzero = 0;
@@ -1067,6 +1068,8 @@ private:
     }
 
     void run_body(std::uint32_t body) {
+        ++bodies_run;
+        ops_run += p_.bodies.at(body).size();
         std::uint32_t ordinal = 0;
         for (const auto& op : p_.bodies.at(body)) {
             switch (op.kind) {
@@ -1290,6 +1293,7 @@ private:
     // The middle passes pass+1 .. pass+r are the same transition as pass: skipped exactly.
     void skip(std::size_t depth, std::int64_t pass, std::int64_t r, std::int64_t head, const PassState& b,
               const PassState& c, const ProgramLoop& loop, std::uint32_t node) {
+        passes_skipped += static_cast<std::uint64_t>(r);
         const auto prefix = passes();
         // instances made in the middle: kept ones copied into every skipped pass, the rest moved r passes on
         std::vector<std::pair<InstanceKey, Instance>> moved, copies;
@@ -1484,6 +1488,9 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     Replay replay(*this, values, workspaces, record);
     replay.run();
     result.nonzero_allocations = replay.nonzero;
+    result.replay_bodies = replay.bodies_run;
+    result.replay_ops = replay.ops_run;
+    result.replay_skipped = replay.passes_skipped;
     phase_end(2);
     // Atoms, then the drafts' fields.
     const auto& atoms = pool_.atoms();

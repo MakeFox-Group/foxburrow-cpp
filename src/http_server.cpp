@@ -8063,7 +8063,10 @@ void handle_one_request(
                                         {"phase_mean_ms", {{"values_guards", t.phase_mean_ms[0]},
                                                            {"uses", t.phase_mean_ms[1]},
                                                            {"replay", t.phase_mean_ms[2]},
-                                                           {"plans", t.phase_mean_ms[3]}}}});
+                                                           {"plans", t.phase_mean_ms[3]}}},
+                                        {"replay_mean", {{"bodies", t.replay_bodies_mean},
+                                                         {"operations", t.replay_ops_mean},
+                                                         {"skipped_passes", t.replay_skipped_mean}}}});
                 if (!write_json(j)) break;
                 if (!req.keep_alive()) break;
                 continue;

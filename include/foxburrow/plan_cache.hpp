@@ -200,6 +200,8 @@ struct PlanOpStats {
     // (the answering variant's evaluation by phase, mean ms: values and guards, library uses without their
     //  preparation, replay, plans; what `answered` holds beyond their sum is variants tried that did not apply)
     std::array<double, 4> phase_mean_ms{};
+    // (the answering variant's replay, mean a evaluation: bodies run, their operations, passes counted unrun)
+    double replay_bodies_mean = 0, replay_ops_mean = 0, replay_skipped_mean = 0;
 };
 // For tests and the log: the cache's counts.
 struct PlanCacheStats {

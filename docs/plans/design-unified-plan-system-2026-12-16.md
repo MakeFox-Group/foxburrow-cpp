@@ -1018,6 +1018,13 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    op, position) whose traces split over several folded structures is printed. (LOW/NIT) the memo holds
    its traces (no id reuse); the warning's flag always defined; headers say folded allocations;
    docstrings.
+   *Checked on the existing traces (12-17, seconds):* Anima VAE decode at 152x104 and 128x192 latents fold to
+   one structure (1,080 allocations to 1,015 keys). Over 14 files per op, the folded structures equal the raw
+   ones (Anima 2, MOSS VAE decode 6): MOSS's differ by more than a count. Its top repeat is the tile pass
+   (count 2 at 48x40 and 76x52, 3 at 64x64), and the pass itself changes length with the size (35,726,
+   32,190, 39,262 and 40,534 tokens: inner loops of 8 against 16 passes fold, but count-2 loops and the
+   untiled tail after the grid do not). These are the template's separate cases by design (2, 3, 4-or-more),
+   each needing its own 5 or more sizes in the new capture.
 4. **Video lengths:** prod uses four length classes (121, 241, 361, 481 frames; 361 is never traced yet).
    Trace H3 and LTX at all four at 8 or more sizes each, plus four more lengths of the model's `8k + 1` form
    (e.g. 49, 81, 161, 201) so a held-out length has 8 lengths behind it; predict each held-out length.

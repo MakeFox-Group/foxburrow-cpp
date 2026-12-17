@@ -773,6 +773,36 @@ Rules for this list (owner, 2026-12-16):
   AUDIT 33 (78b040e4, b2913b85): no HIGH/MEDIUM/LOW; the shift and mask proven exact for every int64 (C++20
   defines a negative right shift as arithmetic; INT64_MIN, b=1 and b=2^62 checked), every caller reads the
   result only; the in-place compaction proven, the end-of-loop compact still needed (non-middle passes).
+  ROUND 12 (build b2913b85; 8 SDXL 1/1, two LTX jobs one after the other 1/1 each; 0 errors, discards):
+  SDXL denoise_base p50 4.14 ms, replay 3.46 (3.90), the same 24,032 operations; hires p50 2.35 (2.65).
+  LTX text encode MEASURED at last: answered p50 11.9 ms, replay 10.4, 54,100 operations in 55 bodies --
+  the Gemma period repeat has 8 passes, too few for head + settle window + tail to skip any, so every
+  period runs in full (~6.7k operations each). FINDING: at ~0.15-0.19 us an operation the bar cannot be
+  met by cheaper operations alone; the operation count must fall. Both cases are passes run in full whose
+  outcome an earlier pass already showed.
+  DECISION (12-17): PASS TRANSITION REUSE. A pass of a loop body is a deterministic function of (a) the
+  body (its operations and the evaluation's values: fixed within an evaluation), (b) each simulation's
+  free list at the pass's start (best fit reads nothing else), and (c) the charged sizes of the outside
+  instances the pass frees (those made before it: earlier passes, enclosing bodies). Live, pool and peak
+  totals only offset the outcome. So the replay records each pass's transition -- entry free runs, the
+  outside frees (each as its reference, range pass and the deeper loop frames at the free, so it is
+  RE-RESOLVED in the new context by the replay's own reference semantics, never guessed by key
+  arithmetic), the survivors (instances it made still live at its end, keyed relative to the pass), live
+  change, peak excursion over entry live, new slots, exit free runs, nonzero count -- and a later pass of
+  the same loop node and body whose entry free runs are equal and whose re-resolved outside frees name live
+  instances of the same charged sizes applies the transition instead of running: the outcome is identical by
+  construction (the same allocation decisions from the same free list and the same freed sizes), at the
+  cost of its survivors and outside frees, not its operations. It nests: a pass applied inside an outer
+  recording reports its outside frees to the outer recordings (re-classified there). It composes with the
+  settle skip (the states it leaves are the states a run leaves). Disabled when the diagnostics record every
+  allocation (record_). Precedent: memoised state transitions of a deterministic system keyed by the state
+  that determines them -- Gosper's Hashlife (1984, "Exploiting regularities in large cellular spaces",
+  Physica D 10) -- and the functional approach to interprocedural analysis, which reuses a procedure's
+  summary wherever its entry state recurs (Sharir & Pnueli 1981; tabled resolution in logic programming).
+  The allocator-replay literature (xMem arXiv:2510.21048; arXiv:2406.15776's allocator simulator) replays
+  every event; none summarises repeated passes. Also, per operation: Instance::loops and made_in dropped
+  (made_[d] holds only this run's instances by construction, audit 32), and the current passes kept with
+  the frames instead of rebuilt each allocation.
 
 #### B. Keys marked exact-only (each a lost template)
 

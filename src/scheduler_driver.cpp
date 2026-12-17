@@ -1203,16 +1203,20 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             if (stage->oom_devices().count(card.cuda_index())) continue;
             if (!gpu_stage_allowed(lane, *stage)) continue;
             if (!training.empty() && card.training_owner() != training) continue;
-            // Only where placement would look (Scheduler::score_and_pick's
-            // card_accepts_job): a card that takes no new work of this kind
-            // now is replayed when it does again. Except a video's drain card:
-            // its plan is ready there by the time the card frees, so the switch
-            // to the video loses no time to the replay (owner, 2026-10-16).
-            const auto drain = video_drain_card_.find(owner->id() + "@" + std::to_string(owner->attempt_id()));
-            const bool drain_card = drain != video_drain_card_.end() && drain->second == card.cuda_index();
-            if (training.empty() && !drain_card
-                && !card.accepts_job_family(stage->model_ref().family, owner->id(), owner->attempt_id(),
-                                            owner->kind() == JobKind::Embed, stage.get())) continue;
+            // EVERY CARD THE STAGE MAY RUN ON, not only those taking new work of its kind this moment: a card
+            // held by another job's reservation, draining for a video, or seating its tagger frees, and its
+            // plan is then ready, and meanwhile placement can tell "won't fit anywhere" (and reroute) from
+            // "not plannable yet". Whether the card takes the stage now is placement's question
+            // (Scheduler::score_and_pick's card_accepts_job), asked in the same pass it places. A card
+            // designated to another job's training starts nothing new for anyone (Gpu::accepts_job_family)
+            // until the job ends, and its segments replay there: not asked, but by a job already reserved there
+            // (it finishes there).
+            if (training.empty()) {
+                const auto designated = card.training_owner();
+                if (!designated.empty() && designated != owner->id() + "@" + std::to_string(owner->attempt_id())
+                    && !card.has_job_reservation(owner->id(), owner->attempt_id()))
+                    continue;
+            }
             if (asked.count(card.cuda_index())) continue;
             if (!inputs) {
                 try { inputs = stage->retained_inputs(bus_); } catch (...) { break; }

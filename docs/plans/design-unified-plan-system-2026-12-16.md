@@ -145,17 +145,35 @@ Rules for this list (owner, 2026-12-16):
 - [x] **B8** sdxl_resource_plan.cpp:289 "a non-contiguous SDXL VAE source". WRITTEN cd548994 + b2882fd2.
 - [x] **B9** h3_resource_plan.cpp:149 "a non-contiguous H3 input". WRITTEN cd548994 + b2882fd2.
   RESEARCH (Sources 25): torch.compile meets the same problem for its inputs. ShapeEnv._compute_symbolic_stride
-  (torch/fx/experimental/symbolic_shapes.py, main) walks the strides from the smallest; a stride equal to an
-  inner dimension's size times stride becomes that expression, anything else a fresh symbol (0 and 1 stay
-  constants). DESIGN, one rule for every family: fb::input_layout(t) gives the stride order and, per
-  dimension, either "formula of the next inner dimension" or a constant. PlanRequest::tensor/key_layout key
-  it; fb::meta_input rebuilds the same layout from the symbols (a dense permutation as row-major plus permute,
-  the producer's own way; otherwise empty_strided with formula strides) and checks the strides against the
-  job's tensor. Our constant takes the place of PyTorch's fresh symbol: a foreign stride (a slice's parent
-  extent) is structure of the producer, so it is keyed, and only it is pinned. Also removed by this:
-  PlanRequest::strided_tensor (every stride keyed) and LTX's three "a strided input: the exact tier" paths
-  (connect, DiT context and guide, VAE decode). Verified at the build by an H3 and an SDXL hires job (their
-  templates stay templated: no "exact_only" line).
+  (torch/fx/experimental/symbolic_shapes.py, main) visits the strides from the smallest and matches each
+  against the candidates size x stride of the dimensions already placed; a match becomes that expression, any
+  other stride a fresh symbol (0 and 1 stay constants). Tensor::to with preserve_format keeps a dense,
+  non-overlapping layout's strides and makes any other contiguous (PyTorch's memory-format semantics), and our
+  tensor_transfer makes every cross-card input contiguous (tensor_transfer.cpp).
+  DESIGN, one rule for every family (fb::input_layout, plan_access.cpp; final form 14cd9d02 after its audit):
+  - The layout is the one the input ARRIVES in on the card planned for: an input on another card is row-major
+    (tensor_transfer), a non-dense host input is row-major (transfer_prepared_tensor), else its own.
+  - Exactly row-major (size-1 dimensions included, as fb::empty makes them): `contiguous`, one key flag.
+  - Otherwise the dimensions above size 1 form a chain from the largest stride to the smallest. Each stride is
+    `next` (the inner chain dimension's size x stride: a permutation of row-major, channels-last, a transposed
+    producer), else `multiple` (a whole constant multiple of the inner stride: a channel slice of a larger
+    producer; the producer's extent is the constant, the sizes stay symbols), else a `constant` (the innermost
+    stride, a broadcast 0, a crop of a larger picture's rows). A size-1 dimension's stride is `same` as or
+    `outer` of a chain dimension's (the innermost match), else a constant: the candidate map of PyTorch's rule.
+  - PyTorch's fresh symbol becomes a key constant (or a constant multiple) here: such a stride is the
+    producer's structure, not the job's size, and a key constant needs no guard.
+  - PlanRequest::tensor/key_layout key the chain and each stride's kind and number; fb::meta_input rebuilds the
+    strides as formulas of the symbols (empty_strided; fb::empty when row-major) and checks them against the
+    job's tensor at the trace's values.
+  Removed by this: PlanRequest::strided_tensor (every stride keyed), LTX's three "a strided input: the exact
+  tier" paths (connect, DiT context and guide, VAE decode), the image family's contiguity gate on templated
+  inputs. AUDIT (Sonnet, cd548994/b2882fd2): 2 MEDIUM, 3 LOW, 1 NIT, all fixed in 14cd9d02: (M) a non-local
+  strided SDXL decode latent was traced strided but arrives contiguous (now the arrival rule); (M) the image
+  family's templated inputs and (L) LTX's prompt masks were rebuilt in their layout without keying it (now
+  key_layout); (L) size-1 ties and slices over-keyed (now the chain without size-1 dimensions, and
+  `multiple`); (L) a size-0 dense chain could fail the rebuild check (now empty_strided with the exact
+  strides; row-major uses max(size, 1) as at::empty does); (NIT) stale comments. Verified at the build by an
+  H3 and an SDXL hires job (their templates stay templated: no "exact_only" line).
 - [ ] **B10** h3_resource_plan.cpp:679 "H3 attention profile or window simulation". RESEARCH.
 - [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention (an experiment)". With P1's H3 step (E1: the window loop's
   count follows F, a guard once H3's sizes are Dims).
@@ -823,7 +841,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   the replays that read it), the standalone models (`shared_model_plans` takes named counts, ModelPlanShape),
   training (`train_plans`: keyed by the stage id and the card's identity, which keeps the per-stage scope its
   own cache had, plus each site's fields typed). `generate_plan_signature` became the typed
-  `key_generate_request`. Shared: `plan::key_content`, `plan::drafts_of`, `PlanRequest::strided_tensor`,
+  `key_generate_request`. Shared: `plan::key_content`, `plan::drafts_of`, `PlanRequest::tensor`/`key_layout`,
   `fb::meta_like` (nine copies). Training's AnimaEncoderResidencyMemo (a cache over a cached plan) removed.
 - DONE (12-16) §9 deletions: `ResourcePlanCache`, `shared_resource_plans`, `SharedPlanName`,
   `Stage::cached_resource_plans`, `Stage::resource_cache_`, `generate_plan_signature`, the LTX and LTX VAE
@@ -873,7 +891,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   pick_rrdbnet_tile_size and its two estimates are removed.
 - DONE (12-16) audit 10 (every finding fixed): LTX's three builders no longer add their inputs' bytes to
   retained_input_bytes (Stage::resource_plans_for_inputs adds every input's storage per job: LTX counted it
-  twice since 09-14), so strided_tensor's storage keying and plan::spans_storage are gone again; the VAE's
+  twice since 09-14), so the strided-input storage keying and plan::spans_storage are gone again (strided_tensor itself was replaced by fb::input_layout, B8/B9); the VAE's
   Meta module is built under PlanTracePause + MetaAllocationTracePause (constant work, as H3's DiT load); the
   image encode's input is keyed once; RepeatPasses::InPlace allows a result made by the first pass (that pass
   always runs and changes the pool); PixelNorm's Meta branch reads no plain sizes; moss_edit_available never
@@ -2398,10 +2416,11 @@ tier until the failure is understood and fixed.
 23. Meta vs device strides for convolution: https://github.com/reflopai/reflop/issues/123 ; FakeTensor
     memory estimation underestimates: https://arxiv.org/html/2602.17817v2 ;
     https://dev-discuss.pytorch.org/t/how-to-measure-memory-usage-from-your-model-without-running-it/2024
-25. PyTorch ShapeEnv._compute_symbolic_stride (B8/B9: strides as formulas of sizes, or fresh symbols),
-    https://github.com/pytorch/pytorch/blob/main/torch/fx/experimental/symbolic_shapes.py ; symbolic sizes
-    and strides in torch.compile, https://calwoo.github.io/notes/concepts/pytorch-internals/torch-compile/symbolic-shapes/
 24. Tiled upscaling practice (D7): chaiNNer v0.14.0 release notes (auto tile pre-estimated from VRAM),
     https://newreleases.io/project/github/chaiNNer-org/chaiNNer/release/v0.14.0 ; chaiNNer auto_split
     (issue 2715), https://www.github.com/chaiNNer-org/chaiNNer/issues/2715 ; recursive quadrant split with
     overlap, https://huggingface.co/spaces/Deddy/Free_Image_Restoration/blob/main/utils/dataops.py
+25. PyTorch ShapeEnv._compute_symbolic_stride (B8/B9: strides as formulas of sizes, or fresh symbols); Tensor.to
+    preserve_format semantics (dense layouts keep their strides), https://pytorch.org/docs/stable/tensor_attributes.html#torch-memory-format ;
+    https://github.com/pytorch/pytorch/blob/main/torch/fx/experimental/symbolic_shapes.py ; symbolic sizes
+    and strides in torch.compile, https://calwoo.github.io/notes/concepts/pytorch-internals/torch-compile/symbolic-shapes/

@@ -463,7 +463,20 @@ Rules for this list (owner, 2026-12-16):
       fields and example-INI entries removed.
     - [x] The "image-family-operator-migration" placeholder removed: every family that reaches
       image_family_resource_plans (Z-Image, Flux2, Anima, MOSS) has its planner; any other now throws.
-    - [ ] Build 26 + audit 45 + round 26 (Z-Image resident and always_stream = zimage_dit with glucose's
+    - [x] Audit 45 (8686075f..eeb23dc6) and build 26's compile errors, all fixed 8aa094b0, 87e1817d. HIGH:
+      8686075f's removal of the byte-summing helpers also cut Z-Image Impl's constructor, destructor,
+      empty_cache and unload_* (restored); Flux2DiTImpl was Cloneable with a unique_ptr session (now a plain
+      Module, as S3, constructor out of line; nothing clones modules); the streamed DiT payloads lacked the
+      prefetch depth while the cached module's session keeps its rings at its first depth, so a deeper later
+      plan would fail Arena::ensure_ring (depth now in the payload and plan_components, as Anima's);
+      config_check read the retired defrag field. MEDIUM: Z-Image's decode had dropped the request's
+      tile_overlap (restored: request, else max(8, tile/8)); a card's prefetch_depth = 0 (old "auto") now names
+      no ceiling. FOUND: the DiT host master was captured for resident loads too, duplicating the whole file in
+      RAM (18 GB for klein-9b): now streamed loads only. Kept by decision: stream_blocks throws where MOSS used to
+      clamp (blocks above the resident count are a planner error, never silently clamped). LOW/NIT fixed: dead
+      Flux2VAEImpl::decode and the streaming source's fallback path, replayed LoRA logs, stale comments, the
+      tool's duplicated overlap formula. (eeb23dc6's message says ten retired knobs: the table has nine.)
+    - [ ] Build 26 + round 26 (Z-Image resident and always_stream = zimage_dit with glucose's
       deny lifted for the run; Flux2 if a checkpoint is present; target_plan_p1 regression).
     - Recorded, not done: Z-Image's DiT/VAE plans are the exact tier (sizes and inputs keyed); a template over
       the token count is a later speed item, not a correctness one (evaluation stays inside ruling 2's bar).

@@ -1907,8 +1907,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             }
         }
     }
-    pool_.evaluate_atoms(atom_values, values, guard_nodes_);
-    pool_.evaluate_atoms(atom_values, values, value_nodes_);
+    pool_.evaluate_atoms(atom_values, values, value_nodes_);   // (guards and loop counts are atom-free: atom_free)
     // Executions of each use site: the product of its loops' pass counts -- each body's count, from the root
     // down its loops (a body belongs to one loop), summed over the bodies holding the use.
     std::vector<std::uint64_t> body_times(program_.bodies.size(), 0);

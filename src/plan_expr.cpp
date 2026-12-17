@@ -330,8 +330,9 @@ std::int64_t eval_node(const ExprPool::Node& n, const ExprId* args, const std::v
 void ExprPool::evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values,
                         std::span<const ExprId> nodes) const {
     if (values.size() != nodes_.size()) throw std::logic_error("plan evaluation: values not sized");
+    if (symbol_values.size() != symbols_.size()) throw std::invalid_argument("plan evaluation: symbol count mismatch");
     for (const auto i : nodes) {
-        const auto& n = nodes_.at(i);
+        const auto& n = nodes_[i];   // (a closure's ids: within the pool)
         if (n.has_atom) continue;
         values[i] = eval_node(n, args_.data() + n.first, values, symbol_values, {});
     }
@@ -342,7 +343,7 @@ void ExprPool::evaluate_atoms(std::span<const std::int64_t> atom_values, std::ve
     if (atom_values.size() != atoms_.size()) throw std::invalid_argument("plan evaluation: atom count mismatch");
     if (values.size() != nodes_.size()) throw std::logic_error("plan evaluation: phase 1 not run");
     for (const auto i : nodes) {
-        const auto& n = nodes_.at(i);
+        const auto& n = nodes_[i];
         if (!n.has_atom) continue;
         values[i] = eval_node(n, args_.data() + n.first, values, {}, atom_values);
     }

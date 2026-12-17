@@ -105,8 +105,8 @@ public:
 
     // Evaluation: forward passes over `nodes` (ascending ids, a closure: every operand of a listed node listed
     // or evaluated before -- closure()), node i's value in values[i] (sized size() by the caller, 0 where not
-    // evaluated). Phase 1 evaluates the listed nodes that do not depend on an Atom, with the bindings (checked
-    // first by check_bindings); phase 2 passes the atoms' values and evaluates the listed nodes that do.
+    // evaluated). Phase 1 evaluates the listed nodes that do not depend on an Atom, with the bindings, which
+    // the CALLER checks first (check_bindings: one value per symbol, each within its facts); phase 2 passes the atoms' values and evaluates the listed nodes that do.
     // Overflow, a zero or negative divisor, and a symbol outside its declared bounds or modulus throw.
     void evaluate(std::span<const std::int64_t> symbol_values, std::vector<std::int64_t>& values,
                   std::span<const ExprId> nodes) const;

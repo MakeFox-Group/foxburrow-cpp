@@ -5,21 +5,29 @@
 //
 // Each variant of each file is evaluated at bindings drawn from its own verified values (R3's sets: the i-th
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
-// first evaluation of a variant prepares its library operators (cuDNN, cuBLASLt heuristics: the uses phase,
-// outside the bar); the rest find them prepared. --flush writes 256 MiB between evaluations, so each starts
+// library operators are STAND-INS: preparing the real ones (cuDNN, cuBLASLt) needs the daemon's managed arena
+// on the card, which a tool beside a running service must not carve. A stand-in answers each use with the
+// trace's workspace count and kernel choice (so the variant applies) and workspaces sized from the geometry
+// (product of its values x 2 bytes, capped at 512 MiB, halved per further workspace): the replay's
+// operations, reuses and skips are the real program's, the bytes it simulates approximate. The bar's time
+// is the evaluation's CPU work, which this measures; the uses phase is the stand-ins' (not the bar's). --flush writes 256 MiB between evaluations, so each starts
 // with cold caches, as a job after idle does. Prints per variant the phases' medians (values and guards,
 // uses, replay, plans) and the bar's time (all but uses) at its median and worst, and the replay's counts.
 
-#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_operator.hpp"
 #include "foxburrow/plan_store.hpp"
 #include "foxburrow/plan_template.hpp"
-#include "foxburrow/reduction_plan.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
+#include <set>
+#include <tuple>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -61,9 +69,41 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::sort(files.begin(), files.end());
-    // (the operator kinds a template's uses name, registered as the daemon does at boot)
-    foxburrow::install_meta_operator_planning();
-    foxburrow::install_meta_reduction_planning();
+    // the host kinds as the daemon registers them; the library kinds as stand-ins (above), answering with the
+    // trace's (workspace count, choice) for the use's (kind, flags, geometry length)
+    fb::register_work_use();
+    fb::register_topk_use();
+    using UseShape = std::tuple<std::string, std::vector<std::int64_t>, std::size_t>;
+    static std::map<UseShape, std::set<std::pair<std::uint32_t, std::int64_t>>> traced;
+    std::set<std::string> kinds;
+    for (const auto& path : files) {
+        try {
+            for (const auto& sv : foxburrow::plan::store::read_file(path).second.variants)
+                for (const auto& u : sv.variant->program().uses) {
+                    traced[{u.kind, u.flags, u.geometry.size()}].insert({u.workspace_count, u.choice});
+                    kinds.insert(u.kind);
+                }
+        } catch (const std::exception&) {
+            // (said again where the file is evaluated)
+        }
+    }
+    for (const auto& kind : kinds) {
+        if (foxburrow::plan::operator_kind_registered(kind)) continue;
+        foxburrow::plan::register_operator_kind(kind, [kind](int, std::span<const std::int64_t> geometry,
+                                                             std::span<const std::int64_t> flags) {
+            const auto it = traced.find({kind, std::vector<std::int64_t>(flags.begin(), flags.end()), geometry.size()});
+            if (it == traced.end() || it->second.size() != 1)
+                throw std::runtime_error("stand-in " + kind + ": no single traced shape for this use");
+            const auto [count, choice] = *it->second.begin();
+            double elements = 1;
+            for (const auto g : geometry) elements *= static_cast<double>(std::max<std::int64_t>(g, 1));
+            auto bytes = static_cast<std::size_t>(std::min(elements * 2.0, 512.0 * 1024 * 1024));
+            foxburrow::plan::PreparedUse use;
+            for (std::uint32_t w = 0; w < count; ++w, bytes = std::max<std::size_t>(bytes / 2, 256)) use.workspaces.push_back(bytes);
+            use.choice = choice;
+            return use;
+        });
+    }
     for (const auto& path : files) {
         std::pair<std::string, foxburrow::plan::store::StoredKey> stored;
         try {
@@ -90,8 +130,17 @@ int main(int argc, char** argv) {
                 }
                 for (int r = 0; r < repeat; ++r) {
                     if (flush) flush_caches();
-                    const auto result = sv.variant->evaluate(bindings, cuda);
-                    if (!result.applies) { ++refused; break; }
+                    foxburrow::plan::EvaluationResult result;
+                    try {
+                        result = sv.variant->evaluate(bindings, cuda);
+                    } catch (const std::exception& e) {
+                        if (refused++ == 0) std::printf("  (variant %zu: %s)\n", vi + 1, e.what());
+                        break;
+                    }
+                    if (!result.applies) {
+                        if (refused++ == 0) std::printf("  (variant %zu: %s)\n", vi + 1, result.reason.c_str());
+                        break;
+                    }
                     ++evaluations;
                     for (int p = 0; p < 4; ++p) phase[p].push_back(result.phase_ms[p]);
                     bar.push_back(result.phase_ms[0] + result.phase_ms[2] + result.phase_ms[3]);

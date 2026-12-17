@@ -29,8 +29,10 @@
 // exact tier; so is a case no binding was compared at, and a layout formula undefined where every guard holds.
 
 #include "foxburrow/lora.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
 #include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_expr.hpp"
 #include "foxburrow/plan_template.hpp"
 #include "foxburrow/plan_trace.hpp"
@@ -640,6 +642,55 @@ void check_safety() {
                 fail(std::string("safety: a template whose size was read through ") + how + " answered n = 7");
         } catch (const std::exception& e) {
             fail(std::string("safety: compiling the ") + how + " trace threw: " + e.what());
+        }
+    }
+    // (d) A size read past every accessor (x.sizes(): no guard, no formula; plan_size_check refuses it in src/,
+    // so this is the read that check would miss) is caught at run time: the template applies at a new binding
+    // with the traced number frozen in, R3 asks that binding verified (a symbol value it has not seen), and R4,
+    // the verification's comparison, finds the frozen bytes under the real trace's. The accessor's read is the
+    // positive control: R4 finds nothing.
+    {
+        // One trace at n = value: x [n, 1024] read for its row count, y [rows, 1024] made from it, y the output.
+        const auto traced = [](std::int64_t value, bool raw, std::size_t& nonzero) {
+            plan::PlanTrace trace("safety:r3", 64, false);
+            const auto n = trace.declare({"n", 2, 64}, value);
+            foxburrow::StageResourcePlan plan;
+            auto draft = fb::draft_of(plan);
+            {
+                foxburrow::MetaAllocationTraceScope scope(64);
+                const auto x = fb::empty({n, 1024}, kF);
+                const auto y = raw ? at::empty({x.sizes()[0], 1024}, kF) : fb::empty({fb::dim(x, 0), 1024}, kF);
+                fb::finish_trace(draft, scope, {y});
+            }
+            trace.finish();
+            nonzero = trace.skipped_nonzero();
+            for (const auto& a : trace.allocations()) nonzero += a.asked > 0 ? 1 : 0;
+            auto plans = std::vector<foxburrow::StageResourcePlan>{draft.plan};
+            return std::make_pair(plan::PlanVariant::compile(trace, {std::move(draft)}), std::move(plans));
+        };
+        for (const bool raw : {true, false}) {
+            const char* how = raw ? "x.sizes()" : "fb::dim";
+            try {
+                std::size_t traced_nonzero = 0, fresh_nonzero = 0;
+                const auto [variant, traced_plans] = traced(6, raw, traced_nonzero);
+                const std::int64_t other = 40;
+                const auto answer = variant->evaluate(std::span<const std::int64_t>(&other, 1), -1);
+                const auto [fresh_variant, fresh_plans] = traced(other, raw, fresh_nonzero);
+                (void)fresh_variant;
+                ++checks;
+                if (!answer.applies) {
+                    // (a guard refusing n = 40 would be a stronger catch than R4's; neither read records one)
+                    fail(std::string("safety: the ") + how + " template refused n = 40 (" + answer.reason + ")");
+                    continue;
+                }
+                // R3: n = 40 lies outside the one value verified (6), so a full trace is due (r3_missing's rule).
+                const auto diff = plan::compare_plans(answer.plans, fresh_plans, answer.nonzero_allocations, fresh_nonzero);
+                if (raw && diff.empty())
+                    fail("safety: a size read through x.sizes() answered n = 40 and R4 found nothing");
+                if (!raw && !diff.empty()) fail("safety: R4 refused the fb::dim template at n = 40: " + diff);
+            } catch (const std::exception& e) {
+                fail(std::string("safety: the ") + how + " R3 case threw: " + e.what());
+            }
         }
     }
     std::printf("safety: %d checks\n", checks);

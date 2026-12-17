@@ -244,6 +244,28 @@ Rules for this list (owner, 2026-12-16):
     digest. P1f complete (81f77fca).
   - [x] **P1g** The exact-only paths B1-B15 (section B). (B1-B17 done, section B.)
   - [ ] **P1h** The SDXL cohort composite's members as symbols (D4).
+    RESEARCH (12-17, read): SdxlDenoiseComposite::resource_plans (stage_decomposers.cpp) plans the cohort as
+    its FIRST member's single-job plan at batch_width, traced through sdxl_generate_impl's
+    metadata_batch_width emulation (execution_batch: repeats of one member's conditioning and latent), keyed
+    by that member's per-job fields. The cohort runs another code path, SDXLPipeline::generate_base_batch_
+    no_decode / generate_hires_batch_no_decode (pipeline.cpp), plain torch on raw sizes. Fields the key holds
+    that members of one valid cohort need not share (sdxl_denoise_fusion_candidate / _structure_matches /
+    padded chunks): same_prompt, the prompt count, each side's chunk count and encoded tensor sizes (the
+    fusion rule fixes only the padded max). So the key moves with whichever member leads (D4), and the plan
+    is not the trace of the code that runs (the single path pads on the card; the fused path pads on the
+    host and sends one [B, 77c, 2048] per side). DUPLICATION: the two fused functions repeat the member
+    checks, the conditioning batch, the EulerA loop and the result checks (~150 lines each).
+    DESIGN: (1) one fused EulerA batch function for both passes (the pass supplies its sigmas, its initial
+    rows and its added-cond sizes), on Dims and Meta-capable: the latent sides are Dims (the base pass's from
+    the plan's symbols, the hires pass's from its pre-noise latents), conditioning hydrated by
+    fb::prepared_input, the UNet a metadata module on Meta (no residency, no handle release, no NaN read).
+    (2) sdxl_cohort_resource_plans: its own key, cohort structure only (UNet layout, dtype, tuning, live
+    flags, resolved prediction and zSNR, scheduler, the pass's steps/strength/upscale, the width as a count,
+    the padded chunk count as a count, the canvas as symbols; hires: the latent input's sides), its trace the
+    fused function on Meta over the cohort's members; resident only (the fused path refuses a streamed UNet).
+    (3) the single planner's UNet alternatives (weights, FP8 expansion, query-tile pair and its dominance
+    test) factored into one helper both planners use. (4) Deleted: metadata_batch_width/execution_batch in
+    sdxl_generate_impl and sdxl_denoise_metadata_forward, and sdxl_denoise_resource_plans' batch_width.
 - [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
   list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check

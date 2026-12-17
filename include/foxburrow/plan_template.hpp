@@ -153,6 +153,7 @@ struct Program {
 
 // ---- a variant: one compiled trace with the conditions it is valid under ------------------------------------
 struct EvaluationResult;
+class PlanVariant;
 // One allocation an evaluation's replay made, in order (PlanVariant::evaluate's `record`): its site, its
 // aligned bytes, and its simulation's pool after it.
 struct ReplayAllocation {

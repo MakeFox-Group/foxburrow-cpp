@@ -1051,8 +1051,6 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
             // (the replay walks every step: its forwards are the run's, which streamed uploads scale by)
             plan->forward_count = replay_dit->metadata_forward_count;
             if (!plan->forward_count) throw std::logic_error("Z-Image metadata sampling executed no forwards");
-            if (block_storage > plan->resident_weights_bytes || block_upload > plan->initial_h2d_bytes)
-                throw std::logic_error("Z-Image streaming blocks exceed the full representation");
             if (resident_offered) alternatives.push_back(draft);
             const int max_depth = std::min(static_cast<int>(block_count),
                                            std::max(1, dispatcher->defaults().prefetch_depth));
@@ -1060,15 +1058,7 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
                 auto streamed_draft = draft;
                 auto& streamed = streamed_draft.plan;
                 streamed.representation += ":streamed:" + std::to_string(depth);
-                streamed.streamed = true;
-                streamed.prefetch_depth = depth;
-                streamed.streaming_layouts = block_layouts;
-                streamed.resident_weights_bytes -= block_storage;
-                streamed.initial_h2d_bytes -= block_upload;
-                streamed.h2d_bytes_per_forward = block_upload;
-                for (const auto& layout : block_layouts)
-                    streamed.streaming_ring_bytes = checked_resource_add(streamed.streaming_ring_bytes,
-                        checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
+                stream_blocks(streamed, depth, block_layouts, block_storage, block_upload);
                 alternatives.push_back(std::move(streamed_draft));
             }
         } else {

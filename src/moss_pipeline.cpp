@@ -2819,19 +2819,10 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
                 auto& p = streamed.plan;
                 p.compute_reference = draft.plan.representation;
                 p.representation += ":streamed:" + std::to_string(depth);
-                p.streamed = true;
-                p.prefetch_depth = depth;
-                p.streaming_layouts = block_layouts;
-                p.resident_weights_bytes -= std::min(p.resident_weights_bytes, dit_blocks);
-                p.initial_h2d_bytes -= std::min(p.initial_h2d_bytes, dit_block_upload);
+                stream_blocks(p, depth, block_layouts, dit_blocks, dit_block_upload);
                 // (the reference pass walks the blocks once before the first forward)
                 if (!request.ref_images.empty())
                     p.initial_h2d_bytes = checked_resource_add(p.initial_h2d_bytes, dit_block_upload);
-                p.h2d_bytes_per_forward = dit_block_upload;
-                p.streaming_ring_bytes = 0;
-                for (const auto& layout : block_layouts)
-                    p.streaming_ring_bytes = checked_resource_add(p.streaming_ring_bytes,
-                        checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
                 alternatives.push_back(std::move(streamed));
             }
         }

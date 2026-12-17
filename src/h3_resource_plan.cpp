@@ -134,7 +134,7 @@ std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind compon
         p.resident_load_layouts.clear();
         p.streaming_layouts = {{component == ModelSubkind::H3Text ? "qwen3-layer" : "h3-block",
                                 maximum.hash, maximum.bytes}};
-        p.streaming_ring_bytes = checked_resource_mul(maximum.bytes, static_cast<std::size_t>(depth + 1));
+        p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth);
         p.initial_h2d_bytes = p.resident_weights_bytes;
         p.h2d_bytes_per_forward = streamed_bytes;
         alternatives.push_back(std::move(streamed));

@@ -2012,8 +2012,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
                 streamed.initial_h2d_bytes = 0;
                 streamed.h2d_bytes_per_forward = vae_branch_upload;
                 streamed.streaming_layouts = {{"anima-vae-block", layout.hash, vae_maximum_block}};
-                streamed.streaming_ring_bytes = checked_resource_mul(vae_maximum_block,
-                    static_cast<std::size_t>(depth + 1));
+                streamed.streaming_ring_bytes = streaming_ring_bytes(streamed.streaming_layouts, depth);
                 alternatives.push_back(std::move(streamed_draft));
             }
         }
@@ -2022,24 +2021,13 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
             if (!dispatcher) throw std::logic_error("Anima streaming planning has no dispatcher");
             const int max_depth = std::min(static_cast<int>(pipeline.impl_->dit->blocks->size()),
                 std::max(1, dispatcher->defaults().prefetch_depth));
-            if (block_storage > plan->resident_weights_bytes || block_upload > plan->initial_h2d_bytes)
-                throw std::logic_error("Anima streaming blocks exceed full representation");
             for (int depth = 1; depth <= max_depth; ++depth) {
                 auto streamed_draft = draft;
                 auto& streamed = streamed_draft.plan;
                 streamed.representation += ":streamed:" + std::to_string(depth);
-                streamed.streamed = true;
-                streamed.prefetch_depth = depth;
-                streamed.streaming_layouts = block_layouts;
-                streamed.resident_weights_bytes -= block_storage;
-                streamed.initial_h2d_bytes -= block_upload;
-                // A data-dependent FBCache skip may save uploads; admission and
-                // transfer pricing include every block for every actual CFG or
-                // composable sampler invocation before that result is known.
-                streamed.h2d_bytes_per_forward = block_upload;
-                for (const auto& layout : block_layouts)
-                    streamed.streaming_ring_bytes = checked_resource_add(streamed.streaming_ring_bytes,
-                        checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
+                // (a data-dependent FBCache skip may save uploads; admission and transfer pricing include every
+                //  block for every actual CFG or composable sampler invocation before that result is known)
+                stream_blocks(streamed, depth, block_layouts, block_storage, block_upload);
                 alternatives.push_back(std::move(streamed_draft));
             }
         }

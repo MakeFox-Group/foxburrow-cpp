@@ -333,7 +333,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                     // plan count describes actual execution groups; counting the
                     // model calls made during replay would underprice streaming.
                     p.streaming_layouts = {{"sdxl-vae-block", block_layout.hash, maximum_block}};
-                    p.streaming_ring_bytes = checked_resource_mul(maximum_block, static_cast<std::size_t>(depth + 1));
+                    p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth);
                     drafts.push_back(std::move(copy));
                 }
                 return drafts;

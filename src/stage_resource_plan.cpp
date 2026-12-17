@@ -451,6 +451,28 @@ int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool en
     return card_vae_tile_batch(card);
 }
 
+std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts, int depth) {
+    if (depth < 1) throw std::logic_error("a streaming ring needs a prefetch depth");
+    std::size_t bytes = 0;
+    for (const auto& layout : layouts)
+        bytes = checked_resource_add(bytes, checked_resource_mul(aligned_device_tensor_bytes(layout.entry_bytes),
+                                                                 static_cast<std::size_t>(depth + 1)));
+    return bytes;
+}
+
+void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayoutPlan> layouts,
+                   std::size_t block_storage, std::size_t block_upload) {
+    if (block_storage > plan.resident_weights_bytes || block_upload > plan.initial_h2d_bytes)
+        throw std::logic_error("streamed blocks exceed the resident representation of " + plan.representation);
+    plan.streamed = true;
+    plan.prefetch_depth = depth;
+    plan.resident_weights_bytes -= block_storage;
+    plan.initial_h2d_bytes -= block_upload;
+    plan.h2d_bytes_per_forward = block_upload;
+    plan.streaming_ring_bytes = streaming_ring_bytes(layouts, depth);
+    plan.streaming_layouts = std::move(layouts);
+}
+
 std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum) {
     if (request.vae_tile_size > 0) return {request.vae_tile_size};
     const int latent_w = std::max(1, (width > 0 ? width : request.width) / 8);

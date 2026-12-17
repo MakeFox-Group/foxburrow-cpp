@@ -347,6 +347,14 @@ int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool en
 // own vae_tile_size, else the whole picture (0) then the longer latent side halved down to `minimum`
 // (MOSS, Anima; SDXL's ladder is its own).
 std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum);
+// The bytes `layouts`' rings take at prefetch `depth`: each layout's depth + 1 entries, each aligned as
+// Arena::ensure_ring carves them. One arithmetic for every streamed residency.
+std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts, int depth);
+// A traced resident plan made a streamed residency at `depth`: `block_storage` and `block_upload` leave its
+// resident counts for the rings of `layouts` and a per-forward upload (the representation is the caller's to
+// name). Throws when the blocks exceed the resident representation: the planner's own error.
+void stream_blocks(StageResourcePlan& plan, int depth, std::vector<StreamingLayoutPlan> layouts,
+                   std::size_t block_storage, std::size_t block_upload);
 class ModelBase;
 namespace plan { struct PlanDraft; }
 // A standalone model's size: a template's symbol when `modulus` > 0 (PlanRequest::size: its residue mod

@@ -31,10 +31,6 @@
 namespace foxburrow {
 namespace {
 constexpr torch::DeviceType meta_device = torch::kMeta;
-std::size_t ring_bytes(std::size_t entry, int depth) {
-    const auto rounded = aligned_device_tensor_bytes(entry);
-    return checked_resource_mul(rounded, static_cast<std::size_t>(depth + 1));
-}
 ContentKey component_key(const Stage& stage, const std::string& payload,
                          c10::ScalarType dtype, ModelSubkind subkind, const std::string& slot) {
     auto reference = stage.model_ref(); reference.subkind = subkind;
@@ -82,7 +78,7 @@ std::vector<plan::PlanDraft> text_drafts(const Gpu& card, const PreparedGenerate
             const auto columns = fb::weight_sizes(model->video_aggregate_embed->weight)[1];
             const auto layout = tensor_layout({{"weight", dtype, {rows, columns}}, {"bias", dtype, {rows}}});
             plan.streaming_layouts.push_back({"ltx-projection", layout.hash, layout.bytes});
-            plan.streaming_ring_bytes = ring_bytes(layout.bytes, plan.prefetch_depth);
+            plan.streaming_ring_bytes = streaming_ring_bytes(plan.streaming_layouts, plan.prefetch_depth);
             for (const auto& head : {model->video_aggregate_embed, model->audio_aggregate_embed})
                 plan.h2d_bytes_per_forward = checked_resource_add(plan.h2d_bytes_per_forward,
                     checked_resource_add(fb::weight_bytes(head->weight), fb::weight_bytes(head->bias)));
@@ -244,7 +240,7 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
         p.representation = "ltx-dit-stream-" + std::to_string(depth);
         p.resident_weights_bytes -= block_live;
         p.streaming_layouts = {{"ltx-block", layout.hash, maximum_entry}};
-        p.streaming_ring_bytes = ring_bytes(maximum_entry, depth);
+        p.streaming_ring_bytes = streaming_ring_bytes(p.streaming_layouts, depth);
         p.h2d_bytes_per_forward = block_h2d;
         p.forward_count = request.steps +
             (geometry.two_stage() ? static_cast<int>(ltx_refine_sigmas().size()) - 1 : 0);

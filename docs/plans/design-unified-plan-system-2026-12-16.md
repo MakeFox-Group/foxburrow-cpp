@@ -1071,6 +1071,18 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   (512 x 170 x 256 x 2: the latent height 85 doubled). The template's height term is wrong, as if the
   height were 60. At 640x1024 the template gives 52,101,120 and the trace 41,943,040. The diagnosis now
   prints both sides' formulas at the divergence (next reading).
+- ROOT CAUSE, SDXL VAE tile=0 discards (8d38d78b): with formulas, the diagnosis showed the template's
+  upsample_nearest2d output was a CONSTANT (31457280, the traced size's). torch interpolate with a
+  scale_factor gives the trace an output size it can't link to the picture. Fixed with fb::interpolate
+  and {2H, 2W} Dims, the existing convention; nearest 2x is identical. Converted every model-forward site
+  of the pattern: SDXL VAE, Flux2 decoder upsample, Flux2 upsampled_rows, LTX TAE. The other raw interpolate
+  calls are masks or preprocessing on request-constant sizes (not traced with symbols), or bicubic
+  (sdxl_bicubic_to_target, keyed sizes).
+  TARGETED TEST (owner 12-16: targeted tests, not the full set per fix): tools/testset/target_sdxl_vae.ini
+  (12 sizes, 2 steps) PASSED 12/12 in 13 s, no discards: 237 vae_decode template+verify, 309 trace.
+- OPEN: a constant formula for an allocation that follows the picture is accepted silently and caught only
+  by R4 at the next size. Worth a compile-time check (a constant allocation whose operator's inputs are
+  symbolic), to be designed before building.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

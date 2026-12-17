@@ -163,7 +163,12 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. RESEARCH.
 - [ ] **D4** Composite give-up warning repeats once per job end; a key that moves faster than its build gets about
   one build per job end. RESEARCH.
-- [ ] **D5** Books and the memo keep operator plans across a card reset. RESEARCH.
+- [x] ~~**D5** Books and the memo keep operator plans across a card reset.~~ Not a defect, proven: the plans
+  hold context-bound state (ConvolutionPlan's per-thread cuDNN executables and its Arena&; nvfp4's
+  cublasLtMatmulAlgo_t is plain data), but no context reset happens in-process. GpuRecovery
+  (gpu_recovery.hpp:11-12) exits the process (status 75) for the supervisor to restart on any primary-context
+  reset, and Gpu::go_online refuses an abandoned or poisoned arena (gpu.cpp:3115). A card comes back Online
+  in-process only on the same context and the same arena, where every plan is still valid.
 - [ ] **D6** The templated tier under the scope answers only from the memo or a book, so a new size waits for a
   worker build. RESEARCH (is a variant evaluation off the scheduler thread the forward design?).
 - [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. Research: no published floor (chaiNNer

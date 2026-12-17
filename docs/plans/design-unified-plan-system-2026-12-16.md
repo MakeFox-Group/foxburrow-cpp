@@ -1924,6 +1924,25 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
    40 and asked 6, R4 accepts the safe over-answer; asked 64, past every verified value, R3's range rule traces
    it in full and R4 refuses the frozen number there. So an unchecked read can over-reserve below its traced
    value and is caught at the first binding above it. PASSED (0 failures). Item 13 closed.
+**STATUS 2026-12-17 16:05 (glucose serves prod again; owner: "real prod traffic will test it soon enough",
+"don't waste too much time with synthetic workload tests, focus on proving only the paths you aren't confident
+with yet"; never restart a burrow serving prod).** Items 3, 4, 5, 8, 9, 11 and 12 ask how well templates PREDICT
+held-out shapes. Correctness never rests on that: every template answer at an unverified binding is traced in
+full and compared (R3, R4; proven by plan_rules_check safety (d), item 13), so a poor prediction costs a trace,
+never a wrong plan. What those items measure is therefore the verification cost and the discard rate, and the
+daemon counts exactly that per op on real traffic (GET /plan: `full_traces` and `discards` by kind, answered
+p50/p99/max: items 2 and 10). The record: tools/testset/plan_paths/plan_snapshot.sh (in tmux `plansnap`) appends
+glucose's /plan every 10 minutes to logs/plan_snapshots/10.0.2.50.jsonl. Each item closes when that record (glucose
+now, the fleet after the owner's rollout) shows its op's discards at zero and its full traces settling as R3's
+coverage fills; a discard is a defect fixed at once (as E1's addmm_ was). Offline captures (plan_trace_dir needs a
+restart with a test config) run only in a window the owner gives. First reading (16:00, 5,043 evaluations since
+the round-31 restart, all prod tag jobs): tag tagger:jtp3_hydra p50 0.048 ms, p99 0.048 ms, max 0.136 ms, one full
+trace (a new binding), 0 discards, 0 failures. Item 6: the tagger is covered (that key, live); Z-Image is unused
+(owner: "we dont use zimg or flux right now", so no template is needed until it is served); the embedder
+(qwen3_text, planned through shared_model_plans) is served only by maltose, carbohydrate and maltose-gpuvm (prod
+DB, last 40,000 queue ids: 774, 4,162 and 562 EMBED jobs), none of which runs this build yet: it is covered by
+those burrows' /plan once rolled out.
+
 14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
    §5.6) and the AST check's accessor list run over today's src/ (how many reads it flags, which files the
    exclusion list needs).

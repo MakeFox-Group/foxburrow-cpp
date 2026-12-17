@@ -219,9 +219,9 @@ public:
     std::vector<std::uint8_t> local_ref_;
     // The expression nodes an evaluation reads: the guards' and loop counts' (evaluated first, so a variant
     // that does not apply stops there), then the rest (sites, uses, drafts, R3's divisions) -- not the whole
-    // pool, which keeps every expression the trace made. Per use, the bodies holding it (its executions: the
-    // bodies' pass counts, summed).
-    std::vector<ExprId> guard_nodes_, value_nodes_;
+    // pool, which keeps every expression the trace made -- the atom-free before the replay, those reading an
+    // atom after it. Per use, the bodies holding it (its executions: the bodies' pass counts, summed).
+    std::vector<ExprId> guard_nodes_, value_nodes_, atom_nodes_;
     std::vector<std::uint32_t> use_body_start_, use_bodies_;
     std::vector<std::int64_t> loop_reach_;   // per loop node: its frees' furthest reach back (the settle window)
     // Builds the derived indexes above (compile and the store's decode; not stored). Only before the variant is

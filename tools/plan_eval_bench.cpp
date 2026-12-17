@@ -177,12 +177,14 @@ int main(int argc, char** argv) {
             }
             const auto worst = bar.empty() ? 0.0 : *std::max_element(bar.begin(), bar.end());
             std::printf("  variant %zu/%zu: %llu evaluations (%llu refused)  bar p50 %.3f worst %.3f ms  "
-                        "[values %.3f uses %.3f replay %.3f plans %.3f]  ops %llu reused %llu skipped %llu\n",
+                        "[values %.3f uses %.3f replay %.3f plans %.3f]  ops %llu reused %llu skipped %llu  "
+                        "(drafts %zu, uses %zu, bodies %zu, pool %zu)\n",
                         vi + 1, state.variants.size(), static_cast<unsigned long long>(evaluations),
                         static_cast<unsigned long long>(refused), median(bar), worst, median(phase[0]),
                         median(phase[1]), median(phase[2]), median(phase[3]),
                         static_cast<unsigned long long>(ops), static_cast<unsigned long long>(reused),
-                        static_cast<unsigned long long>(skipped));
+                        static_cast<unsigned long long>(skipped), sv.variant->drafts().size(),
+                        sv.variant->program().uses.size(), sv.variant->program().bodies.size(), sv.variant->pool().size());
         }
     }
     return 0;

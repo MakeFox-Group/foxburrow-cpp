@@ -1020,6 +1020,14 @@ void PlanVariant::index() {
     std::vector<std::uint8_t> in_guards(pool_.size(), 0);
     for (const auto e : guard_nodes_) in_guards[e] = 1;
     value_nodes_ = pool_.closure(value_roots, &in_guards);
+    // (split: the atom-free ones before the replay, the ones reading an atom after it; each pass walked them all
+    //  to skip the other's)
+    atom_nodes_.clear();
+    std::erase_if(value_nodes_, [&](ExprId e) {
+        if (!pool_.node(e).has_atom) return false;
+        atom_nodes_.push_back(e);
+        return true;
+    });
     // per use, the bodies holding it
     std::vector<std::vector<std::uint32_t>> bodies_of(program_.uses.size());
     for (std::uint32_t b = 0; b < program_.bodies.size(); ++b)
@@ -1942,7 +1950,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
             }
         }
     }
-    pool_.evaluate_atoms(atom_values, values, value_nodes_);   // (guards and loop counts are atom-free: atom_free)
+    pool_.evaluate_atoms(atom_values, values, atom_nodes_);   // (guards and loop counts are atom-free: atom_free)
     // Executions of each use site: the product of its loops' pass counts -- each body's count, from the root
     // down its loops (a body belongs to one loop), summed over the bodies holding the use.
     std::vector<std::uint64_t> body_times(program_.bodies.size(), 0);

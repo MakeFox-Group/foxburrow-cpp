@@ -468,7 +468,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text(const PreparedGenerateHost& p
                 auto config = MinimaxH3TextEncoderImpl::config_from_file(src);
                 config.include_vision = include_vision;
                 { ShapeModuleConstructionScope shape; m = MinimaxH3TextEncoder(config); }
-                m->load(src, ts.path(), dev, dt, stream_te, te_depth, host_w);
+                m->load(src, dev, dt, stream_te, te_depth, host_w);
             },
             /*family=*/"h3", /*min_bytes=*/nullptr,
             /*builder=*/{}, /*finish=*/{},

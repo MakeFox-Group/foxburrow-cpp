@@ -12,6 +12,7 @@
 #include <ATen/core/ivalue.h>
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -50,6 +51,9 @@ public:
     // so its value never makes a size argument ambiguous (arange(6, dtype=float): kFloat is 6). Read only where
     // an ambiguity is found (the schema is copied out of the record: not per operator).
     bool enum_argument(std::size_t i) const;
+private:
+    mutable std::optional<std::vector<bool>> enum_arguments_;   // read from the schema once, on first ask
+public:
 
     std::size_t input_count() const noexcept { return inputs.size(); }
     bool is_tensor(std::size_t i) const;

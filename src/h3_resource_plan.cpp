@@ -429,7 +429,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             // excluded by the loader and declared separately below; freed conversion buffers may be reused
             // by the forward exactly as they are during physical execution.
             MetaAllocationTraceScope trace(512, true);
-            model->load(weights, source.path(), meta, dtype, false, 0);
+            model->load(weights, meta, dtype, false, 0);
             const auto resident_layout = h3_text_resident_layout(*model);
             plan.resident_weights_bytes = resident_layout.bytes;
             plan.resident_load_layouts.push_back({"h3-text", resident_layout.hash, resident_layout.bytes});

@@ -669,7 +669,7 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
                                     : std::string("auto"));
 }
 
-void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem::path& path,
+void MinimaxH3TextEncoderImpl::load(const WeightSource& f,
                                     torch::Device device,
                                     c10::ScalarType dtype, bool stream,
                                     int prefetch_depth,

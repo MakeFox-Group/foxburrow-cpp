@@ -829,16 +829,23 @@ Dim RuleCall::dim_argument(std::size_t i) {
 }
 
 bool RuleCall::enum_argument(std::size_t i) const {
-    if (!record) return false;
-    const auto schema = record->operator_schema();
-    // (a call recorded with hand-built inputs under an operator's name may not line up with its schema: then no
-    // argument is taken for an enum, the conservative answer)
-    if (!schema || schema->arguments().size() != inputs.size() || i >= inputs.size()) return false;
-    auto type = schema->arguments()[i].type();
-    if (const auto optional = type->cast<c10::OptionalType>()) type = optional->getElementType();
-    const auto kind = type->kind();
-    return kind == c10::TypeKind::ScalarTypeType || kind == c10::TypeKind::LayoutType
-        || kind == c10::TypeKind::MemoryFormatType;
+    if (!enum_arguments_) {
+        auto& mask = enum_arguments_.emplace();
+        const auto schema = record ? record->operator_schema() : std::nullopt;
+        // (a call recorded with hand-built inputs under an operator's name may not line up with its schema: then
+        // no argument is taken for an enum, the conservative answer)
+        if (schema && schema->arguments().size() == inputs.size()) {
+            mask.assign(inputs.size(), false);
+            for (std::size_t k = 0; k < inputs.size(); ++k) {
+                auto type = schema->arguments()[k].type();
+                if (const auto optional = type->cast<c10::OptionalType>()) type = optional->getElementType();
+                const auto kind = type->kind();
+                mask[k] = kind == c10::TypeKind::ScalarTypeType || kind == c10::TypeKind::LayoutType
+                    || kind == c10::TypeKind::MemoryFormatType;
+            }
+        }
+    }
+    return i < enum_arguments_->size() && (*enum_arguments_)[i];
 }
 
 const std::vector<at::Tensor>& RuleCall::output_tensors() const { return output_list; }

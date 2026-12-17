@@ -207,9 +207,9 @@ public:
     // which reads from it on every forward.
     // `f` is the file on the cold load and the host master on every
     // re-materialise (the master covers the WHOLE file, so the resident
-    // embedding + vision tower restore from RAM too). `path` is the streamed
-    // layers' fallback only.
-    void load(const WeightSource& f, const std::filesystem::path& path,
+    // embedding + vision tower restore from RAM too); streamed layers read
+    // `stream_host` only.
+    void load(const WeightSource& f,
               torch::Device device, c10::ScalarType dtype,
               bool stream = false, int prefetch_depth = 0,
               std::shared_ptr<const Weights> stream_host = nullptr);

@@ -172,7 +172,7 @@ Rules for this list (owner, 2026-12-16):
   stale seat was sized in seat_tagger on that thread. WRITTEN 11780f63: the retry compares the source's
   digest (tagger_seat_sized_for), and runtime sizing runs on the tagger lane's thread
   (Gpu::note_tagger_size, then the woken pass claims); startup sizes all cards side by side (next commit).
-  The sweep itself stays exhaustive (every grid: the owner's 10-08 finding that the maximum is not at the
+  The sweep itself stays exhaustive (every grid: the 10-08 glucose finding that the maximum is not at the
   extremes). Verified after the build: seat sizing lines and no scheduler stall.
 
 #### E. Unrelated issues found during this work (fixed in the same pass)

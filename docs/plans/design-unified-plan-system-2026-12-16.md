@@ -23,6 +23,9 @@ Rules for this list (owner, 2026-12-16):
 - "And do not bypass or work around issues; you must always be working FORWARD to the best possible
   design." "You have to be building the PERFECT and BEST version of this." A degradation (exact-only, a
   discarded template, a fallback) is a defect to fix, never "safe" or "accepted".
+- "EVEN IF you find issues that are not related, they go into the same design file and get fixed
+  immediately." Unrelated bugs (other subsystems, the bot, other hosts in scope) go in section E below and
+  are fixed in the same pass; nothing is set aside as "out of scope" of this list.
 - "They need to be targetted tests." Each fix is tested by a targeted set (tools/testset/target_*.ini); the
   full canonical set runs only at milestones.
 - The design includes searching every bit of code for duplication and correcting it: each fix first finds
@@ -94,10 +97,15 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **D7** The upscaler offers tile alternatives halved down to 1 px. RESEARCH.
 - [ ] **D8** The tagger seat sweep costs about 2 s per seat sizing. RESEARCH.
 
-#### E. Other bugs in the burrow seen this session
+#### E. Unrelated issues found during this work (fixed in the same pass)
 
 - [ ] **E1** H3 VDN planning bug (recorded earlier as out of scope). RESEARCH.
 - [ ] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). RESEARCH.
+- [ ] **E3** Bot /current reply fails MESSAGE_TOO_LONG (prod bot; fix in makefoxsrv, prod restart by the
+  owner). RESEARCH.
+- [ ] **E4** Prod DB query timeout seen by the monitor. RESEARCH.
+- [ ] **E5** glucose SIGTERM hung for the full 600 s stop timeout (SchedulerDriver::stop join, recorded
+  12-16 18:36). RESEARCH.
 
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420

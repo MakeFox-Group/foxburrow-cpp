@@ -283,7 +283,7 @@ private:
         std::uint64_t id = 0; // unique; see PlanBuild::task_of
         // A composite's build (build_detached): no PlanBuild; its plans land in the plan cache, where the next
         // placement pass reads them. The key it is deduplicated by while queued or running.
-        std::string detached;
+        std::string detached{};
     };
     // Queues `stage`'s plan build on card `cuda` for a plan worker (a composite placement found unplanned: it
     // never traces on the placing thread). Any thread; the tick starts a worker for it.

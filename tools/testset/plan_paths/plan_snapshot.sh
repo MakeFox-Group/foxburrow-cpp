@@ -5,7 +5,8 @@
 host=${1:?burrow address}
 out="$(dirname "$0")/../../../logs/plan_snapshots/${host}.jsonl"
 while true; do
-    body=$(curl -s -m 10 "http://${host}:15888/api/v1/plan") &&
+    # (compacted to one line: the body is pretty-printed)
+    body=$(curl -s -m 10 "http://${host}:15888/api/v1/plan" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",", ":")))') &&
         printf '{"utc":"%s","plan":%s}\n' "$(date -u +%FT%TZ)" "$body" >> "$out"
     sleep 600
 done

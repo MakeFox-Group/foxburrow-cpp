@@ -958,6 +958,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         ruled({"aten::silu", "aten::gelu", "aten::sigmoid", "aten::tanh", "aten::sin", "aten::cos", "aten::acos", "aten::exp",
                "aten::log", "aten::sqrt", "aten::rsqrt", "aten::abs", "aten::neg", "aten::floor", "aten::round",
                "aten::reciprocal", "aten::square", "aten::relu", "aten::leaky_relu", "aten::nan_to_num",
+               "aten::isinf", "aten::isnan", "aten::isfinite",
                "aten::clamp", "aten::clamp_min", "aten::clamp_max", "aten::pow", "aten::add", "aten::sub",
                "aten::mul", "aten::div", "aten::where", "aten::addcmul", "aten::masked_fill", "aten::ne",
                "aten::eq", "aten::gt", "aten::ge", "aten::lt", "aten::le", "aten::logical_and",
@@ -965,7 +966,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
                "aten::silu_", "aten::gelu_", "aten::cos_", "aten::rsqrt_", "aten::reciprocal_", "aten::square_",
                "aten::pow_", "aten::add_", "aten::sub_", "aten::mul_", "aten::div_", "aten::clamp_",
                "aten::clamp_min_", "aten::leaky_relu_", "aten::relu_", "aten::addcmul_", "aten::masked_fill_",
-               "aten::fill_", "aten::zero_", "aten::normal_", "aten::triu_", "aten::tril_"},
+               "aten::fill_", "aten::zero_", "aten::normal_", "aten::triu_", "aten::tril_", "aten::nan_to_num_"},
               elementwise);
         ruled({"aten::sum", "aten::mean"}, reduction);
         ruled({"aten::topk"}, topk);

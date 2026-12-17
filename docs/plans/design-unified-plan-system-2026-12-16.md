@@ -69,7 +69,33 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **A2** (discovered with A1) The class: every LibTorch composite whose branch reads isTensorSubclassLike
   (or other Meta-only conditions) can make the Meta trace diverge from CUDA, in the exact tier too (its peak
   then counts Meta's extra allocations). Enumerate every such composite the engine calls (the 135 ruled
-  operators and their decompositions) and make the trace reproduce CUDA's allocations for each. RESEARCH.
+  operators and their decompositions) and make the trace reproduce CUDA's allocations for each.
+  RESEARCH DONE (12-16 21:00): every isTensorSubclassLike/areAnyTensorSubclassLike use in ATen native at
+  LibTorch's exact commit cf30153c (fetched; GitHub code search lists 13 native files): inference-relevant
+  are linear's bias add (Linear.cpp:135, an extra allocation on Meta) and matmul 3-D @ 3-D with batches that
+  differ and one equal to 1 (LinearAlgebra.cpp:2120/2124: Meta squeezes and folds, reshape may COPY, then mm;
+  CUDA expands and runs one bmm). reshape (TensorShape.cpp:2048) is view vs _reshape_alias: no allocation
+  difference. max_pool1d's branch is taken on CUDA too (not CPU). The rest are backward or loss functions
+  (EmbeddingBag, index_select/gather/masked_select backward, trace_backward, losses, quantile, isclose,
+  matrix_rank, linalg error checks): not on inference paths. Other Meta-vs-CUDA divergence: Meta kernels
+  can return different strides from CUDA kernels (PyTorch's fake-tensor docs; reflopai issue 123: meta
+  convolution keeps contiguous where the device kernel follows channels_last), and composites branch on
+  is_cuda(). Prior art: PyTorch's CrossRefFakeMode (torch/_subclasses/fake_utils.py) runs every op both
+  real and fake and compares sizes, strides, storage offset and aliasing; published FakeTensor memory
+  estimators (arXiv 2602.17817; dev-discuss "measure memory without running it") report underestimates
+  and do not address composite divergence. No published fix: ours follows.
+  DESIGN: (1) fb::linear and fb::matmul (plan_access, the fb:: convention: on a real tensor exactly
+  at::linear / at::matmul, so service kernels and bits are unchanged; on a Meta tensor, LibTorch's CUDA
+  branch spelled out with the same operators: linear = 2-D addmm | contiguous flatten + addmm +
+  _unsafe_view | matmul then add_ in place; matmul's batch-1 broadcast = expand + reshape + bmm +
+  _unsafe_view). Every at::linear / torch::linear / F::linear / at::matmul call in an inference forward
+  is converted (kernel_tuning::linear's fallbacks included). Each mirrored branch cites Linear.cpp /
+  LinearAlgebra.cpp at cf30153c; the LibTorch version is pinned by the build. (2) A cross-reference check
+  in the style of CrossRefFakeMode: plan_crossref (a daemon diagnostic, off in service) runs one job on
+  CUDA with the RecordFunction observer and, per outermost operator, compares output sizes, strides,
+  offset and the in-operator allocations (count and bytes from the CUDA caching allocator's trace) with
+  the Meta trace of the same job. Every mismatch it reports is a new item in this list. Run once per
+  family over the targeted sets; its results are recorded here. Status: DESIGNED.
 
 #### B. Keys marked exact-only (each a lost template)
 
@@ -2212,3 +2238,13 @@ tier until the failure is understood and fixed.
     https://huggingface.co/docs/diffusers/optimization/memory
 20. Nimble (MLSys 2021), the upper-bound approach not used:
     https://proceedings.mlsys.org/paper_files/paper/2021/file/5b47430e24a5a1f9fe21f0e8eb814131-Paper.pdf
+21. LibTorch 2.13.0 sources at its build commit cf30153c (A1/A2): aten/src/ATen/native/Linear.cpp (linear,
+    _flatten_nd_linear), LinearAlgebra.cpp (should_fold, _matmul_impl), TensorShape.cpp (reshape_symint),
+    and ATen/TensorSubclassLikeUtils.h (kTensorSubclassLike includes MetaBit):
+    https://github.com/pytorch/pytorch/tree/cf30153c4c131c8164ee7798e5022d810682e2cb/aten/src/ATen/native
+22. CrossRefFakeMode, fake vs real metadata cross-checking: torch/_subclasses/fake_utils.py
+    (https://sources.debian.org/src/pytorch/2.6.0%2Bdfsg-9/torch/_subclasses/fake_utils.py); fake tensor
+    docs on Meta not modelling devices: https://docs.pytorch.org/docs/2.15/user_guide/torch_compiler/torch.compiler_fake_tensor.html
+23. Meta vs device strides for convolution: https://github.com/reflopai/reflop/issues/123 ; FakeTensor
+    memory estimation underestimates: https://arxiv.org/html/2602.17817v2 ;
+    https://dev-discuss.pytorch.org/t/how-to-measure-memory-usage-from-your-model-without-running-it/2024

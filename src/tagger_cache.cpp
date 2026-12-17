@@ -818,15 +818,20 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     fb::VmmSpace::ExecutionBudget budget;
     std::pair<int, int> largest{1, 1};   // the grid whose plan holds the most working memory
     std::size_t largest_working = 0;
+    std::size_t largest_rank = 0;          // (its place in rows-then-columns order: ties go to the earliest)
     std::optional<StageResourcePlan> seat;   // (the largest grid's plan, raised to every grid's fields)
     std::vector<StageResourcePlan> others;
     // (each grid's plan as a job of that grid gets it: evaluated from the key's template, never remembered)
-    const auto hold = [&](std::pair<int, int> grid) {
+    // (rank: the grid's place in rows-then-columns order, so the grid kept as largest is the same whatever the
+    //  order the grids are visited in: the most working memory, then the earliest)
+    const auto hold = [&](std::pair<int, int> grid, std::size_t rank) {
         auto plan = tagger_grid_plan(model, prepared, card, grid);
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
-        if (!seat || plan.workspace_bytes() > largest_working) {
+        if (!seat || plan.workspace_bytes() > largest_working ||
+            (plan.workspace_bytes() == largest_working && rank < largest_rank)) {
             largest = grid;
             largest_working = plan.workspace_bytes();
+            largest_rank = rank;
             if (seat) others.push_back(std::move(*seat));
             seat = std::move(plan);
         } else {
@@ -845,7 +850,7 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     };
     if (model->blueprint()->architecture() == "jtp_pilot2") {
         // (one input shape, whatever the picture: one plan)
-        hold({1, 1});
+        hold({1, 1}, 0);
         remember();
         spdlog::info("[tagger] seat cuda={} jtp_pilot2: one grid; durable {} MiB, working {} MiB, external {} MiB",
                      card.cuda_index(), budget.bytes[0] >> 20, budget.bytes[1] >> 20, budget.bytes[2] >> 20);
@@ -867,15 +872,15 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const auto begin = std::chrono::steady_clock::now();
     std::size_t grids = 0;
     try {
-        std::vector<std::pair<int, int>> order;
+        std::vector<std::pair<std::pair<int, int>, std::size_t>> order;   // (grid, rank)
         for (int rows = 1; rows <= side; ++rows)
             for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns)
-                order.emplace_back(rows, columns);
+                order.push_back({{rows, columns}, order.size()});
         // Each side's extremes and eight values across its range first (the other side 1, which every row and
         // column count allows): the template's verification (R3) then covers both symbols' ranges and values
         // after a handful of full traces, where the rows-then-columns order put every new side past the range
-        // verified so far and traced each (2,164 traces in a 5,044-grid sweep, 12-17). The set of grids, and
-        // so the seat (each field's largest over every grid), are unchanged.
+        // verified so far and traced each (2,164 traces in a 5,044-grid sweep, 12-17). The set of grids, the
+        // seat (each field's largest over every grid) and the largest grid (ties by rank) are unchanged.
         const int rows_max = std::min(side, kJTP3MaxSeqLen);
         std::vector<std::pair<int, int>> first;
         for (int i = 0; i < 8; ++i) {
@@ -883,11 +888,11 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
             first.emplace_back(value, 1);
             first.emplace_back(1, value);
         }
-        std::stable_partition(order.begin(), order.end(), [&](const std::pair<int, int>& grid) {
-            return std::find(first.begin(), first.end(), grid) != first.end();
+        std::stable_partition(order.begin(), order.end(), [&](const auto& entry) {
+            return std::find(first.begin(), first.end(), entry.first) != first.end();
         });
-        for (const auto& grid : order) {
-            hold(grid);
+        for (const auto& [grid, rank] : order) {
+            hold(grid, rank);
             ++grids;
         }
         remember();

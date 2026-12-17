@@ -384,6 +384,10 @@ Rules for this list (owner, 2026-12-16):
   2,061 ms at startup). FIX WRITTEN: the sweep visits each side's extremes and eight values across its range
   first (the other side 1), then the rest; the same grids and seat (each field's largest over all), with
   the verification covered after about 16 traces. Verify both with the next run.
+  AUDIT 16 (12-17, Sonnet; e540b37a, c0a4244b): no HIGH/MEDIUM. Fixed: argmax with no dim and keepdim
+  (6eb5bc2b, before the report); the largest grid's tie broken by its rows-then-columns rank, so the seat's
+  first-forward picture is the old one whatever the visit order. Kept: preparation of variants that did not
+  apply is reported with the answering call's (one sample a plan_stage call).
 
 #### B. Keys marked exact-only (each a lost template)
 

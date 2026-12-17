@@ -2242,7 +2242,8 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
     const bool v_pred = resolved_prediction(first) == PredictionType::VPrediction;
     const int64_t steps = fb::raw_size(sigmas, 0) - 1;
     std::map<double, float> timestep_cache;
-    for (int64_t step = 0; step < steps; ++step) {
+    // (the step loop: a plan repeat, as sampler.cpp's "Step loops")
+    fb::plan_repeat("sampler_steps", plan::Dim(steps), [&](std::int64_t step) {
         bool any_live = false;
         for (const auto& item : items) {
             const bool cancelled = item.cancelled && item.cancelled();
@@ -2283,7 +2284,7 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
                 noises.push_back(fb::randn({1, 4, h, w}, generators[row], x.options()));
             x = x + torch::cat(noises, 0) * sigma_up;
         }
-    }
+    });
     std::vector<PreDecodeResult> results;
     results.reserve(items.size());
     if (meta) {

@@ -582,6 +582,13 @@ Rules for this list (owner, 2026-12-16):
   middle passes and the tail (at most 4): 4-10 passes. Watched: inner repeats nested in a step loop share
   one structural position, so a pin on one step's inner loop pins it for every step (a pinned Kept loop is
   exact; only a pinned loop with skipped passes is refused, and only InPlace loops skip).
+  AUDIT 25 (943b4534): no HIGH. MEDIUM fixed: the fused SDXL cohort batch's EulerA loop
+  (generate_batch_no_decode, traced by the cohort plan) was still flat: now a repeat. The "every step loop"
+  claim now holds for every family on templates; Flux2 (not a plan family) and the trainer's preview
+  samplers keep plain loops. Wording corrected: plan_repeat's Kept kind never skips a pass; the saving is
+  the template's (decide() stores the alike middle once; the replay runs the head, at most 4, two middle
+  passes, and the tail, at most 4); the eleven copies of that explanation in sampler.cpp became one
+  ("Step loops"), the other loops pointing to it.
 
 #### B. Keys marked exact-only (each a lost template)
 

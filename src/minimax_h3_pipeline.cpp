@@ -871,8 +871,7 @@ std::pair<torch::Tensor, torch::Tensor> h3_integrate_latents(
     } else {
         torch::Tensor old_den_v, old_den_a;
         double old_sigma_down = 0.0;
-        // (the step loop as a plan repeat, as sampler.cpp's: a template stores the steps once and replays a settled
-        //  middle once; every pass runs here)
+        // (the step loop: a plan repeat, as sampler.cpp's "Step loops")
         const auto passes = std::max<std::int64_t>(0, static_cast<std::int64_t>(sig.size()) - 1);
         fb::plan_repeat("sampler_steps", foxburrow::plan::Dim(passes), [&](std::int64_t pass) {
             const auto i = static_cast<std::size_t>(pass);

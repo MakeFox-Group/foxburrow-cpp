@@ -73,7 +73,7 @@ torch::Tensor sample_flow_match_euler(
     const std::function<torch::Tensor(const torch::Tensor&, float, double)>& denoise)
 {
     const auto n = static_cast<std::int64_t>(schedule.timesteps.size());
-    // (the step loop as a plan repeat, as sampler.cpp's)
+    // (the step loop: a plan repeat, as sampler.cpp's "Step loops")
     fb::plan_repeat("sampler_steps", plan::Dim(n), [&](std::int64_t i) {
         const auto k = static_cast<std::size_t>(i);
         const double sigma      = schedule.sigmas[k];

@@ -1141,8 +1141,7 @@ torch::Tensor LtxPipeline::sample_dit(const GenerateParams& req, const Geometry&
         const int refine_steps = two_stage ? static_cast<int>(ltx_refine_sigmas().size()) - 1 : 0;
         const int steps_before = refining ? req.steps : 0;
         const int steps_total = (refining ? req.steps : steps) + refine_steps;
-        // (the step loop as a plan repeat, as sampler.cpp's: a template stores the steps once and replays a settled
-        //  middle once; every pass runs here)
+        // (the step loop: a plan repeat, as sampler.cpp's "Step loops")
         fb::plan_repeat("sampler_steps", foxburrow::plan::Dim(steps), [&](std::int64_t pass) {
             const int i = static_cast<int>(pass);
             // Per-step progress AND the cancellation poll (report_step does both

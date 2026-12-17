@@ -859,6 +859,12 @@ Rules for this list (owner, 2026-12-16):
   removed); a failed guard is an index (failed_guard), its text written only where a message wants it
   (guard_text); use executions from per-body counts down the loops (body_times) and per-use body lists
   built by index(), not a walk of every operation. A template evaluation over 2 ms is logged at info.
+  AUDIT 37 (1ea7b884): no HIGH/MEDIUM; every values read proven inside the two closures (atom-dependent
+  nodes only in draft fields: atom_free), ascending ids a topological order (intern and restore enforce
+  operands first), executions equal the old walk's. Fixed: the node-list evaluate says the caller checks
+  the bindings and checks their count; no bounds check per node; no atom pass over the atom-free guards.
+  Kept: the info line for an over-bar evaluation whatever the request (the tagger's evaluations are 0.1 ms;
+  one over the bar is worth seeing).
 
 #### B. Keys marked exact-only (each a lost template)
 

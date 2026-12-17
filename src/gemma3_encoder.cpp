@@ -11,7 +11,6 @@
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/pinned_staging.hpp"
-#include <algorithm>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/ScalarOps.h>
 
@@ -221,12 +220,12 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     // two in a row (a repeat of layers compiles exact). The layers past the last whole period, a repeat of
     // their own.
     const auto layers = static_cast<std::size_t>(cfg_.layers);
-    const auto period = static_cast<std::size_t>(std::max(1, cfg_.sliding_period));
+    const auto period = static_cast<std::size_t>(cfg_.sliding_period);   // (> 0: the layers' own modulus)
     const auto periods = layers / period;
     run_blocks(nullptr, 0, periods, [&](std::size_t group) {
         for (std::size_t index = group * period; index < (group + 1) * period; ++index) layer(index);
     });
-    run_blocks(nullptr, periods * period, layers, layer);
+    if (periods * period < layers) run_blocks(nullptr, periods * period, layers, layer);
     states.select(1, cfg_.layers).copy_(fb::narrow(norm->forward(x), 1, T - real_tokens, real_tokens));
     return states;   // [B, layers+1, real_tokens, hidden]
 }

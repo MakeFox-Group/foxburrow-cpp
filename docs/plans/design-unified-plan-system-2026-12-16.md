@@ -589,6 +589,8 @@ Rules for this list (owner, 2026-12-16):
   the template's (decide() stores the alike middle once; the replay runs the head, at most 4, two middle
   passes, and the tail, at most 4); the eleven copies of that explanation in sampler.cpp became one
   ("Step loops"), the other loops pointing to it.
+  AUDIT 26 (8999572e, the audit-25 fix): no HIGH/MEDIUM; LOW fixed: "Step loops" said the replay runs the
+  middle once: it runs two middle passes and counts the rest.
 
 #### B. Keys marked exact-only (each a lost template)
 

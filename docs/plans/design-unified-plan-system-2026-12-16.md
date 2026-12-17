@@ -634,6 +634,35 @@ Rules for this list (owner, 2026-12-16):
   traces at that price on each of a key's first sizes, are to be cut. To research: stop recording a Kept
   repeat once its middle is proven (the passes after it priced from the proof, not run through the
   recorder), and whether a verify answer can check against a shorter trace.
+  FOUND (12-17): what a key costs, measured (4 new sizes, 25 steps, one key, Glucose): the first new size
+  a template+verify (1.22 s a card), the next three answered from the template (106-116 ms, all of it the
+  new size's cuDNN preparation, which the job reuses). Verification (R3, plan_cache.cpp r3_missing) traces
+  until every symbol has 8 verified values and the asked value lies inside the verified range; a key's
+  first ~8 sizes pay it, then never again (the store keeps it across restarts). So the cost to cut is the
+  recording of a step loop: 25 Meta UNet forwards at about 45 ms each.
+  WHY every step is recorded (the owner asked): the settle test (plan_repeat, plan_access.cpp) compares the
+  Meta pool only; a step's allocations can also follow CPU state the pool does not show (a multistep
+  sampler's history, the zero last sigma, a churn band, a cache rail's position, a scheduled prompt's
+  switch), so skipping steps was not proven sound. RESEARCH: TensorRT-LLM VisualGen captures a denoiser's
+  CUDA graph once per key of shapes PLUS model-declared key parts ("two forwards with the same shapes but
+  different graph-visible behaviour must not share a graph") and replays it for every later matching step
+  (https://nvidia.github.io/TensorRT-LLM/latest/visual-gen/features/cuda-graph.html); PyTorch's while_loop
+  / scan higher-order operators trace a loop body once as a function of its declared carried state, never
+  unrolled (https://docs.pytorch.org/docs/main/higher_order_ops/while_loop.html); tracing JITs guard what a
+  trace read (Bolz et al. 2011, above).
+  DECISION (12-17): a step loop DECLARES each pass's class: a value naming everything about the pass's
+  position its allocations may follow beyond the Meta pool (first/last, zero sigmas, history depth, churn,
+  the cache rail's decision, the scheduled prompt in force). plan_repeat takes it (an optional pass_class
+  function, cheap, CPU only). A recording may then skip passes of a Kept repeat as it skips an InPlace
+  one, under one more condition: the settled pass and EVERY pass to be skipped (up to the 4-pass tail) are
+  of one class, which the recorder checks before skipping (a loop whose classes alternate, DeepCache's,
+  runs every pass, as now). The backstop: a check trace (template+check, R4) records every pass, never
+  skipping, so a class that left something out shows as a mismatch and the key is quarantined (§R4).
+  Expected: a 25-step trace records about 7 steps (head, two settled, tail), near the 2-4 step cost.
+  DECISION (12-17): steps leave the key. With the step loop a repeat whose count is a formula, the step
+  count is a symbol like the sizes: one template covers every step count of a sampler and schedule. To
+  settle in the implementation: the scheduled prompt's switch step and img2img's truncated count are
+  formulas of the steps symbol, or stay key fields where they are not.
 
 #### B. Keys marked exact-only (each a lost template)
 

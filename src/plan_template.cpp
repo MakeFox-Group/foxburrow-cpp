@@ -579,7 +579,7 @@ private:
                 same += equal ? 'Y' : 'N';
                 if (!equal && p >= 2 && !parts) parts = p;
             }
-            best.why = n < 2 ? std::to_string(n) + " recorded pass(es)"
+            best.why = n < 2 ? std::to_string(n) + " recorded pass" + (n == 1 ? "" : "es") + ": too few to compare"
                              : std::to_string(n) + " recorded passes, each the same as the one before: " + same;
             if (parts) {
                 const auto& a = tokens[static_cast<std::size_t>(*parts - 1)];

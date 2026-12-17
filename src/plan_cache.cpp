@@ -605,6 +605,7 @@ public:
         // (keys held with no evaluation or trace since the start: loaded from the disk store, never asked)
         for (const auto& [name, counted] : per_op)
             s.ops.push_back({name.first, name.second, {}, {}, {}, {}, {}, counted.first, counted.second});
+        std::ranges::sort(s.ops, {}, [](const PlanOpStats& op) { return std::tie(op.family, op.op); });
         return s;
     }
 

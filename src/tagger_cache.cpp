@@ -813,10 +813,10 @@ void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int
 void release_tagger_seats() noexcept {
     // (moved out under the lock, destroyed after it: a plan's last reference frees device memory)
     std::map<int, SeatRecord> dropped;
-    {
+    try {
         std::lock_guard lock(seat_mutex);
         dropped.swap(seat_records());
-    }
+    } catch (...) {}   // (a lock error: the records are left to the static's own destruction)
 }
 
 fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,

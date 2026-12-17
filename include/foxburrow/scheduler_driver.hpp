@@ -252,8 +252,9 @@ private:
         // with no card left it fails with the last error.
         std::vector<int> again;
         std::unordered_map<int, int> failures;   // cuda index -> throws in a row
-        // cuda index -> times placement found the built plan unreadable (rebuild_plan); given up as a throw
-        // is after kPlanReplayAttempts (a key that moves faster than its build would loop for good)
+        // cuda index -> times in a row placement found the built plan unreadable (rebuild_plan; a whole read,
+        // read_plan, ends the row); given up as a throw is after kPlanReplayAttempts (a key that moves faster
+        // than its build would loop for good)
         std::unordered_map<int, int> rebuilds;
         std::unordered_set<int> given_up;        // cuda indices
         // Cards on which a replay made ahead of the stage's turn did not
@@ -281,14 +282,26 @@ private:
         std::vector<torch::Tensor> inputs;
         bool ahead = false;   // a training job's next segment, replayed while the current one runs
         std::uint64_t id = 0; // unique; see PlanBuild::task_of
-        // A composite's build (build_detached): no PlanBuild; its plans land in the plan cache, where the next
-        // placement pass reads them. The key it is deduplicated by while queued or running.
+        // A composite's build (build_detached): no PlanBuild; its answers land in the plan cache and its book
+        // in composite_books_, where the next placement pass reads them. The key (composite_key) it is
+        // deduplicated by while queued or running, and the members it is built for (none ended, or it is not).
         std::string detached{};
+        std::vector<std::shared_ptr<Stage>> members{};
     };
-    // Queues `stage`'s plan build on card `cuda` for a plan worker (a composite placement found unplanned: it
-    // never traces on the placing thread). Any thread; the tick starts a worker for it.
-    void build_detached(std::shared_ptr<Stage> stage, std::vector<torch::Tensor> inputs, int cuda);
-    std::unordered_set<std::string> detached_builds_;   // under plan_mu_: keys queued or running
+    // A composite's identity for its builds: its op, card and width (a narrower cohort is another composite).
+    static std::string composite_key(const Stage& composite, int cuda, std::size_t width);
+    // Queues `composite`'s plan build on card `cuda` for a plan worker (placement found a key unbuilt: it never
+    // traces on the placing thread). Any thread; the tick starts a worker for it. A composite whose builds
+    // kPlanReplayAttempts times in a row did not make it readable (a key moving faster than its build) is not
+    // built again until it is read: its cohort narrows.
+    void build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
+                        std::vector<std::shared_ptr<Stage>> members);
+    // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
+    void read_detached(const std::string& key);
+    std::unordered_map<std::string, int> detached_builds_;   // under plan_mu_: key -> card, queued or running
+    std::unordered_map<std::string, int> composite_misses_;  // under plan_mu_: key -> builds since last read
+    // under plan_mu_: key -> the book its last build made, given to each composite of that key (PlanBook)
+    std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;
     // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.
     bool start_plan_worker_locked(std::size_t limit);
     std::uint64_t            plan_task_serial_ = 0;   // under plan_mu_
@@ -318,6 +331,8 @@ private:
     // Placement found the stage's built plan for that card no longer remembered (PlacementPlans::missed): the
     // card is asked again by the next pass.
     void rebuild_plan(const StageId& stage, int cuda_index);
+    // Placement read `stage`'s plans whole on the card: its rebuilds there are no longer in a row. Any thread.
+    void read_plan(const StageId& stage, int cuda_index);
     // Whether that card's replay for the stage kept throwing and was given up
     // (the stage is never placed there).
     bool plan_given_up(const StageId& stage, int cuda_index);

@@ -1159,6 +1159,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             build.again.clear();
             if (!build.ahead_failed.empty()) ahead_failed.emplace(id, build.ahead_failed);
         }
+        // (a composite's build out on an offline card written off the same way: built again if it comes back)
+        if (!offline.empty())
+            std::erase_if(detached_builds_, [&](const auto& entry) { return offline.count(entry.second) > 0; });
     }
     // (stage, card) pairs whose ahead failure has been taken up by an ordinary ask.
     std::vector<std::pair<StageId, int>> taken_up;
@@ -1370,26 +1373,49 @@ bool SchedulerDriver::start_plan_worker_locked(std::size_t limit) {
     }
 }
 
-void SchedulerDriver::build_detached(std::shared_ptr<Stage> stage, std::vector<torch::Tensor> inputs, int cuda) {
+std::string SchedulerDriver::composite_key(const Stage& composite, int cuda, std::size_t width) {
+    return composite.op_tag() + "@" + std::to_string(cuda) + "x" + std::to_string(width);
+}
+
+void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
+                                     std::vector<std::shared_ptr<Stage>> members) {
     int lane = -1;
     for (std::size_t index = 0; index < runners_.size() && lane < 0; ++index)
         if (Gpus::instance().lane(static_cast<int>(index)).card().cuda_index() == cuda) lane = static_cast<int>(index);
-    if (lane < 0 || !stage) return;
-    // (one per op and card at a time: a cohort's next composite of other members waits for this one)
-    auto key = stage->op_tag() + "@" + std::to_string(cuda);
+    if (lane < 0 || !composite) return;
+    auto key = composite_key(*composite, cuda, members.size());
     {
         std::lock_guard lock(plan_mu_);
-        if (plan_stop_ || !detached_builds_.insert(key).second) return;
+        // (one build per composite key at a time; none past the row's limit until it is read)
+        if (plan_stop_ || detached_builds_.count(key)) return;
+        auto& misses = composite_misses_[key];
+        if (misses >= kPlanReplayAttempts) return;
+        if (++misses == kPlanReplayAttempts)
+            spdlog::warn("[plan-build] composite {}: built {} times without being read; not built again until it "
+                         "is (its cohort narrows)", key, misses);
+        detached_builds_.emplace(key, cuda);
         PlanTask task;
-        task.stage = std::move(stage);
+        task.stage = std::move(composite);
         task.lane = lane;
         task.inputs = std::move(inputs);
         task.id = ++plan_task_serial_;
         task.detached = std::move(key);
+        task.members = std::move(members);
         plan_queue_.push_back(std::move(task));
     }
     plan_cv_.notify_one();
     wake();   // (the tick starts a worker when none is idle)
+}
+
+void SchedulerDriver::read_detached(const std::string& key) {
+    std::lock_guard lock(plan_mu_);
+    composite_misses_.erase(key);
+}
+
+void SchedulerDriver::read_plan(const StageId& stage, int cuda_index) {
+    std::lock_guard lock(plan_mu_);
+    if (const auto found = plan_builds_.find(stage); found != plan_builds_.end())
+        found->second.rebuilds.erase(cuda_index);
 }
 
 void SchedulerDriver::plan_worker() {
@@ -1407,22 +1433,41 @@ void SchedulerDriver::plan_worker() {
         plan_queue_.pop_front();
         lock.unlock();
         if (!task.detached.empty()) {
-            // A composite's build (build_detached): into the plan cache, for the next placement pass.
-            const auto started = std::chrono::steady_clock::now();
-            const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
-            try {
-                const PlanWorkerScope worker;
-                (void)task.stage->resource_plans_for_inputs(Gpus::instance().lane(task.lane).card(), task.inputs);
-                spdlog::info("[plan-build] composite op={} cuda={} elapsed_ms={:.0f}", task.stage->op_tag(), cuda,
-                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
-            } catch (const std::exception& error) {
-                spdlog::warn("[plan-build] composite op={} cuda={} failed: {}", task.stage->op_tag(), cuda, error.what());
+            // A composite's build (build_detached): its answers into the plan cache, its book kept for the
+            // composites of its key, both read by the next placement pass. Only for members all still ready, on
+            // a card still answering (as an ordinary replay's `wanted` below: on one that has stopped answering
+            // it would never end).
+            auto& card = Gpus::instance().lane(task.lane).card();
+            const int cuda = card.cuda_index();
+            const bool wanted = card.power_status() == Gpu::Power::Online &&
+                std::ranges::all_of(task.members, [](const std::shared_ptr<Stage>& member) {
+                    const auto owner = WorkQueue::instance().get_job_for_stage(member->id());
+                    return member->state() == StageState::Ready && owner && !terminal_job(owner);
+                });
+            std::shared_ptr<const PlanBook> book;
+            if (wanted) {
+                const auto started = std::chrono::steady_clock::now();
+                try {
+                    const PlanWorkerScope worker;
+                    (void)task.stage->resource_plans_for_inputs(card, task.inputs);
+                    book = task.stage->plan_book(cuda);
+                    spdlog::info("[plan-build] composite {} elapsed_ms={:.0f}", task.detached,
+                                 std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - started).count());
+                } catch (const std::exception& error) {
+                    spdlog::warn("[plan-build] composite {} failed: {}", task.detached, error.what());
+                } catch (...) {
+                    spdlog::warn("[plan-build] composite {} failed: unknown exception", task.detached);
+                }
             }
             const auto key = std::move(task.detached);
-            task = {};   // (the stage and its inputs let go outside the lock)
+            task = {};   // (the stage, its members and inputs let go outside the lock)
+            std::shared_ptr<const PlanBook> replaced;   // (let go outside the lock)
             lock.lock();
             detached_builds_.erase(key);
+            if (book) replaced = std::exchange(composite_books_[key], std::move(book));
             lock.unlock();
+            replaced.reset();
             wake();
             lock.lock();
             continue;
@@ -2579,15 +2624,30 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 const auto pooled_id = original_stage->id();
                 plans.ready = [this, pooled_id](int cuda) { return plan_built(pooled_id, cuda); };
                 plans.missed = [this, pooled_id](int cuda) { rebuild_plan(pooled_id, cuda); };
+                plans.read = [this, pooled_id](int cuda) { read_plan(pooled_id, cuda); };
             } else {
                 std::vector<StageId> members;
                 for (const auto& member : cohort_members) members.push_back(member->id());
                 plans.ready = [this, members](int cuda) {
                     return std::ranges::all_of(members, [&](const StageId& id) { return plan_built(id, cuda); });
                 };
-                // (not remembered yet: built by a plan worker, never here; the cohort narrows meanwhile)
-                plans.missed = [this, composite = stage, composite_inputs = inputs](int cuda) {
-                    build_detached(composite, composite_inputs, cuda);
+                // (a key unbuilt: built by a plan worker, never here, and the cohort narrows meanwhile; the book
+                // the last build on each card made answers what the plan cache no longer remembers)
+                const auto width = cohort_members.size();
+                std::vector<std::pair<int, std::shared_ptr<const PlanBook>>> books;
+                {
+                    std::lock_guard lock(plan_mu_);   // (a leaf: the books given after it)
+                    for (const auto* card : Gpus::instance().all())
+                        if (const auto book = composite_books_.find(
+                                composite_key(*stage, card->cuda_index(), width)); book != composite_books_.end())
+                            books.emplace_back(card->cuda_index(), book->second);
+                }
+                for (auto& [cuda, book] : books) stage->adopt_plan_book(cuda, std::move(book));
+                plans.missed = [this, composite = stage, composite_inputs = inputs, cohort = cohort_members](int cuda) {
+                    build_detached(composite, composite_inputs, cuda, cohort);
+                };
+                plans.read = [this, composite = stage, width](int cuda) {
+                    read_detached(composite_key(*composite, cuda, width));
                 };
             }
             auto decision = scheduler_.place(*stage, excluded, false, inputs, unplannable, plans);

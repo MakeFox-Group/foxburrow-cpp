@@ -605,9 +605,33 @@ void discard_template(TemplateEntry& e, const PlanRequest& request, const std::s
     ++Cache::instance().stats_.failures;
 }
 
+// The memo and the in-flight builds are per card index: a built plan holds operator plans prepared for its
+// device (AttentionPlan / ConvolutionPlan match on it), so an identical second card must not take it. The
+// template and the store stay keyed by the card model: a variant is evaluated for the asking card.
+std::string memo_key_of(const PlanRequest& request) {
+    return request.key.text() + "cuda=" + std::to_string(request.key.cuda_index()) + ";" +
+           bindings_text(request.bindings);
+}
+
 std::vector<StageResourcePlan> finished(const PlanRequest& request, std::vector<StageResourcePlan> plans) {
+    // (a plan worker's build keeps what it was answered, before this request's finish: PlanBook)
+    if (auto* book = PlanBookRecording::current()) book->answers.insert_or_assign(memo_key_of(request), plans);
     if (request.finish) request.finish(plans);
     return plans;
+}
+
+// Under PlanNoTraceScope, a key the plan cache does not answer: the book being read answers it if a worker's
+// build asked this exact key (PlanBook), else it is not built.
+std::vector<StageResourcePlan> unbuilt(const PlanRequest& request, const std::string& memo_key,
+                                       const std::function<void(std::string_view)>& log) {
+    if (const auto* book = PlanBookReading::current()) {
+        if (const auto found = book->answers.find(memo_key); found != book->answers.end()) {
+            log("book");
+            return finished(request, found->second);
+        }
+    }
+    throw PlanNotBuilt("plan: " + request.key.op() + " is not built for these sizes on cuda " +
+                       std::to_string(request.key.cuda_index()));
 }
 
 }  // namespace
@@ -618,18 +642,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     auto& cache = Cache::instance();
     const auto begin = std::chrono::steady_clock::now();
     const auto& key = request.key.text();
-    // The memo and the in-flight builds are per card index: a built plan holds operator plans prepared for its
-    // device (AttentionPlan / ConvolutionPlan match on it), so an identical second card must not take it. The
-    // template and the store stay keyed by the card model: a variant is evaluated for the asking card.
-    const auto memo_key = key + "cuda=" + std::to_string(request.key.cuda_index()) + ";" +
-                          bindings_text(request.bindings);
+    const auto memo_key = memo_key_of(request);   // (per card index: memo_key_of)
     if (request.bindings.size() != request.symbols.size())
         throw std::logic_error("plan: " + request.key.op() + " binds " + std::to_string(request.bindings.size()) +
                                " values to " + std::to_string(request.symbols.size()) + " symbols");
     const auto log = [&](std::string_view outcome) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         // (a sweep's answers, never remembered, are its caller's to summarise: the tagger seat's thousands)
-        if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || !request.memoize) && ms < 50.0)
+        if ((outcome == "memo" || outcome == "template" || outcome == "exact-memo" || outcome == "book" ||
+             !request.memoize) && ms < 50.0)
             spdlog::debug("[plan] family={} op={} cuda={} {} outcome={} ms={:.3f}", request.key.family(),
                           request.key.op(), request.key.cuda_index(), request.detail, outcome, ms);
         else
@@ -667,9 +688,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         if (PlanNoTraceScope::active()) {
             // (no trace here and no check: a remembered exact plan, or none yet)
             const auto memo = cache.unshared(memo_key) ? std::nullopt : cache.memo(memo_key, kind);
-            if (!memo || !(memo->generation == 0 || memo->traced))
-                throw PlanNotBuilt("plan: " + request.key.op() + " is not built for these sizes on cuda " +
-                                   std::to_string(request.key.cuda_index()));
+            if (!memo || !(memo->generation == 0 || memo->traced)) return unbuilt(request, memo_key, log);
             log("exact-memo");
             return finished(request, memo->plans);
         }
@@ -792,9 +811,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (PlanNoTraceScope::active()) {
         // (the memo only: a variant's evaluation prepares operators, slow, and its answer may want
         // verification; a plan worker's build is what answers otherwise, Stage::resource_plans_for_inputs)
-        if (!answer)
-            throw PlanNotBuilt("plan: " + request.key.op() + " is not remembered for these sizes on cuda " +
-                               std::to_string(request.key.cuda_index()));
+        if (!answer) return unbuilt(request, memo_key, log);
         log("memo");
         return finished(request, std::move(*answer));
     }

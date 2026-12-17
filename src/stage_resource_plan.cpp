@@ -220,6 +220,17 @@ PlanNoTraceScope::PlanNoTraceScope() : previous_(plan_no_trace) { plan_no_trace 
 PlanNoTraceScope::~PlanNoTraceScope() { plan_no_trace = previous_; }
 bool PlanNoTraceScope::active() { return plan_no_trace; }
 
+namespace {
+thread_local PlanBook* plan_book_recording = nullptr;
+thread_local const PlanBook* plan_book_reading = nullptr;
+}  // namespace
+PlanBookRecording::PlanBookRecording(PlanBook& book) : previous_(plan_book_recording) { plan_book_recording = &book; }
+PlanBookRecording::~PlanBookRecording() { plan_book_recording = previous_; }
+PlanBook* PlanBookRecording::current() { return plan_book_recording; }
+PlanBookReading::PlanBookReading(const PlanBook* book) : previous_(plan_book_reading) { plan_book_reading = book; }
+PlanBookReading::~PlanBookReading() { plan_book_reading = previous_; }
+const PlanBook* PlanBookReading::current() { return plan_book_reading; }
+
 DeferredPlanChecks::DeferredPlanChecks() : previous_(deferred_checks) { deferred_checks = this; }
 DeferredPlanChecks::~DeferredPlanChecks() {
     deferred_checks = previous_;
@@ -395,23 +406,33 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     const c10::cuda::CUDAGuard device(card.device());
     C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
     auto plans = [&] {
-        if (!PlanNoTraceScope::active()) {
-            auto built = resource_plans(card, inputs);
-            if (PlanWorkerScope::active()) {
+        if (PlanNoTraceScope::active()) {
+            // (each key the plan cache no longer remembers answered from this card's book, if a worker built
+            // that key here: PlanBook; never a trace on this thread)
+            std::shared_ptr<const PlanBook> book;
+            {
                 std::lock_guard lk(plan_mu_);
-                built_plans_[card.cuda_index()] = built;
+                if (const auto found = plan_books_.find(card.cuda_index()); found != plan_books_.end())
+                    book = found->second;
             }
-            return built;
-        }
-        try {
+            const PlanBookReading reading(book.get());
             return resource_plans(card, inputs);
-        } catch (const PlanNotBuilt&) {
-            // (what a worker built for this card, if one has: never a trace on this thread)
-            std::lock_guard lk(plan_mu_);
-            const auto found = built_plans_.find(card.cuda_index());
-            if (found == built_plans_.end()) throw;
-            return found->second;
         }
+        if (!PlanWorkerScope::active()) return resource_plans(card, inputs);
+        auto book = std::make_shared<PlanBook>();
+        std::vector<StageResourcePlan> built;
+        {
+            const PlanBookRecording recording(*book);
+            built = resource_plans(card, inputs);
+        }
+        std::shared_ptr<const PlanBook> replaced;   // (let go after the lock)
+        std::lock_guard lk(plan_mu_);
+        auto& slot = plan_books_[card.cuda_index()];
+        // (a training segment's replay made ahead adds to the book the current build answers from)
+        if (ahead_plan_replay() && slot)
+            for (const auto& [key, answer] : slot->answers) book->answers.emplace(key, answer);
+        replaced = std::exchange(slot, std::move(book));
+        return built;
     }();
     std::unordered_set<const void*> retained;
     std::size_t retained_bytes = 0, copy_bytes = 0;

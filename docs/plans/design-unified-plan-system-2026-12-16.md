@@ -983,6 +983,33 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     rule's formula stays.
   OUT OF SCOPE (recorded): claim_tag_stage plans on the scheduler thread. Tag stages are placed outside
   the plan workers, and their plans are the tagger seat's.
+- AUDIT of 64ae3d25 + 6c2e6b0f: 2 HIGH, 4 MEDIUM, 6 LOW. No deadlock, no lock-order fault, no worker started
+  off the tick thread. Testset 5 (623e9955) PASSED 278/278.
+  - HIGH: built_plans_ (a whole stage answer) masked moved keys. Once built, any miss was served the old answer,
+    so a key that moved (placeable_vram, card_vae_tile_batch, tagger seat) never rebuilt.
+    REDESIGN: PlanBook. A worker's build records every plan_stage answer by its memo key (in finished(),
+    before the request's finish; memo_key_of is now the one memo-key function). The Stage keeps one book per
+    card (plan_books_, shared_ptr, replaced per build; an ahead replay adds to the current book). Under the
+    scope, resource_plans runs in full and every key comes from the memo or else the book, only for that
+    exact key. A moved key is in neither, so it throws and is rebuilt. Unshared keys ("every job traces its
+    own") are answered from the stage's own book, which is that job's own trace. This also resolves the
+    ahead-replay finding (only unchanged keys answer from it) and the empty-answer finding (resource_plans
+    re-runs; nothing whole is cached).
+  - HIGH: detached builds had no liveness checks. Now: the card must be online and every member Ready with a
+    non-terminal owner, else no build; catch(...) added; detached builds on offline cards are written off in
+    start_plan_builds like replays.
+  - MEDIUM (composite loop and coarse key): the key is now op@cuda x width. The driver keeps composite_books_
+    per key, adopted by each new composite, so unshared and evicted composite keys read from the book.
+    composite_misses_ caps consecutive builds without a read at kPlanReplayAttempts; then the cohort narrows.
+  - PlacementPlans::read: a whole scoped read calls it. Stages: read_plan clears rebuilds[cuda], so the
+    rebuild cap counts misses in a row, not over the stage's life. Composites: read_detached clears the
+    miss count.
+  - LOW, destruction under the lock: replaced books are let go after the lock (Stage and driver).
+  - ACCEPTED, recorded: (a) the templated tier is memo- or book-only under the scope, so a new size waits
+    for a worker build; that is the cost of never tracing on the placing thread. (b) Books hold operator plans
+    as the memo does; the memo is not cleared on card reset either. They die with the Stage, or are replaced
+    per composite key, a finite set. (c) claim_tag_stage stays unscoped (tag stages are outside the plan
+    workers).
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

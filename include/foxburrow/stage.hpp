@@ -187,6 +187,17 @@ public:
     }
     std::vector<StageResourcePlan> resource_plans_for_inputs(
         const Gpu& g, const std::vector<torch::Tensor>& inputs) const;
+    // This stage's book on a card (PlanBook), and one given it: a composite, made anew each pass, is given the
+    // book its last build on the card made (SchedulerDriver::build_detached).
+    std::shared_ptr<const PlanBook> plan_book(int cuda_index) const {
+        std::lock_guard lk(plan_mu_);
+        const auto found = plan_books_.find(cuda_index);
+        return found == plan_books_.end() ? nullptr : found->second;
+    }
+    void adopt_plan_book(int cuda_index, std::shared_ptr<const PlanBook> book) const {
+        std::lock_guard lk(plan_mu_);
+        plan_books_[cuda_index] = std::move(book);
+    }
     void commit_resource_plan(int cuda_index, StageResourcePlan plan) const {
         auto owned = std::make_shared<const StageResourcePlan>(std::move(plan));
         std::lock_guard lk(plan_mu_);
@@ -427,11 +438,10 @@ private:
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
     mutable std::mutex plan_mu_;
-    // The plans a plan worker built for this stage, per card index (resource_plans' own answer, before the
-    // per-card additions resource_plans_for_inputs makes on every call). Placement, reading without tracing
-    // (PlanNoTraceScope), falls back to them when the plan cache no longer answers: a key since moved, an
-    // unshared key, one never remembered.
-    mutable std::unordered_map<int, std::vector<StageResourcePlan>> built_plans_;
+    // The plan_stage answers a plan worker's build of this stage received, per card index (PlanBook): what
+    // placement, reading without tracing (PlanNoTraceScope), answers a key from that the plan cache no longer
+    // remembers (evicted, unshared, never memoized). A key not in it has moved and is built again.
+    mutable std::unordered_map<int, std::shared_ptr<const PlanBook>> plan_books_;
     mutable std::shared_ptr<const StageResourcePlan> committed_plan_;
     mutable int committed_plan_device_ = -1;
     mutable std::optional<std::chrono::steady_clock::time_point> completion_wait_deadline_;

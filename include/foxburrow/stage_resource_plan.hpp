@@ -223,6 +223,37 @@ struct PlanNotBuilt : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// The answers one plan build received from plan_stage, by memo key (before each request's own finish): what a
+// plan worker's build of a stage asked and got, kept by the Stage per card. Under PlanNoTraceScope a key the
+// plan cache no longer remembers (evicted, unshared, never memoized) is answered from the book being read when
+// that exact key is in it; a key not in it (moved since the build: card state some plans key on) is
+// PlanNotBuilt, and is built again. Never an answer for a key other than its own.
+struct PlanBook {
+    std::unordered_map<std::string, std::vector<StageResourcePlan>> answers;
+};
+// While alive, the calling thread's plan_stage answers are written into `book` (a plan worker's build).
+class PlanBookRecording {
+public:
+    explicit PlanBookRecording(PlanBook& book);
+    ~PlanBookRecording();
+    PlanBookRecording(const PlanBookRecording&) = delete;
+    PlanBookRecording& operator=(const PlanBookRecording&) = delete;
+    static PlanBook* current();
+private:
+    PlanBook* previous_;
+};
+// While alive, the calling thread's plan_stage under PlanNoTraceScope may answer from `book` (may be null).
+class PlanBookReading {
+public:
+    explicit PlanBookReading(const PlanBook* book);
+    ~PlanBookReading();
+    PlanBookReading(const PlanBookReading&) = delete;
+    PlanBookReading& operator=(const PlanBookReading&) = delete;
+    static const PlanBook* current();
+private:
+    const PlanBook* previous_;
+};
+
 // Marks the calling thread as a plan-build worker (SchedulerDriver's), which may spend a rebuild checking
 // a cached plan (plan_cache's periodic checks). Every other thread, the scheduler's above all, never does.
 class PlanWorkerScope {

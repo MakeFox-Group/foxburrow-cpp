@@ -920,6 +920,12 @@ void Engine::loop() {
     };
     make_lane(decode_lane_, true);
     make_lane(prompt_lane_, false);
+    {
+        // (made once at its largest, so prompt steps never ask the allocator for a size of their own; counted
+        // in the working set the service measures, as the per-step buffer's peak was)
+        const c10::cuda::CUDAStreamGuard on_prompt(*prompt_lane_.main);
+        prompt_lane_.prompt_keys = prompt_key_scratch(config_.context, device);
+    }
     const c10::cuda::CUDAStreamGuard stream_guard(*decode_lane_.main);
     torch::NoGradGuard no_grad;
     try {
@@ -1050,7 +1056,7 @@ void Engine::launch_chunk(std::vector<Part> parts) {
     // its admission.
     decoded_.block(*prompt_lane_.main);
     Chunk chunk{std::move(parts), torch::Tensor(), at::cuda::CUDAEvent(cudaEventDisableTiming)};
-    chunk.logits = forward(build_batch(chunk.parts), prompt_lane_);
+    chunk.logits = forward(build_batch(chunk.parts, prompt_lane_), prompt_lane_);
     chunk.done.record(*prompt_lane_.main);
     // Wakes the engine thread once the card is through the chunk (a host
     // function: no CUDA call in it). Counted as launched before it is queued,
@@ -1213,7 +1219,7 @@ bool Engine::step() {
         // when one is chained, runs meanwhile, while the card is busy)
         const bool timed = graphed && !chunk_;
         const auto t0 = std::chrono::steady_clock::now();
-        const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes), decode_lane_);
+        const auto logits = graphed ? replay(decodes) : forward(build_batch(decodes, decode_lane_), decode_lane_);
         decoded_.record(*decode_lane_.main);
         auto launched = launch_sample(decodes, logits);
         launched.graphed = graphed;
@@ -1594,7 +1600,7 @@ std::chrono::steady_clock::time_point Engine::finish_sample(Launched& step, cons
     return ready;
 }
 
-Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
+Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts, const Lane& lane) {
     std::int64_t T = 0, max_pages = 1;
     for (const auto& p : parts) {
         T += p.to - p.from;
@@ -1680,7 +1686,10 @@ Engine::StepBatch Engine::build_batch(const std::vector<Part>& parts) {
         std::vector<std::array<std::int64_t, 3>> candidates;
         for (const auto& p : parts)
             if (p.to - p.from > 1) candidates.push_back({p.s->slot, p.to, p.to - p.from});
-        attach_prompt_keys(batch.attention, std::move(candidates), config_.context, config_.slots, device);
+        if (!candidates.empty() && !lane.prompt_keys.defined())
+            throw std::logic_error("gemma4 engine: prompt parts on a lane without a prompt-key scratch");
+        if (!candidates.empty())
+            attach_prompt_keys(batch.attention, std::move(candidates), lane.prompt_keys, config_.slots, device);
     }
     batch.sample_rows = to_device(sample_rows, torch::kInt64);
     if (!image_rows.empty()) {
@@ -1885,7 +1894,7 @@ void Engine::run_largest_steps() {
             auto sliding_tiles = attention_tiles(runs, kSlidingTileTokens);
             b.attention.global_tiles = upload(global_tiles, torch::kInt32).view({-1, 2});
             b.attention.sliding_tiles = upload(sliding_tiles, torch::kInt32).view({-1, 2});
-            attach_prompt_keys(b.attention, std::move(candidates), config_.context, config_.slots, device);
+            attach_prompt_keys(b.attention, std::move(candidates), lane.prompt_keys, config_.slots, device);
         }
         b.sample_rows = upload(sample_rows, torch::kInt64);
         (void)forward(b, lane);

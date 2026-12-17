@@ -979,6 +979,11 @@ void check_step(const AttentionStep& s, std::int64_t tokens) {
         keys += pk.count;
     }
     if (keys > s.prompt_keys_max) throw std::invalid_argument("gemma4 attention: more prompt keys than the step allows");
+    const auto& scratch = s.prompt_key_scratch;
+    if (!scratch.defined() || scratch.scalar_type() != torch::kBFloat16 || scratch.dim() != 3
+        || scratch.size(0) < s.prompt_keys_max || scratch.size(1) != kGlobalKv || scratch.size(2) != kGlobalD
+        || !scratch.is_contiguous() || scratch.device() != s.page_tables.device())
+        throw std::invalid_argument("gemma4 attention: prompt keys without their lane's scratch");
     // key_rows holds what attach_prompt_keys set for this very list.
     const auto& r = s.key_rows;
     if (!r.defined() || r.scalar_type() != torch::kInt32 || r.dim() != 2 || r.size(0) != 2
@@ -1086,7 +1091,8 @@ torch::Tensor flash(const torch::Tensor& q, const torch::Tensor& pool, int group
     torch::Tensor keys;
     if (kGlobal && tiles.defined() && !step.prompt_keys.empty()) {
         const auto& last = step.prompt_keys.back();
-        keys = torch::empty({last.first + last.count, kGlobalKv, kGlobalD}, q.options());
+        TORCH_CHECK(q.scalar_type() == torch::kBFloat16, "gemma4 attention: prompt keys are formed in bf16");
+        keys = step.prompt_key_scratch.narrow(0, 0, last.first + last.count);   // (check_step: within it)
         for (const auto& pk : step.prompt_keys) {
             form_keys_kernel<C><<<dim3(static_cast<unsigned>(pk.count), kGlobalKv), kGlobalD / 2, 0,
                                   at::cuda::getCurrentCUDAStream()>>>(
@@ -1181,9 +1187,17 @@ bool attention_tensor_cores_supported(const torch::Device& device) {
     return props->major >= 8 && props->sharedMemPerBlockOptin >= static_cast<std::size_t>(kMaxSmem);
 }
 
-void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t, 3>> candidates, std::int64_t max_keys,
-                        std::int64_t rows, const torch::Device& device) {
+torch::Tensor prompt_key_scratch(std::int64_t max_keys, const torch::Device& device) {
+    if (max_keys < 1) throw std::invalid_argument("gemma4 attention: a prompt-key scratch holds a key at least");
+    return torch::empty({max_keys, kGlobalKv, kGlobalD}, torch::TensorOptions().dtype(torch::kBFloat16).device(device));
+}
+
+void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t, 3>> candidates,
+                        const torch::Tensor& scratch, std::int64_t rows, const torch::Device& device) {
     static_assert(kPromptKeyBytes == kGlobalKv * kGlobalD * 2, "a formed key is 2 heads of 512 bf16");
+    if (!scratch.defined() || scratch.dim() != 3)
+        throw std::invalid_argument("gemma4 attention: prompt keys are formed only into a lane's scratch");
+    const auto max_keys = scratch.size(0);
     // Only a row of two query tiles or more gains (one tile forms its keys
     // once either way); the most work saved first, (tiles - 1) x keys, so a
     // short part deep in a long conversation never crowds out a long one.
@@ -1196,6 +1210,7 @@ void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t
     std::stable_sort(candidates.begin(), candidates.end(), [&](const auto& x, const auto& y) { return saved(x) > saved(y); });
     step.prompt_keys.clear();
     step.prompt_keys_max = max_keys;
+    step.prompt_key_scratch = scratch;
     step.key_rows = torch::Tensor();
     std::vector<std::int32_t> host(static_cast<std::size_t>(2 * rows), 0);
     std::fill(host.begin(), host.begin() + rows, -1);

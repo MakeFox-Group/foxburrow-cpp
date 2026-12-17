@@ -73,7 +73,7 @@ AttentionStep upload(const Step& s, const torch::Tensor& tables, bool form_keys 
                     candidates.push_back({s.rows[static_cast<std::size_t>(at)],
                                           static_cast<std::int64_t>(s.positions[static_cast<std::size_t>(at + count - 1)]) + 1,
                                           count});
-            attach_prompt_keys(a, std::move(candidates), max_keys, tables.size(1), dev);
+            attach_prompt_keys(a, std::move(candidates), prompt_key_scratch(max_keys, dev), tables.size(1), dev);
         }
     }
     return a;

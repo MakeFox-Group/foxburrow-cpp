@@ -282,6 +282,10 @@ private:
     struct Lane {
         std::optional<c10::cuda::CUDAStream> main, experts;
         std::vector<at::cuda::CUDAEvent> fork, join;
+        // The keys its prompt steps' global layers form ahead, a context's at
+        // most (prompt_key_scratch): the prompt lane's; a decode step forms
+        // none.
+        torch::Tensor prompt_keys;
     };
     Lane decode_lane_, prompt_lane_;
     at::cuda::CUDAEvent decoded_{cudaEventDisableTiming};
@@ -511,7 +515,7 @@ private:
     // The card done with both lanes (a failing step's or the engine's end,
     // before any page goes back), the chunk in flight, if any, dropped.
     void settle_lanes();
-    StepBatch build_batch(const std::vector<Part>& parts);
+    StepBatch build_batch(const std::vector<Part>& parts, const Lane& lane);
     // The logits of the decodes' sampled rows, in order. `drawn` (int64 on
     // the card, a row a part): their input tokens there, not on the host.
     torch::Tensor replay(const std::vector<Part>& decodes, const torch::Tensor* drawn = nullptr);

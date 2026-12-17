@@ -66,6 +66,11 @@ struct AttentionStep {
     };
     std::vector<PromptKeys> prompt_keys;
     std::int64_t prompt_keys_max = 0;
+    // Where they are formed: the lane's scratch (prompt_key_scratch), made
+    // once at its largest, so no step asks the card for a buffer of its own
+    // size (a size every prompt changed fragmented the allocator's cache:
+    // 128 MiB refused with the bytes free, 346 times on the LLM VM).
+    torch::Tensor prompt_key_scratch;
     torch::Tensor key_rows;
     std::uint64_t key_rows_of = 0;
 };
@@ -74,11 +79,17 @@ struct AttentionStep {
 // step's working set: context x this).
 inline constexpr std::int64_t kPromptKeyBytes = 2 * 512 * 2;
 
-// Sets step.prompt_keys (sorted by the work forming ahead saves) within
-// `max_keys`, and step.key_rows for them on `device`. `candidates`: (row,
+// Sets step.prompt_keys (sorted by the work forming ahead saves) within the
+// keys `scratch` holds (prompt_key_scratch), and step.key_rows for them on
+// `device`. `candidates`: (row,
 // keys, query tokens), a row once.
-void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t, 3>> candidates, std::int64_t max_keys,
-                        std::int64_t rows, const torch::Device& device);
+void attach_prompt_keys(AttentionStep& step, std::vector<std::array<std::int64_t, 3>> candidates,
+                        const torch::Tensor& scratch, std::int64_t rows, const torch::Device& device);
+
+// A lane's scratch for the keys its prompt steps form ahead: `max_keys` keys
+// (attach_prompt_keys forms no more), bf16 on `device`, made on the stream
+// current then (the lane's).
+torch::Tensor prompt_key_scratch(std::int64_t max_keys, const torch::Device& device);
 
 // Each run (first token, count) of one sequence's consecutive tokens cut into
 // tiles of at most `per_tile` tokens, flattened as (first, count) pairs.

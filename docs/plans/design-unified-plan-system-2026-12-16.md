@@ -1080,6 +1080,13 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   (sdxl_bicubic_to_target, keyed sizes).
   TARGETED TEST (owner 12-16: targeted tests, not the full set per fix): tools/testset/target_sdxl_vae.ini
   (12 sizes, 2 steps) PASSED 12/12 in 13 s, no discards: 237 vae_decode template+verify, 309 trace.
+- AUDIT of 8d38d78b: nothing above LOW. Bit-identical: with explicit sizes the scale is float(H)/2H = 0.5,
+  as with a scale factor of 2; the CPU path is dst>>1 either way. dtype, memory format and contiguity are
+  unchanged; fb::interpolate and fb::dim work on real tensors outside a trace. LOW, checked and NOT a bug:
+  the MOSS inpaint mask resizes (inpaint_common mask_feather, moss_pipeline bicubic) take request-constant
+  sizes, and the stage is fb::exact_only ("a MOSS init latent from a source picture") just before them, so
+  it is never templated. Not plan-traced: BiRefNet, training, and preprocessing resizes (would need the
+  conversion if ever traced symbolically).
 - OPEN: a constant formula for an allocation that follows the picture is accepted silently and caught only
   by R4 at the next size. Worth a compile-time check (a constant allocation whose operator's inputs are
   symbolic), to be designed before building.

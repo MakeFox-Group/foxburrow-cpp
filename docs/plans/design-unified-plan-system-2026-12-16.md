@@ -248,7 +248,7 @@ Rules for this list (owner, 2026-12-16):
     trace takes the key's DiT snapshot (resource_plans' `dit`). NIT the replay scope no longer shadows it.
     Equivalence of every component key, key completeness and the training path: verified by the audit.
   - [x] **P1g** The exact-only paths B1-B15 (section B). (B1-B17 done, section B.)
-  - [ ] **P1h** The SDXL cohort composite's members as symbols (D4).
+  - [x] **P1h** The SDXL cohort composite's members as symbols (D4).
     RESEARCH (12-17, read): SdxlDenoiseComposite::resource_plans (stage_decomposers.cpp) plans the cohort as
     its FIRST member's single-job plan at batch_width, traced through sdxl_generate_impl's
     metadata_batch_width emulation (execution_batch: repeats of one member's conditioning and latent), keyed
@@ -281,6 +281,12 @@ Rules for this list (owner, 2026-12-16):
     stream, depth), its UNet key key_sdxl_unet, both shared. The composite calls the cohort planner;
     metadata_batch_width/execution_batch (7 sites) and batch_width deleted. RNG unchanged: the same
     generators, seeds and draws in the same order (fb::randn calls at::randn with the generator).
+    AUDIT 9 (12-17, Sonnet, 27f56425): no HIGH/MEDIUM; seed reproduction, RNG order, schedules, validation,
+    scope order, the Meta path and the key's completeness verified. Fixed: the hires latent's rank checked
+    before its dims are read; the cohort key returns no plan when a member's conditioning lacks the empty
+    prompt (as the run requires); the geometry check's unguarded reads documented (the request's sizes stay
+    out of every shape). Kept: the redundant prepared_input size check on the real path (cheap, cannot fail);
+    messages reworded (no consumer matches them).
 - [x] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
   list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check

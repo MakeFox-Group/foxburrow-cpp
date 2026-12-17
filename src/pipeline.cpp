@@ -2098,7 +2098,14 @@ SDXLPipeline::generate_batch_no_decode(const std::vector<BaseDenoiseBatchItem>& 
                                                      : std::pair{first.width, first.height};
     plan::Dim h(canvas_height / 8), w(canvas_width / 8);
     if (latent_hw && !hires) { h = latent_hw->at(0); w = latent_hw->at(1); }
-    if (hires) { h = fb::dim(pre_noise_latents.front(), 2); w = fb::dim(pre_noise_latents.front(), 3); }
+    if (hires) {
+        if (pre_noise_latents.front().dim() != 4)
+            throw std::invalid_argument("fused SDXL hires latent geometry differs from the request");
+        h = fb::dim(pre_noise_latents.front(), 2); w = fb::dim(pre_noise_latents.front(), 3);
+    }
+    // (Plain values, no guard: the base shape is the symbols' own; a hires latent's is its symbols', and the
+    //  request's width, height and hires_upscale reach only this check and the added-cond contents, which is
+    //  why the cohort key leaves them out. Keep them out of every shape, or key them.)
     if (h.traced_value() != canvas_height / 8 || w.traced_value() != canvas_width / 8)
         throw std::invalid_argument(std::string("fused SDXL ") + pass + " latent geometry differs from the request");
 

@@ -884,12 +884,15 @@ std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeig
     if (hires) key.count("hires_denoise", std::bit_cast<std::int32_t>(first.hires_denoise));
     key.count("members", static_cast<std::int64_t>(members.size()));
     int chunks = 1;
-    for (const auto& member : members)
+    for (const auto& member : members) {
+        // (the fused run pads with the empty prompt's conditioning: without it there is nothing to plan)
+        if (!member.conditioning->by_text.contains("")) return {};
         for (const auto* text : {&member.request->positive_prompt, &member.request->negative_prompt}) {
             const auto found = member.conditioning->by_text.find(*text);
             if (found == member.conditioning->by_text.end()) return {};
             chunks = std::max(chunks, found->second.num_chunks);
         }
+    }
     key.count("chunks", chunks);
     // The canvas: the base pass's width and height (its latent their eighths); the hires pass's latents, every
     // member's at the first's sizes (their layouts keyed: fb::meta_input checks the sizes).

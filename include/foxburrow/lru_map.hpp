@@ -42,7 +42,12 @@ public:
     }
     bool contains(const Key& key) const { return index_.contains(key); }
     // Makes an entry the most recent; false when absent.
-    bool touch(const Key& key) { return find(key) != nullptr; }
+    bool touch(const Key& key) {
+        const auto it = index_.find(key);
+        if (it == index_.end()) return false;
+        order_.splice(order_.begin(), order_, it->second);
+        return true;
+    }
 
     // Inserts or replaces, as the most recent; the least recent entry beyond the capacity is forgotten.
     Value& put(const Key& key, Value value) {
@@ -66,12 +71,12 @@ public:
             index_.erase(it);
         }
     }
-    // Erases every entry `erase(key, value)` says to (most recent first); the count erased.
+    // Erases every entry `should_erase(key, value)` says to (most recent first); the count erased.
     template <class Predicate>
-    std::size_t erase_if(Predicate&& erase) {
+    std::size_t erase_if(Predicate&& should_erase) {
         std::size_t erased = 0;
         for (auto it = order_.begin(); it != order_.end();) {
-            if (!erase(it->first, it->second)) { ++it; continue; }
+            if (!should_erase(it->first, it->second)) { ++it; continue; }
             index_.erase(it->first);
             it = order_.erase(it);
             ++erased;

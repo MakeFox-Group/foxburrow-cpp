@@ -281,7 +281,7 @@ Rules for this list (owner, 2026-12-16):
     stream, depth), its UNet key key_sdxl_unet, both shared. The composite calls the cohort planner;
     metadata_batch_width/execution_batch (7 sites) and batch_width deleted. RNG unchanged: the same
     generators, seeds and draws in the same order (fb::randn calls at::randn with the generator).
-- [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
+- [x] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency
   list onto LruMap where its semantics allow; ResourcePlanCache (its promise/future build and check
   bookkeeping) deleted for plan_cache.
@@ -293,6 +293,11 @@ Rules for this list (owner, 2026-12-16):
   entries are one LruMap (Unbounded). Same orders: entries(), snapshot_values() and evict_to_fit_'s age rank
   most recent first; emergency_release's victim the oldest eligible; reap_dead's sweep. The stale-index
   branch (a list key with no map entry) cannot exist any more. WRITTEN 12-17, unbuilt.
+  AUDIT 8 (12-17, Sonnet, db4ca959): no HIGH/MEDIUM; every site's order, retirement's re-fetch after the
+  unlock, reap_dead's destruction order and the iterator validity verified. Fixed: erase_if's parameter no
+  longer hides erase (should_erase); touch splices itself rather than relying on find; model_cache.hpp's
+  unused <list> include dropped. Kept: the key stored twice (list node and index), as the old map and list
+  did.
 - [ ] **P3** Remaining work items 1-6 and 8-14 (section above "Contents"); item 7 is done. Each is crossed off
   there and here when measured.
 

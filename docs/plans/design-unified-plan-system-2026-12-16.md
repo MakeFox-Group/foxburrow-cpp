@@ -964,6 +964,25 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   FIX: model_shape builds under PlanTracePause + MetaAllocationTracePause (the convention every other
   family's model build follows: upscaler, LTX, H3, Anima, embedder). To check next run: does the OPEN SDXL
   VAE tile=0 workspace_reuse_bytes mismatch share this cause?
+- AUDIT of fa08bf92 + 623e9955: no critical findings. 623e9955 verified correct. "Placement never traces"
+  was not yet true. One cause underneath most findings: placement asked the plan cache again when the
+  worker already had the answer. REDESIGN (fixes every in-scope finding):
+  - Stage::resource_plans_for_inputs keeps what a plan worker built (built_plans_, per card,
+    resource_plans' raw answer). Under PlanNoTraceScope a cache miss falls back to it. This fixes the HIGH
+    (an unshared key never remembered, so a rebuild loop and a stage that never placed), key drift and
+    memoize=false.
+  - Templated tier under the scope: the memo only, so no variant evaluation on the scheduler thread and no
+    unverified answer.
+  - try_claim_stage and the video drain check read under the scope (a miss refuses the claim, or leaves
+    nothing to test).
+  - Composites read under the scope too. A miss queues a detached build (build_detached: a PlanTask with
+    `detached`, deduplicated per op and card, no PlanBuild) on the plan workers, and the cohort narrows
+    meanwhile. start_plan_worker_locked is the one worker start, used by start_plan_builds for both.
+  - rebuild_plan is capped: after kPlanReplayAttempts the card is given up for the stage (PlanBuild::rebuilds).
+  - R1 at constant size-1 dims takes LibTorch's stride only where the rule's differs; where it agrees the
+    rule's formula stays.
+  OUT OF SCOPE (recorded): claim_tag_stage plans on the scheduler thread. Tag stages are placed outside
+  the plan workers, and their plans are the tagger seat's.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

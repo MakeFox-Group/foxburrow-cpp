@@ -789,6 +789,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         answer_nonzero = memo->nonzero;
     }
 
+    if (PlanNoTraceScope::active()) {
+        // (the memo only: a variant's evaluation prepares operators, slow, and its answer may want
+        // verification; a plan worker's build is what answers otherwise, Stage::resource_plans_for_inputs)
+        if (!answer)
+            throw PlanNotBuilt("plan: " + request.key.op() + " is not remembered for these sizes on cuda " +
+                               std::to_string(request.key.cuda_index()));
+        log("memo");
+        return finished(request, std::move(*answer));
+    }
     std::size_t variants_seen = 0;
     if (!answer) {
         std::vector<VariantState> variants;
@@ -820,14 +829,6 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
     }
 
-    if (PlanNoTraceScope::active()) {
-        // (no trace here: an answer stands, its verification left to a plan worker; none is "not built")
-        if (!answer)
-            throw PlanNotBuilt("plan: " + request.key.op() + " is not built for these sizes on cuda " +
-                               std::to_string(request.key.cuda_index()));
-        log(used ? "template" : "memo");
-        return finished(request, std::move(*answer));
-    }
     // A full trace: no variant applies, R3 asks for verification, or the periodic check is due.
     std::string verify_reason;
     if (answer && used) {

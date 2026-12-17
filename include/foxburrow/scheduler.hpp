@@ -176,8 +176,9 @@ void install_gpu_placement_preference(
     std::function<int(int, const std::string&, const ModelRef&)> fn);
 
 // Which plans placement may read (SchedulerDriver). A card `ready` refuses offers none ("not plannable yet").
-// With `missed` set, plans are read under PlanNoTraceScope: a key the cache does not remember is never traced
-// on the placing thread; the card offers none and `missed` asks the plan workers to build it again.
+// With `missed` set (the driver sets it for every stage it places, composites included), plans are read under
+// PlanNoTraceScope: the plan cache's memo, else what a plan worker built for the stage; nothing is traced on
+// the placing thread. A card with neither offers none and `missed` has a plan worker build it.
 struct PlacementPlans {
     std::function<bool(int cuda)> ready;
     std::function<void(int cuda)> missed;

@@ -427,6 +427,11 @@ private:
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
     mutable std::mutex plan_mu_;
+    // The plans a plan worker built for this stage, per card index (resource_plans' own answer, before the
+    // per-card additions resource_plans_for_inputs makes on every call). Placement, reading without tracing
+    // (PlanNoTraceScope), falls back to them when the plan cache no longer answers: a key since moved, an
+    // unshared key, one never remembered.
+    mutable std::unordered_map<int, std::vector<StageResourcePlan>> built_plans_;
     mutable std::shared_ptr<const StageResourcePlan> committed_plan_;
     mutable int committed_plan_device_ = -1;
     mutable std::optional<std::chrono::steady_clock::time_point> completion_wait_deadline_;

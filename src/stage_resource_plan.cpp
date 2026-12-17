@@ -394,7 +394,25 @@ std::vector<StageResourcePlan> Stage::resource_plans_for_inputs(
     TORCH_CHECK(attach_cuda_thread(card.cuda_index()), "could not query stage planning CUDA context");
     const c10::cuda::CUDAGuard device(card.device());
     C10_CUDA_CHECK(cudaSetDevice(card.cuda_index()));
-    auto plans = resource_plans(card, inputs);
+    auto plans = [&] {
+        if (!PlanNoTraceScope::active()) {
+            auto built = resource_plans(card, inputs);
+            if (PlanWorkerScope::active()) {
+                std::lock_guard lk(plan_mu_);
+                built_plans_[card.cuda_index()] = built;
+            }
+            return built;
+        }
+        try {
+            return resource_plans(card, inputs);
+        } catch (const PlanNotBuilt&) {
+            // (what a worker built for this card, if one has: never a trace on this thread)
+            std::lock_guard lk(plan_mu_);
+            const auto found = built_plans_.find(card.cuda_index());
+            if (found == built_plans_.end()) throw;
+            return found->second;
+        }
+    }();
     std::unordered_set<const void*> retained;
     std::size_t retained_bytes = 0, copy_bytes = 0;
     for (std::size_t index = 0; index < inputs.size(); ++index) {

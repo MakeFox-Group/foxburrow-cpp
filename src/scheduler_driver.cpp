@@ -565,7 +565,14 @@ void SchedulerDriver::reconcile_video_demand(WorkQueue& wq) {
                 if (!plan_built(stage->id(), card.cuda_index())) return true;
                 try {
                     const auto inputs = stage->retained_inputs(bus_);
-                    const auto alternatives = stage->resource_plans_for_inputs(card, inputs);
+                    // (the built plans, never a trace on this thread: PlanNoTraceScope)
+                    std::vector<StageResourcePlan> alternatives;
+                    try {
+                        const PlanNoTraceScope no_trace;
+                        alternatives = stage->resource_plans_for_inputs(card, inputs);
+                    } catch (const PlanNotBuilt&) {
+                        return true;   // (nothing to test, as before its build)
+                    }
                     const auto capacity = card.placeable_vram();
                     const bool structurally_fits = std::ranges::any_of(
                         alternatives, [&](const StageResourcePlan& plan) {
@@ -1288,12 +1295,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
         const auto id = task.stage->id();
         // A replay never waits for a thread while one may still be started.
         if (plan_queue_.size() >= available && plan_threads_ < limit) {
-            try {
-                plan_workers_.start([this] { plan_worker(); });
-                ++plan_threads_;
+            if (start_plan_worker_locked(limit)) {
                 ++available;
-            } catch (const std::exception& error) {
-                spdlog::error("scheduler: cannot start a plan worker ({}); {} alive", error.what(), plan_threads_);
+            } else {
                 if (!plan_threads_) {
                     // Nobody would ever replay these. Forgotten, so the next
                     // pass asks again; until then the stage waits (placement
@@ -1322,7 +1326,9 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     for (const auto& [id, cuda] : taken_up)
         if (const auto found = plan_builds_.find(id); found != plan_builds_.end())
             found->second.ahead_failed.erase(cuda);
-    if (!tasks.empty()) plan_cv_.notify_all();
+    // (a composite's build queued by placement, build_detached, waits for a worker no task above started)
+    if (!plan_queue_.empty() && plan_idle_ == 0 && plan_threads_ < limit) (void)start_plan_worker_locked(limit);
+    if (!tasks.empty() || !plan_queue_.empty()) plan_cv_.notify_all();
     if (!queued.empty()) {
         plan_done_cv_.wait_for(lock, kPlanReplayGrace, [&] {
             return std::ranges::none_of(queued, [&](const auto& id) {
@@ -1352,6 +1358,40 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     return status;
 }
 
+bool SchedulerDriver::start_plan_worker_locked(std::size_t limit) {
+    if (plan_threads_ >= limit) return false;
+    try {
+        plan_workers_.start([this] { plan_worker(); });
+        ++plan_threads_;
+        return true;
+    } catch (const std::exception& error) {
+        spdlog::error("scheduler: cannot start a plan worker ({}); {} alive", error.what(), plan_threads_);
+        return false;
+    }
+}
+
+void SchedulerDriver::build_detached(std::shared_ptr<Stage> stage, std::vector<torch::Tensor> inputs, int cuda) {
+    int lane = -1;
+    for (std::size_t index = 0; index < runners_.size() && lane < 0; ++index)
+        if (Gpus::instance().lane(static_cast<int>(index)).card().cuda_index() == cuda) lane = static_cast<int>(index);
+    if (lane < 0 || !stage) return;
+    // (one per op and card at a time: a cohort's next composite of other members waits for this one)
+    auto key = stage->op_tag() + "@" + std::to_string(cuda);
+    {
+        std::lock_guard lock(plan_mu_);
+        if (plan_stop_ || !detached_builds_.insert(key).second) return;
+        PlanTask task;
+        task.stage = std::move(stage);
+        task.lane = lane;
+        task.inputs = std::move(inputs);
+        task.id = ++plan_task_serial_;
+        task.detached = std::move(key);
+        plan_queue_.push_back(std::move(task));
+    }
+    plan_cv_.notify_one();
+    wake();   // (the tick starts a worker when none is idle)
+}
+
 void SchedulerDriver::plan_worker() {
     std::unique_lock lock(plan_mu_);
     for (;;) {
@@ -1366,6 +1406,27 @@ void SchedulerDriver::plan_worker() {
         auto task = std::move(plan_queue_.front());
         plan_queue_.pop_front();
         lock.unlock();
+        if (!task.detached.empty()) {
+            // A composite's build (build_detached): into the plan cache, for the next placement pass.
+            const auto started = std::chrono::steady_clock::now();
+            const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
+            try {
+                const PlanWorkerScope worker;
+                (void)task.stage->resource_plans_for_inputs(Gpus::instance().lane(task.lane).card(), task.inputs);
+                spdlog::info("[plan-build] composite op={} cuda={} elapsed_ms={:.0f}", task.stage->op_tag(), cuda,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+            } catch (const std::exception& error) {
+                spdlog::warn("[plan-build] composite op={} cuda={} failed: {}", task.stage->op_tag(), cuda, error.what());
+            }
+            const auto key = std::move(task.detached);
+            task = {};   // (the stage and its inputs let go outside the lock)
+            lock.lock();
+            detached_builds_.erase(key);
+            lock.unlock();
+            wake();
+            lock.lock();
+            continue;
+        }
         const auto id = task.stage->id();
         const auto op = task.stage->op_tag();
         const int cuda = Gpus::instance().lane(task.lane).card().cuda_index();
@@ -1932,7 +1993,15 @@ void SchedulerDriver::rebuild_plan(const StageId& stage, int cuda_index) {
         // (asked again by the next pass, as a replay that threw is: start_plan_builds' `again`)
         if (const auto card = build.cards.find(cuda_index); card != build.cards.end() && card->second) {
             build.cards.erase(card);
-            build.again.push_back(cuda_index);
+            if (++build.rebuilds[cuda_index] >= kPlanReplayAttempts) {
+                build.given_up.insert(cuda_index);   // (stays asked: not queued again)
+                build.error = "its built plans could not be read at placement on cuda " + std::to_string(cuda_index)
+                    + " (rebuilt " + std::to_string(build.rebuilds[cuda_index]) + " times)";
+                spdlog::warn("[placement] stage={} cuda={}: {}; the card is given up for it", stage, cuda_index,
+                             build.error);
+            } else {
+                build.again.push_back(cuda_index);
+            }
         }
     }
     wake();
@@ -2515,6 +2584,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 for (const auto& member : cohort_members) members.push_back(member->id());
                 plans.ready = [this, members](int cuda) {
                     return std::ranges::all_of(members, [&](const StageId& id) { return plan_built(id, cuda); });
+                };
+                // (not remembered yet: built by a plan worker, never here; the cohort narrows meanwhile)
+                plans.missed = [this, composite = stage, composite_inputs = inputs](int cuda) {
+                    build_detached(composite, composite_inputs, cuda);
                 };
             }
             auto decision = scheduler_.place(*stage, excluded, false, inputs, unplannable, plans);

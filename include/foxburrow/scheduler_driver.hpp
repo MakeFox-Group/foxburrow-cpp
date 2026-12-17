@@ -252,6 +252,9 @@ private:
         // with no card left it fails with the last error.
         std::vector<int> again;
         std::unordered_map<int, int> failures;   // cuda index -> throws in a row
+        // cuda index -> times placement found the built plan unreadable (rebuild_plan); given up as a throw
+        // is after kPlanReplayAttempts (a key that moves faster than its build would loop for good)
+        std::unordered_map<int, int> rebuilds;
         std::unordered_set<int> given_up;        // cuda indices
         // Cards on which a replay made ahead of the stage's turn did not
         // succeed: not made ahead again, and asked for in the ordinary way
@@ -278,7 +281,16 @@ private:
         std::vector<torch::Tensor> inputs;
         bool ahead = false;   // a training job's next segment, replayed while the current one runs
         std::uint64_t id = 0; // unique; see PlanBuild::task_of
+        // A composite's build (build_detached): no PlanBuild; its plans land in the plan cache, where the next
+        // placement pass reads them. The key it is deduplicated by while queued or running.
+        std::string detached;
     };
+    // Queues `stage`'s plan build on card `cuda` for a plan worker (a composite placement found unplanned: it
+    // never traces on the placing thread). Any thread; the tick starts a worker for it.
+    void build_detached(std::shared_ptr<Stage> stage, std::vector<torch::Tensor> inputs, int cuda);
+    std::unordered_set<std::string> detached_builds_;   // under plan_mu_: keys queued or running
+    // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.
+    bool start_plan_worker_locked(std::size_t limit);
     std::uint64_t            plan_task_serial_ = 0;   // under plan_mu_
     std::mutex               plan_mu_;        // a leaf: nothing else is taken under it
     std::condition_variable  plan_cv_;        // the workers: a task is queued, or stop

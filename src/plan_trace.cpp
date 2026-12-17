@@ -314,14 +314,16 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
             Layout layout = ruled ? call.result[j] : constant_layout(t);
             if (ruled) {
                 // A dimension of constant size 1 is never stepped: its stride is whatever LibTorch chose
-                // (empty_like keeps the input's there), and it is taken as LibTorch's number. Kept in the
-                // layout, not only skipped by R1: operator geometries read layout strides (convolution,
-                // attention, reduction), and they must be the real tensor's. At worst a constant is pinned
-                // where LibTorch's follows the sizes: a guard or a refused template, never a wrong layout.
+                // (empty_like keeps the input's there). Where the rule's differs, LibTorch's number is taken
+                // into the layout (operator geometries read layout strides and must see the real tensor's);
+                // where it agrees, the rule's formula stays, so a stride that follows the sizes keeps doing so.
                 if (layout.sizes.size() == static_cast<std::size_t>(t.dim()) && layout.strides.size() == layout.sizes.size())
-                    for (std::size_t k = 0; k < layout.sizes.size(); ++k)
-                        if (!layout.sizes[k].is_symbolic() && layout.sizes[k].traced_value() == 1)
-                            layout.strides[k] = Dim(t.stride(static_cast<std::int64_t>(k)));
+                    for (std::size_t k = 0; k < layout.sizes.size(); ++k) {
+                        const auto real = t.stride(static_cast<std::int64_t>(k));
+                        if (!layout.sizes[k].is_symbolic() && layout.sizes[k].traced_value() == 1 &&
+                            layout.strides[k].traced_value() != real)
+                            layout.strides[k] = Dim(real);
+                    }
                 // R1: the rule's layout at the trace's numbers is what LibTorch produced.
                 if (!same_values(layout.sizes, t.sizes()) || !same_values(layout.strides, t.strides()) ||
                     layout.offset.traced_value() != t.storage_offset()) {

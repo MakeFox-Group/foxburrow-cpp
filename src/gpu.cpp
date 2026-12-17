@@ -1142,7 +1142,15 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family,
         }
     }
     const auto transfer_demand = capture_component_demand(stage);
-    auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
+    // (read as placement read them, never traced on the scheduler's thread: PlanNoTraceScope)
+    std::vector<StageResourcePlan> alternatives;
+    try {
+        const PlanNoTraceScope no_trace;
+        alternatives = stage.resource_plans_for_inputs(*this, inputs);
+    } catch (const PlanNotBuilt& missing) {
+        reason = std::string("its plans are not built for this card: ") + missing.what();
+        return false;
+    }
     alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
         [](const auto& plan) { return !plan.complete; }), alternatives.end());
     if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }

@@ -388,12 +388,10 @@ public:
     // tagger's file may be what changed).
     [[nodiscard]] fb::VmmSpace::ExecutionBudget tagger_seat_size() const;
     // A tag stage takes its place on this card's tagger. It claims no memory
-    // of its own: it runs in the standing reservation. Refused when the
-    // tagger is not ready here, the stage is already claimed, or its plans
-    // are not built for this card (read as placement reads them, never traced
-    // on the scheduler's thread: PlanNoTraceScope); `plan_missing` says which.
+    // of its own: it runs in the standing reservation. Refused only when the
+    // tagger is not ready here, or the stage is already claimed.
     bool claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& inputs,
-                         std::string& reason, bool& plan_missing);
+                         std::string& reason);
     // Tag jobs on this card's tagger now: the one running and those queued
     // behind it.
     [[nodiscard]] std::size_t tag_jobs() const;

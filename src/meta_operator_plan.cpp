@@ -177,6 +177,9 @@ at::Tensor shift_scalar_meta(const at::Tensor& self, const at::Scalar& other) {
     (void)meta_iterator(out, {&self});
     return out;
 }
+// isnan has no Meta kernel in LibTorch 2.13; its definition is self != self (ATen TensorCompare.cpp), which
+// the Meta key then runs as the ruled ne (isnan stays a transparent composite).
+at::Tensor isnan_meta(const at::Tensor& self) { return at::ne(self, self); }
 at::Tensor relu_meta(const at::Tensor& input) {
     TORCH_CHECK(input.scalar_type() != at::kBool, "Boolean inputs not supported for relu");
     return at::clamp_min(input, 0);
@@ -514,6 +517,7 @@ void install_meta_operator_planning() {
         implementation->impl("__lshift__.Scalar", TORCH_FN(shift_scalar_meta));
         implementation->impl("__rshift__.Tensor", TORCH_FN(shift_tensor_meta));
         implementation->impl("__rshift__.Scalar", TORCH_FN(shift_scalar_meta));
+        implementation->impl("isnan", TORCH_FN(isnan_meta));
     });
 }
 ResourceLiveness::Value simulated_convolution(ResourceLiveness& live, const plan::Shape& input, c10::ScalarType dtype,

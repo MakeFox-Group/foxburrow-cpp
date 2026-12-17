@@ -109,6 +109,7 @@ std::vector<Case> cases() {
         {"tanh", [](auto& x) { return at::tanh(x); }}, {"gelu", [](auto& x) { return at::gelu(x); }},
         {"gelu_tanh", [](auto& x) { return at::gelu(x, "tanh"); }},
         {"isfinite", [](auto& x) { return at::isfinite(x); }}, {"isinf", [](auto& x) { return at::isinf(x); }},
+        {"isnan", [](auto& x) { return at::isnan(x); }},
 {"clone", [](auto& x) { return at::clone(x); }},
         {"contiguous", [](auto& x) { return x.contiguous(); }}, {"detach", [](auto& x) { return x.detach(); }},
         {"nan_to_num", [](auto& x) { return at::nan_to_num(x); }},

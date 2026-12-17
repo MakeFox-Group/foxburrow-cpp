@@ -407,6 +407,23 @@ Rules for this list (owner, 2026-12-16):
     cards that stream them; their resident walks ran in rounds 19-21.
   - **always_stream extended (8bf9be95):** ltx_dit and diffusion_qwen3 honoured (only the streamed
     alternatives, keyed), as h3_dit and anima_dit were; H3's text encoder by [minimax_h3] stream_text_encoder.
+  - [ ] **P4j** Z-Image and Flux2 DiT/VAE stages onto traced plans (FOUND 12-17, round 23-25). Rounds 23-24: the
+    Z-Image text encode was refused at its first attention: its plan traced at the configured Half while its
+    pipeline ran bfloat16 (the error named neither; it now names the geometry run and the declared ones,
+    the first eight, with cards). FIXED: ONE answer, family_fixed_dtype/family_compute_dtype (model.hpp), for the
+    dispatcher's pipelines, every image/video plan, host preparation (which converted the Z-Image/Flux2 text
+    encoder at a third, independent answer), the Flux2 noise and LTX image plans, Anima's shape/payload and its
+    training text shapes (audit 44, e17b4e6b..055a9fae). Round 25: the Z-Image text encode then RAN; the DiT
+    starved ("no complete plan yet"): zimage_dit_sample, zimage_vae_decode, flux2_dit_sample, flux2_vae_decode
+    are still the "image-family-operator-migration" placeholder (no drafts, no attention plans), and their
+    pipelines still reserve by the old seeded coefficients (kZImageDitSeedBpp, kFluxVaeDecodeSeedBpp), poll
+    free VRAM to pick a VAE tile, and always stream the S3 DiT whatever the card. No burrow serves either
+    family (every card denies them), but both are known broken under the new system, which the owner's rules
+    forbid leaving: DESIGN (Anima's component_drafts is the pattern): the stage body runs on Meta under
+    MetaOperatorPlanningScope over shape modules bound to the prepared weights; resident and streamed (depth
+    1..max) alternatives from the block layouts; the VAE tile set and batch from the plan (vae_tile_halvings),
+    never a free-VRAM poll; LoRAs as the plan's traced work; the seeded reservations and ensure_vram_for_stage
+    removed (the committed plan is the reservation, as for every migrated family).
   - **ROUND 22 (every converted walk forced to stream):** plan_rules_check PASSED; H3 DiT (2 stages), H3 text
     (Qwen3 encoder walk, 1), LTX DiT (1), Anima DiT and its diffusion-Qwen3 text (1 each) all streamed=true and
     passed, 0 [error] lines. The Z-Image job was refused by glucose's configuration (every lane's

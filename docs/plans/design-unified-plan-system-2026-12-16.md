@@ -468,7 +468,11 @@ Rules for this list (owner, 2026-12-16):
   function together: ProfileStore::max_feasible_pixels (the dispatcher's measured pixel ceiling, asked per
   family per status) copied and sorted every series' 1,024-sample ring per call. Now each snapshot is
   sealed before it is published (pixel_profiles.cpp: one sort per changed series), and lookups read the
-  figures; an unsealed series (the tools) is summarised on the spot, the same figures.
+  figures; an unsealed series (the tools) is summarised on the spot, the same figures. (With the sort inlined beside
+  it, std::__introsort_loop on uint64 at 5.7%, it was about 8% of the daemon's CPU.) Also FOUND and FIXED:
+  libc's _dl_addr at 3.2%: plan_trace.cpp stable_site ran dladdr for every guard a trace records; now
+  remembered per thread (a few thousand code addresses, in modules never unloaded). The rest of the profile
+  is model loading (kernel copies, memcg charge, ZFS decompression) and shares under 0.6%.
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -597,15 +597,22 @@ void PlanTrace::end_region(std::uint32_t region) {
 
 namespace {
 // A code address as a number stable across runs of one build (§8 keeps templates per build hash): the
-// module's path hashed with the offset into it. Addresses are ASLR-placed; offsets are not.
+// module's path hashed with the offset into it. Addresses are ASLR-placed; offsets are not. Remembered per
+// thread (a guard's site is one of a few thousand code addresses, in modules never unloaded): dladdr walks
+// the link maps on every call, and a trace records thousands of guards (3.2% of a burrow's CPU in _dl_addr,
+// glucose 12-17).
 std::uint64_t stable_site(const void* site) {
+    thread_local std::unordered_map<const void*, std::uint64_t> known;
+    if (const auto found = known.find(site); found != known.end()) return found->second;
+    std::uint64_t stable = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site));
     Dl_info info{};
     if (site && dladdr(site, &info) && info.dli_fbase && info.dli_fname) {
         const auto offset = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site) -
                                                        reinterpret_cast<std::uintptr_t>(info.dli_fbase));
-        return std::hash<std::string_view>{}(info.dli_fname) * 0x100000001b3ULL ^ offset;
+        stable = std::hash<std::string_view>{}(info.dli_fname) * 0x100000001b3ULL ^ offset;
     }
-    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site));
+    known.emplace(site, stable);
+    return stable;
 }
 }  // namespace
 

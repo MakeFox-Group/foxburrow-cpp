@@ -1,0 +1,2 @@
+{"_case": "h3-vae-decode", "cfg": 1.0, "fps": 24, "frames": 121, "height": 512, "kind": "generate", "model": "minimax_h3_fl2va_pruned_nvfp4", "prompt": "forest at dawn, mist, sunbeams, highly detailed", "sampler": "Euler A", "seed": 720001, "steps": 2, "width": 768}
+{"_case": "h3-vae-decode", "cfg": 1.0, "fps": 24, "frames": 25, "height": 512, "kind": "generate", "model": "minimax_h3_fl2va_pruned_nvfp4", "prompt": "forest at dawn, mist, sunbeams, highly detailed", "sampler": "Euler A", "seed": 720002, "steps": 2, "width": 768}

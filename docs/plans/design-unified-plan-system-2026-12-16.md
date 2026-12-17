@@ -95,7 +95,8 @@ Rules for this list (owner, 2026-12-16):
   CUDA with the RecordFunction observer and, per outermost operator, compares output sizes, strides,
   offset and the in-operator allocations (count and bytes from the CUDA caching allocator's trace) with
   the Meta trace of the same job. Every mismatch it reports is a new item in this list. Run once per
-  family over the targeted sets; its results are recorded here. Status: DESIGNED.
+  family over the targeted sets; its results are recorded here. Status: (1) WRITTEN 38bda75c (every linear/matmul call converted;
+  rules refuse the diverging branches); verified by target_h3_vae.ini after the build. (2) plan_crossref: next.
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -306,6 +306,29 @@ Rules for this list (owner, 2026-12-16):
   did.
 - [ ] **P3** Remaining work items 1-6 and 8-14 (section above "Contents"); item 7 is done. Each is crossed off
   there and here when measured.
+- [ ] **P4** INVENTORY (12-17, owner: "write it ALL, every plan, every model, every family, before a single bit
+  of code runs again"). Read item by item against the code; what is still UNWRITTEN:
+  - [ ] **P4a** §12 "Rules, differential": a unit tool running every plan rule (plan_rules.cpp) against
+    LibTorch's own Meta kernels over random shapes, comparing sizes and strides. NOT WRITTEN.
+  - [ ] **P4b** §12 "Expressions": ExprPool's evaluator and its proofs (prove, range, modular) against brute
+    force over small symbol ranges. NOT WRITTEN.
+  - [ ] **P4c** §12 "Safety" and item 13's R3 half: a rule deliberately broken is caught by R1; an operator
+    with no rule sends its key to the exact tier; a size read as a plain number (raw_size) is a guard that
+    refuses a different value; a deliberately unchecked path (a loop count read as a plain number) is caught
+    by R3/R4. NOT WRITTEN.
+  - [x] **P4d** Anima steps as a symbol (item 9, "to examine"): EXAMINED, stays a key field. Anima's
+    guidance-interval CFG (anima_pipeline.cpp, kCfgLo 0.15 / kCfgHi 0.75 of the step INDEX, on by default
+    and in every burrow's INI: conf [anima] cfg_interval = true) runs the uncond forward only on the middle
+    fraction of the steps, so which passes carry the second forward moves with the count: the same reason
+    MOSS keeps steps keyed. A symbol would be sound only with cfg_interval off, which no burrow runs.
+  - [ ] **P4e** DUPLICATION (rule: every duplication converted): MinimaxH3DiTImpl's streamed block walk
+    (minimax_h3_dit.cpp, its own BlockPrefetcher, load_block/free_block, the First-Block-Cache break) is a
+    sibling of StreamedBlockSequence::run. Converting it moves H3's streaming lifecycle (ring tenant, session
+    begin/end, lookahead from cfg_.prefetch_depth) onto the shared session; the plan's resident path is
+    unaffected (the design left the streamed walk flat: "a repeat cannot break"). Asked of the owner (the
+    deadline): convert now or after release.
+  - [x] **P4f** A1-A5, C1, D1-D4, D7, D8, E1: every fix WRITTEN (commits in each item); each is crossed off
+    when the milestone run shows it.
 
 ### Known issues (each fixed before the next build)
 #### A. Templates the compiler rejects

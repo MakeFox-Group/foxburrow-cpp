@@ -613,25 +613,35 @@ std::string memo_key_of(const PlanRequest& request) {
            bindings_text(request.bindings);
 }
 
-// `generation` and `unshared` describe the answer for a book that records it (PlanBook::Answer).
+// What the answer is, for a book that records it (PlanBook::Answer): the exact tier's by default.
+struct AnswerKind {
+    std::uint64_t generation = 0;
+    bool traced = true;
+    bool unshared = false;
+};
+
 std::vector<StageResourcePlan> finished(const PlanRequest& request, std::vector<StageResourcePlan> plans,
-                                        std::uint64_t generation = 0, bool unshared = false) {
+                                        AnswerKind answer = {}) {
     // (a plan worker's build keeps what it was answered, before this request's finish: PlanBook)
     if (auto* book = PlanBookRecording::current())
-        book->answers.insert_or_assign(memo_key_of(request), PlanBook::Answer{plans, generation, unshared});
+        book->answers.insert_or_assign(memo_key_of(request),
+                                       PlanBook::Answer{plans, answer.generation, answer.traced, answer.unshared});
     if (request.finish) request.finish(plans);
     return plans;
 }
 
 // Under PlanNoTraceScope, a key the plan cache does not answer: the book being read answers it if a worker's
-// build asked this exact key (PlanBook) and the cache has not withdrawn that answer since (`generation`: the
-// template's now, none for the exact tier; `unshared`: the key's now), else it is not built.
+// build asked this exact key (PlanBook) and the cache has not withdrawn that answer since, by the memo's own
+// rules (`generation`: the template's now, for the templated tier; none for the exact tier, which reads only a
+// generation-0 or traced answer; `unshared`: the key's now), else it is not built.
 std::vector<StageResourcePlan> unbuilt(const PlanRequest& request, const std::string& memo_key,
                                        const std::function<void(std::string_view)>& log,
                                        std::optional<std::uint64_t> generation, bool unshared) {
     if (const auto* book = PlanBookReading::current()) {
         if (const auto found = book->answers.find(memo_key); found != book->answers.end() &&
-            found->second.unshared == unshared && (!generation || found->second.generation == *generation)) {
+            found->second.unshared == unshared &&
+            (generation ? found->second.generation == *generation
+                        : found->second.generation == 0 || found->second.traced)) {
             log("book");
             return finished(request, found->second.plans);
         }
@@ -703,9 +713,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         if (cache.unshared(memo_key)) {
             auto own = exact_trace(request);
             log("exact-unshared");
-            return finished(request, std::move(own), 0, true);
+            return finished(request, std::move(own), AnswerKind{.unshared = true});
         }
         bool built_here = false;
+        bool mismatched = false;   // (the check unshared the key: the answer is this build's own trace)
         auto plans = cache.once<std::vector<StageResourcePlan>>(cache.exact_flights, memo_key, [&] {
             // (a templated answer of the same bindings is not exact; a full trace's is)
             if (auto memo = cache.memo(memo_key, kind); memo && (memo->generation == 0 || memo->traced)) {
@@ -766,12 +777,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     }
                     cache.unshare(memo_key, kind);
                     plans = std::move(*fresh);
+                    mismatched = true;
                     outcome = "exact-memo+mismatch";
                 }
             }
         }
         log(outcome);
-        return finished(request, std::move(plans));
+        return finished(request, std::move(plans), AnswerKind{.unshared = mismatched});
     }
 
     // The periodic check every 64th use (memo hits included). On a plan worker inside a deferral scope it
@@ -886,7 +898,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             spdlog::warn("[plan] family={} op={} cuda={} {}: the full trace for {} failed: {}", request.key.family(),
                          request.key.op(), request.key.cuda_index(), request.detail,
                          check_due ? "the periodic check" : "verification", e.what());
-            return finished(request, std::move(*answer), generation);
+            return finished(request, std::move(*answer), AnswerKind{generation, false});
         }
         const auto& traced = *traced_ptr;
 
@@ -950,11 +962,11 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
         }
         if (request.memoize) cache.remember(memo_key, Memo{entry->generation, traced.plans, traced.nonzero, true});
         log(answer ? (check_due ? "template+check" : "template+verify") : "trace");
-        return finished(request, traced.plans, entry->generation);
+        return finished(request, traced.plans, AnswerKind{entry->generation, true});
     }
     if (used && request.memoize) cache.remember(memo_key, Memo{generation, *answer, answer_nonzero, false});
     log(used ? "template" : "memo");
-    return finished(request, std::move(*answer), generation);
+    return finished(request, std::move(*answer), AnswerKind{generation, false});
 }
 
 }  // namespace foxburrow::plan

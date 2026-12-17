@@ -293,7 +293,8 @@ private:
     // Queues `composite`'s plan build on card `cuda` for a plan worker (placement found a key unbuilt: it never
     // traces on the placing thread). Any thread; the tick starts a worker for it. A composite whose builds
     // ran or threw kPlanReplayAttempts times without it being read (a key moving faster than its build) is not
-    // built again until it is read or a job ends (the work changed): its cohort narrows meanwhile.
+    // built again until it is read or jobs end (each end takes one off the count): its cohort narrows meanwhile.
+    // One whose build met an unshared key is never built again (composite_unshared_).
     void build_detached(std::shared_ptr<Stage> composite, std::vector<torch::Tensor> inputs, int cuda,
                         std::vector<std::shared_ptr<Stage>> members);
     // Placement read `composite` whole on `cuda`: its builds are no longer in a row. Any thread.
@@ -303,6 +304,10 @@ private:
     struct DetachedBuild { int cuda = -1; std::uint64_t task = 0; };
     std::unordered_map<std::string, DetachedBuild> detached_builds_;   // under plan_mu_: queued or running
     std::unordered_map<std::string, int> composite_misses_;  // under plan_mu_: key -> builds since last read
+    // under plan_mu_: composite keys whose build met an unshared key. Such a key is answered only by its own
+    // cohort's trace and never at placement (a composite's book keeps no unshared answer), so a composite of it
+    // is never readable; unsharing lasts for the process, and so does this.
+    std::unordered_set<std::string> composite_unshared_;
     // under plan_mu_: key -> the book its last build made, given to each composite of that key (PlanBook)
     std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;
     // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.

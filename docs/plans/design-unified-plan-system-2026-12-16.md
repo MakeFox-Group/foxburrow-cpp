@@ -1025,6 +1025,18 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   - LOW: detached_builds_ entries carry the task id; a written-off build erases only its own entry.
   - LOW: composite books keep no unshared answers (those are their own cohort's trace).
   - NIT: adopt_plan_book lets the replaced book go after the lock.
+- AUDIT of 6202e062: 1 HIGH, 1 MEDIUM, 2 LOW, 1 NIT. The event-bus threading, stop() teardown, task-id erase,
+  adopt helper and lock order were verified correct. FIXES:
+  - HIGH: a discard sets exact_only together with the generation bump, so the key reaches the exact branch,
+    which passed no generation; a discarded template's untraced answer was still read. PlanBook::Answer.traced:
+    the exact branch now reads only generation 0 or traced answers (the memo's own rule); the templated branch
+    still compares generations. AnswerKind is the one description finished() records.
+  - MEDIUM: a composite with an unshared key is never readable (composite books drop unshared answers).
+    composite_unshared_ (permanent, as unsharing is) stops its builds; the cohort narrows.
+  - LOW: a job end took the whole cap away. Now each job end takes one off every count, so a given-up
+    composite gets at most one build per job end and still recovers.
+  - LOW: an exact-tier check mismatch records its fresh answer as unshared (no wasted rebuild).
+  - NIT: stage.hpp includes <utility> for std::exchange.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -105,11 +105,12 @@ void SchedulerDriver::start() {
     sub_gpu_ready_     = events_.subscribe<GpuReady>(wake_now);
     sub_gpu_online_    = events_.subscribe<GpuOnline>(wake_now);
     sub_gpu_offline_   = events_.subscribe<GpuOffline>(wake_now);
-    // (a job's end changes the work: a composite given up for builds never read is tried again, build_detached)
+    // (a job's end changes the work: one off every composite's builds never read, so one given up is tried
+    // again after jobs end, at most one build per end: build_detached)
     auto job_ended = [this](const auto&) {
         {
             std::lock_guard lock(plan_mu_);
-            composite_misses_.clear();
+            std::erase_if(composite_misses_, [](auto& entry) { return --entry.second <= 0; });
         }
         wake();
     };
@@ -1395,7 +1396,7 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
     {
         std::lock_guard lock(plan_mu_);
         // (one build per composite key at a time; none past the row's limit until it is read)
-        if (plan_stop_ || detached_builds_.count(key)) return;
+        if (plan_stop_ || detached_builds_.count(key) || composite_unshared_.count(key)) return;
         if (const auto misses = composite_misses_.find(key);
             misses != composite_misses_.end() && misses->second >= kPlanReplayAttempts) return;
         PlanTask task;
@@ -1462,6 +1463,7 @@ void SchedulerDriver::plan_worker() {
                     return member->state() == StageState::Ready && owner && !terminal_job(owner);
                 });
             std::shared_ptr<PlanBook> book;
+            bool met_unshared = false;
             if (wanted) {
                 const auto started = std::chrono::steady_clock::now();
                 try {
@@ -1471,8 +1473,10 @@ void SchedulerDriver::plan_worker() {
                     // answer, which is its own cohort's trace only)
                     if (const auto built = task.stage->plan_book(cuda)) {
                         book = std::make_shared<PlanBook>();
-                        for (const auto& [memo_key, answer] : built->answers)
-                            if (!answer.unshared) book->answers.emplace(memo_key, answer);
+                        for (const auto& [memo_key, answer] : built->answers) {
+                            if (answer.unshared) met_unshared = true;
+                            else book->answers.emplace(memo_key, answer);
+                        }
                     }
                     spdlog::info("[plan-build] composite {} elapsed_ms={:.0f}", task.detached,
                                  std::chrono::duration<double, std::milli>(
@@ -1492,6 +1496,10 @@ void SchedulerDriver::plan_worker() {
             if (const auto entry = detached_builds_.find(key); entry != detached_builds_.end() &&
                 entry->second.task == task_id)
                 detached_builds_.erase(entry);
+            if (met_unshared && composite_unshared_.insert(key).second)
+                spdlog::warn("[plan-build] composite {}: its plans include a key never shared (each cohort traces "
+                             "its own), so it is never readable at placement; not built again (its cohort narrows)",
+                             key);
             // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not)
             if (wanted && ++composite_misses_[key] == kPlanReplayAttempts)
                 spdlog::warn("[plan-build] composite {}: built {} times without being read; not built again "

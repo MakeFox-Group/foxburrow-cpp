@@ -228,12 +228,15 @@ struct PlanNotBuilt : std::runtime_error {
 // plan cache no longer remembers (evicted, unshared, never memoized) is answered from the book being read when
 // that exact key is in it; a key not in it (moved since the build: card state some plans key on) is
 // PlanNotBuilt, and is built again. Never an answer for a key other than its own, nor one the plan cache has
-// since withdrawn: each answer keeps the template generation it came from (a discarded template's answers are
-// not read) and whether its key was unshared (a key unshared since is not read from an answer made before).
+// since withdrawn. Each answer keeps what the memo's own rules read: the template generation it came from,
+// whether it is a full trace's (a key whose template was discarded is exact-only, and the exact tier reads only
+// generation 0 or traced answers, as its memo does), and whether its key was unshared (a key unshared since is
+// not read from an answer made before).
 struct PlanBook {
     struct Answer {
         std::vector<StageResourcePlan> plans;
         std::uint64_t generation = 0;   // the template's generation; 0 for the exact tier's
+        bool traced = false;            // a full trace's answer (the exact tier's are)
         bool unshared = false;          // the key was unshared: the answer is its own build's trace
     };
     std::unordered_map<std::string, Answer> answers;

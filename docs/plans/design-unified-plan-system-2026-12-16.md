@@ -516,7 +516,11 @@ Rules for this list (owner, 2026-12-16):
   denoise_base p50 2.12 p99 9.28 (n=6: p99 is the maximum, one cold first evaluation), MOSS DiT 3.3-4.3,
   Anima DiT 3.0, MOSS text p99 2.35. WRITTEN: each distinct use (kind, geometry expressions, flags: the
   expressions hash-consed) prepared once an evaluation (PlanVariant::index_uses, made at compile and at the
-  store's decode, not stored): a UNet's head, middle and tail step bodies repeat theirs.
+  store's decode, not stored): a UNet's head, middle and tail step bodies repeat theirs (round 5's figures
+  are from before it).
+  AUDIT 21 (694c26ff, f97ad063): MEDIUM fixed: inplace_name took any trailing underscore for in-place, so
+  aten::__and__ / __or__ (new tensors) got self's layout: a Python dunder is in-place only as __i...__.
+  LOW fixed: the bitwise family completed (xor, not, the shifts; their dunders and in-place forms).
 
 #### B. Keys marked exact-only (each a lost template)
 

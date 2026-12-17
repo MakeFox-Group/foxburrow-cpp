@@ -109,7 +109,14 @@ std::vector<const Shape*> tensor_shapes(const RuleCall& call) {
     return shapes;
 }
 
-bool inplace_name(std::string_view op) { return !op.empty() && op.back() == '_'; }
+// (a trailing underscore, but a Python dunder only as __i...__: aten::__and__ makes a new tensor,
+//  aten::__iand__ writes self)
+bool inplace_name(std::string_view op) {
+    if (op.empty() || op.back() != '_') return false;
+    const auto name = op.substr(op.rfind(':') == std::string_view::npos ? 0 : op.rfind(':') + 1);
+    if (name.size() > 4 && name.starts_with("__") && name.ends_with("__")) return name[2] == 'i';
+    return true;
+}
 
 // An out-variant (mul.out, sum.IntList_out: RecordFunction names them as the plain operator) returns its `out`
 // argument: the result is that input's own layout (a slice of a destination keeps its strides), never a fresh
@@ -962,12 +969,15 @@ const std::unordered_map<std::string_view, Entry>& table() {
                "aten::mul", "aten::div", "aten::where", "aten::addcmul", "aten::masked_fill", "aten::ne",
                "aten::eq", "aten::gt", "aten::ge", "aten::lt", "aten::le", "aten::logical_and",
                "aten::logical_or", "aten::logical_not", "aten::bitwise_and", "aten::bitwise_or",
-               "aten::bitwise_xor", "aten::bitwise_not", "aten::__and__", "aten::__or__",
+               "aten::bitwise_xor", "aten::bitwise_not", "aten::__and__", "aten::__or__", "aten::__xor__",
+               "aten::bitwise_left_shift", "aten::bitwise_right_shift", "aten::__lshift__", "aten::__rshift__",
                "aten::silu_", "aten::gelu_", "aten::cos_", "aten::rsqrt_", "aten::reciprocal_", "aten::square_",
                "aten::pow_", "aten::add_", "aten::sub_", "aten::mul_", "aten::div_", "aten::clamp_",
                "aten::clamp_min_", "aten::leaky_relu_", "aten::relu_", "aten::addcmul_", "aten::masked_fill_",
                "aten::fill_", "aten::zero_", "aten::normal_", "aten::triu_", "aten::tril_", "aten::nan_to_num_",
-               "aten::bitwise_and_", "aten::bitwise_or_", "aten::__iand__", "aten::__ior__"},
+               "aten::bitwise_and_", "aten::bitwise_or_", "aten::bitwise_xor_", "aten::bitwise_not_",
+               "aten::bitwise_left_shift_", "aten::bitwise_right_shift_", "aten::__iand__", "aten::__ior__",
+               "aten::__ixor__", "aten::__ilshift__", "aten::__irshift__"},
               elementwise);
         ruled({"aten::sum", "aten::mean"}, reduction);
         ruled({"aten::topk"}, topk);

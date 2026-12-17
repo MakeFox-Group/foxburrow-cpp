@@ -143,13 +143,37 @@ Rules for this list (owner, 2026-12-16):
 
 #### B. Keys marked exact-only (each a lost template)
 
-- [ ] **B1** moss_pipeline.cpp:1995 "a MOSS init latent from a source picture". RESEARCH.
-- [ ] **B2** moss_pipeline.cpp:2398 "the MOSS decode's inpaint paste". RESEARCH.
-- [ ] **B3** anima_pipeline.cpp:1104 "an Anima init latent from a source picture". RESEARCH.
+- [x] **B1** moss_pipeline.cpp:1995 "a MOSS init latent from a source picture". WRITTEN f130dbe1.
+- [x] **B2** moss_pipeline.cpp:2398 "the MOSS decode's inpaint paste". WRITTEN 1ff5bdf7 + f130dbe1.
+- [x] **B3** anima_pipeline.cpp:1104 "an Anima init latent from a source picture". WRITTEN f130dbe1.
 - [ ] **B4** anima_pipeline.cpp:1263 "Anima regional prompting". RESEARCH.
-- [ ] **B5** anima_pipeline.cpp:1730 "the Anima decode's inpaint paste". RESEARCH.
-- [ ] **B6** cosmos_dit.cpp:245 "Anima regional cross-attention". RESEARCH.
-- [ ] **B7** pipeline.cpp:2608 "SDXL full-res inpaint paste-back reads the request's size". RESEARCH.
+- [x] **B5** anima_pipeline.cpp:1730 "the Anima decode's inpaint paste". WRITTEN 1ff5bdf7 + f130dbe1.
+- [ ] **B6** cosmos_dit.cpp:245 "Anima regional cross-attention". RESEARCH (with B4).
+- [x] **B7** pipeline.cpp:2608 "SDXL full-res inpaint paste-back reads the request's size". WRITTEN 09912ff0.
+  ROOT CAUSE (B1-B3, B5, B7, one cause): every CPU-prepared picture (source, crop, masks) entered a trace
+  through transfer_prepared_tensor, i.e. `.to(meta)` with plain sizes, and the paste box was plain integers,
+  so nothing followed the symbols. The pictures are all at the stage's canvas (anima_image.cpp transform and
+  prepare_inpaint resize them to it), so their sizes ARE formulas of the latent symbols; only the box (it
+  follows the mask's content) and an own-size picture (an enhance source, a reference) are new sizes.
+  DESIGN: fb::prepared_input(host, device, Shape) (on Meta meta_input at the declared Dims, on a card the
+  declared sizes are checked and transfer_prepared_tensor runs); InpaintBox {x1, y1, height, width} as Dims;
+  the full-res paste-back had THREE copies (SDXL apply_overlay port, MOSS, Anima: duplication found and
+  removed) and is now paste_inpaint_box + blend_inpaint_overlay in inpaint_common; mask_feather and
+  masking_fill are on Dims (their size decisions: the downsample loop, the radius clip and the pyramid's depth
+  are guards; the radius clip pins only the rare picture narrower than the kernel). The families declare the
+  box (and an own-size picture) as symbols: ImageSizeLayout and add_picture_sizes/read_picture_sizes shared by
+  MOSS and Anima, key_prepared_inpaint for SDXL; the prepared image is keyed by structure and layouts when
+  templated. Newly templated ops: MOSS/Anima init latent with a picture, inpaint encode, enhance encode and
+  source, MOSS reference encodes, MOSS/Anima/SDXL decodes with the only-masked paste. SDXL: its sizes are
+  multiples of 8, so the decoded canvas is the request's and the old scale-and-clamp of the box was the
+  identity (the box lies inside the canvas by crop_region/expand_region): removed.
+  Prior art (research): Forge/A1111 apply_overlay (processing.py) is the reference behaviour, kept bit for
+  bit (same interpolation, clamps and blend order). No published memory planner treats crop-and-paste boxes
+  symbolically; PyTorch's dynamic shapes would mark the box sizes dynamic and guard on them, which is what the
+  symbols and the slice rule's guards do here.
+- [ ] **B17** (found 12-17) MOSS DiT with reference pictures (image_family_resource_plan.cpp moss_template:
+  `!request.ref_images.empty()` returns no template): each reference latent's sizes as symbols (§7: RH, RW per
+  reference); the reference encodes are templated by f130dbe1.
 - [x] **B8** sdxl_resource_plan.cpp:289 "a non-contiguous SDXL VAE source". WRITTEN cd548994 + b2882fd2.
 - [x] **B9** h3_resource_plan.cpp:149 "a non-contiguous H3 input". WRITTEN cd548994 + b2882fd2.
   RESEARCH (Sources 25): torch.compile meets the same problem for its inputs. ShapeEnv._compute_symbolic_stride

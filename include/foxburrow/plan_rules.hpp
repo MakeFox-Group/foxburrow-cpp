@@ -17,6 +17,8 @@
 #include <string_view>
 #include <vector>
 
+namespace at { struct RecordFunction; }
+
 namespace foxburrow::plan {
 
 struct RuleUnsupported : std::runtime_error {
@@ -42,9 +44,12 @@ public:
     std::vector<c10::IValue> outputs;                 // set before the rule runs
     std::vector<at::Tensor> output_list;              // the output tensors, flattened (lists expanded)
     std::vector<Layout> result;                       // the rule's output: one per output tensor, flattened
-    // Per input, from the operator's schema: an integer-encoded enum (ScalarType, Layout, MemoryFormat), never a
-    // size, so its value never makes a size argument ambiguous (arange(6, dtype=float): kFloat is 6).
-    std::vector<bool> enum_arguments;
+    // The recorded call (set while its rule runs): its schema says which inputs are integer-encoded enums.
+    const at::RecordFunction* record = nullptr;
+    // Input i is an integer-encoded enum (ScalarType, Layout, MemoryFormat) in the operator's schema: never a size,
+    // so its value never makes a size argument ambiguous (arange(6, dtype=float): kFloat is 6). Read only where
+    // an ambiguity is found (the schema is copied out of the record: not per operator).
+    bool enum_argument(std::size_t i) const;
 
     std::size_t input_count() const noexcept { return inputs.size(); }
     bool is_tensor(std::size_t i) const;

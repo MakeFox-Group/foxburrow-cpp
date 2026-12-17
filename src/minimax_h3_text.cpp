@@ -588,7 +588,6 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
 // would take its dequant-to-bf16 branch, which is both ~4x the PCIe bytes and
 // wrong for a full_precision_matrix_mult checkpoint.
 void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
-                                                  const std::filesystem::path& path,
                                                   torch::Device device,
                                                   c10::ScalarType dtype,
                                                   int prefetch_depth,
@@ -607,11 +606,10 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
     // THE HOST MASTER IS THE SOURCE. It is built from the FILE (capture_file_to_
     // host over "model.layers."), not captured from this module -- which is why
     // the old "no host master, structurally" note here was wrong: `layers.*`
-    // being CPU-empty only rules out a MODULE capture. The path is kept as the
-    // fallback that re-opens per layer if the master is ever absent. Nothing
-    // pins the file: it dies when the pipeline's loader returns.
+    // being CPU-empty only rules out a MODULE capture. It is the only source:
+    // nothing pins the file, which dies when the pipeline's loader returns.
+    if (!stream_host) throw std::logic_error("H3 text streaming requires its host master");
     src.host              = std::move(stream_host);
-    src.file              = path;
     src.device            = device;
     src.dtype             = dtype;
     src.prefetch_depth    = prefetch_depth;
@@ -738,7 +736,7 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
     // is also the fastest thing available, because a once-per-job encoder is
     // entirely weight-bandwidth bound and this moves ~4.5 bits per parameter
     // against dequant-then-cuBLAS's ~36.
-    if (stream) load_llm_streaming(f, path, device, dtype, prefetch_depth, std::move(stream_host));
+    if (stream) load_llm_streaming(f, device, dtype, prefetch_depth, std::move(stream_host));
     else        load_llm_resident(f, device, dtype);
     if (declared_layout) {
         const auto actual = h3_text_resident_layout(*this);

@@ -10,7 +10,6 @@
 #include <mutex>
 #include <torch/torch.h>
 
-
 #include <functional>
 #include <memory>
 #include <optional>

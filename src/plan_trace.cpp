@@ -4,6 +4,7 @@
 #include "foxburrow/plan_rules.hpp"
 
 #include <ATen/ATen.h>
+#include <ATen/core/function_schema.h>
 #include <ATen/record_function.h>
 #include <c10/core/TensorImpl.h>
 #include <c10/core/UndefinedTensorImpl.h>
@@ -287,17 +288,7 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
         state->fail(std::string("operator ") + function.name() + " has no shape rule");
     if (frame.kind == FrameKind::Owner && trace && touches_meta) {
         RuleCall call(function.name(), *trace, std::move(frame.inputs), std::move(frame.input_layouts));
-        if (const auto schema = function.operator_schema()) {
-            const auto& arguments = schema->arguments();
-            call.enum_arguments.assign(call.inputs.size(), false);
-            for (std::size_t i = 0; i < arguments.size() && i < call.inputs.size(); ++i) {
-                auto type = arguments[i].type();
-                if (const auto optional = type->cast<c10::OptionalType>()) type = optional->getElementType();
-                const auto kind = type->kind();
-                call.enum_arguments[i] = kind == c10::TypeKind::ScalarTypeType
-                    || kind == c10::TypeKind::LayoutType || kind == c10::TypeKind::MemoryFormatType;
-            }
-        }
+        call.record = &function;
         const auto outputs = function.outputs();
         call.outputs.assign(outputs.begin(), outputs.end());
         for (const auto& v : call.outputs) flatten_tensors(v, call.output_list);
@@ -824,8 +815,7 @@ Dim RuleCall::dim_argument(std::size_t i) {
     for (auto it = stashed_dims.begin(); it != stashed_dims.end(); ++it) {
         if (it->op != op || it->position >= 0 || it->dim.traced_value() != value) continue;
         for (std::size_t j = 0; j < inputs.size(); ++j)
-            if (j != i && inputs[j].isInt() && inputs[j].toInt() == value
-                && !(j < enum_arguments.size() && enum_arguments[j]))
+            if (j != i && inputs[j].isInt() && inputs[j].toInt() == value && !enum_argument(j))
                 throw RuleUnsupported("two integer arguments with the value of one stashed size");
         for (auto other = std::next(it); other != stashed_dims.end(); ++other)
             if (other->op == op && other->position < 0 && other->dim.traced_value() == value &&
@@ -836,6 +826,19 @@ Dim RuleCall::dim_argument(std::size_t i) {
         return d;
     }
     return Dim(value);
+}
+
+bool RuleCall::enum_argument(std::size_t i) const {
+    if (!record) return false;
+    const auto schema = record->operator_schema();
+    // (a call recorded with hand-built inputs under an operator's name may not line up with its schema: then no
+    // argument is taken for an enum, the conservative answer)
+    if (!schema || schema->arguments().size() != inputs.size() || i >= inputs.size()) return false;
+    auto type = schema->arguments()[i].type();
+    if (const auto optional = type->cast<c10::OptionalType>()) type = optional->getElementType();
+    const auto kind = type->kind();
+    return kind == c10::TypeKind::ScalarTypeType || kind == c10::TypeKind::LayoutType
+        || kind == c10::TypeKind::MemoryFormatType;
 }
 
 const std::vector<at::Tensor>& RuleCall::output_tensors() const { return output_list; }

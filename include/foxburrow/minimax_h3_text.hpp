@@ -239,7 +239,7 @@ private:
     // Arms per-forward streaming of the 50 decoder layers instead. Leaves the
     // layer parameters CPU-empty and hands Qwen3Model a streaming source; the
     // BlockPrefetcher in encode_embeds_mrope does the rest.
-    void load_llm_streaming(const WeightSource& f, const std::filesystem::path& path,
+    void load_llm_streaming(const WeightSource& f,
                             torch::Device device, c10::ScalarType dtype, int prefetch_depth,
                             std::shared_ptr<const Weights> stream_host);
 

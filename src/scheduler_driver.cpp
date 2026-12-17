@@ -1430,6 +1430,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
     }
     bool again = false;
     for (auto& [id, build] : plan_builds_) {
+        // (a card back to take it, waited for or built: a later hold is said again)
+        if (!build.cards.empty()) build.held_for_refusing_noted = false;
         if (!waits_for(id, build)) {
             // Every replay of the stage has ended. It is placed on the cards
             // that were replayed; with every card given up it has none.
@@ -1469,8 +1471,6 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
             }
             continue;
         }
-        // (a card back to take it: a later hold is said again)
-        if (!build.cards.empty()) build.held_for_refusing_noted = false;
         // A replay that threw is asked again by the next pass, and the stage
         // is not placed without it. With none of its replays still running,
         // nothing else would bring that pass about.

@@ -757,9 +757,8 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
        .flag("prefetch_forced", runtime_tuning().prefetch_depth_override > 0);
     // The sampling loop's structure: the sampler and schedule pick the sigmas (their count is the loop's), the
     // feature cache its rails. The step count is a SYMBOL where the step loop's passes follow only their
-    // places from the loop's ends (the first steps' warm-up in its head, the zero last sigma in its tail,
-    // DeepCache's alternation an exact loop, which a template answers at its one count): one template for
-    // every step count. It stays a key field where a pass's behaviour follows the step count itself: a
+    // places from the loop's ends (the first steps' warm-up in its head, the zero last sigma in its tail):
+    // one template for every step count. It stays a key field where a pass's behaviour follows the step count itself: a
     // scheduled prompt's switch step, img2img's and the hires pass's truncated schedule, DDIM's own
     // discretisation (its pass count is not the step count), DeepCache (its refresh steps, step % interval,
     // may fall in a short trace's head or tail and fit a false middle; and an exact loop answers one count

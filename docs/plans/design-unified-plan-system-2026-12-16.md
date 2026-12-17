@@ -680,10 +680,12 @@ Rules for this list (owner, 2026-12-16):
   declares "steps" a symbol (plan_request.size) and binds "sampler_steps" to it in its trace, except where a
   pass's behaviour follows the step count itself: the hires pass and img2img (a truncated schedule), a
   scheduled or composable prompt (its switch step), DDIM (its own discretisation: range(0, 1000, 1000 //
-  steps) gives a pass count that is not the step count). The cohort's base pass alike. What keeps it sound:
-  passes whose behaviour follows their place from the loop's start or end fall in its head or tail (decide()
-  proves them per trace; UniPC's warm-up orders and lower_order_final ramp are both); a pattern inside the
-  middle (DeepCache) makes the loop exact, whose count_lo = count_hi pins the template to the traced count;
+  steps) gives a pass count that is not the step count), and (AUDIT 28) DeepCache, the SDE samplers and the
+  INI's always-stream. The cohort's base pass alike (its fusion gate already requires Euler A, no DeepCache,
+  no img2img, no advanced prompt, no streaming). What keeps it sound: passes whose behaviour follows their
+  place from the loop's start or end fall in its head or tail (decide() proves them per trace; UniPC's
+  warm-up orders and lower_order_final ramp are both); a step pattern inside the middle is kept out of the
+  symbol (DeepCache keeps steps a key field);
   R3 verifies 8 step counts and the asked count inside the verified range before a template answers alone.
   Sigmas live on the CPU (build_sigmas_for_sampler(..., kCPU)), so no device allocation follows the count.
   Kept as key fields, with the reason: MOSS (its CFG interval guides a fraction band of the steps, which

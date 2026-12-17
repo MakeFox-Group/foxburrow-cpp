@@ -465,7 +465,7 @@ torch::Tensor sample_euler(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     // Hoist the whole sigma trajectory to a CPU/double tensor ONCE so each
     // per-step scalar read is a host-side index (no GPU→CPU sync). Identical
     // double values to sigmas[i].item<double>(); only the sync timing changes.
@@ -507,7 +507,7 @@ torch::Tensor sample_euler_ancestral(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     // (the step loop: a plan repeat, see "Step loops" above)
@@ -542,7 +542,7 @@ torch::Tensor sample_euler_ancestral_rf(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
     // (the step loop: a plan repeat, see "Step loops" above)
@@ -588,7 +588,7 @@ torch::Tensor sample_er_sde_rf(
 {
     auto x = x_init.clone();
     const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     std::vector<double> s(N + 1);
     for (int64_t i = 0; i <= N; ++i) s[i] = sig_cpu[i].item<double>();
@@ -658,7 +658,7 @@ torch::Tensor sample_lcm_rf(
     at::Generator* generator)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     // (the step loop: a plan repeat, see "Step loops" above)
     fb::plan_repeat("sampler_steps", plan::Dim(N), [&](std::int64_t i) {
@@ -689,7 +689,7 @@ torch::Tensor sample_heun(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
@@ -744,7 +744,7 @@ torch::Tensor sample_dpmpp_2m(
     const DenoiseFn& denoise)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     torch::Tensor old_denoised;
@@ -803,7 +803,7 @@ torch::Tensor sample_dpmpp_2m_sde(
     BrownianNoiseSampler noise_sampler)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     torch::Tensor old_denoised;
@@ -883,7 +883,7 @@ torch::Tensor sample_dpmpp_sde(
     BrownianNoiseSampler noise_sampler)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     constexpr double r = 0.5;
@@ -957,7 +957,7 @@ torch::Tensor sample_dpmpp_2s_ancestral(
     double s_noise)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     // (the step loop: a plan repeat, see "Step loops" above)
@@ -1062,7 +1062,7 @@ torch::Tensor sample_unipc(
     const bool lower_order_final = true;
 
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)        // number of steps
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)        // number of steps
     if (N <= 0) return x;
 
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
@@ -1246,7 +1246,7 @@ torch::Tensor sample_ddim(
     double eta)
 {
     auto x = x_init.clone();
-    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a key field or a symbol, PlanRepeatCount)        // = number of DDIM iterations
+    const int64_t N = fb::raw_size(sigmas, 0) - 1;   // (the step count: a symbol where the family binds it, sdxl_resource_plan.cpp steps_symbol; else a key field)        // = number of DDIM iterations
     // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     // (the step loop: a plan repeat, see "Step loops" above)

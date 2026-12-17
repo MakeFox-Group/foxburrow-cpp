@@ -609,6 +609,39 @@ Rules for this list (owner, 2026-12-16):
   (6eb5bc2b, before the report); the largest grid's tie broken by its rows-then-columns rank, so the seat's
   first-forward picture is the old one whatever the visit order. Kept: preparation of variants that did not
   apply is reported with the answering call's (one sample a plan_stage call).
+  ROUND 34 (12-17, build 38): SDXL denoise_base answered p99 8.24 ms (n=6), every other op under the bar. The
+  over-bar key: 1216x832, DPM++ 2M Karras, 30 steps (eval_ms 5.7 on the 5080, 8.2 on the 5090); the other
+  denoise_base keys 0.9-1.6 ms. Offline (tools/plan_eval_bench on the 10 stored denoise_base templates, warm):
+  DPM++ 2M 2.9 ms, 86,341 replay operations against Euler A's 22,267 at 50 steps. DIAGNOSED with plan_eval_bench
+  --loops (new: each loop's count at the evaluated binding, head, middle, tail, reach) and a settle trace: the
+  step loop compiled with a middle (head 2, tail 1) but the replay never skipped it: from the first middle pass
+  the graph pool's best fit alternated between two slots of different sizes, live bytes 5.3 / 10.2 MB in turn
+  (charged bytes are the slot's), so no two consecutive passes had the same shape and all 30 steps replayed
+  (1,080 inner passes skipped = 30 steps x 36: every step's inner loops, the step loop itself never).
+  FIXED (66db5a80, DECISION PERIODIC SETTLE): the settle test looks for the shortest period P <= 4
+  (kSettlePeriods) the last passes repeat with: each of the last period's passes the same shape as the pass a
+  period before it, with the same, non-negative rise over each of the last two periods; whole periods are
+  skipped (the rest, under one period, run), instances moved by r (a multiple of P keeps every phase), kept
+  instances copied from the last period's pass of the same phase, nonzero by a period's sum, the sims by a
+  period's rise, new slots a period's in pass order, the peak the highest phase's risen. The window is
+  max(3P, reach + 3P - 1) (P = 1: the old max(3, reach + 2), so period-1 loops are unchanged). This is the
+  software-pipelining steady state with a kernel of more than one iteration: a value whose lifetime exceeds one
+  iteration ping-pongs between buffers, and the steady state repeats every k iterations (Lam, "Software
+  pipelining: an effective scheduling technique for VLIW machines", PLDI 1988, modulo variable expansion; Rau,
+  "Iterative modulo scheduling", MICRO-27 1994, https://dx.doi.org/10.1145/192724.192731: prologue, a kernel
+  repeated in steady state, epilogue); circuit simulators skip a detected periodic steady state by whole
+  periods only (US 7219047, "Simulation with convergence-detection skip-ahead"), as here. Result: DPM++ 2M
+  33,301 operations, 1.3 ms warm, 1.5 ms with caches flushed; Heun (hires) 1.9 -> 1.3 ms; every SDXL
+  denoise_base template under 1.6 ms cold.
+  ALSO FOUND by the new step-loop check (7f7f77fc): UniPC's step loop had never compiled with a middle: its head
+  is its warm-up (order 3: 2 steps) plus its history's reach (3), 5 passes, over decide()'s limit of 4, so a
+  40-step UniPC template replayed all 40 steps (1,761 operations against 381 at 10). decide() now allows a head
+  of up to 8 (12 with the tail; tail still at most 4): UniPC head 5, tail 2, 289 operations at 10 and 40 steps.
+  CHECK (tools/plan_rules_check, "step loops"): every sampler and a ping-pong loop (period 2 by construction)
+  traced on Meta into a graph pool at 10 and 40 steps; the replay's operations must not grow past 1.5x, and the
+  skipping replay's plan must equal the trace that ran every pass exactly (compare_plans with 0 bytes over;
+  a mutated skip, nonzero short by a period, fails it). All pass. To verify live: the next glucose round's
+  denoise_base p99 at DPM++ 2M.
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:
@@ -783,7 +816,7 @@ Rules for this list (owner, 2026-12-16):
   watches the Meta pool, not a sampler's CPU state such as a cache rail's counter, so skipping steps in the
   recording is not proven sound; a recording's cost is unchanged), and the template compiler's decide()
   proves the middle: the first and last steps' branches (churn band, the zero last sigma, a multistep
-  sampler's warm-up) fall in the head and tail (at most 4 each), and steps that never repeat (DeepCache's
+  sampler's warm-up) fall in the head and tail (head at most 8 since 7f7f77fc: warm-up plus history reach; tail at most 4), and steps that never repeat (DeepCache's
   alternating passes) compile exact, every pass its own body, as before. The replay then runs the head, two
   middle passes and the tail and extrapolates the settled middle (same_shape/same_rise), so a 30-step
   template replays about 10 steps. This is loop peeling as tracing JITs do it: a peeled first iteration,
@@ -799,7 +832,7 @@ Rules for this list (owner, 2026-12-16):
   AUDIT 24 (57ec2438): no HIGH. LOW fixed: three step loops were left flat: UniPC's (sampler.cpp; steps
   from 1, a history of up to three model outputs), LTX's own (ltx_pipeline.cpp, FBCache's step set per
   pass) and H3's hand-written Euler / RES 2M (minimax_h3_pipeline.cpp): now repeats alike, so every
-  sampler step loop in the engine is one. Correction: a 30-step template replays the head (at most 4), two
+  sampler step loop in the engine is one. Correction: a 30-step template replays the head (at most 8 since 7f7f77fc), two
   middle passes and the tail (at most 4): 4-10 passes. Watched: inner repeats nested in a step loop share
   one structural position, so a pin on one step's inner loop pins it for every step (a pinned Kept loop is
   exact; only a pinned loop with skipped passes is refused, and only InPlace loops skip).
@@ -807,7 +840,7 @@ Rules for this list (owner, 2026-12-16):
   (generate_batch_no_decode, traced by the cohort plan) was still flat: now a repeat. The "every step loop"
   claim now holds for every family on templates; Flux2 (not a plan family) and the trainer's preview
   samplers keep plain loops. Wording corrected: plan_repeat's Kept kind never skips a pass; the saving is
-  the template's (decide() stores the alike middle once; the replay runs the head, at most 4, two middle
+  the template's (decide() stores the alike middle once; the replay runs the head, at most 8 since 7f7f77fc, two (or 3P at period P) middle
   passes, and the tail, at most 4); the eleven copies of that explanation in sampler.cpp became one
   ("Step loops"), the other loops pointing to it.
   AUDIT 26 (8999572e, the audit-25 fix): no HIGH/MEDIUM; LOW fixed: "Step loops" said the replay runs the
@@ -1554,7 +1587,7 @@ Rules for this list (owner, 2026-12-16):
 - [x] ~~**E5** glucose SIGTERM hung for the full 600 s stop timeout~~ both causes fixed (a56eafcd traces skip
   settled passes; placement no longer asks a lane another job reserves), recorded at 12-16 18:36.
 
-- [ ] **E6** Tiled VAE and upscaler plans keyed per size (found by round 32, 2026-12-17). Every tiled
+- [x] **E6** (verified round 34, 12-17) Tiled VAE and upscaler plans keyed per size (found by round 32, 2026-12-17). Every tiled
   candidate is its own key (the tile edge and the batch are structure, key fields: §11), and the shrinking
   fallback offered each size its own edges (the longer side halved: 76, 38, 19, 9 at 1216 px), so a new size
   shared almost none of its keys: glucose round 32's 4 SDXL jobs made 224 vae_decode traces, 177 of them new
@@ -1592,6 +1625,11 @@ Rules for this list (owner, 2026-12-16):
   rung reaches the side (100 at 120 becomes 128, a single tile): the coarser candidate set is the intent.
   To verify: round 34 (round 32's SDXL jobs and two more sizes), its vae_decode "no variant yet" count against
   round 32's.
+  VERIFIED (round 34, build 38 = c2bd37de, glucose idle, 12-17): 6/6 jobs passed, 0 errors, 0 discards;
+  vae_decode answered from templates 106 times (round 32: 21) with two sizes round 32 never ran (1216x832,
+  1024x1536). The vae_decode keys on disk (197) split by structure the key carries on purpose per (card, tile,
+  batch): the hires flag, the local flag and the source strides on the 5090; the count is bounded by the ladder
+  and no longer grows with sizes.
 
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420

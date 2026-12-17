@@ -1703,11 +1703,29 @@ bool SchedulerDriver::seat_tagger(Gpu& card, std::shared_ptr<ModelBase> prepared
     const bool hold_only = card.tagger_load_deferred();
     // THE RESERVATION IS TAKEN HERE, on the calling thread, before anything
     // else is placed: with the size of the card's last seating when there was
-    // one (nothing is read for it), else worked out from the tagger's source.
+    // one (nothing is read for it), else worked out from the tagger's source
+    // first (on the tagger lane's thread once the scheduler runs, below).
     auto budget = card.tagger_seat_size();
     bool sized = budget.total() != 0;
     if (!sized && hold_only) budget = card.tagger_last_size();
     if (!budget.total()) {
+        if (!done) {
+            // SIZED ON THE TAGGER LANE'S OWN THREAD, never on the scheduler's: the sweep plans every token grid
+            // a picture can make (seconds). The seat stays due meanwhile, so the card starts nothing else
+            // (Gpu::try_claim_stage), and the pass this task wakes claims it at the size found.
+            if (runner == tagger_runners_.end() || !lane) return false;
+            busy->store(true, std::memory_order_release);
+            const bool posted = runner->second->run_task([this, &card, prepared, busy]() mutable {
+                if (const auto worked_out = size_tagger_seat(card, prepared)) card.note_tagger_size(*worked_out);
+                else card.defer_tagger_seat();
+                prepared.reset();
+                busy->store(false, std::memory_order_release);
+                wake();
+            });
+            if (!posted) busy->store(false, std::memory_order_release);
+            return false;
+        }
+        // (at startup, before the scheduler runs: sized here, and the cards' loads then run side by side)
         const auto worked_out = size_tagger_seat(card, prepared);
         if (!worked_out) {
             card.defer_tagger_seat();
@@ -1931,12 +1949,19 @@ void SchedulerDriver::reconcile_taggers() {
             if (!card.tagger_load_due()) continue;
             auto load_held = lane->hold();
             std::shared_ptr<ModelBase> prepared;
-            const auto sized = size_tagger_seat(card, prepared);
-            if (!sized) {
+            try {
+                prepared = global_tagger_cache().prepare(card.tagger_model());
+            } catch (const std::exception& error) {
+                spdlog::error("[tagger] cuda={} tagger '{}' cannot be read ({}); tried again in a while",
+                              card.cuda_index(), card.tagger_model(), error.what());
                 card.defer_tagger_load();
                 continue;
             }
-            switch (card.keep_tagger_seat(*sized)) {
+            // (whether the tagger's file is still what the held seat was sized for: its source's digest
+            // against the seat's, never a sweep of every token grid on this thread to compare sizes)
+            const auto sized = tagger_seat_sized_for(card, *prepared)
+                ? card.tagger_last_size() : fb::VmmSpace::ExecutionBudget{};
+            switch (card.keep_tagger_seat(sized)) {
             case Gpu::TaggerSeatCheck::Keep:
                 (void)load_tagger(card, std::move(prepared), {}, std::move(load_held));
                 break;

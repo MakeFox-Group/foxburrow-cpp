@@ -2082,6 +2082,16 @@ fb::VmmSpace::ExecutionBudget Gpu::tagger_last_size() const {
     return tagger_room_;
 }
 
+void Gpu::note_tagger_size(fb::VmmSpace::ExecutionBudget sized) {
+    auto* space = arena();
+    if (!space) return;
+    // (in whole granules, as the seat holds it: see claim_tagger_seat)
+    for (auto& bytes : sized.bytes) bytes = space->external_allocation_size(bytes);
+    std::lock_guard lk(stage_claim_mu_);
+    tagger_room_ = sized;
+    tagger_room_stale_ = false;
+}
+
 Gpu::TaggerSeatCheck Gpu::keep_tagger_seat(fb::VmmSpace::ExecutionBudget sized) {
     auto* space = arena();
     if (!space) return TaggerSeatCheck::No;

@@ -361,6 +361,9 @@ public:
     // the next load (tagger_seat_size is nothing then). Nothing before the
     // first sizing.
     [[nodiscard]] fb::VmmSpace::ExecutionBudget tagger_last_size() const;
+    // The seat's size as worked out off the scheduler's thread (SchedulerDriver::seat_tagger): the next
+    // pass claims the seat at it.
+    void note_tagger_size(fb::VmmSpace::ExecutionBudget sized);
     // Ready or Claimed -> Leaving, when the tagger is withheld and no tag job
     // is left on it. The caller then unloads it on the tagger lane's thread:
     // also from a seat that holds no loaded tagger (its load failed), since

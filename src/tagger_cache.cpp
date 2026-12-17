@@ -843,6 +843,12 @@ std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card) {
     return found == seats.end() ? nullptr : found->second.plan;
 }
 
+bool tagger_seat_sized_for(const Gpu& card, const ModelBase& prepared) {
+    std::lock_guard lock(seat_mutex);
+    const auto found = seats.find(card.cuda_index());
+    return found != seats.end() && found->second.source == prepared.key().hash.digest.hex();
+}
+
 void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     c10::cuda::CUDAStream stream) {
     const auto execution = card.tagger_execution();

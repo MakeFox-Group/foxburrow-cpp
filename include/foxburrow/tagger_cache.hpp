@@ -170,6 +170,10 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
 // (Gpu::claim_tag_stage commits it only while that seat is Ready with the
 // stage's tagger); null before any seat is sized.
 std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card);
+// Whether the card's last seat was sized for this tagger source (its payload
+// digest): a held seat is kept for a source that has not changed, without
+// sizing it again.
+bool tagger_seat_sized_for(const Gpu& card, const ModelBase& prepared);
 // Loads the tagger into the reservation the card has claimed
 // (Gpu::claim_tagger_seat) and runs one forward of the largest input on
 // `stream` (the picture whose plan tagger_seat_budget found to hold the most

@@ -532,6 +532,13 @@ Rules for this list (owner, 2026-12-16):
   p99 0.55, tagger p99 0.09. The 2 ms bar is met by MOSS, the VAEs and the tagger, not by the SDXL UNet or
   Anima. NEXT: a profile of the replay under target_eval (perf, 9,999 Hz) to find where its time goes
   before changing it.
+  PROFILE 1 (perf -F 9999 over the daemon, target_eval again, 166K samples): the repeat run's SDXL
+  evaluations were memo answers (denoise_base +1), so the replay was barely sampled (VAE decode's 275
+  evaluations: about 150 samples, 15 ms). It found instead store::encode_variant at 2,303 samples (230
+  ms of the writer thread): a key is saved again at every verification it gains, and every save re-encoded
+  every variant. FIXED (written): the writer encodes a variant once (variants are immutable after compile;
+  a cache by address, checked by weak_ptr, pruned of dead variants). PROFILE 2 runs 16 unseen SDXL sizes
+  so the UNet's replay is what is sampled.
 
 #### B. Keys marked exact-only (each a lost template)
 

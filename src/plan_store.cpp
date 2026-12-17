@@ -19,10 +19,12 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace foxburrow::plan::store {
 
@@ -211,6 +213,23 @@ WriterState& writer_state() {
     return *state;
 }
 
+// A variant's encoding, made once: a variant never changes after it is compiled, but its key is saved again
+// at every verification it gains (R3's seen values), and re-encoding every variant each time was 230 ms of
+// the writer's CPU over 16 SDXL jobs (perf, glucose 12-17). Only the writer thread calls this. An entry
+// whose variant is gone is pruned when the cache outgrows twice what it held after the last prune.
+const std::string& encoded(const std::shared_ptr<const PlanVariant>& v) {
+    static std::unordered_map<const PlanVariant*, std::pair<std::weak_ptr<const PlanVariant>, std::string>> cache;
+    static std::size_t prune_at = 64;
+    if (const auto it = cache.find(v.get()); it != cache.end() && it->second.first.lock() == v) return it->second.second;
+    if (cache.size() >= prune_at) {
+        std::erase_if(cache, [](const auto& e) { return e.second.first.expired(); });
+        prune_at = std::max<std::size_t>(64, cache.size() * 2);
+    }
+    auto& slot = cache[v.get()];   // (a freed variant's address reused: replaced here)
+    slot = {v, encode_variant(*v)};
+    return slot.second;
+}
+
 void write_now(const std::string& key, const StoredKey& state) {
     std::filesystem::path dir;
     {
@@ -230,7 +249,7 @@ void write_now(const std::string& key, const StoredKey& state) {
     }
     w.u64(kept.size());
     for (const auto* v : kept) {
-        w.str(encode_variant(*v->variant));
+        w.str(encoded(v->variant));
         w.list(v->division_seen, [&](std::uint8_t b) { w.u64(b); });
         w.list(v->class_seen, [&](std::uint8_t b) { w.u64(b); });
         w.u64(v->verified.size());

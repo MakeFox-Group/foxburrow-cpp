@@ -577,8 +577,8 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
                   references ? &references->blocks[index] : nullptr, nullptr);
         first_block = false;
     };
-    const auto run_blocks = [&](std::size_t begin, std::size_t end) {
-        run_blocks(streamed_blocks_.get(), begin, end, block_forward);
+    const auto run_range = [&](std::size_t begin, std::size_t end) {
+        foxburrow::run_blocks(streamed_blocks_.get(), begin, end, block_forward);
     };
     auto* fb = current_fbcache();
     if (fb && fb->active && layers->size() > 1) {
@@ -587,16 +587,16 @@ torch::Tensor MossDiTImpl::forward(const torch::Tensor& x, double timestep, cons
         // or forecast from the steps that were. The residual is updated in
         // place here, so each point of it that is compared is a copy.
         const auto before = residual.clone();
-        run_blocks(0, 1);
+        run_range(0, 1);
         if (fb->decide_skip(residual - before)) {
             residual.add_(fb->cur().forecast(fb->step, fb->taylor_order));
         } else {
             const auto after_first = residual.clone();
-            run_blocks(1, layers->size());
+            run_range(1, layers->size());
             fb->cur().push_computed(residual - after_first, fb->step, fb->taylor_order);
         }
     } else {
-        run_blocks(0, layers->size());
+        run_range(0, layers->size());
     }
 
     auto normed = moss::rms_norm_modulate(fb::narrow(residual, 0, 0, grid).contiguous(), final_norm_video->weight,

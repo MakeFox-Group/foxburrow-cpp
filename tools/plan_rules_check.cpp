@@ -648,7 +648,12 @@ int main(int argc, char** argv) {
                     return nullptr;
                 },
                 [](const at::RecordFunction& f, at::ObserverContext*) {
-                    std::printf("  end   %s outputs %zu\n", f.name(), f.outputs().size());
+                    std::string ranks;
+                    for (const auto& v : f.inputs())
+                        ranks += v.isTensor() ? " in" + c10::str(v.toTensor().sizes()) : std::string(" in-");
+                    for (const auto& v : f.outputs())
+                        ranks += v.isTensor() ? " out" + c10::str(v.toTensor().sizes()) : std::string(" out-");
+                    std::printf("  end   %s outputs %zu%s\n", f.name(), f.outputs().size(), ranks.c_str());
                 })
                 .scopes({at::RecordScope::FUNCTION})
                 .needsInputs(true)

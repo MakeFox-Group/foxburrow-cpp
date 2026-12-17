@@ -172,7 +172,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
         const int minimum = encode ? 8 : 1;
         for (const int tile : tile_ladder(std::max(width, height) / 8, minimum)) tiles.push_back(tile);
         if (tiles.back() != minimum) tiles.push_back(minimum);
-        // Halving alone misses the edges at which a whole tile row/column
+        // The ladder alone misses the edges at which a whole tile row/column
         // disappears. For a 256-latent axis with overlap 8, edge 128 still
         // needs three tiles; 136 needs two, while 96 retains three with less
         // work. Sample a logarithmic grid-count ladder (2,3,4,6,...) on both

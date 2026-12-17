@@ -1464,6 +1464,7 @@ Rules for this list (owner, 2026-12-16):
   halvings stop at tile_pad (1 px when the pad is 0). Behaviour: a card on which only a tile smaller than
   the halo would fit no longer takes that upscale (told to the owner).
   VERIFIED (12-17): round 26 planned the upscaler (family=upscale op=rrdb, 4 plans) with halvings stopping at tile_pad; 0 errors.
+  (Since E5 the ladder is tile_ladder's powers of two, stopping at the power of two at or above tile_pad.)
 - [x] **D8** The tagger seat sweep costs about 2 s per seat sizing. Finding: the cost was on the scheduler
   thread: each load retry of an empty-held seat swept again only to notice a changed file by size, and a
   stale seat was sized in seat_tagger on that thread. WRITTEN 11780f63: the retry compares the source's
@@ -1571,7 +1572,12 @@ Rules for this list (owner, 2026-12-16):
   inside the halo's own argument). The symbolic tile (one key per batch and card, the tile a symbol: TileAxis
   over Dims, ceildiv by an expression, which ExprPool supports) is the further step; not taken now because the
   key count is already a small fixed set and the feather masks read the tile length as a number
-  (make_feather_1d). To verify: the next round's vae_decode "no variant yet" count against round 32's.
+  (make_feather_1d). AUDIT 55 (Sonnet) fixed: the ladder's top is the largest power of two strictly below the
+  side (at least half of it: the families without SDXL's breakpoints keep a two-tiles-a-side option, which
+  starting at a power of two at most half the side lost, e.g. 128 at a 152 side where 76 was offered); the
+  minimum is rounded up to a power of two before the empty check (an RRDB pad of 10 left a 20-31 px input no
+  tiled candidate); stale comments. To verify: the next round's vae_decode "no variant yet" count against
+  round 32's.
 ## Open questions (each answered here, with its measurement, as it is settled)
 Asked of the whole traces in logs/plan_traces (Glucose, 2026-12-16): 610 files, the plan-paths test's 420
 (run acc2627a), the coverage run's 53 (e09c9c3c) and the video coverage run's 137 (6ea2e3a1). `qa`, `qsim`,
@@ -2432,7 +2438,7 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     upsamples by fb::interpolate to twice the size, the crop by fb::narrow). Forwards counted by
     fb::count_forwards.
   - The upscaler's sizes: height and width symbols (modulus the unshuffle factor), batch a key count. Its
-    tile candidates (the longer side halved, or the override) and each candidate's tile-batch halvings are
+    tile candidates (tile_ladder's powers of two, or the override; E5) and each candidate's tile-batch halvings are
     structure: keyed as lists, computed from the request's sizes outside the trace.
 - DONE (12-16) upscaler templated (the DESIGN entry above, acc62941 and f9b25151): ModelPlanSize and
   ModelPlanBuilder; the four exact standalone builders wrap their plans in drafts_of; the upscaler's plan is

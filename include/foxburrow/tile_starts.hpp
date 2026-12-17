@@ -32,17 +32,19 @@ inline std::vector<std::int64_t> tile_starts(std::int64_t extent, std::int64_t t
 }
 
 // The tile edges a tiled pass tries after its untiled form, the shrinking fallback of every tiled VAE and
-// upscaler plan: the powers of two from the largest at most half the longest side down to the smallest at
-// least `minimum` (none when half the side is below it). Powers of two, never the side halved: halved edges
+// upscaler plan: the powers of two from the largest strictly below the longest side (at least half of it, so
+// two tiles a side are always offered) down to `minimum` rounded up to a power of two; none when that is not
+// below the side. Powers of two, never the side halved: halved edges
 // are each size's own (76, 38, 19 at a 152 side), so every size keyed its own (tile, batch) plans and none was
 // shared (glucose round 32, 2026-12-17: 177 of 224 SDXL decode traces were new keys); one small set serves
 // every size, as the fixed tile ladders of ComfyUI's VAEDecodeTiled (32 px steps) and Tiled VAE (per card) do.
 inline std::vector<int> tile_ladder(std::int64_t longest, std::int64_t minimum) {
     std::vector<int> out;
-    const std::int64_t floor = std::max<std::int64_t>(1, minimum);
-    if (longest / 2 < floor) return out;
+    std::int64_t floor = 1;
+    while (floor < minimum) floor *= 2;
     std::int64_t top = 1;
-    while (top * 2 <= longest / 2) top *= 2;
+    while (top * 2 < longest) top *= 2;
+    if (top >= longest) return out;   // (a side of 1 or less)
     for (std::int64_t tile = top; tile >= floor; tile /= 2) out.push_back(static_cast<int>(tile));
     return out;
 }

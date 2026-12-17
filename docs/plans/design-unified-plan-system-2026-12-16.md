@@ -169,6 +169,10 @@ Rules for this list (owner, 2026-12-16):
   reserved there. Verified after the build: no "not plannable yet" on reserved cards.
 - [ ] **D3** ask and placement can disagree about a card within one tick: one extra pass. Removed by D2 (the ask
   no longer reads the reservations that change within the tick). WRITTEN 4fbd04d2.
+  AUDIT of 4fbd04d2 (2 MEDIUM, 4 LOW) fixed in 2788d8d9: refusing cards' builds are BACKGROUND builds. The
+  gate waits only for accepting cards. Background throws never give a card up and are re-asked when the
+  card accepts. Builds are queued behind the ordinary ones and held while a training segment captures.
+  rebuild_plan and composite builds respect refusal.
 - [ ] **D4** Composite give-up warning repeats once per job end; a key that moves faster than its build gets about
   one build per job end. WRITTEN 17968b54: said once per key until read (repeats at debug). The one build
   per job end is the designed retry (the work changes). The key moving faster than its build is request
@@ -206,7 +210,16 @@ Rules for this list (owner, 2026-12-16):
   wrapper makes the same tensors on Meta and returns before the launch. Templating VDN (B11) belongs to P1's
   H3 step: its window loop's count follows F, a structure guard of the H3 key once H3's sizes are Dims.
   Verified after the build by an H3 job with the VDN switch on, on glucose's test config only.
-- [ ] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). RESEARCH.
+- [ ] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). Found on the LLM VM (maltose's GPU VM):
+  346 refusals on the LLM card's stock allocator, each with the bytes free in the cache, followed by
+  torch's empty-cache retry (a card sync). Callers: gemma4 attention_global's per-step prompt keys (up to
+  128 MiB, exactly 65,536 keys x 2,048 B) and int4_experts_grouped's pairs (190-245 MiB), both sized per
+  step: fragmentation. (expandable_segments is refused on this workload: main.cpp:950.) WRITTEN 93c41481
+  (per-lane prompt-key scratch) and ec004ab0 (per-lane ExpertScratch). Also found: a chunk reads up to
+  kMaxSoftTokens - 1 past step_tokens (an image is never cut), so the probe under-measured the working set.
+  Engine::max_step_tokens now bounds the probe and the scratch, and image_rows enforces the image bound.
+  Verified after the build on the LLM VM's log (no cuMemAlloc refusals); the LLM VM restart is the
+  owner's order.
 - [ ] **E3** Bot /current reply fails MESSAGE_TOO_LONG (prod bot; fix in makefoxsrv, prod restart by the
   owner). RESEARCH.
 - [ ] **E4** Prod DB query timeout seen by the monitor. RESEARCH.

@@ -1961,6 +1961,16 @@ trace (a new binding), 0 discards, 0 failures. Item 6: the tagger is covered (th
 (qwen3_text, planned through shared_model_plans) is served only by maltose, carbohydrate and maltose-gpuvm (prod
 DB, last 40,000 queue ids: 774, 4,162 and 562 EMBED jobs), none of which runs this build yet: it is covered by
 those burrows' /plan once rolled out.
+*Round 32/33 (glucose idle: workers.enabled = 0, no tag traffic since 16:00; build 31, no restart; sets
+fb_round32_prodpaths.jsonl, fb_round33_fixed.jsonl), the paths never proven:* 10 of 10 jobs ran (two first
+failed on the test lines: a hires line without its output size, and res_multistep, which Anima does not offer;
+hires output is 1280x1856, the target snapped to 64). Item 4: H3 and LTX at 361 frames (536x536) ran. Item 5:
+H3 at prod's 8 steps with a 520-word prompt ran. Item 9: SDXL at 30 (DPM++ 2M), 50 (Euler A), 20 (dpmpp_2s_a),
+25 (Heun, hires 1.5x, 15 hires steps), Anima at 30 (Euler A) and 20 (DPM++ 2M), MOSS at 40 ran. 0 [error]
+lines, 0 discards, 0 failures in /plan. Answered p99: sdxl denoise_base 1.26 ms, denoise_hires 1.71, vae_decode
+0.56, h3_audio_decode 1.90 (under the 2 ms bar). Full traces by kind as R3 asked them (sdxl denoise_base: 3
+division entries, 1 symbol's values; denoise_hires and vae_decode: a symbol's range). Found: E5 (tiled plans
+keyed per size), fixed.
 
 14. **Feasibility of the build-time pieces:** the `GenerateParams` X-macro migration (about 100 members,
    §5.6) and the AST check's accessor list run over today's src/ (how many reads it flags, which files the

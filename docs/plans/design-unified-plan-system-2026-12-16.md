@@ -146,7 +146,7 @@ Rules for this list (owner, 2026-12-16):
     The template has no symbol; it is reused across all texts of one structure (the key never holds text).
     DUPLICATION converted in the same pass: Weights::bytes_under(prefix) replaces four hand loops (MOSS
     master_bytes deleted, MOSS streamed DiT, Anima blocks, SDXL UNet upload).
-  - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the
+  - [x] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the
     exact tier: onto the traced Qwen3/T5 encoders (Qwen3 is on Dims already), templated (tokens a symbol).
     RESEARCH (12-17, read in the code): the replay is text_plans (image_family_resource_plan.cpp), serving
     Anima, Z-Image and Flux2 (MOSS's text stage is already a Meta replay of MossPipeline). Z-Image and Flux2
@@ -169,6 +169,14 @@ Rules for this list (owner, 2026-12-16):
     (d) The prune (a tiled alternative kept only when its workspace is under the untiled one's) runs in the
     request's finish, on the evaluated plans of a template and a trace alike. (e) Weights: text_storage (the
     file's tensors at the load's representation) unchanged; factors' device bytes and uploads as before.
+    [x] WRITTEN 12-17 as designed. Also, found in the same pass: the text embedder ran the SAME Qwen3Model
+    (text_embed: norm(encode_penultimate) + gather + normalise) through the same hand simulation, with a
+    hand formula for its INT8 linears' temporaries. It now traces text_embed itself over shape_model bound to
+    the master (int8_convrot_linear allocates its temporaries on Meta at Dims, so the formula is deleted).
+    plan_qwen3_text_forward and its TextTrace had no user left: deleted; what remains (Qwen3Geometry,
+    diffusion_qwen3_geometry) is qwen3_geometry.{hpp,cpp}. attach_prepared_lora gained a Meta destination
+    (the factors' shapes, so the traced forward runs their operators). Owner 12-17: Z-Image and Flux2 are
+    glossed over (they share the traced planner through their one encoder call; no targeted tests).
   - [ ] **P1e** LTX text encode (ltx_resource_plan.cpp:284 default) is exact: templated with the context
     tokens T a symbol (§7).
   - [ ] **P1f** Content digests where a layout belongs: shared_model_plans keys `digest("model")` (the

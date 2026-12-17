@@ -11,7 +11,8 @@
 #include "foxburrow/fbcache.hpp"
 #include <ATen/Context.h>
 #include "foxburrow/prepared_generate_model.hpp"
-#include "foxburrow/qwen3_resource_plan.hpp"
+#include "foxburrow/qwen3_geometry.hpp"
+#include "foxburrow/resource_liveness.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/stage.hpp"
@@ -21,9 +22,17 @@
 #include "foxburrow/plan_cache.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/inpaint_common.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_trace.hpp"
+#include "foxburrow/flux2_pipeline.hpp"
+#include "foxburrow/qwen3_encoder.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <deque>
+#include <optional>
 
 namespace foxburrow {
 namespace {
@@ -445,138 +454,164 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
     return storage;
 }
 
-std::vector<StageResourcePlan> text_plans(const Stage& stage, const Gpu& card,
-    const PreparedGenerateHost& prepared, c10::ScalarType dtype, int max_depth,
-    const PreparedLoraFactors* factors) {
-    const bool anima = prepared.family == ModelFamily::Anima;
-    if ((anima && !prepared.anima_text) || (!anima && prepared.text_tokens.empty()))
-        throw std::logic_error("diffusion text resource planning preceded prompt preparation");
-    const auto model = diffusion_qwen3_geometry(prepared.family);
-    const auto storage = text_storage(prepared.bundle.text_encoder, model, dtype);
-    auto reference = stage.model_ref();
-    if (prepared.family == ModelFamily::ZImage) reference.subkind = ModelSubkind::ZImageQwen3;
-    else if (prepared.family == ModelFamily::Flux2) reference.subkind = ModelSubkind::Flux2Qwen3;
-    else reference.subkind = ModelSubkind::AnimaQwen3;
-    std::vector<std::pair<std::int64_t, std::int64_t>> prompt_lengths;
-    if (anima) {
-        for (const auto& prompt : prepared.anima_text->prompts)
-            prompt_lengths.emplace_back(prompt.qwen_ids.size(), prompt.t5_ids.size());
-    } else prompt_lengths.emplace_back(prepared.text_tokens.size(), 0);
-    std::int64_t longest = 0;
-    std::uint64_t forwards = 0;
-    for (const auto& [tokens, unused] : prompt_lengths) {
-        longest = std::max(longest, tokens);
-        if (tokens) ++forwards;
-    }
-    std::vector<std::int64_t> query_tiles{0};
-    for (auto tile = longest / 2; tile > 0; tile /= 2)
-        query_tiles.push_back(tile);
-    std::vector<StageResourcePlan> alternatives;
-    std::size_t untiled_workspace = 0;
-    for (const auto query_tile : query_tiles) {
-        StageResourcePlan operators;
-        operators.attention_query_tile = query_tile;
-        operators.forward_count = forwards;
-        ResourceLiveness memory(true);
-        std::vector<ResourceLiveness::Value> packed;
-        if (anima) {
-            packed.push_back(memory.tensor({1, prepared.anima_text->qwen_tokens, model.hidden}, dtype));
-            packed.push_back(memory.tensor({1, prepared.anima_text->t5_tokens}, c10::kLong));
-            packed.push_back(memory.tensor({1, prepared.anima_text->t5_tokens}, c10::kFloat));
-            for (const auto& tensor : packed)
-                operators.output_bytes = checked_resource_add(operators.output_bytes, tensor.bytes());
-        }
-        for (const auto& [tokens, t5_tokens] : prompt_lengths) {
-            auto ids = memory.tensor({1, tokens}, c10::kLong);
-            const auto output = tokens
-                ? plan_qwen3_text_forward(memory, operators, card.cuda_index(), model,
-                    1, tokens, dtype, prepared.family == ModelFamily::Flux2
-                        ? std::vector<int>{8, 17, 26} : std::vector<int>{}, anima, query_tile, factors)
-                : memory.tensor({1, 0, model.hidden}, dtype);
-            if (anima) {
-                const auto ids = memory.tensor({1, t5_tokens}, c10::kLong);
-                const auto weights = memory.tensor({1, t5_tokens}, c10::kFloat);
-            } else operators.output_bytes = output.bytes();
-        }
-        memory.finish(operators, operators.output_bytes);
-        if (!query_tile) {
-            untiled_workspace = operators.workspace_bytes();
-        } else if (operators.workspace_bytes() >= untiled_workspace) {
-            // Query slicing replaces fused attention with explicit math. It is
-            // a memory fallback, not an interchangeable faster kernel: the
-            // reduction order differs. Do not let timing noise select it when
-            // its exact trace saves no memory. Weight/ring ownership and load
-            // scratch are identical for the same residency depth below.
-            continue;
-        }
-        // At-output factors add both retained storage and forward operators;
-        // their CPU preparation is integrated separately from base weights.
-        operators.complete = !anima || factors;
-        // Replay operators once per tile geometry, independent of residency.
-        // Depth zero materializes every layer; streamed alternatives retain
-        // only their declared ring slots.
-        for (int depth = 0; depth <= std::min(max_depth, model.layers); ++depth) {
-            auto plan = operators;
-            plan.representation = "diffusion-qwen3-" + std::to_string(static_cast<int>(dtype)) +
-                (depth ? ":streamed:" + std::to_string(depth) : ":resident") +
-                ":query-tile:" + std::to_string(query_tile);
-            plan.streamed = depth > 0;
-            plan.prefetch_depth = depth;
-            const auto payload = diffusion_qwen3_payload(prepared.bundle.text_encoder, plan, factors);
-            plan.retained_components = {{reference, component_representation_hash(payload, dtype, "qwen3")}};
-            plan.resident_weights_bytes = storage.resident;
-            plan.initial_h2d_bytes = storage.initial_upload;
-            if (plan.streamed) {
-                plan.streaming_layouts.push_back({"qwen3-layer", storage.block.hash, storage.block.bytes});
-                plan.streaming_ring_bytes = checked_resource_mul(static_cast<std::size_t>(depth + 1),
-                    aligned_device_tensor_bytes(storage.block.bytes));
-                plan.h2d_bytes_per_forward = storage.layer_upload;
-            } else {
-                plan.resident_weights_bytes = checked_resource_add(storage.resident,
-                    checked_resource_mul(storage.block.bytes, model.layers));
-                plan.initial_h2d_bytes = checked_resource_add(storage.initial_upload, storage.layer_upload);
-            }
-            plan.transient_load_bytes = storage.conversion_peak;
-            if (factors) {
-                plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, factors->device_bytes);
-                for (const auto& record : factors->records)
-                    for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
-                        if (tensor.defined()) plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.nbytes());
-            }
-            alternatives.push_back(std::move(plan));
-        }
-    }
-    return alternatives;
-}
 }
 
 std::vector<StageResourcePlan> diffusion_text_resource_plans(
     const Stage& stage, const Gpu& card, const PreparedGenerateHost& prepared) {
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("text resource planning has no dispatcher");
-    const auto dtype = prepared.family == ModelFamily::Anima ? c10::kBFloat16 : dispatcher->config().inference_dtype;
+    const bool anima = prepared.family == ModelFamily::Anima;
+    const bool flux2 = prepared.family == ModelFamily::Flux2;
+    if ((anima && !prepared.anima_text) || (!anima && prepared.text_tokens.empty()))
+        throw std::logic_error("diffusion text resource planning preceded prompt preparation");
+    const auto dtype = anima ? c10::kBFloat16 : dispatcher->config().inference_dtype;
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared.text_lora_factors ? prepared.text_lora_factors->snapshot() : nullptr;
-    // text_plans reads the family, the text encoder (its layout; its contents and the stage's model reference
-    // name the plans' components), the prompt lengths (every Anima prompt's, or the one prompt's tokens) and
-    // the LoRA factors. Prepared host owners are attached to the returned copies, never kept by the cache.
-    plan::PlanRequest request{plan::PlanKey("image", stage.op_tag(), card.cuda_index(), 0)};
+    const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
+    // The key: the family, the text encoder (its layout; its contents and the stage's model reference name the
+    // plans' components), the LoRA factors, and the prompts' structure; their token counts are the template's
+    // symbols (Anima: each prompt's Qwen3 and T5 counts; Z-Image: its tokens; Flux2 pads to 512, a count).
+    // Prepared host owners are attached to the returned copies, never kept by the cache.
+    plan::PlanRequest request{plan::PlanKey("image", stage.op_tag(), card.cuda_index(), workspace)};
     auto& key = request.key;
-    request.templated = false;   // (replayed by ResourceLiveness, not on Dims: the exact tier)
+    request.templated = true;
+    request.alignment = 512;
     key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", max_depth)
-       .count("family", static_cast<std::int64_t>(prepared.family))
-       .count("tokens", static_cast<std::int64_t>(prepared.text_tokens.size()));
+       .count("family", static_cast<std::int64_t>(prepared.family));
     plan::key_content(key, "text_encoder", prepared.bundle.text_encoder);
     key_reference(key, stage);
-    key.flag("anima_text", prepared.anima_text != nullptr);
-    if (prepared.anima_text) key_anima_text(key, *prepared.anima_text, true);
     key.digest("text_lora_factors", factors ? factors->key().hash.digest.hex() : std::string());
-    request.trace = [&](std::span<const plan::Dim>) {
-        return plan::drafts_of(text_plans(stage, card, prepared, dtype, max_depth, factors.get()));
+    key.flag("anima_text", anima);
+    std::vector<plan::PlanSize> qwen_sizes, t5_sizes;
+    std::optional<plan::PlanSize> token_size;
+    std::int64_t longest = 0;
+    std::uint64_t forwards = 0;
+    if (anima) {
+        const auto& text = *prepared.anima_text;
+        key_anima_text(key, text, false);
+        for (std::size_t i = 0; i < text.prompts.size(); ++i) {
+            const auto qwen = static_cast<std::int64_t>(text.prompts[i].qwen_ids.size());
+            const auto name = "anima.prompt." + std::to_string(i);
+            qwen_sizes.push_back(request.size(name + ".qwen", qwen));
+            t5_sizes.push_back(request.size(name + ".t5", static_cast<std::int64_t>(text.prompts[i].t5_ids.size())));
+            longest = std::max(longest, qwen);
+            if (qwen) ++forwards;
+        }
+    } else {
+        longest = static_cast<std::int64_t>(prepared.text_tokens.size());
+        forwards = 1;
+        if (flux2) {
+            if (longest != kFlux2TextTokens) throw std::logic_error("Flux2 prepared tokens are not its padded length");
+            key.count("tokens", longest);
+        } else token_size = request.size("tokens", longest);
+    }
+    // The query-tiled alternatives (a memory fallback: explicit math, another reduction order): powers of two
+    // below the longest prompt, so the set is the key's (the bit width of longest - 1: every job in the bucket
+    // has each tile under its longest prompt).
+    const auto below_longest = static_cast<std::uint64_t>(std::max<std::int64_t>(longest - 1, 0));
+    const int tile_levels = static_cast<int>(std::bit_width(below_longest));
+    key.count("query_tile_levels", tile_levels);
+    const auto model = diffusion_qwen3_geometry(prepared.family);
+    auto reference = stage.model_ref();
+    if (prepared.family == ModelFamily::ZImage) reference.subkind = ModelSubkind::ZImageQwen3;
+    else if (flux2) reference.subkind = ModelSubkind::Flux2Qwen3;
+    else reference.subkind = ModelSubkind::AnimaQwen3;
+    std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
+    request.trace = [&](std::span<const plan::Dim> symbols) {
+        const auto storage = text_storage(prepared.bundle.text_encoder, model, dtype);
+        // The stage's encoder, shape-only on Meta, with the factors' shapes attached (constant work of the
+        // key's layouts: never the stage's trace or pool).
+        Qwen3Model qwen{nullptr};
+        {
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
+            qwen = make_diffusion_qwen3_shape(prepared.family, dtype);
+            if (factors) attach_prepared_lora(*qwen, *factors, torch::Device(torch::kMeta));
+        }
+        std::vector<std::int64_t> tiles{0};
+        for (int level = tile_levels - 1; level >= 0; --level) tiles.push_back(std::int64_t{1} << level);
+        std::vector<plan::PlanDraft> alternatives;
+        for (const auto query_tile : tiles) {
+            auto& operators = traced.emplace_back();
+            operators.attention_query_tile = query_tile;
+            operators.forward_count = forwards;
+            // At-output factors add both retained storage and forward operators;
+            // their CPU preparation is integrated separately from base weights.
+            operators.complete = !anima || factors;
+            std::optional<plan::PlanDraft> draft;
+            {
+                MetaOperatorPlanningScope scope(card.cuda_index(), operators, workspace);
+                MetaAllocationTraceScope trace(512, true);
+                const torch::Device meta(torch::kMeta);
+                std::vector<torch::Tensor> outputs;
+                if (anima) {
+                    AnimaStageSizes sizes;
+                    for (const auto& size : qwen_sizes) sizes.qwen_tokens.push_back(size.in(symbols));
+                    for (const auto& size : t5_sizes) sizes.t5_tokens.push_back(size.in(symbols));
+                    const auto c = AnimaPipeline::encode_text(qwen, *prepared.anima_text, meta, dtype, &sizes);
+                    outputs = {c.qh, c.t5, c.t5w};
+                } else {
+                    // (the run's device ids: from_blob(...).to(device), an allocation of the stage)
+                    const plan::Dim tokens = token_size ? token_size->in(symbols) : plan::Dim(longest);
+                    const auto ids = fb::empty({1, tokens}, torch::TensorOptions().device(meta).dtype(torch::kLong));
+                    outputs = {flux2 ? qwen->encode_concat_layers(ids, kFlux2TextLayers)
+                                     : qwen->encode_penultimate(ids)};
+                }
+                draft.emplace(fb::draft_of(operators));
+                fb::finish_trace(*draft, trace, outputs);
+            }
+            // The residencies: depth zero materializes every layer; streamed alternatives retain only their
+            // declared ring slots (the same operators).
+            for (int depth = 0; depth <= std::min(max_depth, model.layers); ++depth) {
+                auto copy = *draft;
+                auto& plan = copy.plan;
+                plan.representation = "diffusion-qwen3-" + std::to_string(static_cast<int>(dtype)) +
+                    (depth ? ":streamed:" + std::to_string(depth) : ":resident") +
+                    ":query-tile:" + std::to_string(query_tile);
+                plan.streamed = depth > 0;
+                plan.prefetch_depth = depth;
+                const auto payload = diffusion_qwen3_payload(prepared.bundle.text_encoder, plan, factors.get());
+                plan.retained_components = {{reference, component_representation_hash(payload, dtype, "qwen3")}};
+                plan.resident_weights_bytes = storage.resident;
+                plan.initial_h2d_bytes = storage.initial_upload;
+                if (plan.streamed) {
+                    plan.streaming_layouts.push_back({"qwen3-layer", storage.block.hash, storage.block.bytes});
+                    plan.streaming_ring_bytes = checked_resource_mul(static_cast<std::size_t>(depth + 1),
+                        aligned_device_tensor_bytes(storage.block.bytes));
+                    plan.h2d_bytes_per_forward = storage.layer_upload;
+                } else {
+                    plan.resident_weights_bytes = checked_resource_add(storage.resident,
+                        checked_resource_mul(storage.block.bytes, model.layers));
+                    plan.initial_h2d_bytes = checked_resource_add(storage.initial_upload, storage.layer_upload);
+                }
+                plan.transient_load_bytes = storage.conversion_peak;
+                if (factors) {
+                    plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes,
+                                                                       factors->device_bytes);
+                    for (const auto& record : factors->records)
+                        for (const auto& tensor : {record.A, record.B, record.D, record.bias_delta})
+                            if (tensor.defined())
+                                plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, tensor.nbytes());
+                }
+                alternatives.push_back(std::move(copy));
+            }
+        }
+        return alternatives;
     };
     request.finish = [&](std::vector<StageResourcePlan>& plans) {
+        // A tiled alternative is kept only when it saves workspace over the untiled one: its explicit math is
+        // a memory fallback, never to be picked by timing noise. Decided on the answer's own numbers (a
+        // template's evaluation or a trace alike).
+        std::optional<std::size_t> untiled;
+        for (const auto& plan : plans)
+            if (!plan.attention_query_tile) untiled = std::max(untiled.value_or(0), plan.workspace_bytes());
+        if (untiled)
+            std::erase_if(plans, [&](const StageResourcePlan& plan) {
+                return plan.attention_query_tile && plan.workspace_bytes() >= *untiled;
+            });
         if (factors)
-            for (auto& plan : plans) plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
+            for (auto& plan : plans)
+                plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
     };
     return plan::plan_stage(request);
 }

@@ -509,7 +509,7 @@ add_library(foxburrow_core STATIC
     src/png_writer.cpp
     src/pth_loader.cpp
     src/qwen3_encoder.cpp
-    src/qwen3_resource_plan.cpp
+    src/qwen3_geometry.cpp
     src/diffusion_text_model.cpp
     src/ltx_pixel_norm.cu
     src/ltx_vae_resource_plan.cpp

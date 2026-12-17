@@ -43,7 +43,7 @@ namespace foxburrow {
 
 namespace {
 
-constexpr int kMaxLength      = 512;
+constexpr int kMaxLength      = kFlux2TextTokens;
 constexpr int kVaeStride      = 16;   // 8× conv downsample × 2 patch shuffle
 constexpr int kInChannels     = 128;  // DiT in_channels = 32 × 2×2
 
@@ -61,9 +61,6 @@ inline void check_stride_aligned(int width, int height) {
         "Flux2: height must be a positive multiple of ", kVaeStride,
         " (got ", height, ")");
 }
-constexpr int kQwenLayer1     = 8;    // HF hidden_states[9]  (0-idx)
-constexpr int kQwenLayer2     = 17;
-constexpr int kQwenLayer3     = 26;
 constexpr std::int64_t kPadId = 151643;
 
 torch::Tensor make_img_ids(int B, int H, int W, torch::Device device) {
@@ -511,8 +508,7 @@ torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateParams& req)
     SharedModuleGuard qwen_lk(impl_->qwen_mu, device,
         StageResourcePlanScope::current()->streamed
             ? SharedModuleGuard::Mode::Exclusive : SharedModuleGuard::Mode::Shared);
-    auto out = impl_->qwen->encode_concat_layers(input_ids,
-        {kQwenLayer1, kQwenLayer2, kQwenLayer3});
+    auto out = impl_->qwen->encode_concat_layers(input_ids, kFlux2TextLayers);
     // Release the shared Qwen3 handle. The hidden states are already computed,
     // so nothing needs the encoder again this job.
     //

@@ -19,6 +19,11 @@ namespace foxburrow {
 
 // Forward declarations.
 struct Qwen3Tokenizer;
+
+// The text stage's prompt length (the tokenizer pads to it) and the Qwen3 layers it concatenates (HF
+// hidden_states[9], [18], [27]): the stage and its plan's trace read these.
+inline constexpr int kFlux2TextTokens = 512;
+inline const std::vector<int> kFlux2TextLayers{8, 17, 26};
 class  Qwen3ModelImpl;     struct Qwen3Model;
 class  Flux2DiTImpl;       struct Flux2DiT;
 class  Flux2VAEImpl;       struct Flux2VAE;

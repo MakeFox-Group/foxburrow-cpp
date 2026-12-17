@@ -920,19 +920,54 @@ std::shared_ptr<const PreparedAnimaText> prepare_anima_text(
     return result;
 }
 
-AnimaPipeline::SingleCond AnimaPipeline::encode_one(const PreparedAnimaPrompt& prompt) {
+AnimaPipeline::TextCond AnimaPipeline::encode_text(Qwen3Model& qwen, const PreparedAnimaText& text,
+    torch::Device device, c10::ScalarType dtype, const AnimaStageSizes* sizes) {
     torch::NoGradGuard ng;
-    auto& q = load_qwen();
-    const auto qids = torch::from_blob(const_cast<std::int64_t*>(prompt.qwen_ids.data()),
-        {1, static_cast<std::int64_t>(prompt.qwen_ids.size())}, torch::TensorOptions().dtype(torch::kInt64));
-    const auto tids = torch::from_blob(const_cast<std::int64_t*>(prompt.t5_ids.data()),
-        {1, static_cast<std::int64_t>(prompt.t5_ids.size())}, torch::TensorOptions().dtype(torch::kInt64));
-    const auto weights = torch::from_blob(const_cast<float*>(prompt.t5_weights.data()),
-        {1, static_cast<std::int64_t>(prompt.t5_weights.size())}, torch::TensorOptions().dtype(torch::kFloat32));
-    if (prompt.qwen_ids.empty())
-        throw std::logic_error("Anima prompt has no Qwen3 tokens; prepare_anima_text pads to one");
-    auto hidden = anima_text_hidden(q, transfer_prepared_tensor(qids, impl_->device));
-    return {std::move(hidden), transfer_prepared_tensor(tids, impl_->device), transfer_prepared_tensor(weights, impl_->device)};
+    std::optional<AnimaStageSizes> own;
+    if (!sizes) {
+        own.emplace();
+        for (const auto& prompt : text.prompts) {
+            own->qwen_tokens.emplace_back(static_cast<std::int64_t>(prompt.qwen_ids.size()));
+            own->t5_tokens.emplace_back(static_cast<std::int64_t>(prompt.t5_ids.size()));
+        }
+        sizes = &*own;
+    }
+    const auto prompts = text.prompts.size();
+    if (sizes->qwen_tokens.size() != prompts || sizes->t5_tokens.size() != prompts)
+        throw std::logic_error("Anima text sizes do not match its prompts");
+    // (the packing is the prompts' lengths in order: the offsets prepare_anima_text records)
+    if (own) {
+        if (sizes->qwen_offset(prompts).traced_value() != text.qwen_tokens ||
+            sizes->t5_offset(prompts).traced_value() != text.t5_tokens)
+            throw std::logic_error("Anima prepared text totals differ from its prompts");
+        for (std::size_t i = 0; i < prompts; ++i)
+            if (sizes->qwen_offset(i).traced_value() != text.prompts[i].qwen_offset ||
+                sizes->t5_offset(i).traced_value() != text.prompts[i].t5_offset)
+                throw std::logic_error("Anima prepared text offsets are not its packing");
+    }
+    const auto options = torch::TensorOptions().device(device);
+    TextCond c;
+    c.qh = fb::empty({1, sizes->qwen_offset(prompts), 1024}, options.dtype(dtype));
+    c.t5 = fb::empty({1, sizes->t5_offset(prompts)}, options.dtype(torch::kInt64));
+    c.t5w = fb::empty({1, sizes->t5_offset(prompts)}, options.dtype(torch::kFloat32));
+    for (std::size_t i = 0; i < prompts; ++i) {
+        const auto& prompt = text.prompts[i];
+        if (prompt.qwen_ids.empty())
+            throw std::logic_error("Anima prompt has no Qwen3 tokens; prepare_anima_text pads to one");
+        const auto host = [](const auto& values, c10::ScalarType type) {
+            return torch::from_blob(const_cast<void*>(static_cast<const void*>(values.data())),
+                {1, static_cast<std::int64_t>(values.size())}, torch::TensorOptions().dtype(type));
+        };
+        const auto& q = sizes->qwen_tokens[i];
+        const auto& t = sizes->t5_tokens[i];
+        const auto ids = fb::prepared_input(host(prompt.qwen_ids, torch::kInt64), device, {1, q});
+        fb::narrow(c.qh, 1, sizes->qwen_offset(i), q).copy_(anima_text_hidden(qwen, ids));
+        fb::narrow(c.t5, 1, sizes->t5_offset(i), t)
+            .copy_(fb::prepared_input(host(prompt.t5_ids, torch::kInt64), device, {1, t}));
+        fb::narrow(c.t5w, 1, sizes->t5_offset(i), t)
+            .copy_(fb::prepared_input(host(prompt.t5_weights, torch::kFloat32), device, {1, t}));
+    }
+    return c;
 }
 
 torch::Tensor anima_text_hidden(Qwen3Model& qwen, const torch::Tensor& ids) {
@@ -1041,20 +1076,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
 
     if (!req.prepared_host || !req.prepared_host->anima_text)
         throw std::logic_error("Anima text execution requires prepared prompt tokens");
-    const auto& prepared = *req.prepared_host->anima_text;
-    TextCond c;
-    c.qh = torch::empty({1, prepared.qwen_tokens, 1024},
-        torch::TensorOptions().device(impl_->device).dtype(impl_->dtype));
-    c.t5 = torch::empty({1, prepared.t5_tokens},
-        torch::TensorOptions().device(impl_->device).dtype(torch::kInt64));
-    c.t5w = torch::empty({1, prepared.t5_tokens},
-        torch::TensorOptions().device(impl_->device).dtype(torch::kFloat32));
-    for (const auto& prompt : prepared.prompts) {
-        const auto encoded = encode_one(prompt);
-        c.qh.narrow(1, prompt.qwen_offset, prompt.qwen_ids.size()).copy_(encoded.qh);
-        c.t5.narrow(1, prompt.t5_offset, prompt.t5_ids.size()).copy_(encoded.t5);
-        c.t5w.narrow(1, prompt.t5_offset, prompt.t5_ids.size()).copy_(encoded.t5w);
-    }
+    auto c = encode_text(impl_->qwen, *req.prepared_host->anima_text, impl_->device, impl_->dtype);
     release_qwen_handle();
     return c;
 }

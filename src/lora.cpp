@@ -1417,12 +1417,15 @@ int attach_prepared_lora(torch::nn::Module& module,
         if (!target || !target->defined() || !records)
             throw std::logic_error("prepared LoRA target kind mismatch: " + factor.module_name);
         const auto device = target_device.value_or(target->device());
-        if (!device.is_cuda()) throw std::logic_error("prepared LoRA attachment requires a CUDA destination");
-        const auto stream = c10::cuda::getCurrentCUDAStream(device.index());
+        // (Meta: a plan's trace, whose model carries the factors' shapes so its forward runs their operators)
+        if (!device.is_cuda() && !device.is_meta())
+            throw std::logic_error("prepared LoRA attachment requires a CUDA or Meta destination");
         const auto upload = [&](const torch::Tensor& source) {
             if (!source.defined()) return torch::Tensor{};
             if ((!source.device().is_cpu() && !source.is_meta()) || !source.is_contiguous())
                 throw std::logic_error("LoRA factor source was not prepared on CPU");
+            if (device.is_meta()) return torch::empty(source.sizes(), source.options().device(device));
+            const auto stream = c10::cuda::getCurrentCUDAStream(device.index());
             fb::LifetimeScope durable(fb::Lifetime::Weights);
             auto destination = torch::empty(source.sizes(), source.options().device(device));
             PinnedStagingRing::instance().copy_h2d(destination.data_ptr(), source.data_ptr(),

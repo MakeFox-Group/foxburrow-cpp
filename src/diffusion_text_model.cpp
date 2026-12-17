@@ -1,7 +1,7 @@
 #include "foxburrow/diffusion_text_model.hpp"
 
 #include "foxburrow/pinned_staging.hpp"
-#include "foxburrow/qwen3_resource_plan.hpp"
+#include "foxburrow/qwen3_geometry.hpp"
 #include "foxburrow/qwen_host_weights.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/lora.hpp"

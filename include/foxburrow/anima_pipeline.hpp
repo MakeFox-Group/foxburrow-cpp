@@ -197,18 +197,15 @@ public:
     void release_vae_handle();
     QwenImageVAE&  load_vae();   void unload_vae();   bool vae_loaded()  const;
 
-    // One side's conditioning: Qwen3 hidden context + T5 ids + per-token A1111 weights.
-    // Produced by encode_one() from a single (already schedule/region-resolved) prompt.
-    struct SingleCond {
-        torch::Tensor qh;    // [1, Nq, 1024]  inference dtype
-        torch::Tensor t5;    // [1, Nt]  int64
-        torch::Tensor t5w;   // [1, Nt]  float — A1111 per-token emphasis
-    };
-
-    // All unique prepared prompts share three packed tensors. Immutable CPU
-    // offsets recover individual sequences after movement to another GPU.
+    // All unique prepared prompts share three packed tensors (Qwen3 context [1, ΣQ, 1024], T5 ids and
+    // per-token A1111 weights [1, ΣT]). Immutable CPU offsets recover individual sequences after movement to
+    // another GPU.
     struct TextCond { torch::Tensor qh, t5, t5w; };
-    SingleCond encode_one(const PreparedAnimaPrompt& prompt);
+    // Every prepared prompt through the Qwen3 encoder, packed: the text stage's encode, and its plan's trace
+    // (`sizes`: the plan's prompt symbols, the prompts entering through fb::prepared_input; null: the
+    // prompts' own lengths).
+    static TextCond encode_text(Qwen3Model& qwen, const PreparedAnimaText& text, torch::Device device,
+                                c10::ScalarType dtype, const AnimaStageSizes* sizes = nullptr);
     TextCond stage_text_encode(const GenerateParams& req);
 
     // Initial noise latent [1, 16, H/8, W/8] fp32 on the pipeline's device.

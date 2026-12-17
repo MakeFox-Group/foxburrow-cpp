@@ -24,7 +24,7 @@
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
-#include "foxburrow/qwen3_resource_plan.hpp"
+#include "foxburrow/qwen3_geometry.hpp"
 
 #include <torch/torch.h>
 

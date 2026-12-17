@@ -10,6 +10,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/model_source.hpp"
@@ -449,51 +450,28 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                 plan.transient_load_bytes = std::max(plan.transient_load_bytes, aligned_device_tensor_bytes(
                     static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
             }
-            // The forward (every layer and the final norm, as plan_qwen3_text_forward
-            // replays Qwen3Model), then each row's last-token vector (gathered, then in
-            // fp32), its length, and the unit vectors: the stage's output.
-            ResourceLiveness memory(true);
-            plan::Dim output(0);
+            // The stage's own forward, traced: text_embed over the model shape-only on Meta, bound to the
+            // master and held as materialise holds it (paused: never the stage's trace or pool), at the batch and
+            // token symbols. Its INT8 linears allocate their temporaries on Dims (int8_convrot_linear).
+            LoadedTextEmbedder traced_model;
             {
-                const auto ids = memory.tensor({rows_in, length}, c10::kLong);
-                const auto last_index = memory.tensor({rows_in}, c10::kLong);
-                const auto hidden = plan_qwen3_text_forward(memory, plan, card.cuda_index(), g, rows_in, length,
-                                                            c10::kBFloat16, {}, /*final_norm=*/true);
-                const auto rows = memory.tensor({rows_in}, c10::kLong);
-                const auto gathered = memory.tensor({rows_in, g.hidden}, c10::kBFloat16);
-                const auto last = memory.tensor({rows_in, g.hidden}, c10::kFloat);
-                const auto norms = memory.tensor({rows_in, 1}, c10::kFloat);
-                const auto clamped = memory.like(norms);
-                const auto unit = memory.like(last);
-                output = plan::align_up(ResourceLiveness::shape_bytes(unit.shape, unit.dtype),
-                                        static_cast<std::int64_t>(ResourceLiveness::kAlignment));
+                const plan::PlanTracePause untraced;
+                const MetaAllocationTracePause unpooled;
+                traced_model.model = shape_model(model->shape());
+                (void)restore_module_from_host(*traced_model.model, *source, torch::kMeta, c10::kBFloat16);
+                if (model->shape().int8)
+                    for (auto& [name, linear] : decoder_linears(traced_model.model)) linear->hold_int8_transposed();
             }
+            MetaOperatorPlanningScope operators(card.cuda_index(), plan,
+                fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
+            MetaAllocationTraceScope trace(512, true);
+            const auto index = torch::TensorOptions().device(torch::kMeta).dtype(torch::kLong);
+            // (the run's device ids and last-token indices, sent by the stage)
+            const auto ids = fb::empty({rows_in, length}, index);
+            const auto last = fb::empty({rows_in}, index);
+            const auto output = text_embed(traced_model, ids, last);
             auto draft = fb::draft_of(plan);
-            memory.finish(draft, output);
-            if (model->shape().int8) {
-                // An INT8 linear's own temporaries beside what the trace counts (its
-                // output), int8_convrot_linear's with its weight held transposed: the
-                // activation's int8 rows (rotated and quantised in one pass: the rotated
-                // bf16 is never written) and their scales, the rows padded to the
-                // GEMM's multiples, and the int32 product, padded and then its narrowed
-                // copy; and a bf16 copy of the input, should it come as a view the
-                // linear makes contiguous (counted for every linear: the trace's
-                // reshapes do not say which). Added at the largest linear's, one
-                // linear's live at a time.
-                const auto align = [](const plan::Dim& bytes) {
-                    return plan::align_up(bytes, static_cast<std::int64_t>(ResourceLiveness::kAlignment));
-                };
-                const auto rows = rows_in * length, padded = plan::align_up(rows, 32);
-                const std::vector<std::pair<std::int64_t, std::int64_t>> linears{
-                    {g.hidden, g.heads * g.head_width}, {g.hidden, g.kv_heads * g.head_width}, {g.hidden, g.intermediate},
-                    {g.intermediate, g.hidden}, {g.heads * g.head_width, g.hidden}};
-                plan::Dim extra(0);
-                for (const auto& [k, n] : linears)
-                    extra = plan::max(extra, align(rows * (k * 2)) + align(rows * k) + align(rows * 4) +
-                                                 align(padded * pad8(k)) + align(padded * (pad8(n) * 4)) +
-                                                 align(rows * (n * 4)));
-                draft.set(plan::PlanField::activation_bytes, draft.get(plan::PlanField::activation_bytes) + extra);
-            }
+            fb::finish_trace(draft, trace, {output});
             spdlog::info("[text-embed-plan] {} cuda={} {}x{} tokens: activations {:.1f} MiB, output {:.1f} MiB, "
                          "workspace {:.1f} MiB", prepared->key().ref.label, card.cuda_index(), rows_in.traced_value(),
                          length.traced_value(), draft.plan.activation_bytes / 1048576.0,

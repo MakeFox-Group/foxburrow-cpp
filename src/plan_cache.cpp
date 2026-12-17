@@ -34,6 +34,7 @@
 #include <vector>
 
 #include <sys/stat.h>
+#include <tuple>
 
 namespace foxburrow::plan {
 

@@ -439,6 +439,9 @@ Rules for this list (owner, 2026-12-16):
   ops whose keys are held but were never asked since the start; NITs: "freed outside the loop", one recorded
   pass. Already fixed before the report: marks collected only for a refusal (c502fe15). Kept: broadcast over
   one index shape may record a size-1 guard for a derived size (correct; it only makes templates stricter).
+  AUDIT 18 (11b8e327): no HIGH/MEDIUM. Fixed (7dfaa6d3): the seat release catches a lock error; "too few to
+  compare" for a loop of one recorded pass; GET /plan ops sorted. To verify at the next exit: whether the
+  release frees the device copy (other owners of the prepared tagger may hold it; no quarantine line).
 
 #### B. Keys marked exact-only (each a lost template)
 

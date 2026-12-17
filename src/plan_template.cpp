@@ -1022,6 +1022,34 @@ void PlanVariant::index() {
         use_bodies_.insert(use_bodies_.end(), list.begin(), list.end());
     }
     use_body_start_.push_back(static_cast<std::uint32_t>(use_bodies_.size()));
+    // per loop node: the furthest back, in its own passes, any free inside its bodies reaches (a Rel at the
+    // loop's depth), which the settle window must pass
+    loop_reach_.assign(program_.loops.size(), 0);
+    const std::function<void(std::uint32_t, std::size_t)> place = [&](std::uint32_t body, std::size_t depth) {
+        for (const auto& op : program_.bodies.at(body)) {
+            if (op.kind != ProgramOp::Kind::Loop) continue;
+            std::int64_t furthest = 0;
+            std::vector<std::uint32_t> stack(program_.loops[op.a].bodies.begin(), program_.loops[op.a].bodies.end());
+            std::unordered_set<std::uint32_t> seen;
+            while (!stack.empty()) {
+                const auto b = stack.back();
+                stack.pop_back();
+                if (!seen.insert(b).second) continue;
+                for (const auto& inner : program_.bodies.at(b)) {
+                    if (inner.kind == ProgramOp::Kind::Loop) {
+                        stack.insert(stack.end(), program_.loops[inner.a].bodies.begin(), program_.loops[inner.a].bodies.end());
+                    } else if (inner.kind == ProgramOp::Kind::Free || inner.kind == ProgramOp::Kind::FreeRange) {
+                        const auto& ref = program_.refs[inner.a];
+                        if (depth < ref.shared && ref.levels[depth].kind == LevelRef::Kind::Rel)
+                            furthest = std::max(furthest, ref.levels[depth].k);
+                    }
+                }
+            }
+            loop_reach_.at(op.a) = furthest;
+            for (const auto b : program_.loops[op.a].bodies) place(b, depth + 1);
+        }
+    };
+    place(0, 0);
 }
 
 std::string PlanVariant::guard_text(std::size_t guard) const {
@@ -1152,7 +1180,8 @@ public:
     Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
            const std::vector<std::vector<std::size_t>>& workspaces, std::vector<ReplayAllocation>* record)
         : p_(v.program()), values_(values), workspaces_(workspaces), record_(record), body_loops_(v.body_loops()),
-          loop_start_(v.loop_start()), body_allocs_(v.body_allocs()), local_ref_(v.local_refs()) {
+          loop_start_(v.loop_start()), body_allocs_(v.body_allocs()), local_ref_(v.local_refs()),
+          loop_reach_(v.loop_reach()) {
         for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
         windows_.resize(sims_.size());
         site_bytes_.assign(p_.sites.size(), kUnsized);
@@ -1173,7 +1202,11 @@ private:
     LevelPasses cur_;   // the open frames' passes (an allocation's key)
     boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
     std::uint64_t born_ = 0;
-    std::vector<Recording> recs_;   // the open passes being recorded, outermost first
+    // the open passes being recorded, outermost first: the first open_recs_ (the rest kept for their storage,
+    // as each (node, body)'s transition is overwritten in place: a pass's recording allocates nothing new once
+    // the replay has warmed)
+    std::vector<Recording> recs_;
+    std::size_t open_recs_ = 0;
     // the last transition of each (loop node, body): node << 32 | body
     boost::unordered_flat_map<std::uint64_t, Transition> memo_;
     // Per open loop (by depth): the keys of the allocations made in its current run (an inner loop's
@@ -1181,7 +1214,10 @@ private:
     // made, not the whole live set (whose scans, every middle pass of every loop level, were a quarter of a
     // template replay's time, glucose 12-17). Kept lazily: a freed key leaves at the next compaction.
     std::vector<std::vector<InstanceKey>> made_;
-    std::vector<std::vector<std::size_t>> windows_;   // per sim: the window peaks of the open passes
+    // per sim: the window peaks of the open passes, innermost last. Only the innermost is raised as live
+    // rises; a pass's window raises its parent's when the pass ends (so every open window is current by the
+    // time it is read: a pass reads its own at its end)
+    std::vector<std::vector<std::size_t>> windows_;
     // (the variant's replay indexes: PlanVariant::index)
     const std::vector<std::uint32_t>& body_loops_;   // every body's loop nodes in order, body after body
     const std::vector<std::uint32_t>& loop_start_;   // where each body's begin in body_loops_ (and the end)
@@ -1196,13 +1232,14 @@ private:
     std::vector<std::vector<LocalSlot>> locals_;
     const std::vector<std::uint32_t>& body_allocs_;   // per body: its allocations (the size of its locals)
     const std::vector<std::uint8_t>& local_ref_;      // per reference: every level Same
+    const std::vector<std::int64_t>& loop_reach_;     // per loop node: its frees' furthest reach back
     // per site: its aligned bytes, once an evaluation (the values are fixed within one)
     static constexpr std::size_t kUnsized = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> site_bytes_;
 
 
     void note_live(std::uint32_t sim) {
-        for (auto& w : windows_[sim]) w = std::max(w, sims_[sim].live());
+        if (auto& open = windows_[sim]; !open.empty()) open.back() = std::max(open.back(), sims_[sim].live());
     }
 
     std::size_t site_bytes(std::uint32_t index) {
@@ -1327,15 +1364,16 @@ private:
         const auto& reference = p_.refs[ref];
         if (reference.shared == 0 || reference.levels[reference.shared - 1].kind != LevelRef::Kind::Rel) return;
         const auto rel_depth = static_cast<std::size_t>(reference.shared - 1);
-        for (auto& r : recs_)
-            if (rel_depth <= r.depth)
+        for (std::size_t i = 0; i < open_recs_; ++i)
+            if (auto& r = recs_[i]; rel_depth <= r.depth)
                 r.ranges.push_back({ref, level, std::vector<Frame>(ctx.begin() + static_cast<std::ptrdiff_t>(r.depth) + 1, ctx.end()),
                                 count});
     }
 
     // A free of `inst`, at the loop frames `ctx`, told to every recording whose pass it predates.
     void note_outside(std::uint32_t ref, const RangePass& range, const Instance& inst, const std::vector<Frame>& ctx) {
-        for (auto& r : recs_) {
+        for (std::size_t i = 0; i < open_recs_; ++i) {
+            auto& r = recs_[i];
             if (inst.born >= r.first_born) continue;
             r.frees.push_back({ref, range, std::vector<Frame>(ctx.begin() + static_cast<std::ptrdiff_t>(r.depth) + 1, ctx.end()),
                                inst.charged, inst.sim});
@@ -1485,7 +1523,7 @@ private:
         const auto middle_end = loop.has_middle ? n - static_cast<std::int64_t>(loop.tail) : head;
         // Settling is tested only over passes past every middle free's reach back (a pass that frees an
         // instance `reach` passes back must not free a head pass's, which the states do not show).
-        const auto window = static_cast<std::size_t>(std::max<std::int64_t>(3, reach(node, depth) + 2));
+        const auto window = static_cast<std::size_t>(std::max<std::int64_t>(3, loop_reach_[node] + 2));
         std::vector<PassState> history;
         for (std::int64_t pass = 0; pass < n; ++pass) {
             frames_.back().pass = pass;
@@ -1507,7 +1545,7 @@ private:
             for (std::size_t k = 0; k < sims_.size(); ++k) {
                 const auto w = windows_[k].back();
                 windows_[k].pop_back();
-                for (auto& outer : windows_[k]) outer = std::max(outer, w);
+                if (!windows_[k].empty()) windows_[k].back() = std::max(windows_[k].back(), w);
             }
             if (!middle || history.size() < window) continue;
             const auto remaining = middle_end - 1 - pass;
@@ -1557,39 +1595,45 @@ private:
         }
         begin_recording(depth);
         run_body(body);   // (may record inner passes: memo_ grows; no iterator is held across it)
-        memo_.insert_or_assign(id, finish_recording(depth));
+        finish_recording(depth, memo_[id]);   // (memo_ is not touched in between: no reference is held across)
     }
 
     void begin_recording(std::size_t depth) {
-        Recording r;
+        if (open_recs_ == recs_.size()) recs_.emplace_back();
+        auto& r = recs_[open_recs_++];
         r.depth = depth;
         r.first_born = born_;
         r.nonzero = nonzero;
-        for (const auto& sim : sims_) {
-            r.live.push_back(sim.live());
-            r.slots.push_back(sim.slot_sizes().size());
-            r.free.push_back(sim.free_runs());
+        r.live.resize(sims_.size());
+        r.slots.resize(sims_.size());
+        r.free.resize(sims_.size());
+        for (std::size_t k = 0; k < sims_.size(); ++k) {
+            r.live[k] = sims_[k].live();
+            r.slots[k] = sims_[k].slot_sizes().size();
+            r.free[k] = sims_[k].free_runs();   // (copied into the storage the last recording here left)
         }
-        recs_.push_back(std::move(r));
+        r.frees.clear();
+        r.ranges.clear();
     }
 
-    Transition finish_recording(std::size_t depth) {
-        auto r = std::move(recs_.back());
-        recs_.pop_back();
-        Transition t;
+    // Ends the innermost recording into `t` (the (node, body)'s transition, overwritten in place; the storage
+    // the two trade is kept for the next).
+    void finish_recording(std::size_t depth, Transition& t) {
+        auto& r = recs_[--open_recs_];
         t.nonzero = nonzero - r.nonzero;
-        t.frees = std::move(r.frees);
-        t.ranges = std::move(r.ranges);
+        t.frees.swap(r.frees);
+        t.ranges.swap(r.ranges);
+        t.sims.resize(sims_.size());
         for (std::size_t k = 0; k < sims_.size(); ++k) {
             const auto& sim = sims_[k];
-            SimTransition st;
-            st.entry = std::move(r.free[k]);
+            auto& st = t.sims[k];
+            st.entry.swap(r.free[k]);
             st.exit = sim.free_runs();
             st.live_change = static_cast<std::int64_t>(sim.live()) - static_cast<std::int64_t>(r.live[k]);
             st.excursion = windows_[k].back() - r.live[k];   // (the pass's window opened at its entry live)
             st.new_slots.assign(sim.slot_sizes().begin() + static_cast<std::ptrdiff_t>(r.slots[k]), sim.slot_sizes().end());
-            t.sims.push_back(std::move(st));
         }
+        t.survivors.clear();
         // (the pass's survivors are all in its loop's list: made in its body, or joined by an inner run)
         walk_live(depth, [&](const InstanceKey& key, const Instance& inst) {
             if (inst.born < r.first_born) return;
@@ -1597,7 +1641,6 @@ private:
                                    LevelPasses(key.passes.begin() + static_cast<std::ptrdiff_t>(depth) + 1, key.passes.end()),
                                    inst});
         });
-        return t;
     }
 
     // Applies `t` to the innermost open pass when it applies: the free lists as it found them, every ranged
@@ -1646,7 +1689,7 @@ private:
             const auto& st = t.sims[k];
             const auto peak = checked_resource_add(sims_[k].live(), st.excursion);
             sims_[k].apply_transition(st.live_change, st.new_slots, st.exit, peak);
-            for (auto& w : windows_[k]) w = std::max(w, peak);
+            if (!windows_[k].empty()) windows_[k].back() = std::max(windows_[k].back(), peak);
         }
         nonzero = checked_resource_add(nonzero, t.nonzero);
         for (const auto& s : t.survivors) {
@@ -1712,34 +1755,10 @@ private:
                                                    checked_resource_mul(peak_rise, static_cast<std::size_t>(r)));
             sims_[k].extrapolate(checked_resource_mul(live_rise, static_cast<std::size_t>(r)),
                                  checked_resource_mul(pool_rise, static_cast<std::size_t>(r)), slots, peak);
-            for (auto& w : windows_[k]) w = std::max(w, peak);
+            if (!windows_[k].empty()) windows_[k].back() = std::max(windows_[k].back(), peak);
         }
     }
 
-    // The furthest back (in passes of the loop at `depth`) any free inside the loop's bodies reaches.
-    std::int64_t reach(std::uint32_t node, std::size_t depth) {
-        if (const auto it = reach_.find(node); it != reach_.end()) return it->second;
-        std::int64_t furthest = 0;
-        std::vector<std::uint32_t> stack(p_.loops[node].bodies.begin(), p_.loops[node].bodies.end());
-        std::unordered_set<std::uint32_t> seen;
-        while (!stack.empty()) {
-            const auto body = stack.back();
-            stack.pop_back();
-            if (!seen.insert(body).second) continue;
-            for (const auto& op : p_.bodies.at(body)) {
-                if (op.kind == ProgramOp::Kind::Loop) {
-                    stack.insert(stack.end(), p_.loops[op.a].bodies.begin(), p_.loops[op.a].bodies.end());
-                } else if (op.kind == ProgramOp::Kind::Free || op.kind == ProgramOp::Kind::FreeRange) {
-                    const auto& ref = p_.refs[op.a];
-                    if (depth < ref.shared && ref.levels[depth].kind == LevelRef::Kind::Rel)
-                        furthest = std::max(furthest, ref.levels[depth].k);
-                }
-            }
-        }
-        reach_.emplace(node, furthest);
-        return furthest;
-    }
-    std::unordered_map<std::uint32_t, std::int64_t> reach_;
 };
 
 std::int64_t count_class(std::int64_t n) { return n <= 0 ? 0 : std::min<std::int64_t>(n, 4); }
@@ -1801,9 +1820,14 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         return result;
     }
     if (use_first_.size() != program_.uses.size() || body_allocs_.size() != program_.bodies.size() ||
-        local_ref_.size() != program_.refs.size() || use_body_start_.size() != program_.uses.size() + 1)
+        local_ref_.size() != program_.refs.size() || use_body_start_.size() != program_.uses.size() + 1 ||
+        loop_reach_.size() != program_.loops.size())
         throw std::logic_error("plan: a variant not indexed");
-    std::vector<std::int64_t> values(pool_.size(), 0);
+    // (one buffer a thread, reused: a pool's values are hundreds of kilobytes, and a fresh vector an evaluation
+    //  page-faulted them in every time; zeroed, so a node no closure lists reads 0 as before)
+    thread_local std::vector<std::int64_t> values_buffer;
+    values_buffer.assign(pool_.size(), 0);
+    auto& values = values_buffer;
     // (a domain error: a division a guard protects, at a binding past the guard)
     const auto evaluate_nodes = [&](const std::vector<ExprId>& nodes) -> bool {
         try {

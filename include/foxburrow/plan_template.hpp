@@ -223,6 +223,7 @@ public:
     // bodies' pass counts, summed).
     std::vector<ExprId> guard_nodes_, value_nodes_;
     std::vector<std::uint32_t> use_body_start_, use_bodies_;
+    std::vector<std::int64_t> loop_reach_;   // per loop node: its frees' furthest reach back (the settle window)
     // Builds the derived indexes above (compile and the store's decode; not stored). Only before the variant is
     // shared: evaluate reads them from any thread.
     void index();
@@ -230,6 +231,7 @@ public:
     const std::vector<std::uint32_t>& loop_start() const noexcept { return loop_start_; }
     const std::vector<std::uint32_t>& body_allocs() const noexcept { return body_allocs_; }
     const std::vector<std::uint8_t>& local_refs() const noexcept { return local_ref_; }
+    const std::vector<std::int64_t>& loop_reach() const noexcept { return loop_reach_; }
     // A guard as text: "lhs rel rhs" (a failed evaluation's failed_guard).
     std::string guard_text(std::size_t guard) const;
 };

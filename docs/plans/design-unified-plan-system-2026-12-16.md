@@ -803,6 +803,16 @@ Rules for this list (owner, 2026-12-16):
   every event; none summarises repeated passes. Also, per operation: Instance::loops and made_in dropped
   (made_[d] holds only this run's instances by construction, audit 32), and the current passes kept with
   the frames instead of rebuilt each allocation.
+  IN CODE (bdb28239, for round 13): Replay::run_pass applies a (loop node, body)'s last transition when it
+  applies, else runs and records (begin_recording/finish_recording); "inside the pass" is an allocation
+  serial (Instance::born >= the pass's first), exact where key arithmetic is not (a reference's absolute
+  levels below its shared ones name other loops' passes, which a pass number cannot tell apart); outside
+  frees carry their reference, range pass and deeper frames and are re-resolved with step/resolve over an
+  explicit frame list; PoolSimulation::apply_transition sets the exit free runs (the capacity invariant
+  kept) and checks the counts. walk_live is the one compacting walk of a loop's list (capture, the
+  recording's survivors, compact). GET /plan replay_mean gains reused_passes. Proof by test: R3/R4 compare
+  template answers to full traces, so a wrong transition shows as a discard; the diagnostics' record path
+  runs without reuse, so a diagnosed mismatch compares against the plain replay.
 
 #### B. Keys marked exact-only (each a lost template)
 

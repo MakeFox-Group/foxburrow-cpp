@@ -3,6 +3,7 @@
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/plan_access.hpp"
 #include "foxburrow/png_writer.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -142,7 +143,7 @@ torch::Tensor LtxTinyAEImpl::run_stack(torch::nn::ModuleList& stack, torch::Tens
             if (decode_side && idx == 0) {
                 x = torch::tanh(x / 3.0) * 3.0;                    // Clamp
             } else if (decode_side) {
-                x = at::upsample_nearest2d(x, {x.size(2) * 2, x.size(3) * 2});
+                x = fb::interpolate(x, {fb::dim(x, 2) * 2, fb::dim(x, 3) * 2}, "nearest");
             }
         }
         ++idx;

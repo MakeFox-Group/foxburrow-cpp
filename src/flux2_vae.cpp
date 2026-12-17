@@ -221,8 +221,7 @@ torch::Tensor Flux2VAEUpBlockImpl::forward(const torch::Tensor& x) {
         h = r->forward(h);
     }
     if (with_upsample_) {
-        h = at::upsample_nearest2d(h, /*output_size=*/c10::nullopt,
-                                   /*scale_factors=*/std::vector<double>{2.0, 2.0});
+        h = fb::interpolate(h, {fb::dim(h, 2) * 2, fb::dim(h, 3) * 2}, "nearest");   // (sizes a plan traces)
         auto* u = upsamplers[0]->as<ConvWrapImpl>();
         h = u->forward(h);
     }
@@ -307,8 +306,8 @@ torch::Tensor norm_out_streamed(nn::GroupNormImpl& norm, nn::Conv2dImpl& conv, i
 // repeat are upsampled.
 torch::Tensor upsampled_rows(const torch::Tensor& x, const Dim& a, const Dim& b) {
     const auto s0 = plan::floordiv(a, Dim(2)), s1 = plan::floordiv(b + Dim(1), Dim(2));
-    auto doubled = at::upsample_nearest2d(fb::narrow(x, 2, s0, s1 - s0), c10::nullopt,
-                                          std::vector<double>{2.0, 2.0});
+    const auto rows = fb::narrow(x, 2, s0, s1 - s0);
+    auto doubled = fb::interpolate(rows, {fb::dim(rows, 2) * 2, fb::dim(rows, 3) * 2}, "nearest");
     return fb::narrow(doubled, 2, a - Dim(2) * s0, b - a);
 }
 

@@ -98,10 +98,9 @@ VAEUpsampleImpl::VAEUpsampleImpl(int channels) {
 }
 
 torch::Tensor VAEUpsampleImpl::forward(const torch::Tensor& x) {
-    auto up = torch::nn::functional::interpolate(
-        x, torch::nn::functional::InterpolateFuncOptions()
-               .scale_factor(std::vector<double>{2.0, 2.0})
-               .mode(torch::kNearest));
+    // (sizes, not a scale factor: a plan's trace follows them to the picture's, where a scale factor's output
+    // was recorded as the traced size's constant; nearest 2x picks the same pixels either way)
+    auto up = fb::interpolate(x, {fb::dim(x, 2) * 2, fb::dim(x, 3) * 2}, "nearest");
     return conv->forward(up);
 }
 

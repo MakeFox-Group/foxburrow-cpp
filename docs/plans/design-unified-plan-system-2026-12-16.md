@@ -822,6 +822,27 @@ Rules for this list (owner, 2026-12-16):
   hashed; an outermost loop's head and tail passes (run once an evaluation) not recorded; apply's comment
   says the checks change nothing and a throw past them ends the evaluation as a run's would. Open (judged by
   round 13's numbers): the second list walk per recorded middle pass.
+  ROUND 13 (build bdb28239; 8 SDXL 1/1, LTX a then b 1/1; 0 errors, 0 discards -- the reuse agreed with
+  every R3 verification trace): SDXL denoise_base p50 3.31 ms (4.14), replay 2.71, operations 14,363
+  (24,032), 35 passes reused an evaluation; hires p50 2.12; LTX text p50 8.08 (11.9), 33,848 operations,
+  26 reused. FINDING: the LTX periods' free lists do not repeat until the settle point (pass 3 of 8):
+  head 0, passes 1-3 and tail 7 run in full, ~6.7k operations each; reuse cannot shorten the allocator's
+  own convergence. So the per-operation cost must fall too.
+  AUDIT 35 (1497698d): no HIGH/MEDIUM; the range check proven to close the hole, the depth-0 exemption
+  sound. LOW fixed (b479fd4d): a range count is recorded only for recordings a Rel level at or above their
+  depth can vary it for (the bodies up to the recording's depth are fixed by its (node, body); inside the
+  pass every body repeats). LOW answered: a skip inside a recorded pass notes nothing to the recordings,
+  correctly -- skipped passes run nothing; their effect is the recorded state the transition reproduces.
+  PER-OPERATION CUTS (in code, round 14): (1) an open pass's own allocations live in a per-depth slot table
+  (Replay::locals_), freed by a reference whose every level is Same -- exactly the references to the open
+  pass at their depth (make_ref: shared levels stay Same until the loops part or a Rel ends them) -- with no
+  key built or hashed; the survivors move to live_, keyed, when the body ends (and to the loop's list,
+  which no longer takes every allocation). This is the compiler's own split of locals from escaping values
+  (stack allocation of non-escaping objects, Choi et al., "Escape analysis for Java", OOPSLA 1999),
+  applied to the replay's instances. (2) site sizes once an evaluation (site_bytes_). (3) the program's
+  replay indexes (body loops, allocations per body, local references) built once per variant by
+  PlanVariant::index (generalising index_uses), not per evaluation. (4) eval_ms on the [plan] log line of
+  a template answer, so the p99's evaluations can be read one by one.
 
 #### B. Keys marked exact-only (each a lost template)
 

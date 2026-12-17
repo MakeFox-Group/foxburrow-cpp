@@ -656,7 +656,8 @@ PlacementDecision Scheduler::place_on(const Stage& stage, int gpu_index,
 PlacementDecision Scheduler::place(const Stage& stage,
                                    const std::set<int>& blocked_gpus,
                                    bool quiet, const std::vector<torch::Tensor>& inputs,
-                                   const std::set<int>& unplannable_gpus) const {
+                                   const std::set<int>& unplannable_gpus,
+                                   const std::function<bool(int cuda)>& plans_ready) const {
     // Composite execution stages are scheduler-owned and therefore do not
     // have their synthetic physical ID in WorkQueue. Their job_id remains the
     // primary member's admitted owner, which is also the scheduling-policy
@@ -696,7 +697,8 @@ PlacementDecision Scheduler::place(const Stage& stage,
     if (waiting_since.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - waiting_since).count();
-    s.plans_for = [&stage, &inputs](const Gpu& card) {
+    s.plans_for = [&stage, &inputs, &plans_ready](const Gpu& card) -> std::vector<StageResourcePlan> {
+        if (plans_ready && !plans_ready(card.cuda_index())) return {};   // (not built for this card yet)
         return stage.resource_plans_for_inputs(card, inputs);
     };
     s.output_pixels = stage.footprint_pixels();

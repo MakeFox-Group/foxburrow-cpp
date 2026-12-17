@@ -1296,8 +1296,8 @@ SchedulerDriver::PlanStatus SchedulerDriver::start_plan_builds(const std::vector
                 spdlog::error("scheduler: cannot start a plan worker ({}); {} alive", error.what(), plan_threads_);
                 if (!plan_threads_) {
                     // Nobody would ever replay these. Forgotten, so the next
-                    // pass asks again; until then placement replays them
-                    // itself, as it always could.
+                    // pass asks again; until then the stage waits (placement
+                    // reads only built plans: plan_built).
                     for (std::size_t rest = index; rest < tasks.size(); ++rest)
                         plan_asked_[tasks[rest].stage->id()].erase(
                             gpus.lane(tasks[rest].lane).card().cuda_index());
@@ -2483,7 +2483,16 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     break;
                 }
             }
-            auto decision = scheduler_.place(*stage, excluded, false, inputs, unplannable);
+            // Placement reads only plans the workers built. A card they were not asked for (one that takes
+            // no work of this family now) is "not plannable yet" to it, never traced here: a trace on this
+            // thread stops every placement for its length (an ESRGAN tile trace on lane 0, which held another
+            // job's reservation, stalled glucose from 18:05 to its SIGTERM, 2026-12-16). A composite made
+            // above is new, planned by no worker, and replayed here as before.
+            const auto pooled_id = original_stage->id();
+            const auto plans_ready = stage->id() == pooled_id
+                ? std::function<bool(int)>([this, pooled_id](int cuda) { return plan_built(pooled_id, cuda); })
+                : std::function<bool(int)>{};
+            auto decision = scheduler_.place(*stage, excluded, false, inputs, unplannable, plans_ready);
             auto* placement = std::get_if<Placement>(&decision);
             if (!placement) {
                 // Avoid a card that already failed this stage, but never turn

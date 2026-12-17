@@ -930,9 +930,13 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
 - 12-16 18:36 OPEN: glucose's SIGTERM hung for the full 600 s stop timeout. SchedulerDriver::stop joined
   the tick thread, which was inside Scheduler::place -> score_and_pick -> Stage::resource_plans_for_inputs
   -> upscaler_resource_plans -> rrdbnet_tiled_forward, a template trace running every tile group (the old
-  binary, before a56eafcd). Two faults: (1) fixed by a56eafcd (traces skip settled passes); (2) still
-  open: placement replayed a plan on the scheduler thread, where the plan workers should have built it.
-  Find which cache key missed between the worker's build and placement.
+  binary, before a56eafcd). Two faults: (1) fixed by a56eafcd (traces skip settled passes); (2) FIXED:
+  placement asked every lane for plans (score_and_pick's refusal pass and structural test), including
+  lane 0, which `ask` had skipped because it held another job's whole-job reservation. That ran the trace
+  on the scheduler thread. From 18:05 to the SIGTERM there was not one placement, and the prod bot was
+  connected. Scheduler::place now takes plans_ready, and the driver passes plan_built for the pooled
+  stage: a card the workers didn't build offers no plans ("not plannable yet"). Composites made at
+  placement still replay there, as no worker plans them.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

@@ -188,7 +188,10 @@ public:
     // Same, but excluding cards committed to another job (see Schedulable::blocked_gpus).
     PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus,
                             bool quiet = false, const std::vector<torch::Tensor>& inputs = {},
-                            const std::set<int>& unplannable_gpus = {}) const;
+                            const std::set<int>& unplannable_gpus = {},
+                            // (when set: a card it refuses offers no plans, "not plannable yet"; see
+                            // SchedulerDriver::plan_built)
+                            const std::function<bool(int cuda)>& plans_ready = {}) const;
     // A grouped drain may reuse a chosen lane only after EACH member passes
     // the ordinary placement gates there. This does not override a user pin.
     PlacementDecision place_on(const Stage& stage, int gpu_index,

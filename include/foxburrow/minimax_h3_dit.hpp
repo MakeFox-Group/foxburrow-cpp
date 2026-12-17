@@ -315,7 +315,7 @@ TORCH_MODULE(H3DiTBlock);
 class MinimaxH3DiTImpl : public torch::nn::Cloneable<MinimaxH3DiTImpl> {
 public:
     explicit MinimaxH3DiTImpl(const MinimaxH3Config& cfg = {});
-    // Out-of-line so unique_ptr<BlockPrefetcher> does not need the complete type
+    // Out-of-line so the streamed session's pointer does not need the complete type
     // in every consumer TU — same reason S3DiTImpl and Qwen3ModelImpl do it.
     ~MinimaxH3DiTImpl();
     void reset() override;
@@ -352,10 +352,14 @@ public:
     // (lookahead + 1) blocks instead of 50, which is what lets a 21 GiB
     // checkpoint plus a 744 MiB LoRA run on a 32 GiB card at all.
     //
-    // Same machinery Qwen3's encoder uses (BlockPrefetcher + the pinned staging
-    // ring), for the same reason and with the same ordering rules.
+    // The walk is the shared StreamedBlockSequence (run_blocks), as every other
+    // streamed model's: load_block/free_block are its block loader and release.
+    // The session is the stage's: begin_stream_session when the denoise stage
+    // takes the module, end_stream_session (its rings retired) when it leaves.
     void load_block(int i);
     void free_block(int i);
+    void begin_stream_session();
+    void end_stream_session();
     bool streaming() const {
         return cfg_.stream_blocks && (stream_host_ != nullptr || !stream_path_.empty());
     }
@@ -479,7 +483,7 @@ public:
     StreamH2D stream_h2d_;
     // shared_ptr, not unique_ptr: Cloneable requires the impl to be
     // copy-assignable and a unique_ptr member deletes that outright.
-    std::shared_ptr<class BlockPrefetcher> prefetch_;
+    std::shared_ptr<class StreamedBlockSequence> stream_session_;
     // Where load() put this module, so a streamed block lands in the same place
     // and dtype as a resident one.
     torch::Device   device_{torch::kCPU};

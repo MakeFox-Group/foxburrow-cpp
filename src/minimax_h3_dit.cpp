@@ -23,6 +23,7 @@
 #include "foxburrow/plan_access.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/host_block_source.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -1636,119 +1637,46 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         void set(int block) const { if (ctx) ctx->layer = block; }
         ~VedaBlock() { if (ctx) ctx->layer = -1; }
     } veda_block;
-    if (!streaming()) {
-        // First-Block-Cache: run block 0, then use its residual to decide whether
-        // the other 49 will change enough to be worth computing. H3's shift-12
-        // ladder is extremely top-heavy, so the flat early region skips itself.
-        //
-        // The streamed loop below has its own skip variant: it keeps the
-        // prefetch/wait pairing (one event per block) and omits only the
-        // forwards, since jumping the walk entirely would strand the
-        // prefetcher's queued events.
-        auto* fb = foxburrow::current_fbcache();
-        auto* pf0 = foxburrow::current_h3_attn_profile();
-        const int64_t n_blocks = static_cast<int64_t>(blocks_.size());
-        if (fb && fb->active && n_blocks > 1) {
-            auto in0 = h;
-            foxburrow::throw_if_cancelled();
-            if (pf0) pf0->block = 0;
-            veda_block.set(0);
-            h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);
-            auto first_residual = h - in0;
-            in0 = torch::Tensor{};   // not held through the other blocks
-            auto after0 = h;
-            if (fb->decide_skip(first_residual)) {
-                h = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
-            } else {
-                run_blocks(nullptr, 1, static_cast<std::size_t>(n_blocks), [&](std::size_t i) {
-                    foxburrow::throw_if_cancelled();
-                    if (pf0) pf0->block = static_cast<int>(i);
-                    veda_block.set(static_cast<int>(i));
-                    // (block 1's input is after0, which the cache keeps)
-                    h = blocks_[i]->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/i > 1);
-                });
-                fb->cur().push_computed(h - after0, fb->step, fb->taylor_order);
-            }
+    // ONE WALK, resident or streamed: run_blocks streams the blocks through the stage's session when there is
+    // one (StreamedBlockSequence: load_block/free_block, the lookahead the committed plan funds) and runs them
+    // in place when not; either way the blocks are one plan repeat.
+    //
+    // First-Block-Cache: block 0 runs alone, and its residual decides whether the other blocks change enough
+    // to be worth computing (H3's shift-12 ladder is extremely top-heavy, so the flat early region skips
+    // itself). Two walks, [0, 1) and [1, N): each pairs every prefetch with its wait, so a skip after block 0
+    // strands nothing, and a skip step streams one block instead of N (~0.35 s vs ~7 s at 240f).
+    if (streaming() && !stream_session_)
+        throw std::logic_error("streamed H3 forward has no execution session");
+    auto* const session = stream_session_.get();
+    const auto run_block = [&](std::size_t i, bool consume_input) {
+        // PER-BLOCK cancel poll, not per-step: a step at 1024x1024 is ~14.6 s, a block ~95 ms. `h` is
+        // consistent between blocks and discarded on unwind anyway.
+        foxburrow::throw_if_cancelled();
+        if (auto* profile = foxburrow::current_h3_attn_profile()) profile->block = static_cast<int>(i);
+        veda_block.set(static_cast<int>(i));
+        h = blocks_[i]->forward(h, t_emb, segs, rope, row_map, silu_temb, consume_input);
+    };
+    auto* fb = foxburrow::current_fbcache();
+    const auto n_blocks = blocks_.size();
+    if (fb && fb->active && n_blocks > 1) {
+        torch::Tensor first_residual;
+        run_blocks(session, 0, 1, [&](std::size_t) {
+            auto in0 = h;   // this scope's alone: not held through the other blocks
+            run_block(0, /*consume_input=*/false);
+            first_residual = h - in0;
+        });
+        const auto after0 = h;
+        const bool skip = fb->decide_skip(first_residual);
+        first_residual = torch::Tensor{};
+        if (skip) {
+            h = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
         } else {
-            auto* pf = foxburrow::current_h3_attn_profile();
-            run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t i) {
-                foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
-                const auto bi = static_cast<int>(i);
-                if (pf) pf->block = bi;
-                veda_block.set(bi);
-                h = blocks_[i]->forward(h, t_emb, segs, rope, row_map, silu_temb, /*consume_input=*/true);
-            });
+            // (block 1's input is after0, which the cache keeps)
+            run_blocks(session, 1, n_blocks, [&](std::size_t i) { run_block(i, /*consume_input=*/i > 1); });
+            fb->cur().push_computed(h - after0, fb->step, fb->taylor_order);
         }
     } else {
-        // Block streaming. Each block's four linears land on a dedicated copy
-        // stream while the compute stream runs the previous block, so the PCIe
-        // transfer hides behind arithmetic instead of serialising with it.
-        const int N = cfg_.num_layers;
-        if (!prefetch_) {
-            prefetch_ = std::make_shared<BlockPrefetcher>(device_, dtype_);
-            TORCH_CHECK(stream_host_, "h3-dit: missing prepared streaming source");
-            prefetch_->configure_host(stream_host_.get(), /*mapper=*/{});
-            prefetch_->configure_lookahead(0, cfg_.prefetch_depth);
-        }
-        prefetch_->reset();
-        const int D = std::min(prefetch_->lookahead(), N);
-
-        // STREAMED First-Block-Cache. The resident path's skip could not be
-        // copied blind: every prefetch_via_loader("h3-block", ) is paired with exactly one
-        // wait_for_next(), and jumping over blocks 1..N-1 strands those
-        // events. With the cache active, only block 0 is scheduled up front;
-        // the decision after its forward either schedules the remaining walk
-        // (compute step — the pipeline spins up one transfer late, ~50 ms) or
-        // schedules nothing and a skip step costs one block of PCIe + math
-        // (~0.35 s vs ~7 s at 240f: sampling 148 s -> ~85 s).
-        auto* fbs = foxburrow::current_fbcache();
-        const bool fb_on = fbs && fbs->active && N > 1;
-        torch::Tensor after0;
-        bool fb_skipped = false;
-        const int up_front = fb_on ? 1 : D;
-        for (int j = 0; j < up_front; ++j)
-            prefetch_->prefetch_via_loader("h3-block", [this, j] { load_block(j); });
-
-        for (int i = 0; i < N; ++i) {
-            // PER-BLOCK cancel poll, not per-step. A step at 1024x1024 is ~14.6 s
-            // but a block is ~95 ms, so this is the difference between a cancel
-            // landing in a blink and one the user watches for a quarter minute.
-            // `h` is the running hidden state and is consistent between blocks,
-            // and the whole tensor is discarded on unwind anyway.
-            foxburrow::throw_if_cancelled();
-            prefetch_->wait_for_next();
-            if (auto* profile = foxburrow::current_h3_attn_profile()) profile->block = i;
-            veda_block.set(i);
-            if (fb_on && i == 0) {
-                const auto in0 = h;   // this scope's alone: gone before block 1
-                h = blocks_[0]->forward(h, t_emb, segs, rope, row_map, silu_temb);
-                after0 = h;
-                fb_skipped = fbs->decide_skip(h - in0);
-                free_block(0);
-                if (fb_skipped) break;   // nothing else scheduled; queue is even
-                for (int j = 1; j <= std::min(D, N - 1); ++j)
-                    prefetch_->prefetch_via_loader("h3-block", [this, j] { load_block(j); });
-                continue;
-            }
-            // (with the cache on, block 1's input is after0, which it keeps)
-            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, row_map, silu_temb,
-                                                              /*consume_input=*/!(fb_on && i == 1));
-            if (i + D < N) {
-                const int nx = i + D;
-                prefetch_->prefetch_via_loader("h3-block", [this, nx] { load_block(nx); });
-            }
-            // Safe despite the forward still running asynchronously: free_block
-            // records the compute stream on each storage first, so the allocator
-            // defers reuse until those reads retire.
-            free_block(i);
-        }
-        prefetch_->synchronize();
-        if (fb_on) {
-            if (fb_skipped)
-                h = after0 + fbs->cur().forecast(fbs->step, fbs->taylor_order);
-            else
-                fbs->cur().push_computed(h - after0, fbs->step, fbs->taylor_order);
-        }
+        run_blocks(session, 0, n_blocks, [&](std::size_t i) { run_block(i, /*consume_input=*/true); });
     }
 
     // ---- final layer -----------------------------------------------------
@@ -1830,6 +1758,35 @@ torch::Tensor minimax_h3_curve_grid_from_dit(const WeightSource& f) {
 }
 
 MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;
+
+// The stage's streaming session over the host master: one block per "blocks.<i>." prefix, every host tensor
+// under it (load_block reads them by name, in whatever representation the file stores), loaded and released
+// by load_block/free_block. The ring tenant is unnamed, as H3's rings always were.
+void MinimaxH3DiTImpl::begin_stream_session() {
+    if (!stream_host_ || stream_session_)
+        throw std::logic_error("H3 streaming session requires an idle prepared host master");
+    const auto keys = stream_host_->keys();
+    std::vector<HostBlockDescriptor> descriptors;
+    std::vector<StreamedBlockSequence::Block> sequence;
+    for (std::size_t i = 0; i < blocks_.size(); ++i) {
+        const auto prefix = "blocks." + std::to_string(i) + ".";
+        HostBlockDescriptor descriptor{prefix, {}};
+        for (const auto& key : keys)
+            if (key.rfind(prefix, 0) == 0)
+                descriptor.tensors.push_back({key, key, stream_host_->get(key)->scalar_type()});
+        descriptors.push_back(std::move(descriptor));
+        const auto index = static_cast<int>(i);
+        sequence.push_back({prefix, blocks_[i].ptr(), "h3-block",
+                            [this, index](const Weights&) { load_block(index); },
+                            [this, index] { free_block(index); }});
+    }
+    auto manifest = std::make_shared<HostBlockManifest>(stream_host_->label(), *stream_host_, descriptors);
+    stream_session_ = std::make_shared<StreamedBlockSequence>(
+        HostBlockSource::resident(std::move(manifest), stream_host_), device_, dtype_, std::string{},
+        std::move(sequence));
+}
+
+void MinimaxH3DiTImpl::end_stream_session() { stream_session_.reset(); }
 
 // Install one block's four quantised linears. Dispatches on the STORED DTYPE,
 // exactly as the bulk loader does, so a streamed block is byte-identical to a

@@ -1247,6 +1247,10 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // mean what it looks like it means.
     const SharedModuleGuard _lk(dit_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*dit, device_);
+    // The streamed blocks' session is this stage's: its rings retire on every exit while the guard still
+    // excludes another stage (Anima's and MOSS's rule).
+    const auto stream_release = c10::make_scope_exit([&dit] { dit->end_stream_session(); });
+    if (dit->streaming()) dit->begin_stream_session();
 
     // THE REGION IS CLAIMED HERE, BEFORE ANY SAMPLING-SIDE CHURN.
     //

@@ -2,9 +2,12 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/plan_template.hpp"
+#include "foxburrow/stage_resource_plan.hpp"
 
 #include <torch/torch.h>
 
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -43,12 +46,6 @@ public:
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
 
-    // Per-card BlockPrefetcher depth, passed to S3DiT's streaming source
-    // when load_dit() runs. 0 = auto-tune from VRAM headroom. Set by the
-    // dispatcher at pipeline creation time from the INI's
-    // [GPU-...] prefetch_depth (with [defaults] fallback).
-    void set_dit_prefetch_depth(int n);
-
     // ────────────────────────────────────────────────────────────────────
     // Stage-DAG accessors — used by zimage_stages.cpp when the stage
     // scheduler decomposes a Z-Image generate into per-op stages. The
@@ -76,22 +73,17 @@ public:
     bool                vae_loaded()   const;
     TenantId vae_token()    const;
 
-    // Which Z-Image component a stage WANTS to keep resident for the
-    // duration of its run. Maps 1:1 onto the registered GpuLedger
-    // entries on the pipeline's device (subkinds qwen3 / s3_dit /
-    // flux_vae).
-    enum class Component { Qwen3, DiT, VAE };
-
-    // Mirror of SdxlComponentOwner::ensure_vram_for_stage for Z-Image:
-    // tells the per-device GpuLedger to free `activation_bytes +
-    // any unloaded component in `keep`` worth of room, using the
-    // two-tier policy (hard_active = components in `keep` that are
-    // loaded; soft_active = OTHER loaded Z-Image components, allowed
-    // to evict only if the stale tier can't satisfy the deficit).
-    // Returns an RAII TenancyPins holding the transient activation peak in
-    // the ledger; the caller MUST keep it alive across the forward.
-    [[nodiscard]] TenancyPins ensure_vram_for_stage(
-        std::size_t activation_bytes, const std::set<Component>& keep);
+    // The DiT and VAE stages' resource plans (design P4j): the stage body replayed on Meta over shape modules
+    // bound to the bundle's layouts, as Anima's are. The DiT: resident and streamed (depth 1..max) alternatives,
+    // streamed only for a job with LoRAs (merged into each freshly loaded block) or under always_stream =
+    // zimage_dit; the VAE: the tile edges vae_tile_halvings offers, each at its batch ladder. `metadata`: the
+    // stage's Meta inputs; `traced` keeps the drafts' plans alive.
+    static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
+        const std::vector<torch::Tensor>& metadata, const GenerateParams& request, const Qwen3Tokenizer& tokenizer,
+        int width, int height, std::deque<StageResourcePlan>& traced);
+    // The components a plan keeps (residency credit), as the caches key them (zimage_dit_payload, the VAE's).
+    static std::vector<ContentKey> plan_components(const Stage& stage, const GenerateParams& request,
+                                                   const StageResourcePlan& plan);
 
     // ────────────────────────────────────────────────────────────────────
     // Per-stage execution slices. These mirror the phases of the

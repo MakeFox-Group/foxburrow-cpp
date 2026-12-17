@@ -314,6 +314,8 @@ public:
     // generation worker loop does.
     const DefaultsConfig& defaults() const { return config_.defaults; }
     const Config& config() const { return config_; }
+    // The Qwen3 tokenizer the Z-Image and Flux2 pipelines are built with (null when not loaded).
+    const Qwen3Tokenizer* qwen_tokenizer() const noexcept { return qwen_tok_.get(); }
 
     // Find an AUX-or-mixed device that has `model_name` listed in its
     // pinned_models. Returns std::nullopt if no such card exists; caller

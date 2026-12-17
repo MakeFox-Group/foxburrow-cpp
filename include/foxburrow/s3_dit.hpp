@@ -91,10 +91,7 @@ struct DiTStreamingSource {
     // Optional LoRAs to merge into each block after the base weights load.
     // Empty = no LoRA. Applied additively in fp32 then cast back to dtype.
     std::vector<ZImageLora> loras;
-    // BlockPrefetcher depth (0 = auto-tune from VRAM headroom).
-    // Resolved by the dispatcher from the per-GPU INI value
-    // (`[GPU-...] prefetch_depth`) falling back to `[defaults] prefetch_depth`.
-    int prefetch_depth = 0;
+    // (the block lookahead is the committed plan's, read by the streamed walk)
     // Component this DiT's streamed blocks belong to, as residency files it
     // (component_tenant(label, subkind)). Set by the pipeline while the
     // ComponentStore's WeightTenantScope is open -- the prefetcher itself is
@@ -304,6 +301,8 @@ struct S3DiTImpl : torch::nn::Module {
     std::vector<int> axes_lens_;
 
     DiTStreamingSource streamer_;
+    // Forwards a Meta resource replay ran (the plan's forward count).
+    int metadata_forward_count = 0;
     // Forward-declared so the header doesn't drag in cuda_runtime / event
     // machinery. Lives in s3_dit.cpp.
     std::unique_ptr<class StreamedBlockSequence> stream_session_;   // the shared streamed walk (forward)

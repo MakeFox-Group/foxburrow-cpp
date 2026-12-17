@@ -9,7 +9,18 @@
 #include "foxburrow/component_id.hpp"          // content_tag / payload_hash_of
 #include "foxburrow/cuda_allocator.hpp"        // emptyStockCache — stock-only flushes
 #include "foxburrow/component_model.hpp"         // content-addressed shared component masters
-#include "foxburrow/cost_model.hpp"
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/stage_resource_plan.hpp"   // StageResourcePlanScope: the committed plan
+#include "foxburrow/vae_tile_selector.hpp"     // selected_vae_tiles: the plan's tiles
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/job.hpp"                   // dispatcher_for_generate
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/plan_trace.hpp"
+#include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/shape_module_construction.hpp"
+#include "foxburrow/size_class.hpp"
+#include "foxburrow/stage.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flow_match_sampler.hpp"
 #include "foxburrow/module_bytes.hpp"
@@ -179,6 +190,21 @@ ComponentStore<S3DiT>& zimage_dit_cache() {
     return inst;
 }
 
+// The S3-DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation (a
+// resident and a streamed module are different components). One answer for the loaders and plan_components.
+ComponentPayloadHash zimage_dit_payload(const std::string& content_tag, bool streamed) {
+    return payload_hash_of(content_tag + (streamed ? ":dit:streamed" : ":dit"));
+}
+ComponentPayloadHash zimage_vae_payload(const std::string& content_tag) {
+    return payload_hash_of(content_tag + ":vae");
+}
+// The file's key prefix for the DiT: a full ComfyUI checkpoint's, or none (the Comfy-Org split file).
+std::string zimage_dit_file_prefix(const ModelSource& primary) {
+    return primary.get("model.diffusion_model.x_embedder.weight") ? "model.diffusion_model." : "";
+}
+// The smallest VAE tile edge a Z-Image decode tries, latent units: tiled_vae's decode floor (64 px).
+constexpr int kZImageMinVaeTile = 8;
+
 }  // namespace
 
 // §7.6.2 Shared Qwen3 text-encoder cache — DEFINED here (3b), reused by Flux2 (3c).
@@ -253,211 +279,10 @@ struct ZImagePipeline::Impl {
     // ComponentModel*, neither of which points at this Impl. See the note in
     // ~Impl.)
 
-    // Set by the dispatcher from the per-GPU INI value before load_dit()
-    // runs. 0 = auto-tune. See ZImagePipeline::set_dit_prefetch_depth.
-    int dit_prefetch_depth = 0;
+    // The representation load_dit last loaded: the committed plan's (streamed or resident; load_dit lets a held
+    // DiT of the other kind go). The block lookahead is the plan's, read by the streamed walk itself.
+    bool dit_streamed = false;
 
-    // Cached "expected footprint" bytes for each component — what the
-    // component would occupy on the GPU when loaded, accounting for the
-    // streaming windows. Populated by recompute_expected_bytes() on
-    // bundle change; consumed by ensure_vram_for_stage when a component
-    // is in `keep` but currently unloaded (so we can predict its load
-    // cost). Using these instead of the safetensors file_size() — which
-    // is the on-disk byte count, NOT the GPU footprint — is the
-    // difference between "next stage needs 8 GiB" (file_size of fp8 DiT
-    // file) and "next stage needs 1 GiB" (real streaming peak). The
-    // former drove the 4070S into an eviction loop on every gen.
-    std::size_t expected_qwen_bytes = 0;
-    std::size_t expected_dit_bytes  = 0;
-    std::size_t expected_vae_bytes  = 0;
-
-    Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
-        : device(d), inference_dtype(dt), tokenizer(tok) {}
-
-    ~Impl() {
-        // No liveness flag to flip: no eviction hook points at this Impl at all.
-        // No registry tokens are forgotten here: the Qwen3 / S3-DiT / VAE registry
-        // entries now ALL belong to the content-addressed caches (qwen_module_cache(),
-        // zimage_dit_cache(), zimage_vae_cache()), not this pipeline. Dropping the
-        // holder members below releases our use_count refs; each cache's own eviction
-        // hook reclaims the GPU copy once the last holder releases. Calling
-        // reg->forget here would yank a cache's entry out from under it (the prior VAE
-        // bug, now extended to Qwen3 + S3-DiT).
-        qwen = Qwen3Model(nullptr);
-        dit  = S3DiT(nullptr);
-        vae  = FluxAutoencoderKL(nullptr);
-    }
-
-    void empty_cache() {
-        if (device.is_cuda()) {
-            // STOCK only — the full sweep is the 51648e9 regression class: on a
-            // carved device cca::emptyCache routes through the installed
-            // allocator and decommits every idle arena granule, which on
-            // maltose made each shed cost the card its warm set (denoise
-            // regression). zimage is served by NO burrow today, so this was
-            // dormant — the conversion is done now so enabling the family
-            // somewhere does not re-run that incident.
-            fb::FbCudaAllocator::instance().emptyStockCache();
-        }
-    }
-    void unload_qwen() {
-        if (qwen_loaded) {
-            spdlog::info("[{}] unloading Qwen3", device.str());
-            // Qwen3 is now content-shared in qwen_module_cache(): the registry token +
-            // entry belong to the CACHE, not this pipeline. Just drop our holder ref
-            // (clear our token reference WITHOUT touching the registry) — the cache's
-            // own eviction hook reclaims the GPU copy once the last holder (use_count)
-            // releases. Calling reg->forget here would yank the cache's entry.
-            tok_qwen = kNoTenant;
-            qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
-        }
-    }
-    void unload_dit() {
-        if (dit_loaded) {
-            spdlog::info("[{}] unloading S3-DiT", device.str());
-            // S3-DiT is now content-shared in zimage_dit_cache(): the registry token +
-            // entry belong to the CACHE, not this pipeline. Drop our holder ref only;
-            // the cache's eviction hook reclaims the GPU copy once use_count falls.
-            tok_dit = kNoTenant;
-            dit = S3DiT(nullptr); dit_loaded = false; empty_cache();
-        }
-    }
-    void unload_vae() {
-        if (vae_loaded) {
-            spdlog::info("[{}] unloading VAE", device.str());
-            // The VAE is now content-shared in zimage_vae_cache(): the registry
-            // token + entry belong to the CACHE, not this pipeline. Just drop our
-            // holder ref (and forget our token reference WITHOUT touching the
-            // registry) — the cache's own eviction hook reclaims the GPU copy once
-            // the last holder (use_count) releases. Calling reg->forget here would
-            // yank the cache's entry out from under it.
-            tok_vae = kNoTenant;
-            vae = FluxAutoencoderKL(nullptr); vae_loaded = false; empty_cache();
-        }
-    }
-
-    // (register_zimage / register_zimage_bytes removed: ALL three Z-Image components
-    // — Qwen3, S3-DiT, VAE — now register through their content-addressed
-    // ComponentModuleCache, which measures the real resident footprint (allocated_bytes
-    // delta floored by resident_module_bytes) and owns the registry entry + unload hook.
-    // The old per-instance file-byte streaming-peak math is dead.)
-
-    // Sum the file-entry bytes for every key that starts with `prefix`.
-    // Used to compute the actual streaming-layer footprint of Qwen3 /
-    // S3-DiT components from the on-disk safetensors representation —
-    // works for fp8, bf16, or any mixed-quant file because we read the
-    // ACTUAL serialized bytes per tensor, not the declared module shape.
-    static std::size_t sum_file_bytes_with_prefix(
-        const SafetensorsFile& f, const std::string& prefix)
-    {
-        std::size_t total = 0;
-        for (const auto& k : f.keys()) {
-            if (k.compare(0, prefix.size(), prefix) == 0) {
-                if (auto e = f.get(k)) total += e->bytes;
-            }
-        }
-        return total;
-    }
-
-    // Same as sum_file_bytes_with_prefix but for every key NOT matching
-    // any of the given streaming prefixes — used to estimate the
-    // resident portion of a streaming model (everything that ISN'T a
-    // streamed layer/block). bf16-inflate the result if the file is
-    // fp8 since the resident parts get loaded at inference dtype.
-    static std::size_t sum_file_bytes_excluding_prefixes(
-        const SafetensorsFile& f,
-        const std::vector<std::string>& streaming_prefixes,
-        double inflate)
-    {
-        std::size_t total = 0;
-        for (const auto& k : f.keys()) {
-            bool streamed = false;
-            for (const auto& p : streaming_prefixes) {
-                if (k.compare(0, p.size(), p) == 0) { streamed = true; break; }
-            }
-            if (streamed) continue;
-            if (auto e = f.get(k)) total += e->bytes;
-        }
-        return static_cast<std::size_t>(total * inflate);
-    }
-
-    // Compute and cache `expected_*_bytes` for all three components.
-    // Called by set_bundle once per bundle change; the values then drive
-    // ensure_vram_for_stage's "what would this load cost?" pre-check.
-    //
-    // Per-component formula (matches register_zimage_bytes at load time):
-    //   resident_bytes + (prefetch_depth + 1) × largest_layer_bytes
-    void recompute_expected_bytes() {
-        const int conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
-
-        // ---- Qwen3 ----
-        if (bundle.text_encoder) {
-            // fp8 storage gets inflated to bf16 on the GPU for resident
-            // params (embeddings stay at their declared dtype, so this
-            // overestimates a bit — but on the safe side for a budget).
-            const bool fp8_mixed = bundle.text_encoder->get(
-                "model.layers.0.mlp.gate_proj.weight_scale").has_value();
-            const double resident_inflate = fp8_mixed ? 2.0 : 1.0;
-            std::size_t resident = sum_file_bytes_excluding_prefixes(
-                bundle.text_encoder.header(), {"model.layers."}, resident_inflate);
-            std::size_t layer = sum_file_bytes_with_prefix(
-                bundle.text_encoder.header(), "model.layers.0.");
-            // fp8 layers are bf16 once on GPU (we GPU-dequant); double them.
-            if (fp8_mixed) layer *= 2;
-            expected_qwen_bytes = resident + conc * layer;
-        }
-
-        // ---- S3-DiT ----
-        if (bundle.primary) {
-            // Detect prefix variant (ComfyUI checkpoint vs bare-key file).
-            const std::string file_prefix =
-                bundle.primary->get("model.diffusion_model.x_embedder.weight").has_value()
-                ? "model.diffusion_model." : "";
-            // fp8 inflate logic: file_dtype was BF16/F8_E4M3 in the entry.
-            // Check a sample entry.
-            const bool fp8 = [&] {
-                if (auto e = bundle.primary->get(file_prefix + "layers.0.adaln.weight"))
-                    return e->dtype == "F8_E4M3";
-                return false;
-            }();
-            const double resident_inflate = fp8 ? 2.0 : 1.0;
-            std::size_t resident = sum_file_bytes_excluding_prefixes(
-                bundle.primary.header(),
-                { file_prefix + "layers.",
-                  file_prefix + "context_refiner.",
-                  file_prefix + "noise_refiner." },
-                resident_inflate);
-            std::size_t block = std::max({
-                sum_file_bytes_with_prefix(bundle.primary.header(),
-                                           file_prefix + "layers.0."),
-                sum_file_bytes_with_prefix(bundle.primary.header(),
-                                           file_prefix + "context_refiner.0."),
-                sum_file_bytes_with_prefix(bundle.primary.header(),
-                                           file_prefix + "noise_refiner.0."),
-            });
-            if (fp8) block *= 2;
-            expected_dit_bytes = resident + conc * block;
-        }
-
-        // ---- Flux VAE ----
-        // VAE isn't streamed; its full file IS the GPU footprint at fp32.
-        // The on-disk dtype determines inflate factor.
-        if (bundle.vae) {
-            // Sample first entry to see the dtype.
-            std::size_t total_bytes = 0;
-            std::string sample_dtype;
-            for (const auto& k : bundle.vae->keys()) {
-                if (auto e = bundle.vae->get(k)) {
-                    total_bytes += e->bytes;
-                    if (sample_dtype.empty()) sample_dtype = e->dtype;
-                }
-            }
-            double inflate = 1.0;
-            if (sample_dtype == "BF16" || sample_dtype == "F16") inflate = 2.0;
-            else if (sample_dtype == "F8_E4M3") inflate = 4.0;
-            expected_vae_bytes = static_cast<std::size_t>(total_bytes * inflate);
-        }
-    }
     void unload_all() {
         unload_qwen();
         unload_dit();
@@ -477,15 +302,18 @@ struct ZImagePipeline::Impl {
     }
 
     S3DiT& load_dit() {
+        // THE HELD DiT MUST BE THE REPRESENTATION THIS STAGE'S PLAN IS FOR (as Anima's load_qwen): a resident and a
+        // streamed S3-DiT are different components (zimage_dit_payload); one of the other kind is let go.
+        const auto plan = StageResourcePlanScope::current();
+        if (!plan || !plan->complete) throw std::logic_error("Z-Image DiT load has no committed resource plan");
+        const bool streamed = plan->streamed;
+        if (dit_loaded && dit_streamed != streamed) unload_dit();
         if (dit_loaded) return dit;
         if (!bundle.primary) throw std::runtime_error("Z-Image: no DiT bundle");
 
         // Detect key prefix variant: Comfy-Org split (bare keys) vs full
         // ComfyUI checkpoint (model.diffusion_model.* prefix).
-        std::string file_prefix;
-        if (bundle.primary->get("model.diffusion_model.x_embedder.weight").has_value()) {
-            file_prefix = "model.diffusion_model.";
-        }
+        const std::string file_prefix = zimage_dit_file_prefix(bundle.primary);
 
         // Sample first param to learn the file's dtype (bf16 vs fp8).
         auto sample_entry = bundle.primary->get(file_prefix + "x_embedder.weight");
@@ -501,8 +329,8 @@ struct ZImagePipeline::Impl {
                 "Z-Image MXFP8 checkpoint is no longer supported; use the "
                 "bf16 or per-tensor fp8 variant instead");
         }
-        spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', streaming layers)",
-                     device.str(), file_dtype, file_prefix);
+        spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', {})",
+                     device.str(), file_dtype, file_prefix, streamed ? "streaming blocks" : "resident");
         ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("S3-DiT"));
 
         // §7.6.2 content-addressed SHARED S3-DiT cache (zimage_dit_cache()). Key on the
@@ -512,14 +340,12 @@ struct ZImagePipeline::Impl {
         // src_pin = the bundle's DiT SafetensorsFile shared_ptr: the DiTStreamingSource
         // below holds a RAW SafetensorsFile* into it, so the pin MUST be that shared_ptr
         // or the streaming source dangles.
-        const int prefetch_depth = dit_prefetch_depth;
-        const auto payload = payload_hash_of(
-            bundle.primary->content_tag() + ":dit");
+        const auto payload = zimage_dit_payload(bundle.primary->content_tag(), streamed);
         auto loaded = zimage_dit_cache().get(
             payload, device, inference_dtype, "s3_dit",
             stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
             bundle.primary.path(),
-            [src = bundle.primary, file_prefix, prefetch_depth](S3DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+            [src = bundle.primary, file_prefix, streamed](S3DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = S3DiT();
                 auto f = src.read();   // transient: resident params copied out below, then freed
                 auto base_mapper = make_dit_key_mapper();
@@ -529,6 +355,11 @@ struct ZImagePipeline::Impl {
                     if (!k) return std::nullopt;
                     return file_prefix + *k;
                 };
+                // A RESIDENT plan: every parameter on the card, nothing streamed (the plan funds the whole module).
+                if (!streamed) {
+                    load_with_mapper(m, *f, mapper, dev, dt, "S3-DiT");
+                    return;
+                }
 
                 // PARTIAL load: GPU-resident params are everything EXCEPT the 30 main
                 // layers + 2 noise_refiner + 2 context_refiner blocks. Those are
@@ -569,7 +400,6 @@ struct ZImagePipeline::Impl {
                 ssrc.mapper = mapper;    // shares the same prefix-aware mapper
                 ssrc.device = dev;
                 ssrc.dtype = dt;
-                ssrc.prefetch_depth = prefetch_depth;  // 0 = auto
                 m->set_streaming_source(std::move(ssrc));
             },
             /*family=*/"zimage",
@@ -591,6 +421,7 @@ struct ZImagePipeline::Impl {
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
         // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         dit_loaded = true;
+        dit_streamed = streamed;
         return dit;
     }
 
@@ -604,8 +435,7 @@ struct ZImagePipeline::Impl {
         // fingerprint (content_tag) — a byte-identical VAE across checkpoints resolves
         // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
         // raw source can't dangle while the module is cached. The Flux VAE loads fp32.
-        const auto payload = payload_hash_of(
-            bundle.vae->content_tag() + ":vae");
+        const auto payload = zimage_vae_payload(bundle.vae->content_tag());
         auto loaded = zimage_vae_cache().get(
             payload, device, c10::kFloat, "vae",
             stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
@@ -667,23 +497,10 @@ void ZImagePipeline::set_bundle(Bundle bundle) {
     }
     impl_->unload_all();
     impl_->bundle = std::move(bundle);
-    // Pre-compute per-component expected GPU footprint so
-    // ensure_vram_for_stage's deficit math uses real numbers instead
-    // of the on-disk file size (which can be 5–10× higher for
-    // streaming components and triggers spurious eviction loops).
-    impl_->recompute_expected_bytes();
-    spdlog::info("[{}] Z-Image bundle set (dit={}, vae={}, te={}); expected bytes qwen={:.0f} MiB dit={:.0f} MiB vae={:.0f} MiB",
-                 impl_->device.str(),
-                 impl_->bundle.primary ? "ok" : "missing",
-                 impl_->bundle.vae ? "ok" : "missing",
-                 impl_->bundle.text_encoder ? "ok" : "missing",
-                 impl_->expected_qwen_bytes / (1024.0 * 1024.0),
-                 impl_->expected_dit_bytes  / (1024.0 * 1024.0),
-                 impl_->expected_vae_bytes  / (1024.0 * 1024.0));
-}
-
-void ZImagePipeline::set_dit_prefetch_depth(int n) {
-    impl_->dit_prefetch_depth = std::max(0, n);
+    if (impl_->device.is_meta()) return;   // (a resource replay's pipeline)
+    spdlog::info("[{}] Z-Image bundle set (dit={}, vae={}, te={})", impl_->device.str(),
+                 impl_->bundle.primary ? "ok" : "missing", impl_->bundle.vae ? "ok" : "missing",
+                 impl_->bundle.text_encoder ? "ok" : "missing");
 }
 
 void ZImagePipeline::invalidate_loaded() {
@@ -717,50 +534,6 @@ FluxAutoencoderKL& ZImagePipeline::load_vae()  { return impl_->load_vae(); }
 void               ZImagePipeline::unload_vae(){ impl_->unload_vae(); }
 bool               ZImagePipeline::vae_loaded() const { return impl_->vae_loaded; }
 TenantId ZImagePipeline::vae_token() const { return impl_->tok_vae; }
-
-// Two-tier eviction front-end for Z-Image. Mirrors
-// SdxlComponentOwner::ensure_vram_for_stage — hard_active is the set of
-// loaded components in `keep` (must NOT be evicted to run this stage);
-// soft_active is the set of OTHER loaded Z-Image components (preferred-
-// keep — the next stage probably needs them, but evictable as fallback
-// once stale-tier entries can't satisfy the deficit).
-TenancyPins ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
-                                           const std::set<Component>& keep)
-{
-    auto* d = impl_.get();
-    if (!d->device.is_cuda()) return {};
-    Gpu& card = Gpus::instance().card(d->device.index());
-    if (!card.has_residency()) return {};
-
-    // For each Z-Image component in `keep` that's NOT currently loaded,
-    // account for its bytes too — we'll need that headroom for the load
-    // that's about to happen. Use the cached `expected_*_bytes` (resident
-    // + streaming-peak), NOT the raw safetensors file_size: a fp8 DiT
-    // file is ~6 GiB on disk but its real GPU footprint at inference is
-    // ~1 GiB. Using file_size made ensure_vram think every cold load
-    // would need 6+ GiB free → spurious evictions on every gen → next
-    // gen had to cold-reload from scratch → infinite churn.
-    // The arithmetic, the hard/soft sort and the pin window all live in
-    // reserve_for_stage() now -- it was written out identically here and in
-    // Flux2, down to the cuDNN constant. What is genuinely per-family is only
-    // the component list below.
-    const std::vector<StageComponent> comps{
-        {d->tok_qwen, d->qwen_loaded, d->expected_qwen_bytes, keep.count(Component::Qwen3) > 0},
-        {d->tok_dit,  d->dit_loaded,  d->expected_dit_bytes,  keep.count(Component::DiT)   > 0},
-        {d->tok_vae,  d->vae_loaded,  d->expected_vae_bytes,  keep.count(Component::VAE)   > 0},
-    };
-
-    auto keep_summary = [&]{
-        std::string s;
-        auto add = [&](const char* n, bool y){ if (y) { if (!s.empty()) s += ","; s += n; } };
-        add("Qwen3", keep.count(Component::Qwen3));
-        add("DiT",   keep.count(Component::DiT));
-        add("VAE",   keep.count(Component::VAE));
-        return s.empty() ? std::string("<none>") : s;
-    }();
-
-    return reserve_for_stage(card, "zimage", keep_summary, activation_bytes, comps);
-}
 
 torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     c10::cuda::CUDAGuard guard(impl_->device);
@@ -850,16 +623,20 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
                                                const torch::Tensor& text_hidden,
                                                const torch::Tensor& x_init)
 {
-    c10::cuda::CUDAGuard guard(impl_->device);
+    // (a Meta resource replay has no card to select)
+    c10::cuda::OptionalCUDAGuard guard;
+    if (impl_->device.is_cuda()) guard.set_device(impl_->device);
     torch::NoGradGuard no_grad;
 
     const auto device = impl_->device;
     const auto dtype  = impl_->inference_dtype;
+    // (a Meta resource replay runs this body for its work and shapes: no values to read, no time to bill)
+    const bool replay = device.is_meta();
     // Where does the NaN enter? An all-NaN latent says the sampler is bad; it
     // does not say whether the conditioning that fed it already was. Probing
     // the INPUTS here is what separates "text encode produced garbage" from
     // "the DiT destroyed good conditioning".
-    {
+    if (!replay) {
         auto t = text_hidden.flatten().to(torch::kFloat32);
         auto x = x_init.flatten().to(torch::kFloat32);
         spdlog::info("zimage in.text_hidden: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
@@ -872,28 +649,15 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     const int64_t H_lat = req.height / 8;
     const int64_t W_lat = req.width  / 8;
 
-    // The encoded prompt is tiny ([1,T,2560] bf16, ~70 KiB) — keep it on
-    // the GPU. EXPECTATIONS §5(2) says "Maximise model residency"; the
-    // unconditional unload_qwen() that used to live here predated the
-    // lazy ensure_vram_for_stage path and was defeating the scheduler's
-    // residency_bonus. The DiT load below will lazily evict Qwen3 only
-    // if the card actually runs out of headroom (the registry-tracked
-    // peak footprint of Qwen3 ~7.6 GiB is well within the 5080's 16 GiB
-    // and tight but workable on the 4070S's 12 GiB).
-
     auto x = x_init;
 
-    // Reserve the transient DiT activation against the ledger BEFORE loading
-    // the DiT (one authority: max(measured_max, seed); weight/streaming-window
-    // bytes handled by ensure_vram_for_stage via expected_dit_bytes). Held
-    // across the whole sampling loop. No probe: like the SDXL UNet, the DiT
-    // activation peak is mid-loop and freed by the time the call returns, so
-    // an end probe can't capture it — the pessimistic seed is the authority.
-    const std::size_t dit_seed = static_cast<std::size_t>(
-        vram_coeff::kZImageDitSeedBpp * double(req.width) * double(req.height));
-    // LOAD FIRST so the reservation pins the live token (see Flux2).
+    // The committed plan is the reservation (its weights, ring and work, traced from this body): the DiT is
+    // loaded as the plan's representation.
     auto& dit = impl_->load_dit();
-    TenancyPins dit_hold = ensure_vram_for_stage(dit_seed, {Component::DiT});
+    // A resident DiT is one shared module: a LoRA merged into it would compound every step and reach every job
+    // on the card, so a plan with LoRAs is streamed (merged into each freshly loaded block); never otherwise.
+    if (!replay && !impl_->dit_streamed && !req.resolved_loras.empty())
+        throw std::logic_error("a resident Z-Image DiT plan was committed for a job with LoRAs");
 
     // ---- 3) Flow-match Euler sampling ----
     // EXCLUSIVE for the whole sampling loop. The streamed forward MUTATES this
@@ -991,7 +755,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     auto nan_flags = torch::zeros({3}, torch::TensorOptions()
                                           .dtype(torch::kFloat32).device(device));
     auto denoise = [&](const torch::Tensor& xt_f32, float t_val, double sigma) {
-        report_step(step_counter, progress_total);
+        if (!replay) report_step(step_counter, progress_total);
         auto t_b = torch::tensor({t_val},
                                  torch::TensorOptions().dtype(torch::kFloat32).device(device));
         // Cast input to bf16 for the model, then cast output back to fp32
@@ -1013,7 +777,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
         // opposite direction; without this flip the schedule moves AWAY from
         // clean and v_std grows step-over-step instead of converging.
         auto v = (-raw).to(torch::kFloat32);
-        if ((step_counter < 2 || step_counter == 7)
+        if (!replay && (step_counter < 2 || step_counter == 7)
             && spdlog::should_log(spdlog::level::info)) {
             // Gate the per-step .item() D2H syncs behind the log level: this is
             // a pure diagnostic, so when info logging is off it must not stall
@@ -1031,6 +795,10 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 
     auto t_dn0 = std::chrono::steady_clock::now();
     auto x_final = sample_flow_match_euler(x, schedule, denoise);
+    if (replay) {
+        impl_->dit = S3DiT(nullptr); impl_->dit_loaded = false;
+        return x_final;
+    }
     {
         // One readback, after the loop, where a sync happens regardless.
         auto f = nan_flags.to(torch::kCPU);
@@ -1078,121 +846,35 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
                                                const torch::Tensor& x_final)
 {
-    c10::cuda::CUDAGuard guard(impl_->device);
+    // (a Meta resource replay has no card to select)
+    c10::cuda::OptionalCUDAGuard guard;
+    if (impl_->device.is_cuda()) guard.set_device(impl_->device);
     torch::NoGradGuard no_grad;
 
     const auto device = impl_->device;
 
-    // ---- 4) VAE decode (auto-tile based on available VRAM) ----
+    // ---- 4) VAE decode, tiled as the committed plan chose (its tile edge, latent units, and batch) ----
     auto& vae = impl_->load_vae();
     auto z_for_vae = x_final.to(torch::kFloat32);
-    const auto Hl = static_cast<int>(z_for_vae.size(2));
-    const auto Wl = static_cast<int>(z_for_vae.size(3));
-
-    // Pick a tile size. Caller can pin via req.vae_tile_size > 0; otherwise
-    // we query free VRAM and pick the largest square tile that fits the Flux
-    // VAE fp32 decode budget.
-    //
-    // Empirical model for Flux VAE peak activation memory (fp32 decode):
-    //   peak ≈ kFluxVAEBytesPerImagePixel * image_h * image_w
-    // Tuned so 1024×1024 (~4.5 GiB) fits on an 8 GB card after DiT/Qwen3 are
-    // unloaded — we saw 1024×1024 succeed on a 4060 Ti with ~7.8 GiB free.
-    // Add a 10% safety margin so we don't OOM on first try.
-    constexpr double kFluxVAEBytesPerImagePixel = vram_coeff::kFluxVaeDecodeSeedBpp;
-    constexpr double kVAEDecodeSafetyMargin    = 0.90;  // allocator-slack cushion on the tile-fit budget
-
-    int tile_lat       = req.vae_tile_size;
-    int tile_overlap   = req.vae_tile_overlap;
-    bool auto_picked   = false;
-    if (tile_lat <= 0 && device.is_cuda()) {
-        // Drain the STOCK caching pool before measuring free — and only stock.
-        // The original problem was the stock pool's multi-GiB activation blocks
-        // polluting cudaMemGetInfo (free showed ~1 GiB on the 5080 against an
-        // 8+ GiB budget, forcing tiled decode, and the FLUX-VAE tiled path
-        // produces structured noise). The comment BELOW this block already
-        // records that the arena replaced that pool and the measurement now
-        // comes from the arena's own figure — so the FULL sweep here was
-        // working around a problem that no longer exists, while carrying the
-        // 51648e9 regression class (it decommits every idle arena granule on a
-        // carved device). Stock-only keeps the one part that still helps on an
-        // uncarved card and costs nothing on a carved one.
-        fb::FbCudaAllocator::instance().emptyStockCache();
-        // The arena's own free figure, not a cudaMemGetInfo poll. The poll was
-        // polluted by the caching pool -- which is what the emptyCache above was
-        // working around -- and there is no such pool now. Fall back to a live
-        // read only on a card we are not the allocator for.
-        std::size_t free_b = 0;
-        if (Gpu& card = Gpus::instance().card(device.index());
-            card.has_residency() && card.available_bytes() != SIZE_MAX) {
-            free_b = card.available_bytes();
-        } else {
-            std::size_t total_b = 0;
-            c10::cuda::CUDAGuard g(device);
-            cudaMemGetInfo(&free_b, &total_b);
-        }
-        const double budget_b = static_cast<double>(free_b) * kVAEDecodeSafetyMargin;
-        const double full_need = kFluxVAEBytesPerImagePixel * (8.0 * Hl) * (8.0 * Wl);
-        if (full_need <= budget_b) {
-            tile_lat = 0;  // full-frame fits
-        } else {
-            // Largest square image tile that fits the budget (in image pixels).
-            const double max_pixels_per_tile = budget_b / kFluxVAEBytesPerImagePixel;
-            int max_tile_img = static_cast<int>(std::floor(std::sqrt(max_pixels_per_tile)));
-            // Round down to a multiple of 64 image-pixels (= 8 latent units).
-            max_tile_img = (max_tile_img / 64) * 64;
-            if (max_tile_img < 256) max_tile_img = 256;  // minimum sensible tile
-            tile_lat = max_tile_img / 8;
-            // If the picked tile covers the smaller dim, no tiling.
-            const int min_lat = std::min(Hl, Wl);
-            if (tile_lat >= min_lat) tile_lat = 0;
-            else {
-                if (tile_overlap <= 0) tile_overlap = std::max(8, tile_lat / 8);
-                auto_picked = true;
-            }
-        }
-        spdlog::info("[{}] Flux VAE: free={:.2f} GiB; full-decode need~{:.2f} GiB → {}",
-                     device.str(),
-                     free_b / (1024.0 * 1024.0 * 1024.0),
-                     full_need / (1024.0 * 1024.0 * 1024.0),
-                     tile_lat > 0
-                         ? "TILED (tile_lat=" + std::to_string(tile_lat) +
-                           ", overlap=" + std::to_string(tile_overlap) +
-                           (auto_picked ? ", auto)" : ", user)")
-                         : std::string("FULL-FRAME"));
-    }
-
-    // Reserve the transient decode peak against the ledger (one authority:
-    // max(measured_max, seed)). Held across the decode; weight bytes handled
-    // by ensure_vram_for_stage (VAE in keep). The Flux VAE accumulator is held
-    // to end-of-decode so the probe captures the real peak (unlike DiT).
-    const bool will_tile = (tile_lat > 0 && (tile_lat < Hl || tile_lat < Wl));
-    const std::size_t dec_px = will_tile
-        ? static_cast<std::size_t>(tile_lat * 8) * static_cast<std::size_t>(tile_lat * 8)
-        : static_cast<std::size_t>(8 * Hl) * static_cast<std::size_t>(8 * Wl);
-    const std::size_t vae_seed =
-        static_cast<std::size_t>(kFluxVAEBytesPerImagePixel * static_cast<double>(dec_px));
-    TenancyPins vae_hold = ensure_vram_for_stage(vae_seed, {Component::VAE});
-
-    torch::Tensor img;
-    // Honour the VAE_DECODE_TILED contract stage.cpp documents. `will_tile` is
-    // already computed here, so this family only ever needed the one call — it
-    // was simply never made, and every tiled Z-Image/Flux2 decode was recorded
-    // as a plain VAE_DECODE.
-    foxburrow::set_stage_kind(will_tile ? foxburrow::StageKind::VAE_DECODE_TILED
-                                        : foxburrow::StageKind::VAE_DECODE);
+    const auto Hl = fb::dim(z_for_vae, 2), Wl = fb::dim(z_for_vae, 3);
+    const auto selected = selected_vae_tiles();
+    const int tile_lat = selected.tile_size;
+    // (the tile against the latent decides the tiling, as the tile list the key holds does)
+    const bool will_tile = tile_lat > 0 && (plan::Dim(tile_lat) < Hl || plan::Dim(tile_lat) < Wl);
+    // Honour the VAE_DECODE_TILED contract stage.cpp documents.
+    if (!device.is_meta())
+        foxburrow::set_stage_kind(will_tile ? foxburrow::StageKind::VAE_DECODE_TILED
+                                            : foxburrow::StageKind::VAE_DECODE);
     // SHARED: the decode only reads the weights, so peer lanes may decode
     // concurrently — but both are ordered behind the last lane to load them.
     SharedModuleGuard vae_lk(impl_->vae_mu, device,
                              SharedModuleGuard::Mode::Shared);
     record_module_stream(*vae, device);
-    if (will_tile) {
-        spdlog::info("[{}] Flux VAE: tiled decode tile={} (overlap={}) latent={}x{}",
-                     device.str(), tile_lat, tile_overlap, Hl, Wl);
-        img = tiled_vae_decode(vae, z_for_vae, tile_lat, tile_overlap);
-    } else {
-        spdlog::info("[{}] Flux VAE: full-frame decode latent={}x{}",
-                     device.str(), Hl, Wl);
-        img = vae->decode(z_for_vae);
+    // (tiled_vae_decode decodes whole-frame when the tile covers the latent)
+    torch::Tensor img = tiled_vae_decode(vae, z_for_vae, tile_lat, /*overlap=*/8, selected.tile_batch);
+    if (device.is_meta()) {
+        impl_->vae = FluxAutoencoderKL(nullptr); impl_->vae_loaded = false;
+        return img;
     }
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
@@ -1240,6 +922,163 @@ GeneratedImage ZImagePipeline::stage_pack_image(const GenerateParams& req,
     out.rgb.assign(img_hwc.data_ptr<uint8_t>(),
                    img_hwc.data_ptr<uint8_t>() + (req.width * req.height * 3));
     return out;
+}
+
+std::vector<ContentKey> ZImagePipeline::plan_components(const Stage& stage, const GenerateParams& request,
+                                                        const StageResourcePlan& plan) {
+    if (!request.prepared_host) throw std::logic_error("Z-Image planning has no prepared host metadata");
+    const auto& bundle = request.prepared_host->bundle;
+    const auto& op = stage.op_tag();
+    std::vector<ContentKey> keys;
+    if (op == "zimage_dit_sample") {
+        auto reference = stage.model_ref(); reference.subkind = ModelSubkind::ZImageS3Dit;
+        keys.push_back({reference, component_representation_hash(
+            zimage_dit_payload(bundle.primary.content_tag(), plan.streamed),
+            family_fixed_dtype(ModelFamily::ZImage).value(), "s3_dit")});
+    } else if (op == "zimage_vae_decode") {
+        auto reference = stage.model_ref(); reference.subkind = ModelSubkind::ZImageVae;
+        keys.push_back({reference, component_representation_hash(zimage_vae_payload(bundle.vae.content_tag()),
+                                                                 c10::kFloat, "vae")});
+    }
+    return keys;
+}
+
+std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, const Gpu& card,
+    const std::vector<torch::Tensor>& metadata, const GenerateParams& request, const Qwen3Tokenizer& tokenizer,
+    int width, int height, std::deque<StageResourcePlan>& traced) {
+    if (!request.prepared_host) throw std::logic_error("Z-Image planning has no prepared host metadata");
+    const auto& prepared = *request.prepared_host;
+    const auto& op = stage.op_tag();
+    const bool denoise = op == "zimage_dit_sample";
+    const bool decode = op == "zimage_vae_decode";
+    if (!denoise && !decode) throw std::logic_error("Z-Image operation has no resource implementation: " + op);
+    if (metadata.size() != (denoise ? std::size_t{2} : std::size_t{1}))
+        throw std::logic_error("Z-Image " + op + " retained-input declaration is incomplete");
+    const auto dtype = family_fixed_dtype(ModelFamily::ZImage).value();
+    const auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher) throw std::logic_error("Z-Image planning has no dispatcher");
+    const std::vector<int> tiles = decode ? vae_tile_halvings(request, width, height, kZImageMinVaeTile)
+                                          : std::vector<int>{0};
+    const int maximum_batch = decode ? vae_tile_batch_limit(request, card, false) : 1;
+    // A resident DiT takes no LoRA (load_dit's rule: one shared module); always_stream = zimage_dit forces the
+    // streamed residencies, as h3_dit's and anima_dit's labels do.
+    const bool resident_offered = denoise && request.resolved_loras.empty()
+        && !runtime_tuning().stream_always("zimage_dit");
+    std::vector<plan::PlanDraft> alternatives;
+    for (const auto tile : tiles) {
+      for (int batch = tile ? maximum_batch : 1;; batch = std::max(1, batch / 2)) {
+        auto& traced_plan = traced.emplace_back();
+        auto* plan = &traced_plan;
+        plan->representation = "zimage:" + op + ":" + std::to_string(tile);
+        plan->tile_width = plan->tile_height = tile;
+        plan->tile_batch = batch;
+        if (decode) plan->forward_count = 0;
+        plan->complete = true;
+        std::vector<StreamingLayoutPlan> block_layouts;
+        std::size_t block_storage = 0, block_upload = 0, block_count = 0;
+        S3DiT replay_dit{nullptr};   // (held here: the stage body lets go of the pipeline's)
+        ZImagePipeline pipeline(torch::Device(torch::kMeta), dtype, tokenizer);
+        pipeline.set_bundle(prepared.bundle);
+        {
+            // The modules the replay runs, shape-only, bound to Meta storage: constant work of the key's layouts
+            // (paused: never the stage's trace or pool).
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
+            ShapeModuleConstructionScope shape;
+            if (denoise) {
+                auto dit = S3DiT();
+                dit->to(torch::kMeta, dtype);
+                const auto file_prefix = zimage_dit_file_prefix(prepared.bundle.primary);
+                const auto mapper = make_dit_key_mapper();
+                // Every parameter is the file's (by the loader's names, of its shape), held at the compute dtype.
+                for (const auto& parameter : dit->named_parameters()) {
+                    const auto name = mapper(parameter.key());
+                    const auto source = name ? prepared.bundle.primary.get(file_prefix + *name) : std::nullopt;
+                    if (!source || source->shape != fb::weight_sizes(parameter.value()))
+                        throw std::logic_error("Z-Image DiT source differs from module: " + parameter.key());
+                    const auto bytes = fb::weight_bytes(parameter.value());
+                    if (zdit_is_streamable_param(parameter.key())) block_upload = checked_resource_add(block_upload, bytes);
+                    plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
+                        aligned_device_tensor_bytes(bytes));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, bytes);
+                }
+                // (the streamed walk's blocks, each group's: their layouts are the rings')
+                for (auto* group : {&dit->context_refiner, &dit->noise_refiner, &dit->layers})
+                    for (std::size_t index = 0; index < (*group)->size(); ++index) {
+                        const auto layout = module_layout(*(**group)[index], dtype);
+                        ++block_count;
+                        block_storage = checked_resource_add(block_storage, layout.bytes);
+                        if (std::none_of(block_layouts.begin(), block_layouts.end(),
+                                         [&](const auto& existing) { return existing.layout_hash == layout.hash; }))
+                            block_layouts.push_back({"zimage-block-" + std::to_string(block_layouts.size()),
+                                                     layout.hash, layout.bytes});
+                    }
+                // The LoRA work runs as the streamed walk's (S3DiTImpl::forward, on Meta): on the card's device.
+                DiTStreamingSource replay_source;
+                replay_source.device = torch::Device(torch::kMeta);
+                replay_source.dtype = dtype;
+                dit->set_streaming_source(std::move(replay_source));
+                replay_dit = dit;
+                pipeline.impl_->dit = dit;
+                pipeline.impl_->dit_loaded = true;
+                pipeline.impl_->dit_streamed = false;
+            } else {
+                auto vae = FluxAutoencoderKL();
+                vae->to(torch::kMeta, torch::kFloat32);
+                for (const auto& parameter : vae->named_parameters()) {
+                    const auto source = prepared.bundle.vae.get(parameter.key());
+                    if (!source || source->shape != fb::weight_sizes(parameter.value()))
+                        throw std::logic_error("Z-Image VAE source differs from module: " + parameter.key());
+                    plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
+                        aligned_device_tensor_bytes(fb::weight_bytes(parameter.value())));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes,
+                                                                   fb::weight_bytes(parameter.value()));
+                }
+                pipeline.impl_->vae = vae;
+                pipeline.impl_->vae_loaded = true;
+            }
+        }
+        StageResourcePlanScope selection(std::make_shared<StageResourcePlan>(*plan));
+        MetaOperatorPlanningScope operators(card.cuda_index(), *plan, card.total_vram_bytes());
+        torch::NoGradGuard no_grad;
+        MetaAllocationTraceScope trace(512, true);
+        auto output = denoise ? pipeline.stage_dit_sample(request, metadata[0], metadata[1])
+                              : pipeline.stage_vae_decode(request, metadata[0]);
+        auto draft = fb::draft_of(*plan);
+        fb::finish_trace(draft, trace, {output});
+        plan = &draft.plan;   // (from here on the draft's plan: plain fields only)
+        if (denoise) {
+            // (the replay walks every step: its forwards are the run's, which streamed uploads scale by)
+            plan->forward_count = replay_dit->metadata_forward_count;
+            if (!plan->forward_count) throw std::logic_error("Z-Image metadata sampling executed no forwards");
+            if (block_storage > plan->resident_weights_bytes || block_upload > plan->initial_h2d_bytes)
+                throw std::logic_error("Z-Image streaming blocks exceed the full representation");
+            if (resident_offered) alternatives.push_back(draft);
+            const int max_depth = std::min(static_cast<int>(block_count),
+                                           std::max(1, dispatcher->defaults().prefetch_depth));
+            for (int depth = 1; depth <= max_depth; ++depth) {
+                auto streamed_draft = draft;
+                auto& streamed = streamed_draft.plan;
+                streamed.representation += ":streamed:" + std::to_string(depth);
+                streamed.streamed = true;
+                streamed.prefetch_depth = depth;
+                streamed.streaming_layouts = block_layouts;
+                streamed.resident_weights_bytes -= block_storage;
+                streamed.initial_h2d_bytes -= block_upload;
+                streamed.h2d_bytes_per_forward = block_upload;
+                for (const auto& layout : block_layouts)
+                    streamed.streaming_ring_bytes = checked_resource_add(streamed.streaming_ring_bytes,
+                        checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
+                alternatives.push_back(std::move(streamed_draft));
+            }
+        } else {
+            if (!plan->forward_count) throw std::logic_error("Z-Image VAE metadata executed no tile forwards");
+            alternatives.push_back(draft);
+        }
+        if (batch == 1) break;
+      }
+    }
+    return alternatives;
 }
 
 }  // namespace foxburrow

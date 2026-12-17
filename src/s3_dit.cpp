@@ -96,14 +96,16 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
     // (a LoRA that has already failed on a block is not worked on again: its job is over)
     if (failure.failed() || targets.empty()) return;
     // Accrue the time spent applying this LoRA to this block into the stage's
-    // LoRA total — flushed as one APPLY_LORA row by stage_dit_sample.
+    // LoRA total — flushed as one APPLY_LORA row by stage_dit_sample. (A Meta
+    // resource replay does the work, never the time: no row of its own.)
     struct LoraApplyTimer {
+        bool timed = true;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~LoraApplyTimer() {
-            foxburrow::add_lora_apply_us(std::chrono::duration_cast<std::chrono::microseconds>(
+            if (timed) foxburrow::add_lora_apply_us(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         }
-    } _lora_timer;
+    } _lora_timer{!device.is_meta()};
     const auto fail = [&](const std::string& why) {
         const std::string text = "lora '" + lora_name + "', block " + block_name + ": " + why;
         failure.set(text);
@@ -713,7 +715,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     auto x_tok  = x_embedder->forward(x_unf);                 // [B, N, dim]
     {
         static int once = 0;
-        if (once++ == 0) {
+        if (!x.is_meta() && once++ == 0) {
             auto x32 = x_tok.to(torch::kFloat32);
             spdlog::info("DiT stats: x_embedded mean={:.3f} std={:.3f} min={:.3f} max={:.3f}",
                          x32.mean().item<float>(), x32.std().item<float>(),
@@ -725,7 +727,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     auto cap_tok = cap_embedder->forward(cap.to(dtype));  // [B, T_cap, dim]
     {
         static int once = 0;
-        if (once++ == 0) {
+        if (!x.is_meta() && once++ == 0) {
             auto c32 = cap_tok.to(torch::kFloat32);
             auto cin32 = cap.to(torch::kFloat32);
             spdlog::info("DiT stats: cap_in    mean={:.3f} std={:.3f} min={:.3f} max={:.3f}",
@@ -804,7 +806,9 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
         // stream — a read-before-write with no fence between them. The tables
         // are small (cos/sin over the axis dims), so a per-stream copy is far
         // cheaper than the alternative of recording and waiting on an event.
-        std::string key = std::to_string(device.is_cuda() ? device.index() : -1)
+        // (and by device TYPE: a Meta replay's tables are not a CPU run's, both index -1)
+        std::string key = std::string(c10::DeviceTypeName(device.type(), true)) + ":" +
+                          std::to_string(device.is_cuda() ? device.index() : -1)
                         + "@" + std::to_string(
                               device.is_cuda()
                                   ? static_cast<long long>(
@@ -833,6 +837,8 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     torch::Tensor cap_mask, img_mask;
 
     // ---- 6) Timestep embedding → adaln conditioning.
+    // (a Meta resource replay counts its forwards: the plan's forward count, which streamed uploads scale by)
+    if (x.is_meta()) ++metadata_forward_count;
     auto t_freq = sinusoidal_timestep_embedding(t, /*dim=*/256,
                                                 /*max_period=*/10000.0, /*time_factor=*/1000.0);   // [B, 256] fp32
     t_freq = t_freq.to(dtype);
@@ -874,7 +880,9 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
         group_begin += n;
         run_blocks(stream_session_.get(), begin, begin + n, [&](std::size_t index) {
             auto& block = *group[index - begin];
-            if (stream_session_) {
+            // (a Meta resource replay walks resident, and does the streamed walk's LoRA work: the work a streamed
+            //  plan funds; a plan that keeps the DiT resident is offered only without LoRAs, ZImagePipeline)
+            if (stream_session_ || x.is_meta()) {
                 // NON-PERTURBING weight check. A value-reading probe syncs, and this fault vanishes under
                 // syncs -- so "were the weights ready when the forward ran?" cannot be answered by reading
                 // them. OR a flag on device instead and read it once, after the whole stack. (The
@@ -951,7 +959,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     //   b (h w) (p1 p2 c) -> b c (h p1) (w p2)
     {
         static int once = 0;
-        if (once++ == 0) {
+        if (!x.is_meta() && once++ == 0) {
             auto u32 = unified.to(torch::kFloat32);
             auto a32 = adaln.to(torch::kFloat32);
             spdlog::info("DiT pre-final: unified mean={:.3f} std={:.3f} min={:.3f} max={:.3f}; adaln mean={:.3f} std={:.3f} min={:.3f} max={:.3f}",
@@ -964,7 +972,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     unified = final_layer->forward(unified, adaln);                       // [B, T_total, 64]
     {
         static int once = 0;
-        if (once++ == 0) {
+        if (!x.is_meta() && once++ == 0) {
             auto u32 = unified.to(torch::kFloat32);
             spdlog::info("DiT post-final: unified mean={:.3f} std={:.3f} min={:.3f} max={:.3f}",
                          u32.mean().item<float>(), u32.std().item<float>(),

@@ -953,14 +953,8 @@ Pipeline* ensure_pipeline(WorkerT* w,
         switch (family) {
             case ModelFamily::ZImage: {
                 if (!qwen_tok) throw std::runtime_error("Z-Image requested but Qwen3 tokenizer not loaded");
-                auto zip = std::make_unique<ZImagePipeline>(w->device, family_compute_dtype(ModelFamily::ZImage, dtype), *qwen_tok);
-                // Per-card DiT block prefetch depth from INI ([GPU-...]
-                // prefetch_depth overrides [defaults] prefetch_depth).
-                // Stored on the pipeline so the next load_dit() picks
-                // it up when building DiTStreamingSource.
-                zip->set_dit_prefetch_depth(
-                    eff_prefetch_depth(w->gpu, w->parent->config().defaults));
-                p = std::move(zip);
+                // (the DiT's residency and block lookahead are each stage's committed plan's)
+                p = std::make_unique<ZImagePipeline>(w->device, family_compute_dtype(ModelFamily::ZImage, dtype), *qwen_tok);
                 break;
             }
             case ModelFamily::Flux2: {

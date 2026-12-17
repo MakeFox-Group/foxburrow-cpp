@@ -5,6 +5,7 @@
 #include "foxburrow/anima_text.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/model_type.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
@@ -641,7 +642,8 @@ std::vector<StageResourcePlan> image_family_resource_plans(
        .flag("anima_vae_stream", runtime_tuning().stream_always("anima_vae"))
        .count("prefetch_override", runtime_tuning().prefetch_depth_override)
        .count("vae_tile_batch_card", card_vae_tile_batch(card))
-       .flag("anima_fp8", runtime_tuning().anima.fp8_enabled);
+       .flag("anima_fp8", runtime_tuning().anima.fp8_enabled)
+       .flag("zimage_stream", runtime_tuning().stream_always("zimage_dit"));
     // The weights' layouts, never their contents: the components (the weights' contents and the stage's model
     // reference) are the job's, named by the request's finish (plan_components) as are its host owners.
     plan::key_source(key, "primary", prepared->bundle.primary);
@@ -674,7 +676,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     // The job's settings. Only the Anima and MOSS replays read the job itself; the other families' text
     // and placeholder plans, asked for after their job is gone (a cancel racing a claim), are keyed without it.
     const bool reads_job = prepared->family == ModelFamily::Moss
-        || (prepared->family == ModelFamily::Anima && !text_op);
+        || ((prepared->family == ModelFamily::Anima || prepared->family == ModelFamily::ZImage) && !text_op);
     if (!owner && reads_job) throw std::logic_error("image resource planning lost its owning job");
     // A templated op (ImageTemplate): its sizes are symbols, its inputs made at them, checked here against the
     // stage's real inputs (a difference: the exact tier, logged). Every other plan is the exact tier's (the
@@ -829,6 +831,24 @@ std::vector<StageResourcePlan> image_family_resource_plans(
                 plan.retained_components = AnimaPipeline::plan_components(stage, request, components, anima_dit, plan);
                 if (dit_op) plan.prepared_models.push_back(anima_dit);
             }
+        };
+        plans = plan::plan_stage(plan_request);
+    } else if (prepared->family == ModelFamily::ZImage) {
+        // The DiT and VAE stages replay their bodies on Meta (ZImagePipeline::resource_plans), the exact tier's:
+        // the sizes and inputs keyed above.
+        auto request = owner->params();
+        request.prepared_host = prepared;
+        request.resolved_loras = prepared->loras;
+        const auto* tokenizer = dispatcher->qwen_tokenizer();
+        if (!tokenizer) throw std::logic_error("Z-Image planning has no Qwen3 tokenizer");
+        std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
+        plan_request.trace = [&](std::span<const plan::Dim> symbols) {
+            const auto [flat, metadata] = trace_inputs(symbols);
+            (void)flat;
+            return ZImagePipeline::resource_plans(stage, card, metadata, request, *tokenizer, width, height, traced);
+        };
+        plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
+            for (auto& plan : plans) plan.retained_components = ZImagePipeline::plan_components(stage, request, plan);
         };
         plans = plan::plan_stage(plan_request);
     } else {

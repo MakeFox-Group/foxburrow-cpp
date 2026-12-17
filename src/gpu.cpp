@@ -2,6 +2,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/tagger_cache.hpp"   // tagger_seat_plan
 #include "foxburrow/cuda_thread.hpp"
 #include "foxburrow/native_kernel_residency.hpp"
 #include "foxburrow/torch.hpp"
@@ -2360,11 +2361,11 @@ bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& 
                           std::string& reason) {
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
-    auto alternatives = stage.resource_plans_for_inputs(*this, inputs);
-    alternatives.erase(std::remove_if(alternatives.begin(), alternatives.end(),
-        [](const auto& plan) { return !plan.complete; }), alternatives.end());
-    if (alternatives.empty()) { reason = "stage resource preparation is incomplete"; return false; }
-    auto plan = std::move(alternatives.front());
+    // A TAG JOB IS NEVER PLANNED: it commits its seat's plan (tagger_seat_plan), made once when the seat was
+    // sized for every token grid a picture can make, so it fits the seat by construction.
+    const auto seat_plan = tagger_seat_plan(*this);
+    if (!seat_plan || !seat_plan->complete) { reason = "this card's tagger seat is not sized"; return false; }
+    auto plan = *seat_plan;
     StageClaim claim;
     claim.stage = stage.id();
     claim.job = stage.job_id();
@@ -2395,7 +2396,6 @@ bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& 
             }
     }
     claim.resident_hold = std::make_shared<TenancyPins>(pin(tokens));
-    fb::VmmSpace::ExecutionBudget reserved;
     {
         std::lock_guard lk(stage_claim_mu_);
         if (tagger_seat_ != TaggerSeat::Ready || tagger_withheld_ || !tagger_execution_) {
@@ -2411,21 +2411,8 @@ bool Gpu::claim_tag_stage(const Stage& stage, const std::vector<torch::Tensor>& 
             return false;
         }
         claim.execution = tagger_execution_;
-        reserved = tagger_budget_;
-        const auto budget = claim.budget;
         for (auto& [id, other] : stage_claims_) other.alone = false;
         tag_claims_.emplace(stage.id(), std::move(claim));
-        // A tag job that asks for more than the seat was sized for is not
-        // refused: the allocator funds the excess when the card has it
-        // (VmmSpace's overdraft) and says so. It is named here so that the
-        // sizing (tagger_seat_budget) can be corrected.
-        for (std::size_t kind = 0; kind != budget.bytes.size(); ++kind)
-            if (budget.bytes[kind] > reserved.bytes[kind]) {
-                spdlog::warn("[tagger] cuda={} stage={} plans {} byte(s) of kind {} against a seat of {}: "
-                             "the seat is undersized for this input",
-                             cuda_index_, stage.id(), budget.bytes[kind], kind, reserved.bytes[kind]);
-                break;
-            }
     }
     stage.commit_resource_plan(cuda_index(), std::move(plan));
     return true;

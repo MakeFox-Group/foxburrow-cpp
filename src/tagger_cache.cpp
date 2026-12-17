@@ -721,16 +721,6 @@ StageResourcePlan tagger_grid_plan(const std::shared_ptr<TaggerModel>& model,
 }
 }  // namespace
 
-StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepared,
-    const Gpu& card, std::int64_t image_height, std::int64_t image_width) {
-    const auto model = std::dynamic_pointer_cast<TaggerModel>(prepared);
-    if (!model || image_height <= 0 || image_width <= 0 || image_height > INT_MAX || image_width > INT_MAX)
-        throw std::logic_error("tagger planning requires its prepared source and valid image geometry");
-    const auto grid = jtp3_grid_for_image(static_cast<int>(image_height), static_cast<int>(image_width),
-        kJTP3PatchSize, kJTP3MaxSeqLen);
-    return tagger_grid_plan(model, prepared, card, grid, true);
-}
-
 namespace {
 // The device copies of a tag job's prepared input: what
 // Stage::resource_plans_for_inputs adds to the plan of a real tag stage as
@@ -747,11 +737,37 @@ std::size_t tagger_input_copy_bytes(const Tagger& tagger, c10::ScalarType dtype)
         checked_resource_add(bytes({1, kJTP3MaxSeqLen, 2}, c10::kLong),
                              bytes({1, kJTP3MaxSeqLen}, c10::kBool)));
 }
-// The token grid (rows, columns) whose plan holds the most working memory,
-// per card and tagger source, as tagger_seat_budget found it: the picture the
-// seat's first forward is run with.
-std::mutex seat_grid_mutex;
-std::map<std::pair<int, std::string>, std::pair<int, int>> seat_grids;
+// Per card and tagger source, as tagger_seat_budget found them: the token
+// grid (rows, columns) whose plan holds the most working memory (the picture
+// the seat's first forward is run with), and the seat's plan.
+// (one per card: a seat sized again, for another tagger source, replaces it)
+struct SeatRecord {
+    std::string source;   // the tagger source's payload digest
+    std::pair<int, int> largest{1, 1};
+    std::shared_ptr<const StageResourcePlan> plan;
+};
+std::mutex seat_mutex;
+std::map<int, SeatRecord> seats;
+
+// Each byte field of `into` raised to `grid`'s (the seat holds every grid's largest), and any operator plan
+// `grid` holds that `into` does not (every grid's are the same geometries: none is expected).
+void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid) {
+    for (auto field : {&StageResourcePlan::resident_weights_bytes, &StageResourcePlan::streaming_ring_bytes,
+                       &StageResourcePlan::graph_storage_bytes, &StageResourcePlan::workspace_reuse_bytes,
+                       &StageResourcePlan::retained_input_bytes, &StageResourcePlan::input_copy_bytes,
+                       &StageResourcePlan::output_bytes, &StageResourcePlan::activation_bytes,
+                       &StageResourcePlan::library_workspace_bytes, &StageResourcePlan::transient_load_bytes,
+                       &StageResourcePlan::external_bytes, &StageResourcePlan::first_run_code_bytes})
+        into.*field = std::max(into.*field, grid.*field);
+    const auto merge = [](auto& mine, const auto& theirs) {
+        for (const auto& plan : theirs)
+            if (std::find(mine.begin(), mine.end(), plan) == mine.end()) mine.push_back(plan);
+    };
+    merge(into.attention_plans, grid.attention_plans);
+    merge(into.convolution_plans, grid.convolution_plans);
+    merge(into.nvfp4_plans, grid.nvfp4_plans);
+    merge(into.sage_plans, grid.sage_plans);
+}
 }  // namespace
 
 fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,
@@ -761,19 +777,31 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
     const auto copies = tagger_input_copy_bytes(*model->blueprint(), model->master()->dtype());
     fb::VmmSpace::ExecutionBudget budget;
     std::pair<int, int> largest{1, 1};   // the grid whose plan holds the most working memory
+    std::size_t largest_working = 0;
+    std::optional<StageResourcePlan> seat;   // (the largest grid's plan, raised to every grid's fields)
+    std::vector<StageResourcePlan> others;
     // (each grid's plan as a job of that grid gets it: evaluated from the key's template, never remembered)
     const auto hold = [&](std::pair<int, int> grid) {
         auto plan = tagger_grid_plan(model, prepared, card, grid, false);
         plan.input_copy_bytes = checked_resource_add(plan.input_copy_bytes, copies);
-        if (plan.workspace_bytes() > budget.bytes[1]) largest = grid;
-        budget.bytes[0] = std::max(budget.bytes[0], plan.durable_bytes());
-        budget.bytes[1] = std::max(budget.bytes[1], plan.workspace_bytes());
-        budget.bytes[2] = std::max(budget.bytes[2], plan.external_bytes);
+        if (!seat || plan.workspace_bytes() > largest_working) {
+            largest = grid;
+            largest_working = plan.workspace_bytes();
+            if (seat) others.push_back(std::move(*seat));
+            seat = std::move(plan);
+        } else {
+            raise_seat_plan(*seat, plan);
+        }
     };
-    // (remembered for the seat's first forward: load_seated_tagger)
+    // (the seat's plan and budget, remembered for every tag job and the seat's first forward)
     const auto remember = [&] {
-        std::lock_guard lock(seat_grid_mutex);
-        seat_grids[{card.cuda_index(), prepared->key().hash.digest.hex()}] = largest;
+        for (const auto& other : others) raise_seat_plan(*seat, other);
+        budget.bytes[0] = seat->durable_bytes();
+        budget.bytes[1] = seat->workspace_bytes();
+        budget.bytes[2] = seat->external_bytes;
+        std::lock_guard lock(seat_mutex);
+        seats[card.cuda_index()] = SeatRecord{prepared->key().hash.digest.hex(), largest,
+                                              std::make_shared<const StageResourcePlan>(std::move(*seat))};
     };
     if (model->blueprint()->architecture() == "jtp_pilot2") {
         // (one input shape, whatever the picture: one plan)
@@ -807,6 +835,12 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
                  budget.bytes[0] >> 20, budget.bytes[1] >> 20, largest.first, largest.second, budget.bytes[2] >> 20);
     return budget;
+}
+
+std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card) {
+    std::lock_guard lock(seat_mutex);
+    const auto found = seats.find(card.cuda_index());
+    return found == seats.end() ? nullptr : found->second.plan;
 }
 
 void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
@@ -857,19 +891,20 @@ void load_seated_tagger(Gpu& card, const std::shared_ptr<ModelBase>& prepared,
     // The working memory is then on the card, in the seat's workspace pool,
     // in the block sizes the largest tag job asks for; and a tagger that
     // cannot run here is found now, not by the first picture that asks.
-    std::pair<int, int> grid{1, 1};
+    SeatRecord seat;
     {
-        std::lock_guard lock(seat_grid_mutex);
-        const auto found = seat_grids.find({card.cuda_index(), prepared->key().hash.digest.hex()});
-        if (found == seat_grids.end())
+        std::lock_guard lock(seat_mutex);
+        const auto found = seats.find(card.cuda_index());
+        if (found == seats.end() || found->second.source != prepared->key().hash.digest.hex())
             throw std::logic_error("a tagger's seat is sized (tagger_seat_budget) before it is loaded");
-        grid = found->second;
+        seat = found->second;
     }
-    // (rows and columns of whole patches: the grid of exactly this picture)
-    const std::int64_t height = static_cast<std::int64_t>(grid.first) * kJTP3PatchSize;
-    const std::int64_t width = static_cast<std::int64_t>(grid.second) * kJTP3PatchSize;
-    auto plan = std::make_shared<StageResourcePlan>(tagger_resource_plan(prepared, card, height, width));
-    StageResourcePlanScope plan_scope(plan);
+    // (rows and columns of whole patches: the grid of exactly this picture; jtp_pilot2's one input shape
+    // takes any picture)
+    const std::int64_t height = static_cast<std::int64_t>(seat.largest.first) * kJTP3PatchSize;
+    const std::int64_t width = static_cast<std::int64_t>(seat.largest.second) * kJTP3PatchSize;
+    // (the seat's plan, as every tag job on this card commits it)
+    StageResourcePlanScope plan_scope(seat.plan);
     fb::LifetimeScope lifetime(fb::Lifetime::Transient);
     const auto picture = torch::zeros({height, width, 3},
         torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));

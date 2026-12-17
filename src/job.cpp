@@ -345,8 +345,7 @@ public:
             throw std::logic_error("tagger stage has no prepared host source");
         return storage->owners.front();
     }
-    void set_image_geometry(int height, int width, int grid_height, int grid_width) {
-        image_height_ = height; image_width_ = width;
+    void set_token_grid(int grid_height, int grid_width) {
         grid_height_ = grid_height; grid_width_ = grid_width;
     }
     std::vector<ContentKey> keep_set(const Gpu&) const override {
@@ -354,11 +353,10 @@ public:
         return storage && !storage->owners.empty()
             ? std::vector<ContentKey>{storage->owners.front()->key()} : std::vector<ContentKey>{};
     }
-    std::vector<StageResourcePlan> resource_plans(const Gpu& card,
-        const std::vector<torch::Tensor>& input) const override {
-        if (input.size() != 3 || !input.front().defined())
-            throw std::logic_error("tagger planning has no prepared image tensors");
-        return {tagger_resource_plan(prepared_model(), card, image_height_, image_width_)};
+    std::vector<StageResourcePlan> resource_plans(const Gpu&, const std::vector<torch::Tensor>&) const override {
+        // A TAG JOB IS NEVER PLANNED: it runs in its card's tagger seat and commits the seat's plan, made
+        // once for every picture when the seat was sized (Gpu::claim_tag_stage, tagger_seat_plan).
+        throw std::logic_error("a tag stage is not planned: it commits its tagger seat's plan");
     }
     void run(Lane& lane, StageBus& bus) override {
         PreparedTaggerInput input;
@@ -379,7 +377,6 @@ public:
 private:
     double threshold_;
     int top_k_;
-    int image_height_ = 0, image_width_ = 0;
     int grid_height_ = 0, grid_width_ = 0;
 };
 
@@ -403,8 +400,7 @@ public:
         auto image = decode_image_bytes(image_, true);
         auto input = prepare_tagger_image(owner, image);
         image_.reset();
-        target->set_image_geometry(static_cast<int>(image.size(0)), static_cast<int>(image.size(1)),
-            input.grid_height, input.grid_width);
+        target->set_token_grid(input.grid_height, input.grid_width);
         target->set_host_preparation(std::move(storage));
         if (!input.coordinates.defined()) input.coordinates = torch::empty({0}, torch::kLong);
         if (!input.valid.defined()) input.valid = torch::empty({0}, torch::kBool);

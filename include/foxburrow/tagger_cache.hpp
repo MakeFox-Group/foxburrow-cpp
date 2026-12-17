@@ -152,9 +152,6 @@ private:
 TaggerCache& global_tagger_cache();
 PreparedTaggerInput prepare_tagger_image(const std::shared_ptr<ModelBase>& prepared,
     const torch::Tensor& image);
-StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepared,
-    const Gpu& card, std::int64_t image_height, std::int64_t image_width);
-
 // THE CARD'S TAGGER SEAT (see Gpu, "THE CARD'S TAGGER").
 //
 // What the standing reservation of `prepared` on `card` holds: its weights,
@@ -163,6 +160,16 @@ StageResourcePlan tagger_resource_plan(const std::shared_ptr<ModelBase>& prepare
 // largest, never a constant.
 fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,
     const Gpu& card);
+// THE SEAT'S PLAN, made by tagger_seat_budget: the plan every tag job on this
+// card commits (Gpu::claim_tag_stage), so a tag job is never planned. Every
+// token grid a picture can make runs the same operators at the same
+// geometries (the NaFlex sequence is padded to its whole length; only the
+// position embedding's resize differs), so the plan of the grid with the most
+// working memory, each byte field raised to its largest over every grid,
+// serves every picture and is the seat's budget. The card's last seat's
+// (Gpu::claim_tag_stage commits it only while that seat is Ready with the
+// stage's tagger); null before any seat is sized.
+std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card);
 // Loads the tagger into the reservation the card has claimed
 // (Gpu::claim_tagger_seat) and runs one forward of the largest input on
 // `stream` (the picture whose plan tagger_seat_budget found to hold the most

@@ -159,6 +159,17 @@ Rules for this list (owner, 2026-12-16):
     - LOW the hires mask's keyed sizes split templates per base canvas: by design (above).
     - NIT the x_hr comment overstated its check: reworded. NIT the CLIP shapes were built twice: once now
       (weights from module_layout, the loader's per-tensor aligned storage); the shadowing name renamed.
+    AUDIT 5 (12-17, Sonnet, 389bfc52 at 5d463838), fixed or answered:
+    - HIGH Anima's denoise stage still named the deleted SingleCond (would not compile): a local PromptCond.
+    - LOW text_embed's row index was torch::arange(ids.size(0)): a constant in a template, under-counted past
+      64 rows; now fb::arange(fb::dim(ids, 0)), the batch symbol.
+    - LOW the embedder's shape model was built and restored twice per trace: once now (weights measured in
+      its own scope, then the same model traced), as gemma4 vision does.
+    - LOW request alignment/graph_pool: one convention now (the header says it): a request's body-0 scope
+      matches its family's own scopes (512, pooled); shared_model_plans sets it like every other family.
+    - NIT the tile set is every power of two below the longest prompt (up to ~10 traces of the encoder on
+      Meta per key, once per template; the finish prunes those that save nothing). Accepted: a trace-time
+      early stop would bake the first job's numbers into a set the key must fix.
   - [x] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the
     exact tier: onto the traced Qwen3/T5 encoders (Qwen3 is on Dims already), templated (tokens a symbol).
     RESEARCH (12-17, read in the code): the replay is text_plans (image_family_resource_plan.cpp), serving

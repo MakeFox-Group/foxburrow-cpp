@@ -285,6 +285,8 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     plan::PlanRequest request{plan::PlanKey(family, op, card.cuda_index(), workspace)};
     request.memoize = memoize;
+    request.alignment = 512;   // (its builders' own scopes: MetaAllocationTraceScope(512, true))
+    request.graph_pool = true;
     // The master's layout: every builder restores its module from it (its contents, and the model's key, are
     // the components finish attaches per job). Two checkpoints of one architecture share their plans.
     request.key.layout("model", plan::layout_of(master));

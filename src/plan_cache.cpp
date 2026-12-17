@@ -1,6 +1,7 @@
 #include "foxburrow/plan_cache.hpp"
 
 #include "foxburrow/kernel_tuning.hpp"
+#include "foxburrow/lora.hpp"
 #include "foxburrow/model_source.hpp"
 #include "foxburrow/lru_map.hpp"
 #include "foxburrow/plan_access.hpp"
@@ -192,6 +193,26 @@ std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header) {
     return memo_layout(header, "header", [&] {
         LayoutHash h;
         if (header) h.add(*header);
+        return h.value();
+    });
+}
+
+std::uint64_t layout_of(const std::shared_ptr<const PreparedLoraFactors>& factors) {
+    if (!factors) return LayoutHash{}.value();
+    return memo_layout(factors, "lora_factors", [&] {
+        LayoutHash h;
+        for (const auto& record : factors->records) {
+            h.add(record.module_name + ".kind", static_cast<std::uint64_t>(record.kind));
+            const auto offset = static_cast<std::uint64_t>(static_cast<std::uint32_t>(record.row_offset));
+            h.add(record.module_name + ".rows", (offset << 32) | static_cast<std::uint32_t>(record.row_size));
+            for (const auto& [part, tensor] : {std::pair{".A", &record.A}, std::pair{".B", &record.B},
+                                               std::pair{".D", &record.D}, std::pair{".bias", &record.bias_delta}}) {
+                if (!tensor->defined()) { h.add(record.module_name + part + ".none", 0); continue; }
+                const auto sizes = fb::weight_sizes(*tensor);
+                h.add(record.module_name + part, sizes, static_cast<int>(tensor->scalar_type()));
+            }
+        }
+        h.add("device_bytes", static_cast<std::uint64_t>(factors->device_bytes));
         return h.value();
     });
 }

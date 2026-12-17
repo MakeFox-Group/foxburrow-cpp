@@ -24,6 +24,7 @@
 namespace at { class Tensor; }
 namespace foxburrow {
 class SafetensorsFile;
+class PreparedLoraFactors;
 class Weights;
 class ModelSource;
 }
@@ -82,6 +83,9 @@ std::uint64_t memo_layout(const std::shared_ptr<const void>& owner, std::string_
 // A weights file's (header) or host weights' layout, through memo_layout. An empty handle: the empty hash.
 std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header);
 std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights);
+// Prepared LoRA factors' layout: each record's module, kind, rows and tensors' sizes and dtypes, and the device
+// bytes they take (never a scale or a value). No factors: the empty hash.
+std::uint64_t layout_of(const std::shared_ptr<const PreparedLoraFactors>& factors);
 // A weights file's layout in the key (names, shapes, dtypes: never its contents or label); an empty source has
 // the empty hash.
 void key_source(PlanKey& key, std::string_view name, const ModelSource& source);
@@ -121,8 +125,8 @@ struct PlanRequest {
     // false: answers are not remembered (a sweep over many sizes, as the tagger seat's sizing: each is evaluated
     // from its template and would only evict the shared plans jobs reuse).
     bool memoize = true;
-    // The PlanTrace's own allocator scope (body 0). Families that open their own scopes per alternative
-    // leave the defaults.
+    // The PlanTrace's own allocator scope (body 0): set to what the family's own per-alternative scopes use
+    // (every device family: 512-byte blocks, graph pool), so anything allocated outside them counts alike.
     std::size_t alignment = 1;
     bool graph_pool = false;
     // Runs the family's model code once and returns one draft per alternative. `symbols` are the symbols as

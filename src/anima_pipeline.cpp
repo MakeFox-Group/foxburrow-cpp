@@ -1242,7 +1242,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         || plan::traced_values(fb::shape(cond.t5w)) != plan::traced_values(fb::shape(cond.t5)))
         throw std::logic_error("Anima prepared text layout or schedule disagrees with execution");
     const auto sizes = impl_->sizes(req);
-    const auto select = [&](std::size_t index) -> SingleCond {
+    struct PromptCond { torch::Tensor qh, t5, t5w; };
+    const auto select = [&](std::size_t index) -> PromptCond {
         const auto& q = sizes.qwen_tokens.at(index);
         const auto& t = sizes.t5_tokens.at(index);
         return {fb::narrow(cond.qh, 1, sizes.qwen_offset(index), q),

@@ -385,7 +385,7 @@ torch::Tensor text_embed(LoadedTextEmbedder& embedder, const torch::Tensor& ids,
     // its own last token. A row's padding comes after that token: causal
     // attention keeps it from reaching the row's real tokens.
     const auto hidden = embedder.model->norm->forward(embedder.model->encode_penultimate(ids));
-    const auto rows = torch::arange(ids.size(0), last.options());
+    const auto rows = fb::arange(fb::dim(ids, 0), last.options());   // (a plan's trace: the batch symbol)
     const auto vectors = hidden.index({rows, last}).to(torch::kFloat32);                // [B, width]
     const auto length = vectors.norm(2, /*dim=*/{-1}, /*keepdim=*/true).clamp_min(1e-12);
     return vectors.div(length);
@@ -427,17 +427,23 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
             const auto& length = sizes[1];
             auto& plan = traced.emplace_back();
             plan.representation = model->shape().int8 ? "qwen3-text-embedder-int8-convrot" : "qwen3-text-embedder-bf16";
+            // The stage's model, shape-only on Meta, bound to the master and held as materialise holds it (an INT8
+            // weight transposed and padded): its storage is the resident weights, measured in its own scope
+            // (constant work of the key's weights, never the stage's trace or pool); the trace below runs it.
+            LoadedTextEmbedder traced_model;
             {
-                // (the model's layout: constant work of the key's weights, never the trace)
                 const plan::PlanTracePause untraced;
-                auto shape = shape_model(model->shape());
+                {
+                    const MetaAllocationTracePause unpooled;
+                    traced_model.model = shape_model(model->shape());
+                }
                 MetaAllocationTraceScope weights(512);
-                const auto loaded = restore_module_from_host(*shape, *source, torch::kMeta, c10::kBFloat16);
+                const auto loaded = restore_module_from_host(*traced_model.model, *source, torch::kMeta,
+                                                             c10::kBFloat16);
                 if (!loaded.missing.empty() || !loaded.shape_mismatches.empty())
                     throw std::logic_error("text embedder prepared source does not match its module");
-                // (held as materialise holds them: an INT8 weight transposed and padded)
                 if (model->shape().int8)
-                    for (auto& [name, linear] : decoder_linears(shape)) linear->hold_int8_transposed();
+                    for (auto& [name, linear] : decoder_linears(traced_model.model)) linear->hold_int8_transposed();
                 plan.resident_weights_bytes = weights.live_bytes();
             }
             plan.initial_h2d_bytes = source->bytes();
@@ -450,18 +456,8 @@ StageResourcePlan text_embedder_resource_plan(const std::shared_ptr<ModelBase>& 
                 plan.transient_load_bytes = std::max(plan.transient_load_bytes, aligned_device_tensor_bytes(
                     static_cast<std::size_t>(pad8(g.intermediate) * pad8(g.hidden))));
             }
-            // The stage's own forward, traced: text_embed over the model shape-only on Meta, bound to the
-            // master and held as materialise holds it (paused: never the stage's trace or pool), at the batch and
-            // token symbols. Its INT8 linears allocate their temporaries on Dims (int8_convrot_linear).
-            LoadedTextEmbedder traced_model;
-            {
-                const plan::PlanTracePause untraced;
-                const MetaAllocationTracePause unpooled;
-                traced_model.model = shape_model(model->shape());
-                (void)restore_module_from_host(*traced_model.model, *source, torch::kMeta, c10::kBFloat16);
-                if (model->shape().int8)
-                    for (auto& [name, linear] : decoder_linears(traced_model.model)) linear->hold_int8_transposed();
-            }
+            // The stage's own forward, traced: text_embed over that model at the batch and token symbols. Its
+            // INT8 linears allocate their temporaries on Dims (int8_convrot_linear).
             MetaOperatorPlanningScope operators(card.cuda_index(), plan,
                 fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
             MetaAllocationTraceScope trace(512, true);

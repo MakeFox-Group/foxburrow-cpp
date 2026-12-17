@@ -174,9 +174,19 @@ inline constexpr std::size_t kMaxVariants = 8;
 inline constexpr std::uint64_t kCheckInterval = 64;
 
 // For tests and the log: the cache's counts.
+// The time template answers took (the variants evaluated until one applied: guards, formulas and the replay)
+// per family and op since start, against §12's bar of 2 ms at the 99th percentile (Q-F). The quantiles come
+// from geometric buckets (each 1.25x the last, from 10 us; HdrHistogram's and Prometheus's scheme): an upper
+// bound at most 25% high, never low, capped at the largest time seen.
+struct PlanEvaluationTiming {
+    std::string family, op;
+    std::uint64_t count = 0;
+    double p50_ms = 0, p99_ms = 0, max_ms = 0;
+};
 struct PlanCacheStats {
     std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
     std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
+    std::vector<PlanEvaluationTiming> evaluation;   // (GET /plan)
 };
 PlanCacheStats plan_cache_stats();
 

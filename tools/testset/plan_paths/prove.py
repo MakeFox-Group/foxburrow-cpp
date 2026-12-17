@@ -28,7 +28,6 @@ asked of the plan-paths test's whole traces. Each question prints its answer per
   qsim The allocator replica: simulate() on each trace's own sizes must give its recorded peak and pool.
   qb   Formulas: within one structure at >= 4 sizes, is every dimension of every allocated tensor a formula
        of the sizes in the design's language (§5.1)? Library byte workspaces are counted separately.
-  dump Writes the largest trace of each named file as events for evalbench.cpp.
   (qc --why lists the allocations each held-out size mispredicts. ql's two-pass column is invalid: use qfix.)
 
 How to capture traces and what a new family needs: §13 of the design.
@@ -45,7 +44,7 @@ from traces import parse_cached as parse, tensors
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 FLAGS = {a for a in sys.argv[1:] if a.startswith("--")}
 trace_dir, question = pathlib.Path(ARGS[0]), ARGS[1]
-only = ARGS[2] if len(ARGS) > 2 and question != "dump" else ""
+only = ARGS[2] if len(ARGS) > 2 else ""
 
 def card_of(path):
     """The card a trace was taken on (cuda<N>); traces from different card models never share a group."""
@@ -681,19 +680,4 @@ def qfix():
         r = replayed[op]
         print(f"{op} | {dict(rows[op])} | events still replayed: {100 * r[0] / max(1, r[1]):.1f}%")
 
-def dump():
-    """For evalbench.cpp: the largest trace of each file named (paths, after "dump") as int64 pairs, kind 0 an
-    allocation of <requested bytes>, kind 1 a free of allocation <number>; written beside a temp name."""
-    import struct, tempfile
-    for name in ARGS[2:]:
-        path = pathlib.Path(name)
-        traces = [t for _, ts in parse(path) for t in ts]
-        t = max(traces, key=lambda t: len(t.allocs))
-        out = pathlib.Path(tempfile.gettempdir()) / (path.name + ".events")
-        with open(out, "wb") as f:
-            for e in t.events:
-                if e[0] == "a": f.write(struct.pack("<qq", 0, e[1]))
-                elif e[0] == "f": f.write(struct.pack("<qq", 1, e[1]))
-        print(out)
-
-{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet, "qfix": qfix, "qb": qb, "dump": dump}[question]()
+{"qa": qa, "qd": qd, "qc": qc, "qsim": qsim, "ql": ql, "qdet": qdet, "qfix": qfix, "qb": qb}[question]()

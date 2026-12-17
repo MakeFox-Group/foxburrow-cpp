@@ -14,6 +14,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <map>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -529,6 +531,29 @@ public:
     PlanCacheStats stats_;
     std::mutex mu_;
 
+    // Template answers' times, per (family, op): under mu_.
+    struct EvaluationHistogram {
+        static constexpr double kFirstMs = 0.01, kRatio = 1.25;
+        std::array<std::uint64_t, 96> buckets{};
+        std::uint64_t count = 0;
+        double max_ms = 0;
+        void add(double ms) {
+            const auto i = ms <= kFirstMs ? 0.0 : std::ceil(std::log(ms / kFirstMs) / std::log(kRatio));
+            ++buckets[static_cast<std::size_t>(std::min(i, static_cast<double>(buckets.size() - 1)))];
+            ++count;
+            max_ms = std::max(max_ms, ms);
+        }
+        double quantile(double q) const {
+            const auto rank = static_cast<std::uint64_t>(std::ceil(q * static_cast<double>(count)));
+            std::uint64_t seen = 0;
+            for (std::size_t i = 0; i < buckets.size(); ++i)
+                if ((seen += buckets[i]) >= rank && seen > 0)
+                    return std::min(max_ms, kFirstMs * std::pow(kRatio, static_cast<double>(i)));
+            return max_ms;
+        }
+    };
+    std::map<std::pair<std::string, std::string>, EvaluationHistogram> evaluation_times_;
+
     // (entry locks are taken after mu_ is released: everywhere else an entry's lock is taken first)
     PlanCacheStats stats() {
         PlanCacheStats s;
@@ -536,6 +561,9 @@ public:
         {
             std::lock_guard lock(mu_);
             s = stats_;
+            for (const auto& [name, histogram] : evaluation_times_)
+                s.evaluation.push_back({name.first, name.second, histogram.count, histogram.quantile(0.5),
+                                        histogram.quantile(0.99), histogram.max_ms});
             s.keys = templates_.size();
             s.memo_entries = memo_.size() + untemplated_memo_.size() + stage_memo_.size();
             entries.reserve(templates_.size());
@@ -898,6 +926,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             variants = entry->variants;
         }
         variants_seen = variants.size();
+        const auto evaluating = std::chrono::steady_clock::now();
         for (std::size_t i = 0; i < variants.size() && !answer; ++i) {
             EvaluationResult r;
             try {
@@ -909,9 +938,12 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 continue;
             }
             if (!r.applies) continue;
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluating)
+                                .count();
             {
                 std::lock_guard lock(cache.mu_);
                 ++cache.stats_.evaluations;
+                cache.evaluation_times_[{request.key.family(), request.key.op()}].add(ms);
             }
             answer = std::move(r.plans);
             answer_nonzero = r.nonzero_allocations;

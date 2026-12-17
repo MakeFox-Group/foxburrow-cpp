@@ -990,6 +990,14 @@ per seam). A 2-D grid is the product of the two axes' kinds (§5.2a). The wider 
 2. **Evaluation time, measured properly** (Q-F): evalbench extended with loop skipping, real formula
    trees from a trace, guards and arm selection, reported at the 99th percentile; the H3 VAE decode with
    equal-stride tiles included. The bar is 2 ms at p99 (§12).
+   *Redesigned and WRITTEN (12-17):* a bench over synthetic formulas measures a model of the evaluator; the
+   engine's own evaluator on prod-shaped jobs is the true measure. plan_stage times each template answer (its
+   variants evaluated until one applies: guards, formulas, arm selection, loop skipping and the replay) into a
+   per-(family, op) histogram of geometric buckets (1.25x from 10 us: the quantile an upper bound at most 25%
+   high, never low; the scheme of HdrHistogram [G. Tene, hdrhistogram.org] and Prometheus histograms
+   [prometheus.io/docs/practices/histograms]); GET /plan reports the cache's counts and each op's count, p50,
+   p99 and max. PlanCacheStats had no consumer before (it has one now). evalbench.cpp and prove.py's `dump`
+   (its only feeder) deleted. Measured with the targeted tests: every op's p99 read from /plan.
 3. **Tiled decodes' prediction** (Q-B, Q-C): the tool must fold the tile grid (first, repeated middle, last
    per axis) so traces of different tile counts compare; then SDXL, Anima, MOSS, H3 VAE decode and ESRGAN
    are predicted at held-out sizes, and LTX `decode_tiled` and the upscaler by their own count formulas (§5.8).

@@ -751,6 +751,15 @@ Rules for this list (owner, 2026-12-16):
   instance (Replay::made_, compacted lazily). Precedent for replaying an allocator over a recorded event
   sequence: xMem (arXiv:2510.21048) replays a chronological memory event stream through a simulated
   two-level allocator to estimate peak GPU memory; ours adds the settle-and-extrapolate over proven loops.
+  AUDIT 32 (a03ef2c9): no HIGH/MEDIUM; both changes proven result-identical (runs canonical: equal runs,
+  equal lists; made_[d] after compaction is exactly the live set made_in selects). Fixed (086f1406): a
+  capture or skip finding a freed key, or a skipped pass's key colliding, throws rather than dereferencing.
+  Open from it: kept-heavy loops pay a hash per kept key per middle pass (judged by the numbers below).
+  ROUND 11 (build a03ef2c9; 8 SDXL jobs at new sizes and step counts 1/1, 2 LTX 1/1; 0 errors, discards):
+  SDXL denoise_base answered p50 4.14 ms (round 10: 10.1), replay 3.90 ms (7.13) for the same work
+  (285 bodies, 24,032 operations, 193 passes unrun): 0.16 us an operation. denoise_hires p50 2.65 ms
+  (3.09). The LTX text encode is STILL unmeasured: both LTX jobs ran at once, on both cards, so each
+  traced afresh (no variant yet x4); the measure needs one LTX job after another has finished.
 
 #### B. Keys marked exact-only (each a lost template)
 

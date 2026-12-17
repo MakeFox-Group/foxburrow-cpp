@@ -760,6 +760,16 @@ Rules for this list (owner, 2026-12-16):
   (285 bodies, 24,032 operations, 193 passes unrun): 0.16 us an operation. denoise_hires p50 2.65 ms
   (3.09). The LTX text encode is STILL unmeasured: both LTX jobs ran at once, on both cards, so each
   traced afresh (no variant yet x4); the measure needs one LTX job after another has finished.
+  PROFILE (round 11, 1281 replay samples): the 64-bit divide of site_bytes' alignment rounding 8% (now a
+  shift: every alignment is a power of two, 78b040e4, floor_div/floor_mod's power-of-two path, exact for
+  negatives: an arithmetic shift floors); the instance keys' small vectors (built, moved, destroyed: about 6%);
+  the live table's probes (about 5%); free-run searches (4%); the rest spread thin. The audit's kept-heavy
+  note fixed by making the capture compact the loop's list in its own walk (b2913b85: one lookup a key).
+  Below these, the replay's cost is its operation count: 24k operations an SDXL denoise evaluation, most of
+  them the steps loop's head, window and tail passes each running its blocks in full (their own loops
+  settling inside). The next lever, if round 12 stays above the bar, is fewer operations, not cheaper ones:
+  an inner loop entered again with the same entry state (up to the rises a settled outer loop proves) can
+  reuse its last run's transition instead of replaying it (the (3) of the step-class REVISED order).
 
 #### B. Keys marked exact-only (each a lost template)
 

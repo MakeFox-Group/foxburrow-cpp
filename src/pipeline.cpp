@@ -102,15 +102,18 @@ namespace {
 // and (for inpaint_full_res) computes the padded/aspect-expanded crop box.
 using InpaintPrep = PreparedInpaint;
 
-InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
+// On a card (or Meta, a plan's trace) the CPU-prepared pictures enter at `height` x `width`, the request's
+// canvas as the caller's Dims (fb::prepared_input checks them).
+InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device, const plan::Dim& height = 0,
+                            const plan::Dim& width = 0) {
     if (device.is_cuda() || device.is_meta()) {
         if (!req.prepared_inpaint)
             throw std::logic_error("inpaint GPU operation preceded CPU image preparation");
         auto result = *req.prepared_inpaint;
         if (result.active) {
-            result.orig_img = transfer_prepared_tensor(result.orig_img, device);
-            result.overlay_mask = transfer_prepared_tensor(result.overlay_mask, device);
-            result.mask_proc = transfer_prepared_tensor(result.mask_proc, device);
+            result.orig_img = fb::prepared_input(result.orig_img, device, {1, 3, height, width});
+            result.overlay_mask = fb::prepared_input(result.overlay_mask, device, {1, 1, height, width});
+            result.mask_proc = fb::prepared_input(result.mask_proc, device, {1, 1, height, width});
         }
         return result;
     }
@@ -2567,7 +2570,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
 }
 
 // Shared device pixel conversion, including prepared inpaint paste-back.
-torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GenerateParams& req) {
+torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GenerateParams& req, const InpaintBox* box) {
     // Identical post-VAE conversion to sdxl_generate_impl: [-1,1] → uint8 HWC.
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
 
@@ -2580,9 +2583,11 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
     // yield masked=inpaint + unmasked=original-enhanced; pasting the raw
     // (bilinear-upscaled) original back would un-enhance the unmasked region.
     if (req.hires_upscale <= 1.001f) {
-        InpaintPrep ip = prepare_inpaint(req, img.device());
+        // (the decode is at the request's size: SDXL sizes are multiples of 8, the latent's eighth, so the
+        // prepared pictures enter at the decoded canvas and the box needs no scaling)
+        const auto Hout = fb::dim(img_01, 2), Wout = fb::dim(img_01, 3);
+        InpaintPrep ip = prepare_inpaint(req, img.device(), Hout, Wout);
         if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
-            const auto Hout = fb::dim(img_01, 2), Wout = fb::dim(img_01, 3);
             auto to_out = [&](const torch::Tensor& t) {
                 if (fb::dim(t, 2) == Hout && fb::dim(t, 3) == Wout) return t;
                 return fb::interpolate(t, {Hout, Wout}, "bilinear");
@@ -2591,23 +2596,14 @@ torch::Tensor sdxl_vae_decode_pixels(const torch::Tensor& img, const GeneratePar
             auto mask_o = to_out(ip.overlay_mask).clamp(0.0f, 1.0f).to(img_01.dtype());
             torch::Tensor decoded_full;
             if (ip.full_res) {
-                // (the full-res paste-back: the box scales by the decoded size over the request's, plain numbers
-                // the plan's key does not carry as symbols: exact)
-                fb::exact_only("SDXL full-res inpaint paste-back reads the request's size");
-                const auto out_w = Wout.value(), out_h = Hout.value();
-                const double sx = double(out_w) / double(req.width);
-                const double sy = double(out_h) / double(req.height);
-                int ox1 = std::clamp((int)(ip.x1 * sx), 0, (int)out_w - 1);
-                int oy1 = std::clamp((int)(ip.y1 * sy), 0, (int)out_h - 1);
-                int ox2 = std::clamp((int)(ip.x2 * sx), ox1 + 1, (int)out_w);
-                int oy2 = std::clamp((int)(ip.y2 * sy), oy1 + 1, (int)out_h);
-                auto patch = fb::interpolate(img_01, {oy2 - oy1, ox2 - ox1}, "bicubic").clamp(0.0f, 1.0f).to(img_01.dtype());
-                decoded_full = orig_o.clone();
-                decoded_full.slice(2, oy1, oy2).slice(3, ox1, ox2).copy_(patch);
+                // (the box lies inside the canvas by construction, crop_region and expand_region: the old
+                // scale-and-clamp was the identity at the decoded size, which is the request's)
+                const auto own = inpaint_box(ip.x1, ip.y1, ip.x2, ip.y2);
+                decoded_full = paste_inpaint_box(orig_o, img_01, box ? *box : own, 0.0, 1.0);
             } else {
                 decoded_full = to_out(img_01).to(img_01.dtype());
             }
-            img_01 = (orig_o * (1.0 - mask_o) + decoded_full * mask_o).clamp(0.0f, 1.0f);
+            img_01 = blend_inpaint_overlay(orig_o, decoded_full, mask_o).clamp(0.0f, 1.0f);
         }
     }
 

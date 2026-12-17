@@ -108,28 +108,26 @@ SdxlVaeTransferBytes sdxl_vae_transfer_bytes(
 }
 
 namespace {
-void key_prepared_inpaint(plan::PlanKey& key, const GenerateParams& request) {
-    // A full-resolution inpaint's crop follows the mask's content (its box), not the settings: the prepared
-    // pictures' box and sizes are structure of every plan that pastes or crops them.
+// The prepared inpaint: its structure (active, full-res, which pictures exist and their layouts) in the key.
+// Its pictures are at the request's size (the width and height symbols; fb::prepared_input checks them), and
+// a full-resolution inpaint's box follows the mask's content: four symbols, returned for the trace.
+std::optional<std::array<plan::PlanSize, 4>> key_prepared_inpaint(plan::PlanRequest& plan_request,
+                                                                  const GenerateParams& request) {
+    auto& key = plan_request.key;
     const auto& inpaint = request.prepared_inpaint;
     key.flag("inpaint", inpaint != nullptr);
-    if (!inpaint) return;
-    key.flag("inpaint.active", inpaint->active).flag("inpaint.full_res", inpaint->full_res)
-       .count("inpaint.x1", inpaint->x1).count("inpaint.y1", inpaint->y1)
-       .count("inpaint.x2", inpaint->x2).count("inpaint.y2", inpaint->y2);
-    // (the full-res paste-back scales the box by the decoded size over the request's: pipeline.cpp)
-    if (inpaint->full_res) key.count("inpaint.request_width", request.width).count("inpaint.request_height", request.height);
+    if (!inpaint) return std::nullopt;
+    key.flag("inpaint.active", inpaint->active).flag("inpaint.full_res", inpaint->full_res);
     const std::pair<const char*, const torch::Tensor*> pictures[] = {
         {"orig_img", &inpaint->orig_img}, {"overlay_mask", &inpaint->overlay_mask},
         {"img_proc_hwc", &inpaint->img_proc_hwc}, {"mask_proc", &inpaint->mask_proc},
         {"encode_image", &inpaint->encode_image}};
-    for (const auto& [name, t] : pictures) {
-        const std::string n = std::string("inpaint.") + name;
-        key.flag(n, t->defined());
-        if (!t->defined()) continue;
-        const auto sizes = fb::weight_sizes(*t);
-        for (std::size_t d = 0; d < sizes.size(); ++d) key.count(n + "." + std::to_string(d), sizes[d]);
-    }
+    for (const auto& [name, t] : pictures) plan_request.key_layout(std::string("inpaint.") + name, *t);
+    if (!inpaint->full_res) return std::nullopt;
+    return std::array<plan::PlanSize, 4>{plan_request.size("inpaint.box.x1", inpaint->x1),
+                                         plan_request.size("inpaint.box.y1", inpaint->y1),
+                                         plan_request.size("inpaint.box.height", inpaint->y2 - inpaint->y1),
+                                         plan_request.size("inpaint.box.width", inpaint->x2 - inpaint->x1)};
 }
 
 // The SDXL VAE's layout: the names, shapes and dtype of the tensors the module binds (never the contents).
@@ -234,7 +232,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
             key.flag("stream_always", streamed).count("prefetch_depth", maximum_depth).flag("prefetch_forced", forced_depth > 0);
             // The decode's paste-back (hires off) and the crop follow the prepared inpaint.
             key.flag("hires", request.hires_upscale > 1.001f);
-            key_prepared_inpaint(key, request);
+            const auto inpaint_box_sizes = key_prepared_inpaint(plan_request, request);
             // (the tile and the batch are constants of the tiling code, TileAxis: key fields)
             key.count("tile", tile).count("batch", batch);
             const auto width_size = plan_request.size("width", width, 8);
@@ -291,7 +289,12 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                     const auto external = source_meta();
                     const auto image = sdxl_vae_decode_tensor(vae.model, external.to(prepared.inference_dtype),
                                                               tile, overlap, batch);
-                    output = sdxl_vae_decode_pixels(image, request);
+                    std::optional<InpaintBox> box;
+                    if (inpaint_box_sizes) {
+                        const auto& b = *inpaint_box_sizes;
+                        box = InpaintBox{b[0].in(symbols), b[1].in(symbols), b[2].in(symbols), b[3].in(symbols)};
+                    }
+                    output = sdxl_vae_decode_pixels(image, request, box ? &*box : nullptr);
                 }
                 auto draft = fb::draft_of(plan);
                 // (the one output / pool / activation arithmetic: the old builder counted the output inside the
@@ -783,7 +786,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             }
         }
         key.digest("request", digest.finish());
-        key_prepared_inpaint(key, request);
+        (void)key_prepared_inpaint(plan_request, request);
     }
     // Plain requests are templated (the UNet, sampler and pipeline are on Dims; the latent follows the width
     // and height symbols). The others are keyed by a digest of their text: the exact tier.

@@ -524,6 +524,14 @@ Rules for this list (owner, 2026-12-16):
   AUDIT 22 (5df17442): no HIGH/MEDIUM; the classification changes exactly the five out-of-place dunders.
   Kept: inplace_name also accepts an unprefixed name (every caller passes aten::); a Scalar-first shift
   rests on tensor_shapes skipping scalars, as every Scalar-first elementwise op does.
+  ROUND 6 (build f97ad063, 03:20; plan_p1 25/25 and target_eval 16/16; 0 errors, overdrafts, quarantines,
+  template discards). The uses phase fell 3-10x with each distinct use prepared once (SDXL denoise_base
+  1.74 -> 0.33-0.59 ms, MOSS DiT 1.76 -> 0.17, MOSS text 0.75 -> 0.05). The replay is now nearly all of
+  what is left: SDXL denoise_base (n=37) p50 3.31 p99 9.83 ms with replay 2.52; Anima text 6.5 (replay
+  5.39); Anima DiT 3.4 (replay 2.39); MOSS DiT p99 1.69, MOSS text p99 1.49, SDXL hires p99 3.27, VAE decode
+  p99 0.55, tagger p99 0.09. The 2 ms bar is met by MOSS, the VAEs and the tagger, not by the SDXL UNet or
+  Anima. NEXT: a profile of the replay under target_eval (perf, 9,999 Hz) to find where its time goes
+  before changing it.
 
 #### B. Keys marked exact-only (each a lost template)
 

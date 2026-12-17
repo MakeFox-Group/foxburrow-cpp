@@ -369,14 +369,27 @@ Rules for this list (owner, 2026-12-16):
     480 trees exhaustive and every prove() verdict right, safety 6 checks: ALL PASS except two groups:
     (1) aten::logical_not/logical_and/logical_or/where/__lshift__/__rshift__ reach their rules with NO outputs
     (RecordFunction gives the observer none for these: "missing output 0"), so a trace through one fails and
-    its key is served exact (never wrong, slower). Fix: give these rules their outputs (investigate why the
-    observer's outputs are empty for these composites). (2) aten::stack on two equal inputs: every other
+    its key is served exact (never wrong, slower). INVESTIGATED (plan_rules_check --operators, 12-17): LibTorch
+    2.13 records NO outputs for these operators, functional and out= alike, and the out= argument it records
+    keeps its pre-resize shape ([0]) at the operator's end: the outputs are unrecoverable from the observer
+    (a recovery from out arguments was written, d5eca0c2, measured to hand the rules stale shapes, and reverted,
+    dbc4545f). They stay refused (exact tier). None is on a released family's path: round 19 served every key
+    by template (exact_keys 0, failures 0). A future fix is an fb:: wrapper per operator (as fb::topk),
+    stashing its output for the rule. (2) aten::stack on two equal inputs: every other
     binding refused by a guard (the rule pins a size). Both open; neither is on a released family's measured
     path (rounds 1-18 traced every family's ops with 0 discards). Audit 42 (streaming conversions): HIGH
     keyed_block_source stripped the host prefix first, breaking diffusion-Qwen3 hosts that keep file keys:
     FIXED fdae5d75 (given form first). LOW items: H3/LTX manifests count every tensor under a block prefix
     (harmless for resident sources); S3 group order implicit; Qwen3/S3 sessions model-lifetime as before.
-  - **ALL PLAN CODE WRITTEN** (12-17; P4e done, see above). Then: one build, one glucose restart, the milestone tests
+  - **ALL PLAN CODE WRITTEN** (12-17; P4e done, see above).
+  - **ROUND 19 (12-17, build fdae5d75, glucose): MILESTONE PASSED.** target_plan_p1 25/25 (SDXL, MOSS, Anima,
+    LTX, H3), target_h3_vae 2/2, target_sdxl_vae 12/12; 0 [error] lines. Plan cache: 5650 evaluations, 528
+    keys, 726 variants, memo hits 5553, exact keys 0, failures 0. Template evaluation (daemon, eval_ms) p50
+    0.15 ms, p99 1.25 ms, max 2.07 ms, against the old system's 14-40 ms per job (ruling 2: not worse; it
+    is ~10-100x better). plan_rules_check: all pass but the P4i operators.
+  - **ROUND 20 (forced streaming: always_stream = h3_dit, anima_dit):** p1 25/25, h3_vae 2/2, 0 errors;
+    Anima's DiT streamed (5 sessions); H3 kept its DiT resident by the short-video rule (<= 5 s and fits:
+    resident even when forced). Round 21: H3 at 10 s (241 frames) forced to stream, the converted walk. Then: one build, one glucose restart, the milestone tests
     (target_plan_p1, target_h3_vae, target_sdxl_vae, plan_rules_check, the P3 measurements), the bar being
     "not generally worse than the old plan system" (ruling 2).
 

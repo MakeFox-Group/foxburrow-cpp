@@ -210,7 +210,7 @@ Rules for this list (owner, 2026-12-16):
   wrapper makes the same tensors on Meta and returns before the launch. Templating VDN (B11) belongs to P1's
   H3 step: its window loop's count follows F, a structure guard of the H3 key once H3's sizes are Dims.
   Verified after the build by an H3 job with the VDN switch on, on glucose's test config only.
-- [ ] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). Found on the LLM VM (maltose's GPU VM):
+- [x] **E2** Maltose cuMemAlloc OOM (recorded earlier as out of scope). Found on the LLM VM (maltose's GPU VM):
   346 refusals on the LLM card's stock allocator, each with the bytes free in the cache, followed by
   torch's empty-cache retry (a card sync). Callers: gemma4 attention_global's per-step prompt keys (up to
   128 MiB, exactly 65,536 keys x 2,048 B) and int4_experts_grouped's pairs (190-245 MiB), both sized per
@@ -220,9 +220,34 @@ Rules for this list (owner, 2026-12-16):
   Engine::max_step_tokens now bounds the probe and the scratch, and image_rows enforces the image bound.
   Verified after the build on the LLM VM's log (no cuMemAlloc refusals); the LLM VM restart is the
   owner's order.
-- [ ] **E3** Bot /current reply fails MESSAGE_TOO_LONG (prod bot; fix in makefoxsrv, prod restart by the
-  owner). RESEARCH.
-- [ ] **E4** Prod DB query timeout seen by the monitor. RESEARCH.
+  AUDIT (ec004ab0, 93c41481, 61325161, 2788d8d9): fixed in f6d3409c.
+  - CRITICAL: Lane declared `experts` twice; renamed to expert_pairs. The index_select_out temporary
+    would not compile either.
+  - HIGH: an eager decode step with forced rows threw on the decode lane, which had no key scratch.
+    Both lanes now have one.
+  - HIGH: VDN fused-window planning threw; sage_attn_fp8_vdn_window now has a planning branch.
+  - MEDIUM: background replays have their own queue and are promoted when their card accepts. One
+    plan_card_accepts test serves all three callers. A refusing card's rebuilds are capped.
+  - LOW: a step is bounded by slots x context; skipped background replays are asked again; a stage
+    fails only when no card is left, counting background-failed ones.
+  - kMaxDecodeRows (1 + max(kMaxDraft, kMaxForced)).
+- [x] **E3** Bot /current reply fails MESSAGE_TOO_LONG. Prod already runs the rich-message fallback
+  (944a2a42, in prod's c0c3105d). The 34 RpcError lines in today's prod log are the refused first
+  attempt the fallback still made each time (CallbackCmdInfo's edit). WRITTEN bot d438f094: one
+  FoxTelegram.MessageLengthMax/FitsMessage, so a text that cannot fit goes rich with no refused attempt.
+  It covers the Info button, notices and /current; /cmdlist and /admin reload use the same limit instead
+  of 3900/4000. Test bot rebuilt and restarted. Prod takes it at the owner's restart.
+- [x] **E4** Prod DB query timeout seen by the monitor. Findings:
+  - The monitor's line-5 statement ('done30m') hit its own 10 s limit about ten times (17:31Z, 19:16Z,
+    03:53Z among them). It is a 5,534-row primary-key range scan that takes 44 ms, so those were
+    moments when the DB stalled, not a bad plan. The monitor keeps max_statement_time; nothing to fix
+    in it.
+  - Separately, the prod bot's Queue:List timed out twice (12-16 14:18:46 and 14:21:46 local, one page
+    asking again) in its id scan. The pages' shapes (LoRA trainer {Status}, image browser {UID, Status},
+    dashboard, inpaint {ID}) EXPLAIN onto idx7 or idx_uid_id. The failing request's filters were not
+    recorded. WRITTEN bot (Queue:List logs the statement and its parameters on a timeout), so the next
+    one names the shape. The admin image viewer's free Filters (Contains = LIKE '%x%') are the one
+    unindexable family. Indexing them is prod DDL on a 35M-row table, the owner's call.
 - [x] ~~**E5** glucose SIGTERM hung for the full 600 s stop timeout~~ both causes fixed (a56eafcd traces skip
   settled passes; placement no longer asks a lane another job reserves), recorded at 12-16 18:36.
 

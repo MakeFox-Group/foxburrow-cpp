@@ -23,10 +23,11 @@
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/pixel_ceiling.hpp"
-#include "foxburrow/content_digest.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_cache.hpp"
+#include "foxburrow/regional.hpp"
+#include "foxburrow/tokenization.hpp"
 
 #include <ATen/Context.h>
 
@@ -695,11 +696,65 @@ std::uint64_t sdxl_unet_layout_hash(const PreparedSdxlWeights& prepared) {
 
 bool sdxl_denoise_is_plain(const GenerateParams& request) {
     return request.init_image.empty() && request.init_mask.empty()
-        && request.end_image.empty() && request.resolved_loras.empty()
         && request.subseed_strength == 0.0f && !generate_needs_advanced_cond(request)
         && (!request.prepared_inpaint ||
             (!request.prepared_inpaint->active && !request.prepared_inpaint->full_res));
 }
+
+namespace {
+// The structure a regional, scheduled or composable prompt gives the denoise, never its text: what
+// sdxl_generate_impl derives from the same parsers (pipeline.cpp), each looked-up text by its role and
+// chunk count (the encoded tensors' sizes follow the chunks; the padding to the longest is the impl's).
+void key_sdxl_prompt_structure(plan::PlanKey& key, const GenerateParams& request,
+                               const SDXLPipeline::EncodedPrompts& conditioning) {
+    const auto chunks = [&](const std::string& text) -> std::int64_t {
+        const auto found = conditioning.by_text.find(text);
+        return found == conditioning.by_text.end() ? -1 : found->second.num_chunks;
+    };
+    key.count("prompt.empty.chunks", chunks(""));   // (the padding's text)
+    const bool regional = detect_regional_keywords(request.positive_prompt);
+    key.flag("prompt.regional", regional);
+    if (regional) {
+        // (a regional prompt is never also scheduled or composable: the impl derives those only without it)
+        if (request.regional_mode == "off") return;
+        const auto parsed = parse_regional_prompt(request.positive_prompt, request.negative_prompt);
+        key.count("prompt.regions", static_cast<std::int64_t>(parsed.regions.size()))
+           .flag("prompt.region_negatives", parsed.has_per_region_neg)
+           .count("prompt.base.chunks", parsed.base_prompt.empty() ? -1 : chunks(parsed.base_prompt));
+        for (std::size_t i = 0; i < parsed.regions.size(); ++i) {
+            const auto& r = parsed.regions[i];
+            const auto at = "prompt.region." + std::to_string(i);
+            // (the rectangle: its masks are made at the latent's size, their edges from these fractions)
+            key.real(at + ".x0", r.x0).real(at + ".y0", r.y0).real(at + ".x1", r.x1).real(at + ".y1", r.y1)
+               .count(at + ".chunks", chunks(r.prompt))
+               .count(at + ".negative.chunks", parsed.has_per_region_neg ? chunks(r.negative) : -1);
+        }
+        return;
+    }
+    // Composable terms, each with its base and hires schedules; the negative's schedules (the hires one
+    // with Forge's offsets, as the impl parses it).
+    const int base_steps = std::max(1, request.steps);
+    const int hires_steps = request.hires_steps > 0 ? request.hires_steps : request.steps;
+    const auto schedules = [&](const std::string& name, std::string_view text) {
+        const std::pair<const char*, std::vector<ScheduledPrompt>> passes[] = {
+            {".base", parse_prompt_schedule(text, base_steps)},
+            {".hires", parse_prompt_schedule(text, hires_steps, base_steps, 1.0)}};
+        for (const auto& [pass, schedule] : passes) {
+            key.count(name + pass, static_cast<std::int64_t>(schedule.size()));
+            for (std::size_t e = 0; e < schedule.size(); ++e)
+                key.count(name + pass + "." + std::to_string(e) + ".end", schedule[e].end_at_step)
+                   .count(name + pass + "." + std::to_string(e) + ".chunks", chunks(schedule[e].text));
+        }
+    };
+    const auto terms = parse_composable(request.positive_prompt);
+    key.count("prompt.terms", static_cast<std::int64_t>(terms.size()));
+    for (std::size_t t = 0; t < terms.size(); ++t) {
+        key.real("prompt.term." + std::to_string(t) + ".weight", terms[t].weight);
+        schedules("prompt.term." + std::to_string(t), terms[t].text);
+    }
+    schedules("prompt.negative", request.negative_prompt);
+}
+}  // namespace
 
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,
@@ -753,12 +808,11 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     std::vector<plan::PlanSize> input_sizes;
     // ([B, 4, h, w]: the batch and the channels are structure)
     if (!inputs.empty()) input_sizes = plan_request.tensor("input", inputs.front(), {0, 1});
-    // The prompts: plain ones by their encoded structure (chunks, tensors), never their text. Regional,
-    // scheduled and composable prompts, masks, sources and variation re-derive structure from the text and
-    // the pictures inside the forward: their key is a digest of all of it (exact tier, over-specific).
-    const bool plain = sdxl_denoise_is_plain(request);
-    key.flag("plain", plain);
-    if (plain) {
+    // The prompts by their encoded structure (chunks, tensors), never their text; a regional, scheduled or
+    // composable prompt by the structure its parse gives (key_sdxl_prompt_structure). (LoRAs never reach
+    // here: an SDXL stack is baked into the UNet before planning, the dispatcher clears resolved_loras, and
+    // the UNet's layout is keyed above.)
+    {
         key.flag("same_prompt", request.positive_prompt == request.negative_prompt);
         for (const auto* text : {&request.positive_prompt, &request.negative_prompt}) {
             const auto found = conditioning.by_text.find(*text);
@@ -771,29 +825,28 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             (void)plan_request.tensor(role + ".pooled", found->second.pooled, {0, 1});
         }
         key.count("prompts", static_cast<std::int64_t>(conditioning.by_text.size()));
-    } else {
-        key_generate_request(key, request);
-        ContentDigest digest;
-        digest.field(request.positive_prompt);
-        digest.field(request.negative_prompt);
-        std::vector<std::string> texts;
-        for (const auto& [text, encoded] : conditioning.by_text) texts.push_back(text);
-        std::sort(texts.begin(), texts.end());
-        for (const auto& text : texts) {
-            const auto& encoded = conditioning.by_text.at(text);
-            digest.field(text);
-            digest.integer(static_cast<std::uint64_t>(encoded.num_chunks));
-            for (const auto* t : {&encoded.sequence, &encoded.pooled}) {
-                digest.integer(t->defined());
-                if (t->defined()) for (const auto d : fb::weight_sizes(*t)) digest.integer(static_cast<std::uint64_t>(d));
-            }
-        }
-        key.digest("request", digest.finish());
-        (void)key_prepared_inpaint(plan_request, request);
+        const bool advanced = generate_needs_advanced_cond(request);
+        key.flag("advanced_prompt", advanced);
+        if (advanced) key_sdxl_prompt_structure(key, request, conditioning);
     }
-    // Plain requests are templated (the UNet, sampler and pipeline are on Dims; the latent follows the width
-    // and height symbols). The others are keyed by a digest of their text: the exact tier.
-    plan_request.templated = plain;
+    // The source and the mask: an img2img source's latent is the stage's input (its sizes declared above);
+    // the strength fixes the truncated schedule, the fill mode its noise. The mask enters at its own sizes
+    // (fb::meta_input below): the base pass reads it with an active mask, the hires pass (resume) whenever
+    // the request has one. (The paste is the decode's, never the denoise's.)
+    key.flag("init_image", !request.init_image.empty()).flag("init_mask", !request.init_mask.empty())
+       .real("denoising_strength", request.denoising_strength).count("inpaint_fill", request.inpaint_fill)
+       .flag("soft_inpainting", request.soft_inpainting)
+       .flag("variation", request.subseed_strength > 0.0f);   // (a second noise draw and its slerp)
+    const auto& inpaint = request.prepared_inpaint;
+    const bool reads_mask = inpaint && inpaint->mask_proc.defined() &&
+        (hires ? !request.init_mask.empty() : !request.init_image.empty() && inpaint->active);
+    key.flag("mask", reads_mask);
+    std::vector<plan::PlanSize> mask_sizes;
+    // ([1, 1, H, W]: the batch and the channel are structure)
+    if (reads_mask) mask_sizes = plan_request.tensor("inpaint.mask_proc", inpaint->mask_proc, {0, 1});
+    // Every request is templated: the UNet, sampler and pipeline are on Dims, the latent follows the width
+    // and height symbols, the source and mask their own.
+    plan_request.templated = true;
     plan_request.alignment = 512;
     plan_request.graph_pool = true;
 
@@ -864,9 +917,16 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
             }
             torch::Tensor input;
             if (!inputs.empty()) input = fb::meta_input(inputs.front(), plan::dims_of(input_sizes, symbols));
+            // (the mask at its symbols, in a copy of the prepared pixels the trace reads it from)
+            auto traced_request = request;
+            if (reads_mask) {
+                auto traced_inpaint = std::make_shared<PreparedInpaint>(*inpaint);
+                traced_inpaint->mask_proc = fb::meta_input(inpaint->mask_proc, plan::dims_of(mask_sizes, symbols));
+                traced_request.prepared_inpaint = std::move(traced_inpaint);
+            }
             MetaOperatorPlanningScope operators(card.cuda_index(), plan, workspace);
             MetaAllocationTraceScope trace(512, true);
-            const auto output = sdxl_denoise_metadata_forward(prepared, request, conditioning,
+            const auto output = sdxl_denoise_metadata_forward(prepared, traced_request, conditioning,
                 model, hires, width, height, input, tokenizer, batch_width,
                 plan::Shape{plan::floordiv(height_size.in(symbols), 8), plan::floordiv(width_size.in(symbols), 8)});
             auto draft = fb::draft_of(plan);

@@ -75,7 +75,7 @@ Rules for this list (owner, 2026-12-16):
     symbol, or irrelevant (with its reason); key_generate_request (a hand list, stage_resource_plan.cpp) is
     generated from it; accessors assert a read field's class per family. Not started (grep: no
     FB_GENERATE_PARAMS).
-  - [ ] **P1b** SDXL's non-plain requests are keyed by a digest of their text (sdxl_resource_plan.cpp
+  - [x] **P1b** SDXL's non-plain requests are keyed by a digest of their text (sdxl_resource_plan.cpp
     `key.digest("request")`) on the exact tier: their structure becomes typed fields and the request is
     templated. FINDING (12-17, read from sdxl_denoise_is_plain): "non-plain" is far wider than the advanced
     prompts. It is ANY request with a LoRA (resolved_loras non-empty), a source image or mask (img2img,
@@ -86,6 +86,27 @@ Rules for this list (owner, 2026-12-16):
     (bake vs at-output factors); (ii) img2img/inpaint: the init latent and mask_proc at the latent's sizes
     (fb::prepared_input), the box as symbols (shared with B7); (iii) variation: a structure flag;
     (iv) advanced prompts: typed counts (regions, schedule switch steps, composable terms).
+    WRITTEN (next commit), each cause read in the code first:
+    (i) LoRAs: the premise was WRONG. An SDXL stack is always baked before the denoise (sdxl_generate_impl
+    throws "SDXL LoRA stack was not baked" otherwise, pipeline.cpp:721), the dispatcher clears resolved_loras
+    for a baked model (dispatcher.cpp:1935), and the planner's request takes them from the prepared host
+    (params_copy_for), so LoRA jobs were already plain; the baked UNet's layout is the keyed one. The
+    resolved_loras clause was dead and is removed.
+    (ii) img2img/inpaint: the init latent is the stage input (its sizes were already declared); the mask
+    (mask_proc, [1,1,H,W] at the request canvas, pipeline.cpp prepare_inpaint) enters the trace through
+    fb::meta_input at its own declared symbols, in a copy of the prepared pixels (transfer_prepared_tensor
+    returns a Meta tensor as is). Keyed: init image/mask presence, denoising strength (the truncated
+    schedule), fill mode (mode 2's noise), soft inpainting, whether the pass reads the mask (base: an active
+    mask; hires resume: any mask).
+    (iii) variation: a key flag; build_init_noise_for draws at the latent's Dims; slerp_noise's ops are
+    elementwise and reductions (acos's rule added to the transparent list; on Meta it takes the larger
+    slerp branch: conservative).
+    (iv) advanced prompts: key_sdxl_prompt_structure re-runs the impl's parsers and keys the structure only:
+    regional (mode, region count, per-region negatives, base layer chunks, each region's rectangle and
+    chunks), else each composable term's weight and its base and hires schedules (entries' end steps and
+    chunks), the negative's schedules, the padding text's chunks.
+    end_image: no SDXL code reads it. So EVERY SDXL denoise is templated; the text-digest exact path is
+    deleted. sdxl_denoise_is_plain remains only as the picture ceiling's "lightest request" test.
   - [ ] **P1c** SDXL CLIP (sdxl_resource_plan.cpp:602) is a hand-written ResourceLiveness simulation on the
     exact tier: moved onto the traced encoder on Dims, templated (chunks per prompt C a symbol, §7).
   - [ ] **P1d** MOSS/Anima text (image_family_resource_plan.cpp:460) is replayed by ResourceLiveness on the

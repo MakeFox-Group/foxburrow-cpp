@@ -32,8 +32,8 @@ torch::Tensor sdxl_denoise_metadata_forward(const PreparedSdxlWeights& prepared,
     GenerateParams request, const SDXLPipeline::EncodedPrompts& conditioning,
     SDXLUNet& unet, bool hires, int width, int height, const torch::Tensor& input,
     const ClipBPE& tokenizer, int batch_width, const plan::Shape& latent_hw);
-// The requests whose denoise structure is read from their encoded prompts and sizes alone (no source, mask,
-// variation, LoRA re-encode, regional or scheduled prompt): their plans key on that structure.
+// The lightest denoise requests (no source, mask, variation, regional, scheduled or composable prompt): the
+// ones a card's picture ceiling is measured from (sdxl_request_pixel_ceiling). Every request is templated.
 bool sdxl_denoise_is_plain(const GenerateParams& request);
 std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     const PreparedSdxlWeights& prepared, const SDXLPipeline::EncodedPrompts& conditioning,

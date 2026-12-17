@@ -1046,6 +1046,20 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
     book refused what the memo reads. Now it records memo->traced (and untraced for a variant's answer).
   - ACCEPTED LOW: while a composite stays given up, the warning repeats once per job end (bounded); job end
     also lowers counts below the limit, so a fast-moving key gets about one build per job end.
+- 12-16 testsets 7 and 8 PASSED 278/278 (f9fafb04, adb28b1c). Composite cohorts are built off the placing
+  thread (4 misses, then one 1.5 s detached build, then placed).
+- REGRESSION, mine (a56eafcd): upscale plan builds took 17-31 s, with 2.06M allocations over 12 traces.
+  plan_tile_groups kept its whole last row (columns/batch + 1 passes), and the upscale alternatives halve the
+  tile down to 1 px (1024 columns at 1024 px), so the tiny tiles traced about 2,000 RRDB forwards. FIX:
+  plan_tile_groups uses the standard tail of 4 again. Its documented contract (a group's allocations follow
+  its length, never its positions) makes the last row's groups repeats of a middle one; both callers comply
+  (ESRGAN copies by position only; the VAE's feathers are precomputed and its blend temporaries are
+  out_h x out_w). The audit's concern (edge passes skipped unseen) applies only to a body that breaks the
+  contract, which the header now forbids. OPEN QUESTION, not changed: whether the 1 px upscale alternatives
+  should exist at all.
+- DIAGNOSTIC (7daddc62): an R4 discard now names the first allocation where the template's replay and the
+  fresh trace's variant differ, and where their pools part, each with its maker (ProgramSite::maker,
+  diagnostic only, never stored). Pending its first reading for the SDXL VAE tile=0 pool mismatch.
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

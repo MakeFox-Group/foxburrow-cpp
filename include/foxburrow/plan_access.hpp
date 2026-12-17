@@ -157,6 +157,8 @@ struct TileCell { TileStep y, x; };
 // Runs body over the tiles of ys x xs (row-major) in groups of `batch`, as plan_chunks: `length` is the group's
 // tile count (a formula in the counts for the last group), `cells` its tiles' positions, told without a guard.
 // A batch that groups tiles across rows: the groups' allocations follow their length, never their positions.
+// THE CONTRACT the repeat's skipping rests on: a body whose allocations read a tile's place (its edges, its
+// overlaps) must not use this (its last row's passes would be skipped as repeats of a middle one).
 // The body writes its results only into tensors made before the call (RepeatPasses::InPlace).
 void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, const foxburrow::TileAxis& xs,
                       std::int64_t batch, const std::function<void(const Dim& length,

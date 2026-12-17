@@ -542,9 +542,11 @@ void plan_tile_groups(const std::string& name, const foxburrow::TileAxis& ys, co
         for (std::int64_t t = first; t < first + n; ++t)
             cells.push_back(TileCell{axis_step(ys, t / columns), axis_step(xs, t % columns)});
         body(length, cells);
-    }, RepeatPasses::InPlace,
-       // (the last row's groups and the one before them run: its tiles' starts follow the last-tile rule)
-       (columns + std::max<std::int64_t>(1, batch) - 1) / std::max<std::int64_t>(1, batch) + 1);
+    }, RepeatPasses::InPlace);
+    // (the standard tail, not the last row's groups: a group's allocations follow its length, never its tiles'
+    // positions (the contract above), so the last row's groups repeat a middle one in all a plan counts and
+    // only the shorter last group differs, inside the tail. Keeping the whole row ran a grid's every column:
+    // an upscale's 1-pixel alternative, 1024 columns, traced 1025 RRDB forwards; glucose 2026-12-16, 31 s)
 }
 
 foxburrow::plan::PlanDraft draft_of(const foxburrow::StageResourcePlan& plan) {

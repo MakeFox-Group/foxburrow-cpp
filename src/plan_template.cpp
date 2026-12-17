@@ -1941,9 +1941,12 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         // (and the same for their once-a-stage part)
         std::uint64_t evaluated_invocations = 0, evaluated_once_invocations = 0;
         double evaluated_compute = 0.0, evaluated_once_compute = 0.0;
+        // (each distinct prepared use attached once: alike uses share one, and an attach searches the plan's
+        //  list, so attaching every use made the plans phase uses x distinct operators)
+        std::vector<std::uint8_t> attached(program_.uses.size(), 0);
         for (std::size_t u = 0; u < program_.uses.size(); ++u) {
             if (!program_.uses[u].serves(k)) continue;
-            if (prepared[u]->attach) prepared[u]->attach(plan);
+            if (prepared[u]->attach && !std::exchange(attached[use_first_[u]], std::uint8_t{1})) prepared[u]->attach(plan);
             const auto invocations = executions[u] * prepared[u]->invocations;
             const auto compute = static_cast<double>(executions[u]) * prepared[u]->compute_operations;
             evaluated_invocations += invocations;

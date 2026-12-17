@@ -208,6 +208,11 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     std::size_t maximum_block = 0;
     const auto model_shape = [&]() -> SdxlVaeShape& {
         if (!shape) {
+            // (the model's layout: constant work of the key's weights, never the trace or its pool. Built in
+            // the first candidate's trace, its allocations counted in that trace alone: two traces of one key
+            // differed by them, 496 nonzero allocations, and R4 discarded twelve templates, glucose 12-16)
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
             shape.emplace(make_sdxl_vae_shape(prepared, encode));
             for (const auto& [prefix, block] : shape->model->stream_blocks(encode)) {
                 (void)prefix;

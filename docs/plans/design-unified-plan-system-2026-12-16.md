@@ -956,6 +956,14 @@ Files (flat in include/foxburrow and src, `plan_` prefix, all in foxburrow_core)
   - (L) keep_last can be longer than the compiler's tail limit of 4. If a long tail tokenizes
     differently, the compile throws and the key goes exact (loud, safe).
   - (N) The exact path now runs 2 settled passes plus a tail of 4 or more (cost only).
+- 12-16 testset 4 (a56eafcd, first 100 jobs all ok): slowest plan build 9.6 s (was 150 s). 12 SDXL VAE
+  templates discarded: "nonzero allocations: template X, trace X+496" (and once the reverse). ROOT CAUSE,
+  pre-existing: sdxl_vae_resource_plans built its Meta VAE module lazily inside the first traced
+  candidate's trace lambda, so that trace alone recorded the module's construction allocations. Which
+  candidate traces first depends on memo hits, so two traces of one key differed by that constant block.
+  FIX: model_shape builds under PlanTracePause + MetaAllocationTracePause (the convention every other
+  family's model build follows: upscaler, LTX, H3, Anima, embedder). To check next run: does the OPEN SDXL
+  VAE tile=0 workspace_reuse_bytes mismatch share this cause?
 - NEXT: every site of §0 onto plan_stage with a typed PlanKey (`generate_plan_signature` becomes PlanKey
   fields), in §11's order (H3, SDXL, LTX, MOSS/Anima, standalone models, training on the exact tier), each
   family's model code onto Dim as it moves; then §9 deletions.

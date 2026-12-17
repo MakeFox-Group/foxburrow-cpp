@@ -740,6 +740,17 @@ Rules for this list (owner, 2026-12-16):
   operation, settle captures included. Next: where the replay's time goes per operation (perf, the replay's
   own frames), then the cuts. The LTX job's text encode was a fresh trace (Gemma's new period repeat: a new
   template), so its evaluation time awaits a second LTX prompt.
+  PROFILE (round 10, the replay's own samples under PlanVariant::evaluate, 857): 12% memmove (the pool
+  simulation's free list, one sorted entry a slot: every best-fit reuse and every free shifted it), ~25%
+  scanning the whole live set (flat-map iteration and made_in: every middle pass of every loop level
+  captured its state by walking every live instance), the rest the operations themselves (site sizes
+  evaluated, the live table's lookups, the bounds searches). CUTS (in code, round 11): the free list as
+  runs of equal sizes (PoolSimulation::free_runs: a model repeats a few dozen sizes; equal runs, equal
+  lists, so the settle test compares runs); each open loop keeps the keys of what its current run made
+  (survivors join the parent's list when it ends), so a capture and a skip read those, not every live
+  instance (Replay::made_, compacted lazily). Precedent for replaying an allocator over a recorded event
+  sequence: xMem (arXiv:2510.21048) replays a chronological memory event stream through a simulated
+  two-level allocator to estimate peak GPU memory; ours adds the settle-and-extrapolate over proven loops.
 
 #### B. Keys marked exact-only (each a lost template)
 

@@ -3,6 +3,8 @@
 // (MetaAllocationTraceScope, lora.cpp), ResourceLiveness and the template evaluator all count with it.
 
 #include <cstddef>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace foxburrow::plan {
@@ -28,8 +30,11 @@ public:
     std::size_t pool() const noexcept { return pool_; }
     bool capture() const noexcept { return capture_; }
     const std::vector<std::size_t>& slot_sizes() const noexcept { return slot_sizes_; }
-    // The free slots, ascending.
-    const std::vector<std::size_t>& free_slots() const noexcept { return free_; }
+    // The free slots, ascending (built from the runs: for a state's readers, not a per-allocation path).
+    std::vector<std::size_t> free_slots() const;
+    // The free slots as runs (size, how many), ascending by size: equal runs, equal free lists.
+    using FreeRuns = std::vector<std::pair<std::size_t, std::uint32_t>>;
+    const FreeRuns& free_runs() const noexcept { return free_; }
     // A pass of a growing loop body skipped: live and pool rise, slots are added, the peak rises to `peak`.
     void extrapolate(std::size_t live_rise, std::size_t pool_rise, const std::vector<std::size_t>& new_slots,
                      std::size_t peak);
@@ -37,7 +42,12 @@ private:
     void add_slots(const std::vector<std::size_t>& sizes);
     bool capture_;
     std::size_t live_ = 0, peak_ = 0, pool_ = 0;
-    std::vector<std::size_t> free_;   // ascending; its capacity covers every slot, so a free never allocates
+    // (runs of equal sizes, not one entry a slot: a model's allocations repeat a few dozen sizes, so a best fit
+    //  and a free search and shift a short array, where one entry a slot made every free and reuse move the
+    //  whole list -- 12% of a template replay's time, glucose 12-17; its capacity covers every slot, so a free
+    //  never allocates)
+    FreeRuns free_;
+    std::size_t free_count_ = 0;
     std::vector<std::size_t> slot_sizes_;
 };
 

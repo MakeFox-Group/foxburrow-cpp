@@ -132,6 +132,7 @@ struct DitChoices {
     bool resident_only = false;
     bool stream_gated = false;
     bool stream_forced = false;   // [defaults] always_stream = ltx_dit: only the streamed alternatives (H3's rule)
+    StreamingDepths depths;       // the streamed alternatives' prefetch depths (card_streaming_depths)
 };
 
 // `context`, `guide`: the trace's Meta inputs (fb::meta_input at the template's sizes; the guide undefined
@@ -232,7 +233,8 @@ std::vector<plan::PlanDraft> dit_drafts(const Gpu& card, const PreparedGenerateH
     }
     TORCH_CHECK(block_live <= plan.resident_weights_bytes, "LTX block ownership exceeds resident representation");
     const auto layout = tensor_layout({{"ltx-block", torch::kUInt8, {static_cast<std::int64_t>(maximum_entry)}}});
-    for (int depth = 1; depth <= std::min(4, config.num_layers); ++depth) {
+    const int maximum_depth = std::min(choices.depths.maximum, config.num_layers);
+    for (int depth = std::min(choices.depths.first(), maximum_depth); depth <= maximum_depth; ++depth) {
         auto streamed = *traced;
         auto& p = streamed.plan;
         p.streamed = true; p.prefetch_depth = depth;
@@ -414,17 +416,20 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         // replay a fixed graph; a two-stage request runs the forward at two
         // geometries, and one captured graph serves one.
         choices.graph = ltx_cuda_graph_enabled() && !geometry.two_stage() && !(tuning.ltx_fbcache && request.steps > 12);
-        if (!card.lane_indices().empty()) {
-            const auto& gpu_config = dispatcher->gpu_config(card.lane_indices().front());
+        {
+            const auto gpu_config = card_gpu_config(card);
             choices.resident_only = gpu_config.resident_stages.count(op) > 0;
             choices.stream_gated = gpu_config.stream_when_best.count(op) > 0;
         }
+        // (LTX's own measured ceiling, 4, unless the card's INI or the override names one)
+        choices.depths = card_streaming_depths(card, 4);
         // (a card that keeps this stage resident is not overridden: resident_only wins, as it returns first)
         choices.stream_forced = tuning.stream_always("ltx_dit") && !choices.resident_only;
         // (a captured graph replays a resident forward: not offered when only streamed plans are)
         choices.graph = choices.graph && !choices.stream_forced;
         key.flag("graph", choices.graph).flag("resident_only", choices.resident_only)
-           .flag("stream_gated", choices.stream_gated).flag("stream_forced", choices.stream_forced);
+           .flag("stream_gated", choices.stream_gated).flag("stream_forced", choices.stream_forced)
+           .count("prefetch_depth", choices.depths.maximum).flag("prefetch_forced", choices.depths.forced);
         plan_request.templated = true;
         plan_request.trace = [&](std::span<const plan::Dim> symbols) {
             const LtxPipeline::LatentDims dims{lt.in(symbols), lh.in(symbols), lw.in(symbols), blh.in(symbols),

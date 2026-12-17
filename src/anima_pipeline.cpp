@@ -1871,7 +1871,6 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
     if (denoise && !weights) throw std::logic_error("Anima DiT planning preceded weight preparation");
     const std::vector<int> tiles = vae_needed ? vae_tile_halvings(request, width, height, min_vae_tile(encode))
                                               : std::vector<int>{0};
-    const auto* dispatcher = dispatcher_for_generate();
     const int maximum_batch = vae_tile_batch_limit(request, card, encode);
     std::vector<plan::PlanDraft> alternatives;
     for (const auto tile : tiles) {
@@ -1997,12 +1996,10 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
         if (!force_streamed) { if (batch == 1) break; continue; }
         if (vae_needed) {
             if (!plan->forward_count) throw std::logic_error("Anima VAE metadata executed no tile forwards");
-            const int forced_depth = runtime_tuning().prefetch_depth_override;
-            const int maximum_depth = forced_depth > 0 ? forced_depth
-                : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
+            const auto depths = card_streaming_depths(card);
             const auto layout = tensor_layout({{"anima-vae-block", c10::kByte,
                 {static_cast<std::int64_t>(vae_maximum_block)}}});
-            for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+            for (int depth = depths.first(); depth <= depths.maximum; ++depth) {
                 auto streamed_draft = draft;
                 auto& streamed = streamed_draft.plan;
                 streamed.representation += ":vae-streamed:" + std::to_string(depth);
@@ -2017,11 +2014,9 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const std::shared_p
             }
         }
         if (denoise && plan->complete) {
-            const auto* dispatcher = dispatcher_for_generate();
-            if (!dispatcher) throw std::logic_error("Anima streaming planning has no dispatcher");
-            const int max_depth = std::min(static_cast<int>(pipeline.impl_->dit->blocks->size()),
-                std::max(1, dispatcher->defaults().prefetch_depth));
-            for (int depth = 1; depth <= max_depth; ++depth) {
+            const auto depths = card_streaming_depths(card);
+            const int max_depth = std::min(static_cast<int>(pipeline.impl_->dit->blocks->size()), depths.maximum);
+            for (int depth = std::min(depths.first(), max_depth); depth <= max_depth; ++depth) {
                 auto streamed_draft = draft;
                 auto& streamed = streamed_draft.plan;
                 streamed.representation += ":streamed:" + std::to_string(depth);

@@ -2482,10 +2482,9 @@ int main(int argc, char** argv) {
     // now allocates from a band; and vram_admission_reject / _defer /
     // _max_defers / _mode configured the admission ladder.
     //
-    // They are not being carried forward as accepted-and-ignored, because a
-    // knob that silently does nothing is worse than one that is gone: the
-    // operator who sets it believes it took effect. The config parser reports
-    // them as unknown, which is the honest outcome.
+    // They are not carried forward as fields, because a knob that silently does
+    // nothing is worse than one that is gone: the operator who sets it believes
+    // it took effect. The config parser names each as retired (config.cpp).
     // Scheduler deny_ops enforcement (auto-route + pin): map atomic-job kinds to
     // their op tag (stage op_tags pass through), then consult per-card gpu_allows_op.
     foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const std::string& op) -> bool {

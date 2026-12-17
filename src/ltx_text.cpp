@@ -70,7 +70,7 @@ torch::Tensor linear_streamed(nn::Linear& layer, const torch::Tensor& input,
     struct Slice { torch::Tensor weight, bias; std::int64_t offset = 0, rows = 0; };
     TORCH_CHECK(projections, "LTX streamed projections require their stage-owned ring");
     auto& prefetch = *projections;
-    prefetch.configure_lookahead(0, plan->prefetch_depth);
+    prefetch.configure_lookahead();
     std::deque<std::shared_ptr<Slice>> pending;
     const auto count = (out_features + rows - 1) / rows;
     const auto issue = [&](std::int64_t index) {

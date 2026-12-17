@@ -287,39 +287,10 @@ cudnn_workspace_mib = 256
 # GPU runners initialize library handles and scratch after arena creation,
 # before sealing the physical boot budget. This is mandatory accounting setup.
 #
-# Honest-Floor admission policy. The admission gate denominates on physical
-# truth (fresh cudaMemGetInfo) and EVICTS-or-REJECTS rather than letting an
-# allocation reach the driver and OOM.
-#   vram_admission_reject  true: a stage that can't fit even on a fully idle card is
-#                          rejected so the scheduler reroutes the job to another worker.
-#                          at placement time and woken when VRAM frees (no input loss).
-#   vram_emptycache_min_reclaim_mib  skip the self-reclaim emptyCache below this cached-free.
-#   vram_prefetch_reserve_mib        Z-Image DiT prefetcher headroom (was a hardcoded 1536).
-vram_admission_reject          = true
-vram_emptycache_min_reclaim_mib = 64
-vram_prefetch_reserve_mib      = 512
-
-# Fragmentation handling (detect-then-rebuild). The per-job-boundary probe walks
-# the DEFAULT caching pool (the retained tagger MemPool is filtered out so it
-# can't trip a phantom teardown). When the inactive-split ratio crosses
-# defrag_fragmentation_threshold AND the absolute floor below, it confirms a real
-# contiguity wall (largest free run < largest resident weight); if the cheap
-# proactive emptyCache can't clear it, the owning runner tears the whole card down
-# (keeping the in-flight model) and lets it rebuild lazily.
-# The detector is ENABLED BY DEFAULT — these keys are OPTIONAL and shown only to
-# document the defaults; omitting them (or the whole [defaults] section) leaves
-# the detector fully ON. Set frag_enabled=false to fall back to cheap
-# proactive-emptyCache-only (no teardown).
-#   defrag_fragmentation_threshold  inactive/reserved ratio gate (0 disables defrag entirely).
-#   frag_enabled                    false = cheap proactive emptyCache only, NO teardown.
-#   frag_min_inactive_mib           absolute "worthwhile reclaim" floor (C2).
-#   frag_min_teardown_interval_s    per-card anti-thrash minimum between teardowns.
-# defrag_fragmentation_threshold = 0.6
-# frag_enabled                   = true
-# frag_min_inactive_mib          = 512
-# frag_min_teardown_interval_s   = 90
-
-# Z-Image S3-DiT block-streaming prefetch depth. The DiT's 34 transformer
+# Block-streaming prefetch depth: the CEILING of the depths a streamed residency is offered at (the
+# planner prices 1..ceiling and picks one; the committed plan's depth is what runs). H3 and LTX carry their
+# own measured ceilings (16 and 4) which a card's own [GPU-...] prefetch_depth, or prefetch_depth_override,
+# replaces; every other family uses this value. Z-Image's measurement, for scale: the DiT's 34 transformer
 # blocks are too big to keep all resident at once (11.5 GiB at bf16), so
 # each block's weights are streamed H→D right before its forward. With
 # prefetch_depth > 1 the next block's H→D transfer overlaps the current
@@ -335,12 +306,10 @@ vram_prefetch_reserve_mib      = 512
 # holds depth × ~325 MiB resident scratch) without buying anything because
 # load_ms ≈ forward_ms ≈ 27 ms, so 2-way overlap is sufficient.
 #
-# 0 = auto-tune from VRAM headroom (clamped to [1..6]).
-# Per-card override available in [GPU-...] sections.
+# At least 1. Per-card override available in [GPU-...] sections.
 prefetch_depth = 2
 
-# Debug override for the block-prefetcher lookahead depth (was env FOXBURROW_PREFETCH_DEPTH).
-# 0 = use the eviction-aware net-benefit formula; 1..32 = force that lookahead.
+# Debug override: 0 = the ceilings above; N > 0 = every streamed residency is offered at depth N only.
 prefetch_depth_override = 0
 
 [sdxl]

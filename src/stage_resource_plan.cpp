@@ -24,6 +24,7 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/measurement_table.hpp"
 #include "foxburrow/size_class.hpp"
+#include "foxburrow/runtime_tuning.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda.h>
@@ -436,13 +437,28 @@ void key_schedule(plan::PlanKey& key, const std::string& name, const std::vector
            .count(name + "." + std::to_string(i) + ".prompt", static_cast<std::int64_t>(entries[i].second));
 }
 
+namespace {
+const Dispatcher& planning_dispatcher() {
+    const auto* dispatcher = dispatcher_for_generate();
+    if (!dispatcher) throw std::logic_error("resource planning has no dispatcher configuration");
+    return *dispatcher;
+}
+}  // namespace
+
+GpuConfig card_gpu_config(const Gpu& card) {
+    if (card.lane_indices().empty())
+        throw std::logic_error("cuda:" + std::to_string(card.cuda_index()) + " has no lane configuration");
+    return planning_dispatcher().gpu_config(card.lane_indices().front());
+}
+
 int card_vae_tile_batch(const Gpu& card) {
-    auto* dispatcher = dispatcher_for_generate();
-    if (!dispatcher) throw std::logic_error("VAE planning has no dispatcher configuration");
-    for (const auto* lane : Gpus::instance().all_lanes())
-        if (lane->card().cuda_index() == card.cuda_index())
-            return eff_vae_tile_batch(dispatcher->gpu_config(lane->index()), dispatcher->defaults());
-    return std::max(1, dispatcher->defaults().vae_tile_batch);
+    return eff_vae_tile_batch(card_gpu_config(card), planning_dispatcher().defaults());
+}
+
+StreamingDepths card_streaming_depths(const Gpu& card, int family_ceiling) {
+    if (const int forced = runtime_tuning().prefetch_depth_override; forced > 0) return {forced, true};
+    if (const auto own = card_gpu_config(card).prefetch_depth) return {std::max(1, *own), false};
+    return {std::max(1, family_ceiling > 0 ? family_ceiling : planning_dispatcher().defaults().prefetch_depth), false};
 }
 
 int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool encode) {

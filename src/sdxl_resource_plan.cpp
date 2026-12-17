@@ -203,10 +203,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
     torch::NoGradGuard no_grad;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     const bool streamed = runtime_tuning().stream_always("sdxl_vae");
-    const auto* dispatcher = dispatcher_for_generate();
-    const int forced_depth = runtime_tuning().prefetch_depth_override;
-    const int maximum_depth = forced_depth > 0 ? forced_depth
-        : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
+    const auto depths = card_streaming_depths(card);
     const auto layout_hash = sdxl_vae_layout(prepared);
     if (!encode && (!latent.defined() || fb::weight_sizes(latent) != Shape{1, 4, height / 8, width / 8}))
         throw std::logic_error("VAE decode planning requires the actual latent geometry");
@@ -238,7 +235,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                                   " tile=" + std::to_string(tile) + " batch=" + std::to_string(batch);
             key.layout("vae", layout_hash).count("inference_dtype", static_cast<std::int64_t>(prepared.inference_dtype));
             key.flag("prepared_pixels", source_prepared_pixels).count("overlap", overlap);
-            key.flag("stream_always", streamed).count("prefetch_depth", maximum_depth).flag("prefetch_forced", forced_depth > 0);
+            key.flag("stream_always", streamed).count("prefetch_depth", depths.maximum).flag("prefetch_forced", depths.forced);
             // The decode's paste-back (hires off) and the crop follow the prepared inpaint.
             key.flag("hires", request.hires_upscale > 1.001f);
             const auto inpaint_box_sizes = key_prepared_inpaint(plan_request, request);
@@ -319,7 +316,7 @@ std::vector<StageResourcePlan> sdxl_vae_resource_plans(
                 if (!streamed) { drafts.push_back(std::move(draft)); return drafts; }
                 const auto block_layout = tensor_layout({{"sdxl-vae-block", c10::kByte,
                     {static_cast<std::int64_t>(maximum_block)}}});
-                for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+                for (int depth = depths.first(); depth <= depths.maximum; ++depth) {
                     auto copy = draft;
                     auto& p = copy.plan;
                     p.compute_reference = plan.representation;
@@ -384,11 +381,8 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
     key.count("dtype", static_cast<std::int64_t>(prepared.inference_dtype));
     key.flag("complete", prepared.baked || prepared.stack.empty());
     const bool streamed = runtime_tuning().stream_always("sdxl_clip");
-    const auto* dispatcher = dispatcher_for_generate();
-    const auto forced_depth = runtime_tuning().prefetch_depth_override;
-    const int maximum_depth = forced_depth > 0 ? forced_depth
-        : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
-    key.flag("stream_always", streamed).count("prefetch_depth", maximum_depth).flag("prefetch_forced", forced_depth > 0);
+    const auto depths = card_streaming_depths(card);
+    key.flag("stream_always", streamed).count("prefetch_depth", depths.maximum).flag("prefetch_forced", depths.forced);
     key.count("prompts", static_cast<std::int64_t>(prompts.by_text.size()));
     std::size_t index = 0;
     for (const auto& [text, prompt] : prompts.by_text) {
@@ -468,7 +462,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
         std::vector<plan::PlanDraft> alternatives;
         // Resident unless the INI opts in to streaming (see the VAE note above).
         if (!streamed) { alternatives.push_back(std::move(draft)); return alternatives; }
-        for (int depth = forced_depth > 0 ? maximum_depth : 1; depth <= maximum_depth; ++depth) {
+        for (int depth = depths.first(); depth <= depths.maximum; ++depth) {
             auto copy = draft;
             auto& p = copy.plan;
             p.streamed = true;
@@ -613,7 +607,7 @@ struct SdxlUnetOptions {
     int batch_width = 1;
     bool streamable = true;
     bool force_streamed = false;
-    int maximum_depth = 1;
+    StreamingDepths depths;
 };
 using SdxlUnetRun = std::function<std::vector<torch::Tensor>()>;
 std::vector<plan::PlanDraft> sdxl_unet_alternatives(const PreparedSdxlWeights& prepared, const Gpu& card,
@@ -697,8 +691,7 @@ std::vector<plan::PlanDraft> sdxl_unet_alternatives(const PreparedSdxlWeights& p
         if (force_streamed && !unsupported_stream_representation && maximum_block) {
             const auto block_layout = tensor_layout({{"sdxl-unet-block", c10::kByte,
                 {static_cast<std::int64_t>(maximum_block)}}});
-            for (int depth = runtime_tuning().prefetch_depth_override > 0 ? options.maximum_depth : 1;
-                 depth <= options.maximum_depth; ++depth) {
+            for (int depth = options.depths.first(); depth <= options.depths.maximum; ++depth) {
                 auto streamed = draft;
                 auto& p = streamed.plan;
                 p.compute_reference = plan.representation;
@@ -749,12 +742,9 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     key.flag("zsnr", request.zsnr < 0 ? prepared.checkpoint->ztsnr : request.zsnr != 0);
     // Which alternatives exist.
     const bool force_streamed = runtime_tuning().stream_always("sdxl_unet");
-    const auto* dispatcher = dispatcher_for_generate();
-    const int maximum_depth = runtime_tuning().prefetch_depth_override > 0
-        ? runtime_tuning().prefetch_depth_override
-        : (dispatcher ? std::max(1, dispatcher->defaults().prefetch_depth) : 1);
-    key.flag("stream_always", force_streamed).count("prefetch_depth", maximum_depth)
-       .flag("prefetch_forced", runtime_tuning().prefetch_depth_override > 0);
+    const auto depths = card_streaming_depths(card);
+    key.flag("stream_always", force_streamed).count("prefetch_depth", depths.maximum)
+       .flag("prefetch_forced", depths.forced);
     // The sampling loop's structure: the sampler and schedule pick the sigmas (their count is the loop's), the
     // feature cache its rails. The step count is a SYMBOL where the step loop's passes follow only their
     // places from the loop's ends (the first steps' warm-up in its head, the zero last sigma in its tail):
@@ -845,7 +835,7 @@ std::vector<StageResourcePlan> sdxl_denoise_resource_plans(
     // Both query-tile alternatives' plan objects live until the trace returns (draft_of).
     std::array<StageResourcePlan, 2> traced_plans;
     plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-        return sdxl_unet_alternatives(prepared, card, workspace, {1, true, force_streamed, maximum_depth},
+        return sdxl_unet_alternatives(prepared, card, workspace, {1, true, force_streamed, depths},
                                       traced_plans, [&](SDXLUNet& model) -> SdxlUnetRun {
             torch::Tensor input;
             if (!inputs.empty()) input = fb::meta_input(inputs.front(), plan::dims_of(input_sizes, symbols));
@@ -938,7 +928,7 @@ std::vector<StageResourcePlan> sdxl_cohort_resource_plans(const PreparedSdxlWeig
     };
     std::array<StageResourcePlan, 2> traced_plans;   // (alive until the trace returns: draft_of)
     plan_request.trace = [&](std::span<const plan::Dim> symbols) {
-        const SdxlUnetOptions options{static_cast<int>(members.size()), false, false, 1};
+        const SdxlUnetOptions options{static_cast<int>(members.size()), false, false, {}};
         return sdxl_unet_alternatives(prepared, card, workspace, options, traced_plans,
                                       [&](SDXLUNet& model) -> SdxlUnetRun {
             std::vector<torch::Tensor> latents;

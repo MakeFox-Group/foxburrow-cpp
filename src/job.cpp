@@ -7,6 +7,7 @@
 #include <array>
 
 #include "foxburrow/config.hpp"     // DefaultsConfig / GpuConfig
+#include "foxburrow/stage_resource_plan.hpp"   // card_gpu_config
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/image_io.hpp"
@@ -619,9 +620,8 @@ struct TextEmbedText {
 // (text_embed_batch_tokens: [defaults], or the card's own).
 std::int64_t text_embed_batch_tokens(const Gpu& card) {
     auto* dispatcher = dispatcher_for_generate();
-    if (!dispatcher || card.lane_indices().empty())
-        throw std::logic_error("text embed batching has no device configuration");
-    return eff_text_embed_batch_tokens(dispatcher->gpu_config(card.lane_indices().front()), dispatcher->defaults());
+    if (!dispatcher) throw std::logic_error("text embed batching has no device configuration");
+    return eff_text_embed_batch_tokens(card_gpu_config(card), dispatcher->defaults());
 }
 
 std::vector<std::int64_t> token_counts(const std::vector<TextEmbedText>& texts) {
@@ -1007,10 +1007,9 @@ public:
         if (inputs.size() != 1 || !inputs.front().defined())
             throw std::logic_error("upscale planning has no prepared image");
         auto* dispatcher = dispatcher_for_generate();
-        if (!dispatcher || card.lane_indices().empty())
-            throw std::logic_error("upscale planning has no device configuration");
+        if (!dispatcher) throw std::logic_error("upscale planning has no device configuration");
         const int batch = tile_batch_ > 0 ? tile_batch_ : std::max(1,
-            eff_upscale_tile_batch(dispatcher->gpu_config(card.lane_indices().front()), dispatcher->defaults()));
+            eff_upscale_tile_batch(card_gpu_config(card), dispatcher->defaults()));
         auto plans = upscaler_resource_plans(prepared_model(), card, inputs.front().sizes().vec(),
             inputs.front().scalar_type(), tile_pad_, batch, tile_size_, true);
         for (auto& plan : plans) {

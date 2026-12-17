@@ -930,60 +930,6 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     return pins;
 }
 
-TenancyPins reserve_for_stage(Gpu& card, const char* family,
-                              const std::string& keep_summary,
-                              std::size_t activation_bytes,
-                              const std::vector<StageComponent>& comps) {
-    if (!card.has_residency()) return {};
-
-    std::unordered_set<TenantId> keep;
-    for (const auto& c : comps) {
-        if (c.token == kNoTenant) continue;
-        // ONLY what the stage actually declared. in_keep exists for exactly this
-        // and was being ignored: every component the family listed got pinned,
-        // including the ones the stage had just finished with.
-        //
-        // The justification for pinning them all was that hard/soft only ever
-        // fed an eviction planner that no longer exists. That is true of the
-        // ORDERING and false of the pin: a pin is an absolute refusal, so
-        // extending it to components outside the keep set means a stage cannot
-        // reclaim the memory of the stage before it. On SDXL that left 6,460 MiB
-        // of finished UNet and CLIP pinned through the VAE decode, and the
-        // decode's tile activation fell through to stock on a card covered in
-        // evictable weights.
-        //
-        // Unpinned is not evicted. A component stays resident until something
-        // needs its slot, which is the preference "soft" was trying to express;
-        // the arena expresses it structurally, because a refill displaces its
-        // own slot's occupant and nothing else.
-        if (!c.in_keep) continue;
-        keep.insert(c.token);
-    }
-
-    std::size_t total = activation_bytes;
-    std::size_t additional = activation_bytes;
-    for (const auto& component : comps) {
-        if (!component.in_keep) continue;
-        total += component.expected_bytes;
-        if (!component.resident) additional += component.expected_bytes;
-    }
-    require_stage_capacity(card, total);
-    auto pins = card.pin(keep);
-    if (additional && card.device().is_cuda()) {
-        const auto upcoming = WorkQueue::instance().upcoming_component_uses(card);
-        (void)evict_unpinned_for(card, additional, keep, nullptr, &upcoming);
-        (void)fb::FbCudaAllocator::make_room(card.cuda_index(), additional);
-    }
-
-    spdlog::info("[{}] stage pins ({}): keep={{{}}} act={:.0f} MiB "
-                 "available={:.0f} MiB (exact)",
-                 card.device().str(), family, keep_summary,
-                 activation_bytes / (1024.0 * 1024.0),
-                 card.available_bytes() / (1024.0 * 1024.0));
-
-    return pins;
-}
-
 // Match declared keys against what is resident, BY PAYLOAD.
 //
 // Entry::payload is the §7.6.2 content identity — the raw payload for

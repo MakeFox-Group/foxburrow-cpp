@@ -959,10 +959,8 @@ Pipeline* ensure_pipeline(WorkerT* w,
             }
             case ModelFamily::Flux2: {
                 if (!qwen_tok) throw std::runtime_error("Flux2 requested but Qwen3 tokenizer not loaded");
-                auto fp = std::make_unique<Flux2Pipeline>(w->device, family_compute_dtype(ModelFamily::Flux2, dtype), *qwen_tok);
-                fp->set_dit_prefetch_depth(
-                    eff_prefetch_depth(w->gpu, w->parent->config().defaults));
-                p = std::move(fp);
+                // (the DiT's residency and block lookahead are each stage's committed plan's)
+                p = std::make_unique<Flux2Pipeline>(w->device, family_compute_dtype(ModelFamily::Flux2, dtype), *qwen_tok);
                 break;
             }
             case ModelFamily::Anima: {

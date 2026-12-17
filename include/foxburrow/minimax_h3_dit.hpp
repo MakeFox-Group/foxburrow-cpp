@@ -153,16 +153,12 @@ struct MinimaxH3Config {
     // and activations accounted for there is room for well over a dozen in
     // flight -- nothing like the 1-2 that suits a model whose blocks are GiBs.
     //
-    // This is an UPPER BOUND, not a demand: BlockPrefetcher::configure_lookahead
-    // runs a net-benefit scan bounded by measured free VRAM, so asking for more
-    // than fits simply yields what fits. Asking for too LITTLE is the harmful
-    // direction -- a shallow queue leaves the copy stream idle between blocks
-    // and the PCIe transfer stops hiding behind compute, which on a Gen3 link is
-    // the whole cost of streaming.
-    //
-    // Note the prefetcher's own formula caps its scan at 6; going deeper than
-    // that needs [defaults] prefetch_depth_override, which bypasses the VRAM
-    // bound and so is an operator decision, not a default.
+    // This is the planner's CEILING (card_streaming_depths' family ceiling), not
+    // a demand: the plan prices depths 1..16 against the card's memory and picks
+    // one. Too LITTLE is the harmful direction -- a shallow queue leaves the copy
+    // stream idle between blocks and the PCIe transfer stops hiding behind
+    // compute, which on a Gen3 link is the whole cost of streaming. A card's own
+    // [GPU-...] prefetch_depth, or prefetch_depth_override, replaces it.
     int     prefetch_depth  = 16;
 
     // Set by config_from_file from the qkv width; head_dim is fixed at 128 so

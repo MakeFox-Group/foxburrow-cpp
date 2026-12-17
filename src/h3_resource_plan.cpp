@@ -104,7 +104,7 @@ void identify(StageResourcePlan& plan, const Stage& stage, const PreparedGenerat
 // deep). Their shape-dependent fields are the resident trace's, or `streamed_workspace`'s (a forward traced
 // from an empty pool, as a ring loader runs it). Which of them a job is offered is finish's (short videos).
 std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind component,
-    const std::vector<Storage>& blocks, int maximum_depth, std::size_t loader_entry_bytes = 0,
+    const std::vector<Storage>& blocks, StreamingDepths depths, std::size_t loader_entry_bytes = 0,
     const plan::PlanDraft* streamed_workspace = nullptr) {
     std::size_t streamed_bytes = 0;
     ModuleLayout maximum;
@@ -119,7 +119,8 @@ std::vector<plan::PlanDraft> modes(plan::PlanDraft resident, ModelSubkind compon
     std::vector<plan::PlanDraft> alternatives;
     resident.plan.initial_h2d_bytes = resident.plan.resident_weights_bytes;
     alternatives.push_back(resident);
-    for (int depth = 1; depth <= std::min<int>(maximum_depth, blocks.size()); ++depth) {
+    const int maximum_depth = std::min<int>(depths.maximum, blocks.size());
+    for (int depth = std::min(depths.first(), maximum_depth); depth <= maximum_depth; ++depth) {
         if (!maximum.bytes || streamed_bytes > resident.plan.resident_weights_bytes) break;
         auto streamed = resident;
         if (streamed_workspace) {
@@ -375,7 +376,8 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         const auto& text = *cpu.text;
         plan::key_source(key, "text_encoder", prepared->bundle.text_encoder);
         key.flag("stream_text_encoder", tuning.h3_stream_text_encoder);
-        key.count("text_prefetch_depth", std::max(1, tuning.h3_text_prefetch_depth));
+        const auto text_depths = card_streaming_depths(card, tuning.h3_text_prefetch_depth);
+        key.count("text_prefetch_depth", text_depths.maximum).flag("text_prefetch_forced", text_depths.forced);
         // Equal token counts do not imply equal vision or embedding graphs: the prepared structure. A shown
         // picture's grid is structure (the vision tower loops over it in plain numbers; the canvas sizes it),
         // so its sizes and the visual rows they make are key counts; the text pieces and the token count are
@@ -458,7 +460,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
             for (std::size_t index = 0; index < model->llm->layers->size(); ++index)
                 loader_entry_bytes = std::max(loader_entry_bytes,
                     qwen3_stream_layer_bytes(*model->llm->layers[index], static_cast<int>(index), streamed_source));
-            return modes(std::move(resident), ModelSubkind::H3Text, blocks, std::max(1, tuning.h3_text_prefetch_depth),
+            return modes(std::move(resident), ModelSubkind::H3Text, blocks, text_depths,
                          loader_entry_bytes, &*streamed_workspace);
         };
         return plan::plan_stage(request);
@@ -517,7 +519,9 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
     for (const auto sigma : sigmas) zero_sigmas += sigma == 0.0 ? '0' : '1';
     key.choice("zero_sigmas", zero_sigmas);
     key.flag("stream_always", tuning.stream_always("h3_dit"));
-    key.count("prefetch_depth", config.prefetch_depth);
+    // (the DiT's own measured ceiling, unless the card's INI or the override names one)
+    const auto dit_depths = card_streaming_depths(card, config.prefetch_depth);
+    key.count("prefetch_depth", dit_depths.maximum).flag("prefetch_forced", dit_depths.forced);
 
     // Symbols: the text and its runs, the pass's latents, the references' grids, the conditioning rows.
     const auto states_sizes = request.tensor("states", inputs[0]);
@@ -790,7 +794,7 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
                          veda_planned ? ", Veda sparse attention" : "",
                          cpu.refine ? (refining ? ", second pass" : ", first pass") : "");
         }
-        return modes(std::move(draft), ModelSubkind::H3Dit, blocks, config.prefetch_depth);
+        return modes(std::move(draft), ModelSubkind::H3Dit, blocks, dit_depths);
     };
     return plan::plan_stage(request);
 }

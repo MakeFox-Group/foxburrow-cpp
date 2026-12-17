@@ -144,7 +144,7 @@ struct RuntimeTuning {
     std::string checkpoints_dir;
     AnimaTuning anima;
     SdxlTuning  sdxl;
-    int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
+    int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = the ceilings, >0 = the only depth offered (card_streaming_depths)
     // [defaults] safetensors_read_threads / safetensors_read_chunk_mib —
     // the cold-read shape, read by SafetensorsFile::open, which cannot reach
     // the config object. Threads is the lever (1 -> 8 was 4.6x on glucose);

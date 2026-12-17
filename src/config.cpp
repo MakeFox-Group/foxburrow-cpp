@@ -756,11 +756,6 @@ void validate_numeric_ranges(const Config& c) {
     nonnegative("[caches] sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
     for (const auto& [type, policy] : c.caches.type_policy)
         nonnegative("[type-" + type + "] evict_priority", policy.evict_priority);
-    if (c.defaults.defrag_fragmentation_threshold < 0.0 ||
-        c.defaults.defrag_fragmentation_threshold > 1.0)
-        invalid_scalar("[defaults] defrag_fragmentation_threshold",
-                       std::to_string(c.defaults.defrag_fragmentation_threshold), "a fraction in [0,1]");
-    nonnegative("[defaults] frag_min_teardown_interval_s", c.defaults.frag_min_teardown_interval_s);
     float_range("[sdxl] fp8_act_headroom", c.sdxl.fp8_act_headroom, true);
     float_range("[anima] fp8_act_headroom", c.anima.fp8_act_headroom, true);
     auto cache_ranges = [&](const std::string& section, const auto& config) {
@@ -1132,17 +1127,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.text_embed_batch_tokens = get_or<int>(*s, "text_embed_batch_tokens", c.defaults.text_embed_batch_tokens);
         check_text_embed_batch_tokens("defaults", c.defaults.text_embed_batch_tokens);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
-        c.defaults.vram_emptycache_min_reclaim_mib = get_or<int>(*s, "vram_emptycache_min_reclaim_mib", c.defaults.vram_emptycache_min_reclaim_mib);
-        c.defaults.vram_admission_reject = get_or<bool>(*s, "vram_admission_reject", c.defaults.vram_admission_reject);
-        c.defaults.vram_prefetch_reserve_mib = get_or<int>(*s, "vram_prefetch_reserve_mib", c.defaults.vram_prefetch_reserve_mib);
-        c.defaults.defrag_fragmentation_threshold =
-            get_or<double>(*s, "defrag_fragmentation_threshold", c.defaults.defrag_fragmentation_threshold);
-        c.defaults.frag_enabled =
-            get_or<bool>(*s, "frag_enabled", c.defaults.frag_enabled);
-        c.defaults.frag_min_inactive_mib =
-            get_or<int>(*s, "frag_min_inactive_mib", c.defaults.frag_min_inactive_mib);
-        c.defaults.frag_min_teardown_interval_s =
-            get_or<double>(*s, "frag_min_teardown_interval_s", c.defaults.frag_min_teardown_interval_s);
         c.defaults.prefetch_depth        = get_or<int>(*s, "prefetch_depth",        c.defaults.prefetch_depth);
         c.defaults.max_input_edge        = get_or<int>(*s, "max_input_edge",        c.defaults.max_input_edge);
         c.defaults.max_output_edge       = get_or<int>(*s, "max_output_edge",       c.defaults.max_output_edge);
@@ -1158,15 +1142,21 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.arena_verify            = get_or<bool>(*s, "arena_verify", c.defaults.arena_verify);
         c.defaults.fp8_nan_trace           = get_or<bool>(*s, "fp8_nan_trace", c.defaults.fp8_nan_trace);
         c.defaults.fp8_nan_trace_amax      = get_or<bool>(*s, "fp8_nan_trace_amax", c.defaults.fp8_nan_trace_amax);
-        // Retired after durable whole-job reservations and queued-video drain
-        // replaced timestamp dwell and allocator-reset recovery. Keep a loud
-        // warning while deployed INIs remove the old keys.
-        if (s->values.count("video_mode_dwell_ms"))
-            spdlog::warn("[config] video_mode_dwell_ms is retired; staged video "
-                         "reservations/drain replace it; ignored");
-        if (s->values.count("video_oom_reclaim_ms"))
-            spdlog::warn("[config] video_oom_reclaim_ms is retired; exact stage "
-                         "admission/recovery replace it; ignored");
+        // RETIRED [defaults] knobs that never changed sizing: a deployed INI that still sets one keeps
+        // starting, and the operator is told by name that it has no effect (never accepted silently).
+        static const std::pair<const char*, const char*> kNoEffect[] = {
+            {"video_mode_dwell_ms", "staged video reservations/drain replace it"},
+            {"video_oom_reclaim_ms", "exact stage admission/recovery replace it"},
+            {"vram_emptycache_min_reclaim_mib", "the arena allocator has no pool reclaim to gate"},
+            {"vram_admission_reject", "committed resource plans replaced the admission ladder"},
+            {"vram_prefetch_reserve_mib", "the streaming rings are the committed plan's"},
+            {"defrag_fragmentation_threshold", "the arena allocator replaced the defrag teardown"},
+            {"frag_enabled", "the arena allocator replaced the defrag teardown"},
+            {"frag_min_inactive_mib", "the arena allocator replaced the defrag teardown"},
+            {"frag_min_teardown_interval_s", "the arena allocator replaced the defrag teardown"},
+        };
+        for (const auto& [dead, why] : kNoEffect)
+            if (s->values.count(dead)) spdlog::warn("[config] [defaults] {} is retired ({}); ignored", dead, why);
         c.defaults.video_model_sticky_jobs = get_or<int>(*s, "video_model_sticky_jobs", c.defaults.video_model_sticky_jobs);
         c.defaults.video_model_sticky_ms   = get_or<int>(*s, "video_model_sticky_ms",   c.defaults.video_model_sticky_ms);
         c.defaults.gpu_recovery_shutdown_seconds = get_or<int>(*s, "gpu_recovery_shutdown_seconds", c.defaults.gpu_recovery_shutdown_seconds);

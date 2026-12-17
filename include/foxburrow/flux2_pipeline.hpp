@@ -2,23 +2,29 @@
 
 // foxburrow::Flux2Pipeline — production wrapper around the standalone
 // test_flux2 logic. Mirrors ZImagePipeline's shape (multi-file Bundle,
-// per-component lazy load + GpuLedger residency, ensure_vram_for_stage)
-// so the stage scheduler can drive it through the same DAG patterns SDXL
-// and Z-Image use.
+// per-component lazy load, the committed resource plan as the stage's
+// reservation) so the stage scheduler drives it through the same DAG
+// patterns SDXL and Z-Image use.
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
 
 #include <torch/torch.h>
 
+#include <deque>
 #include <filesystem>
 #include <memory>
-#include <set>
+#include <vector>
 
 namespace foxburrow {
 
 // Forward declarations.
 struct Qwen3Tokenizer;
+class Gpu;
+class Stage;
+struct ContentKey;
+struct StageResourcePlan;
+namespace plan { struct PlanDraft; }
 
 // The text stage's prompt length (the tokenizer pads to it) and the Qwen3 layers it concatenates (HF
 // hidden_states[9], [18], [27]): the stage and its plan's trace read these.
@@ -53,12 +59,6 @@ public:
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
 
-    // Per-card BlockPrefetcher depth for DiT block streaming.
-    // 0 = auto-tune from VRAM headroom. Set by the dispatcher at
-    // pipeline creation from the INI's [GPU-...] prefetch_depth
-    // (with [defaults] fallback).
-    void set_dit_prefetch_depth(int n);
-
     // ────────────────────────────────────────────────────────────────────
     // Stage-DAG accessors — used by flux2_stages.cpp.
     // ────────────────────────────────────────────────────────────────────
@@ -83,13 +83,16 @@ public:
     bool                vae_loaded()   const;
     TenantId vae_token()    const;
 
-    // Which Flux2 component a stage wants resident for the duration of
-    // its run. Maps 1:1 to GpuLedger entries on the pipeline's device
-    // (content-addressed-cache subkinds qwen3 / flux2_dit / vae).
-    enum class Component { Qwen3, DiT, VAE };
-
-    [[nodiscard]] TenancyPins ensure_vram_for_stage(
-        std::size_t activation_bytes, const std::set<Component>& keep);
+    // The DiT and VAE stages' resource plans (design P4j): the stage body replayed on Meta over shape modules
+    // bound to the bundle's layouts, as Z-Image's are. The DiT: resident (unless always_stream = flux2_dit) and
+    // streamed (depth 1..max) alternatives; the VAE: the tile edges vae_tile_halvings offers, each at its batch
+    // ladder. `metadata`: the stage's Meta inputs; `traced` keeps the drafts' plans alive.
+    static std::vector<plan::PlanDraft> resource_plans(const Stage& stage, const Gpu& card,
+        const std::vector<torch::Tensor>& metadata, const GenerateParams& request, const Qwen3Tokenizer& tokenizer,
+        int width, int height, std::deque<StageResourcePlan>& traced);
+    // The components a plan keeps (residency credit), as the caches key them.
+    static std::vector<ContentKey> plan_components(const Stage& stage, const GenerateParams& request,
+                                                   const StageResourcePlan& plan);
 
     // Per-stage execution slices, mirroring Z-Image's stage_* layout.
     // Each Stage subclass dispatches into exactly one of these.

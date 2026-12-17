@@ -24,6 +24,7 @@
 namespace foxburrow {
 
 class Gpu;
+struct GpuConfig;
 class ConvolutionPlan;
 class AttentionPlan;
 struct SageAttentionPlan;
@@ -347,6 +348,19 @@ int vae_tile_batch_limit(const GenerateParams& request, const Gpu& card, bool en
 // own vae_tile_size, else the whole picture (0) then the longer latent side halved down to `minimum`
 // (MOSS, Anima; SDXL's ladder is its own).
 std::vector<int> vae_tile_halvings(const GenerateParams& request, int width, int height, int minimum);
+// The card's [GPU-...] section (every lane of a card reads the one section). Throws for a card without a lane
+// or without a dispatcher: a plan for such a card has no configuration to be made from.
+GpuConfig card_gpu_config(const Gpu& card);
+// The prefetch depths a streamed residency on `card` is offered at: 1..maximum, or only the maximum when
+// forced. [defaults] prefetch_depth_override forces its depth; otherwise the card's own [GPU-...] prefetch_depth
+// is the ceiling, else `family_ceiling` (a family's measured one: H3's, LTX's) when given, else [defaults]
+// prefetch_depth. One answer for every planner and its key.
+struct StreamingDepths {
+    int maximum = 1;
+    bool forced = false;
+    int first() const noexcept { return forced ? maximum : 1; }
+};
+StreamingDepths card_streaming_depths(const Gpu& card, int family_ceiling = 0);
 // The bytes `layouts`' rings take at prefetch `depth`: each layout's depth + 1 entries, each aligned as
 // Arena::ensure_ring carves them. One arithmetic for every streamed residency.
 std::size_t streaming_ring_bytes(const std::vector<StreamingLayoutPlan>& layouts, int depth);

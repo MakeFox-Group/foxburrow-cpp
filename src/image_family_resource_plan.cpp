@@ -459,7 +459,7 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     if ((anima && !prepared.anima_text) || (!anima && prepared.text_tokens.empty()))
         throw std::logic_error("diffusion text resource planning preceded prompt preparation");
     const auto dtype = family_compute_dtype(prepared.family, dispatcher->config().inference_dtype);
-    const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
+    const auto depths = card_streaming_depths(card);
     const auto factors = prepared.text_lora_factors ? prepared.text_lora_factors->snapshot() : nullptr;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     // The key: the family, the text encoder's layout, the LoRA factors' layout, and the prompts' structure;
@@ -474,7 +474,8 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     // [defaults] always_stream = diffusion_qwen3: only the streamed residencies (the encoder Anima, Z-Image and
     // Flux2 share), as h3_dit's and anima_dit's labels do for theirs.
     const bool stream_forced = runtime_tuning().stream_always("diffusion_qwen3");
-    key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", max_depth)
+    key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", depths.maximum)
+       .flag("depth_forced", depths.forced)
        .count("family", static_cast<std::int64_t>(prepared.family)).flag("stream_forced", stream_forced);
     plan::key_source(key, "text_encoder", prepared.bundle.text_encoder);
     key.flag("text_lora_factors", factors != nullptr).layout("text_lora_factors.layout", plan::layout_of(factors));
@@ -559,7 +560,9 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
             }
             // The residencies: depth zero materializes every layer; streamed alternatives retain only their
             // declared ring slots (the same operators).
-            for (int depth = stream_forced ? 1 : 0; depth <= std::min(max_depth, model.layers); ++depth) {
+            // (depth zero: the resident residency, unless always_stream; then the card's streamed depths)
+            for (int depth = stream_forced ? depths.first() : 0; depth <= std::min(depths.maximum, model.layers);
+                 depth = depth ? depth + 1 : depths.first()) {
                 auto copy = *draft;
                 auto& plan = copy.plan;
                 plan.representation = "diffusion-qwen3-" + std::to_string(static_cast<int>(dtype)) +
@@ -625,7 +628,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const auto* dispatcher = dispatcher_for_generate();
     if (!dispatcher) throw std::logic_error("image resource planning has no dispatcher");
     const auto dtype = family_compute_dtype(prepared->family, dispatcher->config().inference_dtype);
-    const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
+    const auto depths = card_streaming_depths(card);
     const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
     const bool dit_op = op.find("dit_sample") != std::string::npos;
     // The key names what the builders read: the settings below, the weights' and masters' layouts, the
@@ -635,14 +638,15 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     plan::PlanRequest plan_request{plan::PlanKey("image", op, card.cuda_index(), card.total_vram_bytes())};
     auto& key = plan_request.key;
     plan_request.detail = "width=" + std::to_string(width) + " height=" + std::to_string(height);
-    key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", max_depth)
+    key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", depths.maximum)
+       .flag("depth_forced", depths.forced)
        .count("family", static_cast<std::int64_t>(prepared->family))
        .flag("anima_stream", runtime_tuning().stream_always("anima_dit"))
        .flag("anima_vae_stream", runtime_tuning().stream_always("anima_vae"))
-       .count("prefetch_override", runtime_tuning().prefetch_depth_override)
        .count("vae_tile_batch_card", card_vae_tile_batch(card))
        .flag("anima_fp8", runtime_tuning().anima.fp8_enabled)
-       .flag("zimage_stream", runtime_tuning().stream_always("zimage_dit"));
+       .flag("zimage_stream", runtime_tuning().stream_always("zimage_dit"))
+       .flag("flux2_stream", runtime_tuning().stream_always("flux2_dit"));
     // The weights' layouts, never their contents: the components (the weights' contents and the stage's model
     // reference) are the job's, named by the request's finish (plan_components) as are its host owners.
     plan::key_source(key, "primary", prepared->bundle.primary);
@@ -672,10 +676,12 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const auto& anima = runtime_tuning().anima;
     key.flag("anima_sage", anima.sage_enabled).flag("anima_fused", anima.fused_kernels)
        .flag("anima_cfg_interval", anima.cfg_interval_enabled).flag("fbcache", fbcache_enabled());
-    // The job's settings. Only the Anima and MOSS replays read the job itself; the other families' text
-    // and placeholder plans, asked for after their job is gone (a cancel racing a claim), are keyed without it.
+    // The job's settings. The replays read the job itself (MOSS's every stage; Anima's, Z-Image's and Flux2's
+    // non-text ones); the shared text plans, asked for after their job is gone (a cancel racing a claim), are
+    // keyed without it.
     const bool reads_job = prepared->family == ModelFamily::Moss
-        || ((prepared->family == ModelFamily::Anima || prepared->family == ModelFamily::ZImage) && !text_op);
+        || ((prepared->family == ModelFamily::Anima || prepared->family == ModelFamily::ZImage
+             || prepared->family == ModelFamily::Flux2) && !text_op);
     if (!owner && reads_job) throw std::logic_error("image resource planning lost its owning job");
     // A templated op (ImageTemplate): its sizes are symbols, its inputs made at them, checked here against the
     // stage's real inputs (a difference: the exact tier, logged). Every other plan is the exact tier's (the
@@ -832,31 +838,32 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             }
         };
         plans = plan::plan_stage(plan_request);
-    } else if (prepared->family == ModelFamily::ZImage) {
-        // The DiT and VAE stages replay their bodies on Meta (ZImagePipeline::resource_plans), the exact tier's:
-        // the sizes and inputs keyed above.
+    } else if (prepared->family == ModelFamily::ZImage || prepared->family == ModelFamily::Flux2) {
+        // The DiT and VAE stages replay their bodies on Meta (ZImagePipeline / Flux2Pipeline::resource_plans), the
+        // exact tier's: the sizes and inputs keyed above.
+        const bool zimage = prepared->family == ModelFamily::ZImage;
         auto request = owner->params();
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
         const auto* tokenizer = dispatcher->qwen_tokenizer();
-        if (!tokenizer) throw std::logic_error("Z-Image planning has no Qwen3 tokenizer");
+        if (!tokenizer) throw std::logic_error("Z-Image/Flux2 planning has no Qwen3 tokenizer");
         std::deque<StageResourcePlan> traced;   // (the drafts' plans, alive until plan_stage returns)
         plan_request.trace = [&](std::span<const plan::Dim> symbols) {
             const auto [flat, metadata] = trace_inputs(symbols);
             (void)flat;
-            return ZImagePipeline::resource_plans(stage, card, metadata, request, *tokenizer, width, height, traced);
+            return zimage
+                ? ZImagePipeline::resource_plans(stage, card, metadata, request, *tokenizer, width, height, traced)
+                : Flux2Pipeline::resource_plans(stage, card, metadata, request, *tokenizer, width, height, traced);
         };
         plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
-            for (auto& plan : plans) plan.retained_components = ZImagePipeline::plan_components(stage, request, plan);
+            for (auto& plan : plans)
+                plan.retained_components = zimage ? ZImagePipeline::plan_components(stage, request, plan)
+                                                  : Flux2Pipeline::plan_components(stage, request, plan);
         };
         plans = plan::plan_stage(plan_request);
     } else {
-        plan_request.trace = [&](std::span<const plan::Dim>) {
-            StageResourcePlan pending;
-            pending.representation = "image-family-operator-migration";
-            return plan::drafts_of(std::vector<StageResourcePlan>{std::move(pending)});
-        };
-        plans = plan::plan_stage(plan_request);
+        throw std::logic_error(std::string("image-family planning has no implementation for ") +
+                               std::string(family_to_string(prepared->family)));
     }
     return plans;
 }

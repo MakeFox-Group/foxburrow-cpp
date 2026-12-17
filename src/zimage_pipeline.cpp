@@ -955,8 +955,6 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
     if (metadata.size() != (denoise ? std::size_t{2} : std::size_t{1}))
         throw std::logic_error("Z-Image " + op + " retained-input declaration is incomplete");
     const auto dtype = family_fixed_dtype(ModelFamily::ZImage).value();
-    const auto* dispatcher = dispatcher_for_generate();
-    if (!dispatcher) throw std::logic_error("Z-Image planning has no dispatcher");
     const std::vector<int> tiles = decode ? vae_tile_halvings(request, width, height, kZImageMinVaeTile)
                                           : std::vector<int>{0};
     const int maximum_batch = decode ? vae_tile_batch_limit(request, card, false) : 1;
@@ -1052,9 +1050,9 @@ std::vector<plan::PlanDraft> ZImagePipeline::resource_plans(const Stage& stage, 
             plan->forward_count = replay_dit->metadata_forward_count;
             if (!plan->forward_count) throw std::logic_error("Z-Image metadata sampling executed no forwards");
             if (resident_offered) alternatives.push_back(draft);
-            const int max_depth = std::min(static_cast<int>(block_count),
-                                           std::max(1, dispatcher->defaults().prefetch_depth));
-            for (int depth = 1; depth <= max_depth; ++depth) {
+            const auto depths = card_streaming_depths(card);
+            const int max_depth = std::min(static_cast<int>(block_count), depths.maximum);
+            for (int depth = std::min(depths.first(), max_depth); depth <= max_depth; ++depth) {
                 auto streamed_draft = draft;
                 auto& streamed = streamed_draft.plan;
                 streamed.representation += ":streamed:" + std::to_string(depth);

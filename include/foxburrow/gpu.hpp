@@ -1213,44 +1213,6 @@ private:
 
 };
 
-// ---------------------------------------------------------------------------
-// Shared per-stage admission.
-//
-// Gpu::reserve is already the ONE admission API — every family calls it. What
-// was still duplicated is the arithmetic in front of it, which Z-Image and
-// Flux2 had written out byte-for-byte identically: add the cuDNN workspace
-// allowance to the activation peak, add the bytes of keep-set components that
-// are not resident YET, sort component tokens into hard/soft active, and pin
-// the hard set across the forward.
-//
-// That last part is load-bearing and is exactly what both families were missing
-// before 18f7a82/1a3baf6: hard_active only stops the planner picking a victim
-// DURING admission, while an off-ledger consumer (a tagger forward, a cross-GPU
-// ESRGAN/VAE via reserve_aux) allocates without going through admission at all.
-// The boolean pin carried on the returned reservation is what protects the
-// components for the WHOLE forward (fda9864).
-//
-// The `expected_bytes` of an unloaded keep component is deliberately its
-// RESIDENT footprint, never its file size: a fp8 DiT is ~6 GiB on disk and ~1
-// GiB resident, and charging the file size made every cold load look like it
-// needed 6+ GiB free — spurious evictions on every generate, then a cold reload
-// on the next one.
-struct StageComponent {
-    TenantId token          = kNoTenant;
-    bool          resident       = false;
-    std::size_t   expected_bytes = 0;   // charged only when in_keep && !resident
-    bool          in_keep        = false;
-};
-
-// ONE per-stage admission implementation for every family.
-//
-// Replaces the file-local `ensure_stage_vram` (anima) and `wan_ensure_stage_vram`
-// (wan), which were near-verbatim twins: same signature, same shortfall
-// arithmetic, same reclaim_pool_if_tight, differing only in which churn-floor
-// constant they named -- and they had ALREADY DRIFTED, Wan reporting what the
-// eviction ladder actually freed where Anima only asserted a won't-fit. The fold
-// keeps Wan's honest diagnostic for both; the floor stays a PARAMETER so each
-// family retains its measured value.
 // R1 immediate-reclaim hook body (wired into VmmSpace at startup): evict
 // unpinned residency on `cuda_dev` until `need` beyond current free is
 // available, market-priced, never sleeping. Returns bytes freed.
@@ -1317,9 +1279,5 @@ void log_vram_inventory(int device, const char* why);
 // Also serialized by the WS/REST vram endpoints so it is queryable ANY time,
 // not only at failures.
 [[nodiscard]] std::vector<std::string> vram_map_lines(int device);
-
-[[nodiscard]] TenancyPins reserve_for_stage(
-    Gpu& card, const char* family, const std::string& keep_summary,
-    std::size_t activation_bytes, const std::vector<StageComponent>& comps);
 
 }  // namespace foxburrow

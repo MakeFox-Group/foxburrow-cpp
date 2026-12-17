@@ -24,6 +24,19 @@
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/cost_model.hpp"
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/meta_allocation_trace.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
+#include "foxburrow/model.hpp"                  // family_compute_dtype
+#include "foxburrow/plan_access.hpp"
+#include "foxburrow/plan_trace.hpp"
+#include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/shape_module_construction.hpp"
+#include "foxburrow/size_class.hpp"
+#include "foxburrow/stage.hpp"
+#include "foxburrow/stage_resource_plan.hpp"    // StageResourcePlanScope: the committed plan
+#include "foxburrow/tiled_vae.hpp"
+#include "foxburrow/vae_tile_selector.hpp"      // selected_vae_tiles: the plan's tiles
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -31,8 +44,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <random>
 #include <functional>
 #include <memory>
@@ -113,10 +128,10 @@ ComponentStore<Flux2VAE>& flux2_vae_cache() {
 }
 
 // §7.6.2 process-wide content-addressed Flux2 DiT cache (mirrors zimage_dit_cache()).
-// The DiT mutates its per-block streaming window in place during
-// forward_streamed(), so sharing is safe ONLY because stage_dit_sample holds the
-// copy's mutation guard exclusively. (This used to claim one-task-per-GPU made it
-// race-free; that gate is per LANE while the copy is per CARD.)
+// A streamed DiT's walk re-binds its blocks in place during forward(), so sharing
+// is safe ONLY because stage_dit_sample holds the copy's mutation guard
+// exclusively. (This used to claim one-task-per-GPU made it race-free; that gate
+// is per LANE while the copy is per CARD.)
 // A byte-identical Flux2 DiT resolves to ONE refcounted GPU copy keyed by
 // content payload, keeping the scheduler residency credit ("flux2_dit" subkind,
 // "flux2" family) sound. (Flux2 has NO LoRA path, so there is no streamer-LoRA
@@ -124,6 +139,19 @@ ComponentStore<Flux2VAE>& flux2_vae_cache() {
 ComponentStore<Flux2DiT>& flux2_dit_cache() {
     static ComponentStore<Flux2DiT> inst;
     return inst;
+}
+
+// The DiT's and the VAE's cache identities: their files' content and, for the DiT, its representation (a
+// resident and a streamed module are different components). One answer for the loaders and plan_components.
+ComponentPayloadHash flux2_dit_payload(const std::string& content_tag, bool streamed) {
+    return payload_hash_of(content_tag + (streamed ? ":dit:streamed" : ":dit"));
+}
+ComponentPayloadHash flux2_vae_payload(const std::string& content_tag) {
+    return payload_hash_of(content_tag + ":vae");
+}
+// A DiT parameter the streamed walk owns (its double and single blocks): a streamed load leaves these to it.
+bool flux2_dit_block_param(const std::string& key) {
+    return key.rfind("double_blocks.", 0) == 0 || key.rfind("single_blocks.", 0) == 0;
 }
 
 }  // namespace
@@ -170,7 +198,9 @@ struct Flux2Pipeline::Impl {
     // Flux2DiT module — its raw SafetensorsFile* is kept alive by the cache's
     // src_pin, not a pipeline member.)
 
-    int dit_prefetch_depth = 0;
+    // The representation load_dit last loaded: the committed plan's (load_dit lets a held DiT of the other kind
+    // go). The block lookahead is the plan's, read by the streamed walk itself.
+    bool dit_streamed = false;
 
     // (The `Life` liveness guard is DELETED, same as Z-Image's. It documented
     // hooks that capture a shared_ptr<Life> and check `alive` before touching
@@ -272,9 +302,14 @@ struct Flux2Pipeline::Impl {
     // (img_in, txt_in, time_in, modulations, final_layer). Blocks stay
     // CPU-empty; the sample() forward streams each block in/out.
     Flux2DiT& load_dit() {
+        // THE HELD DiT MUST BE THE REPRESENTATION THIS STAGE'S PLAN IS FOR (Z-Image's load_dit).
+        const auto plan = StageResourcePlanScope::current();
+        if (!plan || !plan->complete) throw std::logic_error("Flux2 DiT load has no committed resource plan");
+        const bool streamed = plan->streamed;
+        if (dit_loaded && dit_streamed != streamed) unload_dit_inner();
         if (dit_loaded) return dit;
         if (!bundle.primary) throw std::runtime_error("Flux2: no DiT");
-        spdlog::info("[{}] loading Flux2 DiT (streaming blocks)", device.str());
+        spdlog::info("[{}] loading Flux2 DiT ({})", device.str(), streamed ? "streaming blocks" : "resident");
         ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Flux2 DiT"));
 
         // §7.6.2 content-addressed SHARED Flux2 DiT cache (flux2_dit_cache()). Key on
@@ -283,23 +318,20 @@ struct Flux2Pipeline::Impl {
         // "flux2" family) sound. src_pin = the bundle's DiT SafetensorsFile shared_ptr:
         // the Flux2DiTStreamingSource installed below holds a RAW SafetensorsFile* into
         // it, so the pin MUST be that shared_ptr or the streaming source dangles.
-        const auto payload = payload_hash_of(
-            bundle.primary->content_tag() + ":dit");
+        const auto payload = flux2_dit_payload(bundle.primary->content_tag(), streamed);
         auto loaded = flux2_dit_cache().get(
             payload, device, inference_dtype, "flux2_dit",
             stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
             bundle.primary.path(),
-            [src = bundle.primary](Flux2DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+            [src = bundle.primary, streamed](Flux2DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 auto f = src.read();   // transient
                 Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
                 m = Flux2DiT(params);
-                auto is_block = [](const std::string& k) {
-                    return k.rfind("double_blocks.", 0) == 0
-                        || k.rfind("single_blocks.", 0) == 0;
-                };
-                // PARTIAL load: GPU-resident head/tail (img_in, txt_in, time_in,
+                // (a RESIDENT plan loads every parameter here; a streamed one the head and tail only)
+                auto is_block = [streamed](const std::string& k) { return streamed && flux2_dit_block_param(k); };
+                // A streamed load is PARTIAL: GPU-resident head/tail (img_in, txt_in, time_in,
                 // modulations, final_layer); the double/single blocks stay CPU-empty
-                // and stream in/out per block during forward_streamed().
+                // and the walk streams them per block during forward().
                 const auto t0 = std::chrono::steady_clock::now();
                 {
                     torch::NoGradGuard ng;
@@ -318,7 +350,7 @@ struct Flux2Pipeline::Impl {
                         if (!dst.defined() || dst.numel() == 0) continue;
                         if (is_block(kv.key())) continue;
                         auto entry = f->get(kv.key());
-                        if (!entry) { spdlog::warn("Flux2 DiT missing resident: {}", kv.key()); continue; }
+                        if (!entry) throw std::runtime_error("Flux2 DiT file has no tensor for " + kv.key());
                         auto cpu = f->materialize(kv.key());
                         if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
                         dst.data().copy_(cpu, /*non_blocking=*/true);
@@ -329,10 +361,11 @@ struct Flux2Pipeline::Impl {
                         at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
                     }
                     auto t1 = std::chrono::steady_clock::now();
-                    spdlog::info("  [Flux2 DiT] resident-load {}ms (params={}); blocks streamed on demand",
+                    spdlog::info("  [Flux2 DiT] resident-load {}ms (params={}){}",
                                  std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-                                 resident_count);
+                                 resident_count, streamed ? "; blocks streamed on demand" : "");
                 }
+                if (!streamed) return;
 
                 // Install the block-streaming source ONTO the module. Blocks
                 // stream from the host master; the path is only the fallback.
@@ -360,6 +393,7 @@ struct Flux2Pipeline::Impl {
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
         // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         dit_loaded = true;
+        dit_streamed = streamed;
         return dit;
     }
 
@@ -374,8 +408,7 @@ struct Flux2Pipeline::Impl {
         // fingerprint (content_tag) — a byte-identical VAE across checkpoints resolves
         // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
         // raw source can't dangle while the module is cached. The Flux2 VAE loads fp32.
-        const auto payload = payload_hash_of(
-            bundle.vae->content_tag() + ":vae");
+        const auto payload = flux2_vae_payload(bundle.vae->content_tag());
         auto loaded = flux2_vae_cache().get(
             payload, device, torch::kFloat32, "vae",
             stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,
@@ -386,8 +419,9 @@ struct Flux2Pipeline::Impl {
                 auto f = src.read();   // transient
                 auto stats = load_state_dict_with_prefix(
                     *m, *f, /*prefix=*/"", dev, dt);
-                for (const auto& miss : stats.missing)
-                    spdlog::warn("Flux2 VAE missing: {}", miss);
+                // (never a silently uninitialised parameter)
+                if (!stats.missing.empty())
+                    throw std::runtime_error("Flux2 VAE file has no tensor for " + stats.missing.front());
             },
             /*family=*/"flux2", /*min_bytes=*/nullptr,
             // Host master (plan §2): fixed architecture, fp32, no LoRA, no
@@ -402,44 +436,6 @@ struct Flux2Pipeline::Impl {
         // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         vae_loaded = true;
         return vae;
-    }
-
-    // ---- Full streamed DiT forward ----
-    // The block-streaming state now lives ON the Flux2DiT module (3c): the
-    // cached, content-shared DiT streams its OWN double/single blocks during
-    // forward_streamed() off its installed Flux2DiTStreamingSource. A CACHED
-    // module cannot depend on a specific pipeline Impl for its blocks, so the
-    // old Impl-driven stream_load_block / stream_unload_block / dit_forward_
-    // streamed loop moved verbatim onto the module (see flux2_dit.cpp). This
-    // thin wrapper preserves the existing call sites (generate / stage_dit_
-    // sample); `params` is unused now (the module reads its own params_, which
-    // is constructed from the identical Klein9BParams at load).
-    torch::Tensor dit_forward_streamed(const torch::Tensor& x,
-                                       const torch::Tensor& x_ids,
-                                       const torch::Tensor& t_in,
-                                       const torch::Tensor& ctx_in,
-                                       const torch::Tensor& ctx_ids,
-                                       const torch::Tensor& guidance,
-                                       const Klein9BParams& /*params*/)
-    {
-        return dit->forward_streamed(x, x_ids, t_in, ctx_in, ctx_ids, guidance);
-    }
-
-    // FINDING E: precompute the step-invariant DiT inputs (txt projection +
-    // RoPE embeds) ONCE before the denoise loop. Identical math to the inline
-    // path; only hoisted out of the per-step loop.
-    Flux2DiTImpl::StreamedPrecompute dit_precompute_streamed(
-        const torch::Tensor& x_ids, const torch::Tensor& ctx_in,
-        const torch::Tensor& ctx_ids)
-    {
-        return dit->precompute_streamed(x_ids, ctx_in, ctx_ids);
-    }
-    torch::Tensor dit_forward_streamed_step(
-        const torch::Tensor& x, const torch::Tensor& t_in,
-        const torch::Tensor& guidance,
-        const Flux2DiTImpl::StreamedPrecompute& pre)
-    {
-        return dit->forward_streamed(x, t_in, guidance, pre);
     }
 
     // ---- End-to-end generate ----
@@ -556,9 +552,12 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
                                               const torch::Tensor& text_ctx,
                                               const torch::Tensor& init_noise)
 {
-    c10::cuda::CUDAGuard g(impl_->device);
+    // (a Meta resource replay runs this body for its work and shapes: no card, no progress)
+    c10::cuda::OptionalCUDAGuard g;
+    if (impl_->device.is_cuda()) g.set_device(impl_->device);
     torch::NoGradGuard ng;
     const auto device = impl_->device;
+    const bool replay = device.is_meta();
     // Qwen3 weights are large and are finished with by now, so drop them before
     // the DiT loads. (This used to credit the monolithic Impl::generate() with
     // doing the same — it does not: generate() calls load_qwen/load_dit/load_vae
@@ -566,15 +565,9 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // unreachable, since Flux2 decomposes and generate_direct only runs for
     // families that do not.)
     impl_->unload_qwen_inner();
-    // Reserve transient DiT activation against the ledger (one authority).
-    // Held across the sampling loop (function scope). No probe — DiT peak is
-    // mid-loop and freed by return, so the pessimistic seed is the authority.
-    const std::size_t f2_dit_seed = static_cast<std::size_t>(
-        vram_coeff::kFlux2DitSeedBpp * double(req.width) * double(req.height));
-    // LOAD FIRST: the pin set is built from the DiT's token, which does not
-    // exist until load_dit() publishes it -- reserving first pinned kNoTenant.
+    // The committed plan is the reservation (its weights, ring and work, traced from this body): the DiT is
+    // loaded as the plan's representation.
     impl_->load_dit();
-    TenancyPins dit_hold = ensure_vram_for_stage(f2_dit_seed, {Component::DiT});
     // EXCLUSIVE for the whole sampling loop — see the Z-Image equivalent. The
     // streamed forward MUTATES this shared per-card copy (blocks are re-seated
     // onto CPU tensors mid-forward) and drives one member BlockPrefetcher from
@@ -593,10 +586,10 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     auto guidance = torch::Tensor{};
     // FINDING E: hoist the step-invariant txt projection + RoPE embeds out of
     // the denoise loop (byte-identical to the inline per-step computation).
-    auto pre = impl_->dit_precompute_streamed(img_ids, text_ctx, txt_ids);
+    auto pre = impl_->dit->precompute(img_ids, text_ctx, txt_ids);
     for (int step = 0; step < steps; ++step) {
         // Per-step progress AND the cancellation poll — see progress.cpp.
-        report_step(step, steps);
+        if (!replay) report_step(step, steps);
         const double t_curr = schedule[step];
         const double t_prev = schedule[step + 1];
         // Build the timestep in fp32 (see stage note above): the ×1000 FLUX
@@ -604,8 +597,7 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
         // not be pre-quantized to bf16 here.
         auto t_vec = torch::full({1}, t_curr,
             torch::TensorOptions().dtype(torch::kFloat32).device(device));
-        auto pred = impl_->dit_forward_streamed_step(
-            img_lat, t_vec, guidance, pre);
+        auto pred = impl_->dit->forward(img_lat, t_vec, guidance, pre);
         img_lat = img_lat + (t_prev - t_curr) * pred;
     }
     // Let go of this pipeline's handle so the component becomes EVICTABLE
@@ -620,7 +612,7 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // stage (ed09d21).
     // The last block's forward may still be enqueued: order the copy's
     // release behind this stream before the handle (and evictability) drops.
-    record_module_stream(*impl_->dit, device);
+    if (!replay) record_module_stream(*impl_->dit, device);
     impl_->dit = Flux2DiT(nullptr); impl_->dit_loaded = false;
     return img_lat;
 }
@@ -628,7 +620,9 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
 torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
                                               const torch::Tensor& img_lat)
 {
-    c10::cuda::CUDAGuard g(impl_->device);
+    // (a Meta resource replay has no card to select)
+    c10::cuda::OptionalCUDAGuard g;
+    if (impl_->device.is_cuda()) g.set_device(impl_->device);
     torch::NoGradGuard ng;
     const auto device = impl_->device;
     impl_->load_vae();
@@ -637,16 +631,22 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     auto z = img_lat.transpose(1, 2).contiguous()
              .reshape({1, kInChannels, Hlat, Wlat})
              .to(torch::kFloat32);
-
-    // Reserve the transient VAE decode peak against the ledger + probe it
-    // (the accumulator is held to end-of-decode, so the probe captures the
-    // real peak and ratchets future reservations). One authority.
-    const std::size_t f2_vae_seed = static_cast<std::size_t>(
-        vram_coeff::kFlux2VaeDecodeSeedBpp * double(req.width) * double(req.height));
-    TenancyPins vae_hold = ensure_vram_for_stage(f2_vae_seed, {Component::VAE});
+    // Tiled as the committed plan chose (its edge on the decoder's own latent, latent units, and batch): the
+    // batch norm and the 2x2 patch undone once, the decoder tiled (MOSS's decode).
     SharedModuleGuard vae_lk(impl_->vae_mu, device, SharedModuleGuard::Mode::Shared);
     record_module_stream(*impl_->vae, device);
-    auto img = impl_->vae->decode(z);
+    const auto tiles = selected_vae_tiles();
+    auto z32 = impl_->vae->decoder_latent(z);
+    if (!device.is_meta())
+        set_stage_kind(tiles.tile_size > 0 && (plan::Dim(tiles.tile_size) < fb::dim(z32, 2)
+                                               || plan::Dim(tiles.tile_size) < fb::dim(z32, 3))
+            ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
+    auto img = tiled_vae_decode(impl_->vae, z32, tiles.tile_size, flux2_vae_tile_overlap(tiles.tile_size),
+                                tiles.tile_batch);
+    if (device.is_meta()) {   // (a resource replay: its work is traced, nothing to wait for)
+        impl_->vae = Flux2VAE(nullptr); impl_->vae_loaded = false;
+        return img;
+    }
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard sg(device);
         at::cuda::getCurrentCUDAStream(device.index()).synchronize();
@@ -684,9 +684,6 @@ GeneratedImage Flux2Pipeline::stage_pack_image(const GenerateParams& /*req*/,
     return out;
 }
 
-void Flux2Pipeline::set_dit_prefetch_depth(int n) {
-    impl_->dit_prefetch_depth = n;
-}
 
 torch::Device Flux2Pipeline::device() const { return impl_->device; }
 c10::ScalarType Flux2Pipeline::inference_dtype() const { return impl_->inference_dtype; }
@@ -708,43 +705,142 @@ void Flux2Pipeline::unload_vae()    { impl_->unload_vae_inner(); }
 bool Flux2Pipeline::vae_loaded() const { return impl_->vae_loaded; }
 TenantId Flux2Pipeline::vae_token() const { return impl_->tok_vae; }
 
-TenancyPins Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
-                                          const std::set<Component>& keep)
-{
-    // Reserve the transient activation peak against the deterministic ledger
-    // (same machinery as SDXL/Z-Image). hard_active = the keep set's loaded
-    // tokens so they're never evicted mid-stage. Returns an RAII reservation
-    // the caller must hold across the forward.
-    Gpu& card = Gpus::instance().card(impl_->device.index());
-    if (!card.has_residency()) return {};
-    // Sort EVERY component: keep-set members are hard-active (never a victim
-    // mid-stage), the rest are soft-active. Flux2 previously built only the
-    // hard set and left its other components fully evictable, unlike Z-Image
-    // and SDXL.
-    // Only the component list is per-family; the arithmetic, hard/soft sort and
-    // pin window are shared with Z-Image in reserve_for_stage().
-    //
-    // stage_dit_sample now loads the DiT and THEN reserves (so the pin names
-    // the live token), like the VAE and Qwen3 paths; the DiT's expected bytes
-    // therefore only matter when the reserve runs before a load (a component
-    // not yet resident), which is no stage today. Kept as the measured figure
-    // for that case rather than a silent 0.
-    const std::vector<StageComponent> comps{
-        {impl_->tok_qwen, impl_->qwen_loaded, 0,                                keep.count(Component::Qwen3) > 0},
-        {impl_->tok_dit,  impl_->dit_loaded,  vram_coeff::kFlux2DitReserveBytes, keep.count(Component::DiT)   > 0},
-        {impl_->tok_vae,  impl_->vae_loaded,  0,                                keep.count(Component::VAE)   > 0},
-    };
+std::vector<ContentKey> Flux2Pipeline::plan_components(const Stage& stage, const GenerateParams& request,
+                                                       const StageResourcePlan& plan) {
+    if (!request.prepared_host) throw std::logic_error("Flux2 planning has no prepared host metadata");
+    const auto& bundle = request.prepared_host->bundle;
+    const auto& op = stage.op_tag();
+    std::vector<ContentKey> keys;
+    if (op == "flux2_dit_sample") {
+        auto reference = stage.model_ref(); reference.subkind = ModelSubkind::Flux2Dit;
+        keys.push_back({reference, component_representation_hash(
+            flux2_dit_payload(bundle.primary.content_tag(), plan.streamed),
+            family_fixed_dtype(ModelFamily::Flux2).value(), "flux2_dit")});
+    } else if (op == "flux2_vae_decode") {
+        auto reference = stage.model_ref(); reference.subkind = ModelSubkind::Flux2Vae;
+        keys.push_back({reference, component_representation_hash(flux2_vae_payload(bundle.vae.content_tag()),
+                                                                 c10::kFloat, "vae")});
+    }
+    return keys;
+}
 
-    auto keep_summary = [&]{
-        std::string s;
-        auto add = [&](const char* n, bool y){ if (y) { if (!s.empty()) s += ","; s += n; } };
-        add("Qwen3", keep.count(Component::Qwen3));
-        add("DiT",   keep.count(Component::DiT));
-        add("VAE",   keep.count(Component::VAE));
-        return s.empty() ? std::string("<none>") : s;
-    }();
-
-    return reserve_for_stage(card, "flux2", keep_summary, activation_bytes, comps);
+std::vector<plan::PlanDraft> Flux2Pipeline::resource_plans(const Stage& stage, const Gpu& card,
+    const std::vector<torch::Tensor>& metadata, const GenerateParams& request, const Qwen3Tokenizer& tokenizer,
+    int width, int height, std::deque<StageResourcePlan>& traced) {
+    if (!request.prepared_host) throw std::logic_error("Flux2 planning has no prepared host metadata");
+    const auto& prepared = *request.prepared_host;
+    const auto& op = stage.op_tag();
+    const bool denoise = op == "flux2_dit_sample";
+    const bool decode = op == "flux2_vae_decode";
+    if (!denoise && !decode) throw std::logic_error("Flux2 operation has no resource implementation: " + op);
+    if (metadata.size() != (denoise ? std::size_t{2} : std::size_t{1}))
+        throw std::logic_error("Flux2 " + op + " retained-input declaration is incomplete");
+    const auto dtype = family_fixed_dtype(ModelFamily::Flux2).value();
+    const std::vector<int> tiles = decode ? vae_tile_halvings(request, width, height, kFlux2VaeMinTile)
+                                          : std::vector<int>{0};
+    const int maximum_batch = decode ? vae_tile_batch_limit(request, card, false) : 1;
+    // always_stream = flux2_dit forces the streamed residencies, as zimage_dit's and anima_dit's labels do.
+    const bool resident_offered = denoise && !runtime_tuning().stream_always("flux2_dit");
+    std::vector<plan::PlanDraft> alternatives;
+    for (const auto tile : tiles) {
+      for (int batch = tile ? maximum_batch : 1;; batch = std::max(1, batch / 2)) {
+        auto& traced_plan = traced.emplace_back();
+        auto* plan = &traced_plan;
+        plan->representation = "flux2:" + op + ":" + std::to_string(tile);
+        plan->tile_width = plan->tile_height = tile;
+        plan->tile_batch = batch;
+        if (decode) plan->forward_count = 0;
+        plan->complete = true;
+        std::vector<StreamingLayoutPlan> block_layouts;
+        std::size_t block_storage = 0, block_upload = 0, block_count = 0;
+        Flux2DiT replay_dit{nullptr};   // (held here: the stage body lets go of the pipeline's)
+        Flux2Pipeline pipeline(torch::Device(torch::kMeta), dtype, tokenizer);
+        pipeline.set_bundle(prepared.bundle);
+        {
+            // The modules the replay runs, shape-only, bound to Meta storage: constant work of the key's layouts
+            // (paused: never the stage's trace or pool).
+            const plan::PlanTracePause untraced;
+            const MetaAllocationTracePause unpooled;
+            ShapeModuleConstructionScope shape;
+            if (denoise) {
+                auto dit = Flux2DiT(Klein9BParams{});
+                dit->to(torch::kMeta, dtype);
+                // Every parameter is the file's (by its own name, of its shape), held at the compute dtype.
+                for (const auto& parameter : dit->named_parameters()) {
+                    const auto source = prepared.bundle.primary.get(parameter.key());
+                    if (!source || source->shape != fb::weight_sizes(parameter.value()))
+                        throw std::logic_error("Flux2 DiT source differs from module: " + parameter.key());
+                    const auto bytes = fb::weight_bytes(parameter.value());
+                    if (flux2_dit_block_param(parameter.key())) block_upload = checked_resource_add(block_upload, bytes);
+                    plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
+                        aligned_device_tensor_bytes(bytes));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes, bytes);
+                }
+                // (the streamed walk's blocks, each group's: their layouts are the rings')
+                const auto add_block = [&](const torch::nn::Module& block) {
+                    const auto layout = module_layout(block, dtype);
+                    ++block_count;
+                    block_storage = checked_resource_add(block_storage, layout.bytes);
+                    if (std::none_of(block_layouts.begin(), block_layouts.end(),
+                                     [&](const auto& existing) { return existing.layout_hash == layout.hash; }))
+                        block_layouts.push_back({"flux2-block-" + std::to_string(block_layouts.size()),
+                                                 layout.hash, layout.bytes});
+                };
+                for (std::size_t index = 0; index < dit->double_blocks->size(); ++index)
+                    add_block(*dit->double_blocks[index]);
+                for (std::size_t index = 0; index < dit->single_blocks->size(); ++index)
+                    add_block(*dit->single_blocks[index]);
+                replay_dit = dit;
+                pipeline.impl_->dit = dit;
+                pipeline.impl_->dit_loaded = true;
+                pipeline.impl_->dit_streamed = false;
+            } else {
+                auto vae = Flux2VAE();
+                vae->to(torch::kMeta, torch::kFloat32);
+                for (const auto& parameter : vae->named_parameters()) {
+                    const auto source = prepared.bundle.vae.get(parameter.key());
+                    if (!source || source->shape != fb::weight_sizes(parameter.value()))
+                        throw std::logic_error("Flux2 VAE source differs from module: " + parameter.key());
+                    plan->resident_weights_bytes = checked_resource_add(plan->resident_weights_bytes,
+                        aligned_device_tensor_bytes(fb::weight_bytes(parameter.value())));
+                    plan->initial_h2d_bytes = checked_resource_add(plan->initial_h2d_bytes,
+                                                                   fb::weight_bytes(parameter.value()));
+                }
+                pipeline.impl_->vae = vae;
+                pipeline.impl_->vae_loaded = true;
+            }
+        }
+        StageResourcePlanScope selection(std::make_shared<StageResourcePlan>(*plan));
+        MetaOperatorPlanningScope operators(card.cuda_index(), *plan, card.total_vram_bytes());
+        torch::NoGradGuard no_grad;
+        MetaAllocationTraceScope trace(512, true);
+        auto output = denoise ? pipeline.stage_dit_sample(request, metadata[0], metadata[1])
+                              : pipeline.stage_vae_decode(request, metadata[0]);
+        auto draft = fb::draft_of(*plan);
+        fb::finish_trace(draft, trace, {output});
+        plan = &draft.plan;   // (from here on the draft's plan: plain fields only)
+        if (denoise) {
+            // (the replay walks every step: its forwards are the run's, which streamed uploads scale by)
+            plan->forward_count = replay_dit->metadata_forward_count;
+            if (!plan->forward_count) throw std::logic_error("Flux2 metadata sampling executed no forwards");
+            if (resident_offered) alternatives.push_back(draft);
+            const auto depths = card_streaming_depths(card);
+            const int max_depth = std::min(static_cast<int>(block_count), depths.maximum);
+            for (int depth = std::min(depths.first(), max_depth); depth <= max_depth; ++depth) {
+                auto streamed_draft = draft;
+                auto& streamed = streamed_draft.plan;
+                streamed.representation += ":streamed:" + std::to_string(depth);
+                stream_blocks(streamed, depth, block_layouts, block_storage, block_upload);
+                alternatives.push_back(std::move(streamed_draft));
+            }
+        } else {
+            if (!plan->forward_count) throw std::logic_error("Flux2 VAE metadata executed no tile forwards");
+            alternatives.push_back(draft);
+        }
+        if (batch == 1) break;
+      }
+    }
+    return alternatives;
 }
 
 }  // namespace foxburrow

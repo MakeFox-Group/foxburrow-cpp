@@ -14,17 +14,10 @@
 // "weights ready" before the compute stream actually starts forward on
 // that block.
 //
-// Auto-sized lookahead:
-//   At startup the prefetcher measures the largest block's byte
-//   footprint (param sizes × inference dtype), queries free VRAM via
-//   cudaMemGetInfo, and picks the depth with the best net benefit,
-//   leaving vram_prefetch_reserve_bytes() of headroom for activations
-//   and the rest of the runtime's working set. Pin it from the INI with
-//   `[defaults] prefetch_depth_override` (clamped to [1..32]).
-//
-// Memory cost: `lookahead × per_block_bytes` of additional resident
-// GPU storage relative to non-prefetched streaming. e.g. DiT with
-// 325 MiB blocks at depth=3 ≈ 1 GiB extra. Cheap for what it buys.
+// The lookahead and the ring entries are the stage's committed resource plan's (its prefetch_depth and
+// streaming_layouts): the planner offers depths 1..card_streaming_depths(card) and picks one by cost; the
+// prefetcher only carries it out. Memory cost: (depth + 1) ring entries per layout, already in the plan's
+// streaming_ring_bytes.
 
 #include <torch/torch.h>
 #include <ATen/cuda/CUDAEvent.h>
@@ -60,36 +53,13 @@ public:
     // near a file. A missing key against a present master is a real miss.
     void configure_host(const Weights* host, KeyMapper mapper);
 
-    // Pre-flight: pick a lookahead depth. Resolution order:
-    //   1. `[defaults] prefetch_depth_override` (runtime_tuning), clamped to
-    //      [1..32]. Wins outright — no VRAM cap applied.
-    //   2. Otherwise a net-benefit scan over D in [1 .. min(requested, 6)],
-    //      bounded by `floor((free_vram - vram_prefetch_reserve_bytes()) /
-    //      block_bytes)`. `requested` (the INI's [defaults]/[GPU-...]
-    //      prefetch_depth, resolved by the dispatcher) is an UPPER BOUND only,
-    //      never a value: the estimated pipeline gain saturates around D=2, so
-    //      `prefetch_depth = 4` typically still yields 2. `requested == 0`
-    //      means "no ceiling beyond the built-in 6".
-    //
-    // The reserve is vram_prefetch_reserve_bytes() — 512 MiB by default, set by
-    // `[defaults] vram_prefetch_reserve_mib`. (This block previously documented
-    // a FOXBURROW_PREFETCH_DEPTH env var that is not read anywhere, `requested`
-    // as a value rather than a ceiling, and 2 GiB / 3 GiB reserves that no
-    // longer exist.)
-    // May be called more than once with different sample blocks; the
-    // largest seen block_bytes wins (covers the worst-case slot size).
+    // Take the committed plan's lookahead (its prefetch_depth). Throws without a complete streamed plan.
     // Pure read; no GPU allocation.
-    // `block_bytes` is the EXACT resident size of one loaded block — ask the
-    // model for it (e.g. H3DiTBlockImpl::vram_bytes()), which measures its own
-    // tensors at their own dtypes. The prefetcher does not inspect modules: it
-    // used to walk one and project every float parameter onto an inference
-    // dtype, which for a quantised block described a layout that never runs.
-    void configure_lookahead(std::size_t block_bytes, int requested = 0);
+    void configure_lookahead();
 
-    // Convenience for callers whose block is already loaded: measures the
-    // module's own tensors at their own dtypes. Same rule as the byte overload
-    // -- only meaningful once the weights are actually there.
-    void configure_lookahead(torch::nn::Module& loaded_block, int requested = 0);
+    // The same, and the loaded block's own layout (its tensors at their own dtypes) checked against the plan's
+    // declared streaming layouts: its ring entry is the declared one.
+    void configure_lookahead(torch::nn::Module& loaded_block);
 
     // Name the component whose blocks this prefetcher streams, so the rings it
     // claims are attributable instead of anonymous standing reservations.

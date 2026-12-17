@@ -52,9 +52,9 @@ void BlockPrefetcher::configure_host(const Weights* host, KeyMapper mapper) {
     mapper_ = std::move(mapper);
 }
 
-void BlockPrefetcher::configure_lookahead(torch::nn::Module& block, int requested) {
+void BlockPrefetcher::configure_lookahead(torch::nn::Module& block) {
     const auto layout = module_layout(block, dtype_);
-    configure_lookahead(layout.bytes, requested);
+    configure_lookahead();
     const auto plan = StageResourcePlanScope::current();
     const auto declared = std::find_if(plan->streaming_layouts.begin(), plan->streaming_layouts.end(),
         [&](const auto& candidate) { return candidate.layout_hash == layout.hash; });
@@ -63,10 +63,8 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& block, int requeste
     ring_bytes_[layout.hash] = declared->entry_bytes;
 }
 
-void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested)
+void BlockPrefetcher::configure_lookahead()
 {
-    (void)requested;
-    (void)block_bytes;   // (the depth and the ring entries are the committed plan's)
     const auto plan = StageResourcePlanScope::current();
     if (!plan || !plan->complete || !plan->streamed || plan->prefetch_depth < 1)
         throw std::logic_error("block streaming requires a committed prefetch depth");
@@ -185,7 +183,7 @@ void BlockPrefetcher::prefetch_via_loader(std::string_view layout_name,
         [&](const auto& layout) { return layout.name == layout_name; });
     if (found == plan->streaming_layouts.end() || !found->layout_hash || !found->entry_bytes)
         throw std::logic_error("undeclared streaming callback layout: " + std::string(layout_name));
-    configure_lookahead(found->entry_bytes);
+    configure_lookahead();
     auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
     if (!arena) throw std::logic_error("streaming callback has no managed arena");
     ring_bytes_[found->layout_hash] = found->entry_bytes;
@@ -318,7 +316,7 @@ StreamedBlockSequence::StreamedBlockSequence(std::shared_ptr<HostBlockSource> so
     }
     prefetcher_.set_tenant(tenant);
 
-    prefetcher_.configure_lookahead(0);
+    prefetcher_.configure_lookahead();
     session_job_ = stage_load_job_id();
     session_stage_ = stage_load_stage_id();
     session_attempt_ = stage_load_attempt_id();

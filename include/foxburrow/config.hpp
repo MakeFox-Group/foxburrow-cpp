@@ -338,24 +338,8 @@ struct DefaultsConfig {
     // is the backstop that makes an allocator OOM mean "genuinely full" rather
     // than "the driver got there first". Plan §Budget: "safety needs a real
     // default".
-    // --- Honest-Floor admission knobs (see ARCHITECTURE / ledger spec) -------
-    // Off-pool cushion per concurrent admitter, scaled ×max(1,inflight) at use:
-    // covers cuBLAS/cuDNN handle scratch a just-admitted stage allocates before
-    // the next admission can observe it.
-    // STEP-1 self-reclaim gate: skip emptyCache when cached-free is below this
-    // (anti-churn — don't churn the allocator for a trivial reclaim).
-    int  vram_emptycache_min_reclaim_mib = 64;
-    // Master A/B: "physical" = the Honest-Floor gate; "reuse" = legacy LIVE
-    // commit-and-pray (rollback only). Validated at parse.
-    // Enable REJECT (structural: a stage that cannot fit even on a fully idle
-    // card → the scheduler reroutes the job). false = best-effort commit.
-    bool vram_admission_reject = true;
-    // Enable DEFER (transient contention: re-queue the stage at placement time,
-    // woken by a ReservationReleased event). false = best-effort commit.
-    // Defer attempts before a deferred stage escalates to REJECT (livelock bound).
-    // Headroom the Z-Image DiT block-prefetcher leaves free (replaces the old
-    // hardcoded 1536 MiB; available_bytes() is now foreign-aware so 512 suffices).
-    int  vram_prefetch_reserve_mib = 512;
+    // (The Honest-Floor admission, prefetch-headroom and defrag knobs are RETIRED: config.cpp warns by name
+    //  when an INI still sets one.)
     // (`vram_offpool_shim` DELETED. It was parsed into this struct and shipped in
     //  the example INI, and NOTHING ever read it — a documented knob that did
     //  nothing. The two comment lines above it were staler still: they described
@@ -364,24 +348,6 @@ struct DefaultsConfig {
     //  list is for knobs whose ABSENCE silently changes sizing, and this one
     //  never changed anything. [defaults] ignores unknown keys, so an operator
     //  file that still sets it keeps starting.)
-    // Proactive defrag: at each job boundary the runner probes the caching
-    // allocator's inactive-split ratio (free fragments / total reserved); when
-    // it reaches this, the allocator's "reserved but unallocated" blocks are
-    // returned to the driver so the NEXT job starts unfragmented. This is what
-    // keeps fragmentation from accumulating into the safety margin and OOM-ing
-    // small allocations under sustained mixed load. 0 disables (rely only on the
-    // reactive OOM-recovery emptyCache). Default 0.6 = defrag once ≥60% of the
-    // pool is stranded in free fragments (and ≥512 MiB is reclaimable).
-    double defrag_fragmentation_threshold = 0.6;
-    // Fragmentation teardown-escalation (defrag-design: detect-then-rebuild).
-    // When the default-pool fragmentation crosses the threshold above AND the
-    // absolute inactive floor below, the probe confirms a real contiguity wall;
-    // if it survives the cheap proactive emptyCache, the owning runner tears the
-    // whole card down (keeping the in-flight model) and lets it rebuild lazily.
-    // frag_enabled=false → cheap proactive-emptyCache only (no teardown).
-    bool frag_enabled                  = true;
-    int  frag_min_inactive_mib         = 512;   // C2 floor (worthwhile reclaim)
-    double frag_min_teardown_interval_s = 90.0; // per-card anti-thrash minimum
     int max_input_edge        = 4096;
     int max_output_edge       = 4096;
     // DeepCache (SDXL UNet block-level feature caching). interval ≤ 1
@@ -425,7 +391,7 @@ struct DefaultsConfig {
     //  kernel never worked properly. Per docs/redesign/PLAN.md §8 Q10.)
 
     // Migrated from env vars (all daemon tunables live in the INI, never env):
-    int prefetch_depth_override = 0;   // FOXBURROW_PREFETCH_DEPTH → 0 = net-benefit formula, >0 = force
+    int prefetch_depth_override = 0;   // 0 = the ceilings, >0 = the only depth offered (card_streaming_depths)
     // Cold-read shape for safetensors data sections. A single reader cannot
     // keep the device queue deep — it issues one request, waits, copies, then
     // issues the next — so the drive idles through every copy. Parallel
@@ -499,8 +465,8 @@ struct DefaultsConfig {
     // [defaults] always_stream: components that stream their blocks REGARDLESS
     // of whether the checkpoint would fit resident, e.g. `always_stream = h3_dit`.
     // Honoured: h3_dit (videos over 5 s), ltx_dit, anima_dit, anima_vae, moss_dit,
-    // sdxl_vae, sdxl_clip, and diffusion_qwen3 (one name for the Qwen3 text encoder
-    // Anima, Z-Image and Flux2 share). Only LTX reads a card's resident_stages, which
+    // sdxl_vae, sdxl_clip, zimage_dit, flux2_dit, and diffusion_qwen3 (one name for
+    // the Qwen3 text encoder Anima, Z-Image and Flux2 share). Only LTX reads a card's resident_stages, which
     // there wins over ltx_dit; every other label forces streaming outright.
     //
     // Streaming is not only a fallback for models too big to fit. When a block's

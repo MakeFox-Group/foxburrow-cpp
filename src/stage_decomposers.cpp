@@ -1888,12 +1888,7 @@ constexpr int kSlotImageFp32  = 0;
 
 class ZImageTextEncodeStage : public Stage {
 public:
-    // Non-SDXL families keep their components by LIVE TOKEN through
-    // reserve_for_stage(), which is where their hard/soft active sets are built
-    // today. Expressing them as content keys needs each family's per-component
-    // payload resolvable from disk the way sdxl_payloads_for() does it -- the
-    // paths exist (ltx_gemma_path() and friends), so this is extendable, but it
-    // is a separate landing per family and is NOT done by returning a guess.
+    // (the components the stage's committed plan keeps are its plan's retained components)
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::ZImageQwen3});
     }

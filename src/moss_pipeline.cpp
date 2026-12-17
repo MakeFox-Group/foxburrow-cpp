@@ -2621,7 +2621,6 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     // fits most of the time and gives the untiled result; tiles are the fallback.
     const std::vector<int> tiles = vae ? vae_tile_halvings(request, width, height, min_vae_tile(encode)) : std::vector<int>{0};
     const int maximum_batch = vae_tile_batch_limit(request, card, encode);
-    const auto* dispatcher = dispatcher_for_generate();
 
     // Weights are the same for every tile candidate: measured once on Meta, constant work of the key's layouts
     // (never the stage's trace or pool: paused, as every family's loads are).
@@ -2811,9 +2810,9 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         } else {
             if (dit_config.int8)
                 throw std::runtime_error("MOSS: always_stream moss_dit requires the dense DiT (INT8 streams are not implemented)");
-            const int max_depth = std::min(static_cast<int>(dit_config.layers),
-                std::max(1, dispatcher ? dispatcher->defaults().prefetch_depth : 1));
-            for (int depth = 1; depth <= max_depth; ++depth) {
+            const auto depths = card_streaming_depths(card);
+            const int max_depth = std::min(static_cast<int>(dit_config.layers), depths.maximum);
+            for (int depth = std::min(depths.first(), max_depth); depth <= max_depth; ++depth) {
                 // (plain fields only: the resident draft's expressions carry over)
                 auto streamed = draft;
                 auto& p = streamed.plan;

@@ -19,8 +19,8 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
-#include <utility>
 #include <string>
+#include <utility>
 
 namespace foxburrow {
 

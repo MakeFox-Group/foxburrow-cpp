@@ -57,7 +57,7 @@ bool has_fp8_tensorcores(torch::Device device);
 //
 // with weights, activation scales, inputs, pins, calibration state, the arena's
 // deferred-free discipline and the cuBLASLt handle/workspace all eliminated by
-// direct measurement. What is left is the GEMM itself under concurrent streams,
+// direct measurement. What is left is the GEMM itself under concurrent streams.
 // The accumulation mode was tested against that bracket and is NOT the cause:
 // fast_accum=true gave 12 retries in 122 generations against 14 in 192 with it
 // off — no improvement, and it costs accuracy. Left false.

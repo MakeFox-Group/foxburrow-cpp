@@ -1402,11 +1402,15 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
     // switch is on AND this DiT was equipped at load; the two disagreeing (a
     // cached module built before the switch flipped) runs dense, and says so.
     foxburrow::H3VdnCtx vdn;
+    const bool vdn_equipped = dit && dit->has_vdn();
     if (runtime_tuning().h3_vdn)
-        vdn = foxburrow::h3_vdn_context(pack, cfg, dit && dit->has_vdn(), runtime_tuning().h3_vdn_min_frames);
+        vdn = foxburrow::h3_vdn_context(pack, cfg, vdn_equipped, runtime_tuning().h3_vdn_min_frames);
     vdn.profile          = runtime_tuning().h3_attn_profile;   // section attribution
-    if (runtime_tuning().h3_vdn && !vdn.enabled)
+    if (runtime_tuning().h3_vdn && !vdn_equipped)
         spdlog::warn("[minimax-h3] vdn requested but this DiT carries no branch weights — dense attention");
+    else if (runtime_tuning().h3_vdn && !vdn.enabled)
+        spdlog::info("[minimax-h3] vdn: {} latent frames, under h3_vdn_min_frames={} — dense attention",
+                     pack.lat_t.value(), runtime_tuning().h3_vdn_min_frames);
     if (vdn.enabled)
         spdlog::info("[minimax-h3] VDN hybrid attention ON: F={} L={} grid={}x{} window chunk={} radius={} text_rows={}",
                      vdn.num_frames, vdn.tokens_per_frame.value(), vdn.grid_h.value(), vdn.grid_w.value(),

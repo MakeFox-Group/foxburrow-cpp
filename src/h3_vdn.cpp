@@ -95,13 +95,17 @@ H3VdnCtx h3_vdn_context(const MinimaxH3Pack& pack, const MinimaxH3Config& config
     H3VdnCtx ctx;
     // (a guard in a plan trace: the template serves the frame counts on its side of the threshold)
     ctx.enabled = equipped && pack.lat_t >= plan::Dim(min_frames);
+    if (!ctx.enabled) return ctx;   // (a disabled context describes no rows)
     ctx.text_len = pack.text_len;
     ctx.video_start = pack.video_start;
-    // (the frame count shapes the windows' loops: plain, pinned by a guard in a plan trace when VDN runs)
-    ctx.num_frames = ctx.enabled ? pack.lat_t.value() : 0;
+    // (the frame count shapes the windows' loops: plain, pinned by a guard in a plan trace)
+    ctx.num_frames = pack.lat_t.value();
+    // The pack's own grid (MinimaxH3Pack::build: each side floor-divided by its patch), so a frame's rows are
+    // the pack's frame_rows at any latent size (the earlier lat_h*lat_w/(ph*pw) disagreed with it, and threw,
+    // on an odd latent side).
     ctx.grid_h = plan::floordiv(pack.lat_h, config.patch_h);
     ctx.grid_w = plan::floordiv(pack.lat_w, config.patch_w);
-    ctx.tokens_per_frame = ctx.grid_h * ctx.grid_w;   // (the pack's frame_rows)
+    ctx.tokens_per_frame = ctx.grid_h * ctx.grid_w;
     return ctx;
 }
 

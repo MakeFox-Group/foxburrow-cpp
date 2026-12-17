@@ -78,18 +78,29 @@ public:
     max_feasible_pixels(const std::string& family, std::uint64_t budget) const;
 
     [[nodiscard]] std::size_t keys() const noexcept { return by_key_.size(); }
+    // Each series changed since the last seal summarised (its percentiles: one sort), so the lookups of a
+    // published snapshot read them instead of copying and sorting every series on every call (2.2% of a
+    // burrow's CPU, glucose 12-17). A series not sealed is summarised on the spot: the same figures.
+    void seal();
     [[nodiscard]] std::size_t samples() const noexcept { return total_; }
 
     // The bucketing, exposed so tests and diagnostics agree with lookups.
     static std::uint32_t bucket_of(std::size_t pixels) noexcept;
 
 private:
+    struct Summary {
+        std::uint64_t live_peak_p50 = 0, live_peak_p95 = 0, live_peak_max = 0, dur_ms_p50 = 0;
+    };
     struct Series {
         std::vector<std::uint64_t> live_peak;   // ring, newest overwrite
         std::vector<std::uint64_t> dur_ms;
         std::size_t next = 0;
         std::size_t count = 0;
+        bool sealed = false;                    // `summary` holds the samples' figures
+        Summary summary;
     };
+    static Summary summarise(const Series& s);
+    static Summary summary_of(const Series& s) { return s.sealed ? s.summary : summarise(s); }
     std::unordered_map<std::string, Series> by_key_;
     std::size_t total_ = 0;
 };

@@ -14,14 +14,34 @@ namespace foxburrow::planner {
 
 namespace {
 
-std::uint64_t percentile(std::vector<std::uint64_t> v, double p) {
-    if (v.empty()) return 0;
-    std::sort(v.begin(), v.end());
-    const auto idx = static_cast<std::size_t>(p * static_cast<double>(v.size() - 1));
-    return v[idx];
+// (of sorted samples)
+std::uint64_t percentile(const std::vector<std::uint64_t>& sorted, double p) {
+    if (sorted.empty()) return 0;
+    return sorted[static_cast<std::size_t>(p * static_cast<double>(sorted.size() - 1))];
 }
 
 }  // namespace
+
+ProfileStore::Summary ProfileStore::summarise(const Series& s) {
+    Summary out;
+    auto peaks = s.live_peak;
+    std::sort(peaks.begin(), peaks.end());
+    out.live_peak_p50 = percentile(peaks, 0.50);
+    out.live_peak_p95 = percentile(peaks, 0.95);
+    out.live_peak_max = peaks.empty() ? 0 : peaks.back();
+    auto durations = s.dur_ms;
+    std::sort(durations.begin(), durations.end());
+    out.dur_ms_p50 = percentile(durations, 0.50);
+    return out;
+}
+
+void ProfileStore::seal() {
+    for (auto& [key, series] : by_key_) {
+        if (series.sealed) continue;
+        series.summary = summarise(series);
+        series.sealed = true;
+    }
+}
 
 std::uint32_t ProfileStore::bucket_of(std::size_t pixels) noexcept {
     // Quarter-megapixel steps; bucket 0 is "no geometry" (text encode,
@@ -74,6 +94,7 @@ bool ProfileStore::ingest_line(const std::string& line) {
         s.next = (s.next + 1) % kMaxSamples;
     }
     ++s.count;
+    s.sealed = false;
     ++total_;
     return true;
 }
@@ -105,12 +126,12 @@ ProfileStore::lookup(const std::string& stage, const std::string& family,
         if (it == by_key_.end() || it->second.live_peak.empty()) return std::nullopt;
     }
     ProfileStats st;
+    const auto summary = summary_of(it->second);
     st.count         = it->second.count;
-    st.live_peak_p50 = percentile(it->second.live_peak, 0.50);
-    st.live_peak_p95 = percentile(it->second.live_peak, 0.95);
-    st.live_peak_max = *std::max_element(it->second.live_peak.begin(),
-                                         it->second.live_peak.end());
-    st.dur_ms_p50    = percentile(it->second.dur_ms, 0.50);
+    st.live_peak_p50 = summary.live_peak_p50;
+    st.live_peak_p95 = summary.live_peak_p95;
+    st.live_peak_max = summary.live_peak_max;
+    st.dur_ms_p50    = summary.dur_ms_p50;
     return st;
 }
 
@@ -128,11 +149,11 @@ ProfileStore::lookup_any(const std::string& stage, const std::string& family) co
             const std::string want = prefix + family + "/" + stage + "/";
             if (key.rfind(want, 0) != 0) continue;
             if (series.live_peak.empty()) continue;
-            const auto p95 = percentile(series.live_peak, 0.95);
+            const auto summary = summary_of(series);
+            const auto p95 = summary.live_peak_p95;
             if (!found || p95 > best.live_peak_p95) {
                 best.live_peak_p95 = p95;
-                best.live_peak_max = *std::max_element(series.live_peak.begin(),
-                                                       series.live_peak.end());
+                best.live_peak_max = summary.live_peak_max;
                 best.count         = series.count;
                 found = true;
             }
@@ -155,7 +176,7 @@ std::size_t ProfileStore::max_feasible_pixels(const std::string& family,
             if (series.live_peak.empty()) continue;
             const std::string tail = key.substr(want.size());   // stage/bucket
             if (!prefix.empty() && p95_of.count(tail)) continue; // native won
-            p95_of[tail] = percentile(series.live_peak, 0.95);
+            p95_of[tail] = summary_of(series).live_peak_p95;
         }
     }
     // Worst stage per bucket.
@@ -189,11 +210,11 @@ ProfileStore::worst_for_family(const std::string& family) const {
         for (const auto& [key, series] : by_key_) {
             if (key.rfind(want, 0) != 0) continue;
             if (series.live_peak.empty()) continue;
-            const auto p95 = percentile(series.live_peak, 0.95);
+            const auto summary = summary_of(series);
+            const auto p95 = summary.live_peak_p95;
             if (!found || p95 > best.live_peak_p95) {
                 best.live_peak_p95 = p95;
-                best.live_peak_max = *std::max_element(series.live_peak.begin(),
-                                                       series.live_peak.end());
+                best.live_peak_max = summary.live_peak_max;
                 best.count         = series.count;
                 found = true;
             }

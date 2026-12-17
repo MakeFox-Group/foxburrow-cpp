@@ -454,6 +454,21 @@ Rules for this list (owner, 2026-12-16):
   (other side 1) covered only the first two; in the third, row 2 held the height at one value seen while
   the width ran, failing R3's values check every grid of rows 2 to 9. FIX WRITTEN: each key spread first,
   the third with the other side 2 (values over [2, min(side, maxseq / 2)]): about 48 traces.
+  (b, next) WRITTEN: isinf, isnan, isfinite and nan_to_num_ ruled elementwise (attention_plan.cpp's
+  probabilities.nan_to_num_, pipeline.cpp's at::isinf). MOSS: a refusal's parting allocations now show their
+  formulas (the strip read sizes, (pass x E + E + 1) - (pass x E - 1) with E the strip formula, combine
+  like terms, so the parting formula is to be read, not guessed).
+  (e) A perf profile of the whole daemon over plan_p1 (4999 Hz, 54 MB) cannot see the evaluations (a dozen
+  of 3 ms: the replay and simulation are hundredths of a percent), so WRITTEN: the answering variant's
+  evaluation by phase (values and guards, library uses without preparation, replay, plans) as each op's
+  mean on GET /plan; `answered` beyond their sum is variants tried that did not apply. Candidates to read
+  against it: prepare_use per use (a string and two vectors built per lookup, hundreds of uses in a UNet),
+  the plan phase (each draft's plan copied with its operator plans, then cleared; attach per use).
+  FOUND by that profile, FIXED: planner::percentile was 2.2% of the daemon's CPU, more than every plan
+  function together: ProfileStore::max_feasible_pixels (the dispatcher's measured pixel ceiling, asked per
+  family per status) copied and sorted every series' 1,024-sample ring per call. Now each snapshot is
+  sealed before it is published (pixel_profiles.cpp: one sort per changed series), and lookups read the
+  figures; an unsealed series (the tools) is summarised on the spot, the same figures.
 
 #### B. Keys marked exact-only (each a lost template)
 

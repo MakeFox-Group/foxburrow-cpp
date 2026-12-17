@@ -99,6 +99,7 @@ std::shared_ptr<const planner::ProfileStore> profile_snapshot() {
                         off = sz;
                     }
                 }
+                next->seal();   // (before it is shared: lookups then read each series' figures)
                 std::lock_guard<std::mutex> lk(pc.mu);
                 pc.snap   = std::move(next);
                 pc.loaded = std::chrono::steady_clock::now();

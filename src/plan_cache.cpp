@@ -203,6 +203,9 @@ std::uint64_t layout_of(const std::shared_ptr<const PreparedLoraFactors>& factor
         LayoutHash h;
         for (const auto& record : factors->records) {
             h.add(record.module_name + ".kind", static_cast<std::uint64_t>(record.kind));
+            // (a scale of one is skipped by the forwards; any other multiplies D or the bias delta into a
+            // temporary: its presence, never its value)
+            h.add(record.module_name + ".scaled", record.scale != 1.0f ? 1 : 0);
             const auto offset = static_cast<std::uint64_t>(static_cast<std::uint32_t>(record.row_offset));
             h.add(record.module_name + ".rows", (offset << 32) | static_cast<std::uint32_t>(record.row_size));
             for (const auto& [part, tensor] : {std::pair{".A", &record.A}, std::pair{".B", &record.B},

@@ -428,7 +428,7 @@ std::vector<StageResourcePlan> sdxl_text_resource_plans(const PreparedSdxlWeight
             const MetaAllocationTracePause unpooled;
             encoders = make_sdxl_clip_shape(prepared);
         }
-        // The weights: each tensor's aligned storage (module_layout, as the loader allocates them) and its
+        // The weights: each tensor's aligned storage (module_layout: the loader's slot size) and its
         // bytes (the upload), and the streamed alternatives' blocks. A chunk streams the CLIP-L layers its
         // penultimate output needs (all but the last) and every CLIP-G layer (the pooled output reads the final
         // one): the encoders' forward(return_layer = -2).

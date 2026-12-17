@@ -5,6 +5,7 @@
 #include "foxburrow/anima_text.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/moss_pipeline.hpp"
+#include "foxburrow/model_type.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -39,7 +40,7 @@ namespace {
 
 // What an image plan's key adds for the parts of a job the builders read beyond its settings
 // (key_generate_request): the prepared Anima or MOSS prompt layout (every prompt's lengths, the schedules,
-// the regions), the prepared source picture (its size, crop box and tensors), the stage's model reference.
+// the regions) and the prepared source picture (its size, crop box and tensors).
 void key_composable(plan::PlanKey& key, const std::vector<std::pair<float, std::size_t>>& prompts) {
     key.count("composable_prompts", static_cast<std::int64_t>(prompts.size()));
     for (std::size_t i = 0; i < prompts.size(); ++i)
@@ -366,15 +367,6 @@ void key_anima_image(plan::PlanRequest& request, const PreparedAnimaImage* image
                                        std::pair{"anima_image.mask_cropped", &image->mask_cropped}})
         (void)request.tensor(name, *tensor);
 }
-// The stage's model reference: the builders name it in their component keys. (The label is the requesting
-// checkpoint's name: free text, its digest.)
-void key_reference(plan::PlanKey& key, const Stage& stage) {
-    const auto reference = stage.model_ref();
-    ContentDigest label;
-    label.field(reference.label);
-    key.count("ref.family", static_cast<int>(reference.family)).count("ref.subkind", static_cast<int>(reference.subkind))
-       .digest("ref.label", label.finish());
-}
 using Shape = std::vector<std::int64_t>;
 
 std::vector<SlotTensor> text_layer_layout(const Qwen3Geometry& geometry, c10::ScalarType dtype) {
@@ -468,10 +460,10 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared.text_lora_factors ? prepared.text_lora_factors->snapshot() : nullptr;
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
-    // The key: the family, the text encoder (its layout; its contents and the stage's model reference name the
-    // plans' components), the LoRA factors, and the prompts' structure; their token counts are the template's
-    // symbols (Anima: each prompt's Qwen3 and T5 counts; Z-Image: its tokens; Flux2 pads to 512, a count).
-    // Prepared host owners are attached to the returned copies, never kept by the cache.
+    // The key: the family, the text encoder's layout, the LoRA factors' layout, and the prompts' structure;
+    // their token counts are the template's symbols (Anima: each prompt's Qwen3 and T5 counts; Z-Image: its
+    // tokens; Flux2 pads to 512, a count). Contents never: the components (the encoder's and the factors'
+    // contents, the stage's model reference) and the prepared host owners are the job's, attached by finish.
     plan::PlanRequest request{plan::PlanKey("image", stage.op_tag(), card.cuda_index(), workspace)};
     auto& key = request.key;
     request.templated = true;
@@ -479,9 +471,8 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
     request.graph_pool = true;
     key.count("dtype", static_cast<std::int64_t>(dtype)).count("max_depth", max_depth)
        .count("family", static_cast<std::int64_t>(prepared.family));
-    plan::key_content(key, "text_encoder", prepared.bundle.text_encoder);
-    key_reference(key, stage);
-    key.digest("text_lora_factors", factors ? factors->key().hash.digest.hex() : std::string());
+    plan::key_source(key, "text_encoder", prepared.bundle.text_encoder);
+    key.flag("text_lora_factors", factors != nullptr).layout("text_lora_factors.layout", plan::layout_of(factors));
     key.flag("anima_text", anima);
     std::vector<plan::PlanSize> qwen_sizes, t5_sizes;
     std::optional<plan::PlanSize> token_size;
@@ -571,8 +562,6 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
                     ":query-tile:" + std::to_string(query_tile);
                 plan.streamed = depth > 0;
                 plan.prefetch_depth = depth;
-                const auto payload = diffusion_qwen3_payload(prepared.bundle.text_encoder, plan, factors.get());
-                plan.retained_components = {{reference, component_representation_hash(payload, dtype, "qwen3")}};
                 plan.resident_weights_bytes = storage.resident;
                 plan.initial_h2d_bytes = storage.initial_upload;
                 if (plan.streamed) {
@@ -610,9 +599,11 @@ std::vector<StageResourcePlan> diffusion_text_resource_plans(
             std::erase_if(plans, [&](const StageResourcePlan& plan) {
                 return plan.attention_query_tile && plan.workspace_bytes() >= *untiled;
             });
-        if (factors)
-            for (auto& plan : plans)
-                plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
+        for (auto& plan : plans) {
+            const auto payload = diffusion_qwen3_payload(prepared.bundle.text_encoder, plan, factors.get());
+            plan.retained_components = {{reference, component_representation_hash(payload, dtype, "qwen3")}};
+            if (factors) plan.prepared_models.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors));
+        }
     };
     return plan::plan_stage(request);
 }
@@ -634,9 +625,9 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     const int max_depth = std::max(1, dispatcher->defaults().prefetch_depth);
     const auto factors = prepared->text_lora_factors ? prepared->text_lora_factors->snapshot() : nullptr;
     const bool dit_op = op.find("dit_sample") != std::string::npos;
-    // The key names what the builders read: the settings below, the weights (their layouts; their contents
-    // and the stage's model reference, which the builders name in their component keys), the prepared prompt
-    // layout and source picture, the stage's inputs, and the job's settings for the replays that read the job.
+    // The key names what the builders read: the settings below, the weights' and masters' layouts, the
+    // prepared prompt layout and source picture, the stage's inputs, and the job's settings for the replays
+    // that read the job.
     // (The Anima and MOSS replays size their operators against the card's whole memory: the key's workspace.)
     plan::PlanRequest plan_request{plan::PlanKey("image", op, card.cuda_index(), card.total_vram_bytes())};
     auto& key = plan_request.key;
@@ -648,24 +639,27 @@ std::vector<StageResourcePlan> image_family_resource_plans(
        .count("prefetch_override", runtime_tuning().prefetch_depth_override)
        .count("vae_tile_batch_card", card_vae_tile_batch(card))
        .flag("anima_fp8", runtime_tuning().anima.fp8_enabled);
-    plan::key_content(key, "primary", prepared->bundle.primary);
-    plan::key_content(key, "text_encoder", prepared->bundle.text_encoder);
-    plan::key_content(key, "vae", prepared->bundle.vae);
+    // The weights' layouts, never their contents: the components (the weights' contents and the stage's model
+    // reference) are the job's, named by the request's finish (plan_components) as are its host owners.
+    plan::key_source(key, "primary", prepared->bundle.primary);
+    plan::key_source(key, "text_encoder", prepared->bundle.text_encoder);
+    plan::key_source(key, "vae", prepared->bundle.vae);
     key.count("tokens", static_cast<std::int64_t>(prepared->text_tokens.size()));
-    key.digest("text_lora_factors", factors ? factors->key().hash.digest.hex() : std::string());
+    key.flag("text_lora_factors", factors != nullptr).layout("text_lora_factors.layout", plan::layout_of(factors));
     key.count("inputs", static_cast<std::int64_t>(inputs.size()));
-    key_reference(key, stage);
-    // (the LoRAs: their layouts and contents, which the plans' component keys name)
     plan::key_loras(key, prepared->loras);
-    key.digest("lora_stack", resolved_stack_sig(prepared->loras));
-    // (each only for the stages whose plans read it: another stage's key would change, and miss, as the
-    // master is published or released mid-job)
-    if (dit_op)
-        if (const auto master = prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr)
-            key.digest("anima_dit", master->key().hash.digest.hex());
-    if (text_op)
-        if (const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr)
-            key.digest("moss_text_master", master->key().hash.digest.hex());
+    // The prepared masters the replays restore their modules from, each only for the stages whose plans read
+    // it (another stage's key would change, and miss, as the master is published or released mid-job): one
+    // snapshot each, the trace's layout and the finish's components alike.
+    const auto master_layout = [](const auto& master) {
+        return plan::layout_of(master ? std::shared_ptr<const Weights>(master, &master->weights) : nullptr);
+    };
+    const auto anima_dit = dit_op && prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr;
+    if (dit_op) key.flag("anima_dit", anima_dit != nullptr).layout("anima_dit.layout", master_layout(anima_dit));
+    if (text_op && prepared->family == ModelFamily::Moss) {
+        const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr;
+        key.flag("moss_text_master", master != nullptr).layout("moss_text_master.layout", master_layout(master));
+    }
     // (the [anima] settings the replay reads, reloadable live)
     const auto& anima = runtime_tuning().anima;
     key.flag("anima_sage", anima.sage_enabled).flag("anima_fused", anima.fused_kernels)
@@ -736,16 +730,18 @@ std::vector<StageResourcePlan> image_family_resource_plans(
     if (prepared->anima_text) key_anima_text(key, *prepared->anima_text, !image_template.templated);
     key_anima_image(plan_request, storage ? storage->anima_image.get() : nullptr, image_template.templated);
     if (prepared->family == ModelFamily::Moss) {
-        // The prepared masters and factors identify the representation; the
-        // geometry, prompt layout and inputs are in the key above.
-        const auto factors_moss = prepared->dit_lora_factors ? prepared->dit_lora_factors->snapshot() : nullptr;
-        key.digest("moss_lora", factors_moss ? factors_moss->key().hash.digest.hex() : std::string());
-        // (a baked DiT master is its stack's own: its identity keys the plans
-        // too, as does a stack this stage merges on its card)
-        const auto dit_master = prepared->moss_dit_weights ? prepared->moss_dit_weights->snapshot() : nullptr;
-        key.digest("moss_dit", dit_master ? dit_master->key().hash.digest.hex() : std::string());
-        const auto pending = prepared->moss_bake ? prepared->moss_bake->pending() : nullptr;
-        key.digest("moss_merge", pending ? pending->plan.key.hash.digest.hex() : std::string());
+        // The DiT the stage runs (MossPipeline::dit_selection, taken once: the key and the finish's components
+        // alike): its master's layout, its factors' layout, whether it is a baked master (folded already), and
+        // whether this stage merges a pending bake (no streaming) with the merge's device bytes (the trace's).
+        const auto selection = MossPipeline::dit_selection(*prepared, dit_op);
+        const auto& factors_moss = selection.factors;
+        key.flag("moss_dit", selection.master != nullptr).layout("moss_dit.layout", master_layout(selection.master))
+           .flag("moss_dit.baked", selection.master &&
+                                   ModelType::of(selection.master->key().ref).role == ModelRole::Bake)
+           .flag("moss_lora", factors_moss != nullptr).layout("moss_lora.layout", plan::layout_of(factors_moss))
+           .flag("moss_merging", selection.merging)
+           .count("moss_merge_bytes", selection.merging
+                                       ? static_cast<std::int64_t>(selection.pending->plan.device_bytes) : 0);
         key.flag("moss_text", prepared->moss_text != nullptr);
         if (prepared->moss_text) key_moss_text(key, *prepared->moss_text, !image_template.templated);
         key.flag("moss_stream", runtime_tuning().stream_always("moss_dit"));
@@ -767,7 +763,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
            .count("moss_fbcache_max_skips", settings.fbcache_max_consec_skips)
            .count("moss_fbcache_taylor", settings.fbcache_taylor_order)
            .choice("moss_edit_layout", settings.edit_layout).flag("moss_edit_adapter", moss_edit_available());   // (the replay's own test)
-        plan::key_content(key, "moss_distill", prepared->bundle.moss_distill_time);
+        plan::key_source(key, "moss_distill", prepared->bundle.moss_distill_time);
         auto request = owner->params();
         request.prepared_host = prepared;
         request.resolved_loras = prepared->loras;
@@ -779,29 +775,27 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             return MossPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
                                                 height, traced);
         };
-        // A denoise draft is its replay's work: scaled to the run's forwards on every answer (the reference
-        // pass, once a stage, kept).
-        if (dit_op)
-            plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
-                MossPipeline::scale_denoise_plans(plans, request, op == "moss_dit_sample_hires");
-            };
-        auto moss_plans = plan::plan_stage(plan_request);
-        // The prepared masters (and the DiT's LoRA factors) ride each attempt's
-        // plans; the loaders read them from the committed plan.
+        // Every answer: a denoise draft is its replay's work, scaled to the run's forwards (the reference pass,
+        // once a stage, kept); the components are the job's; the prepared masters (and the DiT's LoRA factors)
+        // ride each attempt's plans, the loaders reading them from the committed plan.
         std::vector<std::shared_ptr<ModelBase>> owners;
         if (op == "moss_text_encode") {
             const auto master = prepared->moss_text_weights ? prepared->moss_text_weights->snapshot() : nullptr;
             if (!master) throw std::logic_error("MOSS plan lost prepared text ownership");
             owners.push_back(master);
-        } else if (op.find("dit_sample") != std::string::npos) {
-            const auto master = prepared->moss_dit_weights ? prepared->moss_dit_weights->snapshot() : nullptr;
-            if (!master) throw std::logic_error("MOSS plan lost prepared DiT ownership");
-            owners.push_back(master);
+        } else if (dit_op) {
+            if (!selection.master) throw std::logic_error("MOSS plan lost prepared DiT ownership");
+            owners.push_back(selection.master);
             if (factors_moss) owners.push_back(std::const_pointer_cast<PreparedLoraFactors>(factors_moss));
         }
-        for (auto& plan : moss_plans)
-            for (const auto& held : owners) plan.prepared_models.push_back(held);
-        return moss_plans;
+        plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
+            if (dit_op) MossPipeline::scale_denoise_plans(plans, request, op == "moss_dit_sample_hires");
+            for (auto& plan : plans) {
+                plan.retained_components = MossPipeline::plan_components(stage, request, selection, plan);
+                for (const auto& held : owners) plan.prepared_models.push_back(held);
+            }
+        };
+        return plan::plan_stage(plan_request);
     }
     std::vector<StageResourcePlan> plans;
     if (prepared->family == ModelFamily::Anima) {
@@ -821,6 +815,16 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             return AnimaPipeline::resource_plans(stage, card, metadata, sizes ? &*sizes : nullptr, request, width,
                                                  height, traced);
         };
+        // Every answer: the components are the job's (the DiT master's: the key's snapshot), and the DiT
+        // master rides each attempt's plans.
+        const auto components = AnimaPipeline::stage_components(op, request);
+        if (dit_op && !anima_dit) throw std::logic_error("Anima plan lost prepared DiT ownership");
+        plan_request.finish = [&](std::vector<StageResourcePlan>& plans) {
+            for (auto& plan : plans) {
+                plan.retained_components = AnimaPipeline::plan_components(stage, request, components, anima_dit, plan);
+                if (dit_op) plan.prepared_models.push_back(anima_dit);
+            }
+        };
         plans = plan::plan_stage(plan_request);
     } else {
         plan_request.trace = [&](std::span<const plan::Dim>) {
@@ -829,11 +833,6 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             return plan::drafts_of(std::vector<StageResourcePlan>{std::move(pending)});
         };
         plans = plan::plan_stage(plan_request);
-    }
-    if (prepared->family == ModelFamily::Anima && dit_op) {
-        const auto weights = prepared->anima_dit_weights ? prepared->anima_dit_weights->snapshot() : nullptr;
-        if (!weights) throw std::logic_error("Anima plan lost prepared DiT ownership");
-        for (auto& plan : plans) plan.prepared_models.push_back(weights);
     }
     return plans;
 }

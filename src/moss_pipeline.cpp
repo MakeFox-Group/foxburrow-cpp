@@ -2530,6 +2530,76 @@ void MossPipeline::scale_denoise_plans(std::vector<StageResourcePlan>& plans, co
     }
 }
 
+namespace {
+// What a MOSS op's stage runs: its text encoder, its DiT, or its VAE (a decode, or an encode: the hires,
+// enhance, inpaint and reference encodes, and an init latent from a picture). One answer for the planner and
+// the components it names.
+struct MossRoles {
+    bool text = false, denoise = false, decode = false, encode = false, reference = false;
+    [[nodiscard]] bool vae() const { return decode || encode; }
+};
+MossRoles moss_roles(const std::string& op, const GenerateParams& request) {
+    MossRoles roles;
+    roles.text = op == "moss_text_encode";
+    roles.denoise = op.find("dit_sample") != std::string::npos;
+    roles.decode = op.find("vae_decode") != std::string::npos;
+    roles.reference = MossPipeline::reference_index(op) >= 0;
+    roles.encode = op == "moss_hires_encode" || op == "moss_enhance_encode" || op == "moss_inpaint_encode" ||
+                   roles.reference || (op == "moss_init_latent" && !request.init_image.empty());
+    return roles;
+}
+}  // namespace
+
+MossPipeline::DitSelection MossPipeline::dit_selection(const PreparedGenerateHost& prepared, bool denoise) {
+    DitSelection selection;
+    if (!denoise) return selection;
+    selection.master = prepared.moss_dit_weights ? prepared.moss_dit_weights->snapshot() : nullptr;
+    if (!selection.master) throw std::logic_error("MOSS DiT planning preceded weight preparation");
+    selection.factors = prepared.dit_lora_factors ? prepared.dit_lora_factors->snapshot() : nullptr;
+    // A pending bake: this stage merges the stack on its card as it loads the
+    // clean DiT, and its card copy is the baked master's.
+    selection.pending = prepared.moss_bake ? prepared.moss_bake->pending() : nullptr;
+    selection.merging = selection.pending && selection.master->key() == selection.pending->plan.clean_key;
+    // Snapshots taken across the merge's publish: once merged, the merged master
+    // runs (as load_dit does), with no factors.
+    if (!selection.pending && prepared.moss_bake)
+        if (auto done = prepared.moss_bake->baked_for(selection.master->key())) {
+            selection.master = std::move(done);
+            selection.factors = nullptr;
+        }
+    selection.identity = selection.merging ? selection.pending->plan.key : selection.master->key();
+    return selection;
+}
+
+std::vector<ContentKey> MossPipeline::plan_components(const Stage& stage, const GenerateParams& request,
+    const DitSelection& dit, const StageResourcePlan& plan) {
+    if (!request.prepared_host) throw std::logic_error("MOSS planning has no prepared host metadata");
+    const auto& prepared = *request.prepared_host;
+    const auto roles = moss_roles(stage.op_tag(), request);
+    const auto dtype = c10::kBFloat16;
+    auto reference = stage.model_ref();
+    std::vector<ContentKey> components;
+    if (roles.text) {
+        const auto master = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
+        if (!master) throw std::logic_error("MOSS plan lost prepared text ownership");
+        reference.subkind = ModelSubkind::MossText;
+        components.push_back({reference, component_representation_hash(master->key().hash, dtype, "moss_text")});
+    }
+    if (roles.denoise) {
+        if (!dit.master) throw std::logic_error("MOSS plan lost prepared DiT ownership");
+        reference.subkind = ModelSubkind::MossDit;
+        // (a streamed plan holds its master's blocks at its depth; merging never streams)
+        components.push_back({reference, component_representation_hash(plan.streamed
+            ? dit_payload(dit.master->key(), true, plan.prefetch_depth) : dit.identity.hash, dtype, "moss_dit")});
+    }
+    if (roles.vae()) {
+        reference.subkind = ModelSubkind::MossVae;
+        components.push_back({reference,
+            component_representation_hash(vae_payload(prepared.bundle.vae), torch::kFloat32, "moss_vae")});
+    }
+    return components;
+}
+
 std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, const Gpu& card,
     const std::vector<torch::Tensor>& metadata, const MossStageSizes* sizes, const GenerateParams& request,
     int width, int height, std::deque<StageResourcePlan>& traced) {
@@ -2537,37 +2607,25 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
     const auto& prepared = *request.prepared_host;
     const auto op = stage.op_tag();
     const auto dtype = c10::kBFloat16;
-    const bool text = op == "moss_text_encode";
-    const bool denoise = op.find("dit_sample") != std::string::npos;
+    const auto roles = moss_roles(op, request);
+    const bool text = roles.text, denoise = roles.denoise, decode = roles.decode, encode = roles.encode;
+    const bool is_reference = roles.reference;
     const bool hires = op.find("hires") != std::string::npos;
-    const bool decode = op.find("vae_decode") != std::string::npos;
-    const bool is_reference = reference_index(op) >= 0;
-    const bool encode = op == "moss_hires_encode" || op == "moss_enhance_encode" || op == "moss_inpaint_encode" ||
-                        is_reference || (op == "moss_init_latent" && !request.init_image.empty());
     // A reference is encoded at its own size (the CPU stage's prepared picture), not the request's.
     if (is_reference) {
         if (!request.prepared_anima_image) throw std::logic_error("MOSS reference planning has no prepared picture");
         width = request.prepared_anima_image->width;
         height = request.prepared_anima_image->height;
     }
-    const bool vae = decode || encode;
+    const bool vae = roles.vae();
 
-    auto dit_master = prepared.moss_dit_weights ? prepared.moss_dit_weights->snapshot() : nullptr;
+    const auto selection = dit_selection(prepared, denoise);
+    const auto& dit_master = selection.master;
     const auto text_master = prepared.moss_text_weights ? prepared.moss_text_weights->snapshot() : nullptr;
-    auto factors = prepared.dit_lora_factors ? prepared.dit_lora_factors->snapshot() : nullptr;
-    if (denoise && !dit_master) throw std::logic_error("MOSS DiT planning preceded weight preparation");
-    // A pending bake: this stage merges the stack on its card as it loads the
-    // clean DiT, and its card copy is the baked master's.
-    const auto pending_bake = denoise && prepared.moss_bake ? prepared.moss_bake->pending() : nullptr;
-    const bool merging = pending_bake && dit_master->key() == pending_bake->plan.clean_key;
-    // Snapshots taken across the merge's publish: once merged, the merged master
-    // runs (as load_dit does), with no factors.
-    if (denoise && !pending_bake && prepared.moss_bake)
-        if (auto done = prepared.moss_bake->baked_for(dit_master->key())) {
-            dit_master = std::move(done);
-            factors = nullptr;
-        }
-    const auto dit_identity = !denoise ? ContentKey{} : merging ? pending_bake->plan.key : dit_master->key();
+    const auto& factors = selection.factors;
+    const auto& pending_bake = selection.pending;
+    const bool merging = selection.merging;
+    const auto& dit_identity = selection.identity;
     if (text && !text_master) throw std::logic_error("MOSS text planning preceded weight preparation");
 
     // The whole picture first: the streamed VAE (row_streaming.hpp) needs only a few full activations, so it
@@ -2644,18 +2702,12 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
         plan.tile_batch = batch;
         plan.complete = true;
         if (vae) plan.forward_count = 0;
-        auto reference = stage.model_ref();
+        // (the components are the job's: plan_components, by the request's finish)
         if (text) {
-            reference.subkind = ModelSubkind::MossText;
-            plan.retained_components.push_back({reference,
-                component_representation_hash(text_master->key().hash, dtype, "moss_text")});
             plan.resident_weights_bytes = text_resident;
             plan.initial_h2d_bytes = text_upload;
         }
         if (denoise) {
-            reference.subkind = ModelSubkind::MossDit;
-            plan.retained_components.push_back({reference,
-                component_representation_hash(dit_identity.hash, dtype, "moss_dit")});
             plan.resident_weights_bytes = dit_resident;
             plan.initial_h2d_bytes = dit_upload;
             if (factors) {
@@ -2670,9 +2722,6 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
             }
         }
         if (vae) {
-            reference.subkind = ModelSubkind::MossVae;
-            plan.retained_components.push_back({reference,
-                component_representation_hash(vae_payload(prepared.bundle.vae), torch::kFloat32, "moss_vae")});
             plan.resident_weights_bytes = checked_resource_add(plan.resident_weights_bytes, vae_resident);
             plan.initial_h2d_bytes = checked_resource_add(plan.initial_h2d_bytes, vae_upload);
         }
@@ -2794,9 +2843,6 @@ std::vector<plan::PlanDraft> MossPipeline::resource_plans(const Stage& stage, co
                 for (const auto& layout : block_layouts)
                     p.streaming_ring_bytes = checked_resource_add(p.streaming_ring_bytes,
                         checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
-                auto ref = stage.model_ref(); ref.subkind = ModelSubkind::MossDit;
-                p.retained_components = {{ref, component_representation_hash(
-                    dit_payload(dit_master->key(), true, depth), dtype, "moss_dit")}};
                 alternatives.push_back(std::move(streamed));
             }
         }

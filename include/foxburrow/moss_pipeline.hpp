@@ -346,6 +346,21 @@ public:
     // forwards over the replay's (its forward_count), but their once-a-stage part (the reference pass), and the
     // run's forward count.
     static void scale_denoise_plans(std::vector<StageResourcePlan>& plans, const GenerateParams& request, bool hires);
+    // The DiT a denoise stage runs: the prepared master, or the job's merged master once its merge is done
+    // (then no factors); `merging` when this stage merges a pending bake as it loads the clean master, and
+    // `identity` the card copy's key (the baked master's when merging). Empty for any other stage.
+    struct DitSelection {
+        std::shared_ptr<PreparedMossWeights> master;
+        std::shared_ptr<const PreparedLoraFactors> factors;
+        std::shared_ptr<MossPendingBake> pending;
+        bool merging = false;
+        ContentKey identity;
+    };
+    static DitSelection dit_selection(const PreparedGenerateHost& prepared, bool denoise);
+    // A plan's components (the cached plans hold none: design §5.6, P1f): the op's text encoder, DiT (the
+    // selection's identity; a streamed plan's master at its depth) and VAE, named from the job's contents.
+    static std::vector<ContentKey> plan_components(const Stage& stage, const GenerateParams& request,
+        const DitSelection& dit, const StageResourcePlan& plan);
     // The request's MossStageSizes (its prompts: the prepared host's MOSS text; none without one).
     static MossStageSizes request_sizes(const GenerateParams& req);
     // The smallest VAE tile edge a MOSS decode or encode tries (vae_tile_halvings), in /8 latent units

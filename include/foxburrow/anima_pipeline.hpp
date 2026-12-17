@@ -140,6 +140,13 @@ public:
         const AnimaStageSizes* sizes, std::deque<StageResourcePlan>& traced);
     static std::vector<StageResourcePlan> component_plans(const Stage& stage, const Gpu& card,
         const GenerateParams& req, int width, int height, const ComponentPlanRequest& components);
+    // A generation op's components (no body): which of the DiT and the VAE its stage holds.
+    static ComponentPlanRequest stage_components(const std::string& op, const GenerateParams& req);
+    // A plan's components (drafts hold none: design §5.6, P1f), named from the job's contents: the DiT (`dit`,
+    // the prepared master snapshot the job runs; a streamed plan's at its depth) and the VAE (streamed or not).
+    static std::vector<ContentKey> plan_components(const Stage& stage, const GenerateParams& req,
+        const ComponentPlanRequest& components, const std::shared_ptr<PreparedAnimaWeights>& dit,
+        const StageResourcePlan& plan);
 
     // Training support: the shared-copy guards of the resident DiT and text
     // encoder, and the VAE encode generation's image stages use.

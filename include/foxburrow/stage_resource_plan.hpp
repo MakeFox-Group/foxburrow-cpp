@@ -364,8 +364,10 @@ using ModelPlanShape = std::vector<ModelPlanSize>;
 using ModelPlanBuilder = std::function<std::vector<plan::PlanDraft>(
     std::size_t workspace, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced)>;
 // A standalone model's plans (tagger, upscaler, background remover, vision and text embedders), through
-// plan_stage: keyed by the model's content, `shape` (everything else the builder reads that varies by job),
-// the card, its workspace grant and the library settings (PlanKey); a template when any size is a symbol. The
+// plan_stage: keyed by the master's layout (ModelBase::plan_master), `op` (with any structure the builder reads
+// that the layout does not fix: the tagger's architecture), `shape` (everything else the builder reads that
+// varies by job), the card, its workspace grant and the library settings (PlanKey); a template when any size is
+// a symbol. The
 // model and its content key are attached to the returned copies as prepared_models and retained_components; the
 // cached plans hold neither. `memoize`: PlanRequest::memoize.
 std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const std::string& op,

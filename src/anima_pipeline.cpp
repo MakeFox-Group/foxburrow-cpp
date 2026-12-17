@@ -1773,12 +1773,7 @@ std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, c
     const std::vector<torch::Tensor>& metadata, const AnimaStageSizes* sizes, const GenerateParams& request,
     int width, int height, std::deque<StageResourcePlan>& traced) {
     const auto op = stage.op_tag();
-    ComponentPlanRequest components;
-    components.label = op;
-    components.dit = op.find("dit_sample") != std::string::npos;
-    components.vae_decode = op.find("vae_decode") != std::string::npos;
-    components.vae_encode = op.find("encode") != std::string::npos ||
-                            (op == "anima_init_latent" && !request.init_image.empty());
+    auto components = stage_components(op, request);
     const bool denoise = components.dit;
     components.body = [&](AnimaPipeline& pipeline, torch::Tensor& output, InpaintConditioning& inpaint_output) {
         if (denoise) {
@@ -1811,11 +1806,50 @@ std::vector<plan::PlanDraft> AnimaPipeline::resource_plans(const Stage& stage, c
 
 std::vector<StageResourcePlan> AnimaPipeline::component_plans(const Stage& stage, const Gpu& card,
     const GenerateParams& request, int width, int height, const ComponentPlanRequest& components) {
+    if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
+    const auto& prepared = *request.prepared_host;
+    const auto dit = prepared.anima_dit_weights ? prepared.anima_dit_weights->snapshot() : nullptr;
     std::deque<StageResourcePlan> traced;
     std::vector<StageResourcePlan> plans;
-    for (auto& draft : component_drafts(stage, card, request, width, height, components, nullptr, traced))
+    for (auto& draft : component_drafts(stage, card, request, width, height, components, nullptr, traced)) {
+        draft.plan.retained_components = plan_components(stage, request, components, dit, draft.plan);
         plans.push_back(std::move(draft.plan));
+    }
     return plans;
+}
+
+AnimaPipeline::ComponentPlanRequest AnimaPipeline::stage_components(const std::string& op,
+                                                                    const GenerateParams& request) {
+    ComponentPlanRequest components;
+    components.label = op;
+    components.dit = op.find("dit_sample") != std::string::npos;
+    components.vae_decode = op.find("vae_decode") != std::string::npos;
+    components.vae_encode = op.find("encode") != std::string::npos ||
+                            (op == "anima_init_latent" && !request.init_image.empty());
+    return components;
+}
+
+std::vector<ContentKey> AnimaPipeline::plan_components(const Stage& stage, const GenerateParams& request,
+    const ComponentPlanRequest& components, const std::shared_ptr<PreparedAnimaWeights>& dit,
+    const StageResourcePlan& plan) {
+    if (!request.prepared_host) throw std::logic_error("Anima planning has no prepared host metadata");
+    const auto& prepared = *request.prepared_host;
+    std::vector<ContentKey> keys;
+    if (components.dit) {
+        if (!dit) throw std::logic_error("Anima plan lost prepared DiT ownership");
+        auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaDit;
+        keys.push_back({reference, component_representation_hash(
+            anima_dit_payload(dit->key().hash, plan.streamed, plan.prefetch_depth), c10::kBFloat16, "anima_dit")});
+    }
+    if (components.vae_decode || components.vae_encode) {
+        auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaVae;
+        const auto payload = payload_hash_of(prepared.bundle.vae.content_tag() + ":vae");
+        // (a VAE-streamed plan holds its blocks: another component; a denoise plan's streaming is its DiT's)
+        const bool streamed = plan.streamed && !components.dit;
+        keys.push_back({reference, component_representation_hash(
+            streamed ? payload_hash_of(payload.digest.hex() + ":streamed") : payload, torch::kFloat32, "anima_vae")});
+    }
+    return keys;
 }
 
 std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage, const Gpu& card,
@@ -1897,8 +1931,6 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage,
                         [&](const auto& existing) { return existing.layout_hash == layout.hash; }))
                         block_layouts.push_back({"anima-block-" + std::to_string(index), layout.hash, layout.bytes});
                 }
-                auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaDit;
-                plan->retained_components = {{reference, component_representation_hash(weights->key().hash, compute_dtype, "anima_dit")}};
             }
             if (vae_needed) {
                 pipeline.impl_->vae = QwenImageVAE();
@@ -1920,9 +1952,6 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage,
                     for (const auto& buffer : module->buffers())
                         vae_branch_upload = checked_resource_add(vae_branch_upload, fb::weight_bytes(buffer));
                 }
-                auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaVae;
-                plan->retained_components.push_back({reference, component_representation_hash(
-                    payload_hash_of(prepared.bundle.vae.content_tag() + ":vae"), torch::kFloat32, "anima_vae")});
             }
         }
         StageResourcePlanScope selection(std::make_shared<StageResourcePlan>(*plan));
@@ -1981,10 +2010,6 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage,
                 streamed.streaming_layouts = {{"anima-vae-block", layout.hash, vae_maximum_block}};
                 streamed.streaming_ring_bytes = checked_resource_mul(vae_maximum_block,
                     static_cast<std::size_t>(depth + 1));
-                auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaVae;
-                const auto payload = payload_hash_of(prepared.bundle.vae.content_tag() + ":vae");
-                streamed.retained_components = {{reference, component_representation_hash(
-                    payload_hash_of(payload.digest.hex() + ":streamed"), torch::kFloat32, "anima_vae")}};
                 alternatives.push_back(std::move(streamed_draft));
             }
         }
@@ -2011,9 +2036,6 @@ std::vector<plan::PlanDraft> AnimaPipeline::component_drafts(const Stage& stage,
                 for (const auto& layout : block_layouts)
                     streamed.streaming_ring_bytes = checked_resource_add(streamed.streaming_ring_bytes,
                         checked_resource_mul(static_cast<std::size_t>(depth + 1), layout.entry_bytes));
-                auto reference = stage.model_ref(); reference.subkind = ModelSubkind::AnimaDit;
-                streamed.retained_components = {{reference, component_representation_hash(
-                    anima_dit_payload(weights->key().hash, true, depth), compute_dtype, "anima_dit")}};
                 alternatives.push_back(std::move(streamed_draft));
             }
         }

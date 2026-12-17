@@ -83,8 +83,9 @@ std::uint64_t memo_layout(const std::shared_ptr<const void>& owner, std::string_
 // A weights file's (header) or host weights' layout, through memo_layout. An empty handle: the empty hash.
 std::uint64_t layout_of(const std::shared_ptr<const SafetensorsFile>& header);
 std::uint64_t layout_of(const std::shared_ptr<const Weights>& weights);
-// Prepared LoRA factors' layout: each record's module, kind, rows and tensors' sizes and dtypes, and the device
-// bytes they take (never a scale or a value). No factors: the empty hash.
+// Prepared LoRA factors' layout: each record's module, kind, rows, whether it is scaled (a scale other than one:
+// a temporary in the forward), its tensors' sizes and dtypes, and the device bytes they take (never a scale's or
+// a tensor's value). No factors: the empty hash.
 std::uint64_t layout_of(const std::shared_ptr<const PreparedLoraFactors>& factors);
 // A weights file's layout in the key (names, shapes, dtypes: never its contents or label); an empty source has
 // the empty hash.

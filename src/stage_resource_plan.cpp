@@ -334,7 +334,7 @@ namespace {
 //              else only whether it is set;
 //   Irrelevant the request key need not hold it: the reason beside it. This key serves the families that
 //              key the job itself (Anima and MOSS, image_family_resource_plan.cpp), which key what such a
-//              field selects from their prepared bundle, LoRAs and prompt (key_content, key_loras,
+//              field selects from their prepared bundle, LoRAs and prompt (key_source, key_loras,
 //              key_anima_text, key_moss_text); H3, LTX and SDXL key their own requests.
 // The list is checked against the struct below: every name is a field, no name twice, and as many entries as
 // the struct has fields (aggregate_fields). A field added to GenerateParams does not compile until it is

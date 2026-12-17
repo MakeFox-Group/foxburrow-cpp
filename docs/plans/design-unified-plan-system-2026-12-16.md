@@ -225,6 +225,21 @@ Rules for this list (owner, 2026-12-16):
     merges plus the merge plan's device bytes (a number the trace adds, keyed as a count), and a baked
     DiT master as its role. key_reference's label and the stack signature leave the key (they only named
     components).
+    DONE (12-17, written, unbuilt): shared_model_plans keys plan::layout_of(ModelBase::plan_master()) (the
+    tagger's op names its architecture, whose head split and convolutions the layout does not fix);
+    plan::layout_of(PreparedLoraFactors) (records' modules, kinds, rows, whether scaled, tensor sizes and
+    dtypes, device bytes); the diffusion text planner, Anima and MOSS name components in finish
+    (AnimaPipeline::stage_components/plan_components; MossPipeline::dit_selection/plan_components and one
+    MossRoles op classifier for planner and components; component_plans, the training path, attaches them
+    too); keys hold key_source layouts, master layouts (one snapshot each, shared by key and finish), factor
+    layouts, the MOSS baked-master and merging flags and merge bytes. key_content stays for training's per-stage keys only (exact tier).
+    Not keyed (checked): the Anima replay's dit_lora_sig and MOSS's dit_payload_held are held-identity
+    markers that make the replay's loaders take the held path, the same for every stack.
+    AUDIT 6 (12-17, Sonnet, 5d463838 daeb19b4 3f3a66d1): MEDIUM factors' layout lacked whether a record is
+    scaled (a temporary): added. LOW the tagger trace reads per-architecture constants: architecture in op.
+    LOW plan_master throws for a non-Model<> (explicit, all callers are Model<>). LOW body-0 alignment now 512
+    (upscaler's input allocates there; the finish reads the inner scope: no number changes). NITs: CLIP
+    comment says slot size; weight_sizes matches add(Weights).
   - [x] **P1g** The exact-only paths B1-B15 (section B). (B1-B17 done, section B.)
   - [ ] **P1h** The SDXL cohort composite's members as symbols (D4).
 - [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):

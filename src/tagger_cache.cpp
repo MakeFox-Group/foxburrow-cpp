@@ -716,7 +716,9 @@ plan::PlanDraft plan_tagger_grid(const std::shared_ptr<TaggerModel>& model, cons
 StageResourcePlan tagger_grid_plan(const std::shared_ptr<TaggerModel>& model,
                                    const std::shared_ptr<ModelBase>& prepared, const Gpu& card,
                                    std::pair<int, int> grid) {
-    auto plans = shared_model_plans("tag", "tagger", prepared, card,
+    // (the op names the architecture: the trace walks its module, whose head split and convolutions are the
+    // architecture's constants, beyond what the master's layout fixes)
+    auto plans = shared_model_plans("tag", "tagger:" + model->blueprint()->architecture(), prepared, card,
         {{"grid_high", grid.first, 1}, {"grid_wide", grid.second, 1}},
         [&](std::size_t workspace, std::span<const plan::Dim> sizes, std::deque<StageResourcePlan>& traced) {
             return std::vector<plan::PlanDraft>{

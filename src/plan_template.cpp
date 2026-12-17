@@ -963,11 +963,11 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
     }
     for (const auto& u : v->program_.uses)
         for (const auto e : u.geometry) atom_free(e, "an operator's geometry");
-    v->index_uses();
+    v->index();
     return v;
 }
 
-void PlanVariant::index_uses() {
+void PlanVariant::index() {
     std::map<std::tuple<const std::string&, const std::vector<ExprId>&, const std::vector<std::int64_t>&>,
              std::uint32_t> first;
     use_first_.clear();
@@ -977,6 +977,27 @@ void PlanVariant::index_uses() {
         const auto [it, added] = first.try_emplace({use.kind, use.geometry, use.flags}, static_cast<std::uint32_t>(u));
         use_first_.push_back(it->second);
     }
+    body_loops_.clear();
+    loop_start_.clear();
+    body_allocs_.clear();
+    loop_start_.reserve(program_.bodies.size() + 1);
+    body_allocs_.reserve(program_.bodies.size());
+    for (const auto& body : program_.bodies) {
+        loop_start_.push_back(static_cast<std::uint32_t>(body_loops_.size()));
+        std::uint32_t allocs = 0;
+        for (const auto& op : body) {
+            if (op.kind == ProgramOp::Kind::Loop) body_loops_.push_back(op.a);
+            if (op.kind == ProgramOp::Kind::Alloc) ++allocs;
+        }
+        body_allocs_.push_back(allocs);
+    }
+    loop_start_.push_back(static_cast<std::uint32_t>(body_loops_.size()));
+    local_ref_.clear();
+    local_ref_.reserve(program_.refs.size());
+    for (const auto& ref : program_.refs)
+        local_ref_.push_back(ref.shared == ref.levels.size() &&
+                             std::all_of(ref.levels.begin(), ref.levels.end(),
+                                         [](const LevelRef& l) { return l.kind == LevelRef::Kind::Same; }));
 }
 
 std::vector<bool> PlanVariant::read_symbols() const {
@@ -1101,26 +1122,10 @@ class Replay {
 public:
     Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
            const std::vector<std::vector<std::size_t>>& workspaces, std::vector<ReplayAllocation>* record)
-        : p_(v.program()), values_(values), workspaces_(workspaces), record_(record) {
+        : p_(v.program()), values_(values), workspaces_(workspaces), record_(record), body_loops_(v.body_loops()),
+          loop_start_(v.loop_start()), body_allocs_(v.body_allocs()), local_ref_(v.local_refs()) {
         for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
         windows_.resize(sims_.size());
-        // (each body's loops by ordinal, once, in one flat array: a reference names a loop by its ordinal)
-        loop_start_.reserve(p_.bodies.size() + 1);
-        for (const auto& body : p_.bodies) {
-            loop_start_.push_back(static_cast<std::uint32_t>(body_loops_.size()));
-            for (const auto& op : body)
-                if (op.kind == ProgramOp::Kind::Loop) body_loops_.push_back(op.a);
-        }
-        loop_start_.push_back(static_cast<std::uint32_t>(body_loops_.size()));
-        body_allocs_.reserve(p_.bodies.size());
-        for (const auto& body : p_.bodies)
-            body_allocs_.push_back(static_cast<std::uint32_t>(
-                std::count_if(body.begin(), body.end(), [](const ProgramOp& op) { return op.kind == ProgramOp::Kind::Alloc; })));
-        local_ref_.reserve(p_.refs.size());
-        for (const auto& ref : p_.refs)
-            local_ref_.push_back(ref.shared == ref.levels.size() &&
-                                 std::all_of(ref.levels.begin(), ref.levels.end(),
-                                             [](const LevelRef& l) { return l.kind == LevelRef::Kind::Same; }));
         site_bytes_.assign(p_.sites.size(), kUnsized);
     }
 
@@ -1148,8 +1153,9 @@ private:
     // template replay's time, glucose 12-17). Kept lazily: a freed key leaves at the next compaction.
     std::vector<std::vector<InstanceKey>> made_;
     std::vector<std::vector<std::size_t>> windows_;   // per sim: the window peaks of the open passes
-    std::vector<std::uint32_t> body_loops_;   // every body's loop nodes in order, body after body
-    std::vector<std::uint32_t> loop_start_;   // where each body's begin in body_loops_ (and the end)
+    // (the variant's replay indexes: PlanVariant::index)
+    const std::vector<std::uint32_t>& body_loops_;   // every body's loop nodes in order, body after body
+    const std::vector<std::uint32_t>& loop_start_;   // where each body's begin in body_loops_ (and the end)
     // The open pass's own allocations, per body depth (0: the root), by ordinal: an allocation and its free in
     // one pass -- most of them -- are a slot set and cleared, no key built or hashed. A reference whose every
     // level is Same names exactly these (the open pass at its depth: local_ref_). The survivors move to live_,
@@ -1159,8 +1165,8 @@ private:
         bool live = false;
     };
     std::vector<std::vector<LocalSlot>> locals_;
-    std::vector<std::uint32_t> body_allocs_;   // per body: its allocations (the size of its locals)
-    std::vector<std::uint8_t> local_ref_;      // per reference: every level Same
+    const std::vector<std::uint32_t>& body_allocs_;   // per body: its allocations (the size of its locals)
+    const std::vector<std::uint8_t>& local_ref_;      // per reference: every level Same
     // per site: its aligned bytes, once an evaluation (the values are fixed within one)
     static constexpr std::size_t kUnsized = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> site_bytes_;

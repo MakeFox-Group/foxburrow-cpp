@@ -210,9 +210,19 @@ public:
     std::size_t traced_nonzero_ = 0;
     // Per use: the first use of the program with its kind, geometry expressions and flags (expressions are
     // hash-consed: one value's expression is one id), so an evaluation prepares each distinct use once. A
-    // UNet's step bodies repeat theirs (made by index_uses: compile and the store's decode; not stored).
+    // UNet's step bodies repeat theirs.
     std::vector<std::uint32_t> use_first_;
-    void index_uses();
+    // The replay's indexes of the program (an evaluation's replay reads them; built once, not per evaluation):
+    // every body's loop nodes in order, body after body, and where each body's begin (and the end); per body,
+    // its allocations; per reference, whether every level is Same (it names the open pass at its depth).
+    std::vector<std::uint32_t> body_loops_, loop_start_, body_allocs_;
+    std::vector<std::uint8_t> local_ref_;
+    // Builds the derived indexes above (compile and the store's decode; not stored).
+    void index();
+    const std::vector<std::uint32_t>& body_loops() const noexcept { return body_loops_; }
+    const std::vector<std::uint32_t>& loop_start() const noexcept { return loop_start_; }
+    const std::vector<std::uint32_t>& body_allocs() const noexcept { return body_allocs_; }
+    const std::vector<std::uint8_t>& local_refs() const noexcept { return local_ref_; }
 };
 
 struct TemplateUnsupported : std::runtime_error {

@@ -48,12 +48,9 @@ public:
     // The recorded call (set while its rule runs): its schema says which inputs are integer-encoded enums.
     const at::RecordFunction* record = nullptr;
     // Input i is an integer-encoded enum (ScalarType, Layout, MemoryFormat) in the operator's schema: never a size,
-    // so its value never makes a size argument ambiguous (arange(6, dtype=float): kFloat is 6). Read only where
-    // an ambiguity is found (the schema is copied out of the record: not per operator).
+    // so its value never makes a size argument ambiguous (arange(6, dtype=float): kFloat is 6). Asked only where
+    // an ambiguity is found; the schema (copied out of the record) is read once per call, on the first ask.
     bool enum_argument(std::size_t i) const;
-private:
-    mutable std::optional<std::vector<bool>> enum_arguments_;   // read from the schema once, on first ask
-public:
 
     std::size_t input_count() const noexcept { return inputs.size(); }
     bool is_tensor(std::size_t i) const;
@@ -72,6 +69,9 @@ public:
     // A rule's guard: recorded at this rule's site.
     void require(const Dim& a, Relation rel, const Dim& b, const char* why);
     bool decide(const Dim& a, Relation rel, const Dim& b);
+
+private:
+    mutable std::optional<std::vector<bool>> enum_arguments_;   // enum_argument's mask, filled on its first ask
 };
 
 // Runs the rule for call.op; fills call.result. Throws RuleUnsupported when the rule cannot model the call.

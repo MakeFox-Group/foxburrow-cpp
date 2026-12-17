@@ -304,6 +304,7 @@ private:
     struct DetachedBuild { int cuda = -1; std::uint64_t task = 0; };
     std::unordered_map<std::string, DetachedBuild> detached_builds_;   // under plan_mu_: queued or running
     std::unordered_map<std::string, int> composite_misses_;  // under plan_mu_: key -> builds since last read
+    std::unordered_set<std::string> composite_given_up_;  // under plan_mu_: keys whose give-up was said, until read
     // under plan_mu_: key -> the book its last build made, given to each composite of that key (PlanBook)
     std::unordered_map<std::string, std::shared_ptr<const PlanBook>> composite_books_;
     // Starts one plan worker if the limit allows (plan_mu_ held; tick thread). False when one cannot start.

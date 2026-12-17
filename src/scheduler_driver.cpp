@@ -1420,6 +1420,7 @@ void SchedulerDriver::build_detached(std::shared_ptr<Stage> composite, std::vect
 void SchedulerDriver::read_detached(const std::string& key) {
     std::lock_guard lock(plan_mu_);
     composite_misses_.erase(key);
+    composite_given_up_.erase(key);
 }
 
 void SchedulerDriver::adopt_composite_books(const Stage& composite, std::size_t width) {
@@ -1497,11 +1498,16 @@ void SchedulerDriver::plan_worker() {
             if (const auto entry = detached_builds_.find(key); entry != detached_builds_.end() &&
                 entry->second.task == task_id)
                 detached_builds_.erase(entry);
-            // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not; said once
-            // as the row reaches its limit)
-            if (wanted && ++composite_misses_[key] == kPlanReplayAttempts)
-                spdlog::warn("[plan-build] composite {}: built {} times without being read; not built again "
-                             "until it is or a job ends (its cohort narrows)", key, kPlanReplayAttempts);
+            // (a build that ran, or threw, counts toward the row; one skipped as unwanted does not. Said once
+            // per key until it is read: each job end allows the key one more build, which is not news)
+            if (wanted && ++composite_misses_[key] == kPlanReplayAttempts) {
+                if (composite_given_up_.insert(key).second)
+                    spdlog::warn("[plan-build] composite {}: built {} times without being read; built again "
+                                 "once per job end until it is read (its cohort narrows meanwhile)",
+                                 key, kPlanReplayAttempts);
+                else
+                    spdlog::debug("[plan-build] composite {}: still not read after a job end's build", key);
+            }
             if (book) replaced = std::exchange(composite_books_[key], std::move(book));
             lock.unlock();
             replaced.reset();

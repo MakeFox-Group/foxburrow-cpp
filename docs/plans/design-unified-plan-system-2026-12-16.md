@@ -330,12 +330,26 @@ Rules for this list (owner, 2026-12-16):
     and in every burrow's INI: conf [anima] cfg_interval = true) runs the uncond forward only on the middle
     fraction of the steps, so which passes carry the second forward moves with the count: the same reason
     MOSS keeps steps keyed. A symbol would be sound only with cfg_interval off, which no burrow runs.
-  - [ ] **P4e** DUPLICATION (rule: every duplication converted): MinimaxH3DiTImpl's streamed block walk
-    (minimax_h3_dit.cpp, its own BlockPrefetcher, load_block/free_block, the First-Block-Cache break) is a
-    sibling of StreamedBlockSequence::run. Converting it moves H3's streaming lifecycle (ring tenant, session
-    begin/end, lookahead from cfg_.prefetch_depth) onto the shared session; the plan's resident path is
-    unaffected (the design left the streamed walk flat: "a repeat cannot break"). Asked of the owner (the
-    deadline): convert now or after release.
+  - [x] **P4e** DUPLICATION (rule: every duplication converted; owner 12-17: "do the work, the best version, no
+    matter the cost"). The search for private BlockPrefetcher walks found FOUR siblings of
+    StreamedBlockSequence::run, all converted onto the shared session (run_blocks), so every streamed walk is
+    one plan repeat and one implementation:
+    - H3 DiT (08d7651d): one walk resident or streamed; First-Block-Cache as two walks, [0,1) then [1,N),
+      each pairing every prefetch with its wait (a skip strands nothing); session stage-scoped
+      (begin/end_stream_session in stage DiT sampling, Anima's and MOSS's rule); load_block/free_block are its
+      loader and release.
+    - LTX DiT (1364c833): forward and forward_av both one walk (forward_av's resident loop was not even a plan
+      repeat before); First-Block-Cache likewise two walks; session stage-scoped in stage_dit_sample;
+      prime_prefetch_/issue_prefetch_/ltx_prefetch_depth removed.
+    - Qwen3 encoder (7b856567): run_layers_ is run_blocks over the session (lazy, kept with the model as its
+      rings were).
+    - S3 DiT (a312707b): the three groups (context refiner, noise refiner, layers) are ranges of one session;
+      StreamedBlockSequence gained the KeyMapper (the host names differ from the module's); the LoRA merge and
+      the non-perturbing NaN probe run after each block's wait, as before.
+    Shared: keyed_block_source (a host source whose block is every host tensor under a prefix, for loaders that
+    read the file's own packed representation: H3, LTX, Qwen3). Removed as unused: BlockPrefetcher's
+    largest_block_bytes_ (the depth and ring entries are the committed plan's). NOT a duplication:
+    ltx_text.cpp's projection stream (row slices of one weight, no module and no host block source).
   - [x] **P4f** A1-A5, C1, D1-D4, D7, D8, E1: every fix WRITTEN (commits in each item); each is crossed off
     when the milestone run shows it.
   - [x] **P4g** P3 items as code: 2 done; 3 (the evaluation tool) is tools/plan_eval_bench.cpp; 5 (token

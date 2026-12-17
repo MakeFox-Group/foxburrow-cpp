@@ -1029,7 +1029,7 @@ void PlanVariant::index() {
         for (const auto& op : program_.bodies.at(body)) {
             if (op.kind != ProgramOp::Kind::Loop) continue;
             std::int64_t furthest = 0;
-            std::vector<std::uint32_t> stack(program_.loops[op.a].bodies.begin(), program_.loops[op.a].bodies.end());
+            std::vector<std::uint32_t> stack(program_.loops.at(op.a).bodies.begin(), program_.loops.at(op.a).bodies.end());
             std::unordered_set<std::uint32_t> seen;
             while (!stack.empty()) {
                 const auto b = stack.back();
@@ -1037,16 +1037,16 @@ void PlanVariant::index() {
                 if (!seen.insert(b).second) continue;
                 for (const auto& inner : program_.bodies.at(b)) {
                     if (inner.kind == ProgramOp::Kind::Loop) {
-                        stack.insert(stack.end(), program_.loops[inner.a].bodies.begin(), program_.loops[inner.a].bodies.end());
+                        stack.insert(stack.end(), program_.loops.at(inner.a).bodies.begin(), program_.loops.at(inner.a).bodies.end());
                     } else if (inner.kind == ProgramOp::Kind::Free || inner.kind == ProgramOp::Kind::FreeRange) {
-                        const auto& ref = program_.refs[inner.a];
+                        const auto& ref = program_.refs.at(inner.a);
                         if (depth < ref.shared && ref.levels[depth].kind == LevelRef::Kind::Rel)
                             furthest = std::max(furthest, ref.levels[depth].k);
                     }
                 }
             }
             loop_reach_.at(op.a) = furthest;
-            for (const auto b : program_.loops[op.a].bodies) place(b, depth + 1);
+            for (const auto b : program_.loops.at(op.a).bodies) place(b, depth + 1);
         }
     };
     place(0, 0);
@@ -1824,7 +1824,8 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         loop_reach_.size() != program_.loops.size())
         throw std::logic_error("plan: a variant not indexed");
     // (one buffer a thread, reused: a pool's values are hundreds of kilobytes, and a fresh vector an evaluation
-    //  page-faulted them in every time; zeroed, so a node no closure lists reads 0 as before)
+    //  page-faulted them in every time; zeroed, so a node no closure lists reads 0 as before. evaluate is
+    //  therefore not re-entrant on one thread: no preparer evaluates a template, and none may)
     thread_local std::vector<std::int64_t> values_buffer;
     values_buffer.assign(pool_.size(), 0);
     auto& values = values_buffer;
@@ -1952,6 +1953,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     std::vector<std::uint64_t> executions(program_.uses.size(), 0);
     for (std::size_t u = 0; u < program_.uses.size(); ++u)
         for (auto i = use_body_start_[u]; i < use_body_start_[u + 1]; ++i) executions[u] += body_times[use_bodies_[i]];
+    std::vector<std::uint8_t> attached;   // (per draft: which distinct prepared uses it has attached)
     for (std::size_t k = 0; k < drafts_.size(); ++k) {
         const auto& draft = drafts_[k];
         auto plan = draft.plan;
@@ -1967,7 +1969,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         double evaluated_compute = 0.0, evaluated_once_compute = 0.0;
         // (each distinct prepared use attached once: alike uses share one, and an attach searches the plan's
         //  list, so attaching every use made the plans phase uses x distinct operators)
-        std::vector<std::uint8_t> attached(program_.uses.size(), 0);
+        attached.assign(program_.uses.size(), 0);
         for (std::size_t u = 0; u < program_.uses.size(); ++u) {
             if (!program_.uses[u].serves(k)) continue;
             if (prepared[u]->attach && !std::exchange(attached[use_first_[u]], std::uint8_t{1})) prepared[u]->attach(plan);

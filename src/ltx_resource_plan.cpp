@@ -308,8 +308,7 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         // Dims): [1, T, H] embeddings, [1, T] masks (the embedding's sizes: checked by meta_input).
         struct PromptSizes { std::vector<plan::PlanSize> embedding; plan::PlanSize real_tokens; };
         const auto key_prompt = [&](const std::string& name, const PreparedLtxPrompt& p) {
-            key.count(name + ".mask.dtype", static_cast<std::int64_t>(p.mask.scalar_type()))
-               .count(name + ".mask.rank", p.mask.dim());   // (contiguous: the prepared mask, and Gemma requires it)
+            plan_request.key_layout(name + ".mask", p.mask);   // (its sizes are the embedding's: meta_input checks)
             return PromptSizes{plan_request.tensor(name + ".embedding", p.embedding, {0, 2}),
                                plan_request.size(name + ".real_tokens", p.real_tokens)};
         };

@@ -9,6 +9,8 @@
 #include "foxburrow/plan_rules.hpp"
 #include "foxburrow/plan_trace.hpp"
 #include "foxburrow/size_class.hpp"
+#include "foxburrow/weights.hpp"
+#include <c10/cuda/CUDAFunctions.h>
 
 #include <utility>
 #include <c10/core/StorageImpl.h>
@@ -194,69 +196,91 @@ at::Tensor empty(const Shape& sizes, const at::TensorOptions& options) {
     return at::empty(traced_values(sizes), options);
 }
 
-bool InputLayout::contiguous() const noexcept {
-    for (std::size_t k = 0; k < order.size(); ++k)
-        if (order[k] != static_cast<std::int64_t>(k) || (fixed[k] != -1 && k + 1 != order.size())) return false;
-    return order.empty() || fixed.back() == 1;
-}
-
 InputLayout input_layout(const at::Tensor& t) {
+    using How = InputLayout::How;
     InputLayout layout;
+    // An input on another card arrives as tensor_transfer's contiguous copy (it normalises a strided source
+    // before the peer copy): its layout on the card planned for (the planning thread's current device,
+    // Stage::resource_plans_for_inputs' guard) is row-major.
+    if (t.is_cuda() && t.get_device() != c10::cuda::current_device()) return layout;
+    // A host input reaches the card through transfer_prepared_tensor (or Tensor::to, preserve_format): a dense,
+    // non-overlapping layout keeps its strides, any other arrives row-major.
+    if (t.is_cpu() && !t.is_non_overlapping_and_dense()) return layout;
     const auto sizes = t.sizes();
     const auto strides = t.strides();
     const auto rank = static_cast<std::int64_t>(sizes.size());
-    layout.order.resize(static_cast<std::size_t>(rank));
-    for (std::int64_t d = 0; d < rank; ++d) layout.order[static_cast<std::size_t>(d)] = d;
-    // (ties, as size-1 dimensions give, keep the dimensions' own order, as row-major does)
-    std::stable_sort(layout.order.begin(), layout.order.end(),
+    layout.strides.resize(static_cast<std::size_t>(rank));
+    std::int64_t row_major = 1;
+    for (auto d = rank; d-- > 0;) {
+        layout.contiguous = layout.contiguous && strides[d] == row_major;
+        row_major *= std::max<std::int64_t>(sizes[d], 1);
+    }
+    for (std::int64_t d = 0; d < rank; ++d)
+        if (sizes[d] > 1) layout.chain.push_back(d);
+    std::stable_sort(layout.chain.begin(), layout.chain.end(),
                      [&](std::int64_t a, std::int64_t b) { return strides[a] > strides[b]; });
-    layout.fixed.assign(static_cast<std::size_t>(rank), -1);
-    for (auto k = rank; k-- > 0;) {
-        const auto d = layout.order[static_cast<std::size_t>(k)];
-        const bool formula = k + 1 < rank &&
-            strides[d] == sizes[layout.order[static_cast<std::size_t>(k + 1)]] * strides[layout.order[static_cast<std::size_t>(k + 1)]];
-        if (!formula) layout.fixed[static_cast<std::size_t>(d)] = strides[d];
+    const auto n = layout.chain.size();
+    for (auto k = n; k-- > 0;) {
+        const auto d = layout.chain[k];
+        auto& out = layout.strides[static_cast<std::size_t>(d)];
+        out = {How::constant, strides[d]};
+        if (k + 1 == n) continue;
+        const auto inner = layout.chain[k + 1];
+        if (strides[d] == sizes[inner] * strides[inner]) out = {How::next, 0};
+        else if (strides[inner] > 0 && strides[d] % strides[inner] == 0) out = {How::multiple, strides[d] / strides[inner]};
+    }
+    for (std::int64_t d = 0; d < rank; ++d) {
+        if (sizes[d] > 1) continue;
+        auto& out = layout.strides[static_cast<std::size_t>(d)];
+        out = {How::constant, strides[d]};
+        // (the innermost match wins: the candidate the producer's own row-major or permuted layout gives)
+        for (auto k = n; k-- > 0;) {
+            const auto c = layout.chain[k];
+            if (strides[d] == strides[c]) { out = {How::same, c}; break; }
+            if (strides[d] == sizes[c] * strides[c]) { out = {How::outer, c}; break; }
+        }
     }
     return layout;
 }
 
 at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
+    using How = InputLayout::How;
     if (traced_values(sizes) != like.sizes().vec())
         throw std::logic_error("plan: a declared input shape does not match the job's tensor");
     const auto options = like.options().device(at::kMeta);
     const auto layout = input_layout(like);
-    if (layout.contiguous()) return empty(sizes, options);
-    const auto rank = layout.order.size();
-    Shape strides(rank, Dim(0));
-    bool dense = true;
-    for (auto k = rank; k-- > 0;) {
-        const auto d = static_cast<std::size_t>(layout.order[k]);
-        if (layout.fixed[d] >= 0) {
-            strides[d] = Dim(layout.fixed[d]);
-            dense = dense && k + 1 == rank && layout.fixed[d] == 1;
-        } else {
-            const auto inner = static_cast<std::size_t>(layout.order[k + 1]);
-            strides[d] = sizes[inner] * strides[inner];
-        }
+    if (layout.contiguous) return empty(sizes, options);
+    Shape strides(sizes.size(), Dim(0));
+    const auto n = layout.chain.size();
+    for (auto k = n; k-- > 0;) {
+        const auto d = static_cast<std::size_t>(layout.chain[k]);
+        const auto& s = layout.strides[d];
+        const auto inner = k + 1 < n ? static_cast<std::size_t>(layout.chain[k + 1]) : d;
+        strides[d] = s.how == How::next ? sizes[inner] * strides[inner]
+                   : s.how == How::multiple ? Dim(s.value) * strides[inner]
+                   : Dim(s.value);
     }
-    at::Tensor out;
-    if (dense) {
-        // (a permutation of row-major: made row-major in `order` and permuted back, the producer's own way)
-        Shape ordered;
-        std::vector<std::int64_t> inverse(rank);
-        for (std::size_t k = 0; k < rank; ++k) {
-            ordered.push_back(sizes[static_cast<std::size_t>(layout.order[k])]);
-            inverse[static_cast<std::size_t>(layout.order[k])] = static_cast<std::int64_t>(k);
-        }
-        out = empty(ordered, options).permute(inverse);
-    } else {
-        stash_all({"aten::empty_strided"}, sizes);
-        stash_all({"aten::empty_strided"}, strides);
-        out = at::empty_strided(traced_values(sizes), traced_values(strides), options);
+    for (std::size_t d = 0; d < sizes.size(); ++d) {
+        const auto& s = layout.strides[d];
+        const auto c = static_cast<std::size_t>(s.value);
+        if (s.how == How::same) strides[d] = strides[c];
+        else if (s.how == How::outer) strides[d] = sizes[c] * strides[c];
+        else if (sizes[d].traced_value() <= 1) strides[d] = Dim(s.value);
     }
+    stash_all({"aten::empty_strided"}, sizes);
+    stash_all({"aten::empty_strided"}, strides);
+    auto out = at::empty_strided(traced_values(sizes), traced_values(strides), options);
     if (out.strides() != like.strides())
         throw std::logic_error("plan: a rebuilt input's strides do not match the job's tensor");
     return out;
+}
+
+at::Tensor prepared_input(const at::Tensor& host, const at::Device& device, const Shape& sizes) {
+    if (!host.defined()) return {};
+    if (device.is_meta()) return meta_input(host, sizes);
+    if (traced_values(sizes) != host.sizes().vec())
+        throw std::logic_error("a prepared input's declared sizes do not match the host tensor");
+    return foxburrow::transfer_prepared_tensor(host, device);
 }
 
 at::Tensor meta_like(const at::Tensor& tensor) {

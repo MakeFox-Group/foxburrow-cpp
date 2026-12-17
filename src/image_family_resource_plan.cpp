@@ -550,7 +550,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             const auto shapes = image_template.inputs(values);
             bool matches = shapes.size() == inputs.size();
             for (std::size_t i = 0; matches && i < inputs.size(); ++i)
-                matches = inputs[i].is_contiguous() && plan::traced_values(shapes[i]) == inputs[i].sizes().vec();
+                matches = plan::traced_values(shapes[i]) == inputs[i].sizes().vec();   // (any layout: key_layout)
             if (!matches) {
                 spdlog::warn("[plan] {}: the stage's inputs differ from the request's sizes; planned exactly", op);
                 image_template = {};
@@ -560,9 +560,7 @@ std::vector<StageResourcePlan> image_family_resource_plans(
             for (std::size_t i = 0; i < image_template.names.size(); ++i)
                 template_sizes.push_back(plan_request.size(image_template.names[i], image_template.values[i]));
             for (const auto& [name, value] : image_template.counts) key.count(name, value);
-            for (std::size_t i = 0; i < inputs.size(); ++i)
-                key.count("input." + std::to_string(i) + ".dtype", static_cast<std::int64_t>(inputs[i].scalar_type()))
-                   .count("input." + std::to_string(i) + ".rank", inputs[i].dim());
+            for (std::size_t i = 0; i < inputs.size(); ++i) plan_request.key_layout("input." + std::to_string(i), inputs[i]);
             key.count("vae_tiles", static_cast<std::int64_t>(image_template.tiles.size()));
             for (std::size_t i = 0; i < image_template.tiles.size(); ++i)
                 key.count("vae_tile." + std::to_string(i), image_template.tiles[i]);

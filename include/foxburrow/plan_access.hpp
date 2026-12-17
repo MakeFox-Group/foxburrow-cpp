@@ -71,23 +71,35 @@ at::Tensor full(const Shape& sizes, const at::Scalar& value, const at::TensorOpt
 at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor randn(const Shape& sizes, at::Generator generator, const at::TensorOptions& options);
 at::Tensor arange(const Dim& end, const at::TensorOptions& options);
-// How a plan input's strides follow from its sizes (the one rule PlanRequest::tensor keys and meta_input
-// rebuilds; PyTorch's ShapeEnv._compute_symbolic_stride does the same for torch.compile). `order` lists the
-// dimensions from the largest stride to the smallest. Walking it from the innermost, a stride that equals the
-// next inner dimension's size times its stride is that formula (fixed = -1); any other stride (the innermost
-// one, a broadcast 0, the outer stride of a slice of a larger producer) is a constant of the key (fixed = it).
-// A contiguous tensor is the identity order with every stride a formula; a channels-last picture or a
-// transposed producer's output is a permuted order; only a foreign stride is pinned, never the others.
+// How a plan input's strides follow from its sizes (the one rule PlanRequest::tensor / key_layout key and
+// meta_input rebuilds). The dimensions of size above 1 form a chain, ordered from the largest stride to the
+// smallest (ties keep the dimensions' order). Walking it from the innermost, each stride is: `next`, the inner
+// chain dimension's size times its stride (row-major, a channels-last picture, a transposed producer's output:
+// formulas of the sizes); else `multiple`, a whole constant multiple of the inner stride (the channel slice of
+// a larger producer: the producer's extent is the constant, the sizes stay symbols); else a `constant` (the
+// innermost stride, a broadcast 0, a crop of a larger picture's rows). A size-1 dimension's stride is `same` as
+// a chain dimension's, or `outer` (that dimension's size times its stride), or a constant. This follows
+// PyTorch's ShapeEnv._compute_symbolic_stride, which matches each stride against the candidates size x stride
+// of the dimensions already placed and gives any other stride a fresh symbol; a fresh symbol here is a key
+// constant (or a constant multiple), since it is the producer's structure, not the job's size.
 struct InputLayout {
-    std::vector<std::int64_t> order{};
-    std::vector<std::int64_t> fixed{};   // per dimension: -1, or the constant stride
-    bool contiguous() const noexcept;
+    enum class How : std::int64_t { constant, next, multiple, same, outer };
+    struct Stride { How how = How::constant; std::int64_t value = 0; };   // constant/multiple: the number; same/outer: the dimension
+    // exactly row-major, size-1 dimensions included (fb::empty's strides); also how an input on another card
+    // (tensor_transfer's contiguous copy) or a non-dense host input (transfer_prepared_tensor) arrives
+    bool contiguous = true;
+    std::vector<std::int64_t> chain{};      // outer to inner
+    std::vector<Stride> strides{};          // per dimension
 };
 InputLayout input_layout(const at::Tensor& t);
 // A plan's input: a Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside a trace)
-// and whose strides follow input_layout(like). Throws when the sizes or strides at the trace's values are not
+// and whose strides are input_layout(like)'s, as formulas of those sizes. Throws when the sizes or strides at the trace's values are not
 // `like`'s (the family declared them wrong).
 at::Tensor meta_input(const at::Tensor& like, const Shape& sizes);
+// A CPU-prepared host tensor (a source picture, a mask) moved to `device` for a stage, its sizes declared by
+// the caller as formulas of the stage's sizes: on Meta (a plan's trace) it is meta_input(host, sizes), so the
+// picture follows the symbols; on a card it is transfer_prepared_tensor, after checking the declared sizes.
+at::Tensor prepared_input(const at::Tensor& host, const at::Device& device, const Shape& sizes);
 // The tensor on Meta with its own sizes and strides (undefined: undefined): an exact trace's copy of a job's
 // tensor, or a weight's Meta stand-in. Its sizes are plain numbers: a templated input is meta_input.
 at::Tensor meta_like(const at::Tensor& tensor);

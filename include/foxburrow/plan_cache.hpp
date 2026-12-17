@@ -132,8 +132,8 @@ struct PlanRequest {
     // S3 as one rule for every family: a size of 0 or 1 goes into the key as a count and stays a constant (it
     // changes which code runs); any other size is a symbol (`modulus`: its value is only ever this residue).
     PlanSize size(std::string_view name, std::int64_t value, std::int64_t modulus = 1);
-    // A tensor input: its dtype, rank and layout (fb::input_layout: contiguous, a permutation of row-major,
-    // or its strides as constants) in the key, each of its sizes through size(), except the dimensions in
+    // A tensor input: its dtype, rank and layout (fb::input_layout: each stride a formula of the sizes or a
+    // constant of the producer's structure) in the key, each of its sizes through size(), except the dimensions in
     // `key_dims`, which are key counts (structure the model code loops over in plain numbers, as the H3 video
     // VAE does a latent's frames). The trace makes it with fb::meta_input(like, sizes), in any layout.
     std::vector<PlanSize> tensor(std::string_view name, const at::Tensor& tensor,

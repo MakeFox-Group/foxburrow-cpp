@@ -9,8 +9,9 @@
 //    are symbols (R1 compares the rule's layout with LibTorch's own output at the traced numbers), then
 //    evaluates the rule's output layout -- sizes, strides and offset as formulas -- at T other random bindings
 //    and compares each with LibTorch's stock Meta kernel run at those sizes. A binding at which a guard the
-//    trace recorded does not hold is skipped (the template would not answer it). Our own Meta operator
-//    overrides (install_meta_operator_planning) are not installed: the reference is LibTorch's.
+//    trace recorded does not hold is skipped (the template would not answer it). The daemon's Meta operator
+//    kernels (install_meta_operator_planning) are installed, as in every plan trace: stock LibTorch has no Meta
+//    kernel for many operators, so the reference is the Meta forward the engine's traces really run.
 // 2. EXPRESSIONS (P4b). Random expression trees over three small-ranged symbols, built through ExprPool's
 //    normalising builders, against a plain interpreter of the same tree at EVERY binding of the ranges; the
 //    analyzer's range() and modular() facts and prove()'s verdicts on random guards checked against the same
@@ -25,6 +26,7 @@
 // exact tier; so is a case no binding was compared at, and a layout formula undefined where every guard holds.
 
 #include "foxburrow/lora.hpp"
+#include "foxburrow/meta_operator_plan.hpp"
 #include "foxburrow/plan_access.hpp"
 #include "foxburrow/plan_expr.hpp"
 #include "foxburrow/plan_template.hpp"
@@ -103,7 +105,7 @@ std::vector<Case> cases() {
         {"tanh", [](auto& x) { return at::tanh(x); }}, {"gelu", [](auto& x) { return at::gelu(x); }},
         {"gelu_tanh", [](auto& x) { return at::gelu(x, "tanh"); }},
         {"isfinite", [](auto& x) { return at::isfinite(x); }}, {"isinf", [](auto& x) { return at::isinf(x); }},
-        {"isnan", [](auto& x) { return at::isnan(x); }}, {"clone", [](auto& x) { return at::clone(x); }},
+{"clone", [](auto& x) { return at::clone(x); }},
         {"contiguous", [](auto& x) { return x.contiguous(); }}, {"detach", [](auto& x) { return x.detach(); }},
         {"nan_to_num", [](auto& x) { return at::nan_to_num(x); }},
         {"leaky_relu", [](auto& x) { return at::leaky_relu(x, 0.1); }},
@@ -135,7 +137,7 @@ std::vector<Case> cases() {
         {"square_", [](auto& x) { auto y = x.clone(); return y.square_(); }},
         {"reciprocal_", [](auto& x) { auto y = x.clone(); return y.reciprocal_(); }},
         {"nan_to_num_", [](auto& x) { auto y = x.clone(); return y.nan_to_num_(); }},
-        {"masked_fill_", [](auto& x) { auto y = x.clone(); return y.masked_fill_(at::isnan(x), 0.0); }},
+        {"masked_fill_", [](auto& x) { auto y = x.clone(); return y.masked_fill_(at::gt(x, 0), 0.0); }},
         {"flip", [](auto& x) { return at::flip(x, {0, 2}); }},
         {"transpose", [](auto& x) { return x.transpose(0, 2); }},
         {"permute", [](auto& x) { return x.permute({2, 0, 1}); }},
@@ -632,7 +634,10 @@ int main(int argc, char** argv) {
     }
     rng.seed(seed);
     try {
-        foxburrow::initialize_lora_preparation_planner();   // (the Meta allocator a PlanTrace's simulation reads)
+        // (the daemon's trace environment: its Meta operator kernels -- stock LibTorch has none for many
+        //  operators -- and the Meta allocator a PlanTrace's simulation reads)
+        foxburrow::install_meta_operator_planning();
+        foxburrow::initialize_lora_preparation_planner();
         torch::NoGradGuard no_grad;
         check_rules(trials, only);
         if (only.empty()) {

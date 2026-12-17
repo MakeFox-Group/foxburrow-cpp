@@ -243,8 +243,9 @@ std::shared_ptr<HostBlockSource> resident_block_source(const std::shared_ptr<con
                 const auto module_key = block.prefix + entry.key();
                 const auto mapped = mapper ? mapper(module_key) : std::optional<std::string>(module_key);
                 if (!mapped) continue;   // (a key the mapper leaves unstreamed, as the prefetcher's copy does)
-                descriptor.tensors.push_back({*mapped, *mapped, host->get(*mapped) ? host->get(*mapped)->scalar_type()
-                                                                                   : value.scalar_type()});
+                const auto* stored = host->get(*mapped);
+                if (!stored) throw std::logic_error("streamed block's host tensor missing: " + *mapped);
+                descriptor.tensors.push_back({*mapped, *mapped, stored->scalar_type()});
             }
         };
         add(block.module->named_parameters(true)); add(block.module->named_buffers(true));
@@ -275,14 +276,20 @@ std::shared_ptr<HostBlockSource> keyed_block_source(const std::shared_ptr<const 
     const auto keys = host->keys();
     const auto& component = host->prefix();
     std::vector<HostBlockDescriptor> descriptors;
-    for (const auto& given : prefixes) {
-        // (a file key's component prefix removed: the host holds stripped keys)
-        const auto prefix = !component.empty() && given.rfind(component, 0) == 0 ? given.substr(component.size()) : given;
+    const auto under = [&](const std::string& prefix) {
         HostBlockDescriptor descriptor{prefix, {}};
         for (const auto& key : keys)
             if (key.rfind(prefix, 0) == 0) descriptor.tensors.push_back({key, key, host->get(key)->scalar_type()});
+        return descriptor;
+    };
+    for (const auto& given : prefixes) {
+        // A host holds the keys its loader inserted: the file's own (diffusion Qwen3: prefix "model.", keys
+        // "model.layers.0. ...") or with the component prefix removed. The given form first, then the stripped.
+        auto descriptor = under(given);
+        if (descriptor.tensors.empty() && !component.empty() && given.rfind(component, 0) == 0)
+            descriptor = under(given.substr(component.size()));
         if (descriptor.tensors.empty())
-            throw std::logic_error("keyed block source: no host tensor under " + prefix + " in " + host->label());
+            throw std::logic_error("keyed block source: no host tensor under " + given + " in " + host->label());
         descriptors.push_back(std::move(descriptor));
     }
     auto manifest = std::make_shared<HostBlockManifest>(host->label(), *host, descriptors);

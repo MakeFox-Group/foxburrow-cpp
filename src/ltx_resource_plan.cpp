@@ -371,9 +371,11 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
         key.flag("guide", has_guide);
         // (the packed guide's length is a formula of the latent symbols: only its layout is keyed)
         if (has_guide) plan_request.key_layout("input.1", inputs[1]);
+        // (a single-stage job's base latent IS the latent: one symbol each, never two of equal value)
         const auto lt = plan_request.size("lt", geometry.lt), lh = plan_request.size("lh", geometry.lh),
-                   lw = plan_request.size("lw", geometry.lw), blh = plan_request.size("blh", geometry.blh),
-                   blw = plan_request.size("blw", geometry.blw),
+                   lw = plan_request.size("lw", geometry.lw),
+                   blh = geometry.two_stage() ? plan_request.size("blh", geometry.blh) : lh,
+                   blw = geometry.two_stage() ? plan_request.size("blw", geometry.blw) : lw,
                    audio = plan_request.size("audio", LtxAudioGeom::num_latents(geometry.frames, geometry.fps));
         key.count("passes", request.passes);
         key.count("steps", request.steps).flag("scheduler_ltxv", ltx_scheduler_is_ltxv(request.scheduler));
@@ -489,11 +491,13 @@ std::vector<StageResourcePlan> ltx_resource_plans(const Stage& stage, const Gpu&
             for (auto& plan : plans) plan.retained_components = {component};
         };
         if (encode) {
-            // (the guide encode: one picture, exact)
-            (void)plan_request.tensor("input.0", input);
+            // The guide encode, templated on the picture's height and width (B16): [1, 1, 3, H, W], the batch,
+            // the frame and the channels structure; ltx_encode_guide and the encoder are on Dims (S1-checked).
+            const auto sizes = plan_request.tensor("input.0", input, {0, 1, 2});
+            plan_request.templated = true;
             plan_request.finish = finish;
-            plan_request.trace = [&](std::span<const plan::Dim>) {
-                const auto meta = fb::meta_like(input);
+            plan_request.trace = [&](std::span<const plan::Dim> symbols) {
+                const auto meta = fb::meta_input(input, plan::dims_of(sizes, symbols));
                 return std::vector<plan::PlanDraft>{ltx_vae_plan_draft(model(), card, meta, true,
                                                                        base_guide, 0, 0, {}, traced.emplace_back())};
             };

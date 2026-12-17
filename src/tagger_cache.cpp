@@ -893,18 +893,28 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
         for (int rows = 1; rows <= side; ++rows)
             for (int columns = 1; columns <= side && rows * columns <= kJTP3MaxSeqLen; ++columns)
                 order.push_back({{rows, columns}, order.size()});
-        // Each side's extremes and eight values across its range first (the other side 1, which every row and
-        // column count allows): the template's verification (R3) then covers both symbols' ranges and values
-        // after a handful of full traces, where the rows-then-columns order put every new side past the range
-        // verified so far and traced each (2,164 traces in a 5,044-grid sweep, 12-17). The set of grids, the
-        // seat (each field's largest over every grid) and the largest grid (ties by rank) are unchanged.
-        const int rows_max = std::min(side, kJTP3MaxSeqLen);
+        // Each key's symbols' extremes and eight values across their ranges first, then the rest: the template's
+        // verification (R3) then covers every symbol of every key after a few dozen full traces. A side of 1 is
+        // a key count, not a symbol (PlanRequest::size, S3), so the grids are three keys: one row (the width a
+        // symbol), one column (the height), and both sides 2 or more (both symbols). Each is spread with the
+        // other side at its least: 1 for the first two, 2 for the third (whose sides reach maxseq / 2). In
+        // rows-then-columns order every new side lay past the range verified so far, and in the third key a
+        // row of 2 held its height at one value seen while the width ran, so every grid of rows 2 to 9 traced
+        // (1,402 traces of R3's values check, 268 of its range, in a 5,044-grid sweep: 12-17). The set of
+        // grids, the seat (each field's largest over every grid) and the largest grid (ties by rank) are
+        // unchanged.
         std::vector<std::pair<int, int>> first;
-        for (int i = 0; i < 8; ++i) {
-            const int value = 1 + static_cast<int>(static_cast<std::int64_t>(rows_max - 1) * i / 7);
-            first.emplace_back(value, 1);
-            first.emplace_back(1, value);
-        }
+        const auto spread = [&](int least, int other) {
+            const int most = std::min(side, kJTP3MaxSeqLen / other);
+            if (most < least) return;
+            for (int i = 0; i < 8; ++i) {
+                const int value = least + static_cast<int>(static_cast<std::int64_t>(most - least) * i / 7);
+                first.emplace_back(value, other);
+                first.emplace_back(other, value);
+            }
+        };
+        spread(2, 1);
+        spread(2, 2);
         std::stable_partition(order.begin(), order.end(), [&](const auto& entry) {
             return std::find(first.begin(), first.end(), entry.first) != first.end();
         });

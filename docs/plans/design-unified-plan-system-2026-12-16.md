@@ -442,6 +442,18 @@ Rules for this list (owner, 2026-12-16):
   AUDIT 18 (11b8e327): no HIGH/MEDIUM. Fixed (7dfaa6d3): the seat release catches a lock error; "too few to
   compare" for a loop of one recorded pass; GET /plan ops sorted. To verify at the next exit: whether the
   release frees the device copy (other owners of the prepared tagger may hold it; no quarantine line).
+  ROUND 3 (build c502fe15 + part of 11b8e327, 02:26; target_cohort twice 8/8 and 8/8, plan_p1 25/25, 0
+  overdrafts). (c) PROVEN: the second cohort runs executed built composites on cuda 0 (widths 3, 2, 3; each
+  "~sdxl-cohort" execution-fit, durable peak 0: the resident UNet shared). (a) the 336 quarantines at the
+  restart were the OLD process's exit (119cb18f): the fix is judged at the next exit. (b) index and
+  repeat_interleave refusals gone; the next unruled operators surfaced: aten::isinf (sdxl text_encode) and
+  aten::nan_to_num_ (anima text_encode); MOSS: every recorded pass parts from the one before at its first
+  record, an allocation's formula ("NNNNNN": the strip sizes' formulas differ per pass). (d) DIAGNOSED, my
+  first reorder wrong: GET /plan showed the tagger has 3 keys of 1 variant each, so not variants. A side of
+  1 is a key count (PlanRequest::size, S3): (1, v), (v, 1) and both >= 2 are three keys. The first block
+  (other side 1) covered only the first two; in the third, row 2 held the height at one value seen while
+  the width ran, failing R3's values check every grid of rows 2 to 9. FIX WRITTEN: each key spread first,
+  the third with the other side 2 (values over [2, min(side, maxseq / 2)]): about 48 traces.
 
 #### B. Keys marked exact-only (each a lost template)
 

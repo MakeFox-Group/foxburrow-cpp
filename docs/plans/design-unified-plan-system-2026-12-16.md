@@ -58,6 +58,18 @@ Rules for this list (owner, 2026-12-16):
   strided operand. The plan rules (plan_rules.cpp: linear, matmul, bmm) do not model that path's result.
   FORWARD FIX: the rules follow LibTorch's own matmul decomposition (not a .contiguous() at the call
   site, which would change the kernel and the output bits). Status: RESEARCH.
+  ROOT CAUSE FOUND: LibTorch counts every Meta tensor as tensor-subclass-like (ATen/TensorSubclassLikeUtils.h:49,
+  kTensorSubclassLike includes BackendComponent::MetaBit). linear (Linear.cpp, quoted from PyTorch main/v2.10,
+  same body) on a non-contiguous 3-D input with bias skips _flatten_nd_linear, runs at::matmul (should_fold
+  fails on the transposed strides, so expand/reshape views + bmm + _unsafe_view), then adds the bias with
+  `output.add_(bias)` on CUDA but `output = at::add(output, bias)` when isTensorSubclassLike(bias): on Meta an
+  extra output-sized allocation, and the bmm result freed inside linear. R2 is right: the Meta trace does not
+  do what CUDA does. Also: should_fold returns true early when the weight requires grad (a reshape copy + mm),
+  so a parameter's requires_grad flag changes the decomposition: the trace must see the same flag as service.
+- [ ] **A2** (discovered with A1) The class: every LibTorch composite whose branch reads isTensorSubclassLike
+  (or other Meta-only conditions) can make the Meta trace diverge from CUDA, in the exact tier too (its peak
+  then counts Meta's extra allocations). Enumerate every such composite the engine calls (the 135 ruled
+  operators and their decompositions) and make the trace reproduce CUDA's allocations for each. RESEARCH.
 
 #### B. Keys marked exact-only (each a lost template)
 

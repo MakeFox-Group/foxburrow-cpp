@@ -342,7 +342,6 @@ private:
         return ref;
     }
 
-    // Tokens of a list, for comparing passes (nested loops encoded pass by pass).
     static constexpr std::uint32_t kNoAllocation = std::numeric_limits<std::uint32_t>::max();
     // (an allocation's maker, for a refusal's words)
     std::string maker_of(std::uint32_t a) const {
@@ -352,6 +351,7 @@ private:
         return out;
     }
 
+    // Tokens of a list, for comparing passes (nested loops encoded pass by pass).
     // `marks` (when given): where each of the list's own records begins in `out`, and what it is.
     void encode(const RawList& list, Chain& chain, std::vector<std::int64_t>& out,
                 std::vector<std::pair<std::size_t, std::string>>* marks = nullptr,
@@ -1004,11 +1004,14 @@ public:
         : p_(v.program()), values_(values), workspaces_(workspaces), record_(record) {
         for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
         windows_.resize(sims_.size());
-        // (each body's loops by ordinal, once: a reference names a loop by its ordinal in a body)
-        body_loops_.resize(p_.bodies.size());
-        for (std::size_t b = 0; b < p_.bodies.size(); ++b)
-            for (const auto& op : p_.bodies[b])
-                if (op.kind == ProgramOp::Kind::Loop) body_loops_[b].push_back(op.a);
+        // (each body's loops by ordinal, once, in one flat array: a reference names a loop by its ordinal)
+        loop_start_.reserve(p_.bodies.size() + 1);
+        for (const auto& body : p_.bodies) {
+            loop_start_.push_back(static_cast<std::uint32_t>(body_loops_.size()));
+            for (const auto& op : body)
+                if (op.kind == ProgramOp::Kind::Loop) body_loops_.push_back(op.a);
+        }
+        loop_start_.push_back(static_cast<std::uint32_t>(body_loops_.size()));
     }
 
     void run() { run_body(0); }
@@ -1024,7 +1027,8 @@ private:
     std::vector<Frame> frames_;
     boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
     std::vector<std::vector<std::size_t>> windows_;   // per sim: the window peaks of the open passes
-    std::vector<std::vector<std::uint32_t>> body_loops_;   // per body: its loop nodes in order
+    std::vector<std::uint32_t> body_loops_;   // every body's loop nodes in order, body after body
+    std::vector<std::uint32_t> loop_start_;   // where each body's begin in body_loops_ (and the end)
 
     LevelPasses passes() const {
         LevelPasses out;
@@ -1104,9 +1108,9 @@ private:
 
     // The body at depth `shared` (the root for 0), and the loop at ordinal `loop` in it.
     std::uint32_t loop_at(std::uint32_t body, std::uint32_t ordinal) const {
-        const auto& loops = body_loops_.at(body);
-        if (ordinal >= loops.size()) throw std::logic_error("plan: a reference names a loop its body does not have");
-        return loops[ordinal];
+        const auto begin = loop_start_.at(body), end = loop_start_.at(body + 1);
+        if (ordinal >= end - begin) throw std::logic_error("plan: a reference names a loop its body does not have");
+        return body_loops_[begin + ordinal];
     }
 
     std::int64_t range_count(const ProgramRef& ref, std::size_t range_level) const {

@@ -502,6 +502,12 @@ Rules for this list (owner, 2026-12-16):
   layers as repeats need passes proven alike (a LoRA on some layers makes them differ, and the recorder's
   settle test, the Meta pool's state, would skip unlike passes: the same disagreement MOSS showed), so it
   is designed only if the measurement after these fixes requires it.
+  AUDIT 20 (f5463963, 0ecb0c09): MEDIUM fixed: isfinite made transparent exposes its own children,
+  (self == self).__iand__(abs(self) != inf), and __iand__ / bitwise_and_ had no rule: the bitwise family
+  (and, or, xor, not; __and__, __or__, __iand__, __ior__; the in-place forms) is now ruled elementwise.
+  LOW fixed: each body's loops indexed in one flat array (two allocations an evaluation, not one a body).
+  Kept: the flat live set iterates all its groups in capture and skip (sorted after: no change of result);
+  the operator cache key's inline storage (about 2 MB a kind at the 4,096-entry cap).
 
 #### B. Keys marked exact-only (each a lost template)
 

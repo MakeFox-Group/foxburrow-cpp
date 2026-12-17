@@ -7,7 +7,7 @@
 // binding takes each symbol's i-th verified value, the last one when a symbol has fewer), R times each. The
 // library operators are STAND-INS: preparing the real ones (cuDNN, cuBLASLt) needs the daemon's managed arena
 // on the card, which a tool beside a running service must not carve. A stand-in answers each use with the
-// trace's workspace count and kernel choice (so the variant applies) and workspaces sized from the geometry
+// trace's workspace count and kernel choice for its evaluated geometry (so the variant applies) and workspaces sized from the geometry
 // (product of its values x 2 bytes, capped at 512 MiB, halved per further workspace): the replay's
 // operations, reuses and skips are the real program's, the bytes it simulates approximate. The bar's time
 // is the evaluation's CPU work, which this measures; the uses phase is the stand-ins' (not the bar's). --flush writes 256 MiB between evaluations, so each starts
@@ -32,6 +32,24 @@
 #include <vector>
 
 namespace {
+
+// The stand-ins' answers: (kind, flags, evaluated geometry) -> the trace's (workspace count, choice), filled
+// for each binding before it is evaluated (stand_in_shapes).
+using UseShape = std::tuple<std::string, std::vector<std::int64_t>, std::vector<std::int64_t>>;
+std::map<UseShape, std::set<std::pair<std::uint32_t, std::int64_t>>> traced;
+
+void stand_in_shapes(const foxburrow::plan::PlanVariant& variant, const std::vector<std::int64_t>& bindings) {
+    const auto& pool = variant.pool();
+    std::vector<foxburrow::plan::ExprId> roots;
+    for (const auto& u : variant.program().uses) roots.insert(roots.end(), u.geometry.begin(), u.geometry.end());
+    std::vector<std::int64_t> values(pool.size(), 0);
+    pool.evaluate(bindings, values, pool.closure(roots));
+    for (const auto& u : variant.program().uses) {
+        std::vector<std::int64_t> geometry;
+        for (const auto e : u.geometry) geometry.push_back(values[e]);
+        traced[{u.kind, u.flags, std::move(geometry)}].insert({u.workspace_count, u.choice});
+    }
+}
 
 double median(std::vector<double> v) {
     if (v.empty()) return 0.0;
@@ -70,19 +88,14 @@ int main(int argc, char** argv) {
     }
     std::sort(files.begin(), files.end());
     // the host kinds as the daemon registers them; the library kinds as stand-ins (above), answering with the
-    // trace's (workspace count, choice) for the use's (kind, flags, geometry length)
+    // trace's (workspace count, choice) for the use's (kind, flags, evaluated geometry)
     fb::register_work_use();
     fb::register_topk_use();
-    using UseShape = std::tuple<std::string, std::vector<std::int64_t>, std::size_t>;
-    static std::map<UseShape, std::set<std::pair<std::uint32_t, std::int64_t>>> traced;
     std::set<std::string> kinds;
     for (const auto& path : files) {
         try {
             for (const auto& sv : foxburrow::plan::store::read_file(path).second.variants)
-                for (const auto& u : sv.variant->program().uses) {
-                    traced[{u.kind, u.flags, u.geometry.size()}].insert({u.workspace_count, u.choice});
-                    kinds.insert(u.kind);
-                }
+                for (const auto& u : sv.variant->program().uses) kinds.insert(u.kind);
         } catch (const std::exception&) {
             // (said again where the file is evaluated)
         }
@@ -91,7 +104,8 @@ int main(int argc, char** argv) {
         if (foxburrow::plan::operator_kind_registered(kind)) continue;
         foxburrow::plan::register_operator_kind(kind, [kind](int, std::span<const std::int64_t> geometry,
                                                              std::span<const std::int64_t> flags) {
-            const auto it = traced.find({kind, std::vector<std::int64_t>(flags.begin(), flags.end()), geometry.size()});
+            const auto it = traced.find({kind, std::vector<std::int64_t>(flags.begin(), flags.end()),
+                                         std::vector<std::int64_t>(geometry.begin(), geometry.end())});
             if (it == traced.end() || it->second.size() != 1)
                 throw std::runtime_error("stand-in " + kind + ": no single traced shape for this use");
             const auto [count, choice] = *it->second.begin();
@@ -127,6 +141,12 @@ int main(int argc, char** argv) {
                     auto it = s.begin();
                     std::advance(it, static_cast<std::ptrdiff_t>(std::min(c, s.size() - 1)));
                     bindings.push_back(*it);
+                }
+                try {
+                    stand_in_shapes(*sv.variant, bindings);
+                } catch (const std::exception& e) {
+                    if (refused++ == 0) std::printf("  (variant %zu: %s)\n", vi + 1, e.what());
+                    continue;
                 }
                 for (int r = 0; r < repeat; ++r) {
                     if (flush) flush_caches();

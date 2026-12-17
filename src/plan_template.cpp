@@ -1808,7 +1808,9 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
     // Library operators for the evaluated geometries.
     std::vector<std::shared_ptr<const PreparedUse>> prepared(program_.uses.size());
     std::vector<std::vector<std::size_t>> workspaces(program_.uses.size());
-    if (use_first_.size() != program_.uses.size()) throw std::logic_error("plan: a variant's uses not indexed");
+    if (use_first_.size() != program_.uses.size() || body_allocs_.size() != program_.bodies.size() ||
+        local_ref_.size() != program_.refs.size())
+        throw std::logic_error("plan: a variant not indexed");
     for (std::size_t u = 0; u < program_.uses.size(); ++u) {
         const auto& use = program_.uses[u];
         if (const auto first = use_first_[u]; first != u) {

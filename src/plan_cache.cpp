@@ -796,8 +796,9 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
     if (request.bindings.size() != request.symbols.size())
         throw std::logic_error("plan: " + request.key.op() + " binds " + std::to_string(request.bindings.size()) +
                                " values to " + std::to_string(request.symbols.size()) + " symbols");
-    // (a template answer's own evaluation time, preparation excluded -- what the 2 ms bar judges -- beside the
-    //  stage's whole planning time, which includes operator preparation and any verification trace)
+    // (a template answer's evaluation time -- every variant tried, preparation excluded: the `answered` figure
+    //  the 2 ms bar judges -- beside the stage's whole planning time, which includes operator preparation and
+    //  any verification trace)
     double evaluation_ms = -1;
     const auto log = [&](std::string_view outcome) {
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -1009,7 +1010,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                 ++cache.stats_.evaluations;
                 auto& record = cache.op_records_[timing_key];
                 record.answered.add(ms);
-                evaluation_ms = ms;
+                evaluation_ms = std::max(0.0, ms);
                 if (preparing > 0) record.preparation.add(preparing);
                 // (by phase; the uses' phase without the preparation, which is reported apart)
                 auto phases = r.phase_ms;

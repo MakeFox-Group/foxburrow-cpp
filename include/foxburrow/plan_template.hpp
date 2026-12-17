@@ -217,7 +217,8 @@ public:
     // its allocations; per reference, whether every level is Same (it names the open pass at its depth).
     std::vector<std::uint32_t> body_loops_, loop_start_, body_allocs_;
     std::vector<std::uint8_t> local_ref_;
-    // Builds the derived indexes above (compile and the store's decode; not stored).
+    // Builds the derived indexes above (compile and the store's decode; not stored). Only before the variant is
+    // shared: evaluate reads them from any thread.
     void index();
     const std::vector<std::uint32_t>& body_loops() const noexcept { return body_loops_; }
     const std::vector<std::uint32_t>& loop_start() const noexcept { return loop_start_; }

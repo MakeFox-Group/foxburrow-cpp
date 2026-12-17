@@ -30,6 +30,21 @@
 
 namespace foxburrow {
 
+// The dtype a family's diffusion pipeline computes in: ONE answer for the dispatcher that builds the pipeline and
+// the resource plans that trace it (Z-Image's text plan traced at the configured Half while its pipeline ran
+// bfloat16, so every Z-Image text encode was refused at its first attention, 2026-12-17). Z-Image, Flux2, Anima
+// and MOSS compute in bfloat16; every other family in the configured inference dtype.
+inline c10::ScalarType family_compute_dtype(ModelFamily f, c10::ScalarType configured) {
+    switch (f) {
+        case ModelFamily::ZImage:
+        case ModelFamily::Flux2:
+        case ModelFamily::Anima:
+        case ModelFamily::Moss: return c10::kBFloat16;
+        default: return configured;
+    }
+}
+
+
 // What kind of model is this? Used for subclass dispatch, eviction
 // policy hints, and human-readable status output.
 enum class ModelSubkind : std::uint8_t {

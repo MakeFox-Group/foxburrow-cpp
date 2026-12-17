@@ -8,6 +8,7 @@
 #include "foxburrow/model_type.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/diffusion_text_model.hpp"
+#include "foxburrow/model.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/fbcache.hpp"
 #include <ATen/Context.h>

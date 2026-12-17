@@ -226,7 +226,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
     const auto periods = layers / period;
     run_blocks(nullptr, 0, periods, [&](std::size_t group) {
         const auto first = group * period, global = first + period - 1;
-        run_blocks(nullptr, first, global, layer);
+        if (global > first) run_blocks(nullptr, first, global, layer);   // (no empty repeat)
         layer(global);
     });
     if (periods * period < layers) run_blocks(nullptr, periods * period, layers, layer);

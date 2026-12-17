@@ -142,8 +142,20 @@ Rules for this list (owner, 2026-12-16):
 - [ ] **B5** anima_pipeline.cpp:1730 "the Anima decode's inpaint paste". RESEARCH.
 - [ ] **B6** cosmos_dit.cpp:245 "Anima regional cross-attention". RESEARCH.
 - [ ] **B7** pipeline.cpp:2608 "SDXL full-res inpaint paste-back reads the request's size". RESEARCH.
-- [ ] **B8** sdxl_resource_plan.cpp:289 "a non-contiguous SDXL VAE source". RESEARCH.
-- [ ] **B9** h3_resource_plan.cpp:149 "a non-contiguous H3 input". RESEARCH.
+- [x] **B8** sdxl_resource_plan.cpp:289 "a non-contiguous SDXL VAE source". WRITTEN cd548994 + b2882fd2.
+- [x] **B9** h3_resource_plan.cpp:149 "a non-contiguous H3 input". WRITTEN cd548994 + b2882fd2.
+  RESEARCH (Sources 25): torch.compile meets the same problem for its inputs. ShapeEnv._compute_symbolic_stride
+  (torch/fx/experimental/symbolic_shapes.py, main) walks the strides from the smallest; a stride equal to an
+  inner dimension's size times stride becomes that expression, anything else a fresh symbol (0 and 1 stay
+  constants). DESIGN, one rule for every family: fb::input_layout(t) gives the stride order and, per
+  dimension, either "formula of the next inner dimension" or a constant. PlanRequest::tensor/key_layout key
+  it; fb::meta_input rebuilds the same layout from the symbols (a dense permutation as row-major plus permute,
+  the producer's own way; otherwise empty_strided with formula strides) and checks the strides against the
+  job's tensor. Our constant takes the place of PyTorch's fresh symbol: a foreign stride (a slice's parent
+  extent) is structure of the producer, so it is keyed, and only it is pinned. Also removed by this:
+  PlanRequest::strided_tensor (every stride keyed) and LTX's three "a strided input: the exact tier" paths
+  (connect, DiT context and guide, VAE decode). Verified at the build by an H3 and an SDXL hires job (their
+  templates stay templated: no "exact_only" line).
 - [ ] **B10** h3_resource_plan.cpp:679 "H3 attention profile or window simulation". RESEARCH.
 - [ ] **B11** h3_resource_plan.cpp:687 "H3 VDN attention (an experiment)". With P1's H3 step (E1: the window loop's
   count follows F, a guard once H3's sizes are Dims).
@@ -152,6 +164,9 @@ Rules for this list (owner, 2026-12-16):
   RESEARCH.
 - [ ] **B14** attention_plan.cpp:584 "the math attention backend is planned with plain sizes". RESEARCH.
 - [ ] **B15** attention_plan.cpp:586 "empty attention is planned with plain sizes". RESEARCH.
+- [ ] **B16** (found 12-17) ltx_resource_plan.cpp ltx_image_encode ("the guide encode: one picture, exact"):
+  traced from fb::meta_like with plain sizes and never templated. RESEARCH: whether ltx_encode_guide is on Dims;
+  template it on the picture's sizes.
 
 #### C. The compiler accepts a wrong template silently
 
@@ -2383,6 +2398,9 @@ tier until the failure is understood and fixed.
 23. Meta vs device strides for convolution: https://github.com/reflopai/reflop/issues/123 ; FakeTensor
     memory estimation underestimates: https://arxiv.org/html/2602.17817v2 ;
     https://dev-discuss.pytorch.org/t/how-to-measure-memory-usage-from-your-model-without-running-it/2024
+25. PyTorch ShapeEnv._compute_symbolic_stride (B8/B9: strides as formulas of sizes, or fresh symbols),
+    https://github.com/pytorch/pytorch/blob/main/torch/fx/experimental/symbolic_shapes.py ; symbolic sizes
+    and strides in torch.compile, https://calwoo.github.io/notes/concepts/pytorch-internals/torch-compile/symbolic-shapes/
 24. Tiled upscaling practice (D7): chaiNNer v0.14.0 release notes (auto tile pre-estimated from VRAM),
     https://newreleases.io/project/github/chaiNNer-org/chaiNNer/release/v0.14.0 ; chaiNNer auto_split
     (issue 2715), https://www.github.com/chaiNNer-org/chaiNNer/issues/2715 ; recursive quadrant split with

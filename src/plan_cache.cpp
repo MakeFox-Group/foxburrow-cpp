@@ -131,11 +131,8 @@ void PlanRequest::key_layout(std::string_view name, const at::Tensor& tensor) {
     key.count(n + ".rank", tensor.dim());
     // (how its strides follow from its sizes: fb::meta_input rebuilds the same layout from the same rule)
     const auto layout = fb::input_layout(tensor);
-    key.count(n + ".layout", static_cast<std::int64_t>(layout.kind));
     for (std::size_t d = 0; d < layout.order.size(); ++d)
-        key.count(n + ".order." + std::to_string(d), layout.order[d]);
-    for (std::size_t d = 0; d < layout.strides.size(); ++d)
-        key.count(n + ".stride." + std::to_string(d), layout.strides[d]);
+        key.count(n + ".order." + std::to_string(d), layout.order[d]).count(n + ".stride." + std::to_string(d), layout.fixed[d]);
 }
 
 std::vector<PlanSize> PlanRequest::tensor(std::string_view name, const at::Tensor& tensor,

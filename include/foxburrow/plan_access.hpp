@@ -72,14 +72,16 @@ at::Tensor randn(const Shape& sizes, const at::TensorOptions& options);
 at::Tensor randn(const Shape& sizes, at::Generator generator, const at::TensorOptions& options);
 at::Tensor arange(const Dim& end, const at::TensorOptions& options);
 // How a plan input's strides follow from its sizes (the one rule PlanRequest::tensor keys and meta_input
-// rebuilds). contiguous: row-major. permuted: dense and non-overlapping, row-major in `order` (the dimensions
-// from the largest stride to the smallest; a channels-last picture, a transposed producer's output): its
-// strides are formulas in the sizes. strided: anything else (a slice of a larger producer): `strides` are
-// the key's constants, the sizes stay symbols.
+// rebuilds; PyTorch's ShapeEnv._compute_symbolic_stride does the same for torch.compile). `order` lists the
+// dimensions from the largest stride to the smallest. Walking it from the innermost, a stride that equals the
+// next inner dimension's size times its stride is that formula (fixed = -1); any other stride (the innermost
+// one, a broadcast 0, the outer stride of a slice of a larger producer) is a constant of the key (fixed = it).
+// A contiguous tensor is the identity order with every stride a formula; a channels-last picture or a
+// transposed producer's output is a permuted order; only a foreign stride is pinned, never the others.
 struct InputLayout {
-    enum class Kind { contiguous, permuted, strided } kind = Kind::contiguous;
-    std::vector<std::int64_t> order{};     // permuted
-    std::vector<std::int64_t> strides{};   // strided
+    std::vector<std::int64_t> order{};
+    std::vector<std::int64_t> fixed{};   // per dimension: -1, or the constant stride
+    bool contiguous() const noexcept;
 };
 InputLayout input_layout(const at::Tensor& t);
 // A plan's input: a Meta tensor of `like`'s dtype whose sizes are `sizes` (the job's symbols inside a trace)

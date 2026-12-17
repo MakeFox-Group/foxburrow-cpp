@@ -194,30 +194,28 @@ at::Tensor empty(const Shape& sizes, const at::TensorOptions& options) {
     return at::empty(traced_values(sizes), options);
 }
 
+bool InputLayout::contiguous() const noexcept {
+    for (std::size_t k = 0; k < order.size(); ++k)
+        if (order[k] != static_cast<std::int64_t>(k) || (fixed[k] != -1 && k + 1 != order.size())) return false;
+    return order.empty() || fixed.back() == 1;
+}
+
 InputLayout input_layout(const at::Tensor& t) {
     InputLayout layout;
-    if (t.is_contiguous()) return layout;
     const auto sizes = t.sizes();
     const auto strides = t.strides();
     const auto rank = static_cast<std::int64_t>(sizes.size());
-    std::vector<std::int64_t> order(static_cast<std::size_t>(rank));
-    for (std::int64_t d = 0; d < rank; ++d) order[static_cast<std::size_t>(d)] = d;
-    // (ties, as size-1 dimensions give, keep the dimensions' own order: the rebuilt strides are compared below)
-    std::stable_sort(order.begin(), order.end(),
+    layout.order.resize(static_cast<std::size_t>(rank));
+    for (std::int64_t d = 0; d < rank; ++d) layout.order[static_cast<std::size_t>(d)] = d;
+    // (ties, as size-1 dimensions give, keep the dimensions' own order, as row-major does)
+    std::stable_sort(layout.order.begin(), layout.order.end(),
                      [&](std::int64_t a, std::int64_t b) { return strides[a] > strides[b]; });
-    bool dense = true;
-    std::int64_t running = 1;
+    layout.fixed.assign(static_cast<std::size_t>(rank), -1);
     for (auto k = rank; k-- > 0;) {
-        const auto d = order[static_cast<std::size_t>(k)];
-        dense = dense && strides[d] == running;
-        running *= sizes[d];
-    }
-    if (dense) {
-        layout.kind = InputLayout::Kind::permuted;
-        layout.order = std::move(order);
-    } else {
-        layout.kind = InputLayout::Kind::strided;
-        layout.strides = strides.vec();
+        const auto d = layout.order[static_cast<std::size_t>(k)];
+        const bool formula = k + 1 < rank &&
+            strides[d] == sizes[layout.order[static_cast<std::size_t>(k + 1)]] * strides[layout.order[static_cast<std::size_t>(k + 1)]];
+        if (!formula) layout.fixed[static_cast<std::size_t>(d)] = strides[d];
     }
     return layout;
 }
@@ -227,24 +225,34 @@ at::Tensor meta_input(const at::Tensor& like, const Shape& sizes) {
         throw std::logic_error("plan: a declared input shape does not match the job's tensor");
     const auto options = like.options().device(at::kMeta);
     const auto layout = input_layout(like);
+    if (layout.contiguous()) return empty(sizes, options);
+    const auto rank = layout.order.size();
+    Shape strides(rank, Dim(0));
+    bool dense = true;
+    for (auto k = rank; k-- > 0;) {
+        const auto d = static_cast<std::size_t>(layout.order[k]);
+        if (layout.fixed[d] >= 0) {
+            strides[d] = Dim(layout.fixed[d]);
+            dense = dense && k + 1 == rank && layout.fixed[d] == 1;
+        } else {
+            const auto inner = static_cast<std::size_t>(layout.order[k + 1]);
+            strides[d] = sizes[inner] * strides[inner];
+        }
+    }
     at::Tensor out;
-    switch (layout.kind) {
-    case InputLayout::Kind::contiguous:
-        return empty(sizes, options);
-    case InputLayout::Kind::permuted: {
+    if (dense) {
+        // (a permutation of row-major: made row-major in `order` and permuted back, the producer's own way)
         Shape ordered;
-        std::vector<std::int64_t> inverse(layout.order.size());
-        for (std::size_t k = 0; k < layout.order.size(); ++k) {
+        std::vector<std::int64_t> inverse(rank);
+        for (std::size_t k = 0; k < rank; ++k) {
             ordered.push_back(sizes[static_cast<std::size_t>(layout.order[k])]);
             inverse[static_cast<std::size_t>(layout.order[k])] = static_cast<std::int64_t>(k);
         }
         out = empty(ordered, options).permute(inverse);
-        break;
-    }
-    case InputLayout::Kind::strided:
+    } else {
         stash_all({"aten::empty_strided"}, sizes);
-        out = at::empty_strided(traced_values(sizes), layout.strides, options);
-        break;
+        stash_all({"aten::empty_strided"}, strides);
+        out = at::empty_strided(traced_values(sizes), traced_values(strides), options);
     }
     if (out.strides() != like.strides())
         throw std::logic_error("plan: a rebuilt input's strides do not match the job's tensor");

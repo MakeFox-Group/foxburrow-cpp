@@ -600,7 +600,11 @@ public:
             if (const auto found = per_op.find({op.family, op.op}); found != per_op.end()) {
                 op.keys = found->second.first;
                 op.variants = found->second.second;
+                per_op.erase(found);
             }
+        // (keys held with no evaluation or trace since the start: loaded from the disk store, never asked)
+        for (const auto& [name, counted] : per_op)
+            s.ops.push_back({name.first, name.second, {}, {}, {}, {}, {}, counted.first, counted.second});
         return s;
     }
 

@@ -821,7 +821,8 @@ void index(RuleCall& call) {
 // r, or with no dim the flattened tensor's (numel times r, 1-d). With a tensor of repeats the size is their sum
 // (data): ruled only when output_size gives it. repeat_interleave(repeats) alone (no self) is data: not ruled.
 void repeat_interleave(RuleCall& call) {
-    if (call.input_count() < 2 || !call.is_tensor(0)) throw RuleUnsupported("repeat_interleave of repeats alone");
+    // (the self overloads take 4 arguments, repeats alone 2: an integer at position 1 is output_size there)
+    if (call.input_count() != 4 || !call.is_tensor(0)) throw RuleUnsupported("repeat_interleave of repeats alone");
     const auto& in = call.layout(0).sizes;
     std::optional<Dim> along;   // (the repeated dimension's new size)
     std::optional<std::size_t> d;

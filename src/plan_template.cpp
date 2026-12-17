@@ -454,8 +454,9 @@ private:
     void pin(std::uint32_t loop, std::uint32_t a, std::int64_t made, std::int64_t freed, const char* how) {
         auto& b = bounds_of(loop);
         if (!b.pinned)
-            b.why = "the free of " + maker_of(a) + " (made in pass " + std::to_string(made) + ", freed in pass " +
-                    std::to_string(freed) + "): " + how;
+            b.why = "the free of " + maker_of(a) + " (made in pass " + std::to_string(made) +
+                    (freed < 0 ? std::string(", freed outside the loop") : ", freed in pass " + std::to_string(freed)) +
+                    "): " + how;
         b.pinned = true;
     }
 
@@ -578,7 +579,8 @@ private:
                 same += equal ? 'Y' : 'N';
                 if (!equal && p >= 2 && !parts) parts = p;
             }
-            best.why = std::to_string(n) + " recorded passes, each the same as the one before: " + same;
+            best.why = n < 2 ? std::to_string(n) + " recorded pass(es)"
+                             : std::to_string(n) + " recorded passes, each the same as the one before: " + same;
             if (parts) {
                 const auto& a = tokens[static_cast<std::size_t>(*parts - 1)];
                 const auto& b = tokens[static_cast<std::size_t>(*parts)];
@@ -591,6 +593,7 @@ private:
                     chain.push_back({loop_id, p, ordinal_here});
                     encode(loop.passes[static_cast<std::size_t>(p)], chain, again, &m);
                     chain.pop_back();
+                    if (at >= again.size()) return "its end (" + std::to_string(m.size()) + " records)";
                     std::string what = "its end";
                     std::size_t index = 0;
                     for (std::size_t r = 0; r < m.size() && m[r].first <= at; ++r) { what = m[r].second; index = r; }

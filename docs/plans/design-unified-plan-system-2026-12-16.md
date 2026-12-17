@@ -431,6 +431,14 @@ Rules for this list (owner, 2026-12-16):
   composite). The set has one wave at that size, so it never reached the built plan. Proof that a built
   cohort executes: tools/testset/target_cohort.ini (the 4 cohort-base and 4 cohort-hires jobs), run twice
   back to back; the second run's log must show an execution-fit line owned by "~sdxl-cohort".
+  AUDIT 17 (12-17, Sonnet; 836de25d, dd9b7718, a1e45348, 15798d47), fixed: MEDIUM repeat_interleave's
+  repeats-only overload (2 arguments: an integer at 1 is output_size) took for a self overload: the rule now
+  requires the self overloads' 4 arguments; LOW the seat records' release no longer rests on static order:
+  main's teardown calls release_tagger_seats (after every stage has stopped, before the deferred releases
+  settle); LOW a refusal naming the last record where one pass ends first says "its end"; LOW GET /plan lists
+  ops whose keys are held but were never asked since the start; NITs: "freed outside the loop", one recorded
+  pass. Already fixed before the report: marks collected only for a refusal (c502fe15). Kept: broadcast over
+  one index shape may record a size-1 guard for a derived size (correct; it only makes templates stricter).
 
 #### B. Keys marked exact-only (each a lost template)
 

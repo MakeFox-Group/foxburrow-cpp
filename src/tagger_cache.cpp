@@ -763,7 +763,8 @@ std::mutex seat_mutex;
 // (function-local, made on first use: after CUDA. A record holds its tagger's prepared model through the plan,
 // whose device copy must be freed while the CUDA runtime lives; a namespace-scope map is made before main, so
 // destroyed after the runtime's own teardown, and its model's frees then cannot be fenced: 336 spans
-// quarantined at exit, 12-17. Statics are destroyed in reverse order of construction.)
+// quarantined at exit, 12-17. Statics are destroyed in reverse order of construction. main's teardown empties
+// it first in any case: release_tagger_seats.)
 std::map<int, SeatRecord>& seat_records() {
     static std::map<int, SeatRecord> records;
     return records;
@@ -808,6 +809,15 @@ void raise_seat_plan(StageResourcePlan& into, const StageResourcePlan& grid, int
     });
 }
 }  // namespace
+
+void release_tagger_seats() noexcept {
+    // (moved out under the lock, destroyed after it: a plan's last reference frees device memory)
+    std::map<int, SeatRecord> dropped;
+    {
+        std::lock_guard lock(seat_mutex);
+        dropped.swap(seat_records());
+    }
+}
 
 fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase>& prepared,
     const Gpu& card) {

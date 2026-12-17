@@ -170,6 +170,10 @@ fb::VmmSpace::ExecutionBudget tagger_seat_budget(const std::shared_ptr<ModelBase
 // seat once a load under it has succeeded (load_seated_tagger); null before
 // that, and from when the card sizes its seat again until the next load.
 std::shared_ptr<const StageResourcePlan> tagger_seat_plan(const Gpu& card);
+// Every card's seat record dropped (main's teardown, once every stage has stopped and before the deferred
+// releases settle): the prepared tagger a record holds through its plan is freed while CUDA certainly lives,
+// not left to the order statics are destroyed in.
+void release_tagger_seats() noexcept;
 // Whether the card's last seat was sized for this tagger source (its payload
 // digest): a held seat is kept for a source that has not changed, without
 // sizing it again.

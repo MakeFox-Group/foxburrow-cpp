@@ -48,6 +48,7 @@
 #include "foxburrow/train_autograd.hpp"
 #include "foxburrow/train_state.hpp"
 #include "foxburrow/train_job.hpp"
+#include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/dit_fit_record.hpp"
 #include "foxburrow/lora_bake.hpp"
@@ -2824,6 +2825,8 @@ int main(int argc, char** argv) {
         if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
         external_cleanup_tasks.join();
         quiesce_tasks.join();
+        // (the seat records' prepared taggers, freed now while CUDA lives and before the deferred releases settle)
+        foxburrow::release_tagger_seats();
         native_phase("graph-retirement", "begin");
         foxburrow::CudaGraphSession::settle_retirement();
         native_phase("graph-retirement", "end");

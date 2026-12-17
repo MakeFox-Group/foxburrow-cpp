@@ -314,6 +314,9 @@ public:
     // as fully resident, which is the safe direction (it over-states what dropping
     // it yields rather than under-stating what holding it costs).
     [[nodiscard]] virtual bool streamed() const noexcept { return false; }
+    // The host master a standalone model's plan is traced from (shared_model_plans keys its layout, never its
+    // contents); none for a model without one.
+    [[nodiscard]] virtual std::shared_ptr<const Weights> plan_master() const { return {}; }
 
     // DOES THIS MODEL NEED ONE DEVICE COPY PER LANE?
     //
@@ -715,6 +718,7 @@ public:
         std::lock_guard lk(master_mu_);
         return master_;
     }
+    [[nodiscard]] std::shared_ptr<const Weights> plan_master() const override { return master(); }
     void set_master(std::shared_ptr<const Weights> w) noexcept {
         std::lock_guard lk(master_mu_);
         master_ = std::move(w);

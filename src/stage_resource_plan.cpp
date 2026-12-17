@@ -280,10 +280,14 @@ std::vector<StageResourcePlan> shared_model_plans(std::string_view family, const
     const ModelPlanBuilder& builder, bool memoize) {
     if (!prepared) throw std::logic_error("a standalone model's plan requires its prepared model");
     const auto key = prepared->key();
+    const auto master = prepared->plan_master();
+    if (!master) throw std::logic_error("a standalone model's plan requires its prepared master");
     const auto workspace = fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index());
     plan::PlanRequest request{plan::PlanKey(family, op, card.cuda_index(), workspace)};
     request.memoize = memoize;
-    request.key.digest("model", key.hash.digest.hex());
+    // The master's layout: every builder restores its module from it (its contents, and the model's key, are
+    // the components finish attaches per job). Two checkpoints of one architecture share their plans.
+    request.key.layout("model", plan::layout_of(master));
     std::vector<plan::PlanSize> sizes;
     bool symbols = false;
     for (const auto& size : shape) {

@@ -190,13 +190,31 @@ Rules for this list (owner, 2026-12-16):
     diffusion_qwen3_geometry) is qwen3_geometry.{hpp,cpp}. attach_prepared_lora gained a Meta destination
     (the factors' shapes, so the traced forward runs their operators). Owner 12-17: Z-Image and Flux2 are
     glossed over (they share the traced planner through their one encoder call; no targeted tests).
-  - [ ] **P1e** LTX text encode (ltx_resource_plan.cpp:284 default) is exact: templated with the context
-    tokens T a symbol (§7).
+  - [x] **P1e** LTX text encode (ltx_resource_plan.cpp:284 default) is exact: templated with the context
+    tokens T a symbol (§7). FOUND DONE (12-17 read): 8d1f3b8a templated it (Gemma 3 on Dims, one
+    encode_context for the stage and its plan, each prompt's padded length and real-token count symbols).
   - [ ] **P1f** Content digests where a layout belongs: shared_model_plans keys `digest("model")` (the
     prepared model's content key); the image family keys LoRA factor, master and merge digests. A plan
     depends on layouts, never contents (§5.6): each becomes a layout hash; contents stay only in the
     per-job finish (component keys). Training keeps its per-stage digest (exact tier, §7).
-  - [ ] **P1g** The exact-only paths B1-B15 (section B).
+    RESEARCH (12-17, every digest in a plan key, read): (1) shared_model_plans digest("model") (bgremover,
+    gemma4 vision, text embedder): every builder restores its module from the model's master and nothing
+    else, and the components are already attached in finish. (2) The diffusion text planner and the
+    Anima/MOSS image plans: key_content (layout + content tag) of primary/text encoder/VAE/distill, digests
+    of the LoRA factors, the Anima DiT and MOSS text/DiT masters, the resolved stack signature, the MOSS
+    merge plan, and key_reference's label digest. They exist because those traces write CONTENT-derived
+    component keys (component_representation_hash of a payload) into the cached plans' retained_components.
+    (3) train_stages' per-stage and SDXL commitment digests: training, exact tier by design (§7), kept.
+    DESIGN: components leave the cached plans. Each family has one function that names a plan's components
+    from the job's prepared contents and the plan's structural fields (which components the op holds,
+    streamed, prefetch depth, the VAE-streamed variant): called by the request's finish (and by the
+    training-side callers that take drafts directly). Then each key holds layouts: the master's
+    (plan::layout_of(Weights)), the LoRA factors' (a new layout_of: each record's module, kind, tensor
+    sizes and dtypes, row offset and size; its scale is content), the MOSS merge as whether this stage
+    merges plus the merge plan's device bytes (a number the trace adds, keyed as a count), and a baked
+    DiT master as its role. key_reference's label and the stack signature leave the key (they only named
+    components).
+  - [x] **P1g** The exact-only paths B1-B15 (section B). (B1-B17 done, section B.)
   - [ ] **P1h** The SDXL cohort composite's members as symbols (D4).
 - [ ] **P2** §9 deletions, including the duplication the audit found (recorded in Build progress as OWED):
   lora.cpp's and resource_liveness.hpp's best-fit pools become PoolSimulation; model_cache.cpp's residency

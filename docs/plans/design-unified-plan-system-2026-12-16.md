@@ -618,6 +618,14 @@ Rules for this list (owner, 2026-12-16):
   (Z-Image) DiT (not on Glucose), Flux2, the trainer's previews, the tagger towers (already 0.09 ms).
   TEST (next build): plan_p1, target_steps_eval and h3_vae: evaluation times of the SDXL denoise, the text
   encoders (Anima, MOSS, LTX, CLIP) and the DiTs; 0 discards.
+  AUDIT 27 (f82fa30d): HIGH fixed (the build caught it too): MOSS's local lambda named run_blocks
+  shadowed the function (renamed run_range). MEDIUM fixed: stacks missed by the first sweep now run through
+  run_blocks: the Qwen3.5 text encoder (MOSS's), the MOSS text embedder, the H3 VAE's down levels and its
+  decoder transformer, both Hydra 3.5 stacks, JTP-3's blocks and BiRefNet's Swin stages. Left flat after
+  the second sweep: H3's streamed DiT loop (breaks after block 0), Flux2's DiT and VAE and the S3 DiT (no
+  family on templates), the trainer's previews. Noted: a streamed stack's last `lookahead` passes issue
+  no prefetch, so a depth over 4 (the tail's limit) compiles that stack exact; the replay's inline six
+  levels hold today's deepest nesting (steps > UNet blocks > transformer blocks > chunks).
 
 #### B. Keys marked exact-only (each a lost template)
 

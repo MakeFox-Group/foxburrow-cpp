@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/hydra35.hpp"
 
@@ -140,8 +141,8 @@ torch::Tensor Hydra35PoolImpl::forward(const torch::Tensor& x,
 
     h = h + ff->forward(h);
 
-    for (std::size_t i = 0; i < mid_blocks->size(); ++i)
-        h = mid_blocks[i]->as<Hydra35MidBlockImpl>()->forward(h, k, v, mask_opt);
+    run_blocks(nullptr, 0, mid_blocks->size(),
+               [&](std::size_t i) { h = mid_blocks[i]->as<Hydra35MidBlockImpl>()->forward(h, k, v, mask_opt); });
 
     return h;   // [B, C, attn_dim]
 }
@@ -180,8 +181,8 @@ torch::Tensor Hydra35Impl::forward(const torch::Tensor& patches,
 {
     auto x = embeds->forward(patches, patch_coord, grid_h, grid_w);
     auto attn_mask = patch_valid.unsqueeze(1).unsqueeze(2);
-    for (std::size_t i = 0; i < blocks->size(); ++i)
-        x = blocks[i]->as<NaFlexBlockImpl>()->forward(x, attn_mask);
+    run_blocks(nullptr, 0, blocks->size(),
+               [&](std::size_t i) { x = blocks[i]->as<NaFlexBlockImpl>()->forward(x, attn_mask); });
     x = norm->forward(x);
     auto pooled = attn_pool->forward(x, attn_mask);   // [B, C, attn_dim]
     return head->forward(pooled);                     // [B, C] logits

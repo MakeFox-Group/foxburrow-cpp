@@ -1,4 +1,5 @@
 #include "foxburrow/weights.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/reduction_plan.hpp"
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/attention_plan.hpp"
@@ -268,7 +269,7 @@ void H3VaeDownLevelImpl::reset() {
 
 torch::Tensor H3VaeDownLevelImpl::forward(const torch::Tensor& x_in) {
     auto x = x_in;
-    for (auto& b : blocks_) x = b->forward(x);
+    run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t i) { x = blocks_[i]->forward(x); });
     if (!downsample) return x;
     // The strided conv has NO spatial padding, so an odd-sized bottom/right edge
     // would be dropped; the reference reflect-pads one row and column first.
@@ -497,7 +498,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z_raw) {
     auto rope = minimax_h3_vae_rope(T, H, W, suffix, rope_dim, cfg_.rope_theta,
                                     z.device(), h.scalar_type());
 
-    for (auto& b : blocks_) h = b->forward(h, rope);
+    run_blocks(nullptr, 0, blocks_.size(), [&](std::size_t i) { h = blocks_[i]->forward(h, rope); });
 
     auto out = proj_out->forward(layer_norm_affine(h, norm_out_w, norm_out_b, cfg_.eps));
     out = fb::narrow(out, 1, 0, patches);   // drop the 5 non-pixel rows

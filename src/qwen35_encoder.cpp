@@ -8,6 +8,7 @@
 // a causal mask.
 
 #include "foxburrow/rope_ops.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/qwen35_encoder.hpp"
 #include "foxburrow/plan_access.hpp"
 
@@ -236,7 +237,8 @@ torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, con
         sine = transfer_prepared_tensor(host_sin, device).to(dtype);
     }
 
-    for (std::size_t index = 0; index < layers->size(); ++index) {
+    // (the layer stack: one plan repeat, run_blocks)
+    run_blocks(nullptr, 0, layers->size(), [&](std::size_t index) {
         auto layer = layers->ptr<Qwen35LayerImpl>(index);
         auto h = rms_one_plus(x, layer->input_layernorm->weight, config.eps);
         torch::Tensor update;
@@ -277,7 +279,7 @@ torch::Tensor Qwen35TextEncoderImpl::encode(const std::vector<int64_t>& ids, con
         h = rms_one_plus(x, layer->post_attention_layernorm->weight, config.eps);
         auto& mlp = layer->mlp;
         x = x + mlp->down_proj->forward(torch::silu(mlp->gate_proj->forward(h)) * mlp->up_proj->forward(h));
-    }
+    });
     return rms_one_plus(x, norm->weight, config.eps).unsqueeze(0);
 }
 

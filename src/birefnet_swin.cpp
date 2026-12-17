@@ -1,4 +1,5 @@
 #include "foxburrow/birefnet_swin.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/plan_access.hpp"
 
 #include <cmath>
@@ -272,10 +273,11 @@ BasicLayerImpl::Out BasicLayerImpl::forward(const torch::Tensor& x_in, int H, in
                                  x_in.device(), x_in.scalar_type());
 
     auto x = x_in;
-    for (std::size_t i = 0; i < blocks->size(); ++i) {
+    // (the blocks: one plan repeat, run_blocks)
+    run_blocks(nullptr, 0, blocks->size(), [&](std::size_t i) {
         auto* blk = blocks[i]->as<SwinBlockImpl>();
         x = blk->forward(x, mask, H, W);
-    }
+    });
     Out o;
     o.x_out = x; o.H = H; o.W = W;
     if (downsample) {

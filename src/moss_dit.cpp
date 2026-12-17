@@ -316,7 +316,8 @@ MossTextTokens MossDiTImpl::embed_text(const torch::Tensor& context, const torch
     std::optional<torch::Tensor> mask;
     if (emphasis.defined()) mask = fb::reshape(emphasis.to(states.device(), torch::kFloat32), {1, 1, 1, length});
     auto x = run_linear(text_embedder->proj, states.to(dtype));
-    for (std::size_t i = 0; i < text_embedder->blocks->size(); ++i) {
+    // (the blocks: one plan repeat, run_blocks)
+    run_blocks(nullptr, 0, text_embedder->blocks->size(), [&](std::size_t i) {
         auto block = text_embedder->blocks->ptr<MossTextBlockImpl>(i);
         auto y = fused::rms_norm_w_fused(x, block->norm1->weight, kNormEps);
         auto qkv = run_linear(block->qkv, y);
@@ -326,7 +327,7 @@ MossTextTokens MossDiTImpl::embed_text(const torch::Tensor& context, const torch
         x = x + run_linear(block->proj, merge_heads(attended));
         y = fused::rms_norm_w_fused(x, block->norm2->weight, kNormEps);
         x = x + run_linear(block->ffn_down, situ_split(run_linear(block->ffn_up, y), run_linear(block->ffn_gate, y)));
-    }
+    });
     MossTextTokens out;
     out.tokens = x.contiguous();
     if (emphasis.defined()) out.bias = emphasis.to(states.device(), torch::kFloat32).contiguous();

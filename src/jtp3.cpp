@@ -1,4 +1,5 @@
 #include "foxburrow/attention_plan.hpp"
+#include "foxburrow/block_prefetcher.hpp"   // run_blocks: the layer stack as a plan repeat
 #include "foxburrow/shape_module_construction.hpp"
 #include "foxburrow/jtp3.hpp"
 
@@ -287,9 +288,10 @@ torch::Tensor NaFlexViTHydraImpl::forward(const torch::Tensor& patches,
     // Build attention mask [B, 1, 1, S]
     auto attn_mask = patch_valid.unsqueeze(1).unsqueeze(2);
 
-    for (std::size_t i = 0; i < blocks->size(); ++i) {
+    // (the blocks: one plan repeat, run_blocks)
+    run_blocks(nullptr, 0, blocks->size(), [&](std::size_t i) {
         x = blocks[i]->as<NaFlexBlockImpl>()->forward(x, attn_mask);
-    }
+    });
     x = norm->forward(x);
     auto pooled = attn_pool->forward(x, attn_mask);   // [B, n_classes, 1]
     return pooled.flatten(/*start_dim=*/-2);          // [B, n_classes]

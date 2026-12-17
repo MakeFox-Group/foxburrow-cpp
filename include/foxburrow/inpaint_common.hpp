@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/plan_dim.hpp"
+
 #include <torch/torch.h>
 
 namespace foxburrow {
@@ -86,5 +88,18 @@ torch::Tensor apply_inpaint_blend(const torch::Tensor& denoised,
 // test for every family's preparation, decode and planner.
 struct GenerateParams;
 bool inpaint_only_masked(const GenerateParams& req);
+
+// The "only masked" box in the canvas the decode pastes into (its left and top edge, its height and width).
+// A plan's trace gives symbols (the box follows the mask's content, so a template serves every box); a run
+// gives the prepared box's numbers.
+struct InpaintBox { plan::Dim x1, y1, height, width; };
+InpaintBox inpaint_box(int x1, int y1, int x2, int y2);
+// The full-res paste-back (Forge apply_overlay; the one copy for SDXL, MOSS and Anima): `decoded` resized to the
+// box (bicubic, clamped to [lo, hi]) and copied into a clone of `original` at the box.
+torch::Tensor paste_inpaint_box(const torch::Tensor& original, const torch::Tensor& decoded, const InpaintBox& box,
+                                double lo, double hi);
+// The overlay composite: `original` where the overlay is 0, `image` where it is 1.
+torch::Tensor blend_inpaint_overlay(const torch::Tensor& original, const torch::Tensor& image,
+                                    const torch::Tensor& overlay);
 
 }  // namespace foxburrow

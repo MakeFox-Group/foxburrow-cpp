@@ -89,37 +89,39 @@ torch::Tensor mask_feather_cpu(const torch::Tensor& m, double sigma) {
 torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
     if (m.device().is_cpu()) return mask_feather_cpu(m, sigma);
     if (sigma <= 0.0) return m;
-    namespace F = torch::nn::functional;
-    const int64_t H = m.size(2), W = m.size(3), C = m.size(1);
-    int ds = 1;
+    // (on Dims: a plan's trace follows the mask's size; each size decision below is a guard)
+    const auto H = fb::dim(m, 2), W = fb::dim(m, 3);
+    const auto C = fb::raw_size(m, 1);   // (the channels: structure, 1 for a mask)
+    std::int64_t ds = 1;
     double s = sigma;
-    while (s > 16.0 && (H / (ds * 2)) >= 8 && (W / (ds * 2)) >= 8) { ds *= 2; s /= 2.0; }
+    while (s > 16.0 && plan::floordiv(H, ds * 2) >= plan::Dim(8) && plan::floordiv(W, ds * 2) >= plan::Dim(8)) {
+        ds *= 2;
+        s /= 2.0;
+    }
     auto mf = m.to(torch::kFloat32);
     if (ds > 1) mf = area_downsample(mf, ds);
-    // reflect-pad requires r < dim; clamp the radius to the (downsampled) extent
-    // so a large radius on a small/narrow tensor can't crash reflection_pad2d
-    // (was: HTTP 500 on a 640-wide fill=0 inpaint).
-    const int64_t Hd = mf.size(2), Wd = mf.size(3);
-    int r = static_cast<int>(2.5 * s + 0.5);
-    r = std::min<int>(r, static_cast<int>(std::min(Hd, Wd)) - 1);
+    const auto Hd = fb::dim(mf, 2), Wd = fb::dim(mf, 3);
+    auto r = static_cast<std::int64_t>(2.5 * s + 0.5);
+    // (a mask narrower than the kernel: the radius is its size, a value pinned by its guard)
+    if (plan::Dim(r) > plan::min(Hd, Wd) - plan::Dim(1)) r = (plan::min(Hd, Wd) - plan::Dim(1)).value();
     if (r < 1) {   // too small to blur — return (upsampled) as-is
         if (ds > 1)
             mf = fb::interpolate(mf, {H, W}, "bilinear");
         return mf.to(m.dtype());
     }
-    const int k = 2 * r + 1;
+    const auto k = 2 * r + 1;
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(m.device());
     auto idx = torch::arange(-r, r + 1, opt);
     auto g = torch::exp(-(idx * idx) / (2.0 * s * s));
     g = g / g.sum();
     auto wx = g.view({1, 1, 1, k}).expand({C, 1, 1, k}).contiguous();
     auto wy = g.view({1, 1, k, 1}).expand({C, 1, k, 1}).contiguous();
-    auto xpad = F::pad(mf, F::PadFuncOptions({r, r, 0, 0}).mode(torch::kReflect));
+    auto xpad = fb::pad(mf, {r, r, 0, 0}, "reflect");
     auto bx = torch::conv2d(xpad, wx, /*bias=*/torch::Tensor{},
                             /*stride=*/at::IntArrayRef{1, 1},
                             /*padding=*/at::IntArrayRef{0, 0},
                             /*dilation=*/at::IntArrayRef{1, 1}, /*groups=*/C);
-    auto ypad = F::pad(bx, F::PadFuncOptions({0, 0, r, r}).mode(torch::kReflect));
+    auto ypad = fb::pad(bx, {0, 0, r, r}, "reflect");
     auto by = torch::conv2d(ypad, wy, /*bias=*/torch::Tensor{},
                             /*stride=*/at::IntArrayRef{1, 1},
                             /*padding=*/at::IntArrayRef{0, 0},
@@ -128,6 +130,21 @@ torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
         by = fb::interpolate(by, {H, W}, "bilinear");
     }
     return by.to(m.dtype());
+}
+
+InpaintBox inpaint_box(int x1, int y1, int x2, int y2) { return {x1, y1, y2 - y1, x2 - x1}; }
+
+torch::Tensor paste_inpaint_box(const torch::Tensor& original, const torch::Tensor& decoded, const InpaintBox& box,
+                                double lo, double hi) {
+    auto patch = fb::interpolate(decoded, {box.height, box.width}, "bicubic").clamp(lo, hi);
+    auto pasted = original.clone();
+    fb::slice(fb::slice(pasted, 2, box.y1, box.y1 + box.height), 3, box.x1, box.x1 + box.width).copy_(patch);
+    return pasted;
+}
+
+torch::Tensor blend_inpaint_overlay(const torch::Tensor& original, const torch::Tensor& image,
+                                    const torch::Tensor& overlay) {
+    return original * (1.0 - overlay) + image * overlay;
 }
 
 
@@ -190,7 +207,6 @@ void expand_region(int& x1, int& y1, int& x2, int& y2,
 torch::Tensor masking_fill(const torch::Tensor& img01,
                            const torch::Tensor& mask01,
                            bool clamp01) {
-    namespace F = torch::nn::functional;
     auto img   = img01.to(torch::kFloat32);
     auto known = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);  // 1=keep
     const double eps = 1e-6;
@@ -202,10 +218,11 @@ torch::Tensor masking_fill(const torch::Tensor& img01,
     std::vector<torch::Tensor> pim{ img * known }, pw{ known };
     // Pool down to ~1px so the coarsest level is fully covered even for a large
     // centred hole (stopping early left the hole centre at zero coverage → black).
-    while (pim.back().size(2) > 1 && pim.back().size(3) > 1) {
-        auto opt = F::AvgPool2dFuncOptions(2).stride(2);
-        pim.push_back(F::avg_pool2d(pim.back(), opt));
-        pw.push_back(F::avg_pool2d(pw.back(), opt));
+    // (the pyramid's depth follows the picture's size: each level's test is a guard)
+    while (fb::dim(pim.back(), 2) > plan::Dim(1) && fb::dim(pim.back(), 3) > plan::Dim(1)) {
+        // (F::avg_pool2d(2)'s own call: kernel 2, stride 2, no padding, floor, padding counted, no divisor)
+        pim.push_back(torch::avg_pool2d(pim.back(), {2, 2}, {2, 2}));
+        pw.push_back(torch::avg_pool2d(pw.back(), {2, 2}, {2, 2}));
     }
     torch::Tensor up = pim.back() / (pw.back() + eps);          // coarsest normalized estimate
     for (int i = static_cast<int>(pim.size()) - 2; i >= 0; --i) {

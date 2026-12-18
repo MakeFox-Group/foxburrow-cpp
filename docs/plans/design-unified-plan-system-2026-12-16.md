@@ -582,7 +582,12 @@ Rules for this list (owner, 2026-12-16):
   removed, or 1 with keepdim; no dim with keepdim keeps the rank as ones, as ATen's meta function
   resize_reduction does over every dim). Verify with the next targeted run.
   VERIFIED (12-17): rounds 5-26 template SDXL text_encode (round 26: 14 text encodes, 0 "served by exact traces" lines).
-- [ ] **A4** (same run) Evaluation time, first reading from GET /api/v1/plan (Remaining work 2): SDXL
+- [x] **A4** (CLOSED 12-17 by the owner's ruling: "when did we set 2ms as the bar??? Work on completing the
+  larger items and the entire plan before nitpicking speed." The 2 ms bar was this design's own number, never an
+  owner requirement. Measured to the end below (round 36: the remaining live cost is the idle core's clock, the
+  uclamp option recorded); speed work resumes only after the plan is complete and only if the owner asks. The
+  defects the measurements found were fixed: the periodic settle (DPM++ 2M replayed every step), UniPC's head,
+  the escape tail.) (same run) Evaluation time, first reading from GET /api/v1/plan (Remaining work 2): SDXL
   denoise_base 13 answers p50 117 ms / p99 119 ms; denoise_hires p50 2.1 / p99 60 ms; vae_decode 314
   answers p50 0.56 / p99 75 ms; tagger 5,040 p50 0.12 / p99 0.15 ms. Every targeted job is a new size, so
   most evaluations prepare their operators for a new geometry (counted by design); the denoise's 117 ms

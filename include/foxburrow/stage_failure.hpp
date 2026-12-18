@@ -33,7 +33,8 @@ bool work_withdrawn(const Stage& stage);
 // no retry, no torch, no requeue, no failure recorded. CardFault: the card itself faulted, which the next
 // job must not inherit: the card-health path still runs, the job's does not.
 enum class WithdrawnFailure { NotWithdrawn, Cancel, CardFault };
-WithdrawnFailure withdrawn_failure(const Stage* work, const std::string& what);
+// (Read from the failure's first line, its own; a dead card and a sticky fault from all of the text.)
+WithdrawnFailure withdrawn_failure(const Stage* work, const std::string& what_text);
 
 // "Cancelled" or "Failed": how withdrawn work was withdrawn (a composite's: its first member's), for the log.
 const char* withdrawn_state(const Stage& stage);

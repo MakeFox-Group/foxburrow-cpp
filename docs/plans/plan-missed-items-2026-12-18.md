@@ -632,6 +632,16 @@ Bot, embedding removal (2762d583), with Tier 5.4:
   the earlier wait as a claim does (one reader; REST is the same LAN-bound door, and tests set a budget by
   it). The composite-rollback finding (a composite's set_state throwing) cannot occur now: nothing in
   set_state throws.
+- 1.2 audit fixes RE-AUDITED 12-18 (3702f5b8, 85b1dc9b): no compile error found, no HIGH or MEDIUM. Six LOW,
+  all FIXED in "Wait-clock re-audit": a dead card or sticky fault named below a wrapper's first line was
+  taken as a plain cancel (those two are read from the whole text again); the priority-hold loop did not
+  use the cohort's owner the pass order uses (one `stage_owner`); progress frames carried `waited_ms`
+  without `served_ms` (both now, through frame_for's own arguments); a prep's cancel signal arriving
+  between the job's end and its stages' marking was logged as a failure (a cancel signal whose job has
+  ended is the withdrawal); tests added for the year clamp, the freeze, and a rollback told before its
+  claim beside a running stage; `clear_input_cache` is noexcept (it runs inside a catch). KEPT, the
+  design's own: while two transitions are in flight in the other order the job can read as waiting for
+  the microseconds between the two calls; the sums are exact once both have arrived.
 - 1.1 AUDITED 12-18 (Sonnet): no compile error, no hold destroyed under the claim lock, no earmark leak
   found. All findings FIXED in the commit "Encode-hold audit": F1 the encoder check never configured the
   pool nor sealed the budget (it does both now, and waits only for a busy session); F2 a job's end let a

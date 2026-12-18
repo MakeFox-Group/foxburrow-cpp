@@ -2488,7 +2488,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     std::set<int> priority_held;
     for (const auto& item : pending) {
         auto stage = item.stage;
-        auto owner = wq.get_job_for_stage(stage->id());
+        auto owner = stage_owner(*stage);
         const bool priority = owner && owner->priority();
         if (!priority && !priority_held.empty() && priority_held.size() >= runners_.size()) continue;
         const auto pooled_item = ready_pool_.get(stage->id());
@@ -3251,12 +3251,17 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s,
         // on what the withdrawal took from under it) is not a failure: a prep touches no card, so there is
         // no card fault to tell apart. Said as what it is; the stage is terminal already. (A cancel signal
         // from a prep whose job is NOT withdrawn is a failure like any other: the stage is failed below.)
-        if (withdrawn_failure(s.get(), e.what()) != WithdrawnFailure::NotWithdrawn) {
-            const bool cancel_signal = dynamic_cast<const CancelledSignal*>(&e) != nullptr;
-            std::string how = withdrawn_state(*s);
-            if (how == "Failed")
-                if (const auto job = wq.get_job_for_stage(s->id()))
-                    how += ": " + failure_head(job->terminal_snapshot().error);
+        // The queue ends the job before it marks the job's stages (work_queue.cpp cancel), and the prep's
+        // cancel poll is not under the queue's lock: a cancel signal whose job has ended is the withdrawal
+        // too, though this stage is not marked yet.
+        const bool cancel_signal = dynamic_cast<const CancelledSignal*>(&e) != nullptr;
+        const auto job = wq.get_job_for_stage(s->id());
+        const bool marked = withdrawn_failure(s.get(), e.what()) != WithdrawnFailure::NotWithdrawn;
+        if (marked || (cancel_signal && job && terminal_job(job))) {
+            std::string how = marked ? withdrawn_state(*s)
+                                     : std::string(job->state() == JobState::Cancelled ? "Cancelled" : "Failed");
+            if (how == "Failed" && job)
+                how += ": " + failure_head(job->terminal_snapshot().error);
             spdlog::info("[prep] stage {} ({}, job {}) ended: its job was withdrawn ({}){}", s->id(), s->op_tag(),
                          s->job_id(), how,
                          cancel_signal ? std::string{} : " with \"" + failure_head(e.what()) + "\"");

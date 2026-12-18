@@ -363,7 +363,7 @@ public:
         std::lock_guard lk(oom_mu_);
         oom_devices_.insert(cuda_index);
     }
-    void clear_input_cache();   // release cached inputs — runner calls this on success
+    void clear_input_cache() noexcept;   // release cached inputs — runner calls this on success
     // Snapshot actual bus/cache storage without consuming it. Retains storage
     // across the admission transaction; retry cache entries override bus inputs.
     virtual std::vector<torch::Tensor> retained_inputs(const StageBus& bus) const;

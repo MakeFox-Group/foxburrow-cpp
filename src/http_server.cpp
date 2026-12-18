@@ -8507,8 +8507,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         if (!stage.empty())     f["stage"]     = stage;
         if (progress_pct >= 0)  f["progress_pct"] = progress_pct;
-        // Terminal frames only: what this attempt waited here and how long it was served (JobWaitClock; the
-        // [rtt] line's waited= and served=). Absent when not measured.
+        // What this attempt waited here and how long it was served (JobWaitClock; the [rtt] line's waited=
+        // and served=): on every terminal frame, and so far on a sampling stage's and a training run's
+        // progress frames. Absent when not measured.
         if (waited_ms >= 0.0)   f["waited_ms"] = static_cast<std::int64_t>(waited_ms);
         if (served_ms >= 0.0)   f["served_ms"] = static_cast<std::int64_t>(served_ms);
         // Kind-specific fields (a training job's step, epoch, loss, ...).
@@ -8612,11 +8613,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
                 extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
         }
-        extra["waited_ms"] = waited_here_ms(*j);
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running", ev.gpu_index,
                       foxburrow::to_string(foxburrow::stage_kind_from_op_tag(ev.op_tag)), percent,
-                      -1.0, -1.0, extra));
+                      static_cast<double>(waited_here_ms(*j)), static_cast<double>(served_here_ms(*j)), extra));
     });
     // TrainProgress → a `running` job_event carrying where the training is:
     // step, total_steps, epoch, loss, loss_ema, lr, samples_per_s. The bar is
@@ -8639,12 +8639,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             if (const auto epoch = highest_claim_epoch_locked(ev.job_id))
                 extra["attempt_epoch"] = {{"gen", epoch->gen}, {"seq", epoch->seq}};
         }
-        extra["waited_ms"] = waited_here_ms(*j);
         const int percent = ev.total_steps > 0
             ? static_cast<int>(std::min<std::int64_t>(99, ev.step * 100 / ev.total_steps)) : -1;
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, std::string(foxburrow::to_string(j->kind())), "running", "running",
-                      ev.gpu_index, foxburrow::to_string(StageKind::TRAIN), percent, -1.0, -1.0, extra));
+                      ev.gpu_index, foxburrow::to_string(StageKind::TRAIN), percent,
+                      static_cast<double>(waited_here_ms(*j)), static_cast<double>(served_here_ms(*j)), extra));
     });
     // TrainPreview → a `train_preview` frame to the submitting session,
     // immediately followed by the PNG as one binary frame (the same pairing

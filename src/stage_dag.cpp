@@ -143,7 +143,7 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
     return result;
 }
 
-void Stage::clear_input_cache() {
+void Stage::clear_input_cache() noexcept {
     // Swap out under the lock and destruct OUTSIDE it, so cudaFree never runs
     // while a peer thread is blocked on cache_mu_.
     std::unordered_map<int, torch::Tensor> dead;

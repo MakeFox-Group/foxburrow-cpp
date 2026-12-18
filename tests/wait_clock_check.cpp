@@ -5,6 +5,7 @@
 #include "foxburrow/stage.hpp"
 #include "foxburrow/stage_failure.hpp"
 
+#include <limits>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -114,6 +115,28 @@ void clock_checks() {
         m.move(600, X, StageState::Cancelled);
         m.move(600, A, X);
         m.expect("a cancel told before its start", 2000, 500, 100);
+    }
+    {   // (k) a rollback told before its claim while another stage of the job runs: the job is served
+        // again once both have arrived (no time passes between the two calls)
+        Line l;
+        l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.move(100, R, A); l.move(100, A, X);
+        l.move(200, P, R);
+        l.move(300, A, R);
+        l.move(300, R, A);
+        l.expect("a rollback told before its claim beside a running stage", 1000, 100, 900);
+        // (l) an earlier wait from the wire is held to a year
+        Line w;
+        w.clock.set_waited_before(ms(std::numeric_limits<std::int64_t>::max()));
+        w.move(0, P, R); w.clock.admitted(w.at(0));
+        require(w.clock.waited(w.at(0)) == std::chrono::hours(24 * 365), "an earlier wait is not held to a year");
+        // (m) nothing is counted after the freeze
+        Line f;
+        f.move(0, P, R); f.clock.admitted(f.at(0));
+        f.move(1000, R, A); f.move(1000, A, X);
+        f.clock.freeze(f.at(3000));
+        f.move(4000, X, D);
+        f.expect("after the freeze", 9000, 1000, 2000);
     }
     {   // (j) the budget is said spent once
         Line l;

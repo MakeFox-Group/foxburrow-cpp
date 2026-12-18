@@ -935,7 +935,7 @@ void check_step_loops() {
         Traced out;
         plan::PlanTrace trace("steps:" + name, 64, false);
         const auto n = trace.declare({"n", 8, 64}, 32);
-        const auto count = trace.declare({"steps", 1, 128}, steps);   // (from one step: the loops are asked from their floor)
+        const auto count = trace.declare({"steps", 2, 128}, steps);   // (a symbol's floor, S3: one step is a key field, PlanRequest::size)
         foxburrow::StageResourcePlan plan;
         std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
         {
@@ -1078,7 +1078,7 @@ void check_step_loops() {
             constexpr std::int64_t kLeastRequired = 8;
             std::int64_t least = 40;
             for (const auto& loop : compiled.variant->program().loops)
-                if (loop.name == "sampler_steps") least = std::max<std::int64_t>(1, std::min(least, loop.count_lo));
+                if (loop.name == "sampler_steps") least = std::max<std::int64_t>(2, std::min(least, loop.count_lo));
             std::vector<std::int64_t> counts;
             for (auto c = least; c <= 48; ++c) counts.push_back(c);
             counts.push_back(80);
@@ -1279,7 +1279,7 @@ void check_chunk_loops() {
     const auto trace_at = [](const std::string& name, Made shape, std::int64_t rows_value) {
         Traced out;
         plan::PlanTrace trace("chunks:" + name, 64, false);
-        const auto rows = trace.declare({"rows", 1, 4096}, rows_value);
+        const auto rows = trace.declare({"rows", 2, 4096}, rows_value);
         foxburrow::StageResourcePlan plan;
         std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
         {

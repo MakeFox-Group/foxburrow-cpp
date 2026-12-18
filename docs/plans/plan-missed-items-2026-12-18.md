@@ -1,0 +1,78 @@
+# Missed items: the plan (started 2026-12-18)
+
+**This design includes searching every part of the code (engine and bot) for duplicates of what each item
+touches, and correcting every case found, not only the files being edited.** The search is repeated for each
+item before its code is written, and its findings are recorded under that item.
+
+Source list: `~/claude-fable/missed-items-2026-12-18.md` (transcript review 12-10 to 12-18, 49 verified items
+plus unverified and owner-pending ones). The owner and I go through that list one item at a time; each item's
+agreed result is written here as it is settled. Nothing is built until the owner is satisfied with the plan
+for every item. Status of each item: DISCUSSING, SETTLED (plan agreed, checks owed listed), or DONE.
+
+## Item 3 (list D.24): a LoRA that is not hashed and ready does not exist
+
+Status: SETTLED 2026-12-18 (owner), two checks owed before the code is written (below).
+
+### What is wrong today
+- `src/dispatcher.cpp:1147-1158` (and the same pattern at `:1701`): a job naming a LoRA whose registry entry
+  is Pending, Hashing or `classification_stale` makes the dispatcher wait up to two minutes
+  (`ModelRegistry::await_ready`), then fail the job with "SDXL lora is not ready or compatible". A wait after
+  acceptance, and a failure of an accepted job for the burrow's own backlog.
+- "Not ready" is not training or downloading. The file is on the burrow's disk and the burrow has not
+  finished its own intake: the sha256 and header read (Pending, Hashing), or a re-read by this build's
+  classifier of an entry an older build classified (`classification_stale`).
+- The same error text also covers a ready LoRA of another model family, which is a different, permanent refusal.
+- The bot picks a burrow by the LoRA hashes the burrow advertises. `include/foxburrow/model_registry.hpp:247`
+  says a stale entry stays advertised as Ready (to be confirmed in the advertisement code: check 2).
+
+### The rule (owner)
+A LoRA that is not hashed and ready is, to everything outside the burrow's own intake work, a LoRA that does
+not exist. The user never learns what "ready" means.
+
+### Burrow
+1. A job naming a LoRA that is not hashed and ready is rejected at intake, at once, with the SAME rejection
+   as a job naming a LoRA the burrow has never seen. No new reason type; the job-event format is unchanged.
+2. On that rejection the burrow moves the file to the front of its hashing queue (`ModelRegistry::prioritize`),
+   silently.
+3. No wait anywhere: the dispatcher's `await_ready` calls for LoRAs are removed.
+4. The burrow advertises as available only LoRAs that are hashed and ready. An entry waiting for a re-read
+   (`classification_stale`) is not ready and is not advertised until it is done.
+5. "On disk, not hashed" is reported separately, only for the places that ask exactly that (install, sync,
+   copy-to-burrow checks).
+6. No failed state is tracked for the bot: a file that never hashes is never ready and never gets work.
+7. A ready LoRA of the wrong model family keeps a refusal of its own, apart from "unknown LoRA".
+
+### Bot
+1. "Available" means hashed and ready on at least one online burrow. ONE function answers it, and every place
+   that reads a burrow's LoRA list goes through it: job assignment, request acceptance, the LoRA lists and
+   search, the web pages, the chatbot's tools, the trainer's "your LoRA is ready" step. (Duplication search:
+   every reader of `FoxBurrowWorker` LoRA sets and of `FoxLORAs` availability is found and converted.)
+2. The few places that mean "is the file there" ask that question by name.
+3. A request naming a LoRA no burrow has ready is refused at request time exactly as an unknown LoRA is: the
+   same text, no job made, nothing charged, no new strings.
+4. A LoRA no burrow has ready is absent from lists, search, web pages and the chatbot's tools.
+5. The bot never holds a job waiting for a LoRA.
+6. The bot never strips a LoRA from a request (standing rule): the request is refused, not altered.
+
+### The race: accepted while ready, not ready when it reaches the burrow
+(A burrow restarted on a new build, or a file replaced on disk.) The burrow rejects it as an unknown LoRA and
+the bot handles that as it does today. Owed: read what the bot does with that rejection now (another burrow
+that has the LoRA, or the job failed) and report it; if it fails the job without a refund, or without trying
+a burrow that has the LoRA ready, that is fixed here.
+
+### Checks owed before this item's code
+1. How long the re-read after a deploy takes on the full library, per burrow. During it those LoRAs do not
+   exist for users; if it is more than a minute or two, the burrow finishes it before going online.
+2. Whether a burrow restarted on a new build still advertises its not-yet-re-read LoRAs today
+   (`model_registry.hpp:247` says so). It decides how much of this is a behaviour change.
+3. That every LoRA directory's files are named by their hash (private and freshly trained ones included),
+   for the "on disk, not hashed" report of Burrow 5.
+4. Web research (owner rule: before any recommendation is final): how other serving systems gate work on
+   artifact readiness (advertise-when-verified), cited here.
+
+### Open with the owner
+- Checkpoints: the same dispatcher wait exists for the model file itself (five minutes,
+  `dispatcher.cpp:1105`, `:1646`). Same treatment in this item, or its own item?
+
+## Items still to discuss
+Every other item of the source list, in the owner's order.

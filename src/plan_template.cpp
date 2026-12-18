@@ -1281,8 +1281,10 @@ struct Recording {   // an open pass being recorded
 class Replay {
 public:
     Replay(const PlanVariant& v, const std::vector<std::int64_t>& values,
-           const std::vector<std::vector<std::size_t>>& workspaces, std::vector<ReplayAllocation>* record)
-        : p_(v.program()), values_(values), workspaces_(workspaces), record_(record), body_loops_(v.body_loops()),
+           const std::vector<std::vector<std::size_t>>& workspaces, std::vector<ReplayAllocation>* record,
+           bool settle)
+        : p_(v.program()), values_(values), workspaces_(workspaces), record_(record), settle_(settle),
+          body_loops_(v.body_loops()),
           loop_start_(v.loop_start()), body_allocs_(v.body_allocs()), local_ref_(v.local_refs()),
           loop_reach_(v.loop_reach()) {
         for (const auto& b : p_.sims) sims_.emplace_back(b.capture);
@@ -1302,6 +1304,7 @@ private:
     const std::vector<std::int64_t>& values_;
     const std::vector<std::vector<std::size_t>>& workspaces_;
     std::vector<ReplayAllocation>* record_;   // (diagnostics: every allocation, when given)
+    bool settle_;                             // false: no pass skipped by the settle extrapolation (skip)
     std::vector<Frame> frames_;
     LevelPasses cur_;   // the open frames' passes (an allocation's key)
     boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
@@ -1671,7 +1674,7 @@ private:
                 windows_[k].pop_back();
                 if (!windows_[k].empty()) windows_[k].back() = std::max(windows_[k].back(), w);
             }
-            if (!middle) continue;
+            if (!middle || !settle_) continue;   // (settle_ false: every pass replayed, the settle check)
             const auto remaining = middle_end - 1 - pass;
             // (the shortest period the last passes repeat with; whole periods skipped, the rest run)
             for (std::int64_t period = 1; period <= kSettlePeriods; ++period) {
@@ -2014,7 +2017,8 @@ std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAlloc
 }
 
 EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, int cuda_index,
-                                       std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses) const {
+                                       std::vector<ReplayAllocation>* record, std::vector<UseWork>* uses,
+                                       bool settle) const {
     EvaluationResult result;
     auto phase_start = std::chrono::steady_clock::now();
     const auto phase_end = [&](std::size_t phase) {
@@ -2105,7 +2109,7 @@ EvaluationResult PlanVariant::evaluate(std::span<const std::int64_t> bindings, i
         }
     }
     phase_end(1);
-    Replay replay(*this, values, workspaces, record);
+    Replay replay(*this, values, workspaces, record, settle);
     replay.run();
     result.nonzero_allocations = replay.nonzero;
     result.replay_bodies = replay.bodies_run;

@@ -203,9 +203,11 @@ public:
     // operators. An evaluation that finds this variant does not apply (a guard, a loop count outside its
     // bodies) returns a result with `applies` false and the reason.
     // `record`, when given, receives every allocation the replay makes (ReplayAllocation).
+    // `settle` false: every loop pass is replayed, none skipped by the settle extrapolation (Replay::skip): the
+    // answer the skipping one must equal (the settle check, E19: PlanCache asks it of a fresh answer that skipped).
     EvaluationResult evaluate(std::span<const std::int64_t> bindings, int cuda_index,
                               std::vector<ReplayAllocation>* record = nullptr,
-                              std::vector<UseWork>* uses = nullptr) const;
+                              std::vector<UseWork>* uses = nullptr, bool settle = true) const;
 
     const ExprPool& pool() const noexcept { return pool_; }
     const Program& program() const noexcept { return program_; }

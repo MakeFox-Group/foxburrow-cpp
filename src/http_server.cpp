@@ -8042,6 +8042,8 @@ void handle_one_request(
                 j["traces"] = stats.traces;
                 j["evaluations"] = stats.evaluations;
                 j["memo_hits"] = stats.memo_hits;
+                j["settle_checks"] = stats.settle_checks;
+                j["settle_differences"] = stats.settle_differences;
                 j["exact_hits"] = stats.exact_hits;
                 j["failures"] = stats.failures;
                 const auto quantiles = [](const foxburrow::plan::PlanEvaluationQuantiles& q) {

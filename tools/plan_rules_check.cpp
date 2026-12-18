@@ -1088,6 +1088,16 @@ void check_step_loops() {
                                                          fresh.nonzero, plan::PlanComparison{"replay", "trace", 0});
                 if (!differs.empty())
                     fail("step loops: " + st.name + " at " + std::to_string(count) + " steps: " + differs);
+                // (the settle check's replay, E19: every pass run, none skipped, the same answer as the skipping one)
+                const auto unskipped = compiled.variant->evaluate(bindings, -1, nullptr, nullptr, false);
+                if (!unskipped.applies || unskipped.replay_skipped != 0 || unskipped.replay_cycled != 0)
+                    fail("step loops: " + st.name + " at " + std::to_string(count) +
+                         " steps: the unskipped replay did not apply or skipped passes");
+                else if (const auto settle = plan::compare_plans(result.plans, unskipped.plans, result.nonzero_allocations,
+                                                                 unskipped.nonzero_allocations,
+                                                                 plan::PlanComparison{"skipping", "unskipped", 0});
+                         !settle.empty())
+                    fail("step loops: " + st.name + " at " + std::to_string(count) + " steps, settle check: " + settle);
                 answered.emplace(count, std::move(result));
             }
             // (40 and 80 are always asked: least <= 40, 80 appended; a refusal of either failed above)

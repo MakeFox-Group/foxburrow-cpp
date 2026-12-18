@@ -417,7 +417,9 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   none). What verification exists to catch is a size the trace did not record, a number frozen at its traced
   value, and every such defect found so far disagreed with the trace at the first other value: E9 and E10
   (frozen sizes, round 39), E18 (a convolution weight's taps, found at the first other size, 832x1216). A frozen
-  number differs at any second value, so two values expose it. Kept: the range (a read the expressions missed
+  number that grows with its size differs at a second value; one that agrees at both verified values and differs
+  only between them (a saturating, piecewise or modular size: a clamp at a bound, a rounding) is narrower, and
+  is what the periodic check is kept for. Kept: the range (a read the expressions missed
   is not trusted to extrapolate past every verified value: plan_rules_check safety (d), which needs it, still
   passes by construction), the division entries and loop count classes (each a handful of cases, filled in a
   few jobs), and the periodic check (every 64th use) as the long-run net for a frozen read that matters only in
@@ -428,6 +430,38 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   the reason still naming an unread one) and r3_values_needed (shared with templated_memo_key's star rule,
   which keeps its stricter unread-only condition: a star answers every value, so it needs the count and the
   range, not one verified value). §4 R3 updated.
+  AUDIT 96 (Sonnet, 55cd6ae1), every finding fixed (e9971d2c and the settle-check commit):
+  - MEDIUM, the settle extrapolation (Replay::run_loop/settled/skip: the pool's rise fitted over the last periods
+    and projected over the skipped passes) answers a value inside the range with no trace, its only net the
+    periodic check; R4 at a verified value compares it with a trace, but not at the values between. FIXED, the
+    SETTLE CHECK: PlanVariant::evaluate(..., settle = false) replays every pass (Replay::settle_ gates the skip),
+    and PlanCache replays a fresh answer that skipped passes again that way before serving it, compared by
+    compare_plans at R4's tolerance. Once per memo key (later uses take the memo), on a plan worker, no trace:
+    the cost is one unskipped replay, the steps' own replay ops (no operator preparation: the uses were prepared
+    by the first evaluation). A difference becomes the verification reason "settle check: ..." (GET /plan trace
+    kind "settle check", logged at error, counted settle_checks / settle_differences on GET /plan): the full
+    trace follows and its R4 discards the variant; if that trace fails, the job takes the unskipped answer, not
+    the extrapolated one. Proof in plan_rules_check's step loops: every count 8-48 and 80 of every sampler, the
+    unskipped replay skips nothing and equals the skipping answer exactly (and each equals a fresh trace).
+    Research: the settle skip is the replay's own steady-state detection (Replay::settled: same shape and same
+    rise over 3 periods, the period up to kSettlePeriods), a linear projection valid only while the pool's
+    best-fit behaviour stays periodic; the check makes it verified per value rather than assumed.
+  - MEDIUM, folded-middle guards dropped (in_folded_middle, plan_template.cpp:972). VERIFIED SOUND, recorded,
+    no change: only a rule's PRECONDITION is dropped (GuardRecord::precondition, RuleCall::require: the operator
+    throws wherever it fails, so it selects no path and a violated one fails the real job, never sizes it
+    wrong); every deciding guard of a folded pass is kept. And the fold is enforced in code: decide()
+    (plan_template.cpp:672-680) takes a middle only where every middle pass's encoded stream (its allocations,
+    frees, operator uses and loops, encode()) equals the represented pass's; the passes plan_repeat skipped are
+    pool-identical repeats of an InPlace body (plan_access.cpp:702-770: skipped only after two passes leave the
+    Meta pool unchanged). The audit's "nothing enforces that every pass runs the same code" was wrong on that.
+  - LOW: symbol_missing dropped the empty-set guard: FIXED (r3_symbol_missing tests seen.empty() before
+    dereferencing begin/rbegin; e9971d2c). LOW: the tagger seat sweep still spread 8 values with a stale comment:
+    FIXED (each key's two extremes, tagger_cache.cpp spread; e9971d2c). LOW: no test of the rule: FIXED
+    (r3_symbol_missing/r3_values_needed exported in plan_cache.hpp; plan_rules_check safety (f), 9 cases read
+    and unread plus the count rule). LOW: the design overstated "any second value": corrected above.
+    NIT: the check order changed the reason kinds GET /plan counts: FIXED (range first, as before E19).
+    NIT: E19's mark and the "8 values" history: the history lines are dated records of what was true then
+    and stay; the rule's statement (§4 R3) is current.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

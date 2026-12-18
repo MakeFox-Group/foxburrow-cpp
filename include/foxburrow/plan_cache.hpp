@@ -219,6 +219,8 @@ struct PlanOpStats {
 struct PlanCacheStats {
     std::size_t keys = 0, variants = 0, exact_keys = 0, memo_entries = 0;
     std::uint64_t traces = 0, evaluations = 0, memo_hits = 0, exact_hits = 0, failures = 0;
+    // The settle check (E19): fresh answers that skipped passes, replayed unskipped; and those that differed.
+    std::uint64_t settle_checks = 0, settle_differences = 0;
     std::vector<PlanOpStats> ops;   // (GET /plan)
 };
 PlanCacheStats plan_cache_stats();

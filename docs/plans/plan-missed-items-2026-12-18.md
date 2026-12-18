@@ -434,6 +434,13 @@ Work is engine-first within a tier so one build and one test round cover as much
   testset at the milestone (list A.2); non-owner Animate refusal and the two 12-14 bot rounds (F.49).
 - 4.3 The offline config comparison promised 12-14 (A.5).
 
+- 4.x AUDITED 12-18 (Sonnet): engine af530eb5 and bot 4c6f021a, the two commits that had none. No HIGH or
+  MEDIUM. Fixed: "a emb, BREAK b" left a comma before the BREAK (bot cd64fa7c); a redundant null test in
+  the failed-job frame (engine). Answered: the served figure cannot double-count across claims, because
+  every claim makes a new engine job with its own clock (http_server.cpp's submit handlers; job.cpp:100),
+  now said where the bot keeps the figure; a blank line the user typed after a removed word's line stays,
+  as intended.
+
 ### Tier 5: bot behaviour changes the owner settled
 - 5.1 DONE 12-18 on test (bot e911f85c, b8bbeffc; audited clean; test job 990011679, an Enhance on
   mossImage_sft8step through Arden: 8 steps, denoise 0.60 on both fields, FINISHED; prod gets it with its

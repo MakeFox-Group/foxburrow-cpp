@@ -8528,8 +8528,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             || j->state() != JobState::Queued) return;
         // Admission already cleared the old outbox synchronously. A delayed
         // lifecycle event must never clear this attempt's terminal record.
-        const std::string kind =
-            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+        const std::string kind(foxburrow::to_string(j->kind()));   // (j: checked above)
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "queued"));
         StatusBroadcaster::get().notify_dirty();

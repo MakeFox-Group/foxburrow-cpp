@@ -179,5 +179,34 @@ most of those internal things, so we don't need to get picky about them."
   attempt of the same job (code read and a targeted test). Otherwise this stays as it is, and the reason is
   recorded here.
 
+## Answers to the pending questions (owner 2026-12-18)
+
+- **novaFurryXL_V120 "NaN weights" (list H): MY REPORT WAS A FALSE ALARM. No file to replace.** Checked
+  12-18: the model is enabled on prod (model_info id 4113, not premium); its sha256 4b7db59d...b0e5 is the
+  same in the prod DB, on glucose, sucrose and maltose, and is CivitAI's own hash for the file
+  (model version 2268972, NovaFurryILV12.safetensors, by-hash lookup). So the non-finite values are in the
+  author's upload, and the hash check was right to say nothing. They are in CLIP-L's LAST layer
+  (`encoder.layers.11...`), which SDXL never runs: the encoders' forward returns the penultimate layer
+  (`sdxl_resource_plan.cpp:430`, return_layer = -2). At least eight served models have the same
+  (novaFurryXL_V160, loxsFurryLandXL_v40, xavier_v10, mysticsWonders_V20, bananaSplitz..., yiffInHell...).
+  WORK: the bake's warning "already contains non-finite clean weights" fires on every bake of such a model
+  (5,082 lines in glucose's log) for weights that are never used. It is made silent for tensors the
+  family's forward does not read, and stays for any tensor it does read. (Research pass first: confirm in
+  the bake code that layer 11 is only skipped, never baked into an output; cite the known cause upstream.)
+- **A withdrawn job's errors (list H): FIX.** "If a job is being cancelled we don't really care what
+  happens to it. The card should just be cleaned up and returned to normal ops." A job the bot has
+  withdrawn that then fails (an out-of-memory error included) does not run the failure ladder and charges
+  the card nothing: its resources are released and the card returns to normal operation. Where
+  `gpu_runner.cpp:1048` rethrows as a card fault is the starting point of the code read.
+- **The "5 s" figure (list H): not a gate, and about memory planning only.** Owner: a loose goal carried
+  from the old planner, which finished within about 3 s on the worst H3 requests but ran on EVERY request.
+  The new system may be a little slower on the occasions it traces, because it traces only until a
+  template is verified and then answers in milliseconds. (That reading of the new system is correct.) It was
+  never about the models' own work stages. No work item.
+- **SDXL text encode (list H): LEFT AS IT IS.** Checked for the owner's tech-debt point: it is not on an old
+  system. It already goes through the one plan cache (`sdxl_resource_plan.cpp:377`, PlanRequest/PlanKey
+  "sdxl"/"text_encode"), with its sizes as key fields because every chunk is 77 tokens. Moving it to
+  symbolic sizes would remove no code and add verification traces for nothing.
+
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

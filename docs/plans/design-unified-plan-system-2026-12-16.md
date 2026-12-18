@@ -2185,6 +2185,24 @@ Rules for this list (owner, 2026-12-16):
   and refuses the template when an input's size is unread (the key served by exact traces, the reason naming
   the size). The milestone tests read every such reason.
 
+- [ ] **C3** (found 12-18 08:21 on glucose, P3 window; WRITTEN 12-18, not yet built) **A decision LibTorch
+  takes before dispatch recorded no guard.** The upscale `rrdb` template was discarded at 1632x1280: the
+  tiled forward cropped a padded canvas with `narrow(...).contiguous().to(...)`, the crop is the whole
+  canvas exactly when the tile divides both sides, and `Tensor::contiguous()` then returns the tensor
+  itself without dispatching, so a variant traced where six alternatives alias was served where four of
+  them copy (48HW by aten::empty_strided against 24HW by aten::empty). R3 did not separate the sizes: its
+  division entry for ceildiv(W, d) asked whether W is 1 more than a multiple. Confirmed on build 1ef234eb
+  by a two-job run (to-do plan 2.2c T0, 10:13: the predicted first difference on both cards). FIX: rule S9
+  (ec267acc), the upscaler's forward written without the crop (da4da1ec: cores clipped into an
+  output-sized canvas in the caller's format, one program at every size), R3's second division fact and
+  hashed guard placement (7e7bfbcd), tests in plan_rules_check (the port against LibTorch's flags over
+  every small layout; the whole-or-strided crop refused both ways). Full reading, research and
+  alternatives: the to-do plan, "DESIGN 2.2". Closes when the build's T1-T4 pass and the P3 window shows no
+  discard. The two older open discards (12-16 testset 2 (e), SDXL VAE decode tile=0 at 1024x680, and
+  testset 3 (c), the H3 VAE decode's 7 MiB bmm) are CLOSED by the same reading: fixed by 8d38d78b / 0ea8fabb
+  and by A1, with passing periodic checks on build 1ef234eb (07:03:24 both cards; no "no output's storage"
+  line since 06:50).
+
 #### D. Items earlier audits "accepted" (each is a defect to fix)
 
 - [x] **D1** Gpu::claim_tag_stage (gpu.cpp) still plans on the scheduler thread outside PlanNoTraceScope; tag
@@ -3912,11 +3930,16 @@ element counts of input and target must be equal).
 
 **S3. 0/1 specialisation.** A symbol is never bound to 0 or 1. A size that is 0 or 1 on a job is a constant,
 and which sizes are constants is part of the key's structure. Every symbol carries the range guard `≥ 2`.
-Broadcasting, squeezing and contiguity then cannot change behaviour between two jobs of one template.
+Broadcasting and squeezing then cannot change behaviour between two jobs of one template. (CORRECTED 12-18:
+this sentence also named contiguity. That holds for a dense tensor of plain symbols only. A view over part
+of its base, or a tensor with a derived size that can be 1, is contiguous at one binding and not at
+another: S9.)
 
 **S4. Decisions inside LibTorch that depend on size values are ported into the rules.** Whether a `reshape`
-aliases or copies, whether `contiguous` copies, how many pieces `chunk` returns: the rule decides on the
-shadow layout with the same algorithm LibTorch uses and records each comparison as a guard. §6 classifies
+aliases or copies, how many pieces `chunk` returns: the rule decides on the shadow layout with the same
+algorithm LibTorch uses and records each comparison as a guard. Whether `contiguous` copies is decided where
+the copy is dispatched, and the facts it rests on are guarded where its result is used (S9: LibTorch takes
+that decision before any operator runs, so a rule alone never sees the alias case). §6 classifies
 every composite operator the engine calls as "own rule" or "transparent: its decomposition reads ranks and
 dtypes only".
 
@@ -3935,7 +3958,11 @@ exactly its bytes at the trace's numbers. An unexplained allocation means no tem
     is NOT an entry, or the template would be an exact-shape cache):
     - for each branch condition of the arms the job takes, its outcome;
     - for each floor, ceiling or modulo sub-expression `e / d` or `e mod d` in the formulas the job evaluates,
-      whether `e mod d` is 0 (the one fact that separates a floor from a ceiling: Q-C's SDXL 27 MiB lesson);
+      whether `e mod d` is 0 (the one fact that separates a floor from a ceiling: Q-C's SDXL 27 MiB lesson),
+      and (12-18, C3) whether the variable part of `e` is a multiple of `d`: a ceiling division of W by d is
+      built as floor((W + d - 1) / d), whose first fact asks whether W is 1 more than a multiple and never
+      whether d divides W, the fact that changes a tiled program (`Signature::division_class`, four classes
+      a node);
     - for each loop count and tile count, its class: 1, 2, 3 or 4-or-more (first, middle, before-last and
       last bodies coincide differently at 1, 2 and 3: Q-H, and H3's temporal chunks); with a middle, four or
       more passes of which none is a middle pass, and of which one is, are each a class of their own (E20:
@@ -3984,6 +4011,25 @@ exactly its bytes at the trace's numbers. An unexplained allocation means no tem
 
 **S8. Any failure is loud and safe (R5).** The template is discarded, an error names the first differing
 event and its operator, and that key is served by exact traces from then on (§5.6).
+
+**S9. Layout facts are guarded where they are used (12-18, C3).** LibTorch branches on a tensor's cached
+layout flags (contiguous, channels-last contiguous, strides like channels-last, non-overlapping and dense)
+in model code, in header code (`Tensor::contiguous` returns the tensor itself or dispatches a copy BEFORE
+any operator runs: the trace sees no decision in the alias case) and inside kernels (`_to_copy` makes
+`empty_strided` or `empty`; TensorIterator orders its output by them). The flags are functions of the sizes
+and strides, which are formulas already, and can differ between two bindings of one template only for an
+**unsettled** layout: a view or alias of storage that was there, an input, or a fresh output with a derived
+size that can be 1. One port of LibTorch's algorithms on formulas (`plan::layout_facts`; the LibTorch 2.13
+lines it follows are listed on it and re-read at an upgrade) evaluates them, every comparison a guard
+unless proven, when something that can read them first uses the tensor: the outermost non-view operator it
+is an input of (the guards carry that operator's name), an `fb::is_contiguous` /
+`fb::suggest_memory_format` / `fb::is_non_overlapping_and_dense` query, or the stage's output list. View
+rules read no flag and ask for none. Each evaluation is checked against the flags LibTorch holds for the
+tensor (R1: a difference fails the trace). A branch on a flag changes a program only through a later
+operator or the stage's output, and at the first such use every flag of the tensor is pinned, so a variant
+applies only where every flag, and with it every branch, is the same. What escapes is a flag read whose
+result reaches neither an operator nor an output, which S1 already refuses in traced sources. The lazy,
+unsettled-only form is PyTorch's own for symbolic shapes (SymBool contiguity, guarded when accessed).
 
 **An operator with no rule** makes the trace produce no template; its key is served by exact traces and the
 log names the operator. A LibTorch upgrade that adds or renames operators therefore fails safe.

@@ -363,6 +363,14 @@ Work is engine-first within a tier so one build and one test round cover as much
   Confirming run T0 owed BEFORE the code: two MOSS enhance jobs, RealESRGAN_x2plus, 768x1024 then 800x1056;
   confirmed if the second discards naming aten::empty_strided (48·H·W) against aten::empty (24·H·W), 3
   allocations apart.
+  - **2.2c WRITTEN 12-18** (engine da4da1ec part 2, ec267acc part 1, 7e7bfbcd parts 3 and the guard set,
+    the tests in tools/plan_rules_check.cpp, the unified design's S9 / S3 / S4 / R3 / C3). Differences from
+    the design, each on purpose: a layout of constants is settled without evaluation (nothing in it can
+    differ between bindings); an in-place operator returning its own input keeps that input's settled
+    state; the guards of an operator's inputs are named for the outermost call (aten::to, where the design
+    wrote aten::_to_copy); the division offsets are computed in PlanVariant::index (one place for compile
+    and the store's reader); store format 8 is shared with E20 (neither has been built). OWED: the audit,
+    the build, T1-T4.
   - **T0 RUN 12-18 10:13 (glucose, build 1ef234eb, tools/testset/round42_rrdb_t0.ini): CONFIRMED.** Both
     cards discarded the 13-alternative key at 800x1056: "first differing allocation 18732: 40550400 bytes by
     aten::empty_strided = 48HW against 20275200 by aten::empty = 24HW; 36478 allocations against 36482".

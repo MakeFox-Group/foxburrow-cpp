@@ -26,7 +26,7 @@ case "$source" in
         cuda_args=(--extra-arg=--cuda-host-only "--extra-arg=--cuda-path=$root")
         # (CCCL's headers -- thrust, cub -- under the toolkit's target directory, whichever target it ships)
         for cccl in "$root"/targets/*/include/cccl; do
-            [ -d "$cccl" ] && cuda_args+=("--extra-arg=-isystem$cccl")
+            if [ -d "$cccl" ]; then cuda_args+=("--extra-arg=-isystem$cccl"); fi   # (if, not &&: set -e)
         done;;
 esac
 out="$(clang-query -p "$build" --extra-arg=-Wno-error "${cuda_args[@]}" -f "$query" "$source" 2>&1)" || {

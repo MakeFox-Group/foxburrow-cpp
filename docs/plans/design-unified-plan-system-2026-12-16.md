@@ -149,15 +149,26 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   specialisation; a broken one recompiles) from a check that only validates (torch._check, deferred to a
   runtime assert, no recompile) [docs.pytorch.org/docs/main/compile/dynamic_shapes_core_concepts.html]. A
   precondition cannot simply stop being a guard: E10's frozen view size was caught by aten::view's
-  element-count precondition. FIX (885ccabf): (1) GuardRecord::precondition (RuleCall::require's guards), and
-  a precondition in a FOLDED middle pass (after the represented middle pass, before the tail) is not kept:
-  the represented middle pass records the same check, so a frozen size is still caught there; (2) a tile in
-  the second half of the repeat starts at (count - (N - i)) * stride, counted from the end (the head and the
-  represented middle stay front-counted: their bounds hold at every count the template serves); (3) H3's
-  decode keys each axis's tile count class (tile_count_class in tile_starts.hpp, the one tiling rule: 1, 2,
-  3, 4+), so each key holds one variant per class pair and one serves every count of four or more tiles.
-  PROOF owed: round 40, H3 decode at 704x416, 768x512, 512x608 and 1344x768 (classes (4,2), (4,3), (3,3),
-  (7->4+, 4+)) template+verify after the first of each class; plan_rules_check.
+  element-count precondition. FIX (885ccabf, corrected after audit 77): (1) GuardRecord::precondition
+  (RuleCall::require's guards), and a precondition in a FOLDED middle pass (after the represented middle
+  pass, before the tail) is not kept: every pass runs the same code, so the represented middle pass records
+  the same check at its own position and a frozen size is still caught there (the passes plan_repeat skips
+  record no guards at all: the same stance); (2) the tile before the last starts at (count - 2) * stride,
+  counted from the end (head passes keep front constants, true at every count served; a longer escape tail
+  keeps constants, which can only refuse); (3) H3's decode keys each axis's EXACT tile count: every stored
+  h3_vae_decode template on glucose shows each tile loop exact ("head 3 no middle" at 4 tiles), because a
+  loop folds only from head + tail + 2 passes and, at any count, each column's stashed tail is freed in the
+  next row, outside the columns loop (bound_free pins it). So a key holds one variant per tile-count pair.
+  AUDIT 77 (12-17, Sonnet; b277c42d, 885ccabf): no HIGH. Fixed: (MEDIUM) the 4+ class claimed one variant
+  for every count from 4, but 4 tiles is an exact loop (and pinning makes every count exact): exact counts
+  keyed, tile_count_class deleted; (LOW) the second-half rule could count a head pass from the end: only the
+  tile before the last is end-counted; (NIT) the precondition comment. Recorded (LOW): the drop rests on
+  every pass running the same code (a require made only in a folded pass would be dropped; the only folded
+  tile users are axis_step's and plan_chunks'); stable_site's value changed with E13 (its only stored use is
+  the guard_where text, per build hash).
+  PROOF owed: round 40 (fb_round40_h3tiles): pairs sharing tile counts, 704x416/832x448 (4x2 columns x
+  rows), 512x608/544x544 (3x3), 768x768/736x736 (4x4), and 768x512 (4x3): the second of each pair answers
+  template+verify; plan_rules_check.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

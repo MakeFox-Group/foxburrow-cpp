@@ -230,15 +230,20 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         const auto width = request.size("width", geometry.width);
         const auto height = request.size("height", geometry.height);
         {
-            // (each axis's tile count class is structure: tile_count_class; the decoder's windows are the
-            //  config's, never read from the file)
+            // Each axis's tile count is structure. Every count is its own exact loop: under five tiles a loop is too
+            // short to fold into head, middle and tail (plan_template.cpp decide), and at any count each column's
+            // stashed tail is freed in the next row, outside the columns loop, which pins it (bound_free). Every
+            // stored h3_vae_decode template on glucose (12-17) shows exactly that. As one key the counts
+            // multiplied past the 8 variants it holds (design E14). The windows are the config's (never read
+            // from the file).
             const MinimaxH3VaeConfig windows;
             const bool tiled = geometry.width > windows.tile_size || geometry.height > windows.tile_size;
-            const auto axis_class = [&](std::int64_t extent) {
-                return tiled ? tile_count_class(extent, windows.tile_size, windows.tile_overlap_min, windows.vae_ratio)
+            const auto tiles = [&](std::int64_t extent) {
+                return tiled ? static_cast<std::int64_t>(
+                                   tile_starts(extent, windows.tile_size, windows.tile_overlap_min, windows.vae_ratio).size())
                              : std::int64_t{0};
             };
-            key.count("tile_rows", axis_class(geometry.height)).count("tile_columns", axis_class(geometry.width));
+            key.count("tile_rows", tiles(geometry.height)).count("tile_columns", tiles(geometry.width));
         }
         request.alignment = 512;
         request.graph_pool = true;

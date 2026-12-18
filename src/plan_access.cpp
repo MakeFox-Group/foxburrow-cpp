@@ -942,12 +942,13 @@ void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_ser
 }
 
 namespace {
-// Tile i of an axis (every size in it a formula of the extent). Its start is i * stride counted from the
-// front in the first half of the tiles before the last (the head and the represented middle pass: true at
-// every count the template serves), and (count - (traced count - i)) * stride counted from the back in the
-// second half (the tail: the tile before the last starts at (count - 2) * stride at every count). A constant
-// start in a tail pass made the narrow's bounds a fact of the traced count, true at that count and above:
-// a variant traced at 4 tiles refused 3 (round 39, h3_vae_decode "guard 20 does not hold at rule aten::narrow").
+// Tile i of an axis (every size in it a formula of the extent). Its start is i * stride, but the tile before
+// the last (the tail of the repeat, structurally its own: the last seam's wider overlap) starts at
+// (count - 2) * stride, counted from the end, true at every count. As the constant (N - 2) * stride of the traced
+// count N its narrow bounds held at N and above only: a variant traced at 4 tiles refused 3 (round 39,
+// h3_vae_decode "guard 20 does not hold at rule aten::narrow"). The head passes keep their front-counted
+// constants (true at every count the template serves); the middle passes' bounds are not kept as guards
+// (plan_template.cpp in_folded_middle); a longer tail (escaping passes) keeps constants, which only refuse.
 TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     if (axis.single) return TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)};
     const auto count = axis.count.traced_value();   // (positions only)
@@ -956,8 +957,7 @@ TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     step.index = i;
     step.first = i == 0;
     step.last = last;
-    step.start = last || i == 0 || 2 * i <= count - 2 ? axis.start(i, last)
-                                                      : (axis.count - (count - i)) * axis.stride;
+    step.start = !last && i > 0 && i + 2 == count ? (axis.count - 2) * axis.stride : axis.start(i, last);
     step.length = axis.length();
     step.before = i == 0 ? Dim(0) : axis.overlap_after(last);
     step.after = last ? Dim(0) : axis.overlap_after(i + 2 == count);

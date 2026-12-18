@@ -13,6 +13,7 @@
 #include <spdlog/spdlog.h>
 
 #include <dlfcn.h>
+#include <link.h>
 
 #include <algorithm>
 #include <atomic>
@@ -607,13 +608,18 @@ void PlanTrace::end_region(std::uint32_t region) {
 }
 
 namespace {
-// The module holding a code address and the address's offset into it (dladdr), when it is known.
+// The module holding a code address and the address in the module's own ELF terms, when it is known: the
+// address less the module's load bias (link_map::l_addr: 0 for a non-PIE executable, the base for a PIE or a
+// shared object), which is what addr2line reads. Not less dladdr's dli_fbase: that is where the first segment
+// was mapped, 0x400000 for foxburrowd (an EXEC at 0x400000), so every printed site was 0x400000 short.
 struct ModuleOffset { const char* module; std::uint64_t offset; };
 std::optional<ModuleOffset> module_offset(const void* site) {
     Dl_info info{};
-    if (!site || !dladdr(site, &info) || !info.dli_fbase || !info.dli_fname) return std::nullopt;
+    link_map* map = nullptr;
+    if (!site || !dladdr1(site, &info, reinterpret_cast<void**>(&map), RTLD_DL_LINKMAP) || !map || !info.dli_fname)
+        return std::nullopt;
     return ModuleOffset{info.dli_fname, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(site) -
-                                                                   reinterpret_cast<std::uintptr_t>(info.dli_fbase))};
+                                                                   static_cast<std::uintptr_t>(map->l_addr))};
 }
 
 // A code address as a number stable across runs of one build (§8 keeps templates per build hash): the

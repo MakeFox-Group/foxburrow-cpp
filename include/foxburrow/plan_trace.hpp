@@ -101,7 +101,8 @@ struct OperatorUse {
     bool once = false;                       // made in a plan::OnceWorkScope (once a stage, not a forward)
 };
 
-// "<module file name>+0x<offset>" of a code address (addr2line -e <module> <offset> names its source line),
+// "<module file name>+0x<address>" of a code address, the address in the module's ELF terms (less its load bias, so
+// addr2line -e <module> <address> names the source line for a PIE and a non-PIE executable alike),
 // empty when unknown: diagnostics (PlanVariant::guard_where).
 std::string code_location(const void* site);
 

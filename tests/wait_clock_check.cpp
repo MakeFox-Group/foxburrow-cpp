@@ -1,0 +1,172 @@
+// Design 1.2 tests T1 and T2 (docs/plans/plan-missed-items-2026-12-18.md): the job's wait clock on a fake
+// `now`, to the millisecond, and the withdrawn-failure classifier on the texts the fleet has produced.
+// No card, no daemon; under a second.
+#include "foxburrow/job_wait_clock.hpp"
+#include "foxburrow/stage.hpp"
+#include "foxburrow/stage_failure.hpp"
+
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using foxburrow::JobWaitClock;
+using foxburrow::StageState;
+using foxburrow::WithdrawnFailure;
+using ms = std::chrono::milliseconds;
+
+void require(bool condition, const std::string& reason) {
+    if (!condition) throw std::runtime_error(reason);
+}
+
+// A clock on a fake time line: at(ms) is that many ms after the job's submit.
+struct Line {
+    JobWaitClock::clock::time_point zero{std::chrono::hours(1)};
+    JobWaitClock clock{zero};
+    JobWaitClock::clock::time_point at(int t) const { return zero + ms(t); }
+    void move(int t, StageState from, StageState to) { clock.on_transition(from, to, at(t)); }
+    void expect(const std::string& name, int t, int waited_here, int served) const {
+        const auto w = clock.waited_here(at(t)).count();
+        const auto s = clock.served(at(t)).count();
+        require(w == waited_here && s == served,
+                name + ": waited " + std::to_string(w) + " served " + std::to_string(s) + ", expected "
+                    + std::to_string(waited_here) + " and " + std::to_string(served));
+    }
+};
+constexpr auto P = StageState::Pending, R = StageState::Ready, A = StageState::Assigned,
+               X = StageState::Running, D = StageState::Done;
+
+void clock_checks() {
+    {   // (a) a sequential 3-stage job: Ready 2 s, Running 5 s, Ready 3 s, Running 4 s, Ready 1 s, Running 1 s
+        Line l;
+        l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.move(2000, R, A); l.move(2000, A, X); l.move(7000, X, D);
+        l.move(7000, P, R); l.move(10000, R, A); l.move(10000, A, X); l.move(14000, X, D);
+        l.move(14000, P, R); l.move(15000, R, A); l.move(15000, A, X); l.move(16000, X, D);
+        l.clock.freeze(l.at(16000));
+        l.expect("a sequential job", 16000, 6000, 10000);
+    }
+    {   // (b) two stages Ready together for 4 s: 4 s, not 8 s
+        Line l;
+        l.move(0, P, R); l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.expect("two ready together", 4000, 4000, 0);
+    }
+    {   // (c) a stage Ready while its sibling runs for 5 s, then Ready alone for 2 s
+        Line l;
+        l.move(0, P, R); l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.move(0, R, A); l.move(0, A, X);
+        l.move(5000, X, D);
+        l.expect("ready beside a running sibling", 7000, 2000, 5000);
+    }
+    {   // (d) an OOM requeue: Running -> Ready -> Assigned -> Running; the second Ready counts, the run does not
+        Line l;
+        l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.move(1000, R, A); l.move(1000, A, X);
+        l.move(4000, X, R);
+        l.move(6000, R, A); l.move(6000, A, X);
+        l.expect("an OOM requeue", 9000, 3000, 6000);
+    }
+    {   // (e) a claim rolled back: Ready -> Assigned -> Ready, continuous waiting less the Assigned span
+        Line l;
+        l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.move(3000, R, A); l.move(3010, A, R);
+        l.expect("a claim rolled back", 5000, 4990, 10);
+    }
+    {   // (f) frozen: later transitions and later readings change nothing
+        Line l;
+        l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.move(1000, R, A); l.move(1000, A, X);
+        l.clock.freeze(l.at(2000));
+        l.move(2500, X, R);
+        l.expect("frozen", 9000, 1000, 1000);
+    }
+    {   // (g) the admission token: submit at 0, the root Ready and admitted() at 0.3 s; waiting counts from 0
+        Line l;
+        l.expect("before admission", 200, 200, 0);
+        l.move(300, P, R); l.clock.admitted(l.at(300));
+        l.expect("the admission token", 1000, 1000, 0);
+        l.clock.admitted(l.at(1200));   // (a second call changes nothing)
+        l.expect("admitted twice", 1500, 1500, 0);
+    }
+    {   // (h) the bot's earlier wait: in waited(), not in waited_here()
+        Line l;
+        l.clock.set_waited_before(ms(7000));
+        l.move(0, P, R); l.clock.admitted(l.at(0));
+        l.expect("already waited", 2000, 2000, 0);
+        require(l.clock.waited(l.at(2000)).count() == 9000, "already waited: the total is not 7 s + 2 s");
+        l.clock.set_waited_before(ms(-5));
+        require(l.clock.waited(l.at(2000)).count() == 2000, "a negative earlier wait is not taken as none");
+    }
+    {   // (i) a stage leaving a state the clock never saw it enter
+        Line l;
+        l.clock.admitted(l.at(0));
+        bool threw = false;
+        try { l.move(10, R, A); } catch (const std::logic_error&) { threw = true; }
+        require(threw, "a negative ready count did not throw");
+        threw = false;
+        try { l.move(10, X, D); } catch (const std::logic_error&) { threw = true; }
+        require(threw, "a negative serving count did not throw");
+    }
+    {   // (j) the budget is said spent once
+        Line l;
+        require(l.clock.note_budget_spent() && !l.clock.note_budget_spent(), "the budget-spent note is not once");
+    }
+}
+
+class TestStage final : public foxburrow::Stage {
+public:
+    TestStage() : Stage("job-under-test", "test_stage", foxburrow::SchedulingClass::Generate, foxburrow::ModelRef{}) {}
+    std::vector<foxburrow::ContentKey> keep_set(const foxburrow::Gpu&) const override { return {}; }
+    void run(foxburrow::Lane&, foxburrow::StageBus&) override {}
+};
+
+void classifier_checks() {
+    const std::string capacity = "CUDA out of memory: the arena could not seat 512 MiB on cuda:0 [fb-class=capacity]\n#0 frame";
+    const std::string byte_gate = "CUDA out of memory: 5 MiB refused with the bytes in hand [fb-class=byte-gate]";
+    const std::string cublas_alloc = "CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`";
+    const std::string illegal = "CUDA error: an illegal memory access was encountered";
+    const std::string dead = "arena cuda:1: memory is poisoned (dying context)";
+    const std::string sticky = "CUDA error: unspecified launch failure";
+    const std::string prep_order = "SDXL GPU execution preceded CPU preparation";
+    const std::string argument = "Expected hidden.dim() == 3 to be true, but got false.";
+    struct Case { const std::string* text; WithdrawnFailure withdrawn; };
+    const Case cases[] = {
+        {&capacity, WithdrawnFailure::Cancel},   {&byte_gate, WithdrawnFailure::Cancel},
+        {&cublas_alloc, WithdrawnFailure::Cancel}, {&illegal, WithdrawnFailure::CardFault},
+        {&dead, WithdrawnFailure::CardFault},    {&sticky, WithdrawnFailure::CardFault},
+        {&prep_order, WithdrawnFailure::Cancel}, {&argument, WithdrawnFailure::Cancel},
+    };
+    require(foxburrow::is_sticky_gpu_fault(sticky), "the sticky text of this check is not one the engine knows");
+    for (const auto state : {StageState::Cancelled, StageState::Failed}) {
+        for (const auto& c : cases) {
+            const auto live = std::make_shared<TestStage>();
+            require(foxburrow::withdrawn_failure(live.get(), *c.text) == WithdrawnFailure::NotWithdrawn,
+                    "live work classed as withdrawn: " + *c.text);
+            const auto gone = std::make_shared<TestStage>();
+            require(gone->set_state(state), "the test stage refused its terminal state");
+            require(foxburrow::withdrawn_failure(gone.get(), *c.text) == c.withdrawn,
+                    std::string("withdrawn (") + foxburrow::withdrawn_state(*gone) + ") work misclassed: " + *c.text);
+        }
+    }
+    require(foxburrow::withdrawn_failure(nullptr, capacity) == WithdrawnFailure::NotWithdrawn, "no work is not withdrawn");
+    require(foxburrow::failure_head(capacity).find('\n') == std::string::npos
+                && foxburrow::failure_head(capacity).find("[fb-class=capacity]") != std::string::npos,
+            "the failure head is not the first line");
+    require(foxburrow::is_oom_text(capacity) && foxburrow::is_oom_text(cublas_alloc) && !foxburrow::is_oom_text(illegal),
+            "the OOM text test");
+}
+}  // namespace
+
+int main() {
+    try {
+        clock_checks();
+        classifier_checks();
+        std::cout << "wait clock and withdrawn-failure checks passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

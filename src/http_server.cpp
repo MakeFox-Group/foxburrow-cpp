@@ -283,6 +283,10 @@ std::optional<foxburrow::Epoch> cancellation_epoch(const nlohmann::json& value) 
 const std::string& ws_instance_id();
 std::mutex g_term_outbox_mu;
 std::uint64_t g_terminal_revision = 0;
+// What this attempt of the job waited on this burrow, in ms (the bot's own earlier wait excluded).
+std::int64_t waited_here_ms(const foxburrow::Job& job) {
+    return job.wait_clock().waited_here(std::chrono::steady_clock::now()).count();
+}
 struct TerminalRecord {
     std::string terminal_token;
     std::string state;         // "done" / "failed" / "cancelled"
@@ -297,6 +301,9 @@ struct TerminalRecord {
     // (pre-claim failure); the bot then falls back to its ownership guards.
     std::uint32_t epoch_gen = 0;
     std::uint32_t epoch_seq = 0;
+    // What this attempt waited here (JobWaitClock::waited_here at its freeze; the bot's own earlier wait
+    // excluded): the bot subtracts it from the attempt's span to know how long the job was served. -1: unknown.
+    std::int64_t waited_ms = -1;
 };
 std::map<std::string, TerminalRecord> g_term_outbox;
 constexpr std::size_t kTermOutboxCap = 2048;   // runaway backstop, never near it
@@ -332,7 +339,7 @@ foxburrow::Epoch fence_epoch(const std::string& job_id) {
 }
 
 void outbox_note_terminal(const std::string& job_id, std::string state,
-                          foxburrow::Epoch attempt,
+                          foxburrow::Epoch attempt, std::int64_t waited_ms,
                           std::string error = {}, std::string error_class = {}) {
     // Only bot claims participate in reconnect reconciliation and carry a real
     // epoch. REST and direct WS submissions deliver through their own retained
@@ -366,7 +373,7 @@ void outbox_note_terminal(const std::string& job_id, std::string state,
         foxburrow::delivery_token(ws_instance_id() + ":terminal", ++g_terminal_revision),
         std::move(state), std::move(error),
                                            std::move(error_class),
-                                           attempt.gen, attempt.seq};
+                                           attempt.gen, attempt.seq, waited_ms};
 }
 
 void outbox_clear(const std::string& job_id) {
@@ -405,6 +412,7 @@ void append_ownership_snapshot(nlohmann::json& out) {
         };
         if (!rec.error.empty()) terminal["error"] = rec.error;
         if (!rec.error_class.empty()) terminal["error_class"] = rec.error_class;
+        if (rec.waited_ms >= 0) terminal["waited_ms"] = rec.waited_ms;
         terms.push_back(std::move(terminal));
     }
     out["terminal_jobs"] = std::move(terms);
@@ -2150,6 +2158,8 @@ void ws_push_result_ready(WSSession& session,
     meta["kind"]   = std::string(foxburrow::to_string(j->kind()));
     meta["epoch_gen"] = info.epoch.gen;
     meta["epoch_seq"] = info.epoch.seq;
+    // (on every terminal delivery, ok or not: what this attempt waited here; the clock froze at the terminal)
+    meta["waited_ms"] = waited_here_ms(*j);
     const auto terminal = j->terminal_snapshot();
     const auto state = terminal.state;
     if (state == foxburrow::JobState::Failed) {
@@ -8436,8 +8446,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                         int gpu_index = -1,
                         const std::string& stage = "",
                         int progress_pct = -1,
-                        double queue_ms = -1.0,
-                        double exec_ms = -1.0,
+                        double waited_ms = -1.0,
+                        double served_ms = -1.0,
                         const nlohmann::json& extra = nlohmann::json()) {
         if (progress_pct >= 0) {
             std::lock_guard<std::mutex> lk(progress_floor->mu);
@@ -8483,10 +8493,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         if (!stage.empty())     f["stage"]     = stage;
         if (progress_pct >= 0)  f["progress_pct"] = progress_pct;
-        // Terminal frames only: the [rtt] queue=/exec= split (waiting-for-a-card vs computing),
-        // previously log-only in work_queue's per-job [rtt] line. Absent when not measured.
-        if (queue_ms >= 0.0)    f["queue_ms"] = queue_ms;
-        if (exec_ms  >= 0.0)    f["exec_ms"]  = exec_ms;
+        // Terminal frames only: what this attempt waited here and how long it was served (JobWaitClock; the
+        // [rtt] line's waited= and served=). Absent when not measured.
+        if (waited_ms >= 0.0)   f["waited_ms"] = static_cast<std::int64_t>(waited_ms);
+        if (served_ms >= 0.0)   f["served_ms"] = static_cast<std::int64_t>(served_ms);
         // Kind-specific fields (a training job's step, epoch, loss, ...).
         if (extra.is_object())  f.update(extra);
         return json_dump(f);   // replace-on-bad-UTF-8: a raw dump() threw inside the bus subscriber
@@ -8856,7 +8866,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "done", /*old_state=*/"", /*gpu_index=*/-1,
-                      /*stage=*/"", /*progress_pct=*/-1, ev.queue_ms, ev.exec_ms));
+                      /*stage=*/"", /*progress_pct=*/-1, ev.waited_ms, ev.served_ms));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
                 // The submitter is popped before this delivery attempt. Keep
@@ -8881,7 +8891,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // re-queue a job whose success was already on the wire. Same-session
         // WS frames are FIFO, so any status frame built from here on
         // serialises after the result push queued above.
-        outbox_note_terminal(ev.job_id, "done", term_epoch);
+        outbox_note_terminal(ev.job_id, "done", term_epoch, waited_here_ms(*j));
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobFailed>([progress_forget](const JobFailed& ev) {
@@ -8908,6 +8918,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["new_state"]   = "failed";
         f["error"]       = ev.error;
         f["error_class"] = foxburrow::to_string(ev.error_class);
+        f["waited_ms"]   = waited_here_ms(*j);
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
@@ -8923,7 +8934,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             }
         }
         // After the live delivery — see the JobDone note (audit HIGH).
-        outbox_note_terminal(ev.job_id, "failed", term_epoch, ev.error,
+        outbox_note_terminal(ev.job_id, "failed", term_epoch, waited_here_ms(*j), ev.error,
                              std::string(foxburrow::to_string(ev.error_class)));
         // A failure a retry could resume keeps the dataset and the committed
         // state; one that no retry can change releases them now.
@@ -8942,7 +8953,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, kind, "cancelled"));
+            frame_for(ev.job_id, kind, "cancelled", /*old_state=*/"", /*gpu_index=*/-1, /*stage=*/"",
+                      /*progress_pct=*/-1, static_cast<double>(waited_here_ms(*j))));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
                 // (caught, as JobDone's is: see JobFailed)
@@ -8956,7 +8968,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             }
         }
         // After the live delivery — see the JobDone note (audit HIGH).
-        outbox_note_terminal(ev.job_id, "cancelled", term_epoch);
+        outbox_note_terminal(ev.job_id, "cancelled", term_epoch, waited_here_ms(*j));
         StatusBroadcaster::get().notify_dirty();
     });
 

@@ -436,11 +436,11 @@ struct JobAssigned {
 struct JobDone {
     std::string job_id;
     std::size_t result_bytes;
-    // The [rtt] queue/exec split, previously log-only (work_queue's one-line-per-job [rtt]
-    // summary): time waiting for a card vs time computing. -1 = not measured (e.g. the
-    // reconnect-replay publish, which has no timings in hand) — omitted from the wire then.
-    double queue_ms = -1.0;
-    double exec_ms  = -1.0;
+    // What this attempt waited here and how long it was served (JobWaitClock::waited_here and served, the
+    // [rtt] line's figures). -1 = not measured (e.g. the reconnect-replay publish, which has no job in
+    // hand) — omitted from the wire then.
+    double waited_ms = -1.0;
+    double served_ms = -1.0;
     std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 

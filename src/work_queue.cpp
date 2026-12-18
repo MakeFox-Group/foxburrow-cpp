@@ -1084,7 +1084,7 @@ void WorkQueue::on_job_complete(const Job& expected_attempt, JobResult result) {
     // queue/exec start at the -1 "not measured" sentinel: their guards can decline (zero
     // timestamps, a backward clock step), and now that JobDone carries them onto the wire a
     // defaulted 0.0 would publish as a plausible measured value instead of being omitted.
-    double      rtt_total_ms = 0.0, rtt_queue_ms = -1.0, rtt_exec_ms = -1.0;
+    double      rtt_total_ms = 0.0, rtt_waited_ms = -1.0, rtt_served_ms = -1.0;
     double      rtt_budget   = 0.0;
     std::size_t rtt_stages   = 0;
     int         rtt_gpu      = -1;
@@ -1150,17 +1150,14 @@ void WorkQueue::on_job_complete(const Job& expected_attempt, JobResult result) {
             {
                 const auto& t = j.timings();
                 const auto zero = std::chrono::steady_clock::time_point{};
-                const auto start = (t.started_at != zero) ? t.started_at
-                                                          : t.submitted_at;
                 if (t.submitted_at != zero && t.completed_at >= t.submitted_at)
                     rtt_total_ms = std::chrono::duration<double, std::milli>(
                         t.completed_at - t.submitted_at).count();
-                if (t.submitted_at != zero && start >= t.submitted_at)
-                    rtt_queue_ms = std::chrono::duration<double, std::milli>(
-                        start - t.submitted_at).count();
-                if (t.completed_at >= start)
-                    rtt_exec_ms = std::chrono::duration<double, std::milli>(
-                        t.completed_at - start).count();
+                // (the job's wait clock: waiting is a stage Ready and none served, at any point of the job,
+                // not "submit to first start"; served is the rest that a card or a prep lane worked on it)
+                const auto clock_now = std::chrono::steady_clock::now();
+                rtt_waited_ms = static_cast<double>(j.wait_clock().waited_here(clock_now).count());
+                rtt_served_ms = static_cast<double>(j.wait_clock().served(clock_now).count());
                 rtt_fam    = rtt_family_name(j);
                 rtt_budget = rtt_budget_ms(j);
                 rtt_gpu    = j.home_gpu();
@@ -1180,10 +1177,10 @@ void WorkQueue::on_job_complete(const Job& expected_attempt, JobResult result) {
     if (rtt_log) {
         const bool slow = rtt_budget > 0.0 && rtt_total_ms > rtt_budget;
         spdlog::log(slow ? spdlog::level::warn : spdlog::level::info,
-                    "[rtt] job {} {} gpu={} rtt={:.0f}ms (queue={:.0f} exec={:.0f}) "
+                    "[rtt] job {} {} gpu={} rtt={:.0f}ms (waited={:.0f} served={:.0f}) "
                     "stages={}{}",
                     id, rtt_fam, rtt_gpu, rtt_total_ms,
-                    std::max(0.0, rtt_queue_ms), std::max(0.0, rtt_exec_ms),
+                    std::max(0.0, rtt_waited_ms), std::max(0.0, rtt_served_ms),
                     rtt_stages,
                     slow ? fmt::format("  <<< SLOW (budget {:.0f}ms)", rtt_budget)
                          : std::string{});
@@ -1191,9 +1188,9 @@ void WorkQueue::on_job_complete(const Job& expected_attempt, JobResult result) {
     if (bus && became_done) {
         JobDone done{id, result_bytes};
         done.attempt_id = expected_attempt.attempt_id();
-        if (rtt_log) {   // measured above — carry the queue/exec split onto the terminal job_event
-            done.queue_ms = rtt_queue_ms;
-            done.exec_ms  = rtt_exec_ms;
+        if (rtt_log) {   // measured above — carry the waited/served split onto the terminal job_event
+            done.waited_ms = rtt_waited_ms;
+            done.served_ms = rtt_served_ms;
         }
         bus->publish(done);
     }

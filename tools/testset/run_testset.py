@@ -690,11 +690,11 @@ def main():
             terminal_event = {}
         else:
             terminal_event = terminal[0]
-            queue_ms = terminal_event.get("queue_ms")
-            exec_ms = terminal_event.get("exec_ms")
-            if (not isinstance(queue_ms, (int, float)) or not math.isfinite(queue_ms)
-                    or queue_ms < 0 or not isinstance(exec_ms, (int, float))
-                    or not math.isfinite(exec_ms) or exec_ms < 0):
+            waited_ms = terminal_event.get("waited_ms")
+            served_ms = terminal_event.get("served_ms")
+            if (not isinstance(waited_ms, (int, float)) or not math.isfinite(waited_ms)
+                    or waited_ms < 0 or not isinstance(served_ms, (int, float))
+                    or not math.isfinite(served_ms) or served_ms < 0):
                 assertion_failures.append(
                     f"{case}: terminal timing is absent, non-finite, or negative")
         # Warmups must still prove correctness, placement, reservations and
@@ -710,7 +710,7 @@ def main():
                     assertion_failures.append(
                         f"{case}: request/result wall {elapsed_s:.3f}s exceeds {job['_max_wall_s']}s")
         if not job.get("_warmup") and "_max_exec_s" in job:
-            exec_s = terminal_event.get("exec_ms", float("inf")) / 1000.0
+            exec_s = terminal_event.get("served_ms", float("inf")) / 1000.0
             if exec_s > float(job["_max_exec_s"]):
                 assertion_failures.append(
                     f"{case}: execution {exec_s:.3f}s exceeds {job['_max_exec_s']}s")

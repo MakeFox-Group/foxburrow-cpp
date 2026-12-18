@@ -112,6 +112,11 @@ struct GuardRecord {
     std::uint32_t event = 0;             // its position in the event list
     const void* address = nullptr;       // the asking code's return address (this process only: where())
     std::string_view rule;               // the operator whose shape rule asked, when a rule did (the trace's copy)
+    // A rule's precondition (RuleCall::require): the operator throws where it does not hold, so it selects no
+    // path. A precondition recorded in a loop's middle pass that the template folds into its one middle body
+    // is that pass's own bounds (its constant position), true wherever the pass exists on a job that runs
+    // (plan_template.cpp keeps it out of the variant's guards, as it keeps those of the passes it skipped).
+    bool precondition = false;
 };
 
 struct RepeatRecord {

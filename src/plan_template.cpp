@@ -284,6 +284,25 @@ public:
         map_uses(root_, 0);
     }
 
+    // Whether event `e` lies in a middle pass the template folds into its loop's one middle body (a pass after
+    // the represented middle pass and before the tail; nested loops' events inside such a pass included). Its
+    // guards differ from the represented pass's by that pass's own position, and it exists on a job only when
+    // the job's count reaches it; the passes plan_repeat skipped recorded no guards at all.
+    bool in_folded_middle(std::uint32_t e) const {
+        for (std::size_t id = 0; id < loops_.size(); ++id) {
+            const auto& d = decisions_.at(id);
+            if (!d.middle) continue;
+            const auto& r = trace_.repeats()[loops_[id].repeat];
+            if (e <= r.begin || e >= r.end) continue;
+            const auto n = static_cast<std::int64_t>(r.pass_ends.size());
+            for (auto p = static_cast<std::int64_t>(d.head) + 1; p < n - static_cast<std::int64_t>(d.tail); ++p) {
+                const auto from = r.pass_ends.at(static_cast<std::size_t>(p - 1));
+                if (e > from && e <= r.pass_ends.at(static_cast<std::size_t>(p))) return true;
+            }
+        }
+        return false;
+    }
+
 private:
     const PlanTrace& trace_;
     PlanVariant& out_;
@@ -944,8 +963,12 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
     for (const auto& a : trace.allocations())
         if (a.asked > 0) ++v->traced_nonzero_;
     v->traced_nonzero_ += trace.skipped_nonzero();   // (the settled passes fb::plan_repeat skipped)
+    Compiler compiler(trace, *v);
+    compiler.run();
     // Guards: one each, the ones the analyzer proves always true dropped; one proved false is an error.
+    // A precondition in a folded middle pass is not one: that pass's position is its own (GuardRecord::precondition).
     for (const auto& g : trace.guards()) {
+        if (g.precondition && compiler.in_folded_middle(g.event)) continue;
         switch (v->pool_.prove(g.guard)) {
             case Truth::True: continue;
             case Truth::False: throw TemplateUnsupported("a guard the trace took is never true: " +
@@ -959,8 +982,6 @@ std::shared_ptr<PlanVariant> PlanVariant::compile(const PlanTrace& trace, std::v
             v->guard_where_.push_back(!g.rule.empty() ? "rule " + std::string(g.rule) : code_location(g.address));
         }
     }
-    Compiler compiler(trace, *v);
-    compiler.run();
     for (std::size_t t = 0; t < trace.uses().size(); ++t) {
         const auto site = v->program_.trace_use_site.at(t);
         if (site == kNoIndex) continue;

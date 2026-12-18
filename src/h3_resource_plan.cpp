@@ -24,6 +24,7 @@
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/tile_starts.hpp"
 #include "foxburrow/video_encoder.hpp"
 #include "foxburrow/work_queue.hpp"
 #include <algorithm>
@@ -228,6 +229,17 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         const auto out_height = request.size("out_height", geometry.out_height);
         const auto width = request.size("width", geometry.width);
         const auto height = request.size("height", geometry.height);
+        {
+            // (each axis's tile count class is structure: tile_count_class; the decoder's windows are the
+            //  config's, never read from the file)
+            const MinimaxH3VaeConfig windows;
+            const bool tiled = geometry.width > windows.tile_size || geometry.height > windows.tile_size;
+            const auto axis_class = [&](std::int64_t extent) {
+                return tiled ? tile_count_class(extent, windows.tile_size, windows.tile_overlap_min, windows.vae_ratio)
+                             : std::int64_t{0};
+            };
+            key.count("tile_rows", axis_class(geometry.height)).count("tile_columns", axis_class(geometry.width));
+        }
         request.alignment = 512;
         request.graph_pool = true;
         finish_component(ModelSubkind::H3VideoVae, false, false);

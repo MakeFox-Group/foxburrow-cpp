@@ -649,10 +649,19 @@ std::string code_location(const void* site) {
 namespace {
 // The operator whose shape rule is comparing (RuleCall::require / decide), for the guards it records.
 thread_local std::string_view asking_rule;
+// Whether that rule is asking a precondition (RuleCall::require) rather than deciding (GuardRecord::precondition).
+thread_local bool asking_precondition = false;
 struct AskingRule {
     std::string_view previous;
-    explicit AskingRule(std::string_view op) : previous(asking_rule) { asking_rule = op; }
-    ~AskingRule() { asking_rule = previous; }
+    bool previous_precondition;
+    AskingRule(std::string_view op, bool precondition) : previous(asking_rule), previous_precondition(asking_precondition) {
+        asking_rule = op;
+        asking_precondition = precondition;
+    }
+    ~AskingRule() {
+        asking_rule = previous;
+        asking_precondition = previous_precondition;
+    }
 };
 }  // namespace
 
@@ -667,7 +676,7 @@ void PlanTrace::record_guard(const Guard& guard, const void* site) {
         rule = *it;
     }
     state_->guards.push_back(GuardRecord{guard, stable_site(site), static_cast<std::uint32_t>(state_->events.size()), site,
-                                         rule});
+                                         rule, !asking_rule.empty() && asking_precondition});
     state_->push(EventKind::Guard, id);
 }
 
@@ -897,14 +906,14 @@ bool RuleCall::enum_argument(std::size_t i) const {
 const std::vector<at::Tensor>& RuleCall::output_tensors() const { return output_list; }
 
 void RuleCall::require(const Dim& a, Relation rel, const Dim& b, const char* why) {
-    const AskingRule asking(op);
+    const AskingRule asking(op, true);
     if (!compare(a, b, rel, op.data()))
         throw RuleUnsupported(std::string(why) + ": " + std::to_string(a.traced_value()) + " " + relation_name(rel) +
                               " " + std::to_string(b.traced_value()) + " does not hold");
 }
 
 bool RuleCall::decide(const Dim& a, Relation rel, const Dim& b) {
-    const AskingRule asking(op);
+    const AskingRule asking(op, false);
     return compare(a, b, rel, op.data());
 }
 

@@ -942,7 +942,12 @@ void finish_simulation(foxburrow::plan::PlanDraft& draft, std::uint64_t body_ser
 }
 
 namespace {
-// Tile i of an axis (its traced position; every size in it a formula of the extent).
+// Tile i of an axis (every size in it a formula of the extent). Its start is i * stride counted from the
+// front in the first half of the tiles before the last (the head and the represented middle pass: true at
+// every count the template serves), and (count - (traced count - i)) * stride counted from the back in the
+// second half (the tail: the tile before the last starts at (count - 2) * stride at every count). A constant
+// start in a tail pass made the narrow's bounds a fact of the traced count, true at that count and above:
+// a variant traced at 4 tiles refused 3 (round 39, h3_vae_decode "guard 20 does not hold at rule aten::narrow").
 TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     if (axis.single) return TileStep{0, true, true, axis.start(0, true), axis.length(), Dim(0), Dim(0)};
     const auto count = axis.count.traced_value();   // (positions only)
@@ -951,7 +956,8 @@ TileStep axis_step(const foxburrow::TileAxis& axis, std::int64_t i) {
     step.index = i;
     step.first = i == 0;
     step.last = last;
-    step.start = axis.start(i, last);
+    step.start = last || i == 0 || 2 * i <= count - 2 ? axis.start(i, last)
+                                                      : (axis.count - (count - i)) * axis.stride;
     step.length = axis.length();
     step.before = i == 0 ? Dim(0) : axis.overlap_after(last);
     step.after = last ? Dim(0) : axis.overlap_after(i + 2 == count);

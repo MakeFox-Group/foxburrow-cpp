@@ -31,6 +31,16 @@ inline std::vector<std::int64_t> tile_starts(std::int64_t extent, std::int64_t t
     return starts;
 }
 
+// An axis's tile count as a plan key's structure (1, 2, 3, or 4 for four or more): what a template cannot hold
+// as one variant. A tile loop runs count - 1 repeated tiles and the last; under four tiles that repeat is too
+// short to fold into a head, a middle and a tail (plan_template.cpp decide: head + tail + 2 passes), so each
+// count is its own exact loop, and two nested axes multiply (H3's decode at prod's sizes: 4 x 4 classes, past
+// the 8 variants a key holds, plan_cache.hpp kMaxVariants). From four tiles on, one variant serves every count.
+inline std::int64_t tile_count_class(std::int64_t extent, std::int64_t tile, std::int64_t overlap,
+                                     std::int64_t min_stride) {
+    return std::min<std::int64_t>(4, static_cast<std::int64_t>(tile_starts(extent, tile, overlap, min_stride).size()));
+}
+
 // The one tile ladder of every tiled VAE and upscaler plan: the powers of two and their halves again (1, 2, 3,
 // 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, ...: neighbours at most 1.5x apart). Every tile edge a plan
 // offers is a rung, never a size's own number: halved edges are each size's own (76, 38, 19 at a 152 side), so

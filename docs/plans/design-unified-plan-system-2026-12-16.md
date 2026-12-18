@@ -744,6 +744,14 @@ Rules for this list (owner, 2026-12-16):
   fixed and proven; round 44 12/12 with 0 discards on a1c44853, the later commits a test seam unused by the
   daemon and the rules check, which PASSED with case (e)); fresh store (a new build hash). Not to be rebuilt or
   restarted until the closing reading, due 12-18 09:55 local, unless a defect is found.
+  READING 12-18 05:10 local (owner check; snapshots 09:59Z-11:09Z, 70 min of the window on 67c81815, fresh
+  store). DISCARDS 0, FAILURES 0; no [error] line since the restart. The first hour (09:59-10:59Z) is the store
+  filling, as expected: "no variant yet" is the largest trace reason (sdxl vae_decode 39 of 66, vae_encode 71
+  of 117), then R3 coverage (symbol values and ranges, loop count classes, division entries). Template share
+  in that hour: sdxl vae_decode 28%, vae_encode 28%, ltx_connect and ltx_text_encode 69%, ltx_vae_decode 50%,
+  h3 ops 30-43%; ltx's periodic checks pass. Training ops trace by the exact tier ("a new binding"), as
+  designed. Items 3, 4, 5, 8, 9, 11, 12 stay open: traces have not settled after one hour of a fresh store;
+  the closing reading is due 09:55 local (cron at 10:03).
   READING 12-18 03:10 local (owner check; snapshots 07:39Z-09:09Z, build 44b2bae4). DISCARDS 6: E16 (sdxl
   denoise regional prompts, aten::dropout), found, fixed, the window ended by its build. FAILURES 6 (the same).
   E15 effective: ltx_text_encode 19 -> 0 traces/h, share 57 -> 100% (positive.embedding.1 gone from every

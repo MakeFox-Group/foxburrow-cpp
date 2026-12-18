@@ -701,6 +701,8 @@ Rules for this list (owner, 2026-12-16):
   static_assert that the classes fit the 16-bit seen sets; the reason sanitised to one quoted field and
   bounded; the structural test checks fail a stage with no sampler_steps loop (not pass vacuously). Kept: the
   older long lines (the repository has no line limit).
+  AUDIT 64 (Sonnet, e37e9aba): no defect; fixed its LOW and NIT (2470c513): the 400-byte bound cut at a
+  UTF-8 character boundary, every control character a space.
 
 - [x] **A5** (build 119cb18f, 12-17 02:08, targeted sets plan_p1 25/25, h3_vae 2/2, sdxl_vae 12/12; 201
   execution-fit lines, 0 overdrafts) Open from that run, each investigated before the next build:

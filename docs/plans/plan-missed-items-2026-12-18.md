@@ -208,5 +208,32 @@ most of those internal things, so we don't need to get picky about them."
   "sdxl"/"text_encode"), with its sizes as key fields because every chunk is 77 tokens. Moving it to
   symbolic sizes would remove no code and add verification traces for nothing.
 
+- **The bake's non-finite warning (above): FIX it if it is not a valid concern** (owner 12-18).
+- **Eden's "#7" (12-10: his `/tags` change and chatbot held-job handling, not ported):** remains a
+  "discuss later" item (owner 12-18). No work.
+- **Prod LoRA 40352 (Kolors test LoRA): REMOVED 12-18 on the owner's order** ("remove, eradicate it from all
+  burrows and from the prod DB"). Burrows: no copy of the file (hash 28c5be1a...b033, name
+  kolors-anime-slider-cfg-1000) was on glucose, sucrose, maltose, carbohydrate or the LLM VM (searched every
+  filesystem by hash and by name). Prod DB, one transaction, by primary key: civitai_model_images 9 rows
+  (cid 39955), civitai_model_files 1, civitai_model_info id 39955, civitai_models id 26626, lora_edits 12
+  rows, lora_filenames id 69172, lora_info id 40352. After: 0 Kolors LoRAs in lora_info. The running prod
+  bot may still hold the row in memory until its catalogue next reloads; no burrow has the file, so it
+  cannot be used. Cause, for the work list: a LoRA the TEST bot installs on a shared burrow is registered by
+  the PROD bot within seconds (both bots watch the same burrows): to be designed out.
+- **Distilled-MOSS enhance strength: research recorded below, awaiting the owner's choice.**
+  Code today: a distilled (8-step) MOSS model's hires/enhance pass keeps denoise 0.33
+  (`FoxGenerate.cs:2664`; `FoxQueue.cs:2384-2396` sets only steps, CFG 1, Euler), while a full MOSS model's
+  enhance was raised to 0.6 at CFG 2 (`FoxQueue.cs:2419-2426`; owner 12-15) because 0.33 of 12 steps was
+  the "thin pass" the owner rejected on 11-26. Our engine truncates the schedule as other img2img
+  implementations do, so 0.33 of 8 steps is 2-3 denoising steps. Research: Diffusers documents that
+  img2img runs int(steps x strength) steps and the product must be at least 1
+  (https://huggingface.co/docs/diffusers/using-diffusers/sdxl_turbo); few-step models show blur and
+  artifacts under about 4 steps (https://www.baseten.co/blog/comparing-few-step-image-generation-models/);
+  strength on distilled flow models starts the model part-way down its schedule
+  (https://runware.ai/docs/learn/image-to-image). No source gives a tested enhance strength for an 8-step
+  distilled model, so the figure must come from an A/B on our own model. Recommendation: 0.6 as for the
+  full model (5 of 8 steps), confirmed by a small A/B on glucose (0.33, 0.5, 0.6 on the same sources) before
+  it is set.
+
 ## Items still to discuss
 Every other item of the source list, in the owner's order.

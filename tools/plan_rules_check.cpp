@@ -921,7 +921,7 @@ void check_step_loops() {
         Traced out;
         plan::PlanTrace trace("steps:" + name, 64, false);
         const auto n = trace.declare({"n", 8, 64}, 32);
-        const auto count = trace.declare({"steps", 8, 128}, steps);
+        const auto count = trace.declare({"steps", 1, 128}, steps);   // (from one step: the loops are asked from their floor)
         foxburrow::StageResourcePlan plan;
         std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
         {
@@ -1141,6 +1141,104 @@ std::string sizes_text(c10::IntArrayRef s) {
 
 // fb::matmul's Meta decomposition against LibTorch's matmul: at random bindings of every matmul case, the
 // output's sizes, strides and offset on Meta (the decomposition) equal LibTorch's on CPU tensors.
+// 5. Chunk loops (E20): an fb::plan_chunks loop runs few passes (H3's run 1 to 6), so a template made at one
+// count must serve the others, or every count is a variant. A middle is made from two traced middle passes; made,
+// it serves every count that has the loop's head and tail. Three loops, each compiled at the fewest passes that
+// give it a middle and again at 6,
+// then asked at 1 to 8 passes (whole chunks and a remainder both) against a fresh trace of each:
+// - "premade": the output made before the loop (head 0, tail 1: the remainder). Every count is served.
+// - "first pass": the output made by the first pass (head 1). One pass is refused by the loop's count (its
+//   bodies need the head and the tail); two and more are served.
+// - "freed a pass back": each pass frees what the pass before it made, and the last pass's is freed after the
+//   loop (head 1: the first pass frees nothing). The floor follows the references (bound_free): three passes,
+//   the fewest at which the middle frees the head's and the tail the middle's as the bodies say. Two passes
+//   are refused, though they have the head and the tail: the tail would free a middle pass's allocation the
+//   job does not have.
+// And a guard taken inside a middle pass (the slice's narrow) is not asked of a job with no middle pass.
+void check_chunk_loops() {
+    using plan::Dim;
+    struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
+                    std::size_t nonzero = 0; };
+    constexpr std::int64_t kChunk = 8;
+    enum class Made { Premade, FirstPass, FreedAPassBack };
+    const auto trace_at = [](const std::string& name, Made shape, std::int64_t rows_value) {
+        Traced out;
+        plan::PlanTrace trace("chunks:" + name, 64, false);
+        const auto rows = trace.declare({"rows", 1, 4096}, rows_value);
+        foxburrow::StageResourcePlan plan;
+        std::vector<plan::PlanDraft> drafts{fb::draft_of(plan)};
+        {
+            foxburrow::MetaAllocationTraceScope scope(64, true);
+            const auto x = fb::empty({rows, 16}, kF);
+            at::Tensor result, held;
+            if (shape != Made::FirstPass) result = fb::empty({rows, 16}, kF);
+            fb::plan_chunks("chunks", rows, Dim(kChunk), [&](const Dim& at, const Dim& count) {
+                auto part = fb::narrow(x, 0, at, count) * 2.0;
+                if (!result.defined()) result = fb::empty({rows, 16}, kF);
+                fb::narrow(result, 0, at, count).copy_(part);
+                if (shape == Made::FreedAPassBack) held = std::move(part);   // (frees the pass before's)
+            });
+            auto last = result * 2.0;
+            held = at::Tensor{};
+            fb::finish_trace(drafts.front(), scope, {last});
+        }
+        trace.finish();
+        out.nonzero = trace.skipped_nonzero();
+        for (const auto& a : trace.allocations()) out.nonzero += a.asked > 0 ? 1 : 0;
+        out.plans.push_back(drafts.front().plan);
+        out.variant = plan::PlanVariant::compile(trace, std::move(drafts));
+        return out;
+    };
+    // (`least_traced`: the fewest passes a trace of it has two middle passes at; `least_served`: its floor)
+    struct Case { std::string name; Made shape; std::int64_t least_traced; std::int64_t least_served; };
+    for (const auto& c : {Case{"premade", Made::Premade, 3, 1}, Case{"first pass", Made::FirstPass, 4, 2},
+                          Case{"freed a pass back", Made::FreedAPassBack, 4, 3}}) {
+        for (const std::int64_t traced_passes : {c.least_traced, std::int64_t{6}}) {
+            try {
+                const auto compiled = trace_at(c.name, c.shape, traced_passes * kChunk - 3);
+                const plan::ProgramLoop* loop = nullptr;
+                for (const auto& l : compiled.variant->program().loops)
+                    if (l.name == "chunks") loop = &l;
+                if (!loop) { fail("chunk loops: " + c.name + " compiled no chunks loop"); continue; }
+                if (!loop->has_middle) { fail("chunk loops: " + c.name + " has no middle at " +
+                                              std::to_string(traced_passes) + " passes"); continue; }
+                std::string served;
+                for (std::int64_t passes = 1; passes <= 8; ++passes) {
+                    for (const std::int64_t rows : {passes * kChunk - 3, passes * kChunk}) {
+                        const std::int64_t bindings[1] = {rows};
+                        const auto result = compiled.variant->evaluate(bindings, -1);
+                        const auto what = c.name + " (traced at " + std::to_string(traced_passes) + " passes) at " +
+                                          std::to_string(rows) + " rows, " + std::to_string(passes) + " passes";
+                        if (!result.applies) {
+                            if (passes >= c.least_served)
+                                fail("chunk loops: " + what + " refused: " + result.reason);
+                            // (a refusal below the floor is the loop's count, never a guard of a pass the job
+                            // does not have)
+                            else if (result.failed_guard)
+                                fail("chunk loops: " + what + " refused by guard " +
+                                     compiled.variant->guard_text(*result.failed_guard) + ", not by its count");
+                            continue;
+                        }
+                        if (passes < c.least_served)
+                            fail("chunk loops: " + what + " answered below the loop's floor");
+                        const auto fresh = trace_at(c.name, c.shape, rows);
+                        const auto differs =
+                            plan::compare_plans(result.plans, fresh.plans, result.nonzero_allocations, fresh.nonzero,
+                                                plan::PlanComparison{"replay", "trace", 0});
+                        if (!differs.empty()) fail("chunk loops: " + what + ": " + differs);
+                        if (rows % kChunk) served += " " + std::to_string(passes);
+                    }
+                }
+                std::printf("chunk loops: %-18s traced at %lld passes [head %u tail %u floor %lld]: exact at%s\n",
+                            c.name.c_str(), static_cast<long long>(traced_passes), loop->head, loop->tail,
+                            static_cast<long long>(loop->count_lo), served.c_str());
+            } catch (const std::exception& e) {
+                fail("chunk loops: " + c.name + ": " + e.what());
+            }
+        }
+    }
+}
+
 void check_matmul_reference(int trials) {
     int compared = 0;
     for (const auto& k : cases()) {
@@ -1221,6 +1319,7 @@ int main(int argc, char** argv) {
             check_expressions(trials);
             check_safety();
             check_step_loops();
+            check_chunk_loops();
         }
     } catch (const std::exception& e) {
         fail(std::string("the check itself threw: ") + e.what());

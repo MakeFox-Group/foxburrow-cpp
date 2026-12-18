@@ -533,6 +533,15 @@ Bot:
   again once the options arrive; no space after `[`; the details log names a resend only where there was
   one. 6.8's resend path was NOT reached by Arden's first test (the test bot still addresses its old
   messages); second test asked 12-18 14:35: long details under a deleted picture.
+- 6.8 TEST 12-18 (Arden, three tries, test bot 9826dfac): NOT REACHED, and not reachable by use on the test
+  bot. Proven by them: nothing of the ordinary paths changed (Change / Back on an old message; `/tags` on
+  the first picture still finds it; details of about 6,000 characters are edited into the pressed message
+  as a rich message, picture deleted or not). The resend runs only when Telegram answers MESSAGE_ID_INVALID
+  for the pressed message, which the test bot's message box never does (it does on prod many times an hour:
+  the prod log's `Messages_EditMessage ... MESSAGE_ID_INVALID` lines). OPEN: its first real run is on prod
+  after the owner's update; to read then: `queue_resends` rows, the "its result was sent again" log lines,
+  one upload a job and not one a press. (Owner question list: whether to give the test bot a way to refuse
+  a message id on purpose.)
 - 6.13 WRITTEN 12-18 (bot 7fcf7105, built, test bot restarted; audited, see above). No family is written in
   the page any more: each family's starting values, each kind's values on it, the settings only it has, its
   preview guidance and its seconds a picture are `FoxLoraTraining.FamilyProfile`, sent in

@@ -65,13 +65,14 @@ Dim storage_bytes(const Layout& layout, std::size_t item_size) {
 
 namespace {
 
-struct LayoutEntry {
-    c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl> ref;
+// What the trace knows of one tensor's layout, and whether its layout flags are settled (S9): the same at every
+// binding the template can serve, either because nothing in them can differ (constant sizes and strides; a
+// fresh dense output whose every comparison is proven) or because they have been evaluated and guarded
+// (settle_layout). An unsettled one is evaluated when something that can read the flags uses the tensor.
+// Shared, and it outlives its tensor: a view holds the cell of the tensor it was made from, whose flags may
+// have been read (and a decision taken on them) before that tensor was dropped.
+struct LayoutCell {
     Layout layout;
-    // S9: whether this tensor's layout flags are the same at every binding the template can serve, either
-    // because nothing in them can differ (constant sizes and strides; a fresh dense output none of whose
-    // sizes can be 1) or because they have been evaluated and guarded (settle_layout). An unsettled entry
-    // is evaluated when something that can read the flags uses the tensor.
     // `settled`: at every binding, with no guard (nothing to ask again). `guarded_in`: evaluated with guards
     // recorded in that scope of the trace (State::scope); a guard is asked only of a job that runs the pass
     // it was recorded in, so a use in another pass, or after the loop, evaluates and records again (the same
@@ -82,9 +83,14 @@ struct LayoutEntry {
     // a contiguous tensor itself, is_contiguous()) dispatch nothing, so a tensor's flags can have been read
     // with no operator seeing it; what is seen is the next operator's input, which may be a view of it. An
     // operator that settles its input therefore settles every tensor that input is a view of.
-    std::optional<c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>> base;
+    std::shared_ptr<LayoutCell> base;
     bool bases_settled = true;      // no base, or every one of them `settled`
     std::uint32_t bases_in = 0;     // the scope its bases were last walked in
+};
+
+struct LayoutEntry {
+    c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl> ref;
+    std::shared_ptr<LayoutCell> cell;   // (never null)
 };
 
 enum class FrameKind : std::uint8_t { Owner, Owned, Transparent };
@@ -220,7 +226,7 @@ namespace {
 void collect_layouts(const PlanTrace::State& state, const c10::IValue& value, std::vector<Layout>& out) {
     const auto one = [&](const at::Tensor& t) {
         if (!t.defined()) { out.emplace_back(); return; }
-        if (const auto* e = find_entry(state, t)) out.push_back(e->layout);
+        if (const auto* e = find_entry(state, t)) out.push_back(e->cell->layout);
         else out.push_back(constant_layout(t));
     };
     if (value.isTensor()) one(value.toTensor());
@@ -265,18 +271,21 @@ void set_entry(PlanTrace::State& state, const at::Tensor& tensor, Layout layout,
     if (!tensor.defined()) return;
     auto* impl = tensor.unsafeGetTensorImpl();
     if (!settled) settled = !any_symbolic(layout.sizes) && !any_symbolic(layout.strides);
-    LayoutEntry entry{c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(tensor.getIntrusivePtr()), {},
-                      settled};
+    std::shared_ptr<LayoutCell> cell;
     if (const auto* had = find_entry(std::as_const(state), tensor);
-        had && same_formulas(had->layout.sizes, layout.sizes) && same_formulas(had->layout.strides, layout.strides)) {
-        entry.settled = settled || had->settled;
-        entry.guarded_in = had->guarded_in;
-        entry.base = had->base;
-        entry.bases_settled = had->bases_settled;
-        entry.bases_in = had->bases_in;
+        had && same_formulas(had->cell->layout.sizes, layout.sizes) &&
+        same_formulas(had->cell->layout.strides, layout.strides)) {
+        // (the same tensor with the layout it had: what was settled of it stays, and what it is a view of)
+        cell = had->cell;
+        cell->settled = cell->settled || settled;
+    } else {
+        cell = std::make_shared<LayoutCell>();
+        cell->settled = settled;
     }
-    entry.layout = std::move(layout);
-    state.layouts.insert_or_assign(impl, std::move(entry));
+    cell->layout = std::move(layout);
+    state.layouts.insert_or_assign(
+        impl, LayoutEntry{c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(tensor.getIntrusivePtr()),
+                          std::move(cell)});
     if (state.layouts.size() > 65536 && state.layouts.size() % 65536 == 0) {
         for (auto it = state.layouts.begin(); it != state.layouts.end();) {
             if (it->second.ref.expired()) it = state.layouts.erase(it);
@@ -307,57 +316,77 @@ void explain_zero(PlanTrace::State& state, ExprPool& pool, std::uint32_t id) {
     a.explained = true;
 }
 
-// Whether a fresh dense allocation's flags are the same at every binding: its strides are the contiguous
-// ones, and no size of it can be 1 (contiguity skips a dimension of size 1, so a size that is 1 at one
-// binding and not at another changes the flags; S3 makes a plain symbol never 1, which the analyzer
-// proves). Any other fresh output (a channels-last one, one laid out like a permuted input) is evaluated
-// where it is used, like a view: its facts compare products of different sizes.
+// The facts' comparisons at the trace's numbers, nothing recorded.
+bool traced_holds(const Dim& a, Relation rel, const Dim& b) {
+    const auto x = a.traced_value(), y = b.traced_value();
+    switch (rel) {
+        case Relation::EQ: return x == y;
+        case Relation::NE: return x != y;
+        case Relation::LT: return x < y;
+        case Relation::LE: return x <= y;
+        case Relation::GT: return x > y;
+        case Relation::GE: return x >= y;
+    }
+    return false;
+}
+
+// Whether a fresh dense allocation's flags are the same at every binding. No size of it can be 1 (contiguity
+// skips a dimension of size 1, so a size that is 1 at one binding and not at another changes the flags; S3
+// makes a plain symbol never 1, which the analyzer proves); and its strides are the contiguous ones, or
+// (a channels-last output, one laid out like a permuted input) every comparison its facts take is proven,
+// decided here once. What is left is evaluated where it is used, like a view.
 bool fresh_is_settled(PlanTrace& trace, const Layout& layout) {
     auto& pool = trace.pool();
-    if (!same_formulas(layout.strides, contiguous_strides(layout.sizes))) return false;
     for (const auto& size : layout.sizes)
         if (size.is_symbolic() && pool.prove(Guard{size.expr(), pool.constant(1), Relation::NE}) != Truth::True)
             return false;
-    return true;
+    if (same_formulas(layout.strides, contiguous_strides(layout.sizes))) return true;
+    bool proven = true;
+    const auto expr = [&](const Dim& d) { return d.is_symbolic() ? d.expr() : pool.constant(d.traced_value()); };
+    (void)layout_facts(layout, [&](const Dim& a, Relation rel, const Dim& b) {
+        const bool holds = traced_holds(a, rel, b);
+        if (proven && (a.is_symbolic() || b.is_symbolic()) &&
+            pool.prove(Guard{expr(a), expr(b), holds ? rel : negate(rel)}) != Truth::True)
+            proven = false;
+        return holds;
+    });
+    return proven;
 }
 
-LayoutFacts settle_layout(PlanTrace::State& state, const at::Tensor& tensor, LayoutEntry& entry, std::string_view op,
+LayoutFacts settle_layout(PlanTrace::State& state, const at::Tensor& tensor, LayoutCell& cell, std::string_view op,
                           const char* site);
 
-bool settled_here(const PlanTrace::State& state, const LayoutEntry& entry) {
-    return entry.settled || entry.guarded_in == state.scope;
+bool settled_here(const PlanTrace::State& state, const LayoutCell& cell) {
+    return cell.settled || cell.guarded_in == state.scope;
 }
 
-// The tensors `entry` is a view of, each settled as the tensor itself is (LayoutEntry::base).
-void settle_bases(PlanTrace::State& state, LayoutEntry& entry, std::string_view op, const char* site) {
-    if (entry.bases_settled || entry.bases_in == state.scope) return;
+// The tensors a view was made from, each settled as the tensor itself is (LayoutCell::base). One that is gone
+// is settled from its cell all the same: a decision on its flags may have been taken while it lived.
+void settle_bases(PlanTrace::State& state, LayoutCell& cell, std::string_view op, const char* site) {
+    if (cell.bases_settled || cell.bases_in == state.scope) return;
     bool permanent = true;
-    auto base = entry.base;
-    while (base) {
-        const at::Tensor tensor(base->lock());
-        if (!tensor.defined()) break;   // (gone: nothing holds it, so nothing reads it again)
-        auto* e = find_entry(state, tensor);
-        if (!e) break;
-        if (!settled_here(state, *e)) (void)settle_layout(state, tensor, *e, op, site);
-        permanent = permanent && e->settled;
-        if (e->bases_settled) break;
-        base = e->base;
+    for (auto* base = cell.base.get(); base; base = base->base.get()) {
+        // (no tensor at hand: the facts are not compared with LibTorch's here, as they are where the base
+        // is an operator's own input)
+        if (!settled_here(state, *base)) (void)settle_layout(state, at::Tensor(), *base, op, site);
+        permanent = permanent && base->settled;
+        if (base->bases_settled) break;
     }
-    entry.bases_settled = permanent;
-    entry.bases_in = state.scope;
+    cell.bases_settled = permanent;
+    cell.bases_in = state.scope;
 }
 
-void settle_chain(PlanTrace::State& state, const at::Tensor& tensor, LayoutEntry& entry, std::string_view op,
+void settle_chain(PlanTrace::State& state, const at::Tensor& tensor, LayoutCell& cell, std::string_view op,
                   const char* site) {
-    if (!settled_here(state, entry)) (void)settle_layout(state, tensor, entry, op, site);
-    settle_bases(state, entry, op, site);
+    if (!settled_here(state, cell)) (void)settle_layout(state, tensor, cell, op, site);
+    settle_bases(state, cell, op, site);
 }
 
 // S9: the facts of every unsettled tensor among an operator's inputs, before it runs.
 void settle_inputs(PlanTrace::State& state, const at::RecordFunction& function) {
     const auto one = [&](const at::Tensor& t) {
         if (!t.defined()) return;
-        if (auto* entry = find_entry(state, t)) settle_chain(state, t, *entry, function.name(), function.name());
+        if (auto* entry = find_entry(state, t)) settle_chain(state, t, *entry->cell, function.name(), function.name());
     };
     for (const auto& value : function.inputs()) {
         if (value.isTensor()) one(value.toTensor());
@@ -482,10 +511,11 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
             // fresh allocation fails R2 here: no template, never a wrong one).
             // (S9: a view or an alias of storage that was there is unsettled; a fresh dense output is
             // settled unless one of its sizes can be 1)
-            bool settled = false;
+            bool settled = false, made_here = false;
             if (const auto id = detail::traced_allocation_id(t)) {
                 const auto it = std::find(frame.pending.begin(), frame.pending.end(), *id);
                 if (it != frame.pending.end()) {
+                    made_here = true;
                     const auto spanned = storage_bytes(layout, t.element_size());
                     if (spanned.traced_value() == static_cast<std::int64_t>(t.storage().nbytes())) {
                         explain(*state, trace->pool(), *id, spanned);
@@ -499,16 +529,22 @@ void end_operator(PlanTrace::State* state, const at::RecordFunction& function) {
                 }
             }
             set_entry(*state, t, std::move(layout), settled);
-            // (a view rule's output: a view of the rule's first input, LayoutEntry::base)
-            if (frame.view && !call.inputs.empty() && call.inputs[0].isTensor()) {
+            // (a view rule's output: a view of the rule's first input, LayoutCell::base. Not a copy a view
+            // rule made, reshape's of a layout it cannot view: that is new storage, and reads nothing later)
+            if (frame.view && !made_here && !call.inputs.empty() && call.inputs[0].isTensor()) {
                 const auto& source = call.inputs[0].toTensor();
-                if (source.defined() && source.unsafeGetTensorImpl() != t.unsafeGetTensorImpl() &&
-                    find_entry(std::as_const(*state), source))
-                    if (auto* made = find_entry(*state, t)) {
-                        made->base.emplace(source.getIntrusivePtr());
-                        made->bases_settled = false;
-                        made->bases_in = 0;
-                    }
+                const auto* from = source.defined() && source.unsafeGetTensorImpl() != t.unsafeGetTensorImpl()
+                                       ? find_entry(std::as_const(*state), source) : nullptr;
+                auto* made = from ? find_entry(*state, t) : nullptr;
+                // (never a cell among its own bases: a view rule returning a tensor its input is a view of)
+                bool loops = false;
+                if (made)
+                    for (const auto* c = from->cell.get(); c && !loops; c = c->base.get()) loops = c == made->cell.get();
+                if (made && !loops) {
+                    made->cell->base = from->cell;
+                    made->cell->bases_settled = false;
+                    made->cell->bases_in = 0;
+                }
             }
         }
     }
@@ -618,7 +654,7 @@ void PlanTrace::bind_input(const at::Tensor& tensor, Layout layout) {
 }
 
 Layout PlanTrace::layout_of(const at::Tensor& tensor) const {
-    if (const auto* e = find_entry(*state_, tensor)) return e->layout;
+    if (const auto* e = find_entry(*state_, tensor)) return e->cell->layout;
     return constant_layout(tensor);
 }
 
@@ -818,50 +854,40 @@ struct AskingRule {
 // S9: the tensor's layout flags from its layout's formulas (plan_rules layout_facts), every comparison a
 // guard named for `op`, the operator or query about to read them; checked against the flags LibTorch
 // holds for the tensor (R1: a difference fails the trace, so no template is made from a wrong port).
-LayoutFacts settle_layout(PlanTrace::State& state, const at::Tensor& tensor, LayoutEntry& entry, std::string_view op,
+// `tensor` undefined: a view's base that is gone (settle_bases); the comparison with LibTorch is then left out.
+LayoutFacts settle_layout(PlanTrace::State& state, const at::Tensor& tensor, LayoutCell& cell, std::string_view op,
                           const char* site) {
     LayoutFacts facts;
     const auto guards_before = state.guards.size();
     {
         const AskingRule asking(op, false);
-        facts = layout_facts(entry.layout, [&](const Dim& a, Relation rel, const Dim& b) { return compare(a, b, rel, site); });
+        facts = layout_facts(cell.layout, [&](const Dim& a, Relation rel, const Dim& b) { return compare(a, b, rel, site); });
     }
-    const auto* impl = tensor.unsafeGetTensorImpl();
-    const auto differs = [&](const char* fact, bool ours, bool libtorch) {
-        if (ours == libtorch) return false;
-        state.fail("R1: layout facts of " + std::string(op) + "'s input (sizes " + describe(tensor.sizes()) +
-                   " strides " + describe(tensor.strides()) + ") differ from LibTorch's: " + fact + " rule " +
-                   (ours ? "true" : "false") + " LibTorch " + (libtorch ? "true" : "false"));
-        return true;
-    };
-    // (each fact LibTorch caches; the first difference is the one reported)
-    (void)(differs("contiguous", facts.contiguous, tensor.is_contiguous()) ||
-           differs("channels-last contiguous", facts.channels_last_contiguous,
-                   tensor.is_contiguous(c10::MemoryFormat::ChannelsLast)) ||
-           differs("channels-last-3d contiguous", facts.channels_last_3d_contiguous,
-                   tensor.is_contiguous(c10::MemoryFormat::ChannelsLast3d)) ||
-           differs("strides like channels-last", facts.channels_last, impl->is_strides_like_channels_last()) ||
-           differs("strides like channels-last-3d", facts.channels_last_3d, impl->is_strides_like_channels_last_3d()) ||
-           differs("non-overlapping and dense", facts.non_overlapping_and_dense, tensor.is_non_overlapping_and_dense()));
+    if (tensor.defined()) {
+        const auto* impl = tensor.unsafeGetTensorImpl();
+        const auto differs = [&](const char* fact, bool ours, bool libtorch) {
+            if (ours == libtorch) return false;
+            state.fail("R1: layout facts of " + std::string(op) + "'s input (sizes " + describe(tensor.sizes()) +
+                       " strides " + describe(tensor.strides()) + ") differ from LibTorch's: " + fact + " rule " +
+                       (ours ? "true" : "false") + " LibTorch " + (libtorch ? "true" : "false"));
+            return true;
+        };
+        // (each fact LibTorch caches; the first difference is the one reported)
+        (void)(differs("contiguous", facts.contiguous, tensor.is_contiguous()) ||
+               differs("channels-last contiguous", facts.channels_last_contiguous,
+                       tensor.is_contiguous(c10::MemoryFormat::ChannelsLast)) ||
+               differs("channels-last-3d contiguous", facts.channels_last_3d_contiguous,
+                       tensor.is_contiguous(c10::MemoryFormat::ChannelsLast3d)) ||
+               differs("strides like channels-last", facts.channels_last, impl->is_strides_like_channels_last()) ||
+               differs("strides like channels-last-3d", facts.channels_last_3d, impl->is_strides_like_channels_last_3d()) ||
+               differs("non-overlapping and dense", facts.non_overlapping_and_dense, tensor.is_non_overlapping_and_dense()));
+    }
     // (every comparison proven: the facts of every binding. Otherwise they are this scope's guards'.)
-    if (state.guards.size() == guards_before) entry.settled = true;
-    else entry.guarded_in = state.scope;
+    if (state.guards.size() == guards_before) cell.settled = true;
+    else cell.guarded_in = state.scope;
     return facts;
 }
 
-// The facts at the trace's numbers, nothing recorded: of a tensor already settled here.
-bool traced_holds(const Dim& a, Relation rel, const Dim& b) {
-    const auto x = a.traced_value(), y = b.traced_value();
-    switch (rel) {
-        case Relation::EQ: return x == y;
-        case Relation::NE: return x != y;
-        case Relation::LT: return x < y;
-        case Relation::LE: return x <= y;
-        case Relation::GT: return x > y;
-        case Relation::GE: return x >= y;
-    }
-    return false;
-}
 }  // namespace
 
 std::optional<LayoutFacts> PlanTrace::use_layout_facts(const at::Tensor& tensor, const char* query) {
@@ -869,15 +895,17 @@ std::optional<LayoutFacts> PlanTrace::use_layout_facts(const at::Tensor& tensor,
     auto* entry = find_entry(*state_, tensor);
     if (!entry) return std::nullopt;   // (a tensor no trace explains: constants, its own flags)
     // (asked again in the scope it was settled in: the same answer, and its guards are already there)
-    const auto facts = settled_here(*state_, *entry) ? layout_facts(entry->layout, traced_holds)
-                                                     : settle_layout(*state_, tensor, *entry, query, query);
-    settle_bases(*state_, *entry, query, query);
+    auto& cell = *entry->cell;
+    const auto facts = settled_here(*state_, cell) ? layout_facts(cell.layout, traced_holds)
+                                                   : settle_layout(*state_, tensor, cell, query, query);
+    settle_bases(*state_, cell, query, query);
     return facts;
 }
 
 void PlanTrace::settle_output(const at::Tensor& tensor) {
     if (recording_state != state_ || !state_->recording || !tensor.defined()) return;
-    if (auto* entry = find_entry(*state_, tensor)) settle_chain(*state_, tensor, *entry, "a stage output", "a stage output");
+    if (auto* entry = find_entry(*state_, tensor))
+        settle_chain(*state_, tensor, *entry->cell, "a stage output", "a stage output");
 }
 
 void PlanTrace::record_guard(const Guard& guard, const void* site) {

@@ -151,6 +151,8 @@ int check_row_pad(int64_t K, c10::ScalarType dt) {
 
 }  // namespace
 
+namespace {
+
 // The NVFP4 quantiser's block scales at whole 128 x 4 tiles (plan design E20): the packed values and the global
 // scale are the unpadded quantisation's, the scales inside [M, NB] are its scales byte for byte, and every
 // scale past them is zero, whether the columns are whole tiles (K = 2048: 128 blocks) or not (K = 2080: 130).
@@ -179,6 +181,8 @@ int check_scale_tiles(int64_t M, int64_t K) {
                 (long long)global_differ, (long long)inside_differ, (long long)outside_nonzero);
     return shape && packed_differ == 0 && global_differ == 0 && inside_differ == 0 && outside_nonzero == 0 ? 0 : 1;
 }
+
+}  // namespace
 
 int main() {
     if (!torch::cuda::is_available()) { std::printf("no CUDA device; skipping\n"); return 0; }

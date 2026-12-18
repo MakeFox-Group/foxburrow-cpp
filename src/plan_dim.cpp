@@ -12,17 +12,6 @@ namespace {
 thread_local ExprContext* active_context = nullptr;
 std::atomic<std::uint64_t> next_generation{1};
 
-Relation negate(Relation rel) {
-    switch (rel) {
-        case Relation::EQ: return Relation::NE;
-        case Relation::NE: return Relation::EQ;
-        case Relation::LT: return Relation::GE;
-        case Relation::LE: return Relation::GT;
-        case Relation::GT: return Relation::LE;
-        case Relation::GE: return Relation::LT;
-    }
-    return rel;
-}
 
 bool apply(Relation rel, std::int64_t a, std::int64_t b) {
     switch (rel) {
@@ -45,6 +34,18 @@ ExprContext& context_for(std::uint64_t generation) {
 }
 
 }  // namespace
+
+Relation negate(Relation rel) {
+    switch (rel) {
+        case Relation::EQ: return Relation::NE;
+        case Relation::NE: return Relation::EQ;
+        case Relation::LT: return Relation::GE;
+        case Relation::LE: return Relation::GT;
+        case Relation::GT: return Relation::LE;
+        case Relation::GE: return Relation::LT;
+    }
+    return rel;
+}
 
 ExprContext::ExprContext() : generation_(next_generation.fetch_add(1, std::memory_order_relaxed)) {}
 ExprContext::~ExprContext() = default;

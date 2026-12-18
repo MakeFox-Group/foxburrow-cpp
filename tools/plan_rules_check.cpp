@@ -1432,9 +1432,10 @@ void check_layout_facts() {
     }
     struct Traced { std::shared_ptr<plan::PlanVariant> variant; std::vector<foxburrow::StageResourcePlan> plans;
                     std::size_t nonzero = 0; std::size_t query_guards = 0; };
-    // `through_view`: the crop's contiguous() is followed by a view, so the first operator sees only a view
-    // of the tensor whose flags were read (its guards come from the view's bases).
-    const auto trace_at = [](std::int64_t height, std::int64_t width, bool through_view = false) {
+    // `through_view` 1: the crop's contiguous() is followed by a view, so the first operator sees only a view
+    // of the tensor whose flags were read (its guards come from the view's bases). 2: and the crop is a
+    // temporary, gone before that operator runs.
+    const auto trace_at = [](std::int64_t height, std::int64_t width, int through_view = 0) {
         Traced out;
         plan::PlanTrace trace("crop", 64, false);
         const auto h = trace.declare({"height", 2, 4096}, height);
@@ -1447,7 +1448,10 @@ void check_layout_facts() {
                                           kF.dtype(at::kHalf));
             const auto crop = fb::narrow(fb::narrow(canvas, 2, 0, h), 3, 0, w);
             // (the raw calls: what S9 has to see through)
-            auto result = through_view ? crop.contiguous().transpose(2, 3) + 1.0 : crop.contiguous().to(at::kFloat);
+            auto result = through_view == 2
+                              ? fb::narrow(fb::narrow(canvas, 2, 0, h), 3, 0, w).contiguous().transpose(2, 3) + 1.0
+                              : through_view == 1 ? crop.contiguous().transpose(2, 3) + 1.0
+                                                  : crop.contiguous().to(at::kFloat);
             const auto before = trace.guards().size();
             (void)fb::is_contiguous(fb::narrow(canvas, 3, 0, w));
             out.query_guards = trace.guards().size() - before;
@@ -1462,18 +1466,20 @@ void check_layout_facts() {
         return out;
     };
     try {
-        struct Ask { std::int64_t traced_h, traced_w, h, w; bool serves; bool through_view = false; };
+        struct Ask { std::int64_t traced_h, traced_w, h, w; bool serves; int through_view = 0; };
         for (const auto& ask : {Ask{16, 24, 32, 48, true}, Ask{16, 24, 18, 24, false}, Ask{16, 24, 16, 28, false},
                                 Ask{18, 28, 20, 36, true}, Ask{18, 28, 16, 24, false}, Ask{18, 24, 16, 24, false},
-                                Ask{16, 24, 32, 48, true, true}, Ask{16, 24, 18, 28, false, true},
-                                Ask{18, 28, 20, 36, true, true}, Ask{18, 28, 16, 24, false, true}}) {
+                                Ask{16, 24, 32, 48, true, 1}, Ask{16, 24, 18, 28, false, 1},
+                                Ask{18, 28, 20, 36, true, 1}, Ask{18, 28, 16, 24, false, 1},
+                                Ask{16, 24, 32, 48, true, 2}, Ask{16, 24, 18, 28, false, 2},
+                                Ask{18, 28, 20, 36, true, 2}, Ask{18, 28, 16, 24, false, 2}}) {
             const auto compiled = trace_at(ask.traced_h, ask.traced_w, ask.through_view);
             const std::int64_t bindings[2] = {ask.h, ask.w};
             check_round_trip(*compiled.variant, bindings, "the crop at " + std::to_string(ask.h) + "x" + std::to_string(ask.w));
             const auto result = compiled.variant->evaluate(bindings, -1);
             const auto what = "layout facts: the crop traced at " + std::to_string(ask.traced_h) + "x" +
                               std::to_string(ask.traced_w) + ", asked at " + std::to_string(ask.h) + "x" +
-                              std::to_string(ask.w) + (ask.through_view ? " (through a view)" : "");
+                              std::to_string(ask.w) + (ask.through_view == 2 ? " (through a view of a dropped tensor)" : ask.through_view ? " (through a view)" : "");
             if (!ask.serves) {
                 if (result.applies) fail(what + " was answered: no guard holds the crop's layout");
                 else if (!result.failed_guard) fail(what + " was refused, but not by a guard: " + result.reason);

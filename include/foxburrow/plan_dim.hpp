@@ -122,6 +122,8 @@ Dim max(const Dim& a, const Dim& b);
 Dim align_up(const Dim& a, std::int64_t to);
 // The comparison behind the operators; `site` names the decision (branch identity, §5.2a).
 bool compare(const Dim& a, const Dim& b, Relation rel, const void* site);
+// The relation that holds exactly where `rel` does not.
+Relation negate(Relation rel);
 
 // A convolution's output side (PyTorch's: floor((x + 2p - d(k - 1) - 1) / s) + 1), the one copy (the
 // convolution rule, the fp8 convolution's eligibility).

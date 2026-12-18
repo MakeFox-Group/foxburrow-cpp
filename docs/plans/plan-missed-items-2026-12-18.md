@@ -471,8 +471,36 @@ Work is engine-first within a tier so one build and one test round cover as much
     - step 4: one trace flight per card model and bindings; a waiting card's plans are the new variant
       evaluated on its own device when that agrees with the trace, else its own trace; outcome
       `trace-shared` in the log.
-    - OWED: steps 5 to 8 (planned outputs, the forecast check, phantoms and ahead asks, probes), step 9's
-      measurement, the audit of steps 1 to 4 (running), one build, T1 to T8.
+    - step 5 WRITTEN: `PlannedOutput` / `StageResourcePlan::outputs`, `DraftOutput`, `fb::finish_trace`
+      records them (`record_outputs`; the storage formula is `output_bytes`' own, `output_storage_bytes`),
+      templates evaluate them, R4 (`compare_plans`) compares them exactly, store format 9. Slots named
+      (`PlanRequest::output_slots`): SDXL denoise `{0}`; image text `{0}` (Anima `{0,1,2}`); MOSS and Anima
+      stages `{0,1,2}` (an inpaint-encode `{-1,1,2}`), Z-Image and Flux2 `{0}`; H3 `{0}` / `{0,1}`; LTX `{0}`.
+      NOT as designed: the dtype is an `int` (the header has no torch); a slot below 0 or an undefined
+      tensor publishes nothing (MOSS / Anima finish with three tensors of which an op publishes some); a
+      traced layout that is not the tensor's refuses the template (`trace->fail`) and never throws.
+      NOT DECLARED (their consumers are counted `producer_outputs_undeclared` and planned when ready, as
+      before): every stage that publishes something other than what its trace finishes with: the SDXL
+      VAE decode and the upscaler (a CPU image), SDXL VAE encodes, the SDXL text encoder (side channel),
+      cohorts, H3's cached text. OPEN 2.4-a: declare those by hand from the request's sizes (a
+      `PlannedOutput` needs a device for a host tensor first), so `sdxl_esrgan` and `sdxl_denoise_hires`
+      are planned ahead too.
+    - step 6 WRITTEN: `plan::check_forecast` in `StageBus::publish`; per stage op `checks` / `misses` in
+      GET /api/v1/plan `forecasts`; a miss is logged at its first and at each doubling. NOT as designed:
+      counted per stage op tag, not on the plan-key op record (the publish knows the stage, not the key).
+    - step 7 WRITTEN: `fb::phantom_input`, `PlanAheadScope` + `AheadAllocationRefused` (refused in
+      `FbCudaAllocator::allocate`, carried to plan_each's pool threads), the forecast asks in
+      `start_plan_builds`, `PlanTask::forecast`, GET /plan `ahead` (per stage op: asked, built, no_plan,
+      allocation_refused, failed, producer_not_placed, producer_outputs_undeclared). NOT as designed:
+      (a) the forecast is made in the driver, not `Stage::forecast_inputs` (it needs the job's stages);
+      (b) a forecast build ends in the state the code already had for a replay made ahead that did not
+      succeed (`ahead_failed`: not made ahead again, asked in the ordinary way at Ready), whatever it
+      ended with: that is "its result is never committed"; (c) a forecast task still queued when its
+      stage becomes ready is dropped, so placement never waits for a build that only warms;
+      (d) `PlanAheadScope` covers forecast builds only: a training segment's replay ahead uses real
+      inputs and is left as it was.
+    - OWED: step 8 (probes), step 9's measurement, the audits of steps 1 to 4 and 5 to 7 (both running),
+      one build, T1 to T8.
 - 2.5 Stream depth above 4 (C.18); the stage-input flag not stored with a variant (C.19); the "built plan
   not remembered" rate read and its cause fixed (C.20).
 - 2.6 NEW 12-18 (found by design 2.2d, outside its scope): Sage3's `head_chunk` (sage3_glue.cu:91-97) cuts the

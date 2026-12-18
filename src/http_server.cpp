@@ -1376,13 +1376,11 @@ template <> bool        get_or(const RequestParams&,
 // each family's own sizing, as GenerateJob and the pipelines apply it:
 //   SDXL      the base rounded to 8 (job.cpp), the hires pass to 64 of that
 //             (pipeline.cpp)
-//   Z-Image,  one pass at width*ratio rounded down to 16 (job.cpp)
-//   FLUX.2
 //   MOSS      an explicit target exactly (hires_width/hires_height, checked by
 //             parse_generate_query), else width*ratio to the nearest 16
-//   others    width*ratio to the nearest 16 (Anima)
-// (each never below width*ratio itself, except the Z-Image/FLUX.2 floor, which
-// is what they render). A model the registry cannot resolve is priced
+//   others    width*ratio to the nearest 16 (Anima; Z-Image and FLUX.2, one
+//             pass at that size: job.cpp)
+// (each never below width*ratio itself). A model the registry cannot resolve is priced
 // at the largest of all of them, a target included. All three pre-checks (REST,
 // WS submit, WS claim) use this, so one request gets one price.
 std::pair<long, long> priced_generate_size(const RequestParams& q,

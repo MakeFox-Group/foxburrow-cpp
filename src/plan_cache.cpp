@@ -1237,12 +1237,28 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     std::vector<ReplayAllocation> template_record, trace_record;
                     std::vector<UseWork> template_uses, trace_uses;
                     (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record, &template_uses);
-                    (void)traced.variant->evaluate(request.bindings, request.key.cuda_index(), &trace_record,
-                                                   &trace_uses);
+                    const auto retraced = traced.variant->evaluate(request.bindings, request.key.cuda_index(),
+                                                                   &trace_record, &trace_uses);
                     replays = diagnose_replays(*used, template_record, *traced.variant, trace_record);
                     // (bytes that agree with work that does not: which operator uses carry the difference)
                     if (const auto work = diagnose_use_work(std::move(template_uses), std::move(trace_uses)); !work.empty())
                         replays += (replays.empty() ? "" : "; ") + work;
+                    // (and the work no use carries: each side's baseline, the trace's compute outside its uses, kept
+                    //  as a constant of the traced size; and the trace's own variant evaluated against the trace,
+                    //  for a difference the trace-to-variant step made)
+                    const auto& td = used->drafts();
+                    const auto& vd = traced.variant->drafts();
+                    for (std::size_t k = 0; k < answer->size() && k < traced.plans.size() && k < 4; ++k) {
+                        const auto a = (*answer)[k].compute_operations, t = traced.plans[k].compute_operations;
+                        if (a == t) continue;
+                        replays += fmt::format(
+                            "{}alternative {} compute: template {:.0f} (baseline {:.0f}), trace {:.0f}, the trace's "
+                            "variant {:.0f} (baseline {:.0f})",
+                            replays.empty() ? "" : "; ", k, a,
+                            k < td.size() ? td[k].plan.compute_operations - td[k].traced_use_compute : 0.0, t,
+                            k < retraced.plans.size() ? retraced.plans[k].compute_operations : 0.0,
+                            k < vd.size() ? vd[k].plan.compute_operations - vd[k].traced_use_compute : 0.0);
+                    }
                 } catch (const std::exception& e) {
                     replays = std::string("the replays could not be compared: ") + e.what();
                 }

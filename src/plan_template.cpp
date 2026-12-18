@@ -4,12 +4,13 @@
 #include "foxburrow/size_class.hpp"
 
 #include <boost/container/small_vector.hpp>
-#include <spdlog/fmt/fmt.h>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <map>
@@ -1959,7 +1960,9 @@ std::string diagnose_use_work(std::vector<UseWork> a, std::vector<UseWork> b) {
             if (nb++ < 4) only_b += (only_b.empty() ? "" : "; ") + text(mb[j]);
             ++j;
         } else {
-            if (ma[i].executions != mb[j].executions || ma[i].compute != mb[j].compute) {
+            // (R4's own tolerance: a difference it passes is not listed)
+            const auto scale = std::max({1.0, std::abs(ma[i].compute), std::abs(mb[j].compute)});
+            if (ma[i].executions != mb[j].executions || std::abs(ma[i].compute - mb[j].compute) > 1e-9 * scale) {
                 if (na++ < 4) only_a += (only_a.empty() ? "" : "; ") + text(ma[i]);
                 if (nb++ < 4) only_b += (only_b.empty() ? "" : "; ") + text(mb[j]);
             }

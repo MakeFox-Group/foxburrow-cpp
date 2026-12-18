@@ -316,6 +316,18 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   and an R4 mismatch evaluates the used variant and the trace's own at the job's bindings and appends
   diagnose_use_work (the uses, by kind and geometry, whose executions or work differ, the first four a side),
   so round 43 names the use. The cause is found from that, not guessed.
+  AUDIT 88 (12-18, Sonnet; 69482e08): E17 correct (the base pass runs only outside resume_mode; the hires
+  rebuild precedes every reader of the masks in a hires stage; no other H_latent use on the resume path).
+  Fixed in the diagnosis before round 43 ran (its build stopped): (LOW) work outside the mapped uses (each
+  draft's baseline: the trace's compute less its uses', a constant of the traced size) was invisible, so an
+  empty use list could leave E18 unexplained: the message now gives, per differing alternative, the template's
+  answer and baseline, the trace's compute, and the trace's own variant evaluated with its baseline; (LOW) that
+  last also shows a difference made in the trace-to-variant step, which comparing two variants could not;
+  (NIT) the use comparison takes R4's 1e-9 tolerance; include order. Hypotheses the audit ranked (reading only,
+  for round 43 to settle): attention uses whose middle-pass geometry differs from the representative pass; the
+  query-tile loop's short last tile at token counts not a multiple of 128 (832x1216: 3952 and 988 tokens;
+  768x1024 is a multiple, though, and also mismatched); a compile-size baseline. The error ratio between the two
+  sizes, 1.660, against the token-count ratio squared, 1.654, points at an attention-like quadratic term.
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and

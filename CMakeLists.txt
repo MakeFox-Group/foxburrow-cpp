@@ -222,7 +222,8 @@ endif()
 if(NOT _fb_torch_cccl OR NOT EXISTS "${_fb_torch_cccl}/cub/version.cuh")
     message(FATAL_ERROR "libtorch ${_fb_torch_ver}: its CUDA toolkit's CCCL headers (${_fb_torch_cccl}) are "
                         "missing; install them alone with the header-only package cuda-cccl-X-Y of that "
-                        "toolkit (NVIDIA's CUDA repo; LibTorch +cu132: dnf install cuda-cccl-13-2).")
+                        "toolkit (NVIDIA's CUDA repo; LibTorch +cu132: dnf install cuda-cccl-13-2). "
+                        "(FB_TORCH_CCCL, when set, must be a directory holding cub/version.cuh.)")
 endif()
 file(STRINGS "${_fb_torch_cccl}/cub/version.cuh" _fb_torch_cub REGEX "^#define CUB_VERSION [0-9]+")
 string(REGEX REPLACE "^#define CUB_VERSION ([0-9]+).*" "\\1" _fb_torch_cub "${_fb_torch_cub}")

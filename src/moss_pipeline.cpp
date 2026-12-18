@@ -371,7 +371,8 @@ std::shared_ptr<const MossDistillSpace> moss_distill_space() {
         loaded->mix = file->materialize("latent_mix.Q").to(torch::kFloat32).clone();
         const auto codes = file->materialize("step_codes").to(torch::kFloat32).contiguous();
         for (int64_t i = 0; i < fb::weight_numel(codes); ++i) loaded->step_codes.push_back(codes.data_ptr<float>()[i]);
-        if (fb::weight_sizes(loaded->mix) != std::vector<std::int64_t>{128, 128} || loaded->step_codes.empty())
+        // (two codes at least: a plan's trace walks two steps, and a walk shorter than that is another program)
+        if (fb::weight_sizes(loaded->mix) != std::vector<std::int64_t>{128, 128} || loaded->step_codes.size() < 2)
             throw std::runtime_error("MOSS distillation data space has unexpected geometry");
         return VersionedFileCache<MossDistillSpace>::Loaded{std::shared_ptr<const MossDistillSpace>(std::move(loaded)), 0};
     }, &error);

@@ -1216,7 +1216,7 @@ GenerateJob::GenerateJob(JobId id, JobKind kind, SchedulingClass scheduling,
     //
     // The Z-Image single-pass bake is the right shape for it rather than an
     // ESRGAN tail: Flux2's spatial constraint is kVaeStride == 16, the SAME
-    // divisibility the round16 lambda below already enforces, so
+    // divisibility the hires formula below gives (the nearest 16), so
     // check_stride_aligned accepts the baked dims. Baking at construction also
     // makes every downstream consumer agree at once — the decomposer reads the
     // already-scaled params, per-stage expected_vram_cost is computed at the
@@ -1232,11 +1232,8 @@ GenerateJob::GenerateJob(JobId id, JobKind kind, SchedulingClass scheduling,
     }
     if ((family_ == ModelFamily::ZImage || family_ == ModelFamily::Flux2)
         && params_.hires_upscale > 1.001) {
-        // Finding C (defense in depth): clamp the upscaled dimension so the
-        // `d*up` product and the int cast can't overflow. The HTTP boundary
-        // already rejects an out-of-range width*hires with a 400; this guards
-        // any other construction path. 8192 leaves every legitimate Z-Image
-        // hires size unchanged.
+        // (the HTTP boundary already rejects an out-of-range width*hires with a 400; the clamps here
+        // guard any other construction path)
         // The size is the one hires formula's (pipeline.cpp hires_ratio_size, the nearest 16 here as the
         // nearest 64 for SDXL and 16 for Anima and MOSS), then held inside the edge limit on the grid.
         constexpr int kMaxEdge = 8192;

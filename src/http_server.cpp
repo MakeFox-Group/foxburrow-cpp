@@ -1402,11 +1402,6 @@ std::pair<long, long> priced_generate_size(const RequestParams& q,
         const double x = b * up;
         return std::max(std::lround(x), std::lround(x / 64.0) * 64);
     };
-    const auto floor16 = [&](int base) -> long {
-        if (!hires) return base;
-        const int s = static_cast<int>(std::min(static_cast<double>(base) * up, static_cast<double>(kMaxEdge)) + 0.5);
-        return std::max(16, (s / 16) * 16);
-    };
     const auto nearest16 = [&](int base) -> long {
         if (!hires) return base;
         const double x = base * up;
@@ -1415,10 +1410,9 @@ std::pair<long, long> priced_generate_size(const RequestParams& q,
     const auto side = [&](int base, const char* target_key) -> long {
         const int target = hires ? get_or<int>(q, target_key, 0) : 0;
         if (family == ModelFamily::SDXL) return sdxl(base);
-        if (family == ModelFamily::ZImage || family == ModelFamily::Flux2) return floor16(base);
         if (family == ModelFamily::Moss) return target > 0 ? target : nearest16(base);
         if (family) return nearest16(base);
-        return std::max({sdxl(base), floor16(base), nearest16(base), static_cast<long>(target)});
+        return std::max({sdxl(base), nearest16(base), static_cast<long>(target)});
     };
     return {side(width, "hires_width"), side(height, "hires_height")};
 }
@@ -4688,7 +4682,7 @@ GenerateParams parse_generate_query(
         const double up = static_cast<double>(g.hires_upscale);
         // (the rounded size, as the pre-checks price it: a ratio of hires_width/width
         // read as a float lands a hair over an exact edge, 2048.00002)
-        if (up <= 0.0 ||
+        if (!std::isfinite(up) || up <= 0.0 || up > static_cast<double>(max_output_edge_limit()) ||
             std::lround(g.width  * up) > max_output_edge_limit() ||
             std::lround(g.height * up) > max_output_edge_limit()) {
             throw BadParamError("hires_upscale",

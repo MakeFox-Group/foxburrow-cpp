@@ -61,8 +61,14 @@
 namespace foxburrow {
 
 std::pair<int, int> hires_ratio_size(const GenerateParams& req, int grid) {
-    return {static_cast<int>(std::lround(req.width * req.hires_upscale / static_cast<double>(grid)) * grid),
-            static_cast<int>(std::lround(req.height * req.hires_upscale / static_cast<double>(grid)) * grid)};
+    // (in double, and held inside what an int and any card can hold before it is rounded: a ratio no
+    // boundary checked, infinite or not a number, gives the largest edge, never an overflow)
+    const auto side = [&](int base) {
+        const double scaled = static_cast<double>(base) * static_cast<double>(req.hires_upscale);
+        const double held = std::isfinite(scaled) ? std::clamp(scaled, 0.0, 65536.0) : 65536.0;
+        return static_cast<int>(std::lround(held / static_cast<double>(grid)) * grid);
+    };
+    return {side(req.width), side(req.height)};
 }
 
 

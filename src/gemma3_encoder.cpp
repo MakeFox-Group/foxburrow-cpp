@@ -163,7 +163,8 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& embeddin
                                                    c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     const auto host = [](const torch::Tensor& t) { return t.device().is_cpu() || t.is_meta(); };
-    // (a caller's mistake, not the card's: the runner classes a c10::Error as a card fault)
+    // (a caller's mistake, said as a plain exception: a withdrawn job's runner reads a c10::Error as the
+    // card's and anything plain as the cancel)
     if (!(host(embedding) && embedding.dim() == 3 &&
                 embedding.scalar_type() == torch::kBFloat16 && embedding.is_contiguous() &&
                 embedding.size(2) == cfg_.hidden && host(mask) && mask.dim() == 2 &&

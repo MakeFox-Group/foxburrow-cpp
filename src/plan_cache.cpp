@@ -300,6 +300,15 @@ void LayoutHash::add(std::string_view name, std::uint64_t value) {
 
 // ---- R4 ---------------------------------------------------------------------------------------------------------
 
+// A text cut to at most `limit` bytes at a UTF-8 character boundary, "..." marking the cut.
+static std::string bounded_text(std::string text, std::size_t limit) {
+    if (text.size() <= limit) return text;
+    std::size_t cut = limit;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+    text.resize(cut);
+    return text + "...";
+}
+
 std::string compare_plans(const std::vector<StageResourcePlan>& templated, const std::vector<StageResourcePlan>& traced,
                           std::size_t templated_nonzero, std::size_t traced_nonzero, const PlanComparison& how) {
     const std::string A = std::string(" ") + how.first + " ", B = std::string(", ") + how.second + " ";
@@ -1161,11 +1170,7 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
             if (c == '"') c = '\'';
             else if (u < 0x20 || u == 0x7f) c = ' ';
         }
-        if (trace_reason.size() > 400) {
-            std::size_t cut = 400;
-            while (cut > 0 && (static_cast<unsigned char>(trace_reason[cut]) & 0xC0) == 0x80) --cut;
-            trace_reason = trace_reason.substr(0, cut) + "...";
-        }
+        trace_reason = bounded_text(std::move(trace_reason), 400);
         std::shared_ptr<const Traced> traced_ptr;
         try {
             traced_ptr = std::make_shared<const Traced>(
@@ -1238,10 +1243,10 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                     (void)used->evaluate(request.bindings, request.key.cuda_index(), &template_record, &template_uses);
                     const auto retraced = traced.variant->evaluate(request.bindings, request.key.cuda_index(),
                                                                    &trace_record, &trace_uses);
-                    replays = diagnose_replays(*used, template_record, *traced.variant, trace_record);
+                    // (each part bounded alone, so a long byte diagnosis never crowds out the work one)
+                    const auto bytes = bounded_text(diagnose_replays(*used, template_record, *traced.variant, trace_record), 800);
                     // (bytes that agree with work that does not: which operator uses carry the difference)
-                    if (const auto work = diagnose_use_work(std::move(template_uses), std::move(trace_uses)); !work.empty())
-                        replays += (replays.empty() ? "" : "; ") + work;
+                    std::string work = diagnose_use_work(std::move(template_uses), std::move(trace_uses));
                     // (and the work no use carries: each side's baseline, the trace's compute outside its uses, kept
                     //  as a constant of the traced size; and the trace's own variant evaluated against the trace,
                     //  for a difference the trace-to-variant step made)
@@ -1265,12 +1270,14 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                         const auto add = [&](std::string text) { parts += (parts.empty() ? "" : ", ") + std::move(text); };
                         if (a.operator_invocations != t.operator_invocations)
                             add(field("invocations", static_cast<double>(a.operator_invocations),
-                                      ad ? static_cast<double>(ad->plan.operator_invocations) -
-                                               static_cast<double>(ad->traced_use_invocations) : 0.0,
+                                      ad ? static_cast<double>(ad->plan.operator_invocations -
+                                                               std::min(ad->plan.operator_invocations,
+                                                                        ad->traced_use_invocations)) : 0.0,
                                       static_cast<double>(t.operator_invocations),
                                       v ? std::optional<double>(static_cast<double>(v->operator_invocations)) : std::nullopt,
-                                      vdk ? static_cast<double>(vdk->plan.operator_invocations) -
-                                                static_cast<double>(vdk->traced_use_invocations) : 0.0));
+                                      vdk ? static_cast<double>(vdk->plan.operator_invocations -
+                                                                std::min(vdk->plan.operator_invocations,
+                                                                         vdk->traced_use_invocations)) : 0.0));
                         if (work_differs(a.compute_operations, t.compute_operations))
                             add(field("compute", a.compute_operations,
                                       ad ? ad->plan.compute_operations - ad->traced_use_compute : 0.0,
@@ -1279,13 +1286,15 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                                       vdk ? vdk->plan.compute_operations - vdk->traced_use_compute : 0.0));
                         if (a.once_operator_invocations != t.once_operator_invocations)
                             add(field("once invocations", static_cast<double>(a.once_operator_invocations),
-                                      ad ? static_cast<double>(ad->plan.once_operator_invocations) -
-                                               static_cast<double>(ad->traced_once_use_invocations) : 0.0,
+                                      ad ? static_cast<double>(ad->plan.once_operator_invocations -
+                                                               std::min(ad->plan.once_operator_invocations,
+                                                                        ad->traced_once_use_invocations)) : 0.0,
                                       static_cast<double>(t.once_operator_invocations),
                                       v ? std::optional<double>(static_cast<double>(v->once_operator_invocations))
                                         : std::nullopt,
-                                      vdk ? static_cast<double>(vdk->plan.once_operator_invocations) -
-                                                static_cast<double>(vdk->traced_once_use_invocations) : 0.0));
+                                      vdk ? static_cast<double>(vdk->plan.once_operator_invocations -
+                                                                std::min(vdk->plan.once_operator_invocations,
+                                                                         vdk->traced_once_use_invocations)) : 0.0));
                         if (work_differs(a.once_compute_operations, t.once_compute_operations))
                             add(field("once compute", a.once_compute_operations,
                                       ad ? ad->plan.once_compute_operations - ad->traced_once_use_compute : 0.0,
@@ -1293,12 +1302,13 @@ std::vector<StageResourcePlan> plan_stage(const PlanRequest& request) {
                                       v ? std::optional<double>(v->once_compute_operations) : std::nullopt,
                                       vdk ? vdk->plan.once_compute_operations - vdk->traced_once_use_compute : 0.0));
                         if (!parts.empty())
-                            replays += fmt::format("{}alternative {}: {}", replays.empty() ? "" : "; ", k, parts);
+                            work += fmt::format("{}alternative {}: {}", work.empty() ? "" : "; ", k, parts);
                     }
                     // (bounded: the reason is logged and kept in the store)
-                    if (replays.size() > 2000) replays = replays.substr(0, 2000) + "...";
+                    work = bounded_text(std::move(work), 1500);
+                    replays = bytes + (!bytes.empty() && !work.empty() ? "; " : "") + work;
                 } catch (const std::exception& e) {
-                    replays = std::string("the replays could not be compared: ") + e.what();
+                    replays = bounded_text(std::string("the replays could not be compared: ") + e.what(), 400);
                 }
             }
         } catch (...) {

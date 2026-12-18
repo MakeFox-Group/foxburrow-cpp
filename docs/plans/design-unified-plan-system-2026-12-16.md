@@ -335,6 +335,14 @@ owner reloads the bot. Item 1 CLOSED (owner: decided, equal-stride tiling stays 
   (plan_template.hpp), used by compare_plans, diagnose_use_work and the report; (LOW) a trace variant that does
   not apply prints "n/a", not 0; (LOW) the diagnosis is bounded at 2,000 characters (it is logged and stored
   with the discard); <cmath> dropped where nothing uses it.
+  AUDIT 90 (12-18, Sonnet; c557c0a1): no HIGH. Fixed before round 43 ran (stopped a third time): (LOW, a
+  soundness gap R4 always had) a NaN on one side of a work field compared equal (NaN > x is false): work_differs
+  now says a value that is not finite equals only the same value, so a NaN differs; (LOW) the invocation
+  baselines take evaluate's own clamp (plan - min(plan, traced)); (LOW) the byte and work diagnoses are bounded
+  apart (800 and 1,500 characters) so a long byte list never cuts the work report, every cut at a UTF-8
+  boundary through one helper, bounded_text, which the trace reason's 400-character cut now uses too (it had
+  its own copy), and the exception text is bounded. Kept: {:.0f} printing (work is integer-valued; R4's 1e-9 of
+  a stage's 1e13 operations is 1e4, far above the 0.5 it hides).
 **READINESS 2026-12-17 18:31:** glucose runs build 43 (e3550705, every code commit; workers.enabled = 0, not
 serving prod: the owner re-enables it). Rounds 30-36 passed (0 errors, 0 discards); audits 51-64 fixed in full;
 plan_rules_check passes (rules, expressions, 8 safety checks, step loops at every count 8-48 and 80). Open, and
